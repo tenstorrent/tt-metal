@@ -605,6 +605,157 @@ def test_compressed_mm_kblock_dest(device, dest, M, K, N, formats, x_dtype):
         assert torch.equal(out, ref), "full-sync K blocks differ from one call over K"
 
 
+BFP4_TILE_BYTES = 576  # (the flat expert's weight ring: bfp4-tile pages, one slot of a block's bfp4 size a block)
+
+
+def mm_32x32_ring(x, w, out, k_block, kmajor=False, per_row=False, fp32=False):
+    """out = x @ w with the flat routed expert's addressing: every compressed K block in its own fixed bfp4-sized slot
+    of a weight ring (bfp4-tile pages), found by tile index, nothing popped. x is laid K-block-major (kmajor False:
+    gate/up's x blocks) or k-major [K tiles][M tiles] (kmajor True: down's h), the latter read one call per row tile
+    with per_row. Every block must fit its slot: no bfp8 tile."""
+    device = x.device()
+    core_grid = x.memory_config().shard_spec.grid
+    m, k = x.shape
+    n = w.shape[1]
+    k_tiles, out_w, row_tiles = k // 32, n // 32, m // 32
+    assert k_tiles % k_block == 0
+    n_blocks = k_tiles // k_block
+    slot_bytes = k_block * out_w * BFP4_TILE_BYTES
+
+    # x: K-block-major ([b][row][k in block]) or k-major ([k][row]) tiles, as one [row tiles x K-ish] shard
+    x_host = ttnn.to_torch(x)
+    tiles = x_host.reshape(row_tiles, 32, k_tiles, 32).permute(0, 2, 1, 3)  # [r][k] tiles
+    if kmajor:
+        order = tiles.permute(1, 0, 2, 3)  # [k][r]
+    else:
+        order = tiles.reshape(row_tiles, n_blocks, k_block, 32, 32).permute(1, 0, 2, 3, 4)  # [b][r][k]
+    x_arr = order.reshape(-1, 32)  # [tiles x 32, 32]: tile i is rows 32 i .. (CB order)
+    x_dev = _single_core_l1(device, tuple(x_arr.shape), x.dtype, x_arr)
+
+    # W: block b's compressed bytes at the start of slot b
+    codes = np.asarray(w.get_assignment_per_shard(ttnn.CoreCoord(0, 0))).reshape(k_tiles, out_w)
+    assert not (codes == 0).any(), "a bfp8 tile can overflow its block's bfp4-sized slot"
+    data = ttnn.to_torch(w.get_data_tensor()).reshape(-1).to(torch.uint8)
+    slots = torch.zeros(n_blocks * slot_bytes, dtype=torch.uint8)
+    metas, src = [], 0
+    for b in range(n_blocks):
+        blk = codes[b * k_block : (b + 1) * k_block]
+        size = sum(COMPRESSED_TILE_BYTES[int(c)] for c in blk.flat)
+        slots[b * slot_bytes : b * slot_bytes + size] = data[src : src + size]
+        src += size
+        metas.append(gen_metadata_for_core(blk.flatten(), k_block, out_w))
+    meta_words = max(len(mw) for mw in metas) + 1
+    words = [v for mw in metas for v in mw + [0] * (meta_words - len(mw))]
+
+    def l1_bytes(t):
+        return ttnn.from_torch(
+            t.reshape(1, -1),
+            dtype=ttnn.uint8,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(core_grid, [1, t.numel()], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+        )
+
+    w_dev = l1_bytes(slots)
+    meta = l1_bytes(torch.tensor(words, dtype=torch.uint32).view(torch.uint8))
+
+    in_cb, w_cb, out_cb = 0, 1, 16
+    w_pages = n_blocks * k_block * out_w
+    args = [
+        ("in_cb", in_cb),
+        ("w_cb", w_cb),
+        ("out_cb", out_cb),
+        ("in_tiles", n_blocks * row_tiles * k_block),
+        ("w_tiles", w_pages),
+        ("k_block", k_block),
+        ("n_blocks", n_blocks),
+        ("out_w", out_w),
+        ("row_tiles", row_tiles),
+        ("meta_addr", meta.buffer_address()),
+        ("meta_words", meta_words),
+        ("kmajor", int(kmajor)),
+        ("per_row", int(per_row)),
+    ]
+
+    def kernel(name, config):
+        return ttnn.KernelDescriptor(
+            kernel_source=f"{KERNELS}/{name}",
+            core_ranges=core_grid,
+            named_compile_time_args=args,
+            runtime_args=[],
+            config=config,
+        )
+
+    w_desc = ttnn.cb_descriptor_from_sharded_tensor(w_cb, w_dev)
+    w_desc.format_descriptors = [
+        ttnn.CBFormatDescriptor(
+            buffer_index=w_cb,
+            data_format=ttnn.bfloat4_b,
+            page_size=BFP4_TILE_BYTES,
+            tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
+        )
+    ]
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            kernel("sharded_reader.cpp", ttnn.ReaderConfigDescriptor()),
+            kernel(
+                "compressed_mm_ring_compute.cpp",
+                ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=fp32),
+            ),
+        ],
+        semaphores=[],
+        cbs=[
+            ttnn.cb_descriptor_from_sharded_tensor(in_cb, x_dev),
+            ttnn.cb_descriptor_from_sharded_tensor(out_cb, out),
+            w_desc,
+        ],
+    )
+    return ttnn.generic_op([x_dev, w_dev, meta, out], program)
+
+
+# The flat expert's two addressing patterns: gate/up (K blocks of 8, x K-block-major) and down (GLM-5.3: K blocks of
+# 2 x 6 columns, h k-major, one call a row tile). Ring slots are bfp4-sized, so the weights have no bfp8 tile.
+@pytest.mark.parametrize("x_dtype", list(X_DTYPES))
+@pytest.mark.parametrize("formats", ["bfp4", "glm"])
+@pytest.mark.parametrize(
+    "mode,M,K,N,k_block",
+    [
+        ("gate_up", 128, 2048, 64, 8),
+        ("gate_up", 32, 6144, 64, 8),
+        ("down_rows", 128, 2048, 64, 2),
+        ("down_rows", 64, 1024, 128, 4),
+        ("down_one_call", 64, 2048, 96, 2),
+        ("down_rows", 32, 2048, 192, 2),
+    ],
+)
+def test_compressed_mm_ring(device, mode, M, K, N, k_block, formats, x_dtype):
+    """Indexed ring slots (+ k-major activations) through the stride / tile-index API, fp32 DEST as the flat expert
+    uses, against x @ W."""
+    torch.manual_seed(0)
+    torch_x = torch.randn((M, K), dtype=torch.bfloat16)
+    w = _compressed_weights(device, torch.randn((K, N)) / K**0.5, formats)
+    x = _single_core_l1(device, (M, K), X_DTYPES[x_dtype], torch_x)
+    expected = ttnn.to_torch(x).float() @ w.to_torch().float()
+    fp32 = (M // 32) * (N // 32) <= 4
+    out = mm_32x32_ring(
+        x,
+        w,
+        _single_core_l1(device, (M, N), ttnn.bfloat16),
+        k_block,
+        kmajor=mode != "gate_up",
+        per_row=mode == "down_rows",
+        fp32=fp32,
+    )
+    out = ttnn.to_torch(out).float()
+    _, pcc = comp_pcc(expected, out, 0.99)
+    logger.info(f"ring {mode} M={M} K={K} N={N} k_block={k_block} {formats} {x_dtype} fp32={fp32}: pcc {pcc}")
+    assert pcc >= 0.999, pcc
+
+
 # The 32x32 weight variants: plain bfp4 through the standard matmul (the flat expert's path today, the baseline);
 # compressed_custom_mm with every tile bfp4 (the compressed LLK, no format mixing); compressed with the glm format map.
 WEIGHTS_32x32 = ["plain_bfp4", "compressed_bfp4", "compressed_glm"]

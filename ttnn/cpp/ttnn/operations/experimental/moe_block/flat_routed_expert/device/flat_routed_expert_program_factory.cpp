@@ -44,6 +44,9 @@ constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFR
 // the gate/up cores' grant counter: the receiver counts the landing slots it frees, the weight reads
 // (gate_up_weight_read.hpp) fill granted slots only (id 1 is otherwise unused on them)
 constexpr uint32_t GRANT = 1;
+// compressed weights: a core's table is in its arena (compressed_tables.hpp; set by its weight reader, waited on by
+// the schedule's publisher; id 11 is otherwise unused)
+constexpr uint32_t TABLE = 11;
 constexpr const char* KDIR = "ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/";
 
 // A runtime-arg list whose buffer-address words are recorded for the cache-hit patch.
@@ -285,6 +288,38 @@ FlatProgramHandles add_flat_routed_expert_program(
         options[name] = value;
     }
     options["down_weights_per_load"] = dn_reg ? 1 : 0;
+    // compressed weights (kernels/compressed_tables.hpp): each core's weight reader loads its table from weight_tables
+    // into the arena (weight_table_offset) and reads its blocks by it; compressed_custom_mm in place of the matmuls
+    const bool cw = cfg.layout.compressed_weights;
+    TT_FATAL(cw == p.compressed_weights, "flat_routed_expert: the plan was made for other weights");
+    options["compressed_weights"] = cw ? 1 : 0;
+    options["weight_table_offset"] = p.weight_table_offset;
+    options["weight_table_sem"] = TABLE;
+    options["weight_table_bytes"] = p.weight_table_bytes;
+    if (cw) {
+        TT_FATAL(t.weight_tables.has_value(), "flat_routed_expert: compressed weights need their weight_tables");
+        TT_FATAL(
+            t.weight_tables->buffer()->aligned_size_per_bank() >= p.weight_table_bank_bytes,
+            "flat_routed_expert: weight_tables holds {} B a bank, the plan's tables {} B",
+            t.weight_tables->buffer()->aligned_size_per_bank(),
+            p.weight_table_bank_bytes);
+        TT_FATAL(!cfg.weights_bf8, "flat_routed_expert: compressed weights take the bfp4 weight ring slots");
+        TT_FATAL(cfg.math_fidelity == 0, "flat_routed_expert: compressed weights are LoFi only");
+        TT_FATAL(
+            p.units_per_core == 0 && !p.half_width_gate_up,
+            "flat_routed_expert: compressed weights need whole gate / up tile pairs (no 16-column units)");
+        TT_FATAL(p.gate_up_block_pieces == 1, "flat_routed_expert: compressed gate/up blocks are read whole");
+        const uint32_t dst_tiles = (cfg.down_fp32 ? 16u : 8u) / (cfg.down_fp32 ? 2u : 1u);
+        for (uint32_t d = 0; d < ND; ++d) {
+            const uint32_t pw = p.down_columns_per_core[d];
+            TT_FATAL(
+                pw <= dst_tiles && FlatRoutedExpertPlan::down_k_block_tiles(pw, It) % 2 == 0,
+                "flat_routed_expert: compressed down weights need <= {} columns a core and an even K block ({} "
+                "columns)",
+                dst_tiles,
+                pw);
+        }
+    }
     options["schedule_scratch_bytes"] = dyn_half;
     options["schedule_page_bytes"] = meta_bytes;
     options["local_experts"] = E;
@@ -628,11 +663,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                 // first block (block j of its slot's region, which is the whole of bank r's), chunk bytes, landing ring
                 // (the arena's start)
                 Args gw;
-                gw.a(FlatAddr::GateUp)
-                    .lit(r)
-                    .lit(j * p.weight_block_tiles * w_tile)
-                    .lit(p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile)
-                    .a(FlatAddr::Arena, 0);
+                gw.a(FlatAddr::GateUp).lit(r);
+                if (cw) {
+                    // (this core's table in weight_tables, in bank r: block offsets, sizes and formats)
+                    gw.a(FlatAddr::WeightTables, p.gate_up_table_offset[ci]);
+                } else {
+                    gw.lit(j * p.weight_block_tiles * w_tile);
+                }
+                gw.lit(p.column_groups_per_weight_slot * p.weight_block_tiles * w_tile).a(FlatAddr::Arena, 0);
                 add_rt(kr, gc, a);
                 // x ring, predecessor (+ its free word's sem), successor, relay + this core's word there
                 Args f;
@@ -644,7 +682,9 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .a(FlatAddr::Words, 0);
                 f.cat(gw);
                 add_rt(k_x_forwarder, gc, f);
-                set_runtime_args(program.kernels[kc], gc, std::vector<uint32_t>{(cg_ * p.units_per_core) & 1u});
+                Args c;
+                c.lit((cg_ * p.units_per_core) & 1u).a(FlatAddr::Arena, p.weight_table_offset);
+                add_rt(kc, gc, c);
             }
         }
     }
@@ -721,15 +761,21 @@ FlatProgramHandles add_flat_routed_expert_program(
                 .cat(dyn);
             add_rt(kr, dc, a);
             Args w;
-            w.a(FlatAddr::Down)
-                .lit(p.down_bank_pattern[d])
-                .lit(p.down_weight_region_base[d] * p.down_weight_region_bytes)
-                .cat(dyn);
+            w.a(FlatAddr::Down).lit(p.down_bank_pattern[d]);
+            if (cw) {
+                // (this core's table in weight_tables, in its pattern's first bank, and where it goes in the arena)
+                w.a(FlatAddr::WeightTables, p.down_table_offset[d]).a(FlatAddr::Arena, p.weight_table_offset);
+            } else {
+                w.lit(p.down_weight_region_base[d] * p.down_weight_region_bytes);
+            }
+            w.cat(dyn);
             if (y_nc) {
                 w.a(FlatAddr::Y).lit(p.down_first_columns[d]);
             }
             add_rt(kw, dc, y_nc ? add_writer_rt(kw, dc, w, w_widx) : w);
-            set_runtime_args(program.kernels[kc], dc, std::vector<uint32_t>{0});
+            Args c;
+            c.lit(0).a(FlatAddr::Arena, p.weight_table_offset);
+            add_rt(kc, dc, c);
         }
     }
 
@@ -846,6 +892,7 @@ std::array<uint32_t, static_cast<size_t>(FlatAddr::Count)> flat_source_addresses
     addr[size_t(FlatAddr::Arena)] = t.arena.buffer()->address();
     addr[size_t(FlatAddr::Words)] = t.words.buffer()->address();
     addr[size_t(FlatAddr::TokenIndex)] = t.token_index ? t.token_index->buffer()->address() : 0;
+    addr[size_t(FlatAddr::WeightTables)] = t.weight_tables ? t.weight_tables->buffer()->address() : 0;
     return addr;
 }
 

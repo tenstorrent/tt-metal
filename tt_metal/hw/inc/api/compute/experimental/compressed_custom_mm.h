@@ -144,6 +144,9 @@ ALWI void compressed_custom_mm_block_init_short(
  * | kt_dim            | The inner dimension in tiles                                             | uint32_t           | Must be an even number from 2 to 256 (inclusive)        | True                    |
  * | ct_dim            | The width of the output matrix in tiles                                  | uint32_t           | 1 to 64                                                 | False (default 1)       |
  * | rt_dim            | The in0 tile-rows; output tile (r, c) goes to DST dst_index + r * ct_dim + c | uint32_t       | 1 or more                                               | False (default 1)       |
+ * | in0_tile_index    | The first in0 tile, in in0 CB pages past its read pointer                | uint32_t           | Within the in0 CB's waited pages                        | False (default 0)       |
+ * | in1_tile_index    | Where the weight stream starts, in in1 CB pages past its read pointer    | uint32_t           | Within the in1 CB's waited pages                        | False (default 0)       |
+ * | in0_k_stride      | full_in0 only. 1: in0 is row-major [rt_dim][kt_dim]; N: k-major [kt_dim][N] | uint32_t        | 1, or N >= rt_dim                                       | False (default 1)       |
  */
 // clang-format on
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool full_in0 = false>
@@ -154,8 +157,20 @@ ALWI void compressed_custom_mm_block(
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
-    UNPACK((llk_unpack_AB_compressed_custom_mm(in0_cb_id, in1_cb_id, base_address_meta, kt_dim, ct_dim, rt_dim)));
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t in0_tile_index = 0,
+    const std::uint32_t in1_tile_index = 0,
+    const std::uint32_t in0_k_stride = 1) {
+    UNPACK((llk_unpack_AB_compressed_custom_mm(
+        in0_cb_id,
+        in1_cb_id,
+        base_address_meta,
+        kt_dim,
+        ct_dim,
+        rt_dim,
+        in0_tile_index,
+        in1_tile_index,
+        in0_k_stride)));
     MATH((llk_math_compressed_custom_mm<layout, full_in0>(
         in0_cb_id, in1_cb_id, base_address_meta, dst_index, kt_dim, ct_dim, rt_dim)));
 }

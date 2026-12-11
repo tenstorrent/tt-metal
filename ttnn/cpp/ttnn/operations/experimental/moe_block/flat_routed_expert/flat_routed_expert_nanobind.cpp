@@ -78,6 +78,14 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["down_weight_regions_per_bank"] = p.down_weight_regions_per_bank;
     d["down_h_buffers"] = p.down_h_buffers;
     d["gate_up_block_pieces"] = p.gate_up_block_pieces;
+    // compressed weights: each core's table (kernels/compressed_tables.hpp) - its bytes, its arena offset, and where it
+    // is in the weight_tables tensor (a gate/up core's in its weight slot's bank, a down core's in its pattern's first
+    // bank; byte offsets in the bank)
+    d["compressed_weights"] = p.compressed_weights;
+    d["weight_table_bytes"] = p.weight_table_bytes;
+    d["weight_table_bank_bytes"] = p.weight_table_bank_bytes;
+    d["gate_up_table_offsets"] = p.gate_up_table_offset;
+    d["down_table_offsets"] = p.down_table_offset;
     d["down_chains"] = p.down_chains;
     d["arena_bytes"] = p.arena_tiles * kArenaUnitBytes;
     d["static_l1_bytes"] = p.static_l1_bytes;
@@ -102,19 +110,28 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
+            compressed_weights (bool): compressed routed experts - every weight tile bfp4, bfp2 or zero, packed
+                tightly in DRAM (compressed_flat_weights.py), multiplied with compressed_custom_mm; the op then takes
+                weight_tables. The plan keeps each core's table in its arena (``as_dict()``: weight_table_*).
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
-                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
+            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16, bool compressed_weights) {
+                new (self) FlatLayoutOptions{
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .compressed_weights = compressed_weights};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false)
+            nb::arg("h_bf16") = false,
+            nb::arg("compressed_weights") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
+        .def_rw("compressed_weights", &FlatLayoutOptions::compressed_weights)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
@@ -211,6 +228,10 @@ void bind_flat_routed_expert(nb::module_& mod) {
             layout (FlatLayoutOptions): the layout / program choices; must match the plan the weights were laid out
                 with.
             output (ttnn.Tensor, optional): a preallocated y.
+            weight_tables (ttnn.Tensor, optional): compressed weights (layout.compressed_weights) - the cores' tables
+                of their blocks (offsets, sizes, per-tile formats; kernels/compressed_tables.hpp), a uint8 DRAM tensor
+                sharded over the banks as the plan places them, with uint8 gate_up_weights / down_weights holding the
+                tightly packed compressed tiles (compressed_flat_weights.py). LoFi only.
 
         Returns:
             ttnn.Tensor: y [rows, H] bfp8 TILE (bf16 ROW_MAJOR with y_row_major), written at the active experts'
@@ -235,7 +256,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("down_fp32") = false,
         nb::arg("math_fidelity") = 0,
         nb::arg("layout") = FlatLayoutOptions{},
-        nb::arg("output") = nb::none());
+        nb::arg("output") = nb::none(),
+        nb::arg("weight_tables") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

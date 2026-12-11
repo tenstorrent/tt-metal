@@ -39,13 +39,16 @@ class MoEBlockWeights:
     head: ttnn.experimental.moe_block.prepare_moe_head_weights (shared expert + router).
     expert_ids, gate_up, down: the flat routed experts laid out for the combine's flat plan
         (flat_routed_expert_weights.FlatRoutedExpert's gidx / w_gu / w_d).
-    w_up: a latent model's prepare_moe_tail_weights (None without a latent)."""
+    w_up: a latent model's prepare_moe_tail_weights (None without a latent).
+    weight_tables: compressed routed experts (the block's layout with compressed_weights): gate_up / down are then
+        packed bfp4 / bfp2 / zero tiles and this their tables (compressed_flat_weights.py); None: bfp4 weights."""
 
     head: object
     expert_ids: ttnn.Tensor
     gate_up: ttnn.Tensor
     down: ttnn.Tensor
     w_up: Optional[ttnn.Tensor] = None
+    weight_tables: Optional[ttnn.Tensor] = None
 
 
 class MoEBlock:
@@ -357,6 +360,7 @@ class MoEBlock:
                 weights.down,
                 self.resources,
                 arena=arena,
+                weight_tables=weights.weight_tables,
                 **self.expert_kw,
             )
         ttnn.deallocate(arena)

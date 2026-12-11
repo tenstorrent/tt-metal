@@ -51,7 +51,21 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Buffers whose addresses the flat expert's runtime args carry (re-applied on every program-cache hit).
-enum class FlatAddr : uint8_t { X, Y, Counts, Regions, Ids, GateUp, Down, Done, Arena, Words, TokenIndex, Count };
+enum class FlatAddr : uint8_t {
+    X,
+    Y,
+    Counts,
+    Regions,
+    Ids,
+    GateUp,
+    Down,
+    Done,
+    Arena,
+    Words,
+    TokenIndex,
+    WeightTables,
+    Count
+};
 
 struct FlatAddrPatch {
     tt::tt_metal::KernelHandle kernel;

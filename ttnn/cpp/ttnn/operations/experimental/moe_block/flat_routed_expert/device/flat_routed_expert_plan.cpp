@@ -124,7 +124,8 @@ uint32_t al(uint32_t b) { return (b + kArenaUnitBytes - 1) / kArenaUnitBytes * k
 
 // The chip the plan is read from: the mesh's first coordinate, on every rank. Its owner computes the answers and
 // exchanges them (reference_answers), so every rank builds the same plan whichever chips it owns.
-tt::tt_metal::distributed::MeshCoordinate flat_reference_coord(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+tt::tt_metal::distributed::MeshCoordinate flat_reference_coord(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device) {
     return tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(mesh_device.shape().dims());
 }
 
@@ -272,7 +273,8 @@ std::vector<FlatRoutedExpertPlan::FreeL1> FlatRoutedExpertPlan::free_l1(uint32_t
     // (spans start 64 B aligned: the combine's pool args give a span's start in 64 B units, combine_program.cpp)
     constexpr uint32_t kSpanAlignBytes = 64;
     auto a64 = [](uint32_t x) { return (x + kSpanAlignBytes - 1) & ~(kSpanAlignBytes - 1); };
-    const uint32_t tail = a64(dynamic_counts_offset + dynamic_counts_bytes);
+    const uint32_t tail = compressed_weights ? a64(weight_table_offset + weight_table_bytes)
+                                             : a64(dynamic_counts_offset + dynamic_counts_bytes);
     std::vector<FreeL1> out;
     auto add = [&](std::vector<Core> cores, const std::vector<std::pair<uint32_t, uint32_t>>& spans) {
         std::vector<std::pair<uint32_t, uint32_t>> ok;
@@ -383,8 +385,8 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t banks = p.dram_banks;
         const auto words = reference_answers(
             mesh_device, 2 * banks, [&mesh_device, banks](const tt::tt_metal::distributed::MeshCoordinate& coord) {
-                const auto by_bank = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(
-                    tt::tt_metal::NOC::NOC_0, coord);
+                const auto by_bank =
+                    mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::NOC_0, coord);
                 ttnn::operations::ccl::common::RecordWriter writer(2 * banks);
                 // (in bank id order: an unordered map)
                 for (uint32_t b = 0; b < banks; ++b) {
@@ -506,7 +508,11 @@ FlatRoutedExpertPlan make_plan(
     // GLM-5.3 532.0 / 569.1 / 596.3, GLM-5.3-Flash 407.4 / 435.6 / -)
     const uint32_t block_bytes = kKBlk * p.gate_up_weight_tiles_per_row * p.weight_tile_bytes;
     p.gate_up_block_pieces = 1;
+    p.compressed_weights = cfg.layout.compressed_weights;
     for (uint32_t k : kGateUpReadPieceSplits) {
+        if (p.compressed_weights) {
+            break;  // (a compressed block is read whole: its bytes vary)
+        }
         if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
             p.gate_up_block_pieces = k;
             break;
@@ -889,7 +895,25 @@ FlatRoutedExpertPlan make_plan(
     // budget counts them)
     p.schedule_page_offset = al(std::max({gu_bytes, dn_bytes, relay_bytes}));
     p.dynamic_counts_offset = p.schedule_page_offset + al(p.schedule_page_bytes);
-    p.arena_tiles = (p.dynamic_counts_offset + al(p.dynamic_counts_bytes) + kArenaUnitBytes - 1) / kArenaUnitBytes;
+    uint32_t arena_end = p.dynamic_counts_offset + al(p.dynamic_counts_bytes);
+    if (p.compressed_weights) {
+        // each core's table past the dynamic counts (compressed_tables.hpp: offsets and bytes a block, then its
+        // formats): the largest of the gate/up cores' and the down cores'
+        auto table_bytes = [](uint32_t blocks, uint32_t block_tiles) {
+            return (2 * blocks + blocks * (block_tiles / 10 + 1)) * uint32_t(sizeof(uint32_t));
+        };
+        uint32_t tb = table_bytes(p.experts_per_chip * p.gate_up_k_blocks, p.weight_block_tiles);
+        for (uint32_t d = 0; d < ND; ++d) {
+            const uint32_t kd =
+                FlatRoutedExpertPlan::down_k_block_tiles(p.down_columns_per_core[d], p.intermediate_tiles);
+            tb = std::max(
+                tb, table_bytes(p.experts_per_chip * (p.intermediate_tiles / kd), kd * p.down_columns_per_core[d]));
+        }
+        p.weight_table_bytes = (tb + 63) & ~63u;  // (DRAM-aligned: a table is one read)
+        p.weight_table_offset = arena_end;
+        arena_end += al(p.weight_table_bytes);
+    }
+    p.arena_tiles = (arena_end + kArenaUnitBytes - 1) / kArenaUnitBytes;
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;
@@ -993,6 +1017,26 @@ FlatRoutedExpertPlan make_plan(
                 std::max(p.down_weight_regions_per_bank, *std::max_element(fill.begin(), fill.end()));
         }
         p.down_weight_region_bytes = region_tiles * p.weight_tile_bytes;
+    }
+    if (p.compressed_weights) {  // (the tables in the weight_tables tensor: weight_table_offset's comment)
+        std::vector<uint32_t> fill(p.dram_banks, 0);
+        auto place = [&](uint32_t bank) {
+            TT_FATAL(bank < p.dram_banks, "flat_routed_expert: table bank {}", bank);
+            const uint32_t at = fill[bank];
+            fill[bank] += p.weight_table_bytes;
+            return at;
+        };
+        p.gate_up_table_offset.assign(p.gate_up_cores.size(), 0);
+        for (uint32_t r = 0; r < p.gate_up_weight_slots; ++r) {
+            for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
+                p.gate_up_table_offset[p.gate_up_core_index(r, j)] = place(r);
+            }
+        }
+        p.down_table_offset.assign(ND, 0);
+        for (uint32_t d = 0; d < ND; ++d) {
+            p.down_table_offset[d] = place(p.down_bank_pattern[d] & ((1u << kBankPatternEntryBits) - 1));
+        }
+        p.weight_table_bank_bytes = *std::max_element(fill.begin(), fill.end());
     }
     p.coordinator_cores.push_back(p.down_cores[0]);
 

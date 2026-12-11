@@ -25,7 +25,9 @@ namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 // table / plan: the MoE head's planner outputs; global_expert_ids / gate_up_weights / down_weights: the layer's flat
 // expert (prepared for the plan of this config). Returns y_own [1, 1, S, Hr] bf16 row-major (persistent: the
 // resources' "routed_experts_combine/out"). arena: the block's shared L1 arena (routed_experts_combine_arena_spec; the
-// MoE head ran in it first), else the op allocates one for the call.
+// MoE head ran in it first), else the op allocates one for the call. weight_tables: compressed routed experts, with
+// layout.compressed_weights (flat_routed_expert's: gate_up_weights / down_weights are then uint8 DRAM tensors of packed
+// bfp4 / bfp2 / zero tiles, models/demos/deepseek_v3_d_p/tt/moe_block/compressed_flat_weights.py); none: bfp4 / bfp8.
 ttnn::Tensor routed_experts_combine(
     const ttnn::Tensor& dispatched,
     const ttnn::Tensor& counts,
@@ -40,7 +42,8 @@ ttnn::Tensor routed_experts_combine(
     uint32_t max_tokens_per_expert,
     const std::optional<ttnn::Tensor>& arena = std::nullopt,
     const flat_routed_expert::FlatLayoutOptions& layout = {},
-    const CombineConfig& combine = {});
+    const CombineConfig& combine = {},
+    const std::optional<ttnn::Tensor>& weight_tables = std::nullopt);
 
 // The combine's L1 plan at a dispatch row group: the flat expert's config fitted into the combine's arena (the
 // largest free L1 block less what stays below it, or combine.arena_bytes), the static CBs below the arena and the

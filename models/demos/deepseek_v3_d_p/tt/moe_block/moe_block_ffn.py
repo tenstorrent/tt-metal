@@ -30,7 +30,7 @@ import itertools
 import os
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -38,6 +38,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.moe_block import compressed_flat_weights as cfw
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
     flat_face_map,
     flat_weights_module,
@@ -96,11 +97,36 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    compressed_experts: the routed experts' weights compressed - each tile bfp4, bfp2 or zero, multiplied with
+        compressed_custom_mm (compressed_flat_weights.py) - by this format map: a BitSculpt BSPM archive directory
+        (layer_{i}/precision_map_*.bspm[.gz], e.g. tt-blaze-artifacts/zai-glm-5-3/latest/target_3_75_32x32), "bfp4"
+        (every tile bfp4: the bfp4 weights through the compressed path) or "random" (GLM-5.3's archive shares at
+        random, for models without an archive); None: the bfp4 weights (production's). Default: $MOE_BLOCK_COMPRESSED.
+    """
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    compressed_experts: Optional[str] = field(default_factory=lambda: compressed_experts_env())
+
+
+MOE_BLOCK_COMPRESSED_ENV = "MOE_BLOCK_COMPRESSED"
+# GLM-5.3's BSPM archive (target_3_75_32x32): bfp4 / bfp2 / zero tile shares, for compressed_experts="random"
+GLM53_BSPM_SHARES = (0.695, 0.249, 0.056)
+
+
+def random_expert_codes(layer: int, expert: int, name: str, kt: int, nt: int) -> "np.ndarray":
+    """compressed_experts="random": checkpoint expert `expert`'s matrix `name` ("wg" / "wu" / "wd") in layer `layer`
+    gets GLM53_BSPM_SHARES at random - a function of these alone (a test rebuilds the weights the device holds)."""
+    seed = (layer * 100003 + expert) * 3 + ("wg", "wu", "wd").index(name)
+    return cfw.random_codes(GLM53_BSPM_SHARES, seed=seed)(name, expert, kt, nt)
+
+
+def compressed_experts_env() -> Optional[str]:
+    """$MOE_BLOCK_COMPRESSED: MoEBlockFfnOptions.compressed_experts' default (unset, empty or 0: the bfp4 weights)."""
+    v = os.environ.get(MOE_BLOCK_COMPRESSED_ENV, "").strip()
+    return None if v in ("", "0", "off", "none") else v
 
 
 @dataclass
@@ -245,7 +271,8 @@ class TtMoEBlockFfn:
         # (this layer's weights in the ops' layouts, made at the first call that needs them: each part kept by what its
         # layout depends on - _packing - so a block with another plan gets weights laid out for it)
         self._heads: dict = {}  # head packing key -> MoEHeadWeights
-        self._routed_w: dict = {}  # routed packing key -> (gidx, w_gu, w_d)
+        self._routed_w: dict = {}  # routed packing key -> (gidx, w_gu, w_d, weight tables or None)
+        self._bspm = None  # (compressed experts by a BSPM archive: this layer's map, loaded once)
         self._w_up = None  # (a latent model's tail W': its layout does not depend on the chunk)
         self._prepared: dict = {}  # (head key, routed key) -> MoEBlockWeights
         self._block_uses: set = set()  # (block key, its token): the cached blocks this layer uses (_BLOCK_USERS)
@@ -281,7 +308,7 @@ class TtMoEBlockFfn:
                 max_tokens_per_expert=max(chunk, 256),
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
-                layout=moe_block_utils.FlatLayoutOptions(),
+                layout=moe_block_utils.FlatLayoutOptions(compressed_weights=opts.compressed_experts is not None),
                 combine=_combine_config(opts),
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
@@ -309,7 +336,13 @@ class TtMoEBlockFfn:
     # The flat plan's fields the routed experts' layout is made from (flat_weight_regions / flat_weight_shapes): the
     # weights module's FLAT_PACKING_FIELDS (the gate/up weight slots and their column groups, the down cores' columns,
     # DRAM bank patterns and region bases, the banks).
-    _ROUTED_PACKING = flat_weights_module().FLAT_PACKING_FIELDS
+    _ROUTED_PACKING = flat_weights_module().FLAT_PACKING_FIELDS + (
+        # (compressed weights: the cores' tables, where the plan puts them)
+        "compressed_weights",
+        "weight_table_bytes",
+        "gate_up_table_offsets",
+        "down_table_offsets",
+    )
 
     @classmethod
     def _routed_key(cls, flat: dict) -> tuple:
@@ -355,10 +388,28 @@ class TtMoEBlockFfn:
         )
         return head, self._routed_key(self._routed_layout(block))
 
+    def _gidx(self):
+        """The flat expert's expert id table: the block's chip n holds experts n epc .. (in device order)."""
+        R, C = tuple(self.mesh.shape)
+        N, E = R * C, self.dims.num_experts
+        gids = torch.arange(E, dtype=torch.int32).reshape(N, 1, E // N)
+        gids = gids[to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)]  # (in device order)
+        return ttnn.from_torch(
+            gids,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+
     def _routed(self, block, sources=None):
-        """This layer's flat expert tensors (gidx, w_gu, w_d), laid out on the device from TtMoe's bfp4 cache - or from
-        sources(experts): the same plain sources (s = le * 3 + gate / up / down, [1, 1, in, out] bfp4 a chip, DRAM) made
-        some other way (_host_sources)."""
+        """This layer's flat expert tensors (gidx, w_gu, w_d, weight tables or None), laid out on the device from
+        TtMoe's bfp4 cache - or from sources(experts): the same plain sources (s = le * 3 + gate / up / down,
+        [1, 1, in, out] bfp4 a chip, DRAM) made some other way (_host_sources). Compressed experts
+        (options.compressed_experts): _routed_compressed."""
+        if self.options.compressed_experts is not None:
+            return self._routed_compressed(block, sources)
         fw = flat_weights_module()
         R, C = tuple(self.mesh.shape)
         N, E = R * C, self.dims.num_experts
@@ -415,21 +466,82 @@ class TtMoEBlockFfn:
                 ttnn.deallocate(t)
             n_srcs += len(srcs)
             t_load, t_gather = t_load + t2 - t1, t_gather + time.time() - t2
-        gids = torch.arange(E, dtype=torch.int32).reshape(N, 1, epc)  # (the block's chip n holds n epc ..)
-        gids = gids[to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)]  # (in device order)
-        gidx = ttnn.from_torch(
-            gids,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-        )
+        gidx = self._gidx()
         logger.info(
             f"MoE block layer {self.layer_idx}: {n_srcs} tensorbins to DRAM {t_load:.0f} s, gather {t_gather:.1f} s "
             f"in {len(batches)} batches ({cache})"
         )
-        return gidx, dst["w_gu"], dst["w_d"]
+        return gidx, dst["w_gu"], dst["w_d"], None
+
+    def _compressed_codes_fn(self, n: int):
+        """The format map of the experts the block's chip n holds (options.compressed_experts): codes_fn(name, le, kt,
+        nt) of its local expert le - checkpoint expert perm[n epc + le] (block_order_perm; with host weights the state
+        dict's n epc + le)."""
+        spec = self.options.compressed_experts
+        E = self.dims.num_experts
+        R, C = tuple(self.mesh.shape)
+        epc = E // (R * C)
+        if spec == "bfp4":
+            return cfw.uniform_codes(cfw.CODE_BFP4)
+        perm = None if self.host_sd is not None else block_order_perm(self.mesh, epc, self.options.sp_axis)
+        expert_of = (lambda le: n * epc + le) if perm is None else (lambda le: int(perm[n * epc + le]))
+        if spec == "random":
+            return lambda name, le, kt, nt: random_expert_codes(self.layer_idx, expert_of(le), name, kt, nt)
+        if self._bspm is None:
+            self._bspm = cfw.load_bspm(cfw.bspm_layer_file(spec, self.layer_idx))
+            assert self._bspm["n_experts"] == E, f"{self._bspm['path']}: {self._bspm['n_experts']} experts, model {E}"
+            logger.info(
+                f"MoE block layer {self.layer_idx}: compressed experts by {self._bspm['path']} "
+                f"({self._bspm['budget']} bits an element)"
+            )
+        return cfw.bspm_codes(self._bspm, expert_of)
+
+    def _routed_compressed(self, block, sources=None):
+        """_routed with compressed experts: each chip's experts compressed by the format map (_compressed_codes_fn)
+        from the same sources as the bfp4 path's (TtMoe's bfp4 cache, or the host state dict) and packed for the
+        block's plan (compressed_flat_weights.py): (gidx, w_gu, w_d, weight tables). A local expert at a time: its three
+        projections of every chip on the host at once."""
+        R, C = tuple(self.mesh.shape)
+        N, E = R * C, self.dims.num_experts
+        epc = E // N
+        lay = self._routed_layout(block)
+        chips = to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)  # (device d: the block's chip)
+        codes = [self._compressed_codes_fn(chips[d]) for d in range(N)]
+        t0 = time.time()
+        if self.host_sd is None:
+            cache = self.cache
+            if cache is None:
+                cache = self.adapter.moe_block_routed_cache(tuple(self.mesh.shape), self.options.sp_axis)
+        mats = [[None] * epc for _ in range(N)]
+        for le in range(epc):
+            per_proj = []
+            for p, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
+                if self.host_sd is not None:
+                    rw = self.host_sd["routed_expert_weights"]
+                    per_proj.append([rw[chips[d] * epc + le][proj].T for d in range(N)])
+                else:
+                    t = device_sources(self.mesh, self.layer_idx, epc, cache, experts=[le])[p]
+                    per_proj.append(
+                        [ttnn.to_torch(dt).reshape(dt.shape[-2], dt.shape[-1]) for dt in ttnn.get_device_tensors(t)]
+                    )
+                    ttnn.deallocate(t)
+            for d in range(N):
+                mats[d][le] = tuple(
+                    cfw.compress_matrix(w, codes[d](name, le, w.shape[0] // 32, w.shape[1] // 32))
+                    for name, w in zip(("wg", "wu", "wd"), (per_proj[0][d], per_proj[1][d], per_proj[2][d]))
+                )
+            del per_proj
+        t1 = time.time()
+        packed = [cfw.assemble_compressed_flat_weights(mats[d], lay) for d in range(N)]
+        del mats
+        w_gu, w_d, tables = cfw.upload_compressed_flat_weights(packed, self.mesh)
+        got, bfp4 = map(sum, zip(*(cfw.compressed_bytes(p) for p in packed)))
+        logger.info(
+            f"MoE block layer {self.layer_idx}: compressed experts ({self.options.compressed_experts}) - "
+            f"{got / bfp4:.3f} of the bfp4 bytes, tiles {packed[0].tile_counts} (chip 0); compressed in "
+            f"{t1 - t0:.0f} s, packed and uploaded in {time.time() - t1:.0f} s"
+        )
+        return self._gidx(), w_gu, w_d, tables
 
     def _host_sources(self, experts):
         """The state dict's routed experts as flat_gather's plain sources (device_sources' layout): per local expert le
@@ -544,8 +656,8 @@ class TtMoEBlockFfn:
                 )
             del w
         self._heads[head_key], self._w_up = head, w_up
-        gidx, w_gu, w_d = routed
-        weights = MoEBlockWeights(head=head, expert_ids=gidx, gate_up=w_gu, down=w_d, w_up=w_up)
+        gidx, w_gu, w_d, tables = routed
+        weights = MoEBlockWeights(head=head, expert_ids=gidx, gate_up=w_gu, down=w_d, w_up=w_up, weight_tables=tables)
         self._prepared[(head_key, routed_key)] = weights
         self._by_block[id(block)] = (block, weights)
         logger.info(

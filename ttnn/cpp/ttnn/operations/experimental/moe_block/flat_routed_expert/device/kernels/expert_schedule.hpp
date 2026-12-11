@@ -391,8 +391,8 @@ inline void publish_schedule(const ExpertSchedule& schedule, uint32_t page_cb) {
     for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
         const uint32_t load = schedule.load[entry];
         page[schedule_page::kSubBlocks + entry] = schedule.sub_blocks[entry];
-        page[schedule_page::kLoadWord + entry] =
-            schedule_page::load_word(load, schedule.load_region[load], schedule.last_use[entry] != 0);
+        page[schedule_page::kLoadWord + entry] = schedule_page::load_word(
+            load, schedule.load_region[load], schedule.last_use[entry] != 0, schedule.expert[entry]);
         page[schedule_page::kLastRowTiles + entry] = last_sub_block_row_tiles(schedule, entry);
     }
     cb_push_back(page_cb, 1);

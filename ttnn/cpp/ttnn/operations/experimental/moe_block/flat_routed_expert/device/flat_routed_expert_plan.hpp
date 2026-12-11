@@ -131,6 +131,16 @@ struct FlatRoutedExpertPlan {
     uint32_t super_block_offset = 0, relay_landing_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
+    // compressed weights (FlatLayoutOptions::compressed_weights): each gate/up and down core's table
+    // (kernels/compressed_tables.hpp) in its arena at weight_table_offset (one offset on every arena core, past the
+    // dynamic counts), weight_table_bytes long (the largest core's, 64 B aligned), loaded from the weight_tables
+    // tensor at the start of a call. In that tensor (a shard a DRAM bank) a gate/up core's table is in its weight
+    // slot's bank (gate_up_cores order), a down core's in the first bank of its pattern, each bank's tables back to
+    // back in the order gate/up cores then down cores: gate_up_table_offset[ci] / down_table_offset[d] are the byte
+    // offsets in the bank, weight_table_bank_bytes the largest bank's bytes.
+    bool compressed_weights = false;
+    uint32_t weight_table_offset = 0, weight_table_bytes = 0, weight_table_bank_bytes = 0;
+    std::vector<uint32_t> gate_up_table_offset, down_table_offset;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
     uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;
     // a weight slot's gate/up region (bytes per core region)

@@ -15,11 +15,12 @@
 //
 // A load word:
 //
-//   bits  | 31 ...... 17 | 16       | 15 ........ 8 | 7 ......... 0 |
-//   field |      0       | last use | ring region   | load          |
+//   bits  | 31 ...... 24 | 23 .. 17 | 16       | 15 ........ 8 | 7 ......... 0 |
+//   field | expert       |    0     | last use | ring region   | load          |
 //
 // load: the load's place in the gate/up weight stream; ring region: where in the weight ring the load sits; last use:
-// the load's weights are freed after this entry.
+// the load's weights are freed after this entry; expert: the entry's local expert (compressed weights: its blocks'
+// tables, compressed_tables.hpp).
 //
 // Example: two entries, 300 and 40 tokens, 128-row sub-blocks, each entry its own load:
 //   kEntries 2, kTotalSubBlocks 4, sub-blocks [3, 1], load words [0x10000, 0x10101], last row tiles [2, 2]
@@ -43,11 +44,12 @@ constexpr uint32_t kLoadWord = kSubBlocks + kMaxEntries;
 constexpr uint32_t kLastRowTiles = kLoadWord + kMaxEntries;
 constexpr uint32_t kWords = kLastRowTiles + kMaxEntries;  // the page holds this many words (host: schedule_page_bytes)
 
-constexpr uint32_t load_word(uint32_t load, uint32_t ring_region, bool last_use) {
-    return load | (ring_region << 8) | (static_cast<uint32_t>(last_use) << 16);
+constexpr uint32_t load_word(uint32_t load, uint32_t ring_region, bool last_use, uint32_t expert = 0) {
+    return load | (ring_region << 8) | (static_cast<uint32_t>(last_use) << 16) | (expert << 24);
 }
 constexpr uint32_t load_word_load(uint32_t word) { return word & 0xFFu; }
 constexpr uint32_t load_word_ring_region(uint32_t word) { return (word >> 8) & 0xFFu; }
 constexpr bool load_word_last_use(uint32_t word) { return ((word >> 16) & 1u) != 0; }
+constexpr uint32_t load_word_expert(uint32_t word) { return word >> 24; }
 
 }  // namespace schedule_page

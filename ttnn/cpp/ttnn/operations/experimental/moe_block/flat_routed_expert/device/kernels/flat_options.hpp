@@ -32,6 +32,14 @@ constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
+// compressed weights (compressed_tables.hpp): uint8 DRAM tensors of tightly packed bfp4 / bfp2 / zero tiles, read by
+// each core's table, multiplied with compressed_custom_mm
+constexpr bool compressed_weights = get_named_compile_time_arg_val("compressed_weights") != 0;
+// compressed weights: this core's table (its weight reader loads it at the start) at this arena offset, this long
+constexpr uint32_t weight_table_offset = get_named_compile_time_arg_val("weight_table_offset");
+constexpr uint32_t weight_table_bytes = get_named_compile_time_arg_val("weight_table_bytes");
+// compressed weights: set once this core's table is in its arena (compressed_tables.hpp, load_table / wait_table)
+constexpr uint32_t weight_table_sem = get_named_compile_time_arg_val("weight_table_sem");
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)

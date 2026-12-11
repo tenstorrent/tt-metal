@@ -148,12 +148,12 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(
     // tilize whose CFGSHIFTMASK reads SCRATCH_SEC0); wait for its contexts to retire first.
     wait_for_next_context(1);
 
-    cfg[SCRATCH_SEC0_val_ADDR32]                   = 68;
-    cfg[SCRATCH_SEC1_val_ADDR32]                   = 36;
-    cfg[SCRATCH_SEC2_val_ADDR32]                   = 20;
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_3] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b);
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_2] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b);
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_1] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b);
+    cfg[SCRATCH_SEC0_val_ADDR32]                     = 68;
+    cfg[SCRATCH_SEC1_val_ADDR32]                     = 36;
+    cfg[SCRATCH_SEC2_val_ADDR32]                     = 20;
+    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_3]   = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b);
+    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_2]   = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b);
+    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_1]   = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b);
     regfile[p_gpr_unpack::COMPRESSED_MM_TILE_SIZE_B] = unpB_tile_size;
 }
 
@@ -238,8 +238,11 @@ constexpr std::uint32_t get_replay_insn_for_combo(const std::uint8_t combo)
  * @param ct_dim: Output width in tiles, 1 to 64; DEST capacity bounds it, see @ref _llk_math_compressed_custom_mm_.
  * @param rt_dim: Activation tile-rows, 1 or more; each one is a pass over the weight stream and its metadata.
  * @tparam full_in0: The activation tiles are [32, 32]; must match the init's face count.
- * @param tile_size_b: L1 stride between activation tiles, in 16-byte words. Only read for rt_dim > 1, to place the
- *                     tile-rows after the first.
+ * @param tile_size_b: L1 size of an activation tile, in 16-byte words. Places the tile-rows after the first, and
+ *                     with a [32, 32] in0 steps the walk from one k tile to the next.
+ * @param in0_k_stride: [32, 32] in0 only. 1: the activations are row-major [rt_dim][kt_dim] tiles. N > 1: they are
+ *                      k-major, a k tile's N row tiles together ([kt_dim][N], N >= rt_dim), so k tiles are N tiles
+ *                      apart and tile-rows one tile apart.
  * @note Call @ref _llk_unpack_AB_compressed_custom_mm_init_ first.
  * @note Every pass ends on the to/from-bfp2 format stall, so the next pass or call can start its metadata from the
  *       previous-format sentinel (0) without encoding one.
@@ -251,9 +254,10 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     const std::uint32_t base_address_b,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim,
-    const std::uint32_t ct_dim      = 1,
-    const std::uint32_t rt_dim      = 1,
-    const std::uint32_t tile_size_b = 0)
+    const std::uint32_t ct_dim       = 1,
+    const std::uint32_t rt_dim       = 1,
+    const std::uint32_t tile_size_b  = 0,
+    const std::uint32_t in0_k_stride = 1)
 {
     static constexpr std::uint32_t FMTABLE[32] = {
         get_replay_insn_for_combo(0b000'00), // 0b000'00 zero to zero
@@ -299,6 +303,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
 
     LLK_ASSERT(kt_dim <= 254, "compressed custom_mm: kt_dim above 254 needs the SrcB walk split");
     LLK_ASSERT(rt_dim >= 1, "compressed custom_mm: rt_dim must be at least 1");
+    LLK_ASSERT(full_in0 || in0_k_stride == 1, "compressed custom_mm: a k-major in0 needs [32, 32] tiles");
+    LLK_ASSERT(in0_k_stride == 1 || in0_k_stride >= rt_dim, "compressed custom_mm: k-major in0 holds every tile-row");
 
     volatile std::uint32_t* cfg = get_cfg_pointer();
 
@@ -306,12 +312,21 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     const std::uint32_t full_iters = (kt_dim * ct_dim) / 10;
     const std::uint32_t rem_iters  = (kt_dim * ct_dim) % 10;
     const std::uint32_t* meta_ptr  = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    // in0 strides in 16-byte words: k tile to k tile (the walk's step), tile-row to tile-row
+    const std::uint32_t k_step   = in0_k_stride * tile_size_b;
+    const std::uint32_t row_step = in0_k_stride == 1 ? kt_dim * tile_size_b : tile_size_b;
+    if constexpr (full_in0)
+    {
+        // (in the instruction stream, so in order with the previous call's walk)
+        TT_SETDMAREG(0, LOWER_HALFWORD(k_step), 0, LO_16(p_gpr_unpack::COMPRESSED_MM_TILE_SIZE_B));
+        TT_SETDMAREG(0, UPPER_HALFWORD(k_step), 0, HI_16(p_gpr_unpack::COMPRESSED_MM_TILE_SIZE_B));
+    }
 
     // One pass over the weights per activation tile-row: each restarts the weight stream and its metadata, and
     // takes its SrcB base from the row's first tile, so the face walk never grows with rt_dim.
     for (std::uint32_t r = 0; r < rt_dim; ++r)
     {
-        const std::uint32_t address_b = base_address_b + r * kt_dim * tile_size_b;
+        const std::uint32_t address_b = base_address_b + r * row_step;
 
         wait_for_next_context(1);
         reset_config_context();

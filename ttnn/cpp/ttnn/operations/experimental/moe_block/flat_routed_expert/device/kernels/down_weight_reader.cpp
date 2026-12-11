@@ -20,14 +20,18 @@
 // down_block_tiles (tiles per block), down_blocks_per_expert, local_experts, row_tiles_per_sub_block, down_columns (y
 // tile columns this core writes), hidden_tiles (y tile columns in all)
 // Runtime args: 0 down weights address, 1 this core's bank pattern (4 bits an entry), 2 byte offset of this core's
-// region base in its banks,
-// 3.. the schedule args (expert_schedule.hpp); with row-major y then the y address and this core's first y tile
-// column; running with the combine then this core's writer index, report and hand-off args (flat_program.hpp)
+// region base in its banks (compressed weights, flat_options::compressed_weights: this core's table's address in
+// weight_tables instead, in its pattern's first bank, then 3 the table's arena address - the kernel copies it there
+// first, compressed_tables.hpp, and reads block b from its table offset in the same bank, only its bytes),
+// 3 (compressed: 4).. the schedule args (expert_schedule.hpp); with row-major y then the y address and this core's
+// first y tile column; running with the combine then this core's writer index, report and hand-off args
+// (flat_program.hpp)
 #include <cstdint>
 #include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "combine_done.hpp"
+#include "compressed_tables.hpp"
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
@@ -66,13 +70,26 @@ void kernel_main() {
             pos_rank[j] += (b == pos_bank[j] && i < j);
         }
     }
+    constexpr bool compressed = flat_options::compressed_weights;
+    compressed_tables::Table<local_experts * blocks_per_expert, block_tiles> table;
+    if constexpr (compressed) {
+        // (this core's table, from its place in weight_tables - in its pattern's first bank - to the arena)
+        table.base = moe_block_args::arg(3);
+        compressed_tables::load_table(
+            pos_bank[0], moe_block_args::arg(2), table.base, flat_options::weight_table_bytes);
+    }
     auto block_source = [&](uint32_t block) {
         const uint32_t j = block % banks;
+        if constexpr (compressed) {
+            return get_noc_addr_from_bank_id<true>(pos_bank[j], moe_block_args::arg(0) + table.offset(block));
+        }
         return get_noc_addr_from_bank_id<true>(
             pos_bank[j], run_address + ((block / banks) * pos_count[j] + pos_rank[j]) * block_bytes);
     };
+    // (compressed: only the block's bytes; nothing for an all-zero block)
+    auto block_read_bytes = [&](uint32_t block) { return compressed ? table.bytes(block) : block_bytes; };
 
-    constexpr uint32_t schedule_args = 3;
+    constexpr uint32_t schedule_args = compressed ? 4 : 3;
     ExpertSchedule schedule;
     load_schedule<local_experts>(schedule, schedule_args, schedule_scratch(ScratchOwner::Ncrisc));
     // The blocks this core reads, in order. With down_weights_per_load (a pinned schedule) a load's blocks are read
@@ -135,7 +152,11 @@ void kernel_main() {
             landing[i] = destination(block + i, i);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            noc_async_read(block_source(expert_block(block + i)), landing[i], block_bytes);
+            const uint32_t b = expert_block(block + i);
+            const uint32_t bytes = block_read_bytes(b);
+            if (bytes) {
+                noc_async_read(block_source(b), landing[i], bytes);
+            }
         }
         while (!ncrisc_noc_reads_flushed(noc_index)) {
             poll_y();

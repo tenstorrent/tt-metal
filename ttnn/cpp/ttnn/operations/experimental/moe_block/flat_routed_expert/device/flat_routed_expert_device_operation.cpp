@@ -55,12 +55,26 @@ void FlatRoutedExpertDeviceOperation::validate_on_program_cache_miss(
                 t.token_index->logical_volume() == t.token_index->logical_shape()[-1],
             "flat_routed_expert: token_index must be a [1, rows] uint32 row-major DRAM interleaved row");
     }
+    TT_FATAL(
+        cfg.layout.compressed_weights == t.weight_tables.has_value(),
+        "flat_routed_expert: compressed weights (layout.compressed_weights) come with their weight_tables (and only "
+        "then)");
+    if (t.weight_tables) {
+        TT_FATAL(
+            t.weight_tables->buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM &&
+                t.weight_tables->is_sharded() && t.weight_tables->dtype() == DataType::UINT8,
+            "flat_routed_expert: weight_tables must be a bank-sharded uint8 DRAM tensor (the cores' tables)");
+        for (const Tensor* w : {&t.gate_up_weights, &t.down_weights}) {
+            TT_FATAL(
+                w->dtype() == DataType::UINT8 && w->buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
+                "flat_routed_expert: compressed weights must be uint8 DRAM tensors of packed tiles");
+        }
+    }
     const uint32_t rows =
         t.token_index ? t.token_index->logical_shape()[-1] : t.x.logical_shape()[-2] / (cfg.hidden / xw);
     const bool out_ok = cfg.y_row_major
                             ? t.output.layout() == Layout::ROW_MAJOR && t.output.dtype() == DataType::BFLOAT16
-                            : t.output.layout() == Layout::TILE &&
-                                  t.output.dtype() == DataType::BFLOAT8_B;
+                            : t.output.layout() == Layout::TILE && t.output.dtype() == DataType::BFLOAT8_B;
     TT_FATAL(
         out_ok && dram_interleaved(t.output) && t.output.logical_shape()[-2] == rows &&
             t.output.logical_shape()[-1] == cfg.hidden,

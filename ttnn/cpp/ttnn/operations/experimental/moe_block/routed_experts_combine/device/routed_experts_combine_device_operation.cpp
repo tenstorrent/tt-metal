@@ -31,6 +31,22 @@ void RoutedExpertsCombineDeviceOperation::validate_on_program_cache_miss(
         "{} B",
         t.flat.arena.buffer()->aligned_size_per_bank(),
         args_offset(p.plan->arena_bytes) + kArgsRows * 64);
+    TT_FATAL(
+        p.flat_config.layout.compressed_weights == t.flat.weight_tables.has_value(),
+        "routed_experts_combine: compressed weights (layout.compressed_weights) come with their weight_tables (and "
+        "only then)");
+    if (t.flat.weight_tables) {
+        const auto& wt = *t.flat.weight_tables;
+        TT_FATAL(
+            wt.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM && wt.is_sharded() &&
+                wt.dtype() == DataType::UINT8,
+            "routed_experts_combine: weight_tables must be a bank-sharded uint8 DRAM tensor (the cores' tables)");
+        for (const Tensor* w : {&t.flat.gate_up_weights, &t.flat.down_weights}) {
+            TT_FATAL(
+                w->dtype() == DataType::UINT8 && w->buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
+                "routed_experts_combine: compressed weights must be uint8 DRAM tensors of packed tiles");
+        }
+    }
 }
 
 ttsl::hash::hash_t RoutedExpertsCombineDeviceOperation::compute_program_hash(
@@ -61,7 +77,8 @@ ttsl::hash::hash_t RoutedExpertsCombineDeviceOperation::compute_program_hash(
         t.flat.arena.tensor_spec(),
         t.flat.words.tensor_spec(),
         t.flat.output.tensor_spec(),
-        t.flat.token_index.has_value() ? std::optional(t.flat.token_index->tensor_spec()) : std::nullopt);
+        t.flat.token_index.has_value() ? std::optional(t.flat.token_index->tensor_spec()) : std::nullopt,
+        t.flat.weight_tables.has_value() ? std::optional(t.flat.weight_tables->tensor_spec()) : std::nullopt);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

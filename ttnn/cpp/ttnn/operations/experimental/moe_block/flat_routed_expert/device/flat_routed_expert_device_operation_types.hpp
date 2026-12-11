@@ -35,6 +35,10 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // compressed weights (FlatRoutedExpertInputs::weight_tables): every weight tile bfp4, bfp2 or zero, packed tightly
+    // in DRAM, the matmuls compressed_custom_mm (LoFi). The plan reads each gate/up block whole and keeps each core's
+    // table (kernels/compressed_tables.hpp) in an arena region, loaded from DRAM at the start of a call.
+    bool compressed_weights = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
@@ -122,6 +126,11 @@ struct FlatRoutedExpertInputs {
     // indexed mode: [1, rows] uint32 row-major DRAM; flat row r reads x row token_index[r] (x = e.g. all-gathered
     // tokens instead of a dispatch buffer)
     std::optional<Tensor> token_index;
+    // compressed weights (FlatLayoutOptions::compressed_weights): gate_up_weights / down_weights are then uint8 DRAM
+    // tensors of tightly packed compressed tiles, and this uint8 DRAM tensor (a shard a bank, as the weights) holds
+    // every gate/up and down core's table (kernels/compressed_tables.hpp: its blocks' DRAM offsets and sizes, and their
+    // per-tile formats) where the plan puts it (FlatRoutedExpertPlan::gate_up_table_offset / down_table_*)
+    std::optional<Tensor> weight_tables;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

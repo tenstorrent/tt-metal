@@ -28,14 +28,20 @@
 // gate_up_blocks_per_expert (weight blocks per load = x blocks per sub-block), gate_up_block_tiles (tiles per weight
 // block), gate_up_tile_pairs (gate/up tile pairs of this core), gate_up_weight_ring_blocks (the weight ring's
 // blocks; 0: one load)
-// Runtime args: 0 with 16-column units, 1 when this core's first unit is the right half of an h tile
+// Runtime args: 0 with 16-column units, 1 when this core's first unit is the right half of an h tile; 1 compressed
+// weights (flat_options::compressed_weights): this core's table (compressed_tables.hpp)
+//
+// Compressed weights: each x block times weight block is one compressed_custom_mm call (LoFi) at the same x and ring
+// offsets, the block's tiles' formats from the core's table (the entry's expert: its load word).
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/experimental/compressed_custom_mm.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#include "compressed_tables.hpp"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -74,6 +80,13 @@ constexpr bool row_passes = flat_options::row_tiles_per_pass != 0;
 constexpr uint32_t pass_row_tiles = row_passes ? flat_options::row_tiles_per_pass : row_tiles;
 static_assert(pass_row_tiles * row_width <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's gate/up tiles fit DST");
 
+constexpr bool compressed = flat_options::compressed_weights;
+static_assert(!compressed || (!units && !half_width), "compressed gate/up weights: whole gate / up tile pairs");
+static_assert(!compressed || x_block_k_tiles % 2 == 0, "compressed_custom_mm: an even K block");
+constexpr auto kCompressedLayout = ckernel::CustomMmDestLayout::Default;  // (the layout a [32, 32] in0 takes)
+compressed_tables::Table<flat_options::local_experts * blocks_per_load, weight_block_tiles> table;
+uint32_t entry_expert = 0;  // compressed: the current entry's local expert
+
 // 16-column units: 1 when this core's first unit is the right half of an h tile (runtime arg 0)
 uint32_t first_unit_offset = 0;
 
@@ -84,6 +97,9 @@ FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 
 FORCE_INLINE void matmul_rows_init(uint32_t rows) {
+    if constexpr (compressed) {
+        return;  // (compressed_custom_mm takes the rows a call)
+    }
     if (rows != matmul_rows) {
         matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
         matmul_rows = rows;
@@ -126,8 +142,22 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
         x_cb, weight_cb, x_index, w_index, 0, false, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
 }
 
+// (`k_block`: the weight block's K block in its load, for the compressed tiles' formats)
 template <uint32_t FULL>
-FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
+FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows, uint32_t k_block) {
+    if constexpr (compressed) {
+        ckernel::compressed_custom_mm_block<kCompressedLayout, true /*full_in0*/>(
+            x_cb,
+            weight_cb,
+            table.meta(entry_expert * blocks_per_load + k_block),
+            0 /*dst_index*/,
+            x_block_k_tiles,
+            row_width,
+            rows,
+            x_index,
+            w_index);
+        return;
+    }
     if (rows == FULL) [[likely]] {
         matmul_block_k(
             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
@@ -174,7 +204,7 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
     tile_regs_acquire();
     for (uint32_t block = 0; block < blocks_per_load; ++block) {
         cb_wait_front(x_cb, row_tiles * x_block_k_tiles);
-        matmul_x_block<row_tiles>(0, weight_block(first_block + block, first_slot + block), rows);
+        matmul_x_block<row_tiles>(0, weight_block(first_block + block, first_slot + block), rows, block);
         cb_pop_front(x_cb, row_tiles * x_block_k_tiles);
         if (frees_weights) {  // free the block for the next load as soon as possible
             free_weight_block();
@@ -225,7 +255,7 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
             wait_weight_block(first_block + block);
             const uint32_t w_offset =
                 static_cast<uint32_t>(freeing ? w_base : w_base + static_cast<int32_t>(block * weight_block_tiles));
-            matmul_x_block<pass_row_tiles>(0, w_offset, pass_rows);
+            matmul_x_block<pass_row_tiles>(0, w_offset, pass_rows, block);
             cb_pop_front(x_cb, x_block_tiles);
             if (freeing) {
                 free_weight_block();
@@ -253,7 +283,17 @@ void kernel_main() {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    if constexpr (compressed) {
+        table.base = get_arg_val<uint32_t>(1);
+        ckernel::compressed_custom_mm_block_init<
+            false /*transpose*/,
+            kCompressedLayout,
+            DST_ACCUM_MODE,
+            true /*clear_src*/,
+            true /*full_in0*/>(x_cb, weight_cb, out_cb);
+    } else {
+        matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    }
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {
@@ -269,6 +309,7 @@ void kernel_main() {
         const uint32_t first_block = schedule_page::load_word_load(load_word) * blocks_per_load;
         const uint32_t first_slot = schedule_page::load_word_ring_region(load_word) * blocks_per_load;
         const bool last_use = schedule_page::load_word_last_use(load_word);
+        entry_expert = schedule_page::load_word_expert(load_word);
         for (uint32_t sub_block = 0; sub_block < sub_blocks; ++sub_block) {
             const bool last_sub_block = sub_block + 1 == sub_blocks;
             // row tiles holding tokens (none: one row tile of garbage, the down cores never write it out)

@@ -282,7 +282,8 @@ ttnn::Tensor routed_experts_combine(
     uint32_t max_tokens_per_expert,
     const std::optional<ttnn::Tensor>& arena,
     const flat_routed_expert::FlatLayoutOptions& layout,
-    const CombineConfig& combine) {
+    const CombineConfig& combine,
+    const std::optional<ttnn::Tensor>& weight_tables) {
     ZoneScopedN("routed_experts_combine: entry");
     using namespace routed_experts_combine_detail;
     const uint32_t rows_cap = table.logical_shape()[-2] * 32;
@@ -335,7 +336,8 @@ ttnn::Tensor routed_experts_combine(
                 .arena = arena ? *arena : *own,
                 .words = st.flat.relay_words,
                 .output = *st.y,
-                .token_index = token_index}});
+                .token_index = token_index,
+                .weight_tables = weight_tables}});
     if (own) {
         own->deallocate(true);
     }
