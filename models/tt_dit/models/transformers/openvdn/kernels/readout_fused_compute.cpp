@@ -18,7 +18,7 @@
 // phase B; slots 4..7 the lo parts in the split.
 //
 // Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
-// GATE (times the output gate, bf16 out: see vdn_gate_tile).
+// GATE (times the output gate, bf16 out: see vdn_gate_mul).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -114,15 +114,18 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 1>(3);
 }
 
-// GATE: bf16(x * gate) for DST tile T (x the RMSNorm output in fp32, from vdn_row_norm<true>), the gate tile in
-// G_SLOT: the rounding points of the unfused path (the fp32 readout times the bf16 gate in fp32, then bf16).
-template <int T, int G_SLOT>
-__attribute__((noinline)) void vdn_gate_tile() {
-    // dst_reg indices must be compile-time constants: walk the tile by advancing dst_reg.
-#pragma GCC unroll 8
+// GATE: DST tile t <- bf16(tile 4 + t * tile t) for t = 0..3: the RMSNorm output in fp32 (unpacked to DST tiles 4..7)
+// times the bf16 gate (copied to tiles 0..3), rounded once, as the unfused path. The gate cannot sit in tiles 4..7
+// next to x in tiles 0..3: with fp32 DST in full-sync mode, what the FPU (SrcA copy) writes to tiles 4..7 is not
+// where the SFPU reads it (job 271921: the gate tiles packed right from there, the SFPU product wrong).
+__attribute__((noinline)) void vdn_gate_mul() {
+#pragma GCC unroll 1
     for (int v = 0; v < TILE_VECS; ++v) {
-        const sfpi::vFloat x = sfpi::dst_reg[T * TILE_VECS] * sfpi::dst_reg[G_SLOT * TILE_VECS];
-        sfpi::dst_reg[T * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+#pragma GCC unroll 4
+        for (int t = 0; t < 4; ++t) {
+            const sfpi::vFloat x = sfpi::dst_reg[(4 + t) * TILE_VECS] * sfpi::dst_reg[t * TILE_VECS];
+            sfpi::dst_reg[t * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        }
         sfpi::dst_reg++;
     }
 }
@@ -155,6 +158,7 @@ constexpr uint32_t cb_hi = 3;
 constexpr uint32_t cb_lo = 4;
 constexpr uint32_t cb_qn = 5;
 constexpr uint32_t cb_g = 7;
+constexpr uint32_t cb_x = 8;  // fp32, unpacked to DST
 // fp32, unpacked to DST
 constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
@@ -291,38 +295,10 @@ void kernel_main() {
         }
         // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
         // tile 0 with only its last k term (job 271632/271676).
-        if constexpr (GATE) {
-            // Gate tiles 0..2 before the w face (bf16, through SrcA); tile 3 once the first three are done.
-            cb_wait_front(cb_g, HEAD_TILES);
-            copy_init_for(cb_g);
-            for (uint32_t c = 0; c < 3; ++c) {
-                copy_to(cb_g, c, 5 + c);
-            }
-        }
         copy_init_for(cb_w);
         copy_to(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        if constexpr (GATE && (SKIP & 64)) {
-            // probe: output the gate tiles as copied to DST (slots 5, 6, 7, 7)
-            cb_pop_front(cb_g, HEAD_TILES);
-        } else if constexpr (GATE) {
-            DeviceZoneScopedN("M-RMS");
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
-            if constexpr (!(SKIP & 32)) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<0, 5>, 0, VectorMode::RC_custom)));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<1, 6>, 0, VectorMode::RC_custom)));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<2, 7>, 0, VectorMode::RC_custom)));
-            }
-            // Slot 5 is reused for gate tile 3: wait for the SFPU's reads of gate tile 0 first.
-            MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-            copy_init_for(cb_g);
-            copy_to(cb_g, 3, 5);
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            if constexpr (!(SKIP & 32)) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<3, 5>, 0, VectorMode::RC_custom)));
-            }
-            cb_pop_front(cb_g, HEAD_TILES);
-        } else if constexpr (!(SKIP & 2)) {
+        if constexpr (!(SKIP & 2)) {
             DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }
@@ -332,18 +308,32 @@ void kernel_main() {
         }
         cb_pop_front(cb_qn, HEAD_TILES);
         tile_regs_wait();
-        if constexpr (GATE && (SKIP & 64)) {
-            cb_reserve_back(cb_out, HEAD_TILES);
-            pack_reconfig_data_format(cb_out);
-            pack_tile(5, cb_out);
-            pack_tile(6, cb_out);
-            pack_tile(7, cb_out);
-            pack_tile(7, cb_out);
-            cb_push_back(cb_out, HEAD_TILES);
-        } else {
-            pack_tiles(0, HEAD_TILES, cb_out);
-        }
+        pack_tiles(0, HEAD_TILES, GATE ? cb_x : cb_out);
         tile_regs_release();
+
+        if constexpr (GATE) {
+            // Phase C: times the output gate, bf16.
+            DeviceZoneScopedN("C-GATE");
+            cb_wait_front(cb_g, HEAD_TILES);
+            cb_wait_front(cb_x, HEAD_TILES);
+            tile_regs_acquire();
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_g, c, c);
+            }
+            copy_init_for(cb_x);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_x, c, 4 + c);
+            }
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            cb_pop_front(cb_g, HEAD_TILES);
+            cb_pop_front(cb_x, HEAD_TILES);
+            tile_regs_wait();
+            pack_tiles(0, HEAD_TILES, cb_out);
+            tile_regs_release();
+        }
 
         if (u + 1 == first + count || (u + 1) % rt_count == 0) {
             cb_pop_front(cb_hi, STATE_TILES);

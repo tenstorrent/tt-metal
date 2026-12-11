@@ -534,7 +534,8 @@ def readout_fused(
     ]
     if gate is not None:
         cbs.append(_cb(7, bf16, 8 * q_batch, core_set))  # gate, with q
-    config = _compute_config([1, 2])
+        cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
+    config = _compute_config([1, 2, 8])
     config.dst_full_sync_en = True
     kernels = [
         ttnn.KernelDescriptor(
