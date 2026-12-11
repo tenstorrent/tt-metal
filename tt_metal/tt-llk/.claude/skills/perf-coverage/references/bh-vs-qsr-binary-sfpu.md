@@ -26,9 +26,6 @@ On the paired float/int families, BH swept `formats` + `dest_acc` + `mathop` + `
 
 - Float: `dest_acc` identical. Float perf `approx_mode` is a Blackhole subset of Quasar (`[No]` versus `[No, Yes]`) because atan2 stays in the Quasar float family. `formats` QSR subset (no Bfp8; do not add Bfp8_b to DIV). `mathop` DIFFERENT (shared add/sub/mul; BH rsub/pow/xlogy; QSR div/atan2 — BH already has `div`/`atan2` as separate unmatched families). `bcast_dim` is `[B]`. `iterations` is `[i]`.
 - Int: `formats`, `dest_acc`, `approx_mode` identical (`approx_mode` No). `mathop` DIFFERENT (shared add + ElwLt/Gt/Le/Ge; BH sub/shifts).
-- Bcast: both sides name the axis `sfpu_bcast_dim` (Row, Column). The Quasar CSV column was `broadcast_type` up to schema v6; the schema `aliases` map it.
-- Depth: the Quasar rows stage two operand tiles (`tile_cnt` 2). The WH/BH `*_shallow` families (float, div, atan2, max_min, int) run `[64, 32]` (`tile_cnt` 2) and `[128, 32]`, so a per-tile comparison has a depth-matched row. Both sides use `loop_factor` 32 (`PERF_LOOP_FACTOR_QUASAR`).
-- Max/min and float keep every Quasar route (`full_format_route_sweep=True`) except fp32 unpacked into a 16-bit Dest, so Float32 -> Float16_b at `dest_acc=Yes` pairs with WH/BH.
 
 **BH vs QSR functional** is the same pairing with `--kind func`. Functional QSR DIV `approx_mode` Yes/No is then a real difference from BH, which pins DIV to No.
 
