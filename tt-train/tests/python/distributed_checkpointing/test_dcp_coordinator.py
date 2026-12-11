@@ -1020,6 +1020,64 @@ def test_one_rank_sub_context_keeps_its_world_rank(monkeypatch):
     assert _coordinator.current_group().world_rank == 0 == this_world_rank()
 
 
+def test_per_rank_state_goes_by_position_whatever_the_world_ranks(tmp_path, monkeypatch):
+    """Per-rank state is keyed by position in the group, not by world rank: two ranks at world ranks 3 and 4, as in a
+    split launch, save their own dataloader states and generators under positions 0 and 1, and two ranks at world
+    ranks 6 and 7 load them back, each the state of its position. In the other multi-rank tests every rank's world
+    rank is its position, where state keyed by world rank would pass too."""
+    this = threading.local()
+    for module in (_save, _load):
+        monkeypatch.setattr(module, "current_group", lambda ranks=None: this.group)
+        monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model: [])
+        monkeypatch.setattr(module, "collect_model", lambda model: [])
+    monkeypatch.setattr(
+        _save,
+        "rank_record",
+        lambda rank, world_rank: {
+            "rank": rank,
+            "world_rank": world_rank,
+            "mesh_id": rank,
+            "shape": [1, 1],
+            "axis_names": ["_0", "_1"],
+            "local_coords": [[0, 0]],
+        },
+    )
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    path = str(tmp_path / "step_0000001")
+
+    def at_world_ranks(first, run):
+        def body(group, fake):
+            group.transport.world_rank = first + group.rank
+            this.group = Group(group.transport)
+            return run(this.group)
+
+        return body
+
+    def save(group):
+        loader = Loader()
+        loader.position = 10 + group.rank
+        return _save.save(path, model=object(), dataloader=loader, header={"step": 1})
+
+    _, errors = _run_ranks(2, at_world_ranks(3, save))
+    assert errors == {}, errors
+    index, state = dcp.read_index(path), dcp.read_train_state(path)
+    assert [r["world_rank"] for r in index.world["ranks"]] == [3, 4]
+    assert sorted(state["rng"]["ranks"]) == ["0", "1"], "the generators are keyed by position"
+    assert state["dataloader_ranks"] == {"0": {"position": 10}, "1": {"position": 11}}
+
+    def load(group):
+        loader = Loader()
+        result = _load.load(path, model=object(), dataloader=loader)
+        return loader.position, result.restored
+
+    results, errors = _run_ranks(2, at_world_ranks(6, load))
+    assert errors == {}, errors
+    for rank, (position, restored) in results.items():
+        assert position == 10 + rank, (rank, position)
+        assert "rng.ttml" in restored, (rank, restored)  # a lookup by world rank finds no entry and restores none
+
+
 def test_group_of_one_runs_phases_directly(expect_error):
     """The group of one runs its phases directly. A CheckpointError keeps its class, any other error is raised as a
     CheckpointError naming the phase with the error as its cause, as on many ranks, and an interrupt passes as is."""
