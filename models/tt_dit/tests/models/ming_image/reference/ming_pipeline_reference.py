@@ -50,7 +50,9 @@ def parse_args():
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--cfg", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=None, help="default: inputs.seed of the spec")
-    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"], help="model dtype (bfloat16 as in the card)")
+    p.add_argument(
+        "--dtype", default="bfloat16", choices=["bfloat16", "float32"], help="model dtype (bfloat16 as in the card)"
+    )
     return p.parse_args()
 
 
@@ -72,10 +74,9 @@ def main():
         log("patched F.scaled_dot_product_attention to drop enable_gqa (torch < 2.5)")
     code = Path(args.code).resolve()
     sys.path.insert(0, str(code))
+    import infer  # the reference entry point
     import numpy as np
     import yaml
-
-    import infer  # the reference entry point
 
     spec = yaml.safe_load(open(args.spec))
     prompts = spec["inputs"]["prompts"]
@@ -83,7 +84,9 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     weights = Path(args.weights).resolve()
-    log(f"torch {torch.__version__} dtype {args.dtype} threads {torch.get_num_threads()} size {args.size} steps {args.steps} cfg {args.cfg} seed {seed}")
+    log(
+        f"torch {torch.__version__} dtype {args.dtype} threads {torch.get_num_threads()} size {args.size} steps {args.steps} cfg {args.cfg} seed {seed}"
+    )
 
     t = time.time()
     profile = infer.load_checkpoint_capabilities(weights)
@@ -194,7 +197,9 @@ def main():
         torch.save(cap["vae_input"], out / f"{P}vae_input.pt")
         ts = sched.timesteps.detach().clone().float()
         sig = sched.sigmas.detach().clone().float()
-        torch.save({"timesteps": ts, "sigmas": sig, "model_timestep_input": (1000 - ts) / 1000}, out / f"{P}schedule.pt")
+        torch.save(
+            {"timesteps": ts, "sigmas": sig, "model_timestep_input": (1000 - ts) / 1000}, out / f"{P}schedule.pt"
+        )
         meta = {
             "prompt_index": pi,
             "prompt": prompt,
@@ -228,7 +233,9 @@ def main():
             },
         }
         json.dump(meta, open(out / f"{P}meta.json", "w"), indent=1)
-        log(f"prompt {pi} done in {wall}s: {image.size} {image.mode} rgb_std {meta['rgb_std']:.1f} alpha {meta['alpha_min_mean_max']}")
+        log(
+            f"prompt {pi} done in {wall}s: {image.size} {image.mode} rgb_std {meta['rgb_std']:.1f} alpha {meta['alpha_min_mean_max']}"
+        )
 
     for h in hooks:
         h.remove()

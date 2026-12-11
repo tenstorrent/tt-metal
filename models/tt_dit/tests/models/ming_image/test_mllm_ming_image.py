@@ -105,7 +105,11 @@ def test_mllm_prefill(mesh_device) -> None:
         tag = f"p{prompt}"
 
         dv = model.directvlm.forward(model.hidden_to_device(load(ref, f"p{prompt}_directvlm_in")[0]))
-        checks(f"{tag} proj_directvlm from reference input", load(ref, f"p{prompt}_directvlm_out")[0].float(), _host(dv, text_len))
+        checks(
+            f"{tag} proj_directvlm from reference input",
+            load(ref, f"p{prompt}_directvlm_out")[0].float(),
+            _host(dv, text_len),
+        )
 
         out = model.encode(inputs.input_ids[:text_len], keep_hidden_states={5, 12})
         for i in (5, 12):
@@ -113,7 +117,12 @@ def test_mllm_prefill(mesh_device) -> None:
             checks(f"{tag} hidden_states[{i}] text rows", expected, _host(out.hidden_states[i], text_len))
         expected = load(ref, f"p{prompt}_mllm_hs20_text")[0].float()
         checks(f"{tag} hidden_states[20] text rows", expected, _host(out.hidden_states[20], text_len), gate=False)
-        checks(f"{tag} query states", load(ref, f"p{prompt}_mllm_query_final")[0].float(), _host(out.query_states), gate=False)
+        checks(
+            f"{tag} query states",
+            load(ref, f"p{prompt}_mllm_query_final")[0].float(),
+            _host(out.query_states),
+            gate=False,
+        )
         expected = load(ref, f"p{prompt}_directvlm_out")[0].float()
         checks(f"{tag} proj_directvlm", expected, _host(out.directvlm_padded, text_len), gate=False)
 
@@ -125,5 +134,7 @@ def test_mllm_prefill(mesh_device) -> None:
                 model.encode(inputs.input_ids[:text_len])
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t)
-            logger.info(f"MLLM prefill + proj_directvlm, S={inputs.input_ids.shape[0]}: warm {min(times) * 1000:.1f} ms")
+            logger.info(
+                f"MLLM prefill + proj_directvlm, S={inputs.input_ids.shape[0]}: warm {min(times) * 1000:.1f} ms"
+            )
     checks.finish()

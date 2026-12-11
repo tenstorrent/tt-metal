@@ -54,7 +54,9 @@ def parse_args():
     p.add_argument("--code", default=os.environ.get("MING_CODE"), help="Ming-Image repo checkout")
     p.add_argument("--weights", default=os.environ.get("MING_WEIGHTS"), help="Ming-Image-0.2-Design checkpoint dir")
     p.add_argument("--out", required=True)
-    p.add_argument("--image", default="assets/t2i_samples/transparent_rgba/02_tabby_cat.webp", help="relative to --code")
+    p.add_argument(
+        "--image", default="assets/t2i_samples/transparent_rgba/02_tabby_cat.webp", help="relative to --code"
+    )
     p.add_argument("--sizes", default="256,128", help="latent sizes for the fp32 reference")
     return p.parse_args()
 
@@ -62,9 +64,8 @@ def parse_args():
 def main():
     args = parse_args()
     sys.path.insert(0, str(Path(args.code).resolve()))
-    from PIL import Image
-
     from diffusion.autoencoder_kl_qwenimage import AutoencoderKLQwenImage
+    from PIL import Image
 
     torch.set_grad_enabled(False)
     out = Path(args.out)
@@ -89,9 +90,16 @@ def main():
     left, top = (src.size[0] - side) // 2, (src.size[1] - side) // 2
     src = src.crop((left, top, left + side, top + side))
 
-    manifest = {"model": "inclusionAI/Ming-Image-0.2-Design", "vae": str(Path(args.weights) / "vae"),
-                "image": args.image, "scaling_factor": scale, "shift_factor": shift,
-                "torch": torch.__version__, "entries": [], "times_s": {}}
+    manifest = {
+        "model": "inclusionAI/Ming-Image-0.2-Design",
+        "vae": str(Path(args.weights) / "vae"),
+        "image": args.image,
+        "scaling_factor": scale,
+        "shift_factor": shift,
+        "torch": torch.__version__,
+        "entries": [],
+        "times_s": {},
+    }
 
     def save(name, t, note):
         torch.save(t.contiguous().clone(), out / f"{name}.pt")

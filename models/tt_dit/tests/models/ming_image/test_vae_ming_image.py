@@ -14,7 +14,6 @@ import json
 import time
 
 import pytest
-import torch
 from loguru import logger
 
 import ttnn
@@ -34,9 +33,7 @@ from models.tt_dit.tests.models.ming_image.common import (
 from models.tt_dit.utils import tensor as tensor_utils
 
 
-@pytest.mark.parametrize(
-    ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8"]
-)
+@pytest.mark.parametrize(("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8"])
 @pytest.mark.parametrize("latent_size", [256, 128], ids=["2048px", "1024px"])
 def test_vae_decoder(mesh_device: ttnn.MeshDevice, latent_size: int) -> None:
     ref = reference_dir("cpu-vae")

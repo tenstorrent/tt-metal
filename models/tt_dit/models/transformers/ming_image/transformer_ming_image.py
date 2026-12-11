@@ -92,7 +92,7 @@ class MingPrecision:
 
     @classmethod
     def from_name(cls, name: str) -> MingPrecision:
-        """"lossless" or "low"."""
+        """ "lossless" or "low"."""
         presets = {"lossless": cls, "low": cls.low}
         if name not in presets:
             msg = f"unknown precision {name!r}; expected one of {sorted(presets)}"
@@ -542,7 +542,9 @@ class MingImageTransformer(Module):
     def _seq_sharded(self, t: torch.Tensor) -> ttnn.Tensor:
         return tensor_utils.from_torch(t, device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None])
 
-    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int | None = None) -> dict:
+    def prepare_geometry(
+        self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int | None = None
+    ) -> dict:
         """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths.
 
         `caption_bucket` (a multiple of 32): the caption rows on device are the caption length rounded up to it
@@ -685,9 +687,7 @@ class MingImageTransformer(Module):
         u = self.run_layers(u, adaln, geometry, caption)
         return self.epilogue(u, adaln)
 
-    def velocity(
-        self, latents: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict
-    ) -> ttnn.Tensor:
+    def velocity(self, latents: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict) -> ttnn.Tensor:
         """One denoising forward on device-resident latents [1, image_len, 64] fp32 patchified, replicated ->
         model output rows [1, image_len, 64] bf16, replicated (before the pipeline's negation). The latents are cast
         to bf16 for the transformer as in the reference; the caller keeps them in fp32 for the Euler step."""

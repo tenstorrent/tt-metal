@@ -59,7 +59,7 @@ def _longest_prompt(pipe: MingImagePipeline) -> str:
 @pytest.mark.parametrize(
     ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8sp4tp8"]
 )
-def test_ming_image_serving(mesh_device: ttnn.MeshDevice) -> None:
+def test_ming_image_serving(mesh_device: ttnn.MeshDevice, expect_error) -> None:
     from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 
     MING_OUT.mkdir(parents=True, exist_ok=True)
@@ -69,14 +69,13 @@ def test_ming_image_serving(mesh_device: ttnn.MeshDevice) -> None:
     logger.info(f"create_pipeline with warmup: {time.time() - t:.1f} s (warmup {pipe.warmup_s:.1f} s)")
 
     longest = _longest_prompt(pipe)
-    for what, call in (
-        ("over-length prompt", lambda: policy.validate_prompt(longest + " and more" * 8, pipe.count_text_tokens)),
-        ("unserved size", lambda: policy.validate_size(mesh_shape=MESH_SHAPE, width=1024, height=1024)),
-        ("empty prompt", lambda: policy.validate_prompt("", pipe.count_text_tokens)),
+    for message, call in (
+        ("token limit", lambda: policy.validate_prompt(longest + " and more" * 8, pipe.count_text_tokens)),
+        ("unsupported size", lambda: policy.validate_size(mesh_shape=MESH_SHAPE, width=1024, height=1024)),
+        ("prompt is empty", lambda: policy.validate_prompt("", pipe.count_text_tokens)),
     ):
-        with pytest.raises(ValueError):
+        with expect_error(ValueError, message):
             call()
-        logger.info(f"policy refused the {what}")
 
     clip = CLIPEncoder()
     programs = mesh_device.num_program_cache_entries()

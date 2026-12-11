@@ -69,7 +69,9 @@ class _CpuConnector:
                 self.proj[(name, torch.bfloat16)] = copy.deepcopy(lin).to(torch.bfloat16).eval()
 
     @torch.no_grad()
-    def layers(self, x: torch.Tensor, dtype: torch.dtype, start: int = 0, stop: int | None = None) -> list[torch.Tensor]:
+    def layers(
+        self, x: torch.Tensor, dtype: torch.dtype, start: int = 0, stop: int | None = None
+    ) -> list[torch.Tensor]:
         """[input of layer `start`, ..., output of layer `stop - 1`]; `stop` None: all layers, then the final norm."""
         m = self.m[dtype]
         x = x.to(dtype)
@@ -114,7 +116,9 @@ def test_connector_layers(mesh_device) -> None:
     for i, index in enumerate(LAYERS):
         prefix = f"layers.{index}."
         state.update({f"layers.{i}.{k[len(prefix):]}": v for k, v in full_state.items() if k.startswith(prefix)})
-    model = MingConnector(MingConnectorConfig.from_checkpoint(weights_dir(), num_layers=len(LAYERS)), mesh_device=mesh_device)
+    model = MingConnector(
+        MingConnectorConfig.from_checkpoint(weights_dir(), num_layers=len(LAYERS)), mesh_device=mesh_device
+    )
     model.load_torch_state_dict(state)
 
     for p in PROMPTS:

@@ -425,7 +425,9 @@ class MingImagePipeline(PipelineAPIMixin):
     # serving
     # ------------------------------------------------------------------------------------------------------------
 
-    def warmup_text_lengths(self, max_text_tokens: int = policy.MING_IMAGE_MAX_TEXT_TOKENS) -> tuple[list[int], list[int]]:
+    def warmup_text_lengths(
+        self, max_text_tokens: int = policy.MING_IMAGE_MAX_TEXT_TOKENS
+    ) -> tuple[list[int], list[int]]:
         """Text lengths (chat-templated tokens) covering every prompt-length shape up to `max_text_tokens`: one per
         MLLM shape (sequence of text + query tokens in 32-row tiles, and directvlm rows in `mllm.TEXT_BUCKET`s), and
         one per DiT caption bucket (`CAPTION_BUCKET`)."""

@@ -79,7 +79,13 @@ class Saver:
         f = f"{name}.pt"
         torch.save(tensor, self.out / f)
         self.entries.append(
-            {"name": name, "file": f, "shape": list(tensor.shape), "dtype": str(tensor.dtype).replace("torch.", ""), "note": note}
+            {
+                "name": name,
+                "file": f,
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype).replace("torch.", ""),
+                "note": note,
+            }
         )
 
 
@@ -119,9 +125,9 @@ def main():
         patch_sdpa_enable_gqa()
         log("patched F.scaled_dot_product_attention to drop enable_gqa (torch < 2.5)")
     sys.path.insert(0, str(Path(args.code).resolve()))
-    import yaml
     import diffusers
     import transformers
+    import yaml
 
     torch.manual_seed(0)
     timings = {}
@@ -151,9 +157,9 @@ def main():
     log(f"versions {meta['versions']} threads {meta['torch_threads']}")
 
     # ---------------- load ----------------
-    from processing_bailingmm2 import load_bailingmm2_processor
-    from modeling_bailingmm2 import BailingMM2NativeForConditionalGeneration
     from diffusion.pipeline import calculate_shift, retrieve_timesteps
+    from modeling_bailingmm2 import BailingMM2NativeForConditionalGeneration
+    from processing_bailingmm2 import load_bailingmm2_processor
 
     with step("load", 2400, timings):
         processor = load_bailingmm2_processor(weights / "mllm")
@@ -309,14 +315,30 @@ def main():
             hs = out.hidden_states
             pm["mllm_hidden_states_entries"] = len(hs)
             save(f"{P}mllm_input_ids", ids, "[1, S]: text tokens + <image_start> + 256 x <image_patch> + <image_end>")
-            save(f"{P}mllm_attention_mask_2d", kw["attention_mask"], "2D mask given to the MLLM (eager builds a causal 4D mask)")
-            save(f"{P}mllm_inputs_embeds", kw["inputs_embeds"], "word embeddings with the 256 query tokens placed at <image_patch>")
+            save(
+                f"{P}mllm_attention_mask_2d",
+                kw["attention_mask"],
+                "2D mask given to the MLLM (eager builds a causal 4D mask)",
+            )
+            save(
+                f"{P}mllm_inputs_embeds",
+                kw["inputs_embeds"],
+                "word embeddings with the 256 query tokens placed at <image_patch>",
+            )
             save(f"{P}mllm_image_mask", kw["image_mask"], "MultiRouter selector: True -> image_gate, else text gate")
-            save(f"{P}mllm_image_grid_thw", kw["image_grid_thw"], "grid for the query tokens, used by get_t_scale_rope_index")
+            save(
+                f"{P}mllm_image_grid_thw",
+                kw["image_grid_thw"],
+                "grid for the query tokens, used by get_t_scale_rope_index",
+            )
             ra, rkw, rout = cap["rotary"]
             pos = ra[1] if len(ra) > 1 else rkw["position_ids"]
             save(f"{P}mllm_position_ids", pos, "[3, 1, S] (t, h, w) video_rope position ids")
-            save(f"{P}mllm_rope_cos", rout[0], "[3, 1, S, 64] rotary cos (fp32 math, cast to bf16), before the video_rope interleave")
+            save(
+                f"{P}mllm_rope_cos",
+                rout[0],
+                "[3, 1, S, 64] rotary cos (fp32 math, cast to bf16), before the video_rope interleave",
+            )
             save(f"{P}mllm_rope_sin", rout[1], "[3, 1, S, 64] rotary sin")
             save(
                 f"{P}mllm_hidden_states_all",
@@ -324,26 +346,50 @@ def main():
                 "[21, S, 2048]: [0] = embeddings, [i] = output of decoder layer i-1, [20] = final RMSNorm(output of layer 19)",
             )
             for li in model.selected_hidden_states_layers:
-                save(f"{P}mllm_hs{li:02d}_text", hs[li][:, :L_text], f"hidden_states[{li}] at the {L_text} text positions")
+                save(
+                    f"{P}mllm_hs{li:02d}_text",
+                    hs[li][:, :L_text],
+                    f"hidden_states[{li}] at the {L_text} text positions",
+                )
             topk = []
             logits = []
             for i in moe_layers:
                 _, _, mo = cap[f"moe{i}"]
                 logits.append(mo[1][0][0].float())
                 topk.append(mo[1][1][0])
-            save(f"{P}moe_router_logits", torch.stack(logits), f"[n_moe_layers={len(moe_layers)}, S, 256] fp32 logits of the selected gate (MLLM layers {moe_layers[0]}..{moe_layers[-1]})")
+            save(
+                f"{P}moe_router_logits",
+                torch.stack(logits),
+                f"[n_moe_layers={len(moe_layers)}, S, 256] fp32 logits of the selected gate (MLLM layers {moe_layers[0]}..{moe_layers[-1]})",
+            )
             save(f"{P}moe_topk_idx", torch.stack(topk), "[n_moe_layers, S, 8] routed expert ids")
             qa, _, qo = cap["proj_in"]
-            save(f"{P}mllm_query_final", qa[0], "[1, 256, 2048] final (post-norm) MLLM states of the 256 query tokens = proj_in input")
+            save(
+                f"{P}mllm_query_final",
+                qa[0],
+                "[1, 256, 2048] final (post-norm) MLLM states of the 256 query tokens = proj_in input",
+            )
             save(f"{P}proj_in_out", qo, "[1, 256, 1536] connector input")
             ca, ckw, co = cap["connector"]
             cmask = ckw["attention_mask"]
-            pm["connector_mask"] = {"shape": list(cmask.shape), "dtype": str(cmask.dtype), "unique": sorted(set(cmask.flatten().tolist()))}
+            pm["connector_mask"] = {
+                "shape": list(cmask.shape),
+                "dtype": str(cmask.dtype),
+                "unique": sorted(set(cmask.flatten().tolist())),
+            }
             save(f"{P}connector_out", co.hidden_states[-1], "[1, 256, 1536] connector hidden_states[-1]")
             save(f"{P}proj_out_out", cap["proj_out"][2], "[1, 256, 2560]")
-            save(f"{P}cond_learnable", cond, f"[1, 256, 2560] encoder_hidden_states for the DiT (connector_norm={model.connector_norm})")
+            save(
+                f"{P}cond_learnable",
+                cond,
+                f"[1, 256, 2560] encoder_hidden_states for the DiT (connector_norm={model.connector_norm})",
+            )
             da, _, do = cap["directvlm"]
-            save(f"{P}directvlm_in", da[0], "[1, L_text, 6144] cat(hidden_states[5], [12], [20]) at text positions (masked)")
+            save(
+                f"{P}directvlm_in",
+                da[0],
+                "[1, L_text, 6144] cat(hidden_states[5], [12], [20]) at text positions (masked)",
+            )
             save(f"{P}directvlm_norm_out", cap["directvlm_norm"][2], "[1, L_text, 6144] after RMSNorm(eps 1e-5)")
             save(f"{P}directvlm_out", do, "[1, L_text, 3840] = cond_directvlm (DiT cap_feats_2)")
             pm["directvlm_len"] = int(do.shape[1])
@@ -355,7 +401,9 @@ def main():
             pm["dit_caption_len"] = cap_len
             pm["dit_caption_len_padded"] = cap_pad
             pm["dit_unified_len_2048"] = (args.prod_size // 16) ** 2 + cap_pad
-            log(f"prompt {pi}: L_text={L_text} S_mllm={S} caption={cap_len} padded={cap_pad} unified@{args.prod_size}={pm['dit_unified_len_2048']}")
+            log(
+                f"prompt {pi}: L_text={L_text} S_mllm={S} caption={cap_len} padded={cap_pad} unified@{args.prod_size}={pm['dit_unified_len_2048']}"
+            )
 
         # ---------------- connector mask check ----------------
         with step(f"{P}connector_mask_check", 900, timings):
@@ -372,22 +420,35 @@ def main():
                 log(f"  connector check {key}: {res[key]}")
 
             def run(mask, xin=None):
-                return conn(inputs_embeds=x if xin is None else xin, attention_mask=mask, output_hidden_states=True).hidden_states[-1]
+                return conn(
+                    inputs_embeds=x if xin is None else xin, attention_mask=mask, output_hidden_states=True
+                ).hidden_states[-1]
 
             def set_causal(v):
                 for l in conn.model.layers:
                     l.self_attn.is_causal = v
 
             variant("rerun_same_as_pipeline", lambda: maxdiff(run(cmask), ref))
-            variant("num_hidden_states", lambda: len(conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True).hidden_states))
+            variant(
+                "num_hidden_states",
+                lambda: len(conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True).hidden_states),
+            )
             # is hidden_states[-1] the final-norm output?
             variant(
                 "hs_last_vs_last_hidden_state",
-                lambda: maxdiff(*(lambda o: (o.hidden_states[-1], o.last_hidden_state))(conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True))),
+                lambda: maxdiff(
+                    *(lambda o: (o.hidden_states[-1], o.last_hidden_state))(
+                        conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True)
+                    )
+                ),
             )
             variant(
                 "hs_last_vs_norm_of_hs_minus2",
-                lambda: maxdiff(*(lambda o: (o.hidden_states[-1], conn.model.norm(o.hidden_states[-2])))(conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True))),
+                lambda: maxdiff(
+                    *(lambda o: (o.hidden_states[-1], conn.model.norm(o.hidden_states[-2])))(
+                        conn.model(inputs_embeds=x, attention_mask=cmask, output_hidden_states=True)
+                    )
+                ),
             )
             variant("ones_vs_zeros_additive_mask", lambda: maxdiff(run(torch.zeros_like(cmask)), ref))
             variant("ones_vs_bool_all_true_mask", lambda: maxdiff(run(torch.ones(cmask.shape, dtype=torch.bool)), ref))
@@ -395,7 +456,10 @@ def main():
             set_causal(True)
             causal = {}
             variant("ones_vs_causal_none_mask_layers_causal", lambda: maxdiff(causal.setdefault("o", run(None)), ref))
-            variant("ones_vs_causal_2d_ones_mask_layers_causal", lambda: maxdiff(run(torch.ones(1, x.shape[1], dtype=torch.long)), ref))
+            variant(
+                "ones_vs_causal_2d_ones_mask_layers_causal",
+                lambda: maxdiff(run(torch.ones(1, x.shape[1], dtype=torch.long)), ref),
+            )
             if "o" in causal:
                 variant("ones_vs_causal_token0", lambda: maxdiff(causal["o"][:, 0], ref[:, 0]))
                 variant("ones_vs_causal_last_token", lambda: maxdiff(causal["o"][:, -1], ref[:, -1]))
@@ -421,20 +485,29 @@ def main():
             def run32(mask, xin=None, causal=False):
                 for l in c32.model.layers:
                     l.self_attn.is_causal = causal
-                return c32(inputs_embeds=x32 if xin is None else xin, attention_mask=mask, output_hidden_states=True).hidden_states[-1]
+                return c32(
+                    inputs_embeds=x32 if xin is None else xin, attention_mask=mask, output_hidden_states=True
+                ).hidden_states[-1]
 
             def meandiff(a, b):
                 return float((a - b).abs().mean())
 
             f32 = {}
             variant("fp32_ref_vs_bf16_ref", lambda: maxdiff(f32.setdefault("ones", run32(cmask.float())), ref))
-            variant("fp32_ones_vs_zeros_additive_mask", lambda: maxdiff(run32(torch.zeros_like(cmask).float()), f32["ones"]))
-            variant("fp32_ones_vs_causal", lambda: maxdiff(f32.setdefault("causal", run32(None, causal=True)), f32["ones"]))
+            variant(
+                "fp32_ones_vs_zeros_additive_mask", lambda: maxdiff(run32(torch.zeros_like(cmask).float()), f32["ones"])
+            )
+            variant(
+                "fp32_ones_vs_causal", lambda: maxdiff(f32.setdefault("causal", run32(None, causal=True)), f32["ones"])
+            )
             variant("fp32_ones_vs_causal_meanabs", lambda: meandiff(f32["causal"], f32["ones"]))
             variant("fp32_ones_vs_causal_last_token", lambda: maxdiff(f32["causal"][:, -1], f32["ones"][:, -1]))
             xp32 = x32.clone()
             xp32[:, -1] = xp32[:, -1] * -1.0
-            variant("fp32_perturb_last_token_changes_token0", lambda: maxdiff(run32(cmask.float(), xp32)[:, 0], f32["ones"][:, 0]))
+            variant(
+                "fp32_perturb_last_token_changes_token0",
+                lambda: maxdiff(run32(cmask.float(), xp32)[:, 0], f32["ones"][:, 0]),
+            )
             del c32
             res["ref_absmax"] = float(ref.float().abs().max())
             res["ref_std"] = float(ref.float().std())
@@ -442,7 +515,12 @@ def main():
             log(f"prompt {pi}: connector mask check {json.dumps(res)}")
         conds.append((cond, cond2))
         meta["per_prompt"].append(pm)
-        json.dump({"meta": meta, "timings": timings, "tensors": save.entries}, open(save.out / "manifest.json", "w"), indent=1, default=str)
+        json.dump(
+            {"meta": meta, "timings": timings, "tensors": save.entries},
+            open(save.out / "manifest.json", "w"),
+            indent=1,
+            default=str,
+        )
 
     for h in handles:
         h.remove()
@@ -475,7 +553,9 @@ def main():
         timesteps, _ = retrieve_timesteps(sched, steps, "cpu", sigmas=None, mu=mu)
         sig = sched.sigmas.clone()
         # which shift did set_timesteps apply?
-        lin = torch.linspace(float(getattr(sched, "sigma_max", 1.0)), float(sched.sigma_min), steps, dtype=torch.float64)
+        lin = torch.linspace(
+            float(getattr(sched, "sigma_max", 1.0)), float(sched.sigma_min), steps, dtype=torch.float64
+        )
         dyn = math.exp(mu) / (math.exp(mu) + (1 / lin - 1) ** 1.0)
         static = sched.config.shift * lin / (1 + (sched.config.shift - 1) * lin)
         info = {
@@ -495,7 +575,11 @@ def main():
         ts_p, sig_p, info_prod = schedule(args.prod_size, args.steps)
         meta["schedule_prod"] = info_prod
         save(f"sched_{args.prod_size}_timesteps", ts_p, f"{args.steps} steps at {args.prod_size}x{args.prod_size}")
-        save(f"sched_{args.prod_size}_sigmas", sig_p, f"{args.steps + 1} sigmas (last 0) at {args.prod_size}x{args.prod_size}")
+        save(
+            f"sched_{args.prod_size}_sigmas",
+            sig_p,
+            f"{args.steps + 1} sigmas (last 0) at {args.prod_size}x{args.prod_size}",
+        )
         ts_s, sig_s, info_small = schedule(args.dit_size, args.steps)
         meta["schedule_dit_size"] = info_small
         save(f"sched_{args.dit_size}_timesteps", ts_s, f"{args.steps} steps at {args.dit_size}x{args.dit_size}")
@@ -521,7 +605,13 @@ def main():
             t_blk = time.time() - t
         n_blocks = len(dit.layers) + len(dit.noise_refiner) + len(dit.context_refiner)
         est = t_blk * (len(dit.layers) + len(dit.noise_refiner) * n_img / (n_img + cap_pad0)) + 30
-        meta["dit_block_time_s"] = {"size": H, "seq": n_img + cap_pad0, "one_block_s": round(t_blk, 2), "forward_estimate_s": round(est, 1), "blocks": n_blocks}
+        meta["dit_block_time_s"] = {
+            "size": H,
+            "seq": n_img + cap_pad0,
+            "one_block_s": round(t_blk, 2),
+            "forward_estimate_s": round(est, 1),
+            "blocks": n_blocks,
+        }
         log(f"one DiT block at seq {n_img + cap_pad0}: {t_blk:.2f}s -> forward estimate {est:.0f}s")
 
     # ---------------- DiT forward ----------------
@@ -530,7 +620,11 @@ def main():
         log(f"DiT forward estimate {est:.0f}s exceeds budget {args.dit_budget_s}s: skipping the DiT forward")
         dit_prompts = []
     blocks = list(dit.noise_refiner) + list(dit.context_refiner) + list(dit.layers)
-    names = [f"noise_refiner{i}" for i in range(len(dit.noise_refiner))] + [f"context_refiner{i}" for i in range(len(dit.context_refiner))] + [f"layer{i:02d}" for i in range(len(dit.layers))]
+    names = (
+        [f"noise_refiner{i}" for i in range(len(dit.noise_refiner))]
+        + [f"context_refiner{i}" for i in range(len(dit.context_refiner))]
+        + [f"layer{i:02d}" for i in range(len(dit.layers))]
+    )
     for pi in dit_prompts:
         P = f"p{pi}_dit{H}_"
         pm = meta["per_prompt"][pi]
@@ -549,7 +643,9 @@ def main():
             hs.append(b.register_forward_hook(post))
         with step(f"{P}forward", int(max(600, 3 * est)), timings):
             with torch.no_grad():
-                latents = pipe.prepare_latents(1, dit.in_channels, H, W, torch.float32, torch.device("cpu"), torch.manual_seed(seed))
+                latents = pipe.prepare_latents(
+                    1, dit.in_channels, H, W, torch.float32, torch.device("cpu"), torch.manual_seed(seed)
+                )
                 t = ts_s[0]
                 timestep = (1000 - t.expand(latents.shape[0])) / 1000
                 lmi = latents.to(cond_tr.dtype).unsqueeze(2)
@@ -570,8 +666,16 @@ def main():
             h.remove()
         pm[f"wall_dit_blocks_{H}_s"] = sum_times("dit_block")
         with step(f"{P}save", 900, timings):
-            save(f"{P}latents", latents, f"[1, 16, {H // 8}, {W // 8}] fp32 noise, randn_tensor(generator=torch.manual_seed({seed}))")
-            save(f"{P}timestep", timestep, f"model timestep input (1000 - t) / 1000 for t = {float(t)} (step 0 of {args.steps})")
+            save(
+                f"{P}latents",
+                latents,
+                f"[1, 16, {H // 8}, {W // 8}] fp32 noise, randn_tensor(generator=torch.manual_seed({seed}))",
+            )
+            save(
+                f"{P}timestep",
+                timestep,
+                f"model timestep input (1000 - t) / 1000 for t = {float(t)} (step 0 of {args.steps})",
+            )
             save(f"{P}t_emb", cap["t_emb"][2], "adaln_input [1, 256] = t_embedder(timestep * 1000)")
             save(f"{P}x_emb", cap["x_emb"][2], f"[{n_img}, 3840] patch embedding (2x2 patches, 64 -> 3840)")
             a, kw, o = cap["noise_refiner0"]
@@ -580,7 +684,11 @@ def main():
             save(f"{P}noise_refiner_freqs", a[2], "complex64 RoPE [1, n_img, 64]")
             for i in range(len(dit.noise_refiner)):
                 save(f"{P}noise_refiner{i}_out", cap[f"noise_refiner{i}"][2], "")
-            save(f"{P}cap_emb_out", cap["cap_emb"][2], "[256, 3840] cap_embedder(RMSNorm + Linear) of the connector features")
+            save(
+                f"{P}cap_emb_out",
+                cap["cap_emb"][2],
+                "[256, 3840] cap_embedder(RMSNorm + Linear) of the connector features",
+            )
             a, kw, o = cap["context_refiner0"]
             save(f"{P}context_refiner_in", a[0], "[1, cap_padded, 3840] = [cap_emb_out ; directvlm_out ; zero padding]")
             save(f"{P}context_refiner_mask", a[1], "bool [1, cap_padded], padding False (zero_masked)")
@@ -591,16 +699,34 @@ def main():
             save(f"{P}unified_in", a[0], "[1, n_img + cap_padded, 3840] = [image ; caption]")
             save(f"{P}unified_mask", a[1], "bool [1, n_img + cap_padded], caption padding False")
             save(f"{P}unified_freqs", a[2], "complex64 RoPE [1, n_img + cap_padded, 64]")
-            save(f"{P}layers_out", torch.cat([cap[f"layer{i:02d}"][2] for i in range(len(dit.layers))], dim=0), "[30, n_img + cap_padded, 3840] output of each main block")
+            save(
+                f"{P}layers_out",
+                torch.cat([cap[f"layer{i:02d}"][2] for i in range(len(dit.layers))], dim=0),
+                "[30, n_img + cap_padded, 3840] output of each main block",
+            )
             save(f"{P}final_out", cap["final"][2], "[1, n_img + cap_padded, 64] final layer output (before unpatchify)")
-            save(f"{P}model_out", model_out, f"[1, 16, {H // 8}, {W // 8}] fp32 velocity (transformer output .float()); the pipeline negates it")
+            save(
+                f"{P}model_out",
+                model_out,
+                f"[1, 16, {H // 8}, {W // 8}] fp32 velocity (transformer output .float()); the pipeline negates it",
+            )
             save(f"{P}latents_step1", nxt, "fp32 latents after one FlowMatch Euler step with -model_out")
             pm[f"dit_{H}_model_out_std"] = float(model_out.std())
         meta["per_prompt"][pi] = pm
-        json.dump({"meta": meta, "timings": timings, "tensors": save.entries}, open(save.out / "manifest.json", "w"), indent=1, default=str)
+        json.dump(
+            {"meta": meta, "timings": timings, "tensors": save.entries},
+            open(save.out / "manifest.json", "w"),
+            indent=1,
+            default=str,
+        )
 
     meta["wall_total_s"] = round(time.time() - T0, 1)
-    json.dump({"meta": meta, "timings": timings, "tensors": save.entries}, open(save.out / "manifest.json", "w"), indent=1, default=str)
+    json.dump(
+        {"meta": meta, "timings": timings, "tensors": save.entries},
+        open(save.out / "manifest.json", "w"),
+        indent=1,
+        default=str,
+    )
     log(f"done: {len(save.entries)} tensors in {save.out}")
 
 
