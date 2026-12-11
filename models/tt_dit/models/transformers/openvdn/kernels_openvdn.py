@@ -30,7 +30,7 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 5
+VDN_SFPU_TAG = 6
 
 
 def enabled(name: str) -> bool:

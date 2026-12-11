@@ -56,21 +56,54 @@ sfpi_inline sfpi::vFloat recip_d(const sfpi::vFloat d) {
     return r * e + r;
 }
 
-// silu of DST tiles [0, TILES) in place, fp32 (no rounding: the q features round after the L2 norm).
+// Two rows (DST vectors 0 and 1) at a time, statement by statement, so one row's MAD fills the other's MAD latency
+// (an SFPMAD result is ready after 2 cycles), as a1's conv SiLU. d = 1 + 2^t, t = -x log2(e), into da / db.
+#define VDN_TWO_ROWS_D(a, b, da, db)                                                      \
+    a = sfpi::clamp(a, -86.0f, 86.0f);                                                     \
+    b = sfpi::clamp(b, -86.0f, 86.0f);                                                     \
+    sfpi::vFloat da = a * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;                 \
+    sfpi::vFloat db = b * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;                 \
+    sfpi::vFloat ka = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(da) << 23); /* 2^n */   \
+    sfpi::vFloat kb = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(db) << 23);             \
+    da = da - sfpi::vConstFloatPrgm1; /* n */                                              \
+    db = db - sfpi::vConstFloatPrgm1;                                                      \
+    a = a * sfpi::vConstFloatPrgm0 - da; /* f */                                           \
+    b = b * sfpi::vConstFloatPrgm0 - db;                                                   \
+    da = a * P4 + P3;                                                                      \
+    db = b * P4 + P3;                                                                      \
+    da = da * a + sfpi::vConstFloatPrgm2;                                                  \
+    db = db * b + sfpi::vConstFloatPrgm2;                                                  \
+    da = da * a + P1;                                                                      \
+    db = db * b + P1;                                                                      \
+    da = da * a + 1.0f; /* 2^f */                                                          \
+    db = db * b + 1.0f;                                                                    \
+    da = da * ka + 1.0f; /* d */                                                           \
+    db = db * kb + 1.0f;                                                                   \
+    ka = sfpi::approx_recip(da); /* r */                                                   \
+    kb = sfpi::approx_recip(db);                                                           \
+    da = 1.0f - da * ka; /* e */                                                           \
+    db = 1.0f - db * kb;
+
+// silu of DST tiles [0, TILES) in place, fp32 (no rounding: the q features round after the L2 norm). x is reloaded for
+// the product, clamped below so x < -86 gives a value under 4e-36 (exact: below 1e-35 there).
 template <int TILES>
 inline void silu_fast_tiles() {
 #pragma GCC unroll 1
-    for (int v = 0; v < TILES * TILE_VECS; ++v) {
-        const sfpi::vFloat x0 = sfpi::dst_reg[0];
-        const sfpi::vFloat d = one_plus_exp_neg(x0);
-        const sfpi::vFloat r = sfpi::approx_recip(d);
-        const sfpi::vFloat e = 1.0f - d * r;
-        // x reloaded, as a1's: fewer live LRegs; clamped below so x < -86 gives a value under 4e-36 (exact: below
-        // 1e-35 there), not x times 1 / (1 + e^86).
-        const sfpi::vFloat x1 = sfpi::clamp(sfpi::vFloat(sfpi::dst_reg[0]), -86.0f, 3.4e38f);
-        const sfpi::vFloat u = x1 * r;
-        sfpi::dst_reg[0] = u * e + u;
-        sfpi::dst_reg++;
+    for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1];
+        VDN_TWO_ROWS_D(a, b, da, db)
+        a = sfpi::dst_reg[0];
+        b = sfpi::dst_reg[1];
+        a = sfpi::clamp(a, -86.0f, 3.4e38f);
+        b = sfpi::clamp(b, -86.0f, 3.4e38f);
+        a = a * ka;  // u = x r
+        b = b * kb;
+        a = a * da + a;  // u + u e
+        b = b * db + b;
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[1] = b;
+        sfpi::dst_reg += 2;
     }
 }
 
@@ -78,15 +111,20 @@ inline void silu_fast_tiles() {
 template <int TILES, bool ROUND = true>
 inline void sigmoid_fast_tiles() {
 #pragma GCC unroll 1
-    for (int v = 0; v < TILES * TILE_VECS; ++v) {
-        const sfpi::vFloat x = sfpi::dst_reg[0];
-        const sfpi::vFloat y = recip_d(one_plus_exp_neg(x));
+    for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1];
+        VDN_TWO_ROWS_D(a, b, da, db)
+        a = ka * da + ka;  // r + r e
+        b = kb * db + kb;
         if constexpr (ROUND) {
-            sfpi::dst_reg[0] = round_bf16(y);
-        } else {
-            sfpi::dst_reg[0] = y;
+            TTI_SFPNOP;  // the rounding right behind a MAD reads a stale value
+            a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
+            b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[1] = b;
+        sfpi::dst_reg += 2;
     }
 }
 
