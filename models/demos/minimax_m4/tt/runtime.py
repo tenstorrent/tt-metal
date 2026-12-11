@@ -24,6 +24,7 @@ from loguru import logger
 import ttnn
 
 from .chunked import M4Caches, M4ChunkedLayer, allocate_m4_caches
+from .profiling import COARSE, zone
 
 
 def activation_planes(boundary_layer_idx: int, lookahead: int = 2) -> int:
@@ -55,8 +56,16 @@ class M4RuntimeConfig:
 
 
 class TtM4PrefillRuntime:
-    def __init__(self, mesh_device, cfg, weights, config: M4RuntimeConfig, *, weight_cache_path=None,
-                 expert_weight_dtype=ttnn.bfloat4_b):
+    def __init__(
+        self,
+        mesh_device,
+        cfg,
+        weights,
+        config: M4RuntimeConfig,
+        *,
+        weight_cache_path=None,
+        expert_weight_dtype=ttnn.bfloat4_b,
+    ):
         assert config.sp_axis == 0 and config.mesh_shape[1] == 1, "M4 prefill stage is an (SP, 1) ring"
         assert config.forward_chunks == 1, "packed forwards are not supported yet"
         self.mesh_device, self.cfg, self.config = mesh_device, cfg, config
@@ -67,16 +76,28 @@ class TtM4PrefillRuntime:
         self.out_planes = activation_planes(first + n, cfg.lookahead)
         t0 = time.perf_counter()
         self.layers = [
-            M4ChunkedLayer(mesh_device, cfg, weights, l, seq_len_per_chip=config.chunk_size // sp,
-                           num_links=config.num_links, expert_weight_dtype=expert_weight_dtype,
-                           cache_path=None if weight_cache_path is None else str(weight_cache_path))
+            M4ChunkedLayer(
+                mesh_device,
+                cfg,
+                weights,
+                l,
+                seq_len_per_chip=config.chunk_size // sp,
+                num_links=config.num_links,
+                expert_weight_dtype=expert_weight_dtype,
+                cache_path=None if weight_cache_path is None else str(weight_cache_path),
+            )
             for l in range(first, first + n)
         ]
         self.embedding = None
         if config.is_first_rank:
-            self.embedding = ttnn.from_torch(weights.embedding(), device=mesh_device, dtype=ttnn.bfloat16,
-                                             layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+            self.embedding = ttnn.from_torch(
+                weights.embedding(),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
         logger.info(f"[minimax_m4] built layers {first}..{first + n - 1} in {time.perf_counter() - t0:.0f}s")
         self._sink = None
         self.compiled = False
@@ -87,9 +108,13 @@ class TtM4PrefillRuntime:
 
     # ------------------------------------------------------------------ inputs
     def _shard(self, t: torch.Tensor, **kw):
-        return ttnn.from_torch(t, device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                               mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, self.config.mesh_shape,
-                                                                  dims=(0, None)), **kw)
+        return ttnn.from_torch(
+            t,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, self.config.mesh_shape, dims=(0, None)),
+            **kw,
+        )
 
     def make_chunk_input(self, token_ids: list, actual_start: int = 0):
         """First rank: the chunk's token ids, SP-sharded uint32 [1,cl] per chip (block-cyclic rows of a chunk-aligned
@@ -98,8 +123,11 @@ class TtM4PrefillRuntime:
         cl = cfg.chunk_size // sp
         assert actual_start % cfg.chunk_size == 0, "BRINGUP: chunk-aligned starts only"
         if not cfg.is_first_rank:
-            return self._shard(torch.zeros(sp, self.in_planes, cl, self.cfg.hidden, dtype=torch.bfloat16),
-                               dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            return self._shard(
+                torch.zeros(sp, self.in_planes, cl, self.cfg.hidden, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+            )
         assert len(token_ids) == cfg.chunk_size, f"pad the chunk to chunk_size={cfg.chunk_size}"
         tok = torch.tensor(token_ids, dtype=torch.int32).reshape(sp, cl)
         return self._shard(tok, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -123,32 +151,47 @@ class TtM4PrefillRuntime:
         return ttnn.concat([x] + [pre[l] for l in range(end - k, end)], dim=1) if k else x
 
     # ------------------------------------------------------------------ forward
-    def prefill_chunk(self, input_tensor, kv_cache: M4Caches, slot_id: int = 0, actual_start: int = 0,
-                      actual_end: int = 0, request_id: int = 0, **_):
+    def prefill_chunk(
+        self,
+        input_tensor,
+        kv_cache: M4Caches,
+        slot_id: int = 0,
+        actual_start: int = 0,
+        actual_end: int = 0,
+        request_id: int = 0,
+        **_,
+    ):
         """Prefill one chunk [actual_start, actual_end) of user slot_id into kv_cache. Returns this rank's D2D payload
         [1,out_planes,cl,H] per chip on a non-last rank, None on the last."""
         cfg = self.config
-        if cfg.is_first_rank:
-            x, pre = self._embed(input_tensor), {}
-        else:
-            x, pre = self._unpack(input_tensor)
+        with zone("embed" if cfg.is_first_rank else "unpack", COARSE):
+            if cfg.is_first_rank:
+                x, pre = self._embed(input_tensor), {}
+            else:
+                x, pre = self._unpack(input_tensor)
+        with zone("chunk_context", COARSE):  # positions, RoPE tables, device row tensors: once per chunk
+            ctx = self.layers[0].attn.chunk_context(actual_start, cfg.chunk_size)
         for i, layer in enumerate(self.layers):
             l = cfg.first_layer_idx + i
             q_src = self.cfg.query_source(l)
             src = x if q_src == l else pre[q_src]
-            o = layer.forward_chunk(x, src, kv_cache, user=slot_id, layer_slot=i, start=actual_start,
-                                    end=actual_end)
+            with zone(f"layer{l:02d}_{'moe' if self.cfg.is_moe(l) else 'dense'}", COARSE):
+                o = layer.forward_chunk(
+                    x, src, kv_cache, user=slot_id, layer_slot=i, start=actual_start, end=actual_end, ctx=ctx
+                )
             pre[l], x = o["pre_ffn"], o["out"]
             pre.pop(l - self.cfg.lookahead, None)  # layer l + 1 reads at most l + 1 - lookahead
             if self.taps is not None:
                 self.taps[l] = (o["pre_ffn"], o["out"])
             if self._sink is not None:
-                ttnn.synchronize_device(self.mesh_device)
-                self._sink.layers_completed(l, l + 1, slot_id, actual_start, actual_end)
+                with zone("ack_sync", COARSE):  # P7: a full device drain per layer for the completion ack
+                    ttnn.synchronize_device(self.mesh_device)
+                    self._sink.layers_completed(l, l + 1, slot_id, actual_start, actual_end)
         if cfg.is_last_rank:
             self.last_hidden = x if self.taps is not None else None
             return None
-        return self._pack(x, pre)
+        with zone("pack", COARSE):
+            return self._pack(x, pre)
 
     def compile(self, kv_cache: M4Caches) -> None:
         """Warm the program cache: one chunk per prefix bucket (chunked.prefix_buckets) on slot 0, at the bucket's last
@@ -163,8 +206,10 @@ class TtM4PrefillRuntime:
         for s in starts:
             self.prefill_chunk(self.make_chunk_input([0] * cfg.chunk_size, s), kv_cache, 0, s, s + cfg.chunk_size)
         ttnn.synchronize_device(self.mesh_device)
-        logger.info(f"[minimax_m4] compile(): {len(starts)} warm-up chunks (prefix buckets {buckets} slabs) in "
-                    f"{time.perf_counter() - t0:.1f}s")
+        logger.info(
+            f"[minimax_m4] compile(): {len(starts)} warm-up chunks (prefix buckets {buckets} slabs) in "
+            f"{time.perf_counter() - t0:.1f}s"
+        )
         self.compiled = True
 
     def set_layer_completion_sink(self, sink) -> None:
@@ -186,13 +231,23 @@ class TtM4PrefillRuntime:
     def build_kv_chunk_table(self, kv_cache, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
         """Configs "00" latent (16 tok / entry) and "01" index_k (128 tok / entry; PREFILL_M4_MIGRATE_INDEX_K, default
         1); see runners/kv_chunk_table.py."""
-        from models.demos.minimax_m4.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table, migrate_index_k
+        from models.demos.minimax_m4.tt.runners.kv_chunk_table import (
+            build_and_serialize_kv_chunk_table,
+            migrate_index_k,
+        )
 
         c = self.config
         return build_and_serialize_kv_chunk_table(
-            mesh_device=self.mesh_device, kv_cache=kv_cache, num_layers=c.num_layers, sp=c.sp_factor,
-            chunk_size=c.chunk_size, pool_ratio=self.cfg.pool_ratio, path=path, stage_layouts=stage_layouts,
-            include_index_k=migrate_index_k())
+            mesh_device=self.mesh_device,
+            kv_cache=kv_cache,
+            num_layers=c.num_layers,
+            sp=c.sp_factor,
+            chunk_size=c.chunk_size,
+            pool_ratio=self.cfg.pool_ratio,
+            path=path,
+            stage_layouts=stage_layouts,
+            include_index_k=migrate_index_k(),
+        )
 
     # ------------------------------------------------------------------ test / bring-up read-back
     def read_layer_cache(self, kv_cache: M4Caches, slot_id: int, layer_slot: int, n_tokens: int):
@@ -210,10 +265,18 @@ class TtM4PrefillRuntime:
 
         lat = natural(att._slot_prefix(kv_cache, "latent", slot_id, layer_slot, nslab * cl), nslab * cl, cl)[:n_tokens]
         r = self.cfg.pool_ratio
-        keys = natural(att._slot_prefix(kv_cache, "keys", slot_id, layer_slot, nslab * cl // r), nslab * cl // r, cl // r)
+        keys = natural(
+            att._slot_prefix(kv_cache, "keys", slot_id, layer_slot, nslab * cl // r), nslab * cl // r, cl // r
+        )
         return lat, keys[: n_tokens // r]
 
 
 def allocate_runtime_caches(mesh_device, cfg, config: M4RuntimeConfig) -> M4Caches:
-    return allocate_m4_caches(mesh_device, cfg, num_users=config.num_users, num_layers=config.num_layers,
-                              max_seq_len=config.max_seq_len, latent_dtype=config.latent_dtype)
+    return allocate_m4_caches(
+        mesh_device,
+        cfg,
+        num_users=config.num_users,
+        num_layers=config.num_layers,
+        max_seq_len=config.max_seq_len,
+        latent_dtype=config.latent_dtype,
+    )

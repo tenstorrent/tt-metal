@@ -14,9 +14,9 @@ import os
 import pytest
 import torch
 from loguru import logger
+from m4ref import M4Config, M4Reference
 
 import ttnn
-from m4ref import M4Config, M4Reference
 from models.common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
@@ -80,17 +80,31 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
     gate_out = ref.out
     if ref_quant:
         gate_out = M4Reference(cfg, BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer], quant=ref_quant)).ffn(
-            layer, ref.pre_ffn)[0]
+            layer, ref.pre_ffn
+        )[0]
     logger.info(f"reference L{layer} T={TOTAL} done; layer-output gate reference experts: {ref_quant or 'bf16'}")
 
-    dut = M4ChunkedLayer(mesh_device, cfg, w, layer, seq_len_per_chip=cl,
-                         num_links=int(os.getenv("M4_NUM_LINKS", "1")), cache_path=os.getenv("M4_WEIGHT_CACHE"))
+    dut = M4ChunkedLayer(
+        mesh_device,
+        cfg,
+        w,
+        layer,
+        seq_len_per_chip=cl,
+        num_links=int(os.getenv("M4_NUM_LINKS", "1")),
+        cache_path=os.getenv("M4_WEIGHT_CACHE"),
+    )
     caches = allocate_m4_caches(mesh_device, cfg, num_users=USERS, num_layers=1, max_seq_len=TOTAL)
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(0, None))
-    up = lambda a: ttnn.from_torch(a.reshape(sp, 1, cl, -1), device=mesh_device, dtype=ttnn.bfloat16,  # noqa: E731
-                                   layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
-    rows = lambda t: ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(  # noqa: E731
-        mesh_device, mesh_device.shape, dims=(0, 1))).reshape(-1, t.shape[-1])
+    up = lambda a: ttnn.from_torch(
+        a.reshape(sp, 1, cl, -1),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,  # noqa: E731
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=mapper,
+    )
+    rows = lambda t: ttnn.to_torch(
+        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_device.shape, dims=(0, 1))  # noqa: E731
+    ).reshape(-1, t.shape[-1])
 
     pre, out, ids = [], [], []
     for k in range(TOTAL // chunk):
@@ -99,12 +113,13 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
             src = look[s] if look is not None else data[s]
             if user == 0 and look is not None:
                 src = junk[s]
-            o = dut.forward_chunk(up(data[s]), up(src), caches, user=user, layer_slot=0, start=k * chunk,
-                                  end=(k + 1) * chunk)
+            o = dut.forward_chunk(
+                up(data[s]), up(src), caches, user=user, layer_slot=0, start=k * chunk, end=(k + 1) * chunk
+            )
             if user == 1:
                 pre.append(rows(o["pre_ffn"]))
                 out.append(rows(o["out"]))
-                ids.append(o["block_ids"])
+                ids.append(dut.attn.host_block_ids(o["block_ids"]))
         logger.info(f"chunk {k} [{k * chunk}, {(k + 1) * chunk}) done")
     ttnn.synchronize_device(mesh_device)
     pre, out, ids = torch.cat(pre), torch.cat(out), torch.cat(ids)
@@ -114,10 +129,14 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
     lat = _natural(_host(dut.attn._slot_prefix(caches, "latent", 1, 0, TOTAL // sp)).reshape(-1, cfg.head_dim), sp, cl)
     inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
     results["latent"] = _pcc("latent cache (user 1)", ref.kv_rows, lat[:, inv], 0.99)
-    keys = _natural(_host(dut.attn._slot_prefix(caches, "keys", 1, 0, TOTAL // sp // cfg.pool_ratio)).reshape(
-        -1, cfg.idx_dim), sp, cl // cfg.pool_ratio)
-    results["index_keys"] = _pcc("key cache (user 1)", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys,
-                                  0.99)
+    keys = _natural(
+        _host(dut.attn._slot_prefix(caches, "keys", 1, 0, TOTAL // sp // cfg.pool_ratio)).reshape(-1, cfg.idx_dim),
+        sp,
+        cl // cfg.pool_ratio,
+    )
+    results["index_keys"] = _pcc(
+        "key cache (user 1)", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys, 0.99
+    )
     agree, overlap = 0, 0.0
     for p in range(TOTAL):
         a = set(i for i in ids[p].tolist() if i != 0xFFFFFFFF)
