@@ -93,13 +93,14 @@ file(
     tt-llk/tt_llk_blackhole/**/*.h
     tt-llk/tt_llk_quasar/**/*.h
 )
+file(GLOB_RECURSE TT_INSIGHT_HEADERS third_party/tt-insight/include/*.hpp)
 
 target_sources(
     jitapi
     INTERFACE
         FILE_SET jit_api
         TYPE HEADERS
-        FILES ${JITAPI_FILES} ${FABRIC_HW_INC} ${COMPUTE_KERNEL_API} ${TT_LLK_HEADERS}
+        FILES ${JITAPI_FILES} ${FABRIC_HW_INC} ${COMPUTE_KERNEL_API} ${TT_LLK_HEADERS} ${TT_INSIGHT_HEADERS}
 )
 
 include(CheckFunctionExists)
@@ -144,6 +145,9 @@ target_link_libraries(
 )
 
 tt_reuse_precompile_headers(tt_metal TT::CommonPCH)
+
+# PUBLIC because the streaming profiler's public header includes tt-insight's headers.
+target_link_libraries(tt_metal PUBLIC tt_insight::tt_insight)
 
 target_include_directories(
     tt_metal
@@ -190,6 +194,13 @@ include_directories(
 
 add_subdirectory(logging)
 add_subdirectory(hw)
+# hw/ fetches the device compiler that tt-insight uses, so tt-insight is added after it.
+if(TT_USE_SYSTEM_SFPI)
+    set(TT_INSIGHT_DEVICE_COMPILER /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++)
+else()
+    set(TT_INSIGHT_DEVICE_COMPILER ${PROJECT_SOURCE_DIR}/runtime/sfpi/compiler/bin/riscv-tt-elf-g++)
+endif()
+add_subdirectory(third_party/tt-insight SYSTEM)
 add_subdirectory(hostdevcommon)
 add_subdirectory(common)
 add_subdirectory(jit_build)

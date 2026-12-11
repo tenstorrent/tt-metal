@@ -304,7 +304,15 @@ class CMakeBuild(build_ext):
         subprocess.check_call(["ls", "-hal", "runtime"], cwd=source_dir, env=build_env)
 
         # Copy needed C++ shared libraries and runtime assets into wheel (sfpi, FW etc)
-        lib_patterns = ["_ttnn.so", "_ttnncpp.so", "libtt_metal.so", "libtt-umd.so*", "libtt_stl.so", "libtracy.so*"]
+        lib_patterns = [
+            "_ttnn.so",
+            "_ttnncpp.so",
+            "libtt_metal.so",
+            "libtt_insight.so",
+            "libtt-umd.so*",
+            "libtt_stl.so",
+            "libtracy.so*",
+        ]
         runtime_patterns = [
             "hw/**/*",
         ]
@@ -378,6 +386,7 @@ class CMakeBuild(build_ext):
             "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",
             "impl/streaming_profiler/kernels/**/*",
+            "third_party/tt-insight/include/**/*",
             "include/**/*",
             "kernels/**/*",
             "tt-llk/**/*",
@@ -387,6 +396,8 @@ class CMakeBuild(build_ext):
             "pre-compiled/**/*",
         ]
         copy_tree_with_patterns(build_dir / get_lib_dir(), self.build_lib + f"/ttnn/build/lib", lib_patterns)
+        # libtt_insight.so loads its drainer sources and its device compiler from share/tt-insight.
+        copy_tree_with_patterns(build_dir / "share", self.build_lib + "/ttnn/build/share", ["tt-insight/**/*"])
         copy_tree_with_patterns(build_dir, self.build_lib + "/ttnn/build/lib", ["sfpi-version.json"])
         copy_tree_with_patterns(
             source_dir / "runtime", self.build_lib + "/ttnn/runtime", runtime_patterns, runtime_exclude_files
