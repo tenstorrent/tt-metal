@@ -28,10 +28,6 @@
 #include "tt_metal/fabric/hw/inc/api_common.h"
 #include "tt_metal/fabric/hw/inc/mesh/addrgen_api.h"
 // Horizon mesh API delegates sends to the a2a crossbar API.
-// Define FABRIC_ALL_TO_ALL here so a2a/api.h's guard passes when included via mesh.
-#ifndef FABRIC_ALL_TO_ALL
-#define FABRIC_ALL_TO_ALL
-#endif
 #include "tt_metal/fabric/hw/inc/a2a/api.h"
 
 using namespace tt::tt_fabric::common::experimental;
@@ -62,12 +58,12 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header) {
-#ifdef FABRIC_2D
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
     auto& slot = connection_manager.get(route_id);
     tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_write(
         static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, src_addr, size, noc_unicast_command_header);
 #else
-    static_assert(!SetRoute, "Horizon ConnectionManager unicast write requires FABRIC_2D");
+    static_assert(!SetRoute, "Horizon ConnectionManager unicast write requires FABRIC_2D or FABRIC_ALL_TO_ALL");
 #endif
 }
 
@@ -132,13 +128,14 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write_set_state(
     uint8_t route_id,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-#ifdef FABRIC_2D
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
     volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
     auto& slot = connection_manager.get(route_id);
     fabric_unicast_noc_unicast_write_set_state<UpdateMask>(
         packet_header, static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, command_header, packet_size_bytes);
 #else
-    static_assert(sizeof(CommandHeaderT) == 0, "Horizon ConnectionManager set_state requires FABRIC_2D");
+    static_assert(
+        sizeof(CommandHeaderT) == 0, "Horizon ConnectionManager set_state requires FABRIC_2D or FABRIC_ALL_TO_ALL");
 #endif
 }
 
@@ -218,12 +215,12 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
     uint32_t src_addr,
     uint32_t size,
     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
-#ifdef FABRIC_2D
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
     auto& slot = connection_manager.get(route_id);
     tt::tt_fabric::a2a::experimental::fabric_unicast_noc_scatter_write(
         static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
 #else
-    static_assert(!SetRoute, "Horizon ConnectionManager scatter write requires FABRIC_2D");
+    static_assert(!SetRoute, "Horizon ConnectionManager scatter write requires FABRIC_2D or FABRIC_ALL_TO_ALL");
 #endif
 }
 
@@ -441,13 +438,14 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
     uint8_t route_id,
     CommandHeaderT command_header,
     uint16_t packet_size_bytes) {
-#ifdef FABRIC_2D
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
     volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
     auto& slot = connection_manager.get(route_id);
     fabric_unicast_noc_scatter_write_set_state<UpdateMask>(
         packet_header, static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, command_header, packet_size_bytes);
 #else
-    static_assert(sizeof(CommandHeaderT) == 0, "Horizon ConnectionManager set_state requires FABRIC_2D");
+    static_assert(
+        sizeof(CommandHeaderT) == 0, "Horizon ConnectionManager set_state requires FABRIC_2D or FABRIC_ALL_TO_ALL");
 #endif
 }
 
