@@ -891,6 +891,26 @@ TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeTinyTileRowBroad
     }
 }
 
+// add/sub/mul_tiles on two 16x32 tiles under one init: the second tile reads index 1 of both operands.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixBinaryComputeQuasarTinyTile) {
+    for (const char* binary_op : {"add", "sub", "mul"}) {
+        unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
+            .num_tiles = 2,
+            .block_size = 2,
+            .tile_byte_size = 2 * 16 * 32,
+            .l1_input_data_format = tt::DataFormat::Float16_b,
+            .l1_output_data_format = tt::DataFormat::Float16_b,
+            .core = CoreCoord(0, 0),
+            .binary_op = binary_op,
+            .math_fidelity = MathFidelity::LoFi,
+            .tile = tt::tt_metal::Tile({16, 32}),
+        };
+        for (const auto& device : this->devices_) {
+            EXPECT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config)) << binary_op;
+        }
+    }
+}
+
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeColBroadcastThenDestReuseSrcB) {
     if (this->arch_ == ARCH::QUASAR) {
         GTEST_SKIP() << "Back-to-back destination-reuse tests are not yet supported on Quasar";
