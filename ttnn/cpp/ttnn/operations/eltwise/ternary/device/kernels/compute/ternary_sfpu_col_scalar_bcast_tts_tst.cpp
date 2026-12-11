@@ -14,12 +14,17 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-ALWI void process_tile(uint32_t freq, uint32_t tile_start, uint32_t num_tiles_per_cycle, uint32_t scalar) {
+// The DataflowBuffers are kernel_main's, by reference (each is its own type on Quasar).
+template <typename PredicateDfb, typename TensorDfb, typename OutDfb>
+ALWI void process_tile(
+    PredicateDfb& predicate_dfb,
+    TensorDfb& tensor_dfb,  // Either true (TTS) or false (TST) tensor
+    OutDfb& dfb_out,
+    uint32_t freq,
+    uint32_t tile_start,
+    uint32_t num_tiles_per_cycle,
+    uint32_t scalar) {
     using namespace ckernel;
-
-    DataflowBuffer predicate_dfb(dfb::in_a);
-    DataflowBuffer tensor_dfb(dfb::in_b);  // Either true (TTS) or false (TST) tensor
-    DataflowBuffer dfb_out(dfb::out);
 
 #if BCAST_A
     predicate_dfb.wait_front(num_tiles_per_cycle);  // predicate_dfb is broadcast
@@ -131,14 +136,19 @@ void kernel_main() {
 
     copy_init(dfb::in_a);
 
+    DataflowBuffer predicate_dfb(dfb::in_a);
+    DataflowBuffer tensor_dfb(dfb::in_b);  // Either true (TTS) or false (TST) tensor
+    DataflowBuffer dfb_out(dfb::out);
+
     uint32_t complete_iterations = (num_tiles + tile_start) / tile_freq;
     uint32_t remaining_iterations = (num_tiles + tile_start) % tile_freq;
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
-        process_tile(tile_freq, tile_start, num_tiles_per_cycle, scalar_value);
+        process_tile(predicate_dfb, tensor_dfb, dfb_out, tile_freq, tile_start, num_tiles_per_cycle, scalar_value);
     }
 
     if (remaining_iterations > 0) {
-        process_tile(remaining_iterations, tile_start, num_tiles_per_cycle, scalar_value);
+        process_tile(
+            predicate_dfb, tensor_dfb, dfb_out, remaining_iterations, tile_start, num_tiles_per_cycle, scalar_value);
     }
 }

@@ -32,9 +32,19 @@ void kernel_main() {
 #else
     constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
 #endif
-    DataflowBuffer cb_post_lhs(cb_post_lhs_id);
-    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+    DataflowBuffer cb_pre_lhs(cb_pre_lhs_id);
+    DataflowBuffer cb_pre_rhs(cb_pre_rhs_id);
     DataflowBuffer cb_out(dfb::out);
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer cb_post_lhs(cb_post_lhs_id);
+#else
+    auto& cb_post_lhs = cb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+#else
+    auto& cb_post_rhs = cb_pre_rhs;
+#endif
 
     compute_kernel_hw_startup(cb_post_lhs.get_id(), cb_post_rhs.get_id(), cb_out.get_id());
 #ifdef PACK_RELU
@@ -47,10 +57,10 @@ void kernel_main() {
 
     // Inline helper to process n tiles
     auto process_tiles = [&](uint32_t n) {
-        PREPROCESS(LHS, DataflowBuffer(cb_pre_lhs_id), cb_post_lhs, cb_out, n);
+        PREPROCESS(LHS, cb_pre_lhs, cb_post_lhs, cb_out, n);
         cb_post_lhs.wait_front(n);
 
-        PREPROCESS(RHS, DataflowBuffer(cb_pre_rhs_id), cb_post_rhs, cb_out, n);
+        PREPROCESS(RHS, cb_pre_rhs, cb_post_rhs, cb_out, n);
         cb_post_rhs.wait_front(n);
 
         cb_out.reserve_back(n);

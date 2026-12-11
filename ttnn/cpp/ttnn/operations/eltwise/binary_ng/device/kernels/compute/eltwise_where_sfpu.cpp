@@ -12,20 +12,18 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// The DataflowBuffers are kernel_main's, by reference (each is its own type on Quasar).
+template <typename In0Dfb, typename In1Dfb, typename OutDfb>
 ALWI void process_tile(
-    uint32_t cb_in0_id,
-    uint32_t cb_in1_id,
-    uint32_t cb_out_id,
+    In0Dfb& dfb_in0,
+    In1Dfb& dfb_in1,
+    OutDfb& dfb_out,
     const uint32_t scalar_value,
     const float* scalar_val,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle) {
     using namespace ckernel;
-
-    DataflowBuffer dfb_in0(cb_in0_id);
-    DataflowBuffer dfb_in1(cb_in1_id);
-    DataflowBuffer dfb_out(cb_out_id);
 
 #if BCAST_INPUT  // BCAST_INPUT == 1 : input B ( true or false tensor) is broadcasted
     auto& dfb_bcast = dfb_in1;
@@ -107,6 +105,10 @@ void kernel_main() {
     constexpr auto cb_in1_id = dfb::in_b;
     constexpr auto cb_out_id = dfb::out;
 
+    DataflowBuffer dfb_in0(cb_in0_id);
+    DataflowBuffer dfb_in1(cb_in1_id);
+    DataflowBuffer dfb_out(cb_out_id);
+
     compute_kernel_hw_startup(cb_in0_id, cb_out_id);
     copy_init(cb_in0_id);
     BINARY_SFPU_INIT
@@ -116,21 +118,14 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            cb_in0_id,
-            cb_in1_id,
-            cb_out_id,
-            scalar_value,
-            scalar_value_ptr,
-            tile_freq,
-            tile_start,
-            num_tiles_per_cycle);
+            dfb_in0, dfb_in1, dfb_out, scalar_value, scalar_value_ptr, tile_freq, tile_start, num_tiles_per_cycle);
     }
 
     if (remaining_iterations > 0) {
         process_tile(
-            cb_in0_id,
-            cb_in1_id,
-            cb_out_id,
+            dfb_in0,
+            dfb_in1,
+            dfb_out,
             scalar_value,
             scalar_value_ptr,
             remaining_iterations,
