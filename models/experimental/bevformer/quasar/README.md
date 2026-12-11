@@ -58,12 +58,21 @@ export TT_METAL_OPERATION_TIMEOUT_SECONDS=0              # no timeout (the defau
 export TT_METAL_DISABLE_SFPLOADMACRO=1 TT_METAL_QUASAR_NOC_API_VERSION=1
 export TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=3,2     # end of the worker grid, which starts at [2, 2] on Quasar: a 2x1 grid
 export BEVFORMER_VARIANT=base BEVFORMER_NUM_LAYERS=1 BEVFORMER_HOST_FALLBACK=1
+# The calls that abort ttsim ("killed the process" in tests/ops/STATUS_ttsim.md), on the host
+export BEVFORMER_HOST_OPS=concat@tt_resnet.py:1147,concat@tt_temporal_self_attention.py:45,\
+cumsum@tt_spatial_cross_attention.py:319,pad@tt_head.py:105,pad@tt_nms_free_coder.py:71,\
+pad@tt_nms_free_coder.py:201,pad@tt_nms_free_coder.py:230,to_layout@tt_spatial_cross_attention.py:323,\
+where@tt_head.py:106,where@tt_nms_free_coder.py:307,where@tt_nms_free_coder.py:308
 pytest -sv models/experimental/bevformer/quasar/tests/pcc/test_bevformer.py 2>&1 | tee bevformer_qsr.log
 grep -A200 "ops that ran on the host" bevformer_qsr.log
 ```
 
-A run that stops on an op without falling back, a hang or a crash, names an op to add to
-`BEVFORMER_HOST_OPS` for the next run; that op goes in the list of Quasar gaps too:
+ttsim aborts the process on a feature it lacks, which raises nothing to fall back from, so the run
+puts the calls that abort it in the per-op tests on the host. A call site keeps its line number
+only while the model's code does: after a change, take the list again from `STATUS_ttsim.md`; an
+entry no call matched is listed at exit. A run that still stops on an op without falling back, a
+hang or a crash, names an op to add to `BEVFORMER_HOST_OPS` for the next run; that op goes in the
+list of Quasar gaps too:
 
 ```sh
 # The Quasar conv2d hangs at tt_resnet.py:674: that call, or every conv2d, on the host.

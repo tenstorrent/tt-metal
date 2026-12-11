@@ -49,12 +49,19 @@ TT_METAL_SIMULATOR=<ttsim build>/libttsim.so TT_METAL_SIMULATOR_HOME=<ttsim buil
     python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
 ```
 
-Some of the cases, or one test file alone:
+Some of the cases, or one case, with the ttsim or Blackhole variables of step 3 or 4. Through
+`run_op_tests.py` the result goes into `STATUS_<platform>`; through `pytest` it does not, and a ttsim
+abort ends that run:
 
 ```sh
 python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py -k "test_add or test_softmax"
-pytest models/experimental/bevformer/quasar/tests/ops/test_softmax.py
+python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py -k "test_logit and tt_decoder_173"
+pytest models/experimental/bevformer/quasar/tests/ops/test_logit.py -k tt_decoder_173
 ```
+
+`-k` matches substrings: `tt_decoder_173` also picks `tt_decoder_173_2` if there is one, and a call
+site id names a case of every op called on that line (`tt_nms_free_coder_232` is in `test_eq.py` and
+`test_gt.py`), so name the test file too.
 
 ### 1. Record
 
@@ -94,5 +101,6 @@ child goes on with the next cases. A tt-device-mcp job has 25 minutes; split a l
 
 `run_op_tests.py` keeps the result of every case in `STATUS_<platform>.json` and writes them to
 `STATUS_<platform>.md`: [STATUS_blackhole.md](STATUS_blackhole.md), [STATUS_ttsim.md](STATUS_ttsim.md).
-A run updates the cases it runs, so `-k` parts add up; delete the json to start over without
-regenerating. The md lists the counts per op and every failed, xfail or not run case with why.
+A run updates the cases it runs, so `-k` parts add up, also when they run at the same time: each
+save writes the run's own cases over the json as it is on disk then. Delete the json to start over
+without regenerating. The md lists the counts per op and every failed, xfail or not run case with why.
