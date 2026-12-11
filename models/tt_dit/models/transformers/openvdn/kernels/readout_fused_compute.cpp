@@ -317,13 +317,16 @@ void kernel_main() {
             cb_wait_front(cb_g, HEAD_TILES);
             cb_wait_front(cb_x, HEAD_TILES);
             tile_regs_acquire();
-            copy_init_for(cb_g);
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                copy_to(cb_g, c, c);
-            }
+            // x first, then the gate: the gate's SrcA copies (FPU) are behind the unpacks to DST, and the SFPU
+            // waits for the FPU. With the copies the other way round the SFPU read x before it had landed (job
+            // 271981: x and the gate pack right from DST, their SFPU product does not).
             copy_init_for(cb_x);
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 copy_to(cb_x, c, 4 + c);
+            }
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_g, c, c);
             }
             if constexpr (!(SKIP & (512 | 1024))) {
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
