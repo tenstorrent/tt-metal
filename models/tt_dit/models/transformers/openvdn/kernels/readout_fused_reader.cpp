@@ -16,8 +16,10 @@
 // GATE 1: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns), 4 tiles a unit into cb_g.
 // GATE 2: the gate_down rows `[1, 1, R, 128]` bf16, 4 tiles a unit into cb_d, and once gate_up's weight
 //    `[128, h 128]` and bias `[1, h 128]` (bias in row 0 of each tile) for this device's heads, bf16.
+// FEATURES: instead of q (and the gate), the q features and the gate from readout_prep (unit-major
+//    `[1, 1, 32 units, 128]` bf16, pages 4 u ..), 4 tiles a unit into cb_qn (and cb_g).
 //
-// Compile-time args: GATE, PRE_SPLIT, then the tensor accessor args of q, state (hi), w, gate (or gate_down), gate_up
+// Compile-time args: GATE, PRE_SPLIT, FEATURES, then the tensor accessor args of q, state (hi), w, gate (or gate_down), gate_up
 // weight, bias, state lo.
 // Runtime args: q, state, w addresses, first unit, number of units, heads, RT, row_tile0, stride_tiles, gate (or
 // gate_down), gate_up weight, bias, state lo addresses.
@@ -35,6 +37,7 @@ constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_hi = 3;
 constexpr uint32_t cb_lo = 4;
+constexpr uint32_t cb_qn = 5;
 constexpr uint32_t cb_wrows = 6;
 constexpr uint32_t cb_g = 7;
 constexpr uint32_t cb_d = 10;
@@ -63,7 +66,8 @@ void kernel_main() {
 
     constexpr uint32_t GATE = get_compile_time_arg_val(0);
     constexpr bool PRE_SPLIT = get_compile_time_arg_val(1) != 0;
-    constexpr auto q_args = TensorAccessorArgs<2>();
+    constexpr bool FEATURES = get_compile_time_arg_val(2) != 0;
+    constexpr auto q_args = TensorAccessorArgs<3>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -72,7 +76,7 @@ void kernel_main() {
     constexpr auto lo_args = TensorAccessorArgs<bg_args.next_compile_time_args_offset()>();
 
     Noc noc;
-    DataflowBuffer q_buf(cb_q);
+    DataflowBuffer q_buf(FEATURES ? cb_qn : cb_q);
     DataflowBuffer w_buf(cb_w);
     DataflowBuffer wrows_buf(cb_wrows);
     const auto q = TensorAccessor(q_args, q_addr);
@@ -171,13 +175,19 @@ void kernel_main() {
         }
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             noc.async_read(
-                q, q_buf, q_bytes, {.page_id = row_tile * col_tiles + head * HEAD_TILES + c}, {.offset_bytes = c * q_bytes});
+                q,
+                q_buf,
+                q_bytes,
+                {.page_id = FEATURES ? u * HEAD_TILES + c : row_tile * col_tiles + head * HEAD_TILES + c},
+                {.offset_bytes = c * q_bytes});
             if constexpr (GATE != 0) {
                 noc.async_read(
                     gate,
                     g_buf,
                     q_bytes,
-                    {.page_id = GATE == 2 ? row_tile * HEAD_TILES + c : row_tile * col_tiles + head * HEAD_TILES + c},
+                    {.page_id = FEATURES  ? u * HEAD_TILES + c
+                                : GATE == 2 ? row_tile * HEAD_TILES + c
+                                            : row_tile * col_tiles + head * HEAD_TILES + c},
                     {.offset_bytes = c * q_bytes});
             }
         }

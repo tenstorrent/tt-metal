@@ -239,6 +239,31 @@ def test_readout_fused_kernel(mesh_device):
     if bad_split:
         failures.append(f"pre-split state: {bad_split} elements differ from the in-kernel split")
 
+    # The q features and gate computed ahead (ReadoutPrep, launched alone here; beside the delta solve in the block):
+    # the readout from them must match the one-launch readout bitwise, gated and ungated.
+    for gated in (True, False):
+        prep = kernels.ReadoutPrep(q_tt, frames=f, row0=row0, frame_stride=slot, gate_rows=gate_rows if gated else None)
+        ref_tt, post_tt = rows_tt(ttnn.bfloat16 if gated else ttnn.float32), rows_tt(ttnn.bfloat16 if gated else ttnn.float32)
+        extra = dict(gate_rows=gate_rows) if gated else {}
+        kernels.readout_fused(q_tt, (hi_tt, lo_tt), w_tt, ref_tt, row0=row0, frame_stride=slot, **extra)
+
+        def post():
+            return kernels.readout_fused(q_tt, (hi_tt, lo_tt), w_tt, post_tt, row0=row0, frame_stride=slot, prep=prep, **extra)
+
+        prep.launch()
+        post()
+        ttnn.synchronize_device(mesh_device)
+        bad_prep = int((ttnn.to_torch(post_tt) != ttnn.to_torch(ref_tt)).sum())
+        prep_ms, post_ms = _traced_ms(mesh_device, prep.launch), _traced_ms(mesh_device, post)
+        prep48_ms = _traced_ms(mesh_device, lambda: prep.launch(72))
+        logger.info(
+            f"readout prep ({'gated' if gated else 'ungated'}): prep alone {prep_ms * 1e3:.1f} us on the whole grid, "
+            f"{prep48_ms * 1e3:.1f} us on the 48 cores the solve leaves, "
+            f"readout after it {post_ms * 1e3:.1f} us traced per launch; {bad_prep} elements differ from the one-launch readout"
+        )
+        if bad_prep:
+            failures.append(f"readout prep ({'gated' if gated else 'ungated'}): {bad_prep} elements differ")
+
     # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): gated against the ungated kernel's
     # fp32 readout times the gate, rounded once.
     fs, slots, row0s, totals = 24, 96, 128, 2560
