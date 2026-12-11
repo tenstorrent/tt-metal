@@ -341,9 +341,15 @@ def test_routed_layouts_without_own_files(tmp_path, monkeypatch):
     mixed.mark_weight_cache_complete("bf8", fused_decode=True)
     assert mixed.weight_cache_is_complete("bf8", fused_decode=True)
     assert not routed.weight_cache_is_complete("bf8")  # the mixed build wrote EP files for some layers only
-    # Without GPT_OSS_PREFILL_GPTQ every fused layer holds EP weights.
+    # Without GPT_OSS_PREFILL_GPTQ every fused layer holds EP weights, and so does the batched dense-decode model
+    # (routed_tp_dense_supported needs GPTQ): its build writes EP files, so a dense build without them is incomplete.
     monkeypatch.delenv(PREFILL_GPTQ)
     assert _args(tmp_path, routed="1", tp_stream_layers="all")._routed_prefill_weights_version(True, False) == "1:ep"
+    (tmp_path / "no_gptq").mkdir()
+    _args(tmp_path / "no_gptq", routed=None).mark_weight_cache_complete("bf8", dense_moe=True)  # routed prefill off
+    no_gptq = _args(tmp_path / "no_gptq", routed="1", tp_stream_layers="all")
+    assert no_gptq._routed_prefill_weights_version(False, True) == "1:ep"
+    assert not no_gptq.weight_cache_is_complete("bf8", dense_moe=True)
 
 
 def test_routed_marker_without_layout(tmp_path, monkeypatch):

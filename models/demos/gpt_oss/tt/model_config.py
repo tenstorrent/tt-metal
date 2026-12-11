@@ -558,13 +558,14 @@ class ModelArgs:
     def _routed_prefill_mode(fused_decode, dense_moe, gptq, tp_stream_layers, n_layers):
         """The routed prefill experts' layout of a build (experts/prefill_routed.py RoutedPrefillExperts; mlp.py picks
         it per layer), recorded in the marker as the end of the routed version:
-        "dense": the batched dense-decode model's experts read its dense MoE weights (dense TP mode; no routed files);
+        "dense": the batched dense-decode model's experts read its dense MoE weights (dense TP mode, GPT_OSS_PREFILL_GPTQ:
+        routed_tp_dense_supported; no routed files; without GPTQ that model's prefill keeps EP weights, as below);
         "tp": every layer reads the fused decode's expert streams (TP mode, GPT_OSS_PREFILL_GPTQ: routed_tp_stream_
         supported); it caches only biases, which it rebuilds from the streams when missing (no HF weights needed);
         "ep": every layer holds expert-parallel weights of its own (the experts_routed_ep files, written only when the
         HF weights are loaded); "tp+ep=<layers>": TP mode except those layers (no rounded part in their streams),
         which hold EP weights. A cache whose recorded builds only had another layout lacks this one's EP files."""
-        if dense_moe:
+        if dense_moe and gptq:
             return "dense"
         tp = set(tp_stream_layers) if fused_decode and gptq else set()
         ep = [i for i in range(n_layers) if i not in tp]

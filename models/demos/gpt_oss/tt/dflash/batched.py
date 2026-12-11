@@ -21,6 +21,7 @@ Passes (device tensors throughout; one trace per round, the acceptance on device
       accepted ones are rewritten by the next round's block before they are read).
 """
 
+import copy
 import math
 import os
 import struct
@@ -1025,7 +1026,14 @@ class BatchedDraft:
             )
         from ..model import create_rope_setup
 
-        self.rope = create_rope_setup(mesh, target.hf_config, max_local_batch_size=U32, datatype=ttnn.bfloat16)
+        # a round anchored at the last position (max_positions - 1) runs its block past it: the table covers every row
+        # of that block (YaRN's cos / sin of a position do not depend on the table's length)
+        rope_config = target.hf_config
+        rope_len = max_positions + self.block
+        if getattr(rope_config, "max_position_embeddings", 131072) < rope_len:
+            rope_config = copy.copy(rope_config)
+            rope_config.max_position_embeddings = -(-rope_len // 32) * 32
+        self.rope = create_rope_setup(mesh, rope_config, max_local_batch_size=U32, datatype=ttnn.bfloat16)
         # all rows' Q / K norms and RoPE at once (prefill layout, per-row cos / sin); K / V written by BatchedKVWrite,
         # attention by the block-attention kernels
         self.ck = ttnn.WormholeComputeKernelConfig(
