@@ -112,7 +112,12 @@ void kernel_main() {
                 if (((dst ^ src) & NOC_SELF_READ_PHASE_MASK) == 0) {
                     tt_memmove<true, true, true, noc_max_burst_bytes>(noc, dst, src, w.take);
                 } else {
+#if defined(ARCH_QUASAR)
+                    // A NoC write does not invalidate the RISC cache: read the NoC-filled scratch uncached.
+                    last_store = riscv_copy_elements(dst, src + MEM_L1_UNCACHED_BASE, w.take);
+#else
                     last_store = riscv_copy_elements(dst, src, w.take);
+#endif
                 }
                 region_offset += w.read_bytes;
                 slot_offset += w.take;

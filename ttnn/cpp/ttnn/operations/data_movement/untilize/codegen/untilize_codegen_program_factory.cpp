@@ -87,7 +87,16 @@ KernelSpec make_reader(uint32_t read_batch) {
 }
 
 KernelSpec make_compute(
-    const KernelSpecName& name, uint32_t per_core_block_cnt, uint32_t wt, uint32_t max_bct, bool fp32) {
+    const KernelSpecName& name,
+    uint32_t per_core_block_cnt,
+    uint32_t wt,
+    uint32_t max_bct,
+    bool fp32,
+    bool unpack_to_dest) {
+    ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32};
+    if (unpack_to_dest) {
+        compute_cfg.unpack_modes.insert({IN_DFB, UnpackMode::UnpackToDest});
+    }
     return KernelSpec{
         .unique_id = name,
         .source = kernel_path("compute_untilize.cpp"),
@@ -97,7 +106,7 @@ KernelSpec make_compute(
              DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
         .compile_time_args =
             {{"per_core_block_cnt", per_core_block_cnt}, {"per_core_block_tile_cnt", wt}, {"max_bct", max_bct}},
-        .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = fp32},
+        .hw_config = compute_cfg,
     };
 }
 
@@ -123,6 +132,8 @@ struct CommonArgs {
     uint32_t tile_size_for_planning;
     uint32_t out_elem_size;
     bool fp32;
+    // Quasar cannot unpack 32-bit data into SrcA. WH/BH keep SrcA: exact for these dtypes and faster on small calls.
+    bool unpack_to_dest;
     uint32_t max_bct;
     uint32_t dram_alignment;
     // Live L1 headroom, sampled once in create_program_artifacts -- see kUsableL1Note.
@@ -154,10 +165,10 @@ void add_compute_groups(
     const CoreRangeSet& cg2,
     uint32_t block_cnt_2,
     uint32_t wt_2) {
-    spec.kernels.push_back(make_compute(COMPUTE, block_cnt_1, wt_1, a.max_bct, a.fp32));
+    spec.kernels.push_back(make_compute(COMPUTE, block_cnt_1, wt_1, a.max_bct, a.fp32, a.unpack_to_dest));
     spec.work_units.push_back(WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = cg1});
     if (!cg2.empty()) {
-        spec.kernels.push_back(make_compute(COMPUTE_CLIFF, block_cnt_2, wt_2, a.max_bct, a.fp32));
+        spec.kernels.push_back(make_compute(COMPUTE_CLIFF, block_cnt_2, wt_2, a.max_bct, a.fp32, a.unpack_to_dest));
         spec.work_units.push_back(
             WorkUnitSpec{.name = "cliff", .kernels = {READER, WRITER, COMPUTE_CLIFF}, .target_nodes = cg2});
     }
@@ -457,6 +468,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeCodegenProgramFactory::create_p
     DataType in_dtype = input.dtype();
     DataType out_dtype = output.dtype();
     a.fp32 = needs_dst_accum(in_dtype);
+    a.unpack_to_dest = a.fp32 && a.device->arch() == tt::ARCH::QUASAR;
     a.max_bct = max_block_ct(a.fp32);
     a.in_fmt = tt::tt_metal::cb_dataformat_for(in_dtype);
     a.out_fmt = tt::tt_metal::cb_dataformat_for(out_dtype);

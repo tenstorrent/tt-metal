@@ -97,8 +97,10 @@ void kernel_main() {
 
         // Staged-copy drain: RISC stores can retire after push_back, so the consumer could read the page before
         // they land. A blocking read-back of the last store (matched by its start address on Wormhole) waits for them.
-        // The DFB write pointer is the uncached alias on Quasar, so there is nothing to drain there.
-#if !defined(ARCH_QUASAR)
+        // On Quasar the stores go through the uncached alias, which still needs a fence to order them before the push.
+#if defined(ARCH_QUASAR)
+        __asm__ __volatile__("fence" ::: "memory");
+#else
         constexpr uint32_t staged_end = in1_direct ? IN0_STICK_SIZE : IN0_STICK_SIZE + IN1_STICK_SIZE;
         (void)ckernel::load_blocking(
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_addr + ((staged_end - 1) & ~1U)));

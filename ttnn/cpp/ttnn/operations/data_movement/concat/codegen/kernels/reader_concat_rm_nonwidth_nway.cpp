@@ -34,8 +34,8 @@ constexpr bool consecutive_address_words(std::index_sequence<Index...>) {
 static_assert(!UNIFORM_PLACEMENT || consecutive_address_words(std::make_index_sequence<NUM_INPUTS>{}));
 
 // Mixed DRAM/L1 inputs carry distinct accessor types, so the one to read through is picked by walking the inputs.
-template <uint32_t Index>
-FORCE_INLINE void read_stick(Noc& noc, DataflowBuffer& cb, uint32_t input, uint32_t stick_id, uint32_t l1_offset) {
+template <uint32_t Index, typename Dfb>
+FORCE_INLINE void read_stick(Noc& noc, Dfb& cb, uint32_t input, uint32_t stick_id, uint32_t l1_offset) {
     if constexpr (UNIFORM_PLACEMENT) {
         constexpr auto args = InputToken<0>::args;
         constexpr uint32_t page_bytes = InputToken<0>::args_t::AlignedPageSize;
