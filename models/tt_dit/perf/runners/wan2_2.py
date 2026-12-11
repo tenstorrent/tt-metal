@@ -5,8 +5,8 @@
 """Wan2.2 runners: the full pipeline (t2v, i2v) and the transformer block.
 
 The pipeline runner builds what `tests/models/wan2_2/test_performance_wan.py` builds; the block runner
-does what `test_transformer_wan.py::test_wan_transformer_block` does, with the torch block as its torch
-side. Model code is imported inside `build`, so importing this module stays cheap.
+runs `test_transformer_wan.py::test_wan_transformer_block` through the code they share
+(models/transformers/wan2_2/block_io.py), with the torch block as its torch side. Model code is imported inside `build`, so importing this module stays cheap.
 
 accuracy_mode keys (tt side):
 - `quant`: per-layer precision, `QuantConfig` spelled out. Keys are the layers
@@ -365,57 +365,23 @@ class Wan22PipelineRunner(Runner):
 
 # ----------------------------------------------------------------------------- transformer block
 
-# Wan2.2 A14B transformer, as in tests/models/wan2_2/test_transformer_wan.py.
-BLOCK_CHECKPOINT = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
-DIM = 5120
-FFN_DIM = 13824
-NUM_HEADS = 40
-HEAD_DIM = DIM // NUM_HEADS
-PATCH_SIZE = (1, 2, 2)
-CROSS_ATTN_NORM = True
-EPS = 1e-6
 
+def _block_layout(spec):
+    from ...models.transformers.wan2_2.block_io import layout_for_machine
 
-def _block_inputs(inputs: dict[str, Any]):
-    """The test's random inputs, from the config's seed, identical on both sides."""
-    import torch
-
-    from ...utils.mochi import stack_cos_sin
-
-    p_t, p_h, p_w = PATCH_SIZE
-    n = (inputs["T"] // p_t) * (inputs["H"] // p_h) * (inputs["W"] // p_w)
-    generator = torch.Generator().manual_seed(inputs.get("seed", 0))
-    spatial = torch.randn((1, n, DIM), generator=generator)
-    prompt = torch.randn((1, inputs["prompt_seq_len"], DIM), generator=generator)
-    temb = torch.randn((1, 6, DIM), generator=generator)
-    rope_cos = torch.randn(1, n, 1, HEAD_DIM // 2, generator=generator)
-    rope_sin = torch.randn(1, n, 1, HEAD_DIM // 2, generator=generator)
-    torch_rope_cos, torch_rope_sin = stack_cos_sin(rope_cos, rope_sin)
-    return n, spatial, prompt, temb, torch_rope_cos, torch_rope_sin
-
-
-def _torch_block(block_index: int):
-    import torch
-    from diffusers import WanTransformer3DModel as TorchWanTransformer3DModel
-    from huggingface_hub import constants as hf_constants
-
-    from ...utils.hf_local_mirror import ensure_cached
-
-    ensure_cached(BLOCK_CHECKPOINT)
-    parent = TorchWanTransformer3DModel.from_pretrained(
-        BLOCK_CHECKPOINT,
-        subfolder="transformer",
-        torch_dtype=torch.float32,
-        trust_remote_code=True,
-        local_files_only=hf_constants.HF_HUB_OFFLINE,
-    )
-    block = parent.blocks[block_index]
-    block.eval()
-    return block
+    try:
+        return layout_for_machine(spec.machine_spec["name"])
+    except KeyError as e:
+        raise SpecError(f"{spec.source or spec.id}: {e.args[0]}") from None
 
 
 @register("wan2.2", "transformer_block")
 class Wan22TransformerBlockRunner(Runner):
+    """`test_wan_transformer_block`, through models/transformers/wan2_2/block_io.py: the same mesh layout per
+    machine, inputs, device upload and torch reference. The torch side reads and writes the reference in
+    the golden cache, TT_DIT_TEST_GOLDEN_CACHE_DIR or else ~/.cache/tt_dit/golden, which the test shares
+    when that variable is set."""
+
     TT_ACCURACY_KEYS = frozenset()
     TORCH_ACCURACY_KEYS = frozenset({"dtype"})
     INPUT_KEYS = frozenset({"T", "H", "W", "prompt_seq_len", "seed", "block"})
@@ -430,86 +396,83 @@ class Wan22TransformerBlockRunner(Runner):
         if self.spec.accuracy_mode.get("dtype", "fp32") not in ("fp32", "bf16"):
             raise SpecError(f"{where}: accuracy_mode.dtype must be 'fp32' or 'bf16'")
         if self.is_tt:
-            _preset(self.spec)
+            _block_layout(self.spec)
 
     def device_params(self) -> dict[str, Any]:
-        return _device_params(_preset(self.spec))
+        return _block_layout(self.spec).device_params()
 
     def build(self, mesh_device) -> None:
         import torch
 
+        from ...models.transformers.wan2_2.block_io import load_torch_transformer, random_block_inputs
+
+        inputs = self.spec.input_spec
         self.mesh_device = mesh_device
-        self.torch_block = _torch_block(self.spec.input_spec.get("block", 0))
+        parent, self.commit_hash = load_torch_transformer()
+        self.config = parent.config
+        self.inputs = random_block_inputs(
+            self.config,
+            T=inputs["T"],
+            H=inputs["H"],
+            W=inputs["W"],
+            prompt_seq_len=inputs["prompt_seq_len"],
+            seed=inputs.get("seed", 0),
+        )
+        torch_block = parent.blocks[inputs.get("block", 0)].eval()
+        del parent
         if not self.is_tt:
             dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[self.spec.accuracy_mode.get("dtype", "fp32")]
-            self.torch_block = self.torch_block.to(dtype)
+            self.torch_block = torch_block.to(dtype)
             return
 
+        from ...models.transformers.wan2_2.block_io import block_kwargs
         from ...models.transformers.wan2_2.transformer_wan import WanTransformerBlock
         from ...parallel.config import DiTParallelConfig, ParallelFactor
         from ...parallel.manager import CCLManager
 
-        preset = _preset(self.spec)
+        self.layout = _block_layout(self.spec)
         shape = tuple(mesh_device.shape)
-        self.sp_axis, self.tp_axis = preset["sp_axis"], preset["tp_axis"]
+        sp_axis, tp_axis = self.layout.sp_axis, self.layout.tp_axis
         parallel_config = DiTParallelConfig(
-            tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=shape[self.tp_axis]),
-            sequence_parallel=ParallelFactor(mesh_axis=self.sp_axis, factor=shape[self.sp_axis]),
+            tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=shape[tp_axis]),
+            sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=shape[sp_axis]),
             cfg_parallel=None,
         )
-        ccl_manager = CCLManager(mesh_device=mesh_device, num_links=preset["num_links"], topology=_topology(preset))
+        ccl_manager = CCLManager(
+            mesh_device=mesh_device, num_links=self.layout.num_links, topology=self.layout.topology
+        )
         self.tt_block = WanTransformerBlock(
-            dim=DIM,
-            ffn_dim=FFN_DIM,
-            num_heads=NUM_HEADS,
-            cross_attention_norm=CROSS_ATTN_NORM,
-            eps=EPS,
+            **block_kwargs(self.config),
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
             parallel_config=parallel_config,
-            is_fsdp=preset["is_fsdp"],
+            is_fsdp=self.layout.is_fsdp,
         )
-        self.tt_block.load_torch_state_dict(self.torch_block.state_dict())
-        del self.torch_block
+        self.tt_block.load_torch_state_dict(torch_block.state_dict())
 
     def run(self) -> Output:
-        import torch
-
-        n, spatial, prompt, temb, rope_cos, rope_sin = _block_inputs(self.spec.input_spec)
         if not self.is_tt:
-            dtype = next(self.torch_block.parameters()).dtype
-            start = time.perf_counter()
-            with torch.no_grad():
-                out = self.torch_block(
-                    hidden_states=spatial.to(dtype),
-                    encoder_hidden_states=prompt.to(dtype),
-                    temb=temb.to(dtype),
-                    rotary_emb=[rope_cos.to(dtype), rope_sin.to(dtype)],
-                )
-            return Output(kind="tensor", tensor=out.float(), timings={"run": time.perf_counter() - start})
-        return self._run_tt(n, spatial, prompt, temb, rope_cos, rope_sin)
+            return self._run_torch()
+        return self._run_tt()
 
-    def _run_tt(self, n, spatial, prompt, temb, torch_rope_cos, torch_rope_sin) -> Output:
+    def _run_torch(self) -> Output:
+        from ...models.transformers.wan2_2.block_io import torch_block_reference
+        from ...utils.golden import DEFAULT_HARNESS_GOLDEN_DIR
+
+        start = time.perf_counter()
+        out = torch_block_reference(
+            self.torch_block, self.inputs, commit_hash=self.commit_hash, golden_dir=DEFAULT_HARNESS_GOLDEN_DIR
+        )
+        # From the golden cache this times a file read, not the block; a cpu reference reports no speedup anyway.
+        return Output(kind="tensor", tensor=out.float(), timings={"run": time.perf_counter() - start})
+
+    def _run_tt(self) -> Output:
         import ttnn
 
-        from ...utils.mochi import get_rot_transformation_mat
-        from ...utils.padding import pad_vision_seq_parallel
-        from ...utils.tensor import bf16_tensor, bf16_tensor_2dshard, from_torch
+        from ...models.transformers.wan2_2.block_io import block_inputs_to_device, gather_block_output
 
-        mesh, sp_axis, tp_axis = self.mesh_device, self.sp_axis, self.tp_axis
-        sp_factor = tuple(mesh.shape)[sp_axis]
-        rope_cos = pad_vision_seq_parallel(torch_rope_cos.permute(0, 2, 1, 3), num_devices=sp_factor)
-        rope_sin = pad_vision_seq_parallel(torch_rope_sin.permute(0, 2, 1, 3), num_devices=sp_factor)
-        spatial_padded = pad_vision_seq_parallel(spatial.unsqueeze(0), num_devices=sp_factor)
-        tensors = dict(
-            spatial_1BND=bf16_tensor_2dshard(spatial_padded, device=mesh, shard_mapping={sp_axis: 2, tp_axis: 3}),
-            prompt_1BLP=bf16_tensor(prompt.unsqueeze(0), device=mesh),
-            temb_1BTD=from_torch(temb.unsqueeze(0), device=mesh, dtype=ttnn.float32, mesh_axes=[..., tp_axis]),
-            N=n,
-            rope_cos=from_torch(rope_cos, device=mesh, dtype=ttnn.float32, mesh_axes=[..., sp_axis, None]),
-            rope_sin=from_torch(rope_sin, device=mesh, dtype=ttnn.float32, mesh_axes=[..., sp_axis, None]),
-            trans_mat=bf16_tensor(get_rot_transformation_mat(), device=mesh),
-        )
+        mesh, sp_axis, tp_axis = self.mesh_device, self.layout.sp_axis, self.layout.tp_axis
+        tensors = block_inputs_to_device(self.inputs, mesh, sp_axis=sp_axis, tp_axis=tp_axis)
         timing = self.spec.output_spec.get("timing", {})
         for _ in range(timing.get("warmup_runs", 1)):
             self.tt_block(**tensors)
@@ -521,12 +484,7 @@ class Wan22TransformerBlockRunner(Runner):
             out = self.tt_block(**tensors)
             ttnn.synchronize_device(mesh)
             durations.append(time.perf_counter() - start)
-        concat_dims = [None, None]
-        concat_dims[sp_axis], concat_dims[tp_axis] = 2, 3
-        out = ttnn.to_torch(
-            out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, dims=concat_dims, mesh_shape=tuple(mesh.shape))
-        )
-        out = out[:, :, :n, :].squeeze(0)
+        out = gather_block_output(out, mesh, sp_axis=sp_axis, tp_axis=tp_axis, n=self.inputs.n).squeeze(0)
         return Output(kind="tensor", tensor=out.float(), timings={"run": float(np.mean(durations))})
 
     def resolved_accuracy_mode(self) -> dict[str, Any]:

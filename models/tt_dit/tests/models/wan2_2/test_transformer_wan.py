@@ -6,22 +6,27 @@ import time
 
 import pytest
 import torch
-from diffusers import WanTransformer3DModel as TorchWanTransformer3DModel
-from huggingface_hub import constants as hf_constants
 from loguru import logger
 
 import ttnn
 
+from ....models.transformers.wan2_2.block_io import (
+    LAYOUTS,
+    MeshLayout,
+    block_inputs_to_device,
+    block_kwargs,
+    gather_block_output,
+    load_torch_transformer,
+    random_block_inputs,
+    torch_block_reference,
+)
 from ....models.transformers.wan2_2.transformer_wan import WanTransformer3DModel, WanTransformerBlock
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....utils.check import assert_quality
 from ....utils.golden import load_golden, save_golden
-from ....utils.hf_local_mirror import ensure_cached
-from ....utils.mochi import get_rot_transformation_mat, stack_cos_sin
-from ....utils.padding import pad_vision_seq_parallel
-from ....utils.tensor import bf16_tensor, bf16_tensor_2dshard, float32_tensor, from_torch, local_device_to_torch
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.tensor import bf16_tensor, float32_tensor, from_torch, local_device_to_torch
+from ....utils.test import skip_if_unsupported_num_links
 
 # ---------------------------------------------------------------------------
 # Wan2.2-T2V-14B model configuration
@@ -51,21 +56,8 @@ def _load_model_and_golden(test_name, param_id):
     Returns ``(commit_hash, golden, torch_model)`` where ``golden`` is None if no cached
     golden data exists for this commit/test/param.
     """
-    ensure_cached(CHECKPOINT_NAME)
-    _, commit_hash = TorchWanTransformer3DModel.load_config(
-        CHECKPOINT_NAME, subfolder="transformer", return_commit_hash=True
-    )
-    logger.info(f"Loaded {CHECKPOINT_NAME} (subfolder=transformer) at commit: {commit_hash}")
-
+    torch_model, commit_hash = load_torch_transformer(CHECKPOINT_NAME)
     golden = load_golden(commit_hash, test_name, param_id)
-
-    torch_model = TorchWanTransformer3DModel.from_pretrained(
-        CHECKPOINT_NAME,
-        subfolder="transformer",
-        torch_dtype=torch.float32,
-        trust_remote_code=True,
-        local_files_only=hf_constants.HF_HUB_OFFLINE,  # diffusers ignores HF_HUB_OFFLINE for sharded checkpoints
-    )
     return commit_hash, golden, torch_model
 
 
@@ -121,45 +113,36 @@ def _make_wan_transformer(*, mesh_device, ccl_manager, parallel_config, is_fsdp,
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-COMMON_MESH_PARAMS = [
-    pytest.param(
-        (2, 2), 0, 1, 2, line_params_req_exact_devices, ttnn.Topology.Linear, False, id="2x2sp0tp1nl2_line_is_fsdp0"
-    ),
-    pytest.param(
-        (2, 4), 0, 1, 1, line_params_req_exact_devices, ttnn.Topology.Linear, True, id="2x4sp0tp1nl1_line_is_fsdp1"
-    ),
-    pytest.param(
-        (2, 4), 1, 0, 1, line_params_req_exact_devices, ttnn.Topology.Linear, True, id="2x4sp1tp0nl1_line_is_fsdp1"
-    ),
-    # WH (ring) on 4x8
-    pytest.param(
-        (4, 8), 1, 0, 4, ring_params_req_exact_devices, ttnn.Topology.Ring, True, id="4x8sp1tp0nl4_ring_is_fsdp1"
-    ),
-    # BH (ring) on 4x8
-    pytest.param(
-        (4, 8), 1, 0, 2, ring_params_req_exact_devices, ttnn.Topology.Ring, False, id="4x8sp1tp0nl2_ring_is_fsdp0"
-    ),
-]
+def _mesh_params(*layout_ids: str) -> list:
+    """pytest rows for the layouts in models/transformers/wan2_2/block_io.py, with their ids (CI selects by them)."""
+
+    def row(layout: MeshLayout):
+        return pytest.param(
+            layout.mesh_shape,
+            layout.sp_axis,
+            layout.tp_axis,
+            layout.num_links,
+            layout.device_params(),
+            layout.topology,
+            layout.is_fsdp,
+            id=layout.id,
+        )
+
+    return [row(LAYOUTS[layout_id]) for layout_id in layout_ids]
+
+
+COMMON_MESH_PARAMS = _mesh_params(
+    "2x2sp0tp1nl2_line_is_fsdp0",
+    "2x4sp0tp1nl1_line_is_fsdp1",
+    "2x4sp1tp0nl1_line_is_fsdp1",
+    "4x8sp1tp0nl4_ring_is_fsdp1",  # WH (ring) on 4x8
+    "4x8sp1tp0nl2_ring_is_fsdp0",  # BH (ring) on 4x8
+)
 
 
 @pytest.mark.parametrize(
     ("mesh_device", "sp_axis", "tp_axis", "num_links", "device_params", "topology", "is_fsdp"),
-    COMMON_MESH_PARAMS
-    + [
-        pytest.param(
-            (4, 8),
-            1,
-            0,
-            2,
-            line_params_req_exact_devices,
-            ttnn.Topology.Linear,
-            False,
-            id="4x8sp1tp0nl2_line_is_fsdp0",
-        ),
-        pytest.param(
-            (4, 32), 1, 0, 2, ring_params_req_exact_devices, ttnn.Topology.Ring, False, id="4x32sp1tp0nl2_ring_is_fsdp0"
-        ),
-    ],
+    COMMON_MESH_PARAMS + _mesh_params("4x8sp1tp0nl2_line_is_fsdp0", "4x32sp1tp0nl2_ring_is_fsdp0"),
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -190,64 +173,19 @@ def test_wan_transformer_block(
 
     skip_if_unsupported_num_links(mesh_device, num_links)
 
-    sp_factor = tuple(mesh_device.shape)[sp_axis]
     parallel_config = _make_parallel_config(mesh_device, sp_axis, tp_axis)
     ccl_manager = _make_ccl_manager(mesh_device, num_links, topology)
 
-    p_t, p_h, p_w = PATCH_SIZE
-    spatial_seq_len = (T // p_t) * (H // p_h) * (W // p_w)
-
-    param_id = request.node.name
-    commit_hash, golden, parent_torch_model = _load_model_and_golden("wan_transformer_block", param_id)
+    # The torch reference is cached in the golden cache (TT_DIT_TEST_GOLDEN_CACHE_DIR) under the shape and
+    # seed, not this mesh, so every mesh shares one entry; unset, it is computed inline.
+    parent_torch_model, commit_hash = load_torch_transformer(CHECKPOINT_NAME)
     hooks = _register_block_hooks(parent_torch_model)
     torch_model = parent_torch_model.blocks[0]
     torch_model.eval()
+    inputs = random_block_inputs(parent_torch_model.config, B=B, T=T, H=H, W=W, prompt_seq_len=prompt_seq_len)
+    torch_spatial_out = torch_block_reference(torch_model, inputs, commit_hash=commit_hash)
     state_dict = torch_model.state_dict()
-
-    if golden is not None:
-        spatial_input = golden["spatial_input"]
-        prompt_input = golden["prompt_input"]
-        temb_input = golden["temb_input"]
-        rope_cos = golden["rope_cos"]
-        rope_sin = golden["rope_sin"]
-        torch_rope_cos = golden["torch_rope_cos"]
-        torch_rope_sin = golden["torch_rope_sin"]
-        torch_spatial_out = golden["torch_spatial_out"]
-    else:
-        logger.warning("Computing reference results from scratch; this will be VERY SLOW.")
-        # Generate inputs with fixed seed
-        torch.manual_seed(0)
-        spatial_input = torch.randn((B, spatial_seq_len, DIM), dtype=torch.float32)
-        prompt_input = torch.randn((B, prompt_seq_len, DIM), dtype=torch.float32)
-        temb_input = torch.randn((B, 6, DIM), dtype=torch.float32)
-        rope_cos = torch.randn(B, spatial_seq_len, 1, HEAD_DIM // 2)
-        rope_sin = torch.randn(B, spatial_seq_len, 1, HEAD_DIM // 2)
-        torch_rope_cos, torch_rope_sin = stack_cos_sin(rope_cos, rope_sin)
-
-        logger.info(f"Running torch model with spatial shape {spatial_input.shape}, prompt shape {prompt_input.shape}")
-        with torch.no_grad():
-            torch_spatial_out = torch_model(
-                hidden_states=spatial_input,
-                encoder_hidden_states=prompt_input,
-                temb=temb_input,
-                rotary_emb=[torch_rope_cos, torch_rope_sin],
-            )
-
-        save_golden(
-            commit_hash,
-            "wan_transformer_block",
-            param_id,
-            {
-                "spatial_input": spatial_input,
-                "prompt_input": prompt_input,
-                "temb_input": temb_input,
-                "rope_cos": rope_cos,
-                "rope_sin": rope_sin,
-                "torch_rope_cos": torch_rope_cos,
-                "torch_rope_sin": torch_rope_sin,
-                "torch_spatial_out": torch_spatial_out,
-            },
-        )
+    config = parent_torch_model.config
 
     for h in hooks:
         h.remove()
@@ -255,11 +193,7 @@ def test_wan_transformer_block(
 
     # Create TT model
     tt_model = WanTransformerBlock(
-        dim=DIM,
-        ffn_dim=FFN_DIM,
-        num_heads=NUM_HEADS,
-        cross_attention_norm=CROSS_ATTN_NORM,
-        eps=EPS,
+        **block_kwargs(config),
         mesh_device=mesh_device,
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
@@ -271,68 +205,17 @@ def test_wan_transformer_block(
     end = time.time()
     logger.info(f"Time taken to load state dict: {end - start} seconds")
 
-    # Prepare ROPE embeddings
-    if golden is not None:
-        torch_rope_cos, torch_rope_sin = stack_cos_sin(rope_cos, rope_sin)
-
-    rope_cos_stack = torch_rope_cos.permute(0, 2, 1, 3)
-    rope_sin_stack = torch_rope_sin.permute(0, 2, 1, 3)
-
-    spatial_padded = pad_vision_seq_parallel(spatial_input.unsqueeze(0), num_devices=sp_factor)
-    rope_cos_padded = pad_vision_seq_parallel(rope_cos_stack, num_devices=sp_factor)
-    rope_sin_padded = pad_vision_seq_parallel(rope_sin_stack, num_devices=sp_factor)
-
-    # Create TT tensors
-    tt_spatial = bf16_tensor_2dshard(spatial_padded, device=mesh_device, shard_mapping={sp_axis: 2, tp_axis: 3})
-    tt_prompt = bf16_tensor(prompt_input.unsqueeze(0), device=mesh_device)
-    tt_temb = from_torch(temb_input.unsqueeze(0), device=mesh_device, dtype=ttnn.float32, mesh_axes=[..., tp_axis])
-    tt_rope_cos = from_torch(rope_cos_padded, device=mesh_device, dtype=ttnn.float32, mesh_axes=[..., sp_axis, None])
-    tt_rope_sin = from_torch(rope_sin_padded, device=mesh_device, dtype=ttnn.float32, mesh_axes=[..., sp_axis, None])
-    tt_trans_mat = bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
-
-    # Run TT model
-    logger.info(
-        f"Running TT model with spatial shape {tt_spatial.shape}, prompt shape {tt_prompt.shape}, rope_cos shape {tt_rope_cos.shape}, rope_sin shape {tt_rope_sin.shape}"
-    )
-    tt_spatial_out = tt_model(
-        spatial_1BND=tt_spatial,
-        prompt_1BLP=tt_prompt,
-        temb_1BTD=tt_temb,
-        N=spatial_seq_len,
-        rope_cos=tt_rope_cos,
-        rope_sin=tt_rope_sin,
-        trans_mat=tt_trans_mat,
-    )
-
-    spatial_concat_dims = [None, None]
-    spatial_concat_dims[sp_axis] = 2
-    spatial_concat_dims[tp_axis] = 3
-    tt_spatial_out = ttnn.to_torch(
-        tt_spatial_out,
-        mesh_composer=ttnn.ConcatMesh2dToTensor(
-            mesh_device, dims=spatial_concat_dims, mesh_shape=tuple(mesh_device.shape)
-        ),
-    )
-    tt_spatial_out = tt_spatial_out[:, :, :spatial_seq_len, :]
+    tt_inputs = block_inputs_to_device(inputs, mesh_device, sp_axis=sp_axis, tp_axis=tp_axis)
+    logger.info(f"Running TT model with spatial shape {tt_inputs['spatial_1BND'].shape}")
+    tt_spatial_out = tt_model(**tt_inputs)
+    tt_spatial_out = gather_block_output(tt_spatial_out, mesh_device, sp_axis=sp_axis, tp_axis=tp_axis, n=inputs.n)
 
     assert_quality(torch_spatial_out, tt_spatial_out, pcc=MIN_PCC, relative_rmse=MAX_RMSE)
 
 
 @pytest.mark.parametrize(
     ("mesh_device", "sp_axis", "tp_axis", "num_links", "device_params", "topology", "is_fsdp"),
-    COMMON_MESH_PARAMS
-    + [
-        pytest.param(
-            (4, 8),
-            1,
-            0,
-            2,
-            line_params_req_exact_devices,
-            ttnn.Topology.Linear,
-            False,
-            id="4x8sp1tp0nl2_line_is_fsdp0",
-        ),
-    ],
+    COMMON_MESH_PARAMS + _mesh_params("4x8sp1tp0nl2_line_is_fsdp0"),
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
