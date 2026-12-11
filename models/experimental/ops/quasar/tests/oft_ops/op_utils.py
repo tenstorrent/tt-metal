@@ -79,10 +79,12 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     to_tt,
     to_tt_mem,
     torch_rand,
+    uint32_dtype,
     with_default_mesh,
     with_mesh_l1small,
     xfail_bf8_on_quasar,
     xfail_on_quasar,
+    xfail_uint32_on_quasar,
 )
 
 # =============================================================================
@@ -133,7 +135,7 @@ def op(name: str, *, experimental: bool = False):
     objects are rejected on Quasar (``tt_metal/impl/kernels/kernel.hpp``); the ports live in
     ``ttnn.experimental.quasar``. Elsewhere the mainline op (``ttnn.<name>``, or
     ``ttnn.experimental.<name>`` for ``experimental=True``) is used. Ops whose mainline
-    factory is already Metal 2.0 (unary, permute, intimg, interleaved<->sharded) and ops with
+    factory is already Metal 2.0 (unary, permute, intimg, typecast, interleaved<->sharded) and ops with
     no port yet are called directly instead.
     """
     if is_quasar():

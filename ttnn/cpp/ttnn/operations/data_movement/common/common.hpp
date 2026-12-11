@@ -43,6 +43,32 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
            dtype == tt::tt_metal::DataType::UINT32;
 }
 
+// Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
+// which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
+// preserve values; others must go through ttnn.typecast's SFPU kernel.
+inline bool is_datacopy_safe_dtype_conversion(tt::tt_metal::DataType src, tt::tt_metal::DataType dst) {
+    using tt::tt_metal::DataType;
+    if (src == dst) {
+        return true;
+    }
+    // Float formats convert between each other through the packer (precision only, no value drift).
+    if (tt::tt_metal::is_floating_point(src) && tt::tt_metal::is_floating_point(dst)) {
+        return true;
+    }
+    // Same-bit-width integer aliases: packer keeps the bit pattern and the value is preserved.
+    const bool int32_uint32 =
+        (src == DataType::INT32 && dst == DataType::UINT32) || (src == DataType::UINT32 && dst == DataType::INT32);
+    const bool uint8_wide_int = src == DataType::UINT8 && (dst == DataType::INT32 || dst == DataType::UINT32);
+    return int32_uint32 || uint8_wide_int;
+}
+
+// SrcA turns a BFLOAT16 NaN into inf and -0.0 into +0.0 (#67719); as UInt16 the same bits pass through unchanged.
+// Only for compute kernels that move data without arithmetic (tilize, transpose, untilize): never use it where the
+// FPU/SFPU does math on the values. Quasar has no UInt16 unpack, so it keeps Float16_b.
+inline tt::DataFormat bit_exact_compute_format(tt::DataFormat fmt, tt::ARCH arch) {
+    return fmt == tt::DataFormat::Float16_b && arch != tt::ARCH::QUASAR ? tt::DataFormat::UInt16 : fmt;
+}
+
 // Deprecated: use requires_unpack_to_dest(fmt) directly. Kept until all callers migrate.
 inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataType dtype) {
     return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
@@ -531,10 +557,11 @@ bool has_subaligned_shard_row(
 bool has_subaligned_split_row(
     const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
-// True for a ROW_MAJOR tensor whose rows each span several pages when the buffer folds the shard's outer
-// dims into the row's pages, e.g. a BLOCK/WIDTH shard one row high on two or more shard columns. The folded
-// page grid no longer says how many pages a row has, so `noc_async_*_sharded` place every row after the first
-// at the wrong pages (#67023).
+// True for a ROW_MAJOR tensor whose squeezed page grid no longer says how many pages a row has, so
+// `noc_async_*_sharded` place every row after the first at the wrong pages. Either the rows span several pages
+// and the buffer folds the shard's outer dims into them (e.g. a BLOCK/WIDTH shard one row high on two or more
+// shard columns), or a shard as wide as the row leaves the row count as the grid's innermost dim (an ND shard
+// whose height doesn't divide the tensor's).
 bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
 
 // True when `noc_async_*_sharded` can't move this tensor's rows correctly: has_subaligned_split_row or

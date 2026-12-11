@@ -92,7 +92,13 @@ void kernel_main() {
     }
     volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(x_l1 + kx * tiny_bytes);
     for (uint32_t i = 0; i < 32 * rows; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+        // the split / transposed streams' two bias terms at K = 0 and 16 (mxfp4_split.py bias_tiles_t): column 0 of
+        // both faces of every row, as stream_gate_up_writer.cpp
+        ones[i] = i % 16 == 0 ? 0x3F80 : 0;
+#else
         ones[i] = (i < 16 * rows && i % 16 < nbias) ? 0x3F80 : 0;  // BF16 1.0
+#endif
     }
 #ifndef MOE_NO_ROUTER
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
@@ -110,11 +116,18 @@ void kernel_main() {
     const uint32_t num_sel = uni[0];
     uint32_t order[32];
     uint32_t kept = 0;
+#ifdef UNION_SPLIT
+    const uint32_t xmask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[31];  // the router's exact mask
+#endif
 #ifdef MOE_PRED
     uint32_t hits = 0;
     {
         uint32_t kept_pred[P];
+#ifdef UNION_SPLIT
+        kept = moe_order::make_order_split<P>(pred, uni, order, kept_pred, xmask);
+#else
         kept = moe_order::make_order<P>(pred, uni, order, kept_pred);
+#endif
         for (uint32_t j = 0; j < kept; ++j) {
             hits |= 1u << kept_pred[j];
         }
@@ -127,6 +140,19 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, num_sel);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, num_sel);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, num_sel);
+#ifdef UNION_SPLIT
+    // the exact-expert mask (the router's MOE_EXACT_TOP1, word 31 of the union buffer) in processing order: bit i =
+    // union slot order[i] is exact
+    {
+        uint32_t pmask = 0;
+        for (uint32_t i = 0; i < num_sel; ++i) {
+            pmask |= ((xmask >> order[i]) & 1) << i;
+        }
+        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, pmask);
+        ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, pmask);
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, pmask);
+    }
+#endif
 #ifdef MOE_PRED
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, hits);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, hits);

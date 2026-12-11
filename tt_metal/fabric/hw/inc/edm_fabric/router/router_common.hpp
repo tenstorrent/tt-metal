@@ -19,7 +19,7 @@
 #include "noc_overlay_parameters.h"
 #include "api/alignment.h"
 #include "hostdev/fabric_edm_packet_header.hpp"
-#include <tt-metalium/experimental/fabric/edm_fabric_counters.hpp>
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_counters.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "hostdevcommon/fabric_common.h"
 #include "hostdevcommon/fabric_telemetry_msgs.h"
@@ -56,7 +56,7 @@ constexpr bool is_2d = is_2d_fabric != 0;
 
 // VC1 (multi-mesh fabrics): VC1 sender channels, a VC1 receiver channel, and VC1's downstream connections in the
 // runtime args.
-constexpr bool has_vc1 = ACTUAL_VC1_SENDER_CHANNELS > 0;
+constexpr bool has_vc1 = router_shape.has_vc1;  // ACTUAL_VC1_SENDER_CHANNELS > 0
 
 // VC2 (neighbour exchange): a worker channel and a receiver channel that only delivers.
 constexpr bool has_vc2 = ACTUAL_VC2_SENDER_CHANNELS > 0;
