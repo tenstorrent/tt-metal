@@ -1134,6 +1134,65 @@ class USE_RUNTIME(TemplateParameter):
 
 
 @dataclass
+class SFPU_WALK_FACE_R_DIM(TemplateParameter):
+    """face_r_dim of the region a unary SFPU walk is handed, independent of the tile's own geometry."""
+
+    walk_face_r_dim: int = 16
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint8_t WALK_FACE_R_DIM = {self.walk_face_r_dim};"
+
+
+@dataclass
+class SFPU_WALK_FACE_C_DIM(TemplateParameter):
+    """face_c_dim of the region a unary SFPU walk is handed: 16, or 1 to stop at the last band's even-column vector."""
+
+    walk_face_c_dim: int = 16
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint8_t WALK_FACE_C_DIM = {self.walk_face_c_dim};"
+
+
+@dataclass
+class SFPU_ELTWISE_ARITY(RuntimeParameter):
+    """Number of input operands of the elementwise SFPU call: 1 unary, 2 binary, 3 ternary."""
+
+    arity: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr int ELTWISE_ARITY = {self.arity};"
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "int ELTWISE_ARITY;", "i"
+
+
+@dataclass
+class SFPU_ELTWISE_COPY(RuntimeParameter):
+    """Elementwise SFPU span copy of the first input into the output through vSpan::load: 0 off, 1 on."""
+
+    copy: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr int ELTWISE_COPY = {self.copy};"
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "int ELTWISE_COPY;", "i"
+
+
+@dataclass
+class SFPU_ELTWISE_SPAN_SIZE(RuntimeParameter):
+    """Dest vectors per elementwise SFPU functor call: 1 passes vectors, more pass vSpans of that many."""
+
+    span_size: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t ELTWISE_SPAN_SIZE = {self.span_size};"
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t ELTWISE_SPAN_SIZE;", "I"
+
+
+@dataclass
 class REINIT_MODE(TemplateParameter):
     """Selects the reduce_block_max_row re-arm path: 0=none, 1=short (MOP + addrmods),
     2=minimal (ADDR_MOD_1/2/6), 3=addrmod-only reinit (ADDR_MOD_1/2/3/6)."""
