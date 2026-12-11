@@ -144,3 +144,14 @@ Slurm allocation. Deadlines: `TT_SANITY_DEADLINE` (a row that must end) and
 `TT_SANITY_DEADLINE_HANG` (a row that hangs today); the tt-metal rows count theirs from when both ranks have imported
 their Python modules, within `TT_SANITY_STARTUP_S` (600 s by default). `TT_SANITY_MPI_PREFIX=/opt/openmpi-<version>` reruns the MPI
 rows, install group E included, against another install.
+
+### Single-host MPI with Docker
+
+Run the Docker group on a Linux host with Docker Engine and `mpirun-ulfm`. Use an image built for the tested commit with a compatible Open MPI/PMIx installation and native test binaries. Select an active host interface for TCP. The normal SC4 and local groups can still run independently.
+
+```bash
+tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-docker \
+    --image "$TEST_IMAGE" --mpi-interface eth0 --image-build-dir /opt/tt/build
+```
+
+`--image-build-dir` defaults to `./build` relative to the image's working directory. The image needs `tools/scaleout/tt-run-rank` and `test/tt_metal/distributed/teardown_mpi_probe` under that directory. The script calls the repository's `mpi-docker` with one container per rank on the same host, host networking and TCP. It verifies separate PID namespaces, a healthy barrier, peer-exit delivery, and job-wide STOP when a survivor lacks a notification handler. Each run labels its containers and checks they have exited.

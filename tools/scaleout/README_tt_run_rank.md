@@ -137,6 +137,7 @@ tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 
 | Event | What each wrapper does |
 |---|---|
+| A wrapper cannot start its workload | Report the failing executable, stop the incomplete launch, and return 127. |
 | A peer fails | Write `exit <rank> <code> <signal> <reason>` to the workload event pipe, then send SIGUSR1 to a workload with a handler. The workload can read the record and recover. A failed write or missing handler requests job-wide STOP. |
 | A workload abandons recovery | Accept a `JOB_STOP_REQUESTED` (503) report on its workload report pipe and request SIGTERM for all ranks. The original peer failure remains the job's exit status. |
 | Ctrl-C or SIGTERM at tt-run | Send SIGTERM to all ranks and enforce the stop grace regardless of any recovery in progress. |

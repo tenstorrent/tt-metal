@@ -8,6 +8,7 @@
 #
 # Run it yourself:
 #   ./run_teardown_multihost_tests.sh --hosts host1,host2[,host3,...]
+#   ./run_teardown_multihost_tests.sh --group teardown-sanity-docker --image IMAGE --mpi-interface IFACE [--image-build-dir DIR]
 # Needs: at least two hosts, passwordless ssh between them (or TEARDOWN_REMOTE=srun inside a Slurm allocation that
 # holds them, where the compute nodes have no ssh keys), tt-run (TEARDOWN_TTRUN, else tt-run on PATH, else the
 # ttnn module), and mpicxx on the hosts when the build has no probe. The probe source is found under $TT_METAL_HOME
@@ -18,13 +19,27 @@ set -uo pipefail
 # arguments
 # --------------------------------------------------------------------------------------------------------------
 hosts=""
+group=""
+docker_args=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --hosts) hosts="$2"; shift 2;;
+    --hosts|--group|--image|--mpi-interface|--image-build-dir)
+      [[ -n ${2:-} && $2 != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
+      case $1 in
+        --hosts) hosts=$2 ;;
+        --group) group=$2 ;;
+        *) docker_args+=("$1" "$2") ;;
+      esac
+      shift 2 ;;
     -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (try --help)"; exit 2;;
   esac
 done
+
+if [[ $group == teardown-sanity-docker ]]; then
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/run_teardown_docker_tests.sh" --hosts "${hosts:-localhost}" "${docker_args[@]}"
+fi
+[[ -z $group && ${#docker_args[@]} -eq 0 ]] || { echo "Unsupported group or options (try --help)" >&2; exit 2; }
 
 host_names() { tr ',' ' ' <<<"$hosts"; }  # "h1,h2" -> "h1 h2"
 num_hosts=$(host_names | wc -w)

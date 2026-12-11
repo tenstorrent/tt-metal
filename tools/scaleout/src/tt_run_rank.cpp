@@ -473,7 +473,8 @@ void send_requested_stop() {
 }
 
 // Publish the originating failure once. If publication fails, job control is the fallback.
-void report(const std::string& how, int code, int sig, pid_t pid) {
+enum class FailureStage { Workload, Launch };
+void report(const std::string& how, int code, int sig, pid_t pid, FailureStage stage = FailureStage::Workload) {
     RankReport what{sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
     what.rank = g_job.me;
     what.exit_code = code;
@@ -486,6 +487,8 @@ void report(const std::string& how, int code, int sig, pid_t pid) {
     const bool published = tell(
         "failed " + std::to_string(g_job.me) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + how,
         json);
+    // A launch that could not exec has no complete initial world to recover.
+    const bool stop = stage == FailureStage::Launch || !published;
     std::fprintf(
         stderr,
         "[rank %s] %s (on %s, pid %d); %s (exit %d)\n",
@@ -493,10 +496,10 @@ void report(const std::string& how, int code, int sig, pid_t pid) {
         how.c_str(),
         host_name().c_str(),
         static_cast<int>(pid),
-        published ? "the job goes on" : "stopping the job",
+        stop ? "stopping the job" : "the job goes on",
         code);
     std::fflush(stderr);
-    if (!published) {
+    if (stop) {
         g_stop_signal = SIGTERM;
         g_job.stop_requested.store(true);
         send_requested_stop();
@@ -616,13 +619,14 @@ void check_program_start(int& fd, const char* program, pid_t child) {
     ::close(fd);
     fd = -1;
     if (n == sizeof err) {
-        report(std::string("cannot run ") + program + ": " + std::strerror(err), 127, 0, child);
+        report(std::string("cannot run ") + program + ": " + std::strerror(err), 127, 0, child, FailureStage::Launch);
     } else if (n != 0) {
         report(
             n < 0 ? std::string("cannot read exec status: ") + std::strerror(read_errno) : "incomplete exec status",
             127,
             0,
-            child);
+            child,
+            FailureStage::Launch);
     } else if (g_stop_signal == 0) {
         const RankReport started{
             RankReportCode::PROGRAM_STARTED,
