@@ -1260,7 +1260,13 @@ void run_matmul_block_resident(
     // make_operand_stimulus emits face-major tile order, which is the DRAM page order the reader
     // streams and the order make_matmul_golden indexes, so no tilize/untilize round trip is needed.
     MatmulStimulus stimulus = make_matmul_stimulus(
-        tt::DataFormat::Float16_b, rt_dim, kt_dim, ct_dim, in0_tile[0] * in0_tile[1], in1_tile[0] * in1_tile[1]);
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        rt_dim,
+        kt_dim,
+        ct_dim,
+        in0_tile[0] * in0_tile[1],
+        in1_tile[0] * in1_tile[1]);
     std::vector<float> golden_floats =
         make_matmul_golden_tiled(stimulus.in0_floats, stimulus.in1_floats, rt_dim, kt_dim, ct_dim, in0_tile, in1_tile);
 
