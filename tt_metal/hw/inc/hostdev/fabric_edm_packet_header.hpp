@@ -1349,6 +1349,53 @@ struct get_max_num_hops<UDMHybridMeshPacketHeader> {
     static constexpr uint32_t value = get_max_num_hops<HybridMeshPacketHeader>::value;
 };
 
+// All-to-all packet header for topologies where every device is reachable in one NoC hop
+// (e.g., Horizon AXI crossbar). There are no routers and no routing buffers; every send
+// goes directly over the NoC. This header stores only the state needed by the stateful APIs:
+//   - linear API: num_hops (always 1; kept for API symmetry, not consumed by any router)
+//   - mesh API:   dst_start_chip_id / dst_start_mesh_id (destination device for a2a lookup)
+// A kernel includes exactly one of the linear or mesh API headers, so the union members
+// are mutually exclusive by construction.
+// NOLINTBEGIN(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+struct AllToAllPacketHeader : public PacketHeaderBase<AllToAllPacketHeader> {
+    union {
+        uint32_t num_hops;  // linear API set_state
+        struct {
+            uint16_t dst_start_chip_id;  // mesh API set_state: destination device id
+            uint16_t dst_start_mesh_id;  // mesh API set_state: destination mesh id
+        };
+        uint32_t dst_start_node_id;  // efficient 32-bit write of chip+mesh ids
+    };
+
+    using SPARSE_MCAST_ROUTING_CMD_HDR_TYPE = SparseMulticastRoutingCommandHeader<AllToAllPacketHeader>;
+
+    void to_chip_unicast_impl(uint8_t distance_in_hops) { num_hops = distance_in_hops; }
+    void to_chip_unicast_impl(uint8_t distance_in_hops) volatile { num_hops = distance_in_hops; }
+    void to_chip_multicast_impl(const MulticastRoutingCommandHeader& chip_multicast_command_header) {}
+    void to_chip_multicast_impl(const MulticastRoutingCommandHeader& chip_multicast_command_header) volatile {}
+    void to_chip_sparse_multicast_impl(const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) {
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        ASSERT(false);
+#else
+        TT_THROW("Calling to_chip_sparse_multicast from host is unsupported");
+#endif
+    }
+    void to_chip_sparse_multicast_impl(
+        const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) volatile {
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        ASSERT(false);
+#else
+        TT_THROW("Calling to_chip_sparse_multicast from host is unsupported");
+#endif
+    }
+} __attribute__((packed, aligned(16)));
+// NOLINTEND(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+
+template <>
+struct get_max_num_hops<AllToAllPacketHeader> {
+    static constexpr uint32_t value = 1;
+};
+
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
 
@@ -1398,7 +1445,12 @@ static_assert(false, "non supported ROUTING_MODE with UDM: " TOSTRING(ROUTING_MO
 
 #else  // UDM_MODE not defined - use default non-UDM headers
 
-#if (                                                                \
+#if ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_ALL_TO_ALL)) != 0)
+// All-to-all: every device is 1 hop away; no routing buffers needed.
+// Use AllToAllPacketHeader which carries state for both stateful linear and mesh APIs.
+#define PACKET_HEADER_TYPE tt::tt_fabric::AllToAllPacketHeader
+#define ROUTING_FIELDS_TYPE tt::tt_fabric::LowLatencyRoutingFields
+#elif (                                                              \
     ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_LINE)) != 0) || \
     ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_RING)) != 0))
 #if ((ROUTING_MODE & ROUTING_MODE_LOW_LATENCY)) != 0
