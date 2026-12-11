@@ -57,8 +57,14 @@ public:
 
     // Kept under the WorkerToFabricEdmSender name so callers' slot-size checks read the same.
     uint32_t buffer_size_bytes = 0;
+    // The direction (eth_chan_directions: EAST, WEST, NORTH, SOUTH) the linear API's hop counts walk when this sender
+    // is its client_interface. A push-fabric worker picks a direction by which connection it sends on; every Saturn
+    // sender DM has one router queue, so the direction is a property of the sender object instead. Unused by the mesh,
+    // a2a and Fabric (fabric_pull.hpp) APIs, which name their destinations directly.
+    uint8_t direction = 0;
 
-    void init_from_connection_record() {
+    void init_from_connection_record(uint8_t route_direction = 0) {
+        direction = route_direction;
         conn_ = worker_connection_record();
         ASSERT(conn_->valid == kSaturnWorkerConnectionValid);
         router_noc_x_ = conn_->router_noc_x;
