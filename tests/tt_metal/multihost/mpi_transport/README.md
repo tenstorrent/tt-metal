@@ -39,8 +39,14 @@ In CI, the fabric CPU-only lane's `mpi-transport` group (`run_fabric_cpu_only_un
 `--roce-optional`, which reports hosts without RoCE as not tested, until the SC4 workers get RDMA
 (tenstorrent/tt-orchestration#670); the entry keeps the roce-required command beside it, commented out.
 
+The TM Fabric Docker smoke job runs the DistributedContext TCP tests between two SSH containers on a Docker
+bridge. It pins one rank to each host. In addition to checking the received bytes, it requires Open MPI to report
+both the ob1 PML and a TCP BTL send. Run this case on its own with
+`run_mpi_transport_tests.sh --hosts node-a,node-b --case tt_metal_tcp`.
+
 TM Fabric also runs `mpi_transport_raw_tests` with two local processes on a RoCE-capable runner when the GitHub
 Actions configuration variable `TM_FABRIC_ROCE_RUNNER` contains its runner label. The runner must expose a usable
 Ethernet RDMA port to the job container. The job pins UCX to active Ethernet RDMA ports and sets `UCX_TLS=rc,self`.
-Traffic between processes must go through reliable-connected verbs. A missing port or failed transfer fails this
-job. An unset label skips this job. The multi-host test above verifies transfer between physical hosts.
+The job runs `run_mpi_transport_tests.sh --case raw_mpi_roce` and requires the UCX PML, an
+`rc_mlx5` or `rc_verbs` protocol in the transfer log, and the gtest data checks to pass. It prints the matched
+transport and test result. A missing port or failed transfer fails this job. An unset label skips this job. The multi-host test above verifies transfer between physical hosts.

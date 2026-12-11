@@ -16,6 +16,7 @@
 #
 # Run it from the repository root:
 #   ./tests/scripts/multihost/run_mpi_transport_tests.sh [--hosts host1,host2[,...]] [--roce-optional] [--dry-run]
+# The Docker jobs select one required data test with --case tt_metal_tcp or --case raw_mpi_roce.
 # Across hosts it needs the repository and its build at the same path on every host, and passwordless ssh between them
 # (MPI_TRANSPORT_REMOTE_USER=user reaches another account), or MPI_TRANSPORT_REMOTE=srun inside a Slurm allocation, for
 # the RDMA check. tt-run: MPI_TRANSPORT_TTRUN, else tt-run on PATH, else the ttnn module. TT_RUN_ROCE_HOME names a
@@ -23,11 +24,13 @@
 set -uo pipefail
 
 HOSTS=""
+CASE=""
 DRY_RUN=0
 ROCE_OPTIONAL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --hosts) HOSTS="$2"; shift 2;;
+    --case) CASE="${2:?expected tt_metal_tcp or raw_mpi_roce}"; shift 2;;
     --dry-run) DRY_RUN=1; shift;;
     --roce-optional) ROCE_OPTIONAL=1; shift;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
@@ -38,9 +41,6 @@ HOST_LIST=$(tr ',' ' ' <<<"$HOSTS")
 NUM_HOSTS=$(wc -w <<<"$HOST_LIST")
 [ "$NUM_HOSTS" -ne 1 ] || { echo "::error::--hosts needs at least two hosts (none: this host alone)"; exit 2; }
 TESTS="$(pwd)/build/test/tt_metal/multihost"
-[ "$DRY_RUN" -eq 1 ] || [ -x "$TESTS/mpi_transport_raw_tests" ] \
-  || { echo "::error::no $TESTS/mpi_transport_raw_tests (build the tests; run from the repository root)"; exit 2; }
-
 ######################################
 # The launchers. tcp: tt-run's Open MPI (the install mpirun-ulfm resolves into, as get_mpi_launcher finds it, else the
 # mpirun on PATH); the tests were built against it. roce: TT_RUN_ROCE_HOME's mpirun and libraries when set.
@@ -63,7 +63,9 @@ ROOT=""; [ "$(id -u)" -ne 0 ] || ROOT="--allow-run-as-root"
 ######################################
 WORK=$(mktemp -d)
 if [ "$NUM_HOSTS" -eq 0 ]; then
-  NP=3 SLOTS="$(hostname):3"
+  NP=3
+  [[ $CASE == raw_mpi_roce ]] && NP=2
+  SLOTS="$(hostname):$NP"
   trap 'rm -rf "$WORK"' EXIT
   TTRUN_MPI_ARGS="$ROOT --oversubscribe --tag-output"
 else
@@ -88,7 +90,7 @@ TCP_IFACE=(); env | grep -q '^OMPI_MCA_btl_tcp_if_' || TCP_IFACE=(--mca btl_tcp_
 hosts_without_rdma() {
   local opts=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
   # an ACTIVE port whose own verbs device is in /dev/infiniband (as tt-run's RoceTransport.detect_nic)
-  local check='for s in /sys/class/infiniband/*/ports/*/state; do grep -q ACTIVE "$s" 2>/dev/null || continue
+  local check='for s in /sys/class/infiniband/*/ports/*/state; do [ "$(cat "${s%/state}/link_layer" 2>/dev/null)" = Ethernet ] && grep -qw ACTIVE "$s" 2>/dev/null || continue
     d=${s#/sys/class/infiniband/}; d=${d%%/*}
     for u in /dev/infiniband/uverbs*; do [ -e "$u" ] && [ "$(cat "/sys/class/infiniband_verbs/${u##*/}/ibdev" 2>/dev/null)" = "$d" ] && exit 0; done
   done; exit 3'
@@ -104,30 +106,64 @@ hosts_without_rdma() {
 }
 
 ######################################
-# run_case <name> [--fails] [--require <regex>]... [--reject <regex>]... <command...>: prints the command, runs it under
-# a 2-minute cap, and passes when it exits 0 (the tests' exit code is the job's: every rank agrees on every test; with
-# --fails, non-zero), its output matches every <require> and no <reject>.
+# Require exit zero, every required output pattern and none of the rejected patterns.
 ######################################
 FAILS=0
 fail() { echo "::error::  FAIL  $1"; FAILS=$((FAILS + 1)); }
 run_case() {
-  local name="$1" fails=0 requires=() rejects=() p; shift
+  local name="$1" requires=() rejects=() p; shift
   while :; do case "$1" in
-    --fails) fails=1; shift ;; --require) requires+=("$2"); shift 2 ;; --reject) rejects+=("$2"); shift 2 ;; *) break ;;
+    --require) requires+=("$2"); shift 2 ;; --reject) rejects+=("$2"); shift 2 ;; *) break ;;
   esac; done
   echo "+ [$name] $(printf '%q ' "$@")"
   [ "$DRY_RUN" -eq 1 ] && return 0
   timeout 120 "$@" >"$WORK/$name.log" 2>&1
   local rc=$? why=""
-  if [ "$fails" -eq 1 ]; then [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || why="exit $rc, expected a stop"
-  else [ "$rc" -eq 0 ] || why="exit $rc"; fi
+  [ "$rc" -eq 0 ] || why="exit $rc"
   for p in "${requires[@]}"; do grep -qE "$p" "$WORK/$name.log" || why="${why:+$why; }no '$p' in its output"; done
   for p in "${rejects[@]}"; do ! grep -qE "$p" "$WORK/$name.log" || why="${why:+$why; }'$p' in its output"; done
-  if [ -z "$why" ]; then echo "  PASS  $name"
+  if [ -z "$why" ]; then
+    if [ -n "$CASE" ]; then
+      for p in "${requires[@]}"; do grep -m1 -E "$p" "$WORK/$name.log"; done
+    fi
+    echo "  PASS  $name"
   else fail "$name ($why)"; tail -40 "$WORK/$name.log" | sed 's/^/    /'; fi
 }
 
+# The bridge test uses the real tt-run launch and validates the BTL used for sends between ranks.
+tt_metal_tcp() {
+  run_case tt_metal_tcp --require "$OB1" --require 'Using tcp btl for send' --require '\[  PASSED  \]' --reject "$UCX" \
+    "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS --mca btl_base_verbose 30" \
+    "$TESTS/mpi_transport_distributed_context_tests"
+}
+
+raw_mpi_roce() {
+  local port nic devices ports=() net_devices=()
+  if [[ $CASE == raw_mpi_roce && $NUM_HOSTS == 0 && $DRY_RUN == 0 ]]; then
+    for port in /sys/class/infiniband/*/ports/*; do
+      [[ -r $port/link_layer && $(<"$port/link_layer") == Ethernet ]] && grep -qw ACTIVE "$port/state" || continue
+      nic=${port%/ports/*}
+      ports+=("${nic##*/}:${port##*/}")
+    done
+    if (( ${#ports[@]} == 0 )); then fail "raw_mpi_roce: no active Ethernet RDMA port"; return; fi
+    devices=$(IFS=,; echo "${ports[*]}")
+    net_devices=(-x "UCX_NET_DEVICES=$devices")
+    echo "Ethernet RDMA ports: $devices"
+  fi
+  run_case raw_mpi_roce --require "$UCX" --require "$RC" --require '\[  PASSED  \]' --reject "$OB1" \
+    env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" --mca pml ucx --mca pml_ucx_tls any --mca pml_ucx_devices any \
+    -x UCX_TLS=rc,self -x UCX_PROTO_ENABLE=y "${net_devices[@]}" -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
+}
+
 echo "=== hosts: ${HOSTS:-$(hostname) (this host alone)}  mpirun: $MPIRUN  tt-run: ${TTRUN[*]}"
+
+# Each CI container runs one transport. A missing device or library fails the selected test.
+case "$CASE" in
+  tt_metal_tcp) tt_metal_tcp; exit "$FAILS" ;;
+  raw_mpi_roce) raw_mpi_roce; exit "$FAILS" ;;
+  "") ;;
+  *) echo "Unknown --case '$CASE' (choose tt_metal_tcp or raw_mpi_roce)" >&2; exit 2 ;;
+esac
 
 ######################################
 # tcp: the ob1 PML over the TCP BTL; ucx on one host: the UCX PML over shared memory
@@ -147,8 +183,7 @@ elif [ "$NUM_HOSTS" -eq 0 ]; then
     "$TESTS/mpi_transport_raw_tests"
 fi
 
-run_case tt_metal_tcp --require "$OB1" --reject "$UCX" "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
-  "$TESTS/mpi_transport_distributed_context_tests"
+tt_metal_tcp
 
 ######################################
 # roce: the UCX PML over RC verbs (the raw case allows rc only, so the data has to cross RDMA)
@@ -167,8 +202,7 @@ elif [ -n "$WHY_NOT" ] && { [ "$NUM_HOSTS" -eq 0 ] || [ "$ROCE_OPTIONAL" -eq 1 ]
 elif [ -n "$WHY_NOT" ]; then
   fail "roce: $WHY_NOT"
 else
-  run_case raw_mpi_roce --require "$UCX" --require "$RC" --reject "$OB1" env LD_LIBRARY_PATH="$ROCE_LD" "$ROCE_MPIRUN" \
-    --mca pml ucx -x UCX_TLS=rc,self -x LD_LIBRARY_PATH "${RAW_ARGS[@]}" "$TESTS/mpi_transport_raw_tests"
+  raw_mpi_roce
 
   # across hosts its sends go over rc; on one host its two ranks share memory (UCX_TLS=rc,sm,self), so only the PML counts
   [ "$NUM_HOSTS" -eq 0 ] && CROSS="$UCX" || CROSS="$RC"
