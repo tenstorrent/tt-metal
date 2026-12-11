@@ -410,6 +410,7 @@ def conv_kv_features(
     frame_size: tuple[int, int],
     row0: int,
     frame_stride: int,
+    out: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """k and v features in one launch: depthwise 5x5 spatial conv per frame (bf16 result), 5-tap temporal conv over
     the frames (both zero padded), SiLU, and for k the L2 norm over each head's 128 channels; bf16 out.
@@ -436,10 +437,21 @@ def conv_kv_features(
     streams = heads * 4
     per_stream = (n_cores - k_units) // streams
     assert per_stream >= 1 and math.ceil(rt / per_stream) <= 5, f"{n_cores} cores are too few for {heads} heads"
-    cores, core_set = _cores(device, k_units + streams * per_stream)
+    # Cores in snake order (rows alternately left to right and right to left), so a stream's consecutive cores, which
+    # exchange halos, are next to each other on the NoC, also across grid rows.
+    n_used = k_units + streams * per_stream
+    cores = [ttnn.CoreCoord(x if y % 2 == 0 else grid.x - 1 - x, y) for y in range(grid.y) for x in range(grid.x)]
+    cores = cores[:n_used]
+    _, core_set = _cores(device, n_used)
+    if n_used % grid.x:  # the last, partial grid row is filled right to left when it is odd
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
     noc = [device.worker_core_from_logical_core(core) for core in cores]
-    k_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
-    v_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    if out is None:
+        k_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        v_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        k_out, v_out = out
+        assert list(k_out.shape) == list(v_out.shape) == [frames, heads, S, 128]
 
     # (core index, head, first group, first row, rows) per core, by stream in core order.
     k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]

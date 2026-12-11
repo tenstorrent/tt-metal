@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/tensor/noc_traits.h"
 
 namespace {
@@ -105,12 +106,17 @@ void kernel_main() {
 
     for (uint32_t f = 0; f < frames; ++f) {
         const uint32_t slot = f % SLOTS;
-        cb_reserve_back(cb_frame, 1);
-        if (f >= SLOTS) {
-            for (uint32_t i = 0; i < n_nb; ++i) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_done[i]), f - SLOTS + 1);
+        {
+            DeviceZoneScopedN("RD-SLOT");
+            cb_reserve_back(cb_frame, 1);
+            if (f >= SLOTS) {
+                for (uint32_t i = 0; i < n_nb; ++i) {
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_done[i]), f - SLOTS + 1);
+                }
             }
         }
+        {
+        DeviceZoneScopedN("RD-DRAM");
         for (uint32_t r = 0; r < n; ++r) {
             const uint32_t row = a + r;
             const uint32_t tile_row = row_tile0 + f * stride_tiles + row;
@@ -129,12 +135,17 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        for (uint32_t i = 0; i < n_nb; ++i) {
-            noc_semaphore_inc(get_noc_addr(nb_x[i], nb_y[i], their_ready[i]), 1);
         }
-        for (uint32_t i = 0; i < n_nb; ++i) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_ready[i]), f + 1);
+        {
+            DeviceZoneScopedN("RD-READY");
+            for (uint32_t i = 0; i < n_nb; ++i) {
+                noc_semaphore_inc(get_noc_addr(nb_x[i], nb_y[i], their_ready[i]), 1);
+            }
+            for (uint32_t i = 0; i < n_nb; ++i) {
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_ready[i]), f + 1);
+            }
         }
+        DeviceZoneScopedN("RD-HALO");
         for (uint32_t i = 0; i < n_nb; ++i) {
             // Rows of the neighbour inside our window [a - 3, a + n + 3).
             const int32_t lo_win = static_cast<int32_t>(a) - static_cast<int32_t>(HALO);

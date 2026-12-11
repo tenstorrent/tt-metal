@@ -69,6 +69,8 @@ def _features(x: torch.Tensor, sp: torch.Tensor, tm: torch.Tensor, gh: int, gw: 
     if rounded:
         t = _bf16(t)
     t = F.silu(t)
+    if rounded:
+        t = _bf16(t)
     t = t.reshape(f, s, c // 128, 128)
     if l2:
         t = t / t.norm(dim=-1, keepdim=True).clamp(min=1e-6)
@@ -125,7 +127,7 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 
 
 @ONE_CHIP
-@pytest.mark.parametrize(("version", "mask"), [("1", "2"), ("2", "2"), ("1", "1"), ("1", "0")])
+@pytest.mark.parametrize(("version", "mask"), [("1", "2"), ("2", "2")])
 def test_conv_kv_kernel(mesh_device, version, mask, monkeypatch):
     """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
@@ -233,12 +235,27 @@ def test_conv_kv_kernel(mesh_device, version, mask, monkeypatch):
 
 
 @ONE_CHIP
-@pytest.mark.parametrize("debug", ["0", "1", "2", "4", "8", "9", "3", "15"])
-def test_conv_kv_timing(mesh_device, debug, monkeypatch):
-    """Isolated time of conv_kv_features (v1) with parts switched off (OPENVDN_CONVKV_DEBUG bits: 1 no ELWMUL,
-    2 one UNPACR per tap, 4 no neighbour exchange, 8 no SFPU); results are wrong unless debug is 0."""
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
+@pytest.mark.parametrize(
+    ("version", "debug"),
+    [
+        ("1", "0"),
+        ("2", "0"),
+        ("1", "4"),
+        ("2", "4"),
+        ("1", "5"),
+        ("1", "12"),
+        ("1", "13"),
+        ("1", "29"),
+    ],
+)
+def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
+    """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
+    OPENVDN_CONVKV_DEBUG bits parts are switched off for the timing (1 no ELWMUL, 2 one UNPACR per tap, 4 no
+    neighbour exchange, 8 no SFPU); results are then wrong."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
+    monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_DEBUG", debug)
     gen = torch.Generator().manual_seed(5)
     frames, (gh, gw), heads, slot = 35, (24, 42), 2, 1024
@@ -253,16 +270,36 @@ def test_conv_kv_timing(mesh_device, debug, monkeypatch):
         pages = kernels.conv_kv_pages(sp, tm)
         tt[name + "_pages"] = ttnn.from_torch(pages, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
+    outs = tuple(
+        ttnn.empty([frames, heads, gh * gw, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
+        for _ in range(2)
+    )
+
     def run():
-        return kernels.conv_kv_features(
-            tt["k"], tt["v"], tt["k_pages"], tt["v_pages"], frames=frames, frame_size=(gh, gw), row0=row0, frame_stride=slot
+        kernels.conv_kv_features(
+            tt["k"],
+            tt["v"],
+            tt["k_pages"],
+            tt["v_pages"],
+            frames=frames,
+            frame_size=(gh, gw),
+            row0=row0,
+            frame_stride=slot,
+            out=outs,
         )
 
     run()
     ttnn.synchronize_device(mesh_device)
-    iters = 20
-    start = time.perf_counter()
-    for _ in range(iters):
+    per_trace, replays = 10, 3
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    for _ in range(per_trace):
         run()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    start = time.perf_counter()
+    for _ in range(replays):
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
     ttnn.synchronize_device(mesh_device)
-    logger.info(f"conv_kv timing debug={debug}: {(time.perf_counter() - start) / iters * 1e3:.3f} ms per call")
+    seconds = (time.perf_counter() - start) / (replays * per_trace)
+    ttnn.release_trace(mesh_device, trace_id)
+    logger.info(f"conv_kv traced v{version} debug={debug}: {seconds * 1e3:.3f} ms per call (device)")

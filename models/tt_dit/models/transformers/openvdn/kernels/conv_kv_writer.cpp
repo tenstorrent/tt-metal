@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/tensor/noc_traits.h"
 
 namespace {
@@ -40,7 +41,10 @@ void kernel_main() {
         for (uint32_t r = 0; r < n; ++r) {
             const uint32_t row = a + r;
             const uint32_t valid = S > 32 * row ? (S - 32 * row < 32 ? S - 32 * row : 32) : 0;
-            cb_wait_front(cb_out, NG);
+            {
+                DeviceZoneScopedN("WR-WAIT");
+                cb_wait_front(cb_out, NG);
+            }
             const uint32_t l1 = get_read_ptr(cb_out);
             for (uint32_t gi = 0; gi < NG; ++gi) {
                 for (uint32_t t = valid; t < 32; ++t) {

@@ -40,6 +40,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/debug/kernel_profiler.hpp"
 #ifdef TRISC_MATH
 #include "sfpi.h"
 #endif
@@ -122,10 +123,11 @@ inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
     const uint32_t w = static_cast<uint32_t>(static_cast<int32_t>((r + HALO) * 32) + tap_shift[q]);
     const uint32_t j = q % 5;
     const uint32_t nz = wrap_count[r][j];
-    if constexpr (DEBUG & 2) {
+    if constexpr (DEBUG & (2 | 16 | 32)) {
+        constexpr uint32_t datums = (DEBUG & 16) ? 16 : (DEBUG & 32) ? 512 : 1024;
         TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ul);
         TTI_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, 0);
-        TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, 1023);
+        TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, datums - 1);
         TTI_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         return;
     }
@@ -167,18 +169,20 @@ inline void unpack_ring(uint32_t u, uint32_t h) {
 
 #ifdef TRISC_MATH
 inline void math_setup() {
-    addr_mod_t{.fidelity = {.incr = 1}}.set(ADDR_MOD_4);
-    addr_mod_t{.srca = {.incr = 8}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_5);
-    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(
-        ADDR_MOD_6);
-    // One face: two 8-row blocks, four fidelity phases each, SrcB row broadcast.
+    // A tap is 4 sweeps (one per fidelity phase) over the tile's 8 blocks of 8 rows, so ELWMULs accumulating onto the
+    // same Dst rows are 8 apart (back to back they wait on each other). SrcB row: blocks 0, 1 (face 0) L, 2, 3 R,
+    // 4, 5 L, 6, 7 R: +32 after every odd block, wrapping at 64, back to the tap's row after the sweep.
+    addr_mod_t{.srca = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_4);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}, .dest = {.incr = 8}}.set(ADDR_MOD_5);
+    addr_mod_t{.srca = {.incr = 0, .clr = 1}, .srcb = {.incr = 32}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 1}}
+        .set(ADDR_MOD_6);
     load_replay_buf(0, 8, [] {
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_6, 0);
     });
@@ -297,6 +301,7 @@ void kernel_main() {
             cb_reserve_back(cb_ring, 1);
         }
         for (uint32_t r = 0; r < n; ++r) {
+            DeviceZoneScopedN("KV-ROW");
             tile_regs_acquire();
             MATH((math_setup()));
             for (uint32_t gi = 0; gi < NG; ++gi) {
@@ -331,7 +336,7 @@ void kernel_main() {
             if (temporal && !(DEBUG & 8)) {
                 silu_tile_init();
                 for (uint32_t gi = 0; gi < NG; ++gi) {
-                    silu_tile(T_TILE + gi);
+                    silu_tile<false>(T_TILE + gi);  // bf16-accurate, rounded to bf16 as the reference's bf16 SiLU
                 }
                 if constexpr (l2) {
                     MATH((l2_normalize()));
@@ -339,6 +344,8 @@ void kernel_main() {
             }
             tile_regs_commit();
 
+            {
+            DeviceZoneScopedN("KV-PACK");
             tile_regs_wait();
             if (spatial) {
                 for (uint32_t gi = 0; gi < NG; ++gi) {
@@ -353,6 +360,7 @@ void kernel_main() {
                 cb_push_back(cb_out, NG);
             }
             tile_regs_release();
+            }
         }
         if (spatial) {
             cb_push_back(cb_ring, 1);

@@ -144,29 +144,35 @@ inline void unpack_tile(uint32_t t) {
 
 #ifdef TRISC_MATH
 inline void math_setup() {
-    addr_mod_t{.fidelity = {.incr = 1}}.set(ADDR_MOD_4);
-    addr_mod_t{.srca = {.incr = 8}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_5);
-    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(
-        ADDR_MOD_6);
-    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(
-        ADDR_MOD_7);
-    // Taps: one face = two 8-row blocks x four fidelity phases, SrcB row broadcast (slots 0..7).
+    // Sweeps over the tile's 8 blocks, one per fidelity phase (see conv_kv_compute.cpp's math_setup).
+    addr_mod_t{.srca = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_4);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}, .dest = {.incr = 8}}.set(ADDR_MOD_5);
+    addr_mod_t{.srca = {.incr = 0, .clr = 1}, .srcb = {.incr = 32}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 1}}
+        .set(ADDR_MOD_6);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_7);
+    addr_mod_t{.srca = {.incr = 0, .clr = 1}, .srcb = {.incr = 0, .clr = 1}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 1}}
+        .set(ADDR_MOD_3);
+    // Taps, SrcB row broadcast (slots 0..7).
     load_replay_buf(0, 8, [] {
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_6, 0);
     });
-    // Normalization: SrcB column 0 broadcast, SrcB rows following SrcA (slots 8..11, one block).
-    load_replay_buf(8, 4, [] {
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
-        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
+    // Normalization: SrcB column 0 broadcast, SrcB rows following SrcA (slots 8..15, one sweep).
+    load_replay_buf(8, 8, [] {
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_3, 0);
     });
 }
 
@@ -180,10 +186,10 @@ inline void math_tap() {
 }
 
 inline void math_norm() {
-#pragma GCC unroll 8
-    for (uint32_t b = 0; b < 8; ++b) {
-        TTI_REPLAY(8, 4, 0, 0);
-    }
+    TTI_REPLAY(8, 8, 0, 0);
+    TTI_REPLAY(8, 8, 0, 0);
+    TTI_REPLAY(8, 8, 0, 0);
+    TTI_REPLAY(8, 8, 0, 0);
     TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
 }
 
@@ -283,7 +289,8 @@ inline void inverse() {
 
 inline void silu(uint32_t tile) {
     sfpu_base(tile);
-    ckernel::sfpu::calculate_silu<true, 32>();
+    // The bf16-accurate SiLU, rounded to bf16: the reference's SiLU in bf16.
+    ckernel::sfpu::calculate_silu<false, 32>();
 }
 #endif
 }  // namespace
@@ -320,6 +327,7 @@ void kernel_main() {
         UNPACK((cb_wait_front(cb_stage, 1)));
         UNPACK((unpack_srcb(4 + p)));
         cb_reserve_back(cb_out, NG);
+        MATH((TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F)));  // SrcB RWC is at 30 after the taps
         for (uint32_t gi = 0; gi < NG; ++gi) {
             UNPACK((unpack_tile(STAGE + p * NG + gi)));
             const uint32_t nt = N_TILE + nc % 2;
