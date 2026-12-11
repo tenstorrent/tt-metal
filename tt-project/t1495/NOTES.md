@@ -775,3 +775,14 @@ Next, in this order: stop `fetch1495k` (`ttp detach --stop fetch1495k --why ...`
 folder (the undo of ledger entry 8478), check it is gone, `ttp machines change close 8478`; end note to Quad; note
 3/3; `ttp obligation receipt o569`; hand-off `done` with the answer in `message` (outcome (1); arm N in
 `cells_unrunnable`). `bean/clean1495.sh` refuses yyz2-d26u08: do not use it for this.
+
+### State at 19:00 EST 12-11 (run 6645, after the 4th compaction)
+
+- The chat answer is drafted in `/home/smarton/fasth3/data/t1495/tmp/end6645/msg.md` (slots `@SHA@`, `@KEPT@`, `@BOX@` are
+  filled by the result generator beside it).
+- `fetch1495k2` still runs (pass-1 result, upscaler output, final latent). It is stopped before the box folder is removed,
+  whatever it has by then.
+- Next, in this order: stop the fetch and check what arrived by sha256; `W/KEPT.txt` and `W/CLIP`; `bean/rm-d26u08.sh` and
+  close machine change 8478; the end note to Quad; note 3/3; the receipt of o569; `result.json` (done, outcome (1)).
+- yyz2-d30u08: the staged folder of the first attempt (94 G, machine change 8178) stays while Quad's row for the box reads
+  busy; a `continue:` follow-up removes it with `bean/clean1495.sh W yyz2-d30u08`.
