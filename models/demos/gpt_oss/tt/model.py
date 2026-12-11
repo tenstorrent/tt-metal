@@ -1465,7 +1465,9 @@ class Model:
         )
         dev = self._trace_tile_sel.get(seq_len)
         if dev is None:
-            self._trace_tile_sel[seq_len] = ttnn.to_device(host, self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self._trace_tile_sel[seq_len] = ttnn.to_device(
+                host, self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
         else:
             ttnn.copy_host_to_device_tensor(host, dev)
         self._trace_tile_seq = seq_len

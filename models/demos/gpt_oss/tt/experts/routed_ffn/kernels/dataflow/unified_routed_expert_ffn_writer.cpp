@@ -39,10 +39,11 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/tile_constants.h"
 #include "../adaptive_chunk.hpp"
 #include "../weight_runs.hpp"
 
-constexpr uint32_t TILE_HEIGHT = 32;
+using tt::constants::TILE_HEIGHT;
 
 // EXPERT_GROUPS (program factory): this core's group (kExpertGroup) runs the experts adaptive_chunk::group_experts
 // assigns it; without groups the core runs every local expert in id order.

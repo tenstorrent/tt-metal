@@ -51,7 +51,11 @@ class TpRoute:
 
         def empty(shape):
             return ttnn.empty.function(
-                shape, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                shape,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
         counts, region, pos, tok = empty([1, E]), empty([1, E]), empty([C, k]), empty([1, rows])

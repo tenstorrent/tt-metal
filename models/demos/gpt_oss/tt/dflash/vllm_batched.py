@@ -29,9 +29,9 @@ cache each row's drafter page table points at (no data moves).
 import time
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 
 from .vllm import DRAFT_WINDOW, GptOssDFlashForCausalLM, K, RetainedProposal, allocated_drafts

@@ -29,7 +29,6 @@ H, IL_PAD, E, TOKENS = 2880, 736, 32, 32
 TRANSPOSED = ttnn.Tile((32, 32), transpose_tile=True)
 
 
-
 def k_grouped(w):
     """w [K, N] rounded on the bfloat4_b grid whose exponent groups run along K (the GPTQ grid): one transposed-tile
     pack and unpack on host."""

@@ -632,6 +632,7 @@ class StreamPrefillLinear:
         """The kernels (addresses left to the caller: common runtime args), circular buffers, semaphores and the
         reader's / writer's per-core argument tables of one plan."""
         import torch
+
         import ttnn
 
         from .fused_decode.stream import TILE_BYTES
