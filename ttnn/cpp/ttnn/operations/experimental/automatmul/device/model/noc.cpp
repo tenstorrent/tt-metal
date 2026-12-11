@@ -6,6 +6,7 @@
 // Python's operation order; parity: cpp-op/parity (noc trace replay).
 
 #include "noc.hpp"
+#include "../amm_debug.hpp"
 #include <vector>
 #include <tuple>
 #include <map>
@@ -1244,6 +1245,11 @@ std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, doub
         out.push_back(ETH_PKT_FLITS * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
     }
     return out;
+}
+
+bool wr_door_legacy() { return debug::get_or("WRDOOR", "1") == "0"; }
+double wr_door_cyc(double page_bytes) {
+    return wr_door_legacy() ? 45.8 * page_bytes / 2048.0 : WR_DOOR_PKT + WR_DOOR_FLIT * wr_flits(page_bytes);
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::noc

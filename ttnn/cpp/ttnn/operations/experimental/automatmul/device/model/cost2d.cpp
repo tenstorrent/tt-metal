@@ -947,8 +947,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                 cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                noc::wr_page_scale(2048.0 * b.osc);  // PWR: per page, not per byte (2.33 round 16)
+                                 cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * b.osc);
     }
     b.iss0pg = C::C_ISS0_PG();
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;
@@ -2872,8 +2871,7 @@ struct LbGrid {
         if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
             door_on = true;
             door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                   noc::wr_page_scale(2048.0 * osc);  // PWR
+                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * osc);
         }
         const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                      O_b = double(Mt * Nt * 2048) * osc;
@@ -4007,8 +4005,38 @@ int64_t out_write_pages(
 
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
-    const std::vector<int>& phys_x) {
-    return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).cyc;  // (P7: the maxima, memoised)
+    const std::vector<int>& phys_x, double page_bytes) {
+    if (noc::wr_door_legacy()) {  // N14: 45.8 cycles per 2 KB page, scaled by page bytes (WRDOOR=0, A / B only)
+        return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).cyc * page_bytes / 2048.0;
+    }
+    // PWR (2.33 round 16): a door takes each page in wr_door_cyc(page); a link passes a page in its flits
+    struct K {
+        OwKey k;
+        int64_t fl;
+        bool operator==(const K&) const = default;
+    };
+    struct H {
+        size_t operator()(const K& x) const noexcept { return OwHash{}(x.k) ^ size_t(OwHash::mix(uint64_t(x.fl))); }
+    };
+    thread_local std::unordered_map<K, double, H> cache;
+    const uint64_t g = geometry_id(phys_x);
+    const double fc = noc::wr_flits(page_bytes), dc = noc::wr_door_cyc(page_bytes);
+    const K key{{uint64_t(Mt) | uint64_t(Nt) << 16 | uint64_t(pcm) << 32 | uint64_t(pcn) << 48,
+                 uint64_t(nt0) | uint64_t(Nt_out) << 16 | uint64_t(perm) << 32 | (g << 1 | uint64_t(tr)) << 48},
+                int64_t(fc)};
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    double mx = 0.0;
+    bool any = false;
+    const int64_t door = out_write_walk(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x,
+                                        [&](int, int, int, int, int, int64_t e, int64_t p) {
+                                            const double c = double(e) * dc + double(p) * fc;
+                                            mx = any ? std::max(mx, c) : c;
+                                            any = true;
+                                        });
+    const double cyc = any ? std::max(double(door) * dc, mx) : double(door) * dc;
+    return cache.emplace(key, cyc).first->second;
 }
 
 std::vector<Cfg> candidates(

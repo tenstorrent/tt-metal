@@ -104,7 +104,7 @@ const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_lo
     const std::vector<int>& phys_x);
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
-    const std::vector<int>& phys_x);
+    const std::vector<int>& phys_x, double page_bytes);  // PWR: pages of page_bytes (noc::wr_door_cyc / wr_flits)
 // NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
 double tra_pass_cycles(double n);
 
