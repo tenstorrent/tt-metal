@@ -237,9 +237,42 @@ def _why(message):
     return message.split("\nbacktrace:")[0].replace(_ROOT, "").strip()
 
 
-def _cell(text):
+def _cell(text, limit=300):
     text = " ".join(str(text).split()).replace("|", "\\|")
-    return text if len(text) <= 300 else text[:297] + "..."
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+# Where the cause of a failure lies: who fixes it.
+AREAS = ("ttsim", "ttnn op", "LLK", "tt-metal runtime", "port")
+
+
+@functools.cache
+def _triage():
+    """The diagnosed failures in triage.json beside this file. A diagnosis takes evidence the error text does
+    not hold (a bisect, the simulator's check, the op's source), so the entries are written by hand; a failure
+    no entry matches is untriaged."""
+    path = os.path.join(HERE, "triage.json")
+    if not os.path.exists(path):
+        return []
+    with open(path) as stream:
+        entries = json.load(stream)
+    for entry in entries:
+        if entry["area"] not in AREAS:
+            raise ValueError(f"{path}: area {entry['area']!r} is not one of {AREAS}")
+    return entries
+
+
+def _diagnosis(platform, op, device_op, case, why):
+    """The area and the cause and fix of the first entry of triage.json whose platform, op, case and error
+    pattern the failure matches; an entry gives only the keys it matches on."""
+    for entry in _triage():
+        if entry.get("platform", platform) != platform or entry.get("case", case) != case:
+            continue
+        if entry.get("op", op) not in (op, device_op) or not re.search(entry.get("error", ""), why):
+            continue
+        area = entry["area"] if entry.get("verified") else f"{entry['area']} (suspected)"
+        return area, f"{entry['cause']} Fix: {entry['fix']}"
+    return "untriaged", ""
 
 
 def _report(results):
@@ -295,20 +328,33 @@ def _report(results):
         if outcome in ("failed", "xfail", "not run")
     )
     if not_passed:
+        diagnoses = {
+            nodeid: _diagnosis(results.platform, _case(nodeid)[0], op, case, why)
+            for op, case, nodeid, outcome, why in not_passed
+        }
+        by_area = collections.Counter(area for area, _ in diagnoses.values())
         lines += [
             "",
             "Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line"
-            " it records; why is the device error or the mismatch:",
+            " it records; why is the device error or the mismatch. Area is where the cause lies: "
+            + ", ".join(AREAS)
+            + "; from [triage.json](triage.json), untriaged where no entry matches, suspected where an entry is"
+            " not verified ([README, Triage](README.md#triage)).",
             "",
-            "| op | case | call site | result | why |",
-            "|---|---|---|---|---|",
+            "By area: " + ", ".join(f"{area} {n}" for area, n in sorted(by_area.items())) + ".",
+            "",
+            "| op | case | call site | result | why | area | cause and fix |",
+            "|---|---|---|---|---|---|---|",
         ]
         for op, case, nodeid, outcome, why in not_passed:
             test_file = os.path.basename(nodeid.split("::")[0])
             line, sites = _case_param(test_file, case)
             case_cell = _link(case, os.path.join(HERE, test_file), line) if line else case
             sites_cell = ", ".join(_site_link(site) for site in sites)
-            lines.append(f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} |")
+            area, cause = diagnoses[nodeid]
+            lines.append(
+                f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} | {area} | {_cell(cause, 600)} |"
+            )
     return "\n".join(lines) + "\n"
 
 

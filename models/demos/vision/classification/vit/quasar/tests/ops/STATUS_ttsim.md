@@ -31,8 +31,10 @@ Cases per op. The op is the ttnn op the cases called: the Quasar fork (`ttnn.exp
 | [ttnn.experimental.quasar.to_layout](test_to_layout.py) | 3 |  |  |  |  |
 | [ttnn.experimental.quasar.to_memory_config](test_to_memory_config.py) | 1 |  |  |  |  |
 
-Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line it records; why is the device error or the mismatch:
+Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line it records; why is the device error or the mismatch. Area is where the cause lies: ttsim, ttnn op, LLK, tt-metal runtime, port; from [triage.json](triage.json), untriaged where no entry matches, suspected where an entry is not verified ([README, Triage](README.md#triage)).
 
-| op | case | call site | result | why |
-|---|---|---|---|---|
-| ttnn.experimental.quasar.softmax | [ttnn_optimized_sharded_vit_quasar_395](test_softmax.py#L21) | [ttnn_optimized_sharded_vit_quasar.py:395](../../tt/ttnn_optimized_sharded_vit_quasar.py#L395) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) |
+By area: tt-metal runtime 1.
+
+| op | case | call site | result | why | area | cause and fix |
+|---|---|---|---|---|---|---|
+| ttnn.experimental.quasar.softmax | [ttnn_optimized_sharded_vit_quasar_395](test_softmax.py#L21) | [ttnn_optimized_sharded_vit_quasar.py:395](../../tt/ttnn_optimized_sharded_vit_quasar.py#L395) | failed | hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT) | tt-metal runtime | From ttsim f9259339 (after v1.17.1) the NOC transaction id is 4 bits, as on Quasar (NOC_MAX_TRANSACTION_ID 0xF); the DFB implicit-sync reads and writes the softmax uses take ids 16-31 (HW_TXN_ID_MAX = 31 in tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h), whose completions count under id - 16, so the wait never ends. On ttsim v1.17.1, which still takes 5-bit ids, it passes; on Quasar hardware it would hang as on ttsim main (not run on silicon). Fix: Allocate the DFB pool within ids 8-15 (HW_TXN_ID_MAX = 15) in tt-metal. |

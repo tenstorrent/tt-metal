@@ -1,7 +1,7 @@
 # ViT Quasar per-op tests on blackhole
 
 All 31 cases: 30 passed, 1 xfail, 0 failed, 0 skipped, 0 not run.
-Last run: 2026-12-11, commit b62dd1dd3f3 + uncommitted changes in quasar/, grid end 1,0, 31 cases; the others keep their result from an earlier run.
+Last run: 2026-12-11, commit 0f75ad5ff95 + uncommitted changes in quasar/, grid end 1,0, 31 cases; the others keep their result from an earlier run.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.
@@ -31,8 +31,10 @@ Cases per op. The op is the ttnn op the cases called: the Quasar fork (`ttnn.exp
 | [ttnn.experimental.quasar.to_layout](test_to_layout.py) | 3 |  |  |  |  |
 | [ttnn.experimental.quasar.to_memory_config](test_to_memory_config.py) | 1 |  |  |  |  |
 
-Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line it records; why is the device error or the mismatch:
+Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line it records; why is the device error or the mismatch. Area is where the cause lies: ttsim, ttnn op, LLK, tt-metal runtime, port; from [triage.json](triage.json), untriaged where no entry matches, suspected where an entry is not verified ([README, Triage](README.md#triage)).
 
-| op | case | call site | result | why |
-|---|---|---|---|---|
-| ttnn.experimental.quasar.softmax | [ttnn_optimized_sharded_vit_quasar_395](test_softmax.py#L21) | [ttnn_optimized_sharded_vit_quasar.py:395](../../tt/ttnn_optimized_sharded_vit_quasar.py#L395) | xfail | KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels |
+By area: ttnn op 1.
+
+| op | case | call site | result | why | area | cause and fix |
+|---|---|---|---|---|---|---|
+| ttnn.experimental.quasar.softmax | [ttnn_optimized_sharded_vit_quasar_395](test_softmax.py#L21) | [ttnn_optimized_sharded_vit_quasar.py:395](../../tt/ttnn_optimized_sharded_vit_quasar.py#L395) | xfail | KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels | ttnn op | The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (tt_metal/impl/metal2_host_api/program_spec/validation/kernel_spec.cpp). Not a Quasar gap. Fix: None needed for Quasar. On Blackhole the model runs softmax on the host (VIT_HOST_FALLBACK=1). |

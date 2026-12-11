@@ -10,6 +10,7 @@ one set of arguments, with no model around it.
 | `op_check.py` | What every case runs: makes the inputs, runs the op on the host and on the device, compares. |
 | `generate_op_tests.py` | Writes the `test_<op>.py` files from a recorded model run. |
 | `run_op_tests.py` | Runs the tests and writes the results to `STATUS_<platform>.md` ([Status](#status)). |
+| `triage.json` | The diagnosed failures: area, cause and fix, which the md shows per case ([Triage](#triage)). Written by hand, kept on regeneration. |
 
 A case holds the call's shapes, dtypes, layouts, memory configs and other arguments. Its inputs are
 drawn like the model's values: their mean, spread and range; tensors of a few values from those
@@ -110,5 +111,37 @@ model line it was recorded at. Each case also keeps the device op it called (`tt
 `ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
 moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.
 
+### Triage
+
+Each failed, xfail or not run case in the md has an area, where its cause lies and so who fixes it, and
+a cause and fix. They come from `triage.json` beside this file:
+
+| area | the cause lies in |
+|---|---|
+| ttsim | the simulator: it models the hardware wrongly or lacks the feature |
+| ttnn op | the op: its validation, program factory or kernels |
+| LLK | the compute primitives: unpack, math, pack, SFPU and their configuration |
+| tt-metal runtime | dataflow buffers, the NOC API, dispatch, device open and close |
+| port | this port: a host op, or test inputs unlike the model's |
+
+An entry matches a case on the keys it gives - `platform`, `op` (as `qttnn` names it or the device op),
+`case`, and `error`, a regular expression searched in the case's why - and gives `area`, `cause`, `fix`,
+`evidence` and `verified`. The first match wins, so a case-specific entry goes before a general one. An
+entry not `verified` shows its area as suspected; a case no entry matches is untriaged. The error text
+alone rarely decides the area, so diagnose a new failure before writing its entry:
+
+1. On ttsim, run the case again on the ttsim release `tt_metal/ttsim-version` names. If it passes there,
+   bisect ttsim between that tag and the build that failed: the first bad commit tells whether ttsim
+   broke or now models the hardware more strictly, which exposes a tt-metal bug. The case's result
+   stays the newest ttsim's: a pass on an older ttsim goes in the entry's evidence, not in STATUS.
+2. ttsim's `UnsupportedFunctionality` / `UnimplementedFunctionality` line names the check: read it in
+   ttsim's source; formats are `DataFormat` values (`tt_metal/api/tt-metalium/data_formats/data_format.hpp`).
+3. An error from the op's validation or program factory is the ttnn op's; one in the kernels' compute
+   primitives is LLK's.
+4. A case that fails on Blackhole too is not ttsim's.
+
+Write the evidence (commit, file and line, the run) in the entry and set `verified` once it is proven.
+
 Blackhole, 2 cores: 31 cases, 30 passed, 1 xfail (softmax).
-ttsim, 2 cores (3,2): 31 cases, 30 passed, 1 failed (softmax: hang, no result in 600 s).
+ttsim main 3a93ccf9, 2 cores (3,2): 31 cases, 30 passed, 1 failed (softmax: hang, no result in 600 s;
+`triage.json` gives the cause).

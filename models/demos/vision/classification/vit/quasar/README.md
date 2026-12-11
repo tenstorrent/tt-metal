@@ -71,7 +71,9 @@ passes every test too: the device ops take the host results as placed.
 
 ## Run on ttsim
 
-Two worker cores:
+Two worker cores, on the newest ttsim (ttsim-private main): its stricter models are closer to the hardware,
+and the point of the run is what Quasar cannot do yet. The release `tt_metal/ttsim-version` names is for
+triage only (`tests/ops/README.md`, Triage).
 
 ```sh
 export TT_METAL_SIMULATOR=<ttsim build>/libttsim.so   # release_qsr build, soc_descriptor.yaml beside it
@@ -101,7 +103,7 @@ falling back, a hang or a crash, names an op to add to `VIT_HOST_OPS` for the ne
 in the list of Quasar gaps too:
 
 ```sh
-# The softmax hangs: every softmax call on the host.
+# An op that hangs (the softmax on ttsim main from f9259339, tests/ops/triage.json): every call of it on the host.
 VIT_HOST_OPS=softmax pytest -sv "models/demos/vision/classification/vit/quasar/tests/pcc/test_ttnn_optimized_sharded_vit_quasar.py::test_vit"
 ```
 
@@ -122,6 +124,6 @@ at `[0, 0]` on Blackhole: two cores are `3,2` on Quasar and `1,0` on Blackhole.
 
 `tests/ops/` holds a test per op, generated from a recorded model run (`test_vit`, 2 cores): each
 distinct call alone, the Quasar op against the host op. On Blackhole 30 of the 31 cases pass and the
-softmax is an xfail, its known Blackhole error. On ttsim (3,2) 30 pass and the softmax hangs: no
-result in 600 s. How to run
+softmax is an xfail, its known Blackhole error. On ttsim (3,2) 30 pass and the softmax hangs: a tt-metal
+bug, `tests/ops/triage.json` gives the cause. How to run
 and regenerate them, and their last results: [tests/ops/README.md](tests/ops/README.md).

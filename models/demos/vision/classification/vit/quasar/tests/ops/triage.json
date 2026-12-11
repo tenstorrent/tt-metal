@@ -1,0 +1,22 @@
+[
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (tt_metal/impl/metal2_host_api/program_spec/validation/kernel_spec.cpp). Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (VIT_HOST_FALLBACK=1).",
+    "evidence": "TTNN_QSR_SOFTMAX_THREADS=1,1,1 on Blackhole fails to build the kernels instead"
+  },
+  {
+    "platform": "ttsim",
+    "op": "softmax",
+    "error": "^hang",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "From ttsim f9259339 (after v1.17.1) the NOC transaction id is 4 bits, as on Quasar (NOC_MAX_TRANSACTION_ID 0xF); the DFB implicit-sync reads and writes the softmax uses take ids 16-31 (HW_TXN_ID_MAX = 31 in tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h), whose completions count under id - 16, so the wait never ends. On ttsim v1.17.1, which still takes 5-bit ids, it passes; on Quasar hardware it would hang as on ttsim main (not run on silicon).",
+    "fix": "Allocate the DFB pool within ids 8-15 (HW_TXN_ID_MAX = 15) in tt-metal.",
+    "evidence": "ttsim bisect v1.17.1..3a93ccf9 -> f9259339; test_quasar_softmax (1,1,32,200) and this case pass on v1.17.1, hang from f9259339"
+  }
+]
