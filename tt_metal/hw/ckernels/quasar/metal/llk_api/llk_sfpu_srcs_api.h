@@ -152,6 +152,10 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     // unpack right after it. A 32-bit layout issues the whole pair of slice g+3 right after load(), so the L1 read
     // overlaps the SFPU work. Other ops run one ahead. g runs over num_tiles * slices.
     constexpr bool early_pair = Op::split_release && Op::Layout::is_32bit;
+    // Bound on `ahead`, measured on the Quasar emulator (Float32, 16 slices per tile, the SFPU thread held for 256
+    // SFPNOPs before each load phase): the early pair 3, 4, 6, 8, 12 and 16 slices ahead completes with correct
+    // results. At 16 every slice of the tile is unpacked before the first load(). No stall was found up to
+    // `slices >= ahead`; measure again before raising 3.
     constexpr std::uint32_t ahead = Op::split_release ? (early_pair ? 3 : 2) : 1;
     if constexpr (Op::split_release) {
         static_assert(
