@@ -28,11 +28,9 @@ namespace ttnn::operations::experimental::indexer_fused::planner {
 using namespace tt::tt_metal;
 namespace cb = ::indexer_fused::cb;
 
-namespace {
+uint32_t dtype_tile_bytes(DataType dt) { return tt::tile_size(datatype_to_dataformat_converter(dt)); }
 
-int64_t dtype_tile_bytes(DataType dt) {
-    return static_cast<int64_t>(tt::tile_size(datatype_to_dataformat_converter(dt)));
-}
+uint32_t cb_page_size(const CbSpec& c) { return c.page_size != 0 ? c.page_size : dtype_tile_bytes(c.dtype); }
 
 std::vector<uint32_t> inputs_key(const PlanInputs& in) {
     return {
@@ -56,6 +54,24 @@ std::vector<uint32_t> inputs_key(const PlanInputs& in) {
         static_cast<uint32_t>(in.rope)};
 }
 
+QSplit q_split(uint32_t H, bool rope) {
+    const uint32_t Nq_t = kTileRowTiles * H;
+    const uint32_t unit = rope ? kTileRowTiles : 1;  // RoPE: a Q core holds whole heads
+    uint32_t num_q = 0;
+    for (uint32_t n = kQGridX; n <= kQGridX * kQGridYMax; n += kQGridX) {
+        if (Nq_t % n == 0 && (Nq_t / n) % unit == 0) {
+            num_q = n;
+        }
+    }
+    if (num_q == 0) {
+        throw std::invalid_argument(
+            fmt::format("indexer_fused: H={} gives {} q columns, which do not split over whole Q rows", H, Nq_t));
+    }
+    return {num_q, Nq_t / num_q};
+}
+
+namespace {
+
 // (rows per chunk, chunks in flight) of cb_q_out and the cos / sin stream (q_out_chunks).
 std::pair<uint32_t, uint32_t> q_out_chunks(uint32_t Rb, uint32_t rows) {
     return {rows, std::min(kDepthRope, Rb / rows)};
@@ -77,7 +93,7 @@ void push_rope_cbs(
 int64_t cb_bytes(const std::vector<CbSpec>& cbs) {
     int64_t bytes = 0;
     for (const auto& c : cbs) {
-        bytes += int64_t{c.pages} * (c.page_size != 0 ? c.page_size : dtype_tile_bytes(c.dtype));
+        bytes += int64_t{c.pages} * cb_page_size(c);
     }
     return bytes;
 }
@@ -102,20 +118,11 @@ Plan build_geometry(const PlanInputs& in) {
 
     constexpr uint32_t qx = kQGridX;
     TT_FATAL(qx < p.gx && kQGridYMax + 1 <= p.gy, "Q rectangle does not fit the grid");
-    const uint32_t unit = in.rope ? kTileRowTiles : 1;  // RoPE: a Q core holds whole heads
-    uint32_t num_q = 0;
-    for (uint32_t n = qx; n <= qx * kQGridYMax; n += qx) {
-        if (p.Nq_t % n == 0 && (p.Nq_t / n) % unit == 0) {
-            num_q = n;
-        }
-    }
-    if (num_q == 0) {
-        throw std::invalid_argument(
-            fmt::format("indexer_fused: H={} gives {} q columns, which do not split over whole Q rows", in.H, p.Nq_t));
-    }
+    const QSplit split = q_split(in.H, in.rope);
+    const uint32_t num_q = split.num_q;
     p.num_q = num_q;
     const uint32_t qy = num_q / qx;
-    p.C = p.Nq_t / num_q;
+    p.C = split.C;
     for (uint32_t y = 0; y < qy; ++y) {
         for (uint32_t x = 0; x < qx; ++x) {
             p.q_cores.emplace_back(x, 1 + y);

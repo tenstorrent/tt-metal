@@ -26,17 +26,22 @@ struct IndexerFusedProgramFactory {
 
     // Writes every tensor address (common args), layer_idx and num_layers, all the same on every chip. The key pins
     // every other slot.
+    // q_noc_groups: the plan's Q NoC group count (the kernel indices depend on it), kept from the miss so a hit does
+    // not re-derive the plan.
     static void override_runtime_arguments(
         tt::tt_metal::Program& program,
         const IndexerFusedParams& attrs,
         const IndexerFusedInputs& tensors,
-        IndexerFusedOutputs& outputs);
+        IndexerFusedOutputs& outputs,
+        uint32_t q_noc_groups);
 };
 
 // One program per range: the coordinates' create_descriptor programs merged, with (s, t), the port activity and the
 // fabric connections as per-device runtime args (a program per coordinate where they do not merge).
 struct IndexerFusedMeshWorkloadFactory {
-    struct shared_variables_t {};
+    struct shared_variables_t {
+        uint32_t q_noc_groups = 0;  // the plan's, recorded at the miss for the hits
+    };
     using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
 
     static cached_mesh_workload_t create_mesh_workload(

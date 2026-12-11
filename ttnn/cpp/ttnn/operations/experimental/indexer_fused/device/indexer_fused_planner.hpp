@@ -147,6 +147,25 @@ struct CbSpec {
     uint32_t page_size;
 };
 
+// How the q heads split over the Q cores: num_q cores (whole rows of kQGridX), each holding C q tiles of a row (under
+// RoPE whole heads). Depends on H and the mode only, so the entry checks it before the fabric and L1 work. Throws
+// std::invalid_argument when H has no split.
+struct QSplit {
+    uint32_t num_q;
+    uint32_t C;
+};
+QSplit q_split(uint32_t H, bool rope);
+
+// Every field of a PlanInputs, as a cache key.
+std::vector<uint32_t> inputs_key(const PlanInputs& in);
+
+// Bytes of one tile of dt.
+uint32_t dtype_tile_bytes(tt::tt_metal::DataType dt);
+
+// A CbSpec's page size: its page_size, else one tile of its dtype. The L1 budget and the program factory both size
+// CBs with it.
+uint32_t cb_page_size(const CbSpec& c);
+
 // Every Q-group CB at (kb_q, rope_rows, row_blocks); rope_rows is read under rope_hadamard only.
 std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows, uint32_t row_blocks);
 
