@@ -340,6 +340,25 @@ def test_delta_solve_split_transition(mesh_device):
     logger.info(f"delta_solve split transition: max |hi + lo - t| / max |t| = {err:.2e}")
     assert err < 2.0**-14
 
+    # The update X E with E split (default) vs bf16 only: both vs the reference's factors.
+    t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
+    t_old, j_old = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, e_split=False)
+    for name, out, exp in (
+        ("transition", t, t_ref),
+        ("injection", j, j_ref),
+        ("transition E bf16", t_old, t_ref),
+        ("injection E bf16", j_old, j_ref),
+    ):
+        pcc, rmse = _metrics(ttnn.to_torch(out).double(), exp)
+        logger.info(f"delta_solve {name} vs reference: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
+    for name, kw in (("E split", {}), ("E bf16", {"e_split": False})):
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(10):
+            kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, **kw)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"delta_solve {name}: {(time.perf_counter() - t0) * 1e3 / 10:.3f} ms per launch")
+
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_delta_solve_joint_text(mesh_device):

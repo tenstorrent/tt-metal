@@ -14,7 +14,7 @@
 //
 // Per step: one 12-matmul tile, the add, the split of one tile; the step's latency is the exchange.
 //
-// Compile-time args: has_start. Runtime args: updates (frames, or frames - 1 without a start state).
+// Compile-time args: has_start, updates (frames, or frames - 1 without a start state). No runtime args.
 
 #include <cstdint>
 
@@ -70,7 +70,7 @@ ALWI void make_lo() {
 
 void kernel_main() {
     constexpr bool has_start = get_compile_time_arg_val(0) != 0;
-    const uint32_t updates = get_arg_val<uint32_t>(0);
+    constexpr uint32_t updates = get_compile_time_arg_val(1);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_inbox, cb_t, cb_out);
 

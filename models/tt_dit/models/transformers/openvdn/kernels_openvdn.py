@@ -123,6 +123,7 @@ def delta_solve(
     iterations: int | None = None,
     extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
     split_transition: bool = False,
+    e_split: bool = True,
 ) -> tuple:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
@@ -136,7 +137,11 @@ def delta_solve(
     of two, and the second set rides beside the first instead of running alone on a few cores.
 
     `split_transition`: the transition comes out as its bf16 hi / lo parts (a pair of `[..., 128, 128]` bf16 tensors,
-    the split the scan's matmuls take), so `frame_scan` need not split it again at every step on every core."""
+    the split the scan's matmuls take), so `frame_scan` need not split it again at every step on every core.
+
+    `e_split=False`: the update `X E` takes E as bf16 only (the residual form corrects it). Measured (job 272398): no
+    faster per launch, and at the worst conditioning the transition 1.546e-2 RMSE/std against 1.53e-2 split, so the
+    default keeps the split."""
     device = a.device()
     shape = list(a.shape)
     assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
@@ -241,7 +246,7 @@ def delta_solve(
             kernel_source=f"{KERNEL_DIR}/delta_solve_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[iterations, int(has_alpha), int(split)],
+            compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)],
             runtime_args=compute_rt,
             config=_compute_config([0, 1, 2, 3, 6, 7, 20]),
         ),
@@ -745,7 +750,7 @@ def state_gather(
 
 # ---------------------------------------------------------------------------------------------- frame scan
 
-_scan_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
+_scan_programs: dict[tuple, tuple] = {}  # (device, program, geometry args, NoC table)
 
 
 def frame_scan_split(
@@ -775,21 +780,14 @@ def frame_scan_split(
 
     key = (id(device), tuple(shape), has_start)
     if key not in _scan_programs:
+        # No per-core runtime args (in eager mode each core's args are host dispatch time on every device): the
+        # kernels take their place from their grid index (`_cores` lays the cores out row-major).
         cores, core_set = _cores(device, units)
-        noc = [device.worker_core_from_logical_core(core) for core in cores]
-        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for i, core in enumerate(cores):
-            head, rest = divmod(i, 32)
-            reverse, rc = divmod(rest, 16)
-            r, c = divmod(rc, 4)
-            common = [head, reverse, r, c, frames, heads, updates]
-            reader_rt[core.x][core.y] = common
-            row0 = i - c
-            peers = []
-            for p in range(4):
-                peers += [noc[row0 + p].x, noc[row0 + p].y]
-            writer_rt[core.x][core.y] = common + peers
-            compute_rt[core.x][core.y] = [updates]
+        noc_table = []
+        for core in cores:
+            w = device.worker_core_from_logical_core(core)
+            noc_table += [w.x, w.y]
+        geometry = [frames, heads, updates, grid.x]
         f32, bf16 = ttnn.float32, ttnn.bfloat16
         cbs = [
             _cb(0, bf16, 16, core_set),  # T column, two updates
@@ -807,7 +805,7 @@ def frame_scan_split(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
                 compile_time_args=[int(has_start)] + _accessor_args(t_hi, t_lo, injection, start),
-                runtime_args=reader_rt,
+                runtime_args=ttnn.RuntimeArgs(),
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
@@ -815,26 +813,26 @@ def frame_scan_split(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
                 compile_time_args=[int(has_start)] + _accessor_args(prefix),
-                runtime_args=writer_rt,
+                runtime_args=ttnn.RuntimeArgs(),
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/frame_scan2_compute.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
-                compile_time_args=[int(has_start)],
-                runtime_args=compute_rt,
+                compile_time_args=[int(has_start), updates],
+                runtime_args=ttnn.RuntimeArgs(),
                 config=_compute_config([1, 2, 6]),
             ),
         ]
         semaphores = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)]
         prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
         prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
-        _scan_programs[key] = (device, prog)
-    prog = _scan_programs[key][1]
-    prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (t_hi, t_lo, injection, start)]
+        _scan_programs[key] = (device, prog, geometry, noc_table)
+    prog, geometry, noc_table = _scan_programs[key][1:]
+    prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (t_hi, t_lo, injection, start)] + geometry
     # The forward cores write the prefix bank, the reverse ones the suffix (the writer picks by its direction).
-    prog.kernels[1].common_runtime_args = [prefix.buffer_address(), suffix.buffer_address()]
+    prog.kernels[1].common_runtime_args = [prefix.buffer_address(), suffix.buffer_address()] + geometry + noc_table
     io = [t_hi, t_lo, injection] + ([text_state] if has_start else []) + [prefix, suffix]
     ttnn.generic_op(io, prog)
     return prefix, suffix
