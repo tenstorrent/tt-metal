@@ -17,6 +17,10 @@ inputs:
     description: 'Where to check out tt-emule-blaze, relative to the workspace'
     required: false
     default: tt-emule
+  join-tailnet:
+    description: 'auto, true or false: passed to the Vault action (false where Vault is reachable without the tailnet)'
+    required: false
+    default: auto
 
 outputs:
   sha:
@@ -49,6 +53,7 @@ runs:
       with:
         role: tenstorrent--tt-metal--emule-read
         github-token: tenstorrent--tt-metal--emule-read
+        join-tailnet: ${{ inputs.join-tailnet }}
     - name: Checkout tt-emule-blaze at the pin
       uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
       with:

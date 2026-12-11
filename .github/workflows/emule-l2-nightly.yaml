@@ -41,6 +41,11 @@ on:
         description: "Run only test groups whose name contains this (empty: all)"
         type: string
         default: ""
+      join_tailnet:
+        description: "How the build job reaches the OSPO Vault: auto, true or false (false: directly)"
+        type: choice
+        options: [auto, "true", "false"]
+        default: auto
 
 permissions:
   contents: read
@@ -125,6 +130,7 @@ jobs:
         uses: ./emule-action/.github/actions/emule-checkout
         with:
           pin-file: emule-action/.github/emule-pin.txt
+          join-tailnet: ${{ inputs.join_tailnet || vars.EMULE_JOIN_TAILNET || 'auto' }}
       - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
         with:
           path: tt-metal
