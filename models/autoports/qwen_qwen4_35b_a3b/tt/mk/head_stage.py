@@ -381,12 +381,15 @@ def read_logits(hd, B: int, chip: int, l1: bool = False) -> torch.Tensor:
     if hd.ldram is not None and not l1:
         return ttnn.to_torch(ttnn.get_device_tensors(hd.ldram)[chip]).float()[:B]
     t = ttnn.to_torch(ttnn.get_device_tensors(hd.lbuf)[chip]).float()  # [nt * TR, wmax * 32] tile layout undone
-    rows = t.shape[0] // hd.nt
-    out = torch.zeros(B, VCHIP)
-    for n in range(VCHIP // TILE):
-        r, s = n % hd.nt, n // hd.nt
-        out[:, n * TILE : (n + 1) * TILE] = t[r * rows : r * rows + B, s * TILE : (s + 1) * TILE]
-    return out
+    return untile_logits(t, hd.nt, B)
+
+
+def untile_logits(t: torch.Tensor, nt: int, B: int) -> torch.Tensor:
+    """[nt * rows, wmax * 32] (core r's rows, its tiles s side by side) -> [B, VCHIP]: logit tile n = core n % nt, slot
+    n // nt. One permute (was a 1940-step Python loop per chip, ~6 ms each: host-sampled decode steps pay it)."""
+    rows, w = t.shape[0] // nt, t.shape[1] // TILE
+    v = t.reshape(nt, rows, w, TILE)[:, :B]  # [r, b, s, 32]
+    return v.permute(1, 2, 0, 3).reshape(B, w * nt * TILE)[:, :VCHIP].contiguous()
 
 
 class _XLandAddr:
