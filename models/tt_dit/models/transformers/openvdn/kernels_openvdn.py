@@ -30,7 +30,7 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 11
+VDN_SFPU_TAG = 12
 
 
 def enabled(name: str) -> bool:
@@ -39,23 +39,12 @@ def enabled(name: str) -> bool:
     return name in {s.strip() for s in selected.split(",")}
 
 
-# The low-precision configuration (stage 4 "Low precision"; default off, lossless): OPENVDN_LOW_PRECISION=1 turns on
-# the options below that were kept (they gained in the traced block A/B); OPENVDN_LOW_PRECISION=opt.opt selects
-# options by name (any of LOW_PRECISION_OPTIONS).
-#   pack_round      readout: the gated product rounded by the packer (fp32 SFPU multiply, no SFPU rounding)
-#   sfpu_deg3       readout: SiLU / sigmoid with a degree-3 2^f (vdn_sfpu.h LITE 1, ~1/40 bf16 ulp)
-#   sfpu_no_newton  readout: SiLU / sigmoid with SFPARECIP alone (LITE 2)
-#   fid_readout     readout matmuls at HiFi2, the state-lo products at LoFi
-#   fid_alpha, fid_solve, fid_scan: those kernels' matmuls at HiFi2 (lofi_<group>: LoFi). Not the statistics:
-#   frame_stats_compute.cpp sets its matmuls' fidelity itself (HiFi3 hi, LoFi lo).
-LOW_PRECISION_OPTIONS = (
-    "pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout",
-    "fid_alpha", "fid_solve", "fid_scan",
-    "lofi_readout", "lofi_alpha", "lofi_solve", "lofi_scan",
-    "conv_fid2",  # a1's two-phase FPU conv (conv_kv_*)
-)  # fmt: skip
-# Traced block A/B (job 273005, 3 rounds): only fid_solve gained (-0.095 ms); lofi_solve the same time at twice its
-# error; the others within noise or slower.
+# The low-precision configuration (stage 4 "Low precision", default off): OPENVDN_LOW_PRECISION=1 turns on the
+# options of LOW_PRECISION_DEFAULT (those that gained in the traced block A/B); OPENVDN_LOW_PRECISION=opt.opt selects
+# options by name.
+#   fid_solve   delta_solve's matmuls at HiFi2 (lofi_solve: LoFi, the same time at twice the error)
+#   conv_fid2   conv_kv_features' matmuls at two fidelity phases (conv_fid3: without the A-low x B-low phase)
+LOW_PRECISION_OPTIONS = ("fid_solve", "lofi_solve", "conv_fid2", "conv_fid3")
 LOW_PRECISION_DEFAULT = ("fid_solve",)
 
 
@@ -70,13 +59,13 @@ def low_precision(option: str) -> bool:
     return option in selected
 
 
-def _fidelity(group: str, lossless: ttnn.MathFidelity) -> ttnn.MathFidelity:
-    """A kernel group's math fidelity: `lossless`, or HiFi2 / LoFi under fid_<group> / lofi_<group>."""
-    if low_precision(f"lofi_{group}"):
+def _solve_fidelity() -> ttnn.MathFidelity:
+    """delta_solve's math fidelity: HiFi4 (lossless), or HiFi2 / LoFi under fid_solve / lofi_solve."""
+    if low_precision("lofi_solve"):
         return ttnn.MathFidelity.LoFi
-    if low_precision(f"fid_{group}"):
+    if low_precision("fid_solve"):
         return ttnn.MathFidelity.HiFi2
-    return lossless
+    return ttnn.MathFidelity.HiFi4
 
 
 def _cores(device: ttnn.MeshDevice, count: int) -> tuple[list[ttnn.CoreCoord], ttnn.CoreRangeSet]:
@@ -247,7 +236,7 @@ def delta_solve(
         iterations,
         stop,
         stats_l1 is not None,
-        _fidelity("solve", ttnn.MathFidelity.HiFi4),
+        _solve_fidelity(),
     )
     if key not in _solve_programs:
         _solve_programs[key] = (
@@ -339,7 +328,7 @@ def _delta_solve_program(
             # stop checks from half the count on (each costs ~2 us an iteration)
             compile_time_args=[iterations, int(has_alpha), int(split)] + place + [int(stop), iterations // 2],
             runtime_args=ttnn.RuntimeArgs(),
-            config=_compute_config([0, 1, 2, 3, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
+            config=_compute_config([0, 1, 2, 3, 7, 20], _solve_fidelity()),
         ),
     ]
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -830,7 +819,7 @@ def frame_alpha(
                     compile_time_args=[kg, senders, grid_x],
                     runtime_args=ttnn.RuntimeArgs(),
                     defines=_zone_defines(),
-                    config=_compute_config([0, 5, 6, 17, 18, 24, 25], _fidelity("alpha", ttnn.MathFidelity.HiFi3)),
+                    config=_compute_config([0, 5, 6, 17, 18, 24, 25], ttnn.MathFidelity.HiFi3),
                 ),
             ]
             semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(2)]
@@ -1030,7 +1019,7 @@ def frame_scan_split(
                 core_ranges=core_set,
                 compile_time_args=[int(has_start), updates],
                 runtime_args=ttnn.RuntimeArgs(),
-                config=_compute_config([1, 2, 6], _fidelity("scan", ttnn.MathFidelity.HiFi4)),
+                config=_compute_config([1, 2, 6]),
             ),
         ]
         semaphores = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)]
@@ -1115,7 +1104,7 @@ def frame_scan(
             core_ranges=core_set,
             compile_time_args=[int(has_start)],
             runtime_args=compute_rt,
-            config=_compute_config([0, 1, 2, 6, 7, 20], _fidelity("scan", ttnn.MathFidelity.HiFi4)),
+            config=_compute_config([0, 1, 2, 6, 7, 20]),
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -1261,12 +1250,14 @@ def conv_kv_features(
     k, v: `[1, 1, R, H 128]` bf16 tiled, frame f's S = gh gw tokens at rows `row0 + f frame_stride ..` (row0 and the
     stride multiples of 32, stride >= S). k_pages, v_pages: `conv_kv_pages` on device, `[1, 1, 32, H 128]` bf16.
     Returns `[frames, H, S, 128]` bf16 each, pad rows zero (the layout `conv_temporal_features` writes). With `l1`,
-    the features stay in the L1 of the cores that computed them (`ConvKVL1`, for `frame_statistics_l1`): no DRAM
-    writes, and the statistics read them over the NoC.
+    the features stay in the L1 of the cores that computed them (`ConvKVL1`, for `frame_statistics`): no DRAM writes,
+    and the statistics read them over the NoC.
 
     k cores: one per (head, tile row), the head's 4 channel groups (the L2 norm stays in the core). v cores: the
     rest, split over the (head, group) streams, each a run of consecutive tile rows of one group. See
-    kernels/conv_kv_compute.cpp."""
+    kernels/conv_kv_compute.cpp. OPENVDN_LOW_PRECISION "conv_fid3" / "conv_fid2": 3 / 2 fidelity phases a tap.
+    Timing test knobs (results wrong): OPENVDN_CONVKV_DEBUG (the kernels' DEBUG bits), OPENVDN_CONVKV_ONLY=k / v (one
+    kind of core alone); OPENVDN_CONVKV_PROFILE=1 builds the kernels' profiler zones."""
     device = k.device()
     gh, gw = frame_size
     S = gh * gw
@@ -1276,16 +1267,13 @@ def conv_kv_features(
     assert row0 + (frames - 1) * frame_stride + S <= k.shape[-2] and list(v.shape) == list(k.shape)
     assert k.dtype == v.dtype == k_pages.dtype == v_pages.dtype == ttnn.bfloat16
     assert list(k_pages.shape) == [1, 1, TILE, channels] and conv_kv_fits(frame_size), f"frame {frame_size}"
+    layout = _conv_kv_layout(device, heads, rt)
     if l1:
-        layout = _conv_kv_layout(device, heads, rt)
         grid = device.compute_with_storage_grid_size()
-        n_grid = grid.x * grid.y
         words = frames * layout.tiles_per_frame * BF16_TILE_BYTES // 4
-        all_cores = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
-        )
-        buffer = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([n_grid, words]),
+        all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+        k_out = v_out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([grid.x * grid.y, words]),
             ttnn.uint32,
             ttnn.ROW_MAJOR_LAYOUT,
             device,
@@ -1295,7 +1283,6 @@ def conv_kv_features(
                 ttnn.ShardSpec(all_cores, [1, words], ttnn.ShardOrientation.ROW_MAJOR),
             ),
         )
-        k_out = v_out = buffer
     elif out is None:
         k_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
         v_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
@@ -1303,23 +1290,28 @@ def conv_kv_features(
         k_out, v_out = out
         assert list(k_out.shape) == list(v_out.shape) == [frames, heads, S, 128]
 
-    mask = int(os.environ.get("OPENVDN_CONVKV_MASK", "2"))
     debug = int(os.environ.get("OPENVDN_CONVKV_DEBUG", "0"))
+    only = os.environ.get("OPENVDN_CONVKV_ONLY", "")
+    profile = os.environ.get("OPENVDN_CONVKV_PROFILE") == "1"
+    phases = 2 if low_precision("conv_fid2") else 3 if low_precision("conv_fid3") else 4  # fidelity phases a tap
     # The program depends only on shapes and options; the buffer addresses are common runtime args set per call, so
     # an eager call does not rebuild the 120 cores' argument lists.
-    nocs = os.environ.get("OPENVDN_CONVKV_NOC", "0")
-    # OPENVDN_CONVKV_ONLY=k or v (timing experiments): only that kind of core runs (the other's output is garbage).
-    only = os.environ.get("OPENVDN_CONVKV_ONLY", "")
-    fid2 = int(low_precision("conv_fid2"))
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1, only, fid2)
+    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, debug, l1, only, phases, profile)
     if cache_key not in _conv_kv_programs:
-        _conv_kv_programs[cache_key] = (
-            device,
-            _conv_kv_program(
-                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1, only,
-                fid2,
-            ),
+        program = _conv_kv_program(
+            (k, v, k_pages, v_pages, k_out, v_out),
+            frames,
+            frame_size,
+            row0,
+            frame_stride,
+            layout,
+            debug=debug,
+            l1=l1,
+            only=only,
+            phases=phases,
+            profile=profile,
         )
+        _conv_kv_programs[cache_key] = (device, program)
     prog = _conv_kv_programs[cache_key][1]
     kinds = [kind for name, kind in (("k", (k, k_pages, k_out)), ("v", (v, v_pages, v_out))) if only in ("", name)]
     for t, (x, pages, out_t) in enumerate(kinds):
@@ -1332,12 +1324,13 @@ def conv_kv_features(
     return k_out, v_out
 
 
-class ConvKVLayout(collections.namedtuple(
-    "ConvKVLayout", "cores noc k_units streams per_stream base extra max_rows tiles_per_frame"
-)):
-    """conv_kv_features' work split: `cores` the conv cores in order (k cores first, one per (head, tile row), then
-    each (head, group) stream's `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`),
-    `noc` their NoC coordinates; `tiles_per_frame` the most feature tiles a core makes per frame."""
+class ConvKVLayout(
+    collections.namedtuple("ConvKVLayout", "cores noc k_units per_stream base extra max_rows tiles_per_frame")
+):
+    """conv_kv_features' work split: `cores` the conv cores in order, `noc` their NoC coordinates: the k cores first,
+    one per (head, tile row) with the head's 4 groups (`k_units`), then the v (head, group) streams, each of
+    `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base` (at most `max_rows`).
+    `tiles_per_frame`: the most feature tiles a core makes per frame."""
 
     def reader_args(self, rt: int) -> list[int]:
         """The layout as `frame_stats_l1_reader.cpp` takes it (after the three addresses)."""
@@ -1346,7 +1339,7 @@ class ConvKVLayout(collections.namedtuple(
 
 class ConvKVL1(collections.namedtuple("ConvKVL1", "buffer layout frames heads rows")):
     """k / v features left in the conv cores' L1 (`conv_kv_features(..., l1=True)`): `buffer` the per-core shards
-    (core i's tile t at its shard + 2048 t, see kernels/conv_kv_writer.cpp), for `frame_statistics_l1`. Deallocate
+    (core i's tile t at its shard + 2048 t, see kernels/conv_kv_writer.cpp), for `frame_statistics`. Deallocate
     `buffer` once the statistics ran."""
 
 
@@ -1366,26 +1359,23 @@ def _conv_kv_layout(device, heads: int, rt: int) -> ConvKVLayout:
     noc = [device.worker_core_from_logical_core(core) for core in cores]
     base, extra = divmod(rt, per_stream)
     max_rows = base + (1 if extra else 0)
-    return ConvKVLayout(cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows))
+    return ConvKVLayout(cores, noc, k_units, per_stream, base, extra, max_rows, max(4, max_rows))
 
 
 #: conv_kv_features programs by shape and options; the device is held so its id is not reused.
 _conv_kv_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
 
 
-def _conv_kv_program(
-    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False, only="",
-    fid2=0,
-):
+def _conv_kv_program(tensors, frames, frame_size, row0, frame_stride, layout, *, debug, l1, only, phases, profile):
     """The conv_kv_features program (runtime args without the buffer addresses, see `conv_kv_features`)."""
+    k, v, k_pages, v_pages, k_out, v_out = tensors
     device = k.device()
     gh, gw = frame_size
     S = gh * gw
     channels = k.shape[-1]
     heads, rt = channels // 128, math.ceil(S / TILE)
     grid = device.compute_with_storage_grid_size()
-    layout = _conv_kv_layout(device, heads, rt)
-    cores, noc, k_units, streams = layout.cores, layout.noc, layout.k_units, layout.streams
+    cores, noc, k_units = layout.cores, layout.noc, layout.k_units
     per_stream, base, extra, max_rows = layout.per_stream, layout.base, layout.extra, layout.max_rows
     n_used = len(cores)
     _, core_set = _cores(device, n_used)
@@ -1394,33 +1384,21 @@ def _conv_kv_program(
     # (core index, head, first group, first row, rows) per core, by stream in core order.
     k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
     v_work = []
-    for s in range(streams):
+    for s in range(heads * 4):
         first = 0
         for j in range(per_stream):
             n = base + (1 if j < extra else 0)
             v_work.append((k_units + s * per_stream + j, s // 4, s % 4, first, n))
             first += n
-    # conv_kv2_compute.cpp: SiLU, L2 and the packs on TRISC2, overlapped with the FPU. (conv_kv_compute.cpp, the first
-    # version with them on the FPU's thread, uses 4 KB plane units and is no longer wired.)
-    compute_source = "conv_kv2_compute.cpp"
-    # Wrapped rows: 0 left as read (debug), 1 ZeroWrite UNPACR (wrong), 2 (default) a row of the zero unit, 3 masked
-    # copies of the planes made by the reader (slower: the local copies cost ~0.3 ms, job 272135).
-    variants = 5 if mask == 3 else 1
-    # Planes CB in 1 KB units (a tile row of a half plane): planes (3 slots x NG groups x 2 halves x VARS copies x
-    # PU = maxr + 6 window rows), then the ring (7 frames x MAXR x NG tiles of 2 KB), sized for the larger of the two
-    # kinds of core, the k stage (2 x 4 tiles), and one zero unit.
-    plane_tiles = max(
-        3 * ng * 2 * variants * (maxr + 6) // 2 + 7 * maxr * ng for ng, maxr in ((4, 1), (1, max_rows))
-    )
-    zero_unit = 2 * (plane_tiles + 8)
-    cb_units = zero_unit + 2
-
-    # DRAM reads from cores spread over the grid are faster on NoC 0 (a2's frame statistics: 138 against 231 us), so the
-    # reader (DRAM reads, halo writes) takes NoC 0 and the writer NoC 1, unless OPENVDN_CONVKV_NOC=1 swaps them.
-    if os.environ.get("OPENVDN_CONVKV_NOC", "0") == "1":
-        read_noc, write_noc = ttnn.NOC.NOC_1, ttnn.NOC.NOC_0
-    else:
-        read_noc, write_noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
+    # Planes CB in 1 KB units (a tile row of a half plane): planes (3 slots x NG groups x 2 halves x PU = maxr + 6
+    # window rows), then the ring (7 frames x MAXR x NG tiles of 2 KB), sized for the larger of the two kinds of core,
+    # then one zero unit.
+    plane_tiles = max(3 * ng * (maxr + 6) + 7 * maxr * ng for ng, maxr in ((4, 1), (1, max_rows)))
+    zero_unit = 2 * plane_tiles
+    # The reader (DRAM reads) runs on NoC 0, faster than NoC 1 for reads from cores spread over the grid; its halo
+    # pushes use both NoCs (dynamic NoC mode), the writer NoC 1.
+    read_noc, write_noc, noc_mode = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1, ttnn.NOC_MODE.DM_DYNAMIC_NOC
+    defines = [("VDN_ZONES", "1")] if profile else []
     kernels = []
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
         if only and only != ("k" if is_k else "v"):
@@ -1440,8 +1418,7 @@ def _conv_kv_program(
                     j, hj, gj, aj, nj = work[idx + d]
                     if (hj, gj) == (h, g0) and aj < a + n + 3 and aj + nj > a - 3:
                         nbs.append((d, j, aj, nj))
-            args = [h, g0, a, n, row0 // TILE, frame_stride // TILE]
-            args.append(len(nbs))
+            args = [h, g0, a, n, row0 // TILE, frame_stride // TILE, len(nbs)]
             for d, j, aj, nj in nbs:
                 args += [d & 0xFFFFFFFF, noc[j].x, noc[j].y, aj, nj]
             reader_rt[core.x][core.y] = args
@@ -1452,10 +1429,12 @@ def _conv_kv_program(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_reader.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, channels // TILE, S, ng, pu, zero_unit, debug, variants, gw]
-                + _accessor_args(x, pages),
+                compile_time_args=[frames, channels // TILE, S, ng, pu, zero_unit, debug] + _accessor_args(x, pages),
                 runtime_args=reader_rt,
-                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
+                defines=defines,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc, noc_mode=noc_mode
+                ),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
@@ -1463,14 +1442,18 @@ def _conv_kv_program(
                 core_ranges=kernel_set,
                 compile_time_args=[frames, heads, rt, S, ng, debug, int(l1)] + _accessor_args(x if l1 else out),
                 runtime_args=writer_rt,
-                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
+                defines=defines,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc, noc_mode=noc_mode
+                ),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=f"{KERNEL_DIR}/{compute_source}",
+                kernel_source=f"{KERNEL_DIR}/conv_kv_compute.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants, fid2],
+                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, zero_unit, debug, phases],
                 runtime_args=compute_rt,
+                defines=defines,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
                     math_approx_mode=False,
@@ -1488,14 +1471,13 @@ def _conv_kv_program(
         )
 
     cbs = [
-        _cb(1, ttnn.bfloat16, cb_units // 2, core_set),
-        _cb(2, ttnn.bfloat16, 6, core_set),  # weight pages + v2's two 1 / norm tiles
+        _cb(1, ttnn.bfloat16, plane_tiles + 1, core_set),  # planes, ring, zero unit
+        _cb(2, ttnn.bfloat16, 4, core_set),  # weight pages
         sync_cb(3, 3),  # frame slots
-        sync_cb(4, 7),  # ring frames (v1 uses 6)
-        sync_cb(5, 2),  # v2: k stage
+        sync_cb(4, 7),  # ring frames
         _cb(16, ttnn.bfloat16, 8, core_set),  # out
     ]
-    # Ready (0..5) and done (6..11) per neighbour offset, see kernels/conv_kv_reader.cpp.
+    # READY (0..5) and FREE (6..11) per neighbour offset, see kernels/conv_kv_reader.cpp.
     semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(12)]
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
@@ -1591,70 +1573,48 @@ def readout(
 
 def readout_fused(
     q_rows: ttnn.Tensor,
-    state: ttnn.Tensor,
+    state: ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor],
     weight_rows: ttnn.Tensor,
     out: ttnn.Tensor,
     *,
     row0: int,
     frame_stride: int,
-    lofi_lo: bool = False,
-    skip: int = 0,
-    q_batch: int = 1,
-    w_batch: int = 1,
     gate: ttnn.Tensor | None = None,
-    gate_pass: bool = False,
-    swap_nocs: bool = False,
-    head_major: int = 0,
-    gate_mode: int = 3,
-    pack_round: bool = False,
     gate_rows: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
-    fast: bool = True,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
 
     q_rows: `[1, 1, R, h 128]` bf16 tiled, frame f's `frame_stride` rows from `row0 + f frame_stride` (whole slots,
-    read in place). state: `[F, h, 128, 128]` fp32 tiled (split into bf16 hi / lo and transposed in the kernel).
-    weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
-    lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
-    skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
-    q_batch, w_batch: units per read barrier and per write flush.
-    gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); then `out` is bf16 and holds
-    `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path.
-    gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in.
-    swap_nocs: the reader on NOC 0 and the writer on NOC 1 (the defaults the other way round).
-    head_major: units in head-major order dealt to the cores sorted by column, ascending (1) or descending (2),
-    so each head's units (and their DRAM banks) sit on one side of the grid; 0: frame-major, row-major cores.
-    gate_mode: 2 the gate to fp32 through L1 before it meets the readout in DST, 3 copied straight (bf16).
-    pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties).
+    read in place). state: `[F, h, 128, 128]` fp32 tiled (split into bf16 hi / lo in the kernel), or its
+    `(hi, lo)` bf16 parts (`state_gather(split=True)`). weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the
+    norm weight. out: `[1, 1, R, h 128]`, fp32, or bf16 when gated.
+    gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); `out` holds `bf16(readout * gate)`.
     gate_rows: `(gate_down rows [1, 1, R, 128], gate_up weight [128, h 128], bias [1, h 128])` bf16, instead of
-    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does.
-    fast: SiLU, sigmoid and the gate multiply from vdn_sfpu.h (errors below 1/100 bf16 ulp before the bf16
-    roundings, test_sfpu_exhaustive) instead of the library's."""
+    `gate`: the kernel computes the gate `sigmoid(gate_up(gate_down))` itself, rounded as the reference's bf16 ops.
+    SiLU and sigmoid are vdn_sfpu.h's (errors below 1/100 bf16 ulp before the bf16 roundings, test_sfpu_exhaustive)."""
     device = q_rows.device()
     pre_split = isinstance(state, (tuple, list))
     state, state_lo = state if pre_split else (state, state)
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == (ttnn.bfloat16 if pre_split else ttnn.float32)
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
+    assert gate is None or gate_rows is None
+    gate_kind = 0 if gate is None and gate_rows is None else 1 if gate is not None else 2
     if gate_rows is not None:
-        assert gate is None
         gate = gate_rows[0]
         assert list(gate_rows[1].shape) == [128, heads * 128] and gate.shape[-1] == 128
     assert out.dtype == (ttnn.float32 if gate is None else ttnn.bfloat16)
     assert list(out.shape)[-2:] == list(q_rows.shape)[-2:]
     if gate is not None:
         assert gate.dtype == ttnn.bfloat16 and gate.shape[-2] == q_rows.shape[-2]
-        assert gate_rows is not None or gate.shape[-1] == q_rows.shape[-1]
-    assert row0 % TILE == 0 and frame_stride % TILE == 0 and 1 <= q_batch <= frame_stride // TILE
+        assert gate_kind == 2 or gate.shape[-1] == q_rows.shape[-1]
+    assert row0 % TILE == 0 and frame_stride % TILE == 0
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
 
     work = _split_work(device, frames * heads * rt)
     _, core_set = _cores(device, len(work))
-    if head_major:
-        order = sorted((c for c, _, _ in work), key=lambda c: (c.x if head_major == 1 else -c.x, c.y))
-        work = [(core, first, n) for core, (_, first, n) in zip(order, work)]
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for core, first, n in work:
         reader_rt[core.x][core.y] = [
@@ -1668,103 +1628,71 @@ def readout_fused(
             row0 // TILE,
             frame_stride // TILE,
             0 if gate is None else gate.buffer_address(),
-            frames,
             0 if gate_rows is None else gate_rows[1].buffer_address(),
             0 if gate_rows is None else gate_rows[2].buffer_address(),
             state_lo.buffer_address(),
         ]
-        writer_rt[core.x][core.y] = [
-            out.buffer_address(),
-            first,
-            n,
-            heads,
-            rt,
-            row0 // TILE,
-            frame_stride // TILE,
-            frames,
-        ]
-        compute_rt[core.x][core.y] = [n, first, rt, heads, frames, int(head_major != 0)]
+        writer_rt[core.x][core.y] = [out.buffer_address(), first, n, heads, rt, row0 // TILE, frame_stride // TILE]
+        compute_rt[core.x][core.y] = [n, first, rt, heads]
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, bf16, 8 * q_batch, core_set),  # raw q, 2 read batches
-        _cb(1, f32, 16, core_set),  # state, fp32
+        _cb(0, bf16, 8, core_set),  # raw q, 2 units
         _cb(2, f32, 1, core_set),  # w face
         _cb(3, bf16, 16, core_set),  # state hi
         _cb(4, bf16, 16, core_set),  # state lo
         _cb(5, bf16, 4, core_set),  # q features
         _cb(6, f32, 4, core_set),  # norm weight rows (reader scratch)
-        _cb(16, out.dtype, 8 * w_batch, core_set),  # out, 2 write batches
+        _cb(16, out.dtype, 8, core_set),  # out, 2 units
     ]
-    if gate is not None:
-        cbs.append(_cb(7, bf16, 8 * q_batch, core_set))  # gate, with q
-        if gate_pass:
-            cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
-        cbs.append(_cb(9, f32, 4, core_set))  # the gate in fp32
-        if gate_rows is not None:
-            cbs += [
-                _cb(10, bf16, 8, core_set),  # gate_down rows
-                _cb(11, bf16, 32, core_set),  # gate_up weight, both heads
-                _cb(12, bf16, 8, core_set),  # gate_up bias tiles
-                _cb(13, f32, 4, core_set),  # gate_up product
-                _cb(14, bf16, 4, core_set),  # gate_up output
-            ]
-    config = _compute_config([1, 2, 8, 9], _fidelity("readout", ttnn.MathFidelity.HiFi4))  # 8, 9: fp32 readout and gate (gated)
-    lofi_lo = lofi_lo or low_precision("fid_readout") or low_precision("lofi_readout")
-    pack_round = pack_round or low_precision("pack_round")
-    lite = int(low_precision("sfpu_deg3")) | 2 * int(low_precision("sfpu_no_newton"))
+    if not pre_split:
+        cbs.append(_cb(1, f32, 16, core_set))  # state, fp32
+    if gate_kind == 1:
+        cbs.append(_cb(7, bf16, 8, core_set))  # gate, with q
+    if gate_kind == 2:
+        cbs += [
+            _cb(7, bf16, 4, core_set),  # gate
+            _cb(10, bf16, 8, core_set),  # gate_down rows
+            _cb(11, bf16, 32, core_set),  # gate_up weight, both heads
+            _cb(12, bf16, 8, core_set),  # gate_up bias tiles
+        ]
+    config = _compute_config([1, 2])  # fp32 state and w face unpacked to DST
     config.dst_full_sync_en = True
-    reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
-    if swap_nocs:
-        reader_config = ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
-        )
-        writer_config = ttnn.DataMovementConfigDescriptor(
-            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
-        )
     # Profiler zones only for OPENVDN_READOUT_PROFILE=1 (in-loop zones slow the kernel in the block).
     zone_defines = [("VDN_ZONES", "1")] if os.environ.get("OPENVDN_READOUT_PROFILE") == "1" else []
+    gate_args = q_rows if gate is None else gate
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0), int(gate_rows is not None), int(pre_split)]
-            + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate)
+            compile_time_args=[gate_kind, int(pre_split)]
+            + _accessor_args(q_rows, state, weight_rows, gate_args)
             + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:]))
             + _accessor_args(state_lo),
             runtime_args=reader_rt,
-            defines=zone_defines,
-            config=reader_config,
+            config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[w_batch, int(head_major != 0)] + _accessor_args(out),
+            compile_time_args=_accessor_args(out),
             runtime_args=writer_rt,
-            defines=zone_defines,
-            config=writer_config,
+            config=ttnn.WriterConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[
-                int(lofi_lo),
-                skip | (16 if pack_round else 0),
-                0 if gate is None else 4 if gate_rows is not None else 1 if gate_pass else gate_mode,
-                int(pre_split),
-                int(fast),
-                VDN_SFPU_TAG,
-                lite,
-            ],
+            compile_time_args=[gate_kind, int(pre_split), VDN_SFPU_TAG],
             runtime_args=compute_rt,
             defines=zone_defines,
             config=config,
         ),
     ]
-    io = [q_rows, state] + ([state_lo] if pre_split else []) + [weight_rows] + ([] if gate is None else [gate]) + list((gate_rows or ())[1:]) + [out]
+    io = [q_rows, state] + ([state_lo] if pre_split else []) + [weight_rows] + ([] if gate is None else [gate])
+    io += list((gate_rows or ())[1:]) + [out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
@@ -1918,7 +1846,7 @@ def conv_temporal_features(
     return out
 
 
-def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int, lite: int = 0) -> ttnn.Tensor:
+def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
     """Test hook for the SFPU routines of vdn_sfpu.h (sfpu_probe_compute.cpp), one core: per fp32 tile of `a` (and
     `b`), mode 0 library SiLU, 1 vdn SiLU, 2 library sigmoid (bf16 arithmetic), 3 vdn sigmoid (bf16), 4 vdn bf16(a b),
     5 library mul_binary_tile + typecast_tile, 6 vdn sigmoid unrounded. Returns fp32 tiles like `a`."""
@@ -1931,7 +1859,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int, lite: int = 0) 
     reader_rt[0][0] = [a.buffer_address(), b.buffer_address(), tiles]
     writer_rt[0][0] = [out.buffer_address(), tiles]
     compute_rt[0][0] = [tiles]
-    binary = int(mode in (4, 5, 7, 10))
+    binary = int(mode in (4, 5))
     f32 = ttnn.float32
     cbs = [_cb(0, f32, 2, core_set), _cb(1, f32, 2, core_set), _cb(16, f32, 2, core_set)]
     kernels = [
@@ -1955,7 +1883,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int, lite: int = 0) 
             kernel_source=f"{KERNEL_DIR}/sfpu_probe_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[mode, VDN_SFPU_TAG, lite],
+            compile_time_args=[mode, VDN_SFPU_TAG],
             runtime_args=compute_rt,
             config=_compute_config([0, 1]),
         ),
