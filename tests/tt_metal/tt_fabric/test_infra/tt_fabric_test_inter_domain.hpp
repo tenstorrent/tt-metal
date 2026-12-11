@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -72,6 +75,10 @@ public:
     // Collective barrier over the launcher world (both domains).
     void barrier() const;
 
+    // Collective: every rank's records, concatenated in world-rank order. T is sent as bytes (no padding).
+    template <class T>
+    std::vector<T> all_gather(const std::vector<T>& mine) const;
+
     const tt::tt_metal::distributed::multihost::DistributedContext& world() const { return *world_; }
 
 private:
@@ -83,5 +90,27 @@ private:
     std::vector<tt::tt_fabric::internal::InterDomainPort> local_ports_;
     std::vector<Cable> connected_;
 };
+
+namespace detail {
+std::vector<std::byte> all_gather_bytes(
+    const tt::tt_metal::distributed::multihost::DistributedContext& world,
+    const std::vector<std::byte>& mine,
+    size_t record_size);
+}  // namespace detail
+
+template <class T>
+std::vector<T> InterDomainSession::all_gather(const std::vector<T>& mine) const {
+    static_assert(std::has_unique_object_representations_v<T>, "sent as bytes");
+    std::vector<std::byte> bytes(mine.size() * sizeof(T));
+    if (!mine.empty()) {
+        std::memcpy(bytes.data(), mine.data(), bytes.size());
+    }
+    const auto all = detail::all_gather_bytes(*world_, bytes, sizeof(T));
+    std::vector<T> out(all.size() / sizeof(T));
+    if (!out.empty()) {
+        std::memcpy(out.data(), all.data(), all.size());
+    }
+    return out;
+}
 
 }  // namespace tt::tt_fabric::fabric_tests

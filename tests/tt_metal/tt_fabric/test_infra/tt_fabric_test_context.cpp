@@ -937,9 +937,18 @@ void TestContext::process_traffic_config(TestConfig& config) {
         return;
     }
 
+    if (inter_domain_) {
+        split_by_domain(config);
+    }
+
     log_debug(tt::LogTest, "Allocating resources for test config");
     this->allocator_->allocate_resources(config);
     log_debug(tt::LogTest, "Resource allocation complete");
+
+    if (inter_domain_) {
+        exchange_peer_receivers(config);
+        host_rdma_driver_.set_peer_barrier([this] { inter_domain_->barrier(); });
+    }
 
     // With sync, a device uses the unified connection manager whenever its sync core can share a link with another
     // client that needs a mux there, so the sync core goes through that mux rather than claiming the router channel the
@@ -1061,6 +1070,9 @@ void TestContext::process_traffic_config(TestConfig& config) {
                     .laps = sender.stream->repeat,
                     .inject_cycles = sender.stream->monitor_inject,
                     .inject_block = sender.stream->monitor_block};
+            }
+            if (inter_domain_) {
+                set_cross_domain_role(sender, pattern, traffic_config);
             }
             this->add_traffic_config(traffic_config);
         }
@@ -1223,6 +1235,164 @@ void TestContext::add_traffic_config(const TestTrafficConfig& traffic_config) {
     }
 }
 
+namespace {
+using tt::tt_fabric::fabric_tests::XdRole;
+
+uint32_t sender_domain(const tt::tt_fabric::fabric_tests::SenderConfig& sender) { return sender.domain.value_or(0); }
+
+uint32_t dest_domain(
+    const tt::tt_fabric::fabric_tests::SenderConfig& sender,
+    const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern) {
+    return pattern.destination.has_value() ? pattern.destination->domain.value_or(sender_domain(sender))
+                                           : sender_domain(sender);
+}
+
+uint32_t flow_key(uint32_t sender_index, uint32_t pattern_index) { return (sender_index << 16) | pattern_index; }
+
+// A receiver of an In flow, published to the domain that sends it.
+struct XdReceiverRecord {
+    uint32_t key = 0;
+    uint32_t domain = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t target_address = 0;
+    uint32_t atomic_inc_address = 0;
+    uint32_t mesh = 0;
+    uint32_t chip = 0;
+    uint32_t ring_bytes = 0;
+};
+}  // namespace
+
+// exp 14: keep the patterns that touch this domain: its own (Local or Out) and the peer's into it (In). Both domains
+// built the same test from the same YAML, so a flow's key (its sender's and pattern's index before this filter) names
+// it alike on both sides. The device coordinates in the YAML are each domain's own.
+void TestContext::split_by_domain(TestConfig& config) {
+    TT_FATAL(!config.global_sync, "exp 14: global sync is not supported across domains");
+    const uint32_t mine = inter_domain_->domain();
+    std::vector<tt::tt_fabric::fabric_tests::SenderConfig> kept;
+    uint32_t local = 0, out = 0, in = 0;
+    for (uint32_t i = 0; i < config.senders.size(); ++i) {
+        auto sender = config.senders[i];
+        sender.xd_index = i;
+        const uint32_t sd = sender_domain(sender);
+        TT_FATAL(sd < 2, "sender {}: domain {} (a two-domain run has domains 0 and 1)", i, sd);
+        std::vector<tt::tt_fabric::fabric_tests::TrafficPatternConfig> patterns;
+        for (uint32_t j = 0; j < sender.patterns.size(); ++j) {
+            auto pattern = sender.patterns[j];
+            pattern.xd_pattern_index = j;
+            const uint32_t dd = dest_domain(sender, pattern);
+            TT_FATAL(
+                dd == sd || sender.is_host_rdma(),
+                "sender {} pattern {}: only host_rdma flows cross domains (exp 14)",
+                i,
+                j);
+            if (sd == mine || dd == mine) {
+                local += (sd == dd);
+                out += (sd == mine && dd != mine);
+                in += (sd != mine && dd == mine);
+                patterns.push_back(std::move(pattern));
+            }
+        }
+        if (!patterns.empty()) {
+            sender.patterns = std::move(patterns);
+            kept.push_back(std::move(sender));
+        }
+    }
+    log_info(
+        tt::LogTest,
+        "inter-domain: domain {} keeps {} of {} senders: {} local, {} outgoing, {} incoming flows",
+        mine,
+        kept.size(),
+        config.senders.size(),
+        local,
+        out,
+        in);
+    config.senders = std::move(kept);
+}
+
+// exp 14: publish the receivers of this domain's In flows (allocated here) to the peer, and keep the peer's receivers
+// of this domain's Out flows. Collective: both domains call it once per test, after allocation.
+void TestContext::exchange_peer_receivers(const TestConfig& config) {
+    const uint32_t mine = inter_domain_->domain();
+    std::vector<XdReceiverRecord> records;
+    for (const auto& sender : config.senders) {
+        if (sender_domain(sender) == mine) {
+            continue;
+        }
+        for (const auto& pattern : sender.patterns) {
+            const auto& dest = pattern.destination.value();
+            const auto core = fixture_->get_virtual_core_from_logical_core(dest.core.value());
+            records.push_back(XdReceiverRecord{
+                .key = flow_key(sender.xd_index, pattern.xd_pattern_index),
+                .domain = mine,
+                .x = static_cast<uint32_t>(core.x),
+                .y = static_cast<uint32_t>(core.y),
+                .target_address = dest.target_address.value(),
+                .atomic_inc_address = dest.atomic_inc_address.value(),
+                .mesh = *dest.device->mesh_id,
+                .chip = dest.device->chip_id,
+                .ring_bytes = receiver_memory_map_.get_payload_chunk_size()});
+        }
+    }
+    xd_peer_rx_.clear();
+    for (const auto& r : inter_domain_->all_gather(records)) {
+        if (r.domain == mine) {
+            continue;
+        }
+        xd_peer_rx_[r.key] = tt::tt_fabric::fabric_tests::TestTrafficConfig::PeerReceiver{
+            .node = FabricNodeId(MeshId{r.mesh}, r.chip),
+            .virtual_core = CoreCoord(r.x, r.y),
+            .target_address = r.target_address,
+            .atomic_inc_address = r.atomic_inc_address,
+            .ring_bytes = r.ring_bytes};
+        log_info(
+            tt::LogTest,
+            "inter-domain: flow {:#x} lands on domain {} {} core {} ring 0x{:x} counter 0x{:x}",
+            r.key,
+            r.domain,
+            FabricNodeId(MeshId{r.mesh}, r.chip),
+            CoreCoord(r.x, r.y).str(),
+            r.target_address,
+            r.atomic_inc_address);
+    }
+}
+
+// exp 14: Out flows get the peer's receiver and the cable they leave by (the sender chip's cable on the pattern's
+// exit_plane); In flows only mark the role.
+void TestContext::set_cross_domain_role(
+    const tt::tt_fabric::fabric_tests::SenderConfig& sender,
+    const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern,
+    tt::tt_fabric::fabric_tests::TestTrafficConfig& traffic_config) const {
+    const uint32_t mine = inter_domain_->domain();
+    const uint32_t sd = sender_domain(sender);
+    const uint32_t dd = dest_domain(sender, pattern);
+    if (sd == dd) {
+        return;
+    }
+    if (dd == mine) {
+        traffic_config.xd_role = XdRole::In;
+        return;
+    }
+    traffic_config.xd_role = XdRole::Out;
+    const uint32_t key = flow_key(sender.xd_index, pattern.xd_pattern_index);
+    const auto it = xd_peer_rx_.find(key);
+    TT_FATAL(it != xd_peer_rx_.end(), "inter-domain: no receiver from domain {} for flow {:#x}", dd, key);
+    traffic_config.xd_peer_rx = it->second;
+    const uint32_t plane = pattern.destination->exit_plane.value_or(0);
+    for (const auto& cable : inter_domain_->cables()) {
+        if (cable.port.node == sender.device && cable.mine.plane == plane) {
+            traffic_config.xd_exit = cable.port;
+        }
+    }
+    TT_FATAL(
+        traffic_config.xd_exit.has_value(),
+        "inter-domain: flow {:#x} from {}: no connected cable on that chip with plane {} (exp 14a: senders sit on exit "
+        "chips)",
+        key,
+        sender.device,
+        plane);
+}
+
 // A host RDMA flow keeps the receiver side of a device flow and replaces the sender: a stimulus kernel generates the
 // payloads on the sender core, and the host has the host_rdma service of the source chip send them.
 void TestContext::add_host_rdma_traffic_config(
@@ -1234,9 +1404,12 @@ void TestContext::add_host_rdma_traffic_config(
     const CoreCoord src_logical_core = traffic_config.src_logical_core.value();
     const CoreCoord dst_logical_core = traffic_config.dst_logical_core.value();
 
-    // The host reads the stimulus core's pointers and the receiver's counter directly.
+    // The host reads the stimulus core's pointers and the receiver's counter directly; exp 14: across domains, only the
+    // end in this domain (XdRole).
+    const auto role = traffic_config.xd_role;
     TT_FATAL(
-        fixture_->is_local_fabric_node_id(src_node_id) && fixture_->is_local_fabric_node_id(dst_node_id),
+        (role == XdRole::In || fixture_->is_local_fabric_node_id(src_node_id)) &&
+            (role == XdRole::Out || fixture_->is_local_fabric_node_id(dst_node_id)),
         "A host_rdma flow from {} to {} needs both devices on this host",
         src_node_id,
         dst_node_id);
@@ -1268,10 +1441,50 @@ void TestContext::add_host_rdma_traffic_config(
         receiver_config.monitor = tt::tt_fabric::fabric_tests::DeliveryMonitor{.laps = schedule->bursts()};
     }
 
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    const auto counter_increment = parameters.atomic_inc_val.value_or(
+        tt::tt_fabric::fabric_tests::NocUnicastAtomicIncFields::default_atomic_inc_val);
+    auto validated_addr = [&](uint32_t receiver_config_idx) {
+        return static_cast<uint32_t>(
+            receiver_memory_map_.get_result_buffer_address() +
+            (tt::tt_fabric::fabric_tests::PER_CONFIG_RESULT_BASE_WORD_INDEX * sizeof(uint32_t)) +
+            (receiver_config_idx * sizeof(tt::tt_fabric::fabric_tests::PerConfigResult)));
+    };
+
+    // exp 14: the peer domain's flow into this one: only its receiver is here; the host watches its counter.
+    if (role == XdRole::In) {
+        const auto& dst_coord = fixture_->get_device_coord(dst_node_id);
+        const uint32_t idx = test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
+        host_rdma_driver_.add_flow(tt::tt_fabric::fabric_tests::HostRdmaFlow{
+            .role = XdRole::In,
+            .dst_node = dst_node_id,
+            .dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id),
+            .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
+            .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
+            .receiver_ring_bytes = receiver_config.payload_buffer_size,
+            .counter_addr = static_cast<uint32_t>(receiver_config.atomic_inc_address.value()),
+            .counter_increment = counter_increment,
+            .validated_addr = validated_addr(idx),
+            .request_bytes = request_bytes,
+            .num_requests = num_requests,
+            .schedule = schedule,
+            .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)});
+        log_info(
+            tt::LogTest,
+            "inter-domain: incoming flow {} into {} core {}",
+            receiver_config.flow_uid,
+            dst_node_id,
+            dst_logical_core.str());
+        return;
+    }
+
     const auto& src_coord = fixture_->get_device_coord(src_node_id);
-    const auto& dst_coord = fixture_->get_device_coord(dst_node_id);
-    const uint32_t receiver_config_idx =
-        test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
+    uint32_t receiver_config_idx = 0;
+    if (role == XdRole::Local) {
+        const auto& dst_coord = fixture_->get_device_coord(dst_node_id);
+        receiver_config_idx =
+            test_devices_.at(dst_coord).add_receiver_traffic_config(dst_logical_core, receiver_config);
+    }
     const uint32_t stimulus_flow_idx = test_devices_.at(src_coord).add_stimulus_flow(
         src_logical_core,
         {.num_requests = num_requests,
@@ -1281,31 +1494,45 @@ void TestContext::add_host_rdma_traffic_config(
          .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)});
 
     // The stimulus side of the flow is filled in by start_host_traffic_services, once the core has all its flows.
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    tt::tt_fabric::fabric_tests::HostRdmaFlow flow{
+        .src_chip = control_plane.get_physical_chip_id_from_fabric_node_id(src_node_id),
+        .src_coord = src_coord,
+        .stimulus_core = fixture_->get_virtual_core_from_logical_core(src_logical_core),
+        .dst_node = dst_node_id,
+        .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
+        .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
+        .receiver_ring_bytes = receiver_config.payload_buffer_size,
+        .counter_addr = static_cast<uint32_t>(receiver_config.atomic_inc_address.value()),
+        .counter_increment = counter_increment,
+        .request_bytes = request_bytes,
+        .num_requests = num_requests,
+        .schedule = schedule,
+        .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)};
+    if (role == XdRole::Local) {
+        flow.dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id);
+        flow.validated_addr = validated_addr(receiver_config_idx);
+    } else {
+        // exp 14: into the peer domain, at the receiver it allocated, out by the chosen cable.
+        const auto& peer = traffic_config.xd_peer_rx.value();
+        flow.role = XdRole::Out;
+        flow.exit = traffic_config.xd_exit.value();
+        flow.dst_node = peer.node;
+        flow.receiver_core = peer.virtual_core;
+        flow.receiver_ring_base = peer.target_address;
+        flow.receiver_ring_bytes = peer.ring_bytes;
+        flow.counter_addr = peer.atomic_inc_address;
+        log_info(
+            tt::LogTest,
+            "inter-domain: outgoing flow {} from {} to peer {} core {} via {} chan {}",
+            flow.flow_uid,
+            src_node_id,
+            peer.node,
+            peer.virtual_core.str(),
+            flow.exit->node,
+            flow.exit->eth_chan);
+    }
     pending_host_rdma_flows_.push_back(PendingHostRdmaFlow{
-        .flow =
-            tt::tt_fabric::fabric_tests::HostRdmaFlow{
-                .src_chip = control_plane.get_physical_chip_id_from_fabric_node_id(src_node_id),
-                .src_coord = src_coord,
-                .stimulus_core = fixture_->get_virtual_core_from_logical_core(src_logical_core),
-                .dst_node = dst_node_id,
-                .dst_chip = control_plane.get_physical_chip_id_from_fabric_node_id(dst_node_id),
-                .receiver_core = fixture_->get_virtual_core_from_logical_core(dst_logical_core),
-                .receiver_ring_base = static_cast<uint32_t>(receiver_config.target_address),
-                .receiver_ring_bytes = receiver_config.payload_buffer_size,
-                .counter_addr = static_cast<uint32_t>(receiver_config.atomic_inc_address.value()),
-                .counter_increment = parameters.atomic_inc_val.value_or(
-                    tt::tt_fabric::fabric_tests::NocUnicastAtomicIncFields::default_atomic_inc_val),
-                .validated_addr = static_cast<uint32_t>(
-                    receiver_memory_map_.get_result_buffer_address() +
-                    (tt::tt_fabric::fabric_tests::PER_CONFIG_RESULT_BASE_WORD_INDEX * sizeof(uint32_t)) +
-                    (receiver_config_idx * sizeof(tt::tt_fabric::fabric_tests::PerConfigResult))),
-                .request_bytes = request_bytes,
-                .num_requests = num_requests,
-                .schedule = schedule,
-                .flow_uid = static_cast<uint32_t>(receiver_config.flow_uid)},
-        .src_logical_core = src_logical_core,
-        .stimulus_flow_idx = stimulus_flow_idx});
+        .flow = flow, .src_logical_core = src_logical_core, .stimulus_flow_idx = stimulus_flow_idx});
 }
 
 void TestContext::start_host_traffic_services() {

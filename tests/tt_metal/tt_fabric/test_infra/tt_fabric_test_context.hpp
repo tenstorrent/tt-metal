@@ -170,7 +170,14 @@ public:
     void start_host_traffic_services();
     // exp 09: services on a Tensix core run in the test's own program; set them up before the programs are built.
     void prepare_in_program_host_rdma_services();
-    void drive_host_traffic() { host_rdma_driver_.drive(); }
+    // exp 14: in a two-domain run every process passes the peer barrier once per test, in the driver when it has flows
+    // across domains, else here.
+    void drive_host_traffic() {
+        const bool passed_barrier = host_rdma_driver_.drive();
+        if (inter_domain_ && !passed_barrier) {
+            inter_domain_->barrier();
+        }
+    }
 
     void wait_for_programs() { fixture_->wait_for_programs(); }
 
@@ -352,6 +359,14 @@ private:
     std::unique_ptr<TelemetryManager> telemetry_manager_;
     tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
     std::unique_ptr<tt::tt_fabric::fabric_tests::InterDomainSession> inter_domain_;
+    // exp 14: the peer's receivers of this domain's Out flows, by flow key (sender index << 16 | pattern index).
+    std::map<uint32_t, tt::tt_fabric::fabric_tests::TestTrafficConfig::PeerReceiver> xd_peer_rx_;
+    void split_by_domain(TestConfig& config);
+    void exchange_peer_receivers(const TestConfig& config);
+    void set_cross_domain_role(
+        const tt::tt_fabric::fabric_tests::SenderConfig& sender,
+        const tt::tt_fabric::fabric_tests::TrafficPatternConfig& pattern,
+        tt::tt_fabric::fabric_tests::TestTrafficConfig& traffic_config) const;
     // A host RDMA flow whose stimulus core may still get more flows, which decides where the flow's ring lies.
     struct PendingHostRdmaFlow {
         tt::tt_fabric::fabric_tests::HostRdmaFlow flow;

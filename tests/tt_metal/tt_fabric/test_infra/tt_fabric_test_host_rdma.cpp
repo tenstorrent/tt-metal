@@ -98,7 +98,7 @@ HostRdmaDriver::~HostRdmaDriver() = default;
 
 void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_device) {
     for (const HostRdmaFlow& flow : flows_) {
-        if (services_.contains(flow.src_chip)) {
+        if (flow.role == XdRole::In || services_.contains(flow.src_chip)) {
             continue;
         }
         Service entry;
@@ -112,7 +112,7 @@ void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_devi
     // exp 09: hand each Tensix-posted flow's channel to its poster core and write the poster's args, before launch.
     const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
     for (const HostRdmaFlow& flow : flows_) {
-        if (!flow.schedule.has_value() || flow.schedule->poster != RdmaPoster::Tensix) {
+        if (flow.role == XdRole::In || !flow.schedule.has_value() || flow.schedule->poster != RdmaPoster::Tensix) {
             continue;
         }
         const host_rdma::DevicePostingChannel posting =
@@ -163,8 +163,10 @@ host_rdma::WriteRequest HostRdmaDriver::example_request(const HostRdmaFlow& flow
         .dst = flow.dst_node,
         .dst_at = {flow.receiver_core, flow.receiver_ring_base},
         .size = flow.request_bytes,
-        .completion = host_rdma::Completion{
-            .virtual_core = flow.receiver_core, .addr = flow.counter_addr, .increment = flow.counter_increment}};
+        .completion =
+            host_rdma::Completion{
+                .virtual_core = flow.receiver_core, .addr = flow.counter_addr, .increment = flow.counter_increment},
+        .exit = flow.exit};
 }
 
 // exp 09: scheduled flows. The host posts its own flows on their schedule, following the beacon; Tensix posters post
@@ -346,23 +348,45 @@ void HostRdmaDriver::reset() {
     flows_.clear();
 }
 
-void HostRdmaDriver::drive() {
+bool HostRdmaDriver::drive() {
     if (flows_.empty()) {
-        return;
+        return false;
     }
     const auto scheduled = [](const HostRdmaFlow& f) { return f.schedule.has_value(); };
     if (std::any_of(flows_.begin(), flows_.end(), scheduled)) {
         TT_FATAL(
             std::all_of(flows_.begin(), flows_.end(), scheduled),
             "host_rdma: a test's flows are either all scheduled (benchmark) or all paced on the receiver's checks");
+        TT_FATAL(
+            std::all_of(flows_.begin(), flows_.end(), [](const HostRdmaFlow& f) { return f.role == XdRole::Local; }),
+            "host_rdma: scheduled flows across domains are not built yet (exp 14 milestone 3)");
         drive_scheduled();
-        return;
+        return false;
+    }
+    const bool cross_domain =
+        std::any_of(flows_.begin(), flows_.end(), [](const HostRdmaFlow& f) { return f.role != XdRole::Local; });
+    TT_FATAL(!cross_domain || peer_barrier_, "host_rdma: flows across domains need the peer barrier");
+    for (const HostRdmaFlow& flow : flows_) {
+        if (flow.role == XdRole::Out) {
+            // No feedback from the peer's receiver: neither ring may wrap.
+            const uint64_t total = static_cast<uint64_t>(flow.num_requests) * flow.request_bytes;
+            TT_FATAL(
+                total <= flow.receiver_ring_bytes && total <= flow.stimulus_ring_bytes,
+                "host_rdma: flow {} into {}: {} requests of {} B do not fit the receiver ring ({} B) and the stimulus "
+                "ring ({} B); a flow across domains gets no feedback, so neither may wrap",
+                flow.flow_uid,
+                flow.dst_node,
+                flow.num_requests,
+                flow.request_bytes,
+                flow.receiver_ring_bytes,
+                flow.stimulus_ring_bytes);
+        }
     }
     const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
 
     auto requests_left = [&] {
         for (const HostRdmaFlow& flow : flows_) {
-            if (flow.completed < flow.num_requests) {
+            if (flow.role == XdRole::Out ? flow.issued < flow.num_requests : flow.completed < flow.num_requests) {
                 return true;
             }
         }
@@ -379,10 +403,10 @@ void HostRdmaDriver::drive() {
         for (auto& [chip, entry] : services_) {
             std::vector<host_rdma::WriteRequest> batch;
             for (HostRdmaFlow& flow : flows_) {
-                if (flow.src_chip != chip || flow.issued == flow.num_requests) {
+                if (flow.role == XdRole::In || flow.src_chip != chip || flow.issued == flow.num_requests) {
                     continue;
                 }
-                if (flow.receiver_checks) {
+                if (flow.role == XdRole::Local && flow.receiver_checks) {
                     const uint32_t validated =
                         read_word(cluster, flow.dst_chip, flow.receiver_core, flow.validated_addr);
                     if (validated != flow.validated) {
@@ -391,7 +415,9 @@ void HostRdmaDriver::drive() {
                     }
                 }
                 const uint32_t slots_freed = flow.receiver_checks ? flow.validated : flow.completed;
-                const uint32_t receiver_slots = flow.receiver_ring_bytes / flow.request_bytes;
+                // Out: the rings hold the whole flow (checked above), so the receiver never runs out of slots.
+                const uint32_t receiver_slots =
+                    flow.role == XdRole::Out ? flow.num_requests : flow.receiver_ring_bytes / flow.request_bytes;
                 const uint32_t ready = read_word(cluster, flow.src_chip, flow.stimulus_core, flow.wrptr_addr);
                 while (flow.issued < ready && flow.issued - slots_freed < receiver_slots) {
                     batch.push_back(host_rdma::WriteRequest{
@@ -399,10 +425,12 @@ void HostRdmaDriver::drive() {
                         .dst = flow.dst_node,
                         .dst_at = {flow.receiver_core, flow.receiver_ring_base + flow.receiver_offset},
                         .size = flow.request_bytes,
-                        .completion = host_rdma::Completion{
-                            .virtual_core = flow.receiver_core,
-                            .addr = flow.counter_addr,
-                            .increment = flow.counter_increment}});
+                        .completion =
+                            host_rdma::Completion{
+                                .virtual_core = flow.receiver_core,
+                                .addr = flow.counter_addr,
+                                .increment = flow.counter_increment},
+                        .exit = flow.exit});
                     advance(flow.stimulus_offset, flow.request_bytes, flow.stimulus_ring_bytes);
                     advance(flow.receiver_offset, flow.request_bytes, flow.receiver_ring_bytes);
                     flow.issued++;
@@ -417,14 +445,16 @@ void HostRdmaDriver::drive() {
         // A request has completed once its increment shows in the receiver's counter. Its slot in the stimulus ring is
         // then free.
         for (HostRdmaFlow& flow : flows_) {
-            if (flow.completed == flow.num_requests) {
-                continue;
+            if (flow.role == XdRole::Out || flow.completed == flow.num_requests) {
+                continue;  // Out: its receiver is in the peer domain
             }
             const uint32_t completed =
                 read_word(cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr) / flow.counter_increment;
             if (completed != flow.completed) {
                 flow.completed = completed;
-                write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
+                if (flow.role == XdRole::Local) {
+                    write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
+                }
                 progressed = true;
             }
         }
@@ -457,10 +487,23 @@ void HostRdmaDriver::drive() {
         }
     }
 
+    if (cross_domain) {
+        // Every Out request is posted and every In flow has landed here; once the peer domain says the same, every Out
+        // flow has landed there. Then release the stimulus kernels of the Out flows.
+        log_info(tt::LogTest, "host_rdma: this domain's flows are posted and its incoming flows landed; peer barrier");
+        peer_barrier_();
+        for (HostRdmaFlow& flow : flows_) {
+            if (flow.role == XdRole::Out) {
+                flow.completed = flow.num_requests;
+                write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, flow.num_requests);
+            }
+        }
+    }
     for (auto& [chip, entry] : services_) {
         entry.service->drain();
     }
     stop_services();
+    return cross_domain;
 }
 
 }  // namespace tt::tt_fabric::fabric_tests

@@ -71,6 +71,31 @@ std::set<std::pair<uint32_t, uint32_t>> parse_selection(const std::string& s) {
 
 }  // namespace
 
+std::vector<std::byte> detail::all_gather_bytes(
+    const DistributedContext& world, const std::vector<std::byte>& mine, size_t record_size) {
+    std::vector<std::byte> out;
+    const int n = *world.size();
+    int my_count = static_cast<int>(mine.size() / record_size);
+    std::vector<int> counts(n, 0);
+    world.all_gather(
+        ttsl::as_writable_bytes(ttsl::Span<int>(&my_count, 1)),
+        ttsl::as_writable_bytes(ttsl::Span<int>(counts.data(), counts.size())));
+    const int max_count = *std::max_element(counts.begin(), counts.end());
+    if (max_count == 0) {
+        return out;
+    }
+    const size_t stride = static_cast<size_t>(max_count) * record_size;
+    std::vector<std::byte> send(stride, std::byte{0});
+    std::memcpy(send.data(), mine.data(), mine.size());
+    std::vector<std::byte> recv(static_cast<size_t>(n) * stride, std::byte{0});
+    world.all_gather(ttsl::Span<std::byte>(send), ttsl::Span<std::byte>(recv));
+    for (int r = 0; r < n; ++r) {
+        const auto* p = recv.data() + static_cast<size_t>(r) * stride;
+        out.insert(out.end(), p, p + static_cast<size_t>(counts[r]) * record_size);
+    }
+    return out;
+}
+
 bool InterDomainSession::enabled() { return DistributedContext::get_world_context()->subcontext_count() == 2; }
 
 InterDomainSession::InterDomainSession() : world_(DistributedContext::get_world_context()) {

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <internal/fabric/inter_domain.hpp>
 #include <array>
 #include <vector>
 
@@ -329,6 +330,19 @@ struct TestTrafficConfig {
     std::optional<uint32_t> credit_return_batch_size;
 
     std::optional<DeliveryMonitor> monitor;  // D1: set on a stream's monitored segment
+
+    // exp 14 (two domains, measurement only): Out = a host_rdma flow from this domain into the peer's (stimulus and
+    // service here, the receiver there); In = the peer's flow into this domain (only the receiver here).
+    XdRole xd_role = XdRole::Local;
+    struct PeerReceiver {
+        FabricNodeId node{MeshId{0}, 0};  // numbered as the peer domain numbers it
+        tt::tt_metal::CoreCoord virtual_core;
+        uint32_t target_address = 0;
+        uint32_t atomic_inc_address = 0;
+        uint32_t ring_bytes = 0;
+    };
+    std::optional<PeerReceiver> xd_peer_rx;                           // Out
+    std::optional<tt::tt_fabric::internal::InterDomainPort> xd_exit;  // Out: the cable it leaves by
 
     // TODO: add later
     // mode - BW, latency etc

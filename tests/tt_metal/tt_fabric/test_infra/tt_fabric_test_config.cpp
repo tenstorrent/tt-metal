@@ -113,6 +113,12 @@ ParsedDestinationConfig YamlConfigParser::parse_destination_config(const YAML::N
     if (dest_yaml["atomic_inc_address"]) {
         config.atomic_inc_address = parse_scalar<uint32_t>(dest_yaml["atomic_inc_address"]);
     }
+    if (dest_yaml["domain"]) {
+        config.domain = parse_scalar<uint32_t>(dest_yaml["domain"]);
+    }
+    if (dest_yaml["exit_plane"]) {
+        config.exit_plane = parse_scalar<uint32_t>(dest_yaml["exit_plane"]);
+    }
     return config;
 }
 
@@ -322,6 +328,9 @@ ParsedSenderConfig YamlConfigParser::parse_sender_config(
             config.vc_id.value() == 0 || config.vc_id.value() == 2,
             "vc_id must be 0 or 2, got {}",
             config.vc_id.value());
+    }
+    if (sender_yaml["domain"]) {
+        config.domain = parse_scalar<uint32_t>(sender_yaml["domain"]);
     }
     if (sender_yaml["source"]) {
         config.source =
@@ -1656,6 +1665,7 @@ SenderConfig TestConfigBuilder::resolve_sender_config(const ParsedSenderConfig& 
     resolved_sender.vc_id = parsed_sender.vc_id;
     resolved_sender.source = parsed_sender.source;
     resolved_sender.stream = parsed_sender.stream;
+    resolved_sender.domain = parsed_sender.domain;
 
     resolve_core_config(parsed_sender, resolved_sender);
 
@@ -1699,6 +1709,8 @@ DestinationConfig TestConfigBuilder::resolve_destination_config(const ParsedDest
     resolved_dest.hops = parsed_dest.hops;
     resolved_dest.target_address = parsed_dest.target_address;
     resolved_dest.atomic_inc_address = parsed_dest.atomic_inc_address;
+    resolved_dest.domain = parsed_dest.domain;
+    resolved_dest.exit_plane = parsed_dest.exit_plane;
 
     return resolved_dest;
 }
@@ -2284,7 +2296,10 @@ void TestConfigBuilder::validate_chip_unicast(
         test.name,
         sender.device);
 
-    if (pattern.destination->device.has_value()) {
+    // exp 14: a destination in another domain may have the sender's coordinates (each domain numbers its own chips).
+    const bool same_domain =
+        pattern.destination->domain.value_or(sender.domain.value_or(0)) == sender.domain.value_or(0);
+    if (pattern.destination->device.has_value() && same_domain) {
         TT_FATAL(
             sender.device != pattern.destination->device.value(),
             "Test '{}': Sender on device {} cannot have itself as a destination.",
@@ -3199,6 +3214,7 @@ void TestConfigBuilder::split_senders_by_direction_for_benchmark(ParsedTestConfi
                 split_sender.link_id = sender.link_id;
                 split_sender.vc_id = sender.vc_id;
                 split_sender.source = sender.source;
+                split_sender.domain = sender.domain;
                 split_sender.patterns = std::move(patterns);
                 new_senders.push_back(std::move(split_sender));
             }

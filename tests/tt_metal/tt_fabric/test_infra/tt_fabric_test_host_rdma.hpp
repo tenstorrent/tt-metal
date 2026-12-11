@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,6 +18,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
+#include <internal/fabric/inter_domain.hpp>
 #include "tt_fabric_test_common_types.hpp"            // HostRdmaSchedule
 
 namespace tt::tt_fabric::host_rdma {
@@ -47,6 +49,13 @@ std::optional<std::string> host_rdma_unsupported_reason(
 // such count. `receiver_checks` is false for it, and the host then issues a request once the one that was in its slot
 // has completed.
 struct HostRdmaFlow {
+    // exp 14 (two domains, measurement only). Local: both ends here. Out: into the peer domain, leaving by `exit`; the
+    // host cannot read the receiver, so it posts without feedback (rings must hold the whole flow) and the flow counts
+    // as done at the peer barrier. In: the peer's flow into this domain; only its receiver is here: the host watches
+    // its counter, posts nothing and has no service for it.
+    XdRole role = XdRole::Local;
+    std::optional<tt::tt_fabric::internal::InterDomainPort> exit;
+
     // Source: the stimulus core. Cores are virtual coordinates, addresses are L1 addresses on that core.
     ChipId src_chip = 0;
     tt_metal::distributed::MeshCoordinate src_coord{0, 0};
@@ -94,6 +103,9 @@ public:
     ~HostRdmaDriver();
 
     void add_flow(const HostRdmaFlow& flow) { flows_.push_back(flow); }
+    // exp 14: called once every Out flow's requests are posted and every In flow has completed; returns once the peer
+    // domain is there too (so every Out flow has landed).
+    void set_peer_barrier(std::function<void()> barrier) { peer_barrier_ = std::move(barrier); }
     bool has_flows() const { return !flows_.empty(); }
 
     // Starts the host_rdma service on every chip a flow sends from, each on a one-chip submesh of `mesh_device`. Call
@@ -109,7 +121,8 @@ public:
         tt_metal::CoreCoord logical_core);
 
     // Returns once every request of every flow has completed, then stops the services. Does nothing without flows.
-    void drive();
+    // Returns whether it passed the peer barrier (exp 14: it does when it has flows across domains).
+    bool drive();
 
     // Stops the services and forgets the flows.
     void reset();
@@ -126,6 +139,7 @@ private:
 
     std::vector<HostRdmaFlow> flows_;
     std::map<ChipId, Service> services_;
+    std::function<void()> peer_barrier_;
 };
 
 }  // namespace tt::tt_fabric::fabric_tests

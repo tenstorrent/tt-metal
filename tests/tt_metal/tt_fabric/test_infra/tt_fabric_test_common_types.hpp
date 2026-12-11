@@ -121,6 +121,10 @@ struct ParsedDestinationConfig {
     bool full_mcast_hops = false;  // hops: full_mcast -> resolved to get_full_mcast_hops(src) at build time
     std::optional<uint32_t> target_address;
     std::optional<uint32_t> atomic_inc_address;
+    // exp 14 (two domains, measurement only): the domain the destination is in (default: the sender's) and the routing
+    // plane of the sender chip's cable it leaves by (default 0). Only in a two-domain run (InterDomainSession).
+    std::optional<uint32_t> domain;
+    std::optional<uint32_t> exit_plane;
 };
 
 // One entry of a traffic stream: a packet shape and how many packets of it each lap sends, or an idle gap.
@@ -154,6 +158,10 @@ struct ParsedStreamSegment {
 // laps where (lap / gate_block) is odd. Laps follow a paced stream sender's lap beacon on the source chip when there
 // is one, else the poster's own clock.
 enum class RdmaPoster : uint8_t { Host, Tensix };
+// exp 14 (two domains, measurement only): a host_rdma flow's ends. Local: both in this domain. Out: from this domain
+// into the peer's. In: from the peer domain into this one.
+enum class XdRole : uint8_t { Local, Out, In };
+
 struct HostRdmaSchedule {
     RdmaPoster poster = RdmaPoster::Host;
     uint32_t laps = 0;
@@ -230,6 +238,7 @@ struct ParsedSenderConfig {
     std::optional<uint8_t> vc_id;     // VC selection: 0=VC0 (default), 2=VC2
     std::optional<TrafficSource> source;  // Default Device
     std::optional<StreamProgram> stream;  // Set by expand_streams
+    std::optional<uint32_t> domain;       // exp 14: the sender's domain in a two-domain run (default 0)
 };
 
 // Resolved structures (after resolution) - use FabricNodeId
@@ -239,6 +248,10 @@ struct DestinationConfig {
     std::optional<std::unordered_map<RoutingDirection, uint32_t>> hops;
     std::optional<uint32_t> target_address;
     std::optional<uint32_t> atomic_inc_address;
+    // exp 14 (two domains, measurement only): the domain the destination is in (default: the sender's) and the routing
+    // plane of the sender chip's cable it leaves by (default 0). Only in a two-domain run (InterDomainSession).
+    std::optional<uint32_t> domain;
+    std::optional<uint32_t> exit_plane;
 };
 
 // Credit flow structures for bidirectional sender-receiver communication
@@ -260,6 +273,7 @@ struct TrafficPatternConfig {
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2
     std::optional<TrafficSource> source;  // Default Device. Read from the sender, not from here.
     std::optional<HostRdmaSchedule> rdma_schedule;  // exp 09
+    uint32_t xd_pattern_index = 0;                  // exp 14: index in its sender before the domain filter
 
     // Credit info
     std::optional<SenderCreditInfo> sender_credit_info;  // For sender
@@ -286,6 +300,10 @@ struct SenderConfig {
     // Number of sender cores this sender's flows were split across, 1 if not split (split_senders_to_fit_core_limits).
     uint32_t split_into = 1;
     bool use_vc2() const { return vc_id.value_or(0) == 2; }
+    // exp 14: the sender's domain in a two-domain run (default 0). xd_key: the sender's index in the built test, set
+    // before the domain filter, so both domains name a flow alike (sender index << 16 | pattern index).
+    std::optional<uint32_t> domain;
+    uint32_t xd_index = 0;
     bool is_host_rdma() const { return source.value_or(TrafficSource::Device) == TrafficSource::HostRdma; }
     std::optional<StreamProgram> stream;  // Present when the patterns were built from a stream
 };
