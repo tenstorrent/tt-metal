@@ -31,6 +31,7 @@
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
+#include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
 #include "ops/layernorm_op.hpp"
@@ -229,6 +230,24 @@ void py_module(nb::module_& m) {
             nb::arg("targets"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("reduce") = ReduceType::MEAN);
+        py_distributed.def(
+            "ring_attention_sdpa",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const std::optional<autograd::TensorPtr>& mask,
+               std::optional<bool> reuse_forward_kv) {
+                return ttml::ops::distributed::ring_attention_sdpa(
+                    query, key, value, mask, ttml::metal::AttentionMaskType::Causal, reuse_forward_kv);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask") = nb::none(),
+            nb::arg("reuse_forward_kv") = nb::none(),
+            "Causal attention over (B, H, S_local, D) shards of the sequence on the CP axis, K/V going around the "
+            "ring. Without CP it is scaled_dot_product_attention(query, key, value, mask). Under CP the mask must be "
+            "None; the sharding comes from the parallelism context and reuse_forward_kv defaults to its setting.");
     }
 
     {
@@ -833,14 +852,24 @@ void py_module(nb::module_& m) {
             "a head-major input [B*H,1,T,V] and a head-merged gate [B,1,T,H*V], which the output takes.");
         py_metal.def(
             "rmsnorm_bw",
-            &ttml::metal::rmsnorm_bw,
+            [](const ttnn::Tensor& input,
+               const ttnn::Tensor& gamma,
+               const ttnn::Tensor& rms,
+               const ttnn::Tensor& dL_dout,
+               bool compute_dgamma,
+               const std::optional<ttnn::Tensor>& gate,
+               bool compute_da) {
+                return ttml::metal::rmsnorm_bw(
+                    input, gamma, rms, dL_dout, gate, {.input = compute_da, .gamma = compute_dgamma});
+            },
             nb::arg("input"),
             nb::arg("gamma"),
             nb::arg("rms"),
             nb::arg("dL_dout"),
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
-            "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+            nb::arg("compute_da") = true,
+            "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
     }
 }
 

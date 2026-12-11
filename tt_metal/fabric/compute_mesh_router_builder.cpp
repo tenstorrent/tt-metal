@@ -20,7 +20,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"
@@ -755,6 +755,25 @@ void ComputeMeshRouterBuilder::connect_to_downstream_channel(
         vc,
         downstream.vc_shape_.flat_sender_id(vc, channel),
         channel);
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_relay(
+    ComputeMeshRouterBuilder& target, uint32_t channel, bool split) {
+    auto* target_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(target.get_builder_for_vc_channel(0, channel));
+    TT_FATAL(target_builder != nullptr, "inter-domain relay into a router that is not an ERISC router");
+    erisc_builder_->setup_inter_domain_relay(*target_builder, target.vc_shape_.flat_sender_id(0, channel), channel);
+    erisc_builder_->inter_domain_relay_->split = split;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel) {
+    // the scatter bank is listed as VC0's downstream connections (a perimeter router has no VC0 receiver)
+    erisc_builder_->setup_downstream_vc_connection(
+        downstream.get_builder_for_vc_channel(2, channel), 0, 2, downstream.vc_shape_.flat_sender_id(2, channel), channel);
+    erisc_builder_->inter_domain_scatter_ = true;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner) {
+    erisc_builder_->setup_inter_domain_receive_relay(*owner.erisc_builder_);
 }
 
 void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouterBuilder& downstream_router) {
