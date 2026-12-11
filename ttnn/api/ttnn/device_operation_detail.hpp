@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -39,6 +40,9 @@ class MeshWorkload;
 }  // namespace tt::tt_metal::distributed
 
 namespace ttnn::device_operation::detail {
+
+// LLK 2.0 trace hook: a tensor as "<d0>x<d1>x...:<dtype>:<layout>[:<memory layout>:<buffer type>]" (per-device shape).
+std::string llk2_tensor_desc(const ttnn::Tensor& tensor);
 
 /**
  * Non-template implementation of output placement and shape computation.

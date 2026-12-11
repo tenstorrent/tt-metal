@@ -60,6 +60,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/jit_telemetry.hpp
     api/tt-metalium/experimental/kernel_cache.hpp
     api/tt-metalium/experimental/kernel_config_buffer.hpp
+    api/tt-metalium/experimental/llk2_switch.hpp
     api/tt-metalium/experimental/operation_timeout.hpp
     api/tt-metalium/experimental/lightmetal/lightmetal_api.hpp
     api/tt-metalium/experimental/lightmetal/lightmetal_binary.hpp

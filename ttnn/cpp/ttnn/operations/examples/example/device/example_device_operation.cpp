@@ -39,7 +39,8 @@ ExampleDeviceOperation::tensor_return_value_t ExampleDeviceOperation::create_out
 namespace ttnn::prim {
 ttnn::operations::examples::ExampleDeviceOperation::tensor_return_value_t example(const Tensor& input_tensor) {
     using OperationType = ttnn::operations::examples::ExampleDeviceOperation;
-    auto operation_attributes = OperationType::operation_attributes_t{true, 42};
+    auto operation_attributes =
+        OperationType::operation_attributes_t{true, 42, tt::tt_metal::experimental::llk2::Switch::at_launch()};
     auto tensor_args = OperationType::tensor_args_t{input_tensor};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
