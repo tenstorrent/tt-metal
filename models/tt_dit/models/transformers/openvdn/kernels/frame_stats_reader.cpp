@@ -13,11 +13,12 @@
 // stride_tiles = RT, width = 1; the token rows `[1, 1, R, heads]` are units_per_frame = H, stride_tiles = the
 // frame slot. Only the two faces holding the column are read.
 //
-// Compile-time args: the tensor accessor args of key, value, beta.
-// Common runtime args: key, value, beta addresses.
-// Runtime args: S (rows), RT (row tiles), row_tile0, stride_tiles, width (beta column tiles), units_per_frame, head0,
-// heads (beta's real heads), batch (row tiles read per barrier, dividing the compute's chunk), number of segments,
-// then per segment (in the compute's order) unit, first row tile, row tiles, finish, partials received. After a
+// Compile-time args: uniform, grid width, then the tensor accessor args of key, value, beta.
+// Common runtime args: key, value, beta addresses, S (rows), RT (row tiles), row_tile0, stride_tiles, width (beta
+// column tiles), units_per_frame, head0, heads (beta's real heads), batch (row tiles read per barrier, dividing the
+// compute's chunk).
+// Runtime args (none when uniform: core i of the grid, row-major, reads all of unit i and finishes it): number of
+// segments, then per segment (in the compute's order) unit, first row tile, row tiles, finish, partials received. After a
 // finishing segment the reader waits for each partial's semaphore (raised by the sender once its 26 tiles landed in
 // this core's inbox buffer) and hands the inbox to the compute.
 
@@ -46,18 +47,21 @@ void kernel_main() {
     const uint32_t k_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t v_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t beta_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t rows = get_arg_val<uint32_t>(0);
-    const uint32_t rt = get_arg_val<uint32_t>(1);
-    const uint32_t row_tile0 = get_arg_val<uint32_t>(2);
-    const uint32_t stride_tiles = get_arg_val<uint32_t>(3);
-    const uint32_t width = get_arg_val<uint32_t>(4);
-    const uint32_t units_per_frame = get_arg_val<uint32_t>(5);
-    const uint32_t head0 = get_arg_val<uint32_t>(6);
-    const uint32_t heads = get_arg_val<uint32_t>(7);
-    const uint32_t BATCH = get_arg_val<uint32_t>(8);  // row tiles per barrier (<= 4: the scratch holds their faces)
-    const uint32_t segments = get_arg_val<uint32_t>(9);
+    const uint32_t rows = get_common_arg_val<uint32_t>(3);
+    const uint32_t rt = get_common_arg_val<uint32_t>(4);
+    const uint32_t row_tile0 = get_common_arg_val<uint32_t>(5);
+    const uint32_t stride_tiles = get_common_arg_val<uint32_t>(6);
+    const uint32_t width = get_common_arg_val<uint32_t>(7);
+    const uint32_t units_per_frame = get_common_arg_val<uint32_t>(8);
+    const uint32_t head0 = get_common_arg_val<uint32_t>(9);
+    const uint32_t heads = get_common_arg_val<uint32_t>(10);
+    const uint32_t BATCH = get_common_arg_val<uint32_t>(11);  // row tiles per barrier (<= 4: the scratch holds faces)
+    constexpr bool uniform = get_compile_time_arg_val(0) != 0;
+    constexpr uint32_t grid_x = get_compile_time_arg_val(1);
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const uint32_t segments = uniform ? 1 : get_arg_val<uint32_t>(0);
 
-    constexpr auto k_args = TensorAccessorArgs<0>();
+    constexpr auto k_args = TensorAccessorArgs<2>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
 
@@ -90,11 +94,11 @@ void kernel_main() {
     inbox1.reserve_back(ACC_TILES);
 
     for (uint32_t g = 0; g < segments; ++g) {
-        const uint32_t u = get_arg_val<uint32_t>(10 + 5 * g);
-        const uint32_t s_first = get_arg_val<uint32_t>(11 + 5 * g);
-        const uint32_t s_end = s_first + get_arg_val<uint32_t>(12 + 5 * g);
-        const bool finish = get_arg_val<uint32_t>(13 + 5 * g) != 0;
-        const uint32_t partials = get_arg_val<uint32_t>(14 + 5 * g);
+        const uint32_t u = uniform ? index : get_arg_val<uint32_t>(1 + 5 * g);
+        const uint32_t s_first = uniform ? 0 : get_arg_val<uint32_t>(2 + 5 * g);
+        const uint32_t s_end = uniform ? rt : s_first + get_arg_val<uint32_t>(3 + 5 * g);
+        const bool finish = uniform || get_arg_val<uint32_t>(4 + 5 * g) != 0;
+        const uint32_t partials = uniform ? 0 : get_arg_val<uint32_t>(5 + 5 * g);
         const uint32_t head = head0 + u % units_per_frame;
         const bool real_head = head < heads;
         const uint32_t col = head % 32;

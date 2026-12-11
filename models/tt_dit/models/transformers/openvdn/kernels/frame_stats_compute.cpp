@@ -27,7 +27,7 @@
 // their partial sums (writer) and it adds them before writing A and B. A core does its sending segment first, so the
 // partial sums arrive while the finishing core still works.
 //
-// Compile-time args: CHUNK (row tiles per chunk). Runtime args: see kernel_main.
+// Compile-time args: CHUNK (row tiles per chunk), ROW_MOP, uniform, chunks per unit. Runtime args: see kernel_main.
 
 #include <cstdint>
 
@@ -295,19 +295,22 @@ ALWI void add_partials(uint32_t in) {
 
 }  // namespace
 
-// Runtime args: number of segments, then per segment (in processing order) its chunks, whether this core finishes
-// the unit (1) or sends its partial sums to the core that does (0), and (finishing) how many partials it receives.
+// Runtime args (none when uniform: one whole unit, finished here): number of segments, then per segment (in
+// processing order) its chunks, whether this core finishes the unit (1) or sends its partial sums to the core that
+// does (0), and (finishing) how many partials it receives.
 void kernel_main() {
     constexpr uint32_t CHUNK = get_compile_time_arg_val(0);
-    const uint32_t segments = get_arg_val<uint32_t>(0);
+    constexpr bool uniform = get_compile_time_arg_val(2) != 0;
+    constexpr uint32_t unit_chunks = get_compile_time_arg_val(3);
+    const uint32_t segments = uniform ? 1 : get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(cb_k, cb_bt, cb_hi);
     cb_wait_front(cb_zero, 1);
 
     for (uint32_t g = 0; g < segments; ++g) {
-        const uint32_t chunks = get_arg_val<uint32_t>(1 + 3 * g);
-        const bool finish = get_arg_val<uint32_t>(2 + 3 * g) != 0;
-        const uint32_t partials = get_arg_val<uint32_t>(3 + 3 * g);
+        const uint32_t chunks = uniform ? unit_chunks : get_arg_val<uint32_t>(1 + 3 * g);
+        const bool finish = uniform || get_arg_val<uint32_t>(2 + 3 * g) != 0;
+        const uint32_t partials = uniform ? 0 : get_arg_val<uint32_t>(3 + 3 * g);
         const uint32_t acc = finish ? cb_acc : cb_part;
         cb_reserve_back(acc, ACC_TILES);
         for (uint32_t c = 0; c < chunks; ++c) {

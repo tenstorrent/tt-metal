@@ -8,8 +8,9 @@
 // - sending segment: the 26 partial-sum tiles to inbox `slot` of the finishing core (same L1 address on every core),
 //   then that core's semaphore `slot` is raised.
 //
-// Compile-time args: the tensor accessor args of a, b. Common runtime args: a, b addresses.
-// Runtime args: number of segments, then per segment unit, finish, the finishing core's NoC x, y, slot.
+// Compile-time args: uniform, grid width, then the tensor accessor args of a, b. Common runtime args: a, b addresses.
+// Runtime args (none when uniform: core i of the grid, row-major, finishes unit i): number of segments, then per
+// segment unit, finish, the finishing core's NoC x, y, slot.
 
 #include <stdint.h>
 
@@ -29,9 +30,12 @@ constexpr uint32_t ACC_TILES = 26;
 void kernel_main() {
     const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t segments = get_arg_val<uint32_t>(0);
+    constexpr bool uniform = get_compile_time_arg_val(0) != 0;
+    constexpr uint32_t grid_x = get_compile_time_arg_val(1);
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const uint32_t segments = uniform ? 1 : get_arg_val<uint32_t>(0);
 
-    constexpr auto a_args = TensorAccessorArgs<0>();
+    constexpr auto a_args = TensorAccessorArgs<2>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
 
     Noc noc;
@@ -44,8 +48,8 @@ void kernel_main() {
     const uint32_t inbox_addr[2] = {DataflowBuffer(cb_in[0]).get_write_ptr(), DataflowBuffer(cb_in[1]).get_write_ptr()};
 
     for (uint32_t g = 0; g < segments; ++g) {
-        const uint32_t u = get_arg_val<uint32_t>(1 + 5 * g);
-        const bool finish = get_arg_val<uint32_t>(2 + 5 * g) != 0;
+        const uint32_t u = uniform ? index : get_arg_val<uint32_t>(1 + 5 * g);
+        const bool finish = uniform || get_arg_val<uint32_t>(2 + 5 * g) != 0;
         if (finish) {
             for (uint32_t t = 0; t < 2 * TILES; ++t) {
                 out.wait_front(1);
@@ -69,4 +73,8 @@ void kernel_main() {
         part.pop_front(ACC_TILES);
     }
     noc_async_write_barrier();
+    // The semaphore increments' acks too: one still in flight when the next program's kernel starts on this RISC
+    // leaves that kernel's atomic counter short, and its noc_async_atomic_barrier never returns (frame_alpha_writer
+    // hung on 4 of 32 devices in the traced block, job 272541).
+    noc_async_atomic_barrier();
 }

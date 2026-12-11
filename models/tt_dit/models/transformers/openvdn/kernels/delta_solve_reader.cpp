@@ -6,8 +6,10 @@
 // (HAS_ALPHA), then B's 16 tiles. A and B are `[..., 128, 128]` fp32 tiled, so matrix m is pages 16 m .. 16 m + 15;
 // alpha is `[..., 1, 128]` fp32 tiled (row 0 of 4 tiles per matrix, pages 4 m .. 4 m + 3).
 //
-// Compile-time args: has_alpha, then the tensor accessor args of a, b, alpha, constants.
-// Runtime args: a, b, alpha, constants addresses, first matrix, number of matrices.
+// Compile-time args: has_alpha, units, main cores, grid width, then the tensor accessor args of a, b, alpha, constants.
+// Common runtime args: a, b, alpha, constants addresses, then a, b, constants of the extra set (see delta_solve).
+// No per-core args: core i of the grid (row-major) takes the main set's matrices first .. first + count - 1 as
+// `_split_work` deals them, or, from i = main cores on, extra matrix i - main cores.
 
 #include <stdint.h>
 
@@ -27,17 +29,22 @@ constexpr uint32_t NT = 4;
 }  // namespace
 
 void kernel_main() {
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t b_addr = get_arg_val<uint32_t>(1);
-    const uint32_t alpha_addr = get_arg_val<uint32_t>(2);
-    const uint32_t const_addr = get_arg_val<uint32_t>(3);
-    const uint32_t first = get_arg_val<uint32_t>(4);
-    const uint32_t count = get_arg_val<uint32_t>(5);
+    constexpr uint32_t units = get_compile_time_arg_val(1);
+    constexpr uint32_t main_cores = get_compile_time_arg_val(2);
+    constexpr uint32_t grid_x = get_compile_time_arg_val(3);
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
     // A core of the second set of matrices (no alpha, see delta_solve's `extra`) reads no alpha.
-    const bool alpha_here = get_arg_val<uint32_t>(6) != 0;
+    const bool in_main = index < main_cores;
+    const uint32_t base = units / main_cores, extra = units % main_cores;
+    const uint32_t first = in_main ? index * base + (index < extra ? index : extra) : index - main_cores;
+    const uint32_t count = in_main ? base + (index < extra ? 1 : 0) : 1;
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(in_main ? 0 : 4);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(in_main ? 1 : 5);
+    const uint32_t alpha_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t const_addr = get_common_arg_val<uint32_t>(in_main ? 3 : 6);
 
-    const bool has_alpha = get_compile_time_arg_val(0) != 0 && alpha_here;
-    constexpr auto a_args = TensorAccessorArgs<1>();
+    const bool has_alpha = get_compile_time_arg_val(0) != 0 && in_main;
+    constexpr auto a_args = TensorAccessorArgs<4>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto alpha_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<alpha_args.next_compile_time_args_offset()>();

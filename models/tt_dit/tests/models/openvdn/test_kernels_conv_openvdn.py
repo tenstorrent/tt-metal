@@ -129,17 +129,18 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 @ONE_CHIP
 @pytest.mark.parametrize(
     ("version", "mask", "shape"),
-    [("2", "2", "production"), ("2", "2", "small")],
+    [("2", "2", "production"), ("2", "2", "small"), ("2", "2", "small_wide")],
 )
 def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant. Shapes: the production frames
     (35 of 24 x 42 in 1024-row slots) and the mesh tests' small ones (37 of 6 x 14 in 96-row slots: three tile rows
-    a frame, the last one partly padding, tile rows spanning three image rows)."""
+    a frame, the last one partly padding, tile rows spanning three image rows). small_wide: the small shape with
+    inputs x 40, so the SiLU sees |x| up to ~200 (its exp range limits)."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
     monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
-    version = f"{version}m{mask}{shape[0]}"
+    version = f"{version}m{mask}{shape}"
     gen = torch.Generator().manual_seed(23)
     frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
     heads = 2
@@ -150,7 +151,7 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     weights = {}
     for name in ("k", "v"):
         # Garbage in the slots' pad rows and outside the frames: the kernel must not read it.
-        raw[name] = torch.randn(1, 1, rows, channels, generator=gen).bfloat16()
+        raw[name] = (torch.randn(1, 1, rows, channels, generator=gen) * (40 if shape == "small_wide" else 1)).bfloat16()
         sp = (torch.randn(channels, 1, 5, 5, generator=gen) / 5).bfloat16().double()
         tm = (torch.randn(channels, 1, 5, generator=gen) / 5**0.5).bfloat16().double()
         weights[name] = (sp, tm)
@@ -243,19 +244,26 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
 @ONE_CHIP
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 @pytest.mark.parametrize(
-    ("version", "debug"),
-    [("2", "0"), ("2", "477"), ("2", "349")],
+    ("mask", "debug", "noc", "frames"),
+    [
+        ("2", "0", "0", 35),
+        ("2", "4096", "0", 35),
+        ("2", "388", "0", 35),
+        ("2", "4484", "0", 35),
+        ("2", "396", "0", 35),
+    ],
 )
-def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
+def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
     OPENVDN_CONVKV_DEBUG bits parts are switched off for the timing (1 no ELWMUL, 2 one UNPACR per tap, 4 no
     neighbour exchange, 8 no SFPU); results are then wrong."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
-    monkeypatch.setenv("OPENVDN_CONVKV", version)
+    monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
+    monkeypatch.setenv("OPENVDN_CONVKV_NOC", noc)
     monkeypatch.setenv("OPENVDN_CONVKV_DEBUG", debug)
     gen = torch.Generator().manual_seed(5)
-    frames, (gh, gw), heads, slot = 35, (24, 42), 2, 1024
+    (gh, gw), heads, slot = (24, 42), 2, 1024
     channels = heads * 128
     row0 = 2 * slot
     rows = row0 + (frames + 1) * slot
@@ -299,4 +307,123 @@ def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
     ttnn.synchronize_device(mesh_device)
     seconds = (time.perf_counter() - start) / (replays * per_trace)
     ttnn.release_trace(mesh_device, trace_id)
-    logger.info(f"conv_kv traced v{version} debug={debug}: {seconds * 1e3:.3f} ms per call (device)")
+    logger.info(f"conv_kv traced mask={mask} debug={debug} noc={noc} frames={frames}: {seconds * 1e3:.3f} ms per call (device)")
+    _dump_disassembly("conv_kv2_compute", f"debug{debug}")
+
+
+@ONE_CHIP
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
+@pytest.mark.parametrize("shape", ["production", "small"])
+def test_conv_kv_statistics_l1(mesh_device, shape):
+    """conv_kv_features with the features left in L1 (`l1=True`) feeding `frame_statistics` (A = sym(K^T diag(beta)
+    K), B = (V beta)^T K per frame and head) against the same statistics from the DRAM features, and both against
+    float64 statistics of the DRAM features. Then both pipelines (conv + statistics) traced."""
+    from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    gen = torch.Generator().manual_seed(31)
+    frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
+    heads = 2
+    channels, s = heads * 128, gh * gw
+    row0 = 2 * slot
+    rows = row0 + (frames + 1) * slot
+    tt = {}
+    for name in ("k", "v"):
+        x = torch.randn(1, 1, rows, channels, generator=gen).bfloat16()
+        tt[name] = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        sp = torch.randn(channels, 1, 5, 5, generator=gen) / 5
+        tm = torch.randn(channels, 1, 5, generator=gen) / 5**0.5
+        pages = kernels.conv_kv_pages(sp, tm)
+        tt[name + "_pages"] = ttnn.from_torch(pages, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    # beta as the branch's token rows [1, 1, R, H]: frame f at rows f slot .., pad rows garbage.
+    beta_t = torch.rand(1, 1, frames * slot, heads, generator=gen).bfloat16()
+    beta = ttnn.from_torch(beta_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    place = dict(frames=frames, frame_size=(gh, gw), row0=row0, frame_stride=slot)
+    args = (tt["k"], tt["v"], tt["k_pages"], tt["v_pages"])
+
+    def dram():
+        key, value = kernels.conv_kv_features(*args, **place)
+        return kernels.frame_statistics(key, value, beta, beta_rows=(0, slot))
+
+    def l1():
+        features = kernels.conv_kv_features(*args, **place, l1=True)
+        a, b = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+        ttnn.deallocate(features.buffer)
+        return a, b
+
+    key, value = kernels.conv_kv_features(*args, **place)
+    k_t, v_t = ttnn.to_torch(key).double(), ttnn.to_torch(value).double()  # [F, H, S, 128]
+    bt = beta_t[0, 0].reshape(frames, slot, heads)[:, :s].permute(0, 2, 1).double().unsqueeze(-1)  # [F, H, S, 1]
+    a_ref = k_t.transpose(-1, -2) @ (bt * k_t)
+    b_ref = (bt * v_t).transpose(-1, -2) @ k_t
+    a_dram, b_dram = (ttnn.to_torch(t).double() for t in dram())
+    a_l1, b_l1 = (ttnn.to_torch(t).double() for t in l1())
+    for name, got, ref in (("A", a_l1, a_ref), ("B", b_l1, b_ref)):
+        _check(f"statistics from L1 features {shape} {name} vs float64", got, ref, pcc=BF16_PCC, rmse=BF16_RMSE)
+    _log_compare(f"statistics {shape} A: L1 vs DRAM features", a_l1, a_dram)
+    _log_compare(f"statistics {shape} B: L1 vs DRAM features", b_l1, b_dram)
+    _log_compare(f"statistics {shape} A from DRAM vs float64", a_dram, a_ref)
+    logger.info(f"statistics {shape}: max |A_l1 - A_dram| {(a_l1 - a_dram).abs().max().item():.3e}")
+
+    kept = None  # features made once for the statistics-only runs, after the runs that allocate their own
+
+    def stats_l1():
+        nonlocal kept
+        if kept is None:
+            kept = kernels.conv_kv_features(*args, **place, l1=True)
+        kernels.frame_statistics(kept, None, beta, beta_rows=(0, slot))
+
+    runs = (
+        ("conv + statistics, dram features", dram),
+        ("conv + statistics, l1 features", l1),
+        ("conv only, dram features", lambda: kernels.conv_kv_features(*args, **place)),
+        ("conv only, l1 features", lambda: ttnn.deallocate(kernels.conv_kv_features(*args, **place, l1=True).buffer)),
+        ("statistics only, dram features", lambda: kernels.frame_statistics(key, value, beta, beta_rows=(0, slot))),
+        ("statistics only, l1 features", stats_l1),
+    )
+    for spread, batch in (("0", "1"), ("1", "2"), ("1", "4")):
+
+        def stats_variant(spread=spread, batch=batch):
+            os.environ["OPENVDN_STATS_L1_SPREAD"], os.environ["OPENVDN_STATS_L1_BATCH"] = spread, batch
+            try:
+                stats_l1()
+            finally:
+                del os.environ["OPENVDN_STATS_L1_SPREAD"], os.environ["OPENVDN_STATS_L1_BATCH"]
+
+        runs += ((f"statistics only, l1 features, spread {spread} batch {batch}", stats_variant),)
+    for name, run in runs:
+        run()
+        ttnn.synchronize_device(mesh_device)
+        per_trace, replays = 10, 3
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        for _ in range(per_trace):
+            run()
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        start = time.perf_counter()
+        for _ in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        seconds = (time.perf_counter() - start) / (replays * per_trace)
+        ttnn.release_trace(mesh_device, trace_id)
+        logger.info(f"{name} ({shape}) traced: {seconds * 1e3:.3f} ms per call (device)")
+
+
+def _dump_disassembly(kernel: str, tag: str) -> None:
+    """With OPENVDN_DISASM=<dir>: objdump of the kernel's compiled TRISC ELFs into <dir> (instruction counts)."""
+    out = os.environ.get("OPENVDN_DISASM")
+    cache = os.environ.get("TT_METAL_CACHE")
+    if not out or not cache:
+        return
+    import glob
+    import subprocess
+
+    objdump = "runtime/sfpi/compiler/bin/riscv-tt-elf-objdump"
+    os.makedirs(out, exist_ok=True)
+    for elf in sorted(glob.glob(f"{cache}/**/kernels/{kernel}/*/trisc*/*.elf", recursive=True)):
+        parts = elf.split("/")
+        name = f"{parts[-3]}_{parts[-2]}.txt"  # first dumped under the tag of the test that compiled it
+        if os.path.exists(f"{out}/{name}"):
+            continue
+        with open(f"{out}/{name}", "w") as fh:
+            subprocess.run([objdump, "-d", "-C", elf], stdout=fh, stderr=subprocess.STDOUT, check=False)
+        logger.info(f"disassembly ({tag}) {elf} -> {out}/{name}")

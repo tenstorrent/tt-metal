@@ -451,6 +451,9 @@ class OpenVDNLinearBranch(Module):
         """`statistics` for this device's heads of the head split, beta given as token rows `[1, 1, R, H]` (all
         heads; frame f from row `row0 + f frame_stride`, multiples of 32): the kernel reads its heads' columns in
         place, without the `heads_column` re-layout and head partition."""
+        if isinstance(key, kernels.ConvKVL1):  # features in the conv cores' L1 (fused statistics only)
+            split = (self.frame_split[0], key.heads)
+            return kernels.frame_statistics(key, None, beta_rows, beta_rows=(row0, frame_stride), head_split=split)
         frames, per_frame = key.shape[0], key.shape[2]
         if kernels.enabled("stats"):
             split = (self.frame_split[0], key.shape[1])
@@ -850,22 +853,30 @@ class OpenVDNLinearBranch(Module):
             query = kernels.conv_temporal_features(
                 q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride)
             )
-        if kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"} and kernels.conv_kv_fits(frame_size):
-            key, value = kernels.conv_kv_features(
+        conv_kv = kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"} and kernels.conv_kv_fits(frame_size)
+        # k and v features left in the conv cores' L1 for the statistics kernel (no DRAM round trip), unless
+        # OPENVDN_KERNELS leaves out "convl1" (or the fused statistics).
+        in_l1 = conv_kv and kernels.enabled("convl1") and kernels.enabled("stats")
+        if conv_kv:
+            features = kernels.conv_kv_features(
                 k_heads,
                 v_heads,
                 self._local_conv_pages("k"),
                 self._local_conv_pages("v"),
                 frames=frames,
                 frame_size=frame_size,
+                l1=in_l1,
                 **place,
             )
+            key, value = (features, None) if in_l1 else features
         else:
             key = self.fused_features(k_heads, "k", frames, frame_size, **place)
             value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
 
         a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride)
+        if in_l1:
+            ttnn.deallocate(features.buffer)
         # alpha and its logs for the state gather straight from all frames' means, in the delta solve's layout, as one
         # kernel unless OPENVDN_KERNELS leaves out "alpha" (which also covers the state gather).
         fused_alpha = kernels.enabled("alpha")
