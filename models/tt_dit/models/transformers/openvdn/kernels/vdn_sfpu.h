@@ -128,6 +128,34 @@ inline void sigmoid_fast_tiles() {
     }
 }
 
+// Gate from its gate_up product: DST tiles [0, TILES) hold the product (fp32), tiles [B0, B0 + TILES) the bias
+// broadcast over the rows. y = bf16(product + bias) (the bf16 gate_up output), then sigmoid(y) rounded to bf16, into
+// tiles [0, TILES).
+template <int TILES, int B0>
+inline void bias_sigmoid_tiles() {
+#pragma GCC unroll 1
+    for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1];
+        sfpi::vFloat ba = sfpi::dst_reg[B0 * TILE_VECS];
+        sfpi::vFloat bb = sfpi::dst_reg[B0 * TILE_VECS + 1];
+        a = a + ba;
+        b = b + bb;
+        TTI_SFPNOP;  // the rounding right behind a MAD reads a stale value
+        a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
+        b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
+        VDN_TWO_ROWS_D(a, b, da, db)
+        a = ka * da + ka;
+        b = kb * db + kb;
+        TTI_SFPNOP;
+        a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
+        b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[1] = b;
+        sfpi::dst_reg += 2;
+    }
+}
+
 // DST tile t <- bf16(tile t * tile G0 + t) for t in [0, TILES).
 template <int TILES, int G0>
 inline void mul_round_tiles() {

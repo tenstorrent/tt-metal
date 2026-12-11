@@ -121,6 +121,7 @@ __attribute__((noinline)) void vdn_row_norm() {
 inline void vdn_silu4() { vdn::silu_fast_tiles<4>(); }
 inline void vdn_sigmoid4() { vdn::sigmoid_fast_tiles<4>(); }
 inline void vdn_gate_mul4() { vdn::mul_round_tiles<4, 4>(); }
+inline void vdn_bias_sigmoid4() { vdn::bias_sigmoid_tiles<4, 4>(); }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
@@ -207,6 +208,33 @@ FORCE_INLINE void split_state() {
 // 16-bit-DST arithmetic: sigmoid_tile with is_fp32_dest_acc_en false), packed bf16.
 template <bool FAST>
 FORCE_INLINE void gate_chain(uint32_t head) {
+    if constexpr (FAST) {
+        // One pass: the product (FPU) in DST tiles 0..3, the bias rows (broadcast by the reader) copied to 4..7, the
+        // bias add, the bf16 rounding of gate_up's output and the sigmoid on the SFPU (vdn_sfpu.h).
+        DeviceZoneScopedN("G-FAST");
+        cb_wait_front(cb_d, HEAD_TILES);
+        tile_regs_acquire();
+        reconfig_data_format<SrcOrder::Reverse>(cb_d, cb_wg);
+        matmul_init(cb_d, cb_wg, 0);
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+            for (uint32_t k = 0; k < HEAD_TILES; ++k) {
+                matmul_tiles(cb_d, cb_wg, k, k * 2 * HEAD_TILES + head * HEAD_TILES + c, c);
+            }
+        }
+        copy_init_for(cb_bg);
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+            copy_to(cb_bg, head * HEAD_TILES + c, 4 + c);
+        }
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((ckernel::sfpu::vdn::exp2_init()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_bias_sigmoid4, 0, VectorMode::RC_custom)));
+        tile_regs_commit();
+        cb_pop_front(cb_d, HEAD_TILES);
+        tile_regs_wait();
+        pack_tiles(0, HEAD_TILES, cb_g);
+        tile_regs_release();
+        return;
+    }
     {
     DeviceZoneScopedN("G-MM");
     cb_wait_front(cb_d, HEAD_TILES);

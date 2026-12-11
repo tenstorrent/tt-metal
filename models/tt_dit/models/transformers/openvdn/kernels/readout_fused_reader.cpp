@@ -101,6 +101,20 @@ void kernel_main() {
             noc.async_read(bg, bg_buf, q_buf.get_entry_size(), {.page_id = t}, {.offset_bytes = t * q_buf.get_entry_size()});
         }
         noc.async_read_barrier();
+        // The bias tiles hold the bias in row 0: copy it to every row (the row-broadcast add reads row 0 only; the
+        // fast gate adds the tiles as they are). Faces 0, 1 hold rows 0-15, faces 2, 3 rows 16-31, 16 x 16 bf16 each.
+        for (uint32_t t = 0; t < 2 * HEAD_TILES; ++t) {
+            auto* tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bg_buf.get_write_ptr() + t * q_buf.get_entry_size());
+            for (uint32_t fc = 0; fc < 2; ++fc) {
+                for (uint32_t f = fc; f < 4; f += 2) {
+                    for (uint32_t r = (f == fc ? 1 : 0); r < 16; ++r) {
+                        for (uint32_t j = 0; j < 16; ++j) {
+                            tile[f * 256 + r * 16 + j] = tile[fc * 256 + j];
+                        }
+                    }
+                }
+            }
+        }
         wg_buf.push_back(n_w);
         bg_buf.push_back(2 * HEAD_TILES);
     }
