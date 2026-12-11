@@ -2567,7 +2567,7 @@ void assemble_device_commands(
     const auto& program_transfer_info = program.get_program_transfer_info();
     if (!program_transfer_info.kernel_bins.empty()) {
         TT_FATAL(
-            program.get_kernels_buffer(mesh_device).get(),
+            program.get_kernels_buffer(*mesh_device).get(),
             "Expected Kernel Binary Buffer to be allocated for program.");
     }
     ProgramBinaryCommandGenerator program_binary_command_generator;
@@ -2576,7 +2576,7 @@ void assemble_device_commands(
         mesh_device,
         program,
         program_transfer_info,
-        program.get_kernels_buffer(mesh_device),
+        program.get_kernels_buffer(*mesh_device),
         constants,
         program_binary_calculator,
         use_prefetcher_cache);
@@ -2588,7 +2588,7 @@ void assemble_device_commands(
         program_command_sequence.program_binary_command_sequence.size_bytes() ==
         program_command_sequence.program_binary_command_sequence.write_offset_bytes());
     if (use_prefetcher_cache) {
-        program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(mesh_device)->address();
+        program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(*mesh_device)->address();
     }
 
     // Assemble wait barrier command sequence

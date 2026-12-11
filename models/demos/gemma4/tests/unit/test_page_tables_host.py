@@ -1103,6 +1103,22 @@ def test_wide_on_the_galaxy_grid_and_the_12b_defaults(monkeypatch):
     assert _grid(pc) == (8, 8) and (pc.q_chunk_size, pc.k_chunk_size) == (256, 128)
     pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10))
     assert _grid(pc) == ((12, 10) if is_blackhole() else (8, 4)) and (pc.q_chunk_size, pc.k_chunk_size) == (128, 128)
+    # an explicit attention mask (prompts with images or video): k 64 leaves L1 room for the mask CBs, and the
+    # single-chunk prefill passes it
+    pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10), masked=True)
+    assert (pc.q_chunk_size, pc.k_chunk_size) == (128, 64)
+    from models.demos.gemma4.tt.attention import prefill as prefill_mod
+
+    seen = {}
+    monkeypatch.setattr(prefill_mod, "sdpa_device_grid", lambda t: (12, 10))
+    monkeypatch.setattr(
+        prefill_mod.ttnn.transformer,
+        "scaled_dot_product_attention",
+        lambda *a, program_config=None, **k: seen.setdefault("k_chunk", program_config.k_chunk_size),
+    )
+    q = SimpleNamespace(shape=(1, 4, 4096, 512))
+    prefill_mod._sdpa_single_chunk(q, q, q, SimpleNamespace(head_dim=512), 4096, None, None, mm_attn_mask=object())
+    assert seen["k_chunk"] == 64
     monkeypatch.setenv("GEMMA4_PREFILL_SDPA_WIDE", "0")  # the fixed (8,4) global config
     pc = ops.prefill_sdpa_program_config(512, 4096, sliding_window=None, num_heads=4, device_grid=(12, 10))
     assert _grid(pc) == (8, 4) and (pc.q_chunk_size, pc.k_chunk_size) == (128, 128)

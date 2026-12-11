@@ -377,6 +377,9 @@ def test_moe_block_determinism(case, mesh_device, device_params):
 # Each op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id, on a Blackhole Galaxy:
 # (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail) - op_checks.BLOCK_OPS's order.
 BLOCK_US = {
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of port groups by packet headers, mean of 2)
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of deferred relay finishes, mean of 2)
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of half-sync DEST, mean of 2)
     "dsv41_flash-8x4-5120": (221.5, 178.7, 687.2, 43.8),
     "glm53-4x4-10240": (1068.8, 613.9, 1910.4, 193.2),
     "glm53-4x4-2560": (317.3, 182.6, 998.2, 73.1),
@@ -387,9 +390,9 @@ BLOCK_US = {
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
     # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
     "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (774.7, 446.4, 1382.6, 154.2),
-    "glm53-xy4-2560": (205.2, 135.3, 871.6, 52.2),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (381.0, 241.7, 970.1, 84.4),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
+    "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
@@ -400,12 +403,12 @@ BLOCK_US = {
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
-    "kimi_k3-xy4-10240": (1395.5, 357.6, 3163.6, 394.3),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1390.6, 379.7, 2875.5, 399.3),
-    "kimi_k3-xy4-2560": (396.5, 118.0, 2755.0, 127.0),
-    "kimi_k3-xy4-5120": (695.5, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (394.5, 115.4, 2308.5, 126.4),
+    "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2875.5, 399.3),
+    "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
+    "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
+    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),

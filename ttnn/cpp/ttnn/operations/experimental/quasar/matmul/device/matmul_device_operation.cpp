@@ -7,6 +7,7 @@
 #include <map>
 #include <string_view>
 
+#include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/global_circular_buffer.hpp"
 #include "ttnn/mesh_device_operation_utils.hpp"
@@ -901,7 +902,7 @@ void queue_B_tensor_prefetcher_request(const MatmulParams& attributes, const Mat
         pipes,
         devices,
         {{input_tensor_b.mesh_tensor(), K_tiles / K_chunk_tiles}},
-        &mesh_device->mesh_command_queue());
+        &ttnn::core::current_mesh_command_queue(*mesh_device));
 }
 
 }  // namespace

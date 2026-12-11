@@ -1,7 +1,7 @@
 ---
 # PR Gate llk-smoke-tests blackhole on one p150b each, as its three pytest-split groups.
 # least_duration has no recorded durations here, so the groups may be unbalanced.
-# 32 GiB: at 24 GiB xdist workers were killed.
+# 20Gi: anon peaked at 15.2 GiB over nine runs at 8 CPUs; at 16 CPUs xdist workers were killed at 24 GiB.
 jobs:
   - id: llk-smoke-p150b-g1
     name: LLK smoke p150b (1/3)
@@ -18,12 +18,12 @@ jobs:
           type: p150b
         resources:
           requests:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
           limits:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: blackhole
@@ -59,12 +59,12 @@ jobs:
           type: p150b
         resources:
           requests:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
           limits:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: blackhole
@@ -100,12 +100,12 @@ jobs:
           type: p150b
         resources:
           requests:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
           limits:
-            cpu: '16'
-            memory: 32Gi
+            cpu: '8'
+            memory: 20Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: blackhole
