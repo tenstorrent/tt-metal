@@ -214,7 +214,18 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // hoisting the matmul<->eltwise reinit out of the per-head loop (shared with the fused factory).
     const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
     const PackerGate packer_gate = packer_gate_for(
-        {args.apply_relu, stream_heads, qk_col_batch, qk_batch_heads, QC, KC, HB, Dt, dst_size, acc_tile, bf16_tile});
+        {args.apply_relu,
+         args.synthesize_gate,
+         stream_heads,
+         qk_col_batch,
+         qk_batch_heads,
+         QC,
+         KC,
+         HB,
+         Dt,
+         dst_size,
+         acc_tile,
+         bf16_tile});
     // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
     make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);

@@ -268,6 +268,7 @@ ProgramDescriptor build_ring_program_descriptor(
     const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
     const PackerGate packer_gate = packer_gate_for(
         {true /*apply_relu*/,
+         false /*synthesize_gate*/,
          stream_heads,
          qk_col_batch,
          qk_batch_heads,

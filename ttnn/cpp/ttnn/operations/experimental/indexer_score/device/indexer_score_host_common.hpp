@@ -62,13 +62,16 @@ inline DsaQkBatching dsa_qk_batching(uint32_t subblock_basis, uint32_t QC, uint3
 // L1-accumulated sums -- positive-w rows and negative-w rows -- whose difference is the head-summed score.
 // It replaces the cb_qk staging strip + gate-multiply phase. `cols` divides KC and fits DEST. Below 4
 // columns per pass the per-matmul-call overhead outweighs the removed gate phase. The gated q copy, the two
-// sums and the gate sign tile must fit in the cb_qk strip they replace; otherwise the gate multiply stays.
+// sums and the gate sign tile must fit in the cb_qk strip they replace, and the QC * HB 32-bit sign masks
+// must fit one tile; otherwise the gate multiply stays. A synthesized gate overwrites the sign tile, so it
+// keeps the gate multiply too.
 struct PackerGate {
     bool enabled;
     uint32_t cols;  // k-columns per matmul pass
 };
 struct PackerGateShape {
     bool apply_relu;
+    bool synthesize_gate;
     bool stream_heads;
     uint32_t qk_col_batch;
     uint32_t qk_batch_heads;
@@ -92,8 +95,9 @@ inline PackerGate packer_gate_for(const PackerGateShape& s) {
     const uint64_t gate_bytes =
         uint64_t{s.HB} * s.QC * s.Dt * s.bf16_tile_bytes + uint64_t{2} * s.KC * s.acc_tile_bytes + s.bf16_tile_bytes;
     const uint64_t strip_bytes = uint64_t{s.qk_col_batch} * s.qk_batch_heads * s.acc_tile_bytes;
-    const bool enabled =
-        s.apply_relu && !s.stream_heads && s.qk_col_batch > 1 && cols >= min_cols && gate_bytes <= strip_bytes;
+    const bool signs_fit = uint64_t{s.QC} * s.HB <= s.bf16_tile_bytes / sizeof(uint32_t);
+    const bool enabled = s.apply_relu && !s.synthesize_gate && !s.stream_heads && s.qk_col_batch > 1 &&
+                         cols >= min_cols && gate_bytes <= strip_bytes && signs_fit;
     return {enabled, cols};
 }
 
