@@ -707,10 +707,12 @@ def test_a_float32_input_on_a_16_bit_dest_runs_one_phase():
     assert results[MathFidelity.HiFi4].flatten()[0].item() == 1.0
 
 
-def test_matmul_refuses_a_tile_that_is_not_32x32():
+def test_matmul_takes_its_tile_shape_from_the_layout_not_num_faces():
+    """A partial tile set through num_faces would leave A, B and the output
+    with one shape between them, which only a square tile has."""
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     with pytest.raises(  # allow-pytest.raises: host-only test
-        ValueError, match="one 32x32 tile at a time"
+        ValueError, match="takes its tile shapes from MatmulLayout"
     ):  # allow-pytest.raises: host-only test
         golden.run(
             [torch.ones(512)] * 2,
@@ -720,22 +722,38 @@ def test_matmul_refuses_a_tile_that_is_not_32x32():
         )
 
 
-def _tilize_grid(matrix):
-    """A logical matrix as row-major 32x32 tiles, the order the kernel indexes."""
+def test_matmul_layout_refuses_tiles_whose_inner_dimensions_differ():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="has 32 columns but a B tile of .16, 16. has 16 rows"
+    ):  # allow-pytest.raises: host-only test
+        MatmulLayout(tile_dims_A=(8, 32), tile_dims_B=(16, 16))
+
+
+def _tilize_grid(matrix, tile=(32, 32)):
+    """A logical matrix as row-major tiles, the order the kernel indexes."""
     return tilize_block(
         matrix.reshape(-1).float(),
         stimuli_format=DataFormat.Float32,
         dimensions=list(matrix.shape),
-        tile_dimensions=[32, 32],
+        tile_dimensions=list(tile),
     ).flatten()
 
 
-def _untilize_grid(values, rows, cols):
+def _untilize_grid(values, rows, cols, tile=(32, 32)):
+    if tile[0] < 16 and tile[1] == 16:
+        # One face, so the tile is row-major. The helpers refuse this shape.
+        tile_rows, tile_cols = tile
+        return (
+            values.float()
+            .reshape(rows // tile_rows, cols // tile_cols, tile_rows, tile_cols)
+            .permute(0, 2, 1, 3)
+            .reshape(rows, cols)
+        )
     return untilize_block(
         values.float(),
         stimuli_format=DataFormat.Float32,
         dimensions=[rows, cols],
-        tile_dimensions=[32, 32],
+        tile_dimensions=list(tile),
     ).reshape(rows, cols)
 
 
@@ -755,6 +773,44 @@ def test_a_multi_tile_integer_matmul_is_exact():
         dest_acc=True,
     )
     assert torch.equal(_untilize_grid(out.flatten(), rt * 32, ct * 32), a @ b)
+
+
+@pytest.mark.parametrize(
+    "tile_A, tile_B",
+    [
+        ((1, 32), (32, 16)),
+        ((8, 32), (32, 32)),
+        ((16, 32), (32, 16)),
+        ((16, 16), (16, 16)),
+        ((32, 32), (32, 16)),
+        ((32, 16), (16, 32)),
+    ],
+)
+def test_a_tiny_tile_integer_matmul_is_exact(tile_A, tile_B):
+    """Partial tiles, each operand its own shape, still give the exact product.
+
+    The output tile is ``tile_A[0] x tile_B[1]``, a shape neither operand has
+    in most of these, so reading or packing it with an operand's geometry
+    fails. A 2x3x2 grid, so a tile stride taken from the wrong shape shows."""
+    torch.manual_seed(0)
+    rt, ct, kt = 2, 3, 2
+    tile_out = (tile_A[0], tile_B[1])
+    a = torch.randint(-127, 128, (rt * tile_A[0], kt * tile_A[1])).float()
+    b = torch.randint(-127, 128, (kt * tile_B[0], ct * tile_B[1])).float()
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    layout = MatmulLayout(
+        rt_dim=rt, ct_dim=ct, kt_dim=kt, tile_dims_A=tile_A, tile_dims_B=tile_B
+    )
+    images = golden.pack_stimuli(
+        [_tilize_grid(a, tile_A), _tilize_grid(b, tile_B)],
+        DataFormat.Int8,
+        layout=layout,
+    )
+    out = golden.run(
+        images, DataFormat.Int8, DataFormat.Int32, layout=layout, dest_acc=True
+    )
+    rows, cols = rt * tile_out[0], ct * tile_out[1]
+    assert torch.equal(_untilize_grid(out.flatten(), rows, cols, tile_out), a @ b)
 
 
 def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
