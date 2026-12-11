@@ -692,3 +692,9 @@ def test_window_softmax(mesh_device, tokens, globals_rows):
 from models.tt_dit.tests.models.openvdn.test_kernels_readout_openvdn import (  # noqa: E402, F401
     test_readout_fused_kernel,
 )
+from models.tt_dit.tests.models.openvdn.test_kernels_stats_openvdn import (  # noqa: E402, F401
+    test_frame_alpha_kernel,
+    test_frame_stats_kernel,
+    test_frame_stats_kernel_rows,
+    test_state_gather_kernel,
+)

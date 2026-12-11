@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Writer for frame_stats_compute.cpp, per segment in the compute's order:
+// - finishing segment of unit u: A's 16 fp32 tiles (row-major) then B's 16, into `[F, H, 128, 128]` fp32 tiled a and
+//   b (unit u = f H + h, pages u 16 ..);
+// - sending segment: the 26 partial-sum tiles to inbox `slot` of the finishing core (same L1 address on every core),
+//   then that core's semaphore `slot` is raised.
+//
+// Compile-time args: the tensor accessor args of a, b. Common runtime args: a, b addresses.
+// Runtime args: number of segments, then per segment unit, finish, the finishing core's NoC x, y, slot.
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+
+namespace {
+constexpr uint32_t cb_out = 16;
+constexpr uint32_t cb_part = 25;
+constexpr uint32_t cb_in[2] = {26, 27};
+constexpr uint32_t TILES = 16;
+constexpr uint32_t ACC_TILES = 26;
+}  // namespace
+
+void kernel_main() {
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t segments = get_arg_val<uint32_t>(0);
+
+    constexpr auto a_args = TensorAccessorArgs<0>();
+    constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+
+    Noc noc;
+    DataflowBuffer out(cb_out);
+    DataflowBuffer part(cb_part);
+    const auto a = TensorAccessor(a_args, a_addr);
+    const auto b = TensorAccessor(b_args, b_addr);
+    const uint32_t bytes = out.get_entry_size();
+    // The inboxes' base, before any reserve (the same on every core of the program).
+    const uint32_t inbox_addr[2] = {DataflowBuffer(cb_in[0]).get_write_ptr(), DataflowBuffer(cb_in[1]).get_write_ptr()};
+
+    for (uint32_t g = 0; g < segments; ++g) {
+        const uint32_t u = get_arg_val<uint32_t>(1 + 5 * g);
+        const bool finish = get_arg_val<uint32_t>(2 + 5 * g) != 0;
+        if (finish) {
+            for (uint32_t t = 0; t < 2 * TILES; ++t) {
+                out.wait_front(1);
+                if (t < TILES) {
+                    noc.async_write(out, a, bytes, {}, {.page_id = u * TILES + t});
+                } else {
+                    noc.async_write(out, b, bytes, {}, {.page_id = u * TILES + t - TILES});
+                }
+                noc.async_writes_flushed();
+                out.pop_front(1);
+            }
+            continue;
+        }
+        const uint32_t x = get_arg_val<uint32_t>(3 + 5 * g);
+        const uint32_t y = get_arg_val<uint32_t>(4 + 5 * g);
+        const uint32_t slot = get_arg_val<uint32_t>(5 + 5 * g);
+        part.wait_front(ACC_TILES);
+        noc_async_write(part.get_read_ptr(), get_noc_addr(x, y, inbox_addr[slot]), ACC_TILES * bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(slot)), 1);
+        part.pop_front(ACC_TILES);
+    }
+    noc_async_write_barrier();
+}
