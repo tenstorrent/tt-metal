@@ -245,13 +245,6 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
         ckl::matmul_config::InitMode::Short,
         ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::InputPolicy::WaitAndPopPerKBlock,
-        ckl::NoPostCompute,
-        ckl::NoPreKBlock,
-        ckl::NoPostKBlock,
-        0,
-        ckl::NoKBlockInnerDimFn,
-        ckl::NoIn0Source,
-        ckl::NoIn1BaseOffset,
         true>(band, w, out, out, ckl::MatmulBlockShape::of(Rp, 1, 1, cols, kb_a, num_k_blocks));
     // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (indexer_fused_matmul_block.hpp) and the
     // helper has no reset; every later pack of this kernel must overwrite.

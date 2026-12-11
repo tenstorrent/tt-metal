@@ -132,13 +132,6 @@ void kernel_main() {
                 ckl::matmul_config::InitMode::Short,
                 ckl::InputPolicy::WaitAndPopPerKBlock,
                 ckl::InputPolicy::WaitAndPopPerKBlock,
-                ckl::NoPostCompute,
-                ckl::NoPreKBlock,
-                ckl::NoPostKBlock,
-                0,
-                ckl::NoKBlockInnerDimFn,
-                ckl::NoIn0Source,
-                ckl::NoIn1BaseOffset,
                 true>(in0, in1, x, x, ckl::MatmulBlockShape::of(Rbp / sb_h, C / sb_w, sb_h, sb_w, kb_q, num_k_blocks));
             // The packer is left L1-accumulating (indexer_fused_matmul_block.hpp); every later pack must overwrite.
             pack_reconfig_l1_acc(0);
