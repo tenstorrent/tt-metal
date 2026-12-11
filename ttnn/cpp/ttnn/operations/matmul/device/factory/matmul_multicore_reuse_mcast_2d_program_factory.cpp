@@ -690,6 +690,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_spe
         if (in1_is_dram) {
             if (in1_is_width_sharded) {
                 mm_kernel_in1_sender_writer_defines["IN1_DRAM_WIDTH_SHARDED"] = "1";
+                // The in1 sender reads the bias bank by bank, with in1's bank ids and offsets, only when the bias is
+                // DRAM-sharded exactly like in1. Any other bias (DRAM interleaved, the ttnn.from_torch default; L1;
+                // another sharding) is read by page id.
+                if (bias_mesh.has_value() &&
+                    !operations::matmul::utilities::fused_bias_sharded_like_dram_width_sharded_in1(
+                        bias_mesh->tensor_spec(), in1_tensor.tensor_spec())) {
+                    mm_kernel_in1_sender_writer_defines["BIAS_READ_BY_PAGE_ID"] = "1";
+                }
             } else {
                 mm_kernel_in1_sender_writer_defines["IN1_DRAM_HEIGHT_SHARDED"] = "1";
             }
