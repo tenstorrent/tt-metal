@@ -20,6 +20,40 @@ retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to 
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
+# ► Week of 2026-11-30, part 2 — where with a scalar runs in fp32, with broadcasts, shards and MX
+
+## 1. TL;DR
+
+- **where with a scalar takes the native factory's full slice.** `ttnn.experimental.quasar.where(c, s, t)` and
+  `where(c, t, s)` run native in bf16, fp32 and MX, in every broadcast and placement that a binary op takes: an
+  outer-dim broadcast; ROW, COL, SCALAR and VALUE operands of c or of t, and the two mixes; L1 shards, which the
+  factory borrows, tail rings included; DRAM shards; and `sub_core_grids`.
+- **The gate admits three dtype classes.** c, t and the output are all bf16 or all fp32; or c and t are each bf16 or
+  one MX format, and the output takes t's format; or an MX output is preallocated beside a bf16 c and t. The gate
+  refuses a bf16 and fp32 mix between c and t, because UnpackToDest is kernel-wide on Quasar. It also refuses two MX
+  formats, MX beside fp32, a preallocated output of another dtype beside an MX t, int32, the block floats and
+  row-major, with "not supported".
+- **The where batch reads c and t as the general batch reads a and b.** A ROW operand goes into its DST slot with
+  `unary_bcast<ROW>`. A held operand (COL, SCALAR) or a VALUE operand is copied from entry 0, and kernel_main holds
+  its ring. In fp32 the reader fills a ROW, COL or SCALAR operand, and the batch copies it. The tail rings run the
+  where batch with one tile.
+- **The scalar takes t's datum in DST.** The host passes it unrounded beside an fp32 t, and rounded to bf16 to
+  nearest even beside a bf16 or MX t.
+- **A 32-bit DST runs a where batch of 1.** Each tile takes three DST slots, and a 32-bit DST section holds four. The
+  settings line gives the where batch in both DST modes, and a set `TTNN_QSR_TILES_PER_CYCLE` above 1 is refused in
+  fp32.
+- **The output memory config follows the mainline where** (`determine_memory_config_for_broadcast`): `memory_config`,
+  else t's memory config, whose 2D shard spec the entry resizes to the output's shape beside a broadcast.
+- **An ND-sharded operand gets "not supported", not a crash.** An ND shard is sharded with no 2D `shard_spec()`.
+  `get_worker_grid`, `compute_output_specs`, the invoke and the where entry read that spec only where it exists, so
+  the native gate refuses the operand. This holds for every Quasar binary op.
+- **D1 stays predicted.** The special-value cases in fp32 and in the four broadcast cases are strict expected
+  failures that assert the predicted set. The MX special codes keep the MXINT8 -0 code out of the condition.
+- **The tests** add 63 ids and six strict expected failures of D1 to `test_binary_ng_quasar_native.py`, on ttsim
+  v1.17.0.
+
+---
+
 # ► Week of 2026-11-30 — where with two tensors and one scalar runs native
 
 ## 1. TL;DR

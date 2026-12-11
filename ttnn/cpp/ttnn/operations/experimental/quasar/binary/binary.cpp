@@ -10,6 +10,7 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_device_operation.hpp"
+#include "ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -973,32 +974,33 @@ Tensor where(
     if (true_is_tensor == false_is_tensor) {
         return ttnn::where(predicate, value_true, value_false, memory_config, output, sub_core_grids);
     }
-    // Two tensors and one scalar. The native gate decides what runs: a condition that is not bf16 is refused there, not
-    // converted here. As in the mainline where, the output takes memory_config, else the tensor value's memory config.
+    // Two tensors and one scalar. The native gate decides which dtype pairs run; the condition is never converted here.
     const auto scalar_of = [](const operations::ternary::TensorScalarVariant& value) {
         if (std::holds_alternative<int>(value)) {
             return static_cast<float>(std::get<int>(value));
         }
         return std::get<float>(value);
     };
+    // As the mainline where (determine_memory_config_for_broadcast), the output takes memory_config, else the tensor
+    // value's memory config, whose 2D shard spec covers the output's shape beside a broadcast. An ND-only shard has no
+    // 2D spec to cover it with, and the native gate refuses it.
+    const auto output_memory_config = [&](const Tensor& value) {
+        if (memory_config.has_value()) {
+            return *memory_config;
+        }
+        if (binary_ng::has_2d_shard_spec(value)) {
+            return binary_ng::compute_mem_config_actual(value, predicate.logical_shape());
+        }
+        return value.memory_config();
+    };
     if (true_is_tensor) {
         const Tensor& t_true = std::get<Tensor>(value_true);
         return where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
-            predicate,
-            t_true,
-            scalar_of(value_false),
-            memory_config.value_or(t_true.memory_config()),
-            output,
-            sub_core_grids);
+            predicate, t_true, scalar_of(value_false), output_memory_config(t_true), output, sub_core_grids);
     }
     const Tensor& t_false = std::get<Tensor>(value_false);
     return where_operation_with_scalar<BinaryOpType::WHERE_TST>(
-        predicate,
-        t_false,
-        scalar_of(value_true),
-        memory_config.value_or(t_false.memory_config()),
-        output,
-        sub_core_grids);
+        predicate, t_false, scalar_of(value_true), output_memory_config(t_false), output, sub_core_grids);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::binary

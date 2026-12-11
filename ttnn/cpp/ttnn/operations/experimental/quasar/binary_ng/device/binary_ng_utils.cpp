@@ -881,6 +881,8 @@ ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::S
     return ttnn::Shape(output_shape);
 }
 
+bool has_2d_shard_spec(const ttnn::Tensor& tensor) { return tensor.is_sharded() && tensor.shard_spec().has_value(); }
+
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b) {
     // Compute adjusted shard spec for output shape
     const auto& padded_a_shape = input_tensor_a.padded_shape();
@@ -1040,9 +1042,10 @@ const NativeTuning& native_tuning() {
             resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots});
         const NativeConfig noc_sfpu_32bit = resolve_native_config(
             t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots, .dst_32bit = true});
-        // where runs bf16 operands only, so its DST is 16-bit.
         const NativeConfig noc_where =
             resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeWhereDstSlots});
+        const NativeConfig noc_where_32bit = resolve_native_config(
+            t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeWhereDstSlots, .dst_32bit = true});
         log_info(
             tt::LogOp,
             "binary_ng Quasar-native ENABLED. Where the operands move over the NoC: R={} C={} W={} "
@@ -1051,7 +1054,8 @@ const NativeTuning& native_tuning() {
             "tiles_per_cycle={}. Where all of them are borrowed: R=1 W=1 tiles_per_cycle={}. Where the SFPU kernel "
             "runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 16-bit DST, "
             "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Where the where branch of the SFPU "
-            "kernel runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={}. Sync is EXPLICIT.",
+            "kernel runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 16-bit DST, "
+            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Sync is EXPLICIT.",
             describe_native_value(t.reader_threads, noc.reader_threads),
             describe_native_value(t.compute_threads, noc.compute_threads),
             describe_native_value(t.writer_threads, noc.writer_threads),
@@ -1071,7 +1075,10 @@ const NativeTuning& native_tuning() {
             describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle),
             describe_native_value(t.entries_per_thread, noc_where.entries_per_thread),
             describe_native_value(t.dm_batch, noc_where.dm_batch),
-            describe_native_value(t.tiles_per_cycle, noc_where.tiles_per_cycle));
+            describe_native_value(t.tiles_per_cycle, noc_where.tiles_per_cycle),
+            describe_native_value(t.entries_per_thread, noc_where_32bit.entries_per_thread),
+            describe_native_value(t.dm_batch, noc_where_32bit.dm_batch),
+            describe_native_value(t.tiles_per_cycle, noc_where_32bit.tiles_per_cycle));
         return t;
     }();
     return tuning;

@@ -112,7 +112,7 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 | Config | LLK on Quasar | Class |
 |---|---|---|
 | Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in isolation (int32 add/mul compile, matrix `✓`) but the DFB *compute* path returns wrong results for int32 — see §7 | **bug** — the `is_scalar` branch deliberately excludes every int32 op, not a plain LLK/gate gap |
-| where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
+| where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` in three dtype classes: c, t and the output all bf16 or all fp32; c and t each bf16 or one MX format, with t's format out; or an MX output beside a bf16 c and t. c and t take every broadcast (outer-dim, ROW, COL, SCALAR, VALUE) and every placement (interleaved, L1 shards, DRAM shards), also with `sub_core_grids`, with no activation. It refuses a bf16 and fp32 mix between c and t (the kernel-wide `UnpackToDest`), two MX formats, MX beside fp32, a preallocated output of another dtype beside an MX t, int32, the block floats and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
 | Row-major (non-TILE) in/out | needs op dataflow work | op (gate + RM kernels), not a pure LLK gap |
 | Non-32×32 tile | op work | op |
 | Mixed sharded/interleaved across a/b/out | op work | op (gate + factory) |
@@ -184,8 +184,8 @@ other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - `maximum` / `minimum` on the **no-broadcast** path (broadcast is covered) — note tensor-*scalar*
   max/min are a different matter: they never reach this factory at all (§7).
 - `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2).
-- `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
-  gate-blocked → §1, class B.
+- `where` with two tensors and one scalar runs native in bf16, fp32 and MX, with broadcasts and shards; a bf16 and
+  fp32 mix, two MX formats, MX beside fp32, int32 and row-major are gate-blocked → §1, class B.
 - Derived (FPU + supported activation): `squared_difference`, `hypot`, `logical_and`/`or`/`xor` — their
   activation pieces are `✓` (matrix Table 1).
 

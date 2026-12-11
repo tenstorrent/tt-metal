@@ -13,8 +13,8 @@
 // place of the copy. A held operand (COL, SCALAR) is expanded once per page change into its held ring, and a VALUE
 // operand is one ring entry; each is copied from entry 0 for every tile. In fp32 the reader expands a ROW, COL or
 // SCALAR operand in software (A_FILLED, B_FILLED), and this kernel copies it where it would expand it. The where branch
-// (WHERE_TST, WHERE_TTS) takes three DST slots per tile, so its batch holds at most 2 tiles in a 16-bit DST. The native
-// gate decides which ops run here.
+// (WHERE_TST, WHERE_TTS) takes three DST slots per tile, so its batch holds at most 2 tiles in a 16-bit DST and 1 in a
+// 32-bit DST. The native gate decides which ops run here.
 
 #include <cstdint>
 
@@ -40,13 +40,14 @@
 // where with two tensors and one scalar: a is the condition c, and b the tensor value t. where(c, s, t) (WHERE_TST)
 // takes the scalar s as its true value, and where(c, t, s) (WHERE_TTS) as its false value. Each tile takes three DST
 // slots: c in 3i, the true value in 3i + 1 and the false value in 3i + 2. t goes to the slot of its form, and the
-// scalar is filled into the other one. The native gate admits where only for operands of one shape on the main rings,
-// with no activation.
-#if TAIL_TILES || A_ROW || B_ROW || A_HELD || B_HELD || A_VALUE || B_VALUE
-#error "where runs operands of one shape on the main rings: the native gate refuses where with a tail or a broadcast"
-#endif
+// scalar is filled into the other one. The native gate admits where with no activation.
 #if HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST) or defined(PACK_RELU)
 #error "where runs no activation chain or fused RELU: the native gate refuses where with an activation"
+#endif
+// The where batch reads both the main rings and the tail rings with the operand modes of the program, and only borrowed
+// FULL operands have tail rings.
+#if TAIL_TILES && (A_ROW || B_ROW || A_HELD || B_HELD || A_VALUE || B_VALUE)
+#error "the tail rings carry only borrowed FULL operands: a broadcast operand is never borrowed"
 #endif
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/where.h"
@@ -59,6 +60,80 @@ constexpr uint32_t kWhereTensorSlot = 2;  // t is the false value
 constexpr uint32_t kWhereTensorSlot = 1;  // t is the true value
 #endif
 constexpr uint32_t kWhereScalarSlot = kWhereTensorSlot == 1 ? 2 : 1;
+
+// One where batch of n tiles. The ring of a held or VALUE operand is neither waited for nor popped here: kernel_main
+// holds it. The DataflowBuffer arguments are kernel_main's objects: an object built here would drain at every return.
+template <typename DFBC, typename DFBT, typename DFBOut>
+FORCE_INLINE void process_where_tiles(uint32_t n, DFBC& dfb_c, DFBT& dfb_t, DFBOut& dfb_out) {
+    constexpr bool c_one_entry = A_HELD || A_VALUE;
+    constexpr bool t_one_entry = B_HELD || B_VALUE;
+    const uint32_t dfb_c_id = dfb_c.get_id();
+    const uint32_t dfb_t_id = dfb_t.get_id();
+    const uint32_t dfb_out_id = dfb_out.get_id();
+    // The scalar as fp32 bits of t's datum in DST, which the host rounded: one load per batch.
+    const uint32_t scalar_bits = get_arg(args::where_scalar_bits);
+#if !A_HELD && !A_VALUE
+    dfb_c.wait_front(n);
+#endif
+#if !B_HELD && !B_VALUE
+    dfb_t.wait_front(n);
+#endif
+    dfb_out.reserve_back(n);
+
+    tile_regs_acquire();
+#if A_ROW && !A_FILLED
+    unary_bcast_init<BroadcastType::ROW>(dfb_c_id);
+    for (uint32_t i = 0; i < n; ++i) {
+        unary_bcast<BroadcastType::ROW>(dfb_c_id, i, i * kWhereSlots);
+    }
+#else
+    copy_init(dfb_c_id);
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    for (uint32_t i = 0; i < n; ++i) {
+        copy_tile(dfb_c_id, c_one_entry ? 0u : i, i * kWhereSlots);
+    }
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+#endif
+    reconfig_data_format_srca(dfb_c_id, dfb_t_id);
+#if B_ROW && !B_FILLED
+    unary_bcast_init<BroadcastType::ROW>(dfb_t_id);
+    for (uint32_t i = 0; i < n; ++i) {
+        unary_bcast<BroadcastType::ROW>(dfb_t_id, i, i * kWhereSlots + kWhereTensorSlot);
+    }
+#else
+    copy_init(dfb_t_id);
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    for (uint32_t i = 0; i < n; ++i) {
+        copy_tile(dfb_t_id, t_one_entry ? 0u : i, i * kWhereSlots + kWhereTensorSlot);
+    }
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+#endif
+    reconfig_data_format_srca(dfb_t_id, dfb_c_id);
+    fill_tile_init();
+    for (uint32_t i = 0; i < n; ++i) {
+        fill_tile_bitcast(i * kWhereSlots + kWhereScalarSlot, scalar_bits);
+    }
+    // where_tile_init and where_tile of t's datum: the result replaces c in slot 3i.
+    BINARY_SFPU_INIT;
+    for (uint32_t i = 0; i < n; ++i) {
+        BINARY_SFPU_OP(i * kWhereSlots, i * kWhereSlots + 1, i * kWhereSlots + 2, i * kWhereSlots);
+    }
+    tile_regs_commit();
+
+    tile_regs_wait();
+    for (uint32_t i = 0; i < n; ++i) {
+        pack_tile(i * kWhereSlots, dfb_out_id);
+    }
+    tile_regs_release();
+
+    dfb_out.push_back(n);
+#if !A_HELD && !A_VALUE
+    dfb_c.pop_front(n);
+#endif
+#if !B_HELD && !B_VALUE
+    dfb_t.pop_front(n);
+#endif
+}
 #endif
 #if HAS_MAIN_RING
 // Its format reference names dfb::pre_lhs, which a program with no borrowed ring does not have.
@@ -73,52 +148,12 @@ FORCE_INLINE void process_sfpu_tiles(
     DFBPreRhs& dfb_pre_rhs,
     DFBPostRhs& dfb_post_rhs,
     DFBOut& dfb_out ISCLOSE_RT_ARG_PARAMS) {
+#if WHERE_TST || WHERE_TTS
+    process_where_tiles(n, dfb_post_lhs, dfb_post_rhs, dfb_out);
+#else
     const uint32_t dfb_post_lhs_id = dfb_post_lhs.get_id();
     const uint32_t dfb_post_rhs_id = dfb_post_rhs.get_id();
     const uint32_t dfb_out_id = dfb_out.get_id();
-#if WHERE_TST || WHERE_TTS
-    // The scalar as fp32 bits of a bf16 value, which the host rounded: one load per batch.
-    const uint32_t scalar_bits = get_arg(args::where_scalar_bits);
-    dfb_post_lhs.wait_front(n);
-    dfb_post_rhs.wait_front(n);
-    dfb_out.reserve_back(n);
-
-    tile_regs_acquire();
-    copy_init(dfb_post_lhs_id);
-    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-    for (uint32_t i = 0; i < n; ++i) {
-        copy_tile(dfb_post_lhs_id, i, i * kWhereSlots);
-    }
-    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-    reconfig_data_format_srca(dfb_post_lhs_id, dfb_post_rhs_id);
-    copy_init(dfb_post_rhs_id);
-    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-    for (uint32_t i = 0; i < n; ++i) {
-        copy_tile(dfb_post_rhs_id, i, i * kWhereSlots + kWhereTensorSlot);
-    }
-    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-    reconfig_data_format_srca(dfb_post_rhs_id, dfb_post_lhs_id);
-    fill_tile_init();
-    for (uint32_t i = 0; i < n; ++i) {
-        fill_tile_bitcast(i * kWhereSlots + kWhereScalarSlot, scalar_bits);
-    }
-    // where_tile_init and where_tile<Float16_b>: the result replaces c in slot 3i.
-    BINARY_SFPU_INIT;
-    for (uint32_t i = 0; i < n; ++i) {
-        BINARY_SFPU_OP(i * kWhereSlots, i * kWhereSlots + 1, i * kWhereSlots + 2, i * kWhereSlots);
-    }
-    tile_regs_commit();
-
-    tile_regs_wait();
-    for (uint32_t i = 0; i < n; ++i) {
-        pack_tile(i * kWhereSlots, dfb_out_id);
-    }
-    tile_regs_release();
-
-    dfb_out.push_back(n);
-    dfb_post_lhs.pop_front(n);
-    dfb_post_rhs.pop_front(n);
-#else
     // A held or VALUE operand is ready at entry 0 of its ring before the batch: kernel_main holds it.
     constexpr bool a_one_entry = A_HELD || A_VALUE;
     constexpr bool b_one_entry = B_HELD || B_VALUE;
@@ -376,6 +411,9 @@ void kernel_main() {
         // pack_tile keeps writing to the ring the packer was set up for, whatever id it is given, so
         // retarget it; the format is the output's already.
         pack_init(dfb_tail_out_id);
+#if WHERE_TST || WHERE_TTS
+        process_where_tiles(1, dfb_tail_lhs, dfb_tail_rhs, dfb_tail_out);
+#else
         dfb_tail_lhs.wait_front(1);
         dfb_tail_rhs.wait_front(1);
         dfb_tail_out.reserve_back(1);
@@ -400,6 +438,7 @@ void kernel_main() {
         dfb_tail_out.push_back(1);
         dfb_tail_lhs.pop_front(1);
         dfb_tail_rhs.pop_front(1);
+#endif
     }
 #endif
 }

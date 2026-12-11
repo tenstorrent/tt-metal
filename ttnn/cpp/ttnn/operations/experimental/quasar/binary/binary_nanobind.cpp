@@ -1736,8 +1736,8 @@ void bind_where(nb::module_& mod) {
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output. Defaults to `None`:
-                with one scalar, the output then takes the memory configuration of the tensor value; in the other
-                forms, ``ttnn.where`` sets it.
+                with one scalar, the output then takes the memory configuration of the tensor value, with its 2D shard
+                spec resized to the output's shape; in the other forms, ``ttnn.where`` sets it.
             output_tensor (ttnn.Tensor, optional): a preallocated output tensor. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): the cores that run the operation. Defaults to `None`.
 
@@ -1746,12 +1746,19 @@ void bind_where(nb::module_& mod) {
 
         Note:
             With two tensors and one scalar, ``where(c, s, t)`` or ``where(c, t, s)``, the operation runs the Quasar-native
-            binary_ng. It supports a BFLOAT16 condition, tensor value and output of one shape, in TILE layout, each
-            interleaved in L1 or DRAM. It rounds the scalar to BFLOAT16, to nearest even. Every other case with one scalar
-            raises "not supported". With three tensors, or with one tensor and two scalars, it calls ``ttnn.where``.
+            binary_ng, in TILE layout. The condition c, the tensor value t and the output are all FLOAT32, or each is
+            BFLOAT16 or an MX format: c and t are in one format, or one is BFLOAT16 and the other MX, and the output
+            takes t's dtype. A preallocated MX output may stand beside a BFLOAT16 c and t. c or t may broadcast in an
+            outer dim, or as a row, a column or a scalar of a tile. Each tensor may be interleaved or 2D-sharded, in L1
+            or DRAM, and :attr:`sub_core_grids` applies. Beside a FLOAT32 t the scalar stays FLOAT32; beside a BFLOAT16
+            or MX t, it rounds to BFLOAT16, to nearest even. The operation raises "not supported" for a BFLOAT16 and
+            FLOAT32 mix, two MX formats, MX beside FLOAT32, any other output dtype, INT32, the block floats, ROW_MAJOR
+            layout and an ND-sharded tensor. With three tensors, or with one tensor and two scalars, it calls
+            ``ttnn.where``.
 
-            On Quasar, a -0 or negative subnormal condition selects :attr:`true_value`, a positive subnormal condition
-            selects :attr:`false_value`, and a subnormal tensor value becomes a zero of its sign.
+            On Quasar, a -0 condition selects :attr:`true_value`, and so does a negative subnormal BFLOAT16 one. A
+            positive subnormal BFLOAT16 condition selects :attr:`false_value`. A subnormal tensor value or scalar
+            becomes a zero of its sign.
         )doc";
 
     ttnn::bind_function<"where", "ttnn.experimental.quasar.">(

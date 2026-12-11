@@ -578,7 +578,8 @@ ProgramArtifacts create_native_artifacts(
     const auto& op_params = op.op_params;
     OpConfig op_config = is_sfpu ? OpConfig(op_type, std::in_place_type<OpConfig::SfpuBinaryOp>, a_dtype, op_params)
                                  : OpConfig(op_type, std::in_place_type<OpConfig::FpuBinaryOp>, a_dtype, op_params);
-    std::map<std::string, std::string> compute_defines = op_config.as_defines(a_dtype);
+    // where_tile takes the datum of the selected values, which is t's (b), not the condition's.
+    std::map<std::string, std::string> compute_defines = op_config.as_defines(is_where ? b_dtype : a_dtype);
 
     // ISCLOSE: the DFB SFPU kernel reads rtol/atol as named args (args::rtol_bits/atol_bits), so the
     // positional ISCLOSE_*_RT_ARG_IDX defines the descriptor emits are not needed here (mirrors the
@@ -1312,13 +1313,14 @@ ProgramArtifacts create_native_artifacts(
     // The scalar, packed in a's format, which the gate makes the format of in1, for the reader's fill (as
     // production's binary_ng packs it). The same value on every cluster. Quant never reaches this factory (gated out).
     const uint32_t packed_scalar = is_scalar ? pack_scalar_runtime_arg(*op.scalar, a.dtype(), /*is_quant*/ false) : 0u;
-    // The scalar of where, rounded to bf16 to nearest even (torch's result for a Python scalar beside a bf16 tensor),
-    // as fp32 bits for fill_tile_bitcast. A bf16 value fills a 16-bit DST exactly. The program hash holds the scalar: a
-    // cache hit sets the tensor bindings only, not this arg.
+    // where's scalar in t's DST datum, as fp32 bits: unrounded beside an fp32 t, else rounded to bf16 to nearest even
+    // (torch's result for a Python scalar). The program hash holds the scalar, so a cache hit never updates this arg.
     uint32_t where_scalar_bits = 0;
     if (is_where) {
         const float scalar = std::visit([](auto value) { return static_cast<float>(value); }, *op.scalar);
-        where_scalar_bits = std::bit_cast<uint32_t>(static_cast<float>(bfloat16(scalar)));
+        where_scalar_bits = b_dtype == DataType::FLOAT32
+                                ? std::bit_cast<uint32_t>(scalar)
+                                : std::bit_cast<uint32_t>(static_cast<float>(bfloat16(scalar)));
     }
 
     std::set<CoreRange> target_ranges;

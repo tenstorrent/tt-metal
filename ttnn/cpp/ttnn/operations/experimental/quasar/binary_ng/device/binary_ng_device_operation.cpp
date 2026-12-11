@@ -110,7 +110,9 @@ CoreRangeSet get_worker_grid(
         return sub_core_grids.value();
     }
 
-    auto get_tensor_grid = [](const Tensor& tensor) -> CoreRangeSet {
+    // Every grid below comes from a 2D shard spec. An ND-sharded operand has none, so it takes the device's worker
+    // cores here, and the native gate refuses it.
+    const auto get_tensor_grid = [](const Tensor& tensor) -> CoreRangeSet {
         const auto& grid = tensor.shard_spec()->grid;
         auto* device = tensor.device();
         for (const auto& sub_device_id : device->get_sub_device_ids()) {
@@ -122,7 +124,7 @@ CoreRangeSet get_worker_grid(
         __builtin_unreachable();
     };
 
-    if (output_tensor.has_value() && output_tensor->is_sharded()) {
+    if (output_tensor.has_value() && has_2d_shard_spec(*output_tensor)) {
         log_debug(tt::LogOp, "Using output tensor grid for worker grid {}", output_tensor->shard_spec()->grid.str());
         return get_tensor_grid(*output_tensor);
     }
@@ -157,7 +159,11 @@ CoreRangeSet get_worker_grid(
         return device->worker_cores(HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
     }
 
-    if (is_native_L1_sharding(
+    const bool nd_sharded_input =
+        (input_tensor_a.is_sharded() && !has_2d_shard_spec(input_tensor_a)) ||
+        (input_tensor_b && input_tensor_b->is_sharded() && !has_2d_shard_spec(*input_tensor_b));
+    if (!nd_sharded_input &&
+        is_native_L1_sharding(
             input_tensor_a.tensor_spec(),
             input_tensor_b ? std::optional<tt::tt_metal::TensorSpec>{input_tensor_b->tensor_spec()} : std::nullopt,
             memory_config_actual)) {
@@ -429,13 +435,13 @@ BinaryNgDeviceOperation::spec_return_value_t BinaryNgDeviceOperation::compute_ou
         if (!shard_spec_opt.has_value()) {
             const auto& padded_out_shape =
                 input_tensor_a.tensor_spec().tensor_layout().compute_padded_shape(output_shape);
-            if (input_tensor_a.is_sharded()) {
+            if (has_2d_shard_spec(input_tensor_a)) {
                 // Adjust shard spec from input A to match output shape
                 const auto& padded_a_shape = input_tensor_a.padded_shape();
 
                 shard_spec_opt = ttnn::operations::experimental::quasar::binary_ng::adjust_to_shape(
                     *input_tensor_a.memory_config().shard_spec(), padded_a_shape, padded_out_shape);
-            } else if (tensor_b.has_value() && tensor_b->is_sharded()) {
+            } else if (tensor_b.has_value() && has_2d_shard_spec(*tensor_b)) {
                 // Adjust shard spec from input B to match output shape
                 const auto& padded_b_shape = tensor_b->padded_shape();
                 shard_spec_opt = ttnn::operations::experimental::quasar::binary_ng::adjust_to_shape(
@@ -507,6 +513,23 @@ bool noc_operand_ok(const tt::tt_metal::MemoryConfig& mc) {
     return mc.buffer_type() == BufferType::DRAM && is_2d_shard_layout(mc);
 }
 
+// The placements of the native factory: interleaved in L1 or DRAM, an L1 shard with a 2D spec, which it can borrow in
+// place, or a DRAM shard with a 2D spec, which moves over the NoC. An ND-only shard fails.
+bool placement_ok(const tt::tt_metal::MemoryConfig& mc) { return sharded_operand_ok(mc) || noc_operand_ok(mc); }
+
+// x and y in one format, or one bf16 and one MX operand: the unpacker expands each MX operand to Float16_b on its own,
+// so the compute never sees the mix. Two MX formats are not validated on Quasar.
+bool one_format_or_bf16_beside_mx(DataType x, DataType y) {
+    return x == y || (x == DataType::BFLOAT16 && is_mx(y)) || (is_mx(x) && y == DataType::BFLOAT16);
+}
+
+// A scalar is a one-entry operand, and so is an operand of every subtile broadcast type but NONE and ROW: a COL, SCALAR
+// or VALUE operand is read at one ring entry for a run of tiles.
+bool has_one_entry_operand(SubtileBroadcastType type, bool is_scalar) {
+    return is_scalar || (type != SubtileBroadcastType::NONE && type != SubtileBroadcastType::ROW_A &&
+                         type != SubtileBroadcastType::ROW_B);
+}
+
 bool is_32x32_tile(const tt::tt_metal::Tile& tile) {
     return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
 }
@@ -527,21 +550,30 @@ bool native_thread_counts_ok(const NativeTuning& tuning, bool one_entry_operand)
            (!one_entry_operand || noc.reader_threads <= noc.compute_threads);
 }
 
-// where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), with a the condition and b the tensor value, are
-// validated on Quasar only for a bf16 condition, value and output of one shape, in 32x32 tiles, each interleaved in L1
-// or DRAM, with no activation.
+// c, t and the output all fp32; or c and t in one bf16 or MX format, or bf16 beside MX, and the output in t's dtype or
+// MX beside a bf16 c and t. A bf16 and fp32 mix is refused: UnpackToDest is kernel-wide on Quasar.
+bool where_dtypes_ok(DataType c, DataType t, DataType out) {
+    if (c == DataType::FLOAT32 || t == DataType::FLOAT32 || out == DataType::FLOAT32) {
+        return c == DataType::FLOAT32 && t == DataType::FLOAT32 && out == DataType::FLOAT32;
+    }
+    const auto bf16_or_mx = [](DataType dtype) { return dtype == DataType::BFLOAT16 || is_mx(dtype); };
+    if (!bf16_or_mx(c) || !bf16_or_mx(t) || !one_format_or_bf16_beside_mx(c, t)) {
+        return false;
+    }
+    return out == t || (c == DataType::BFLOAT16 && t == DataType::BFLOAT16 && is_mx(out));
+}
+
+// where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), with a = c and b = t. The where branch reads c and t in
+// every operand mode, so they broadcast as a and b do. Its own checks: where_dtypes_ok, 32x32 tiles, no activation.
 bool where_with_a_scalar_ok(
     const BinaryNgDeviceOperation::operation_attributes_t& attributes,
-    const BinaryNgDeviceOperation::tensor_args_t& tensor_args) {
+    const BinaryNgDeviceOperation::tensor_args_t& tensor_args,
+    const NativeTuning& tuning) {
     if (!tensor_args.input_tensor_b.has_value() || !attributes.scalar.has_value()) {
         return false;
     }
     const Tensor& c = tensor_args.input_tensor_a;
     const Tensor& t = *tensor_args.input_tensor_b;
-    // One logical shape: no subtile broadcast and no outer-dim broadcast.
-    if (c.dtype() != DataType::BFLOAT16 || t.dtype() != DataType::BFLOAT16 || c.logical_shape() != t.logical_shape()) {
-        return false;
-    }
     if (attributes.input_layout_a != Layout::TILE || attributes.input_layout_b != Layout::TILE ||
         attributes.output_layout != Layout::TILE) {
         return false;
@@ -550,18 +582,22 @@ bool where_with_a_scalar_ok(
         !attributes.post_activations.empty()) {
         return false;
     }
-    const auto interleaved = [](const tt::tt_metal::MemoryConfig& mc) {
-        return mc.memory_layout() == TensorMemoryLayout::INTERLEAVED &&
-               (mc.buffer_type() == BufferType::L1 || mc.buffer_type() == BufferType::DRAM);
-    };
-    // The factory splits work off the output, so its spec decides the output's checks.
+    if (!is_32x32_tile(c.tensor_spec().tile()) || !is_32x32_tile(t.tensor_spec().tile())) {
+        return false;
+    }
+    // The factory splits work off the output, so its spec decides the output's checks. A preallocated output sets it.
     const tt::tt_metal::TensorSpec out_spec = BinaryNgDeviceOperation::compute_output_specs(attributes, tensor_args);
-    const bool all_32x32 = is_32x32_tile(c.tensor_spec().tile()) && is_32x32_tile(t.tensor_spec().tile()) &&
-                           is_32x32_tile(out_spec.tile());
-    const bool all_interleaved =
-        interleaved(c.memory_config()) && interleaved(t.memory_config()) && interleaved(out_spec.memory_config());
-    const bool bf16_output = out_spec.data_type() == DataType::BFLOAT16;
-    return all_32x32 && all_interleaved && bf16_output && has_work_to_place(out_spec, attributes.worker_grid);
+    if (!where_dtypes_ok(c.dtype(), t.dtype(), out_spec.data_type()) || !is_32x32_tile(out_spec.tile())) {
+        return false;
+    }
+    if (!placement_ok(c.memory_config()) || !placement_ok(t.memory_config()) ||
+        !placement_ok(out_spec.memory_config())) {
+        return false;
+    }
+    // The scalar is filled in DST, not read from a ring, so it is no one-entry operand.
+    return has_work_to_place(out_spec, attributes.worker_grid) &&
+           native_thread_counts_ok(
+               tuning, has_one_entry_operand(attributes.subtile_broadcast_type, /*is_scalar=*/false));
 }
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
@@ -753,11 +789,9 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if (attributes.is_quant_op) {
         return false;
     }
-    // where with two tensors and one scalar runs the where branch of the SFPU kernel, on a slice of its own. Its scalar
-    // is filled in DST, not read from a ring, so it is no one-entry operand.
+    // where with two tensors and one scalar runs the where branch of the SFPU kernel, on a slice of its own.
     if (attributes.is_where_op) {
-        return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args) &&
-               CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, /*one_entry_operand=*/false);
+        return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args, tuning);
     }
     // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. That
     // takes no 32-bit operand on Quasar, so in fp32 the reader expands them in software and the compute copies them.
@@ -772,8 +806,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     const DataType dtype = a.dtype();
     const DataType b_dtype = is_scalar ? dtype : b->dtype();
     const bool mixed_bf16_mx =
-        !is_scalar && b_dtype != dtype &&
-        ((dtype == DataType::BFLOAT16 && is_mx(b_dtype)) || (is_mx(dtype) && b_dtype == DataType::BFLOAT16));
+        !is_scalar && b_dtype != dtype && CMAKE_UNIQUE_NAMESPACE::one_format_or_bf16_beside_mx(dtype, b_dtype);
     const bool mx_in = is_mx(dtype) || is_mx(b_dtype);
     const bool fp32 = dtype == DataType::FLOAT32;
     const bool compare = op_type == BinaryOpType::EQ || op_type == BinaryOpType::NE || op_type == BinaryOpType::LT ||
@@ -931,11 +964,9 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     // NONE covers H and W only, so it also holds an outer-dim broadcast, which the kernels read through each operand's
     // Map. Each operand is interleaved (L1 or DRAM), an L1 shard or a DRAM shard with a 2D spec, in any mix. The
     // factory borrows what sits in its anchor and moves the rest over the NoC. A supplied output sets out_spec.
-    const auto placement_ok = [](const tt::tt_metal::MemoryConfig& mc) {
-        return CMAKE_UNIQUE_NAMESPACE::sharded_operand_ok(mc) || CMAKE_UNIQUE_NAMESPACE::noc_operand_ok(mc);
-    };
-    if (!placement_ok(a.memory_config()) || (!is_scalar && !placement_ok(b->memory_config())) ||
-        !placement_ok(out_spec.memory_config())) {
+    if (!CMAKE_UNIQUE_NAMESPACE::placement_ok(a.memory_config()) ||
+        (!is_scalar && !CMAKE_UNIQUE_NAMESPACE::placement_ok(b->memory_config())) ||
+        !CMAKE_UNIQUE_NAMESPACE::placement_ok(out_spec.memory_config())) {
         return false;
     }
 
@@ -945,12 +976,8 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if (!CMAKE_UNIQUE_NAMESPACE::has_work_to_place(out_spec, attributes.worker_grid)) {
         return false;
     }
-    // A scalar is a one-entry operand, and so is an operand of every subtile broadcast type but NONE and ROW.
-    const SubtileBroadcastType type = attributes.subtile_broadcast_type;
-    const bool one_entry_operand =
-        is_scalar || (type != SubtileBroadcastType::NONE && type != SubtileBroadcastType::ROW_A &&
-                      type != SubtileBroadcastType::ROW_B);
-    return CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, one_entry_operand);
+    return CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(
+        tuning, CMAKE_UNIQUE_NAMESPACE::has_one_entry_operand(attributes.subtile_broadcast_type, is_scalar));
 }
 
 BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_program_factory(
@@ -971,8 +998,9 @@ BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_progr
         "ttnn.experimental.quasar binary op {} is not supported for a {} {}, b {}, broadcast {}. On Quasar the native "
         "factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which "
         "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes, int32, "
-        "row-major layout, where with a scalar unless its condition and value are bf16 of one shape and interleaved, "
-        "quantization, zero volume, an op or format that the native gate does not admit, and "
+        "row-major layout, where with a scalar beside a bfloat16 and float32 mix, two MX formats, MX and float32, or "
+        "an output dtype other than its value's except MX beside a bfloat16 condition and value, quantization, zero "
+        "volume, an ND-sharded operand, an op or format that the native gate does not admit, and "
         "TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a "
         "COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",
         enchantum::to_string(attributes.binary_op_type),
@@ -1050,15 +1078,19 @@ ttnn::operations::experimental::quasar::binary_ng::BinaryNgDeviceOperation::tens
         output_layout = Layout::ROW_MAJOR;
     }
 
+    // Every adjustment below reads a 2D shard spec. An ND-sharded operand has none, so it counts as interleaved here,
+    // and the native gate refuses it.
+    const bool a_2d_sharded = operations::experimental::quasar::binary_ng::has_2d_shard_spec(input_tensor_a);
+    const bool b_2d_sharded = operations::experimental::quasar::binary_ng::has_2d_shard_spec(input_tensor_b);
     MemoryConfig mem_config_actual = input_tensor_a.memory_config();
-    if (input_tensor_a.is_sharded()) {
+    if (a_2d_sharded) {
         mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
             input_tensor_a, input_tensor_b.logical_shape());
     }
     if (!memory_config.has_value() && !output_tensor.has_value()) {
-        if (input_tensor_b.memory_config().is_sharded()) {
+        if (b_2d_sharded) {
             // if a is interleaved but in L1 (not DRAM), still use a's memory config
-            if (!input_tensor_a.memory_config().is_sharded()) {
+            if (!a_2d_sharded) {
                 if (input_tensor_a.memory_config().buffer_type() == BufferType::DRAM) {
                     mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
                         input_tensor_b, input_tensor_a.logical_shape());
@@ -1079,11 +1111,11 @@ ttnn::operations::experimental::quasar::binary_ng::BinaryNgDeviceOperation::tens
         mem_config_actual = *memory_config;
         // If the provided memory config is sharded but doesn't have a shard spec, inherit from input
         if (mem_config_actual.is_sharded() && !mem_config_actual.shard_spec().has_value()) {
-            if (input_tensor_a.is_sharded()) {
+            if (a_2d_sharded) {
                 mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
                     input_tensor_a, input_tensor_b.logical_shape());
                 log_debug(tt::LogOp, "BinaryNgDeviceOperation: Inheriting shard spec from input tensor A");
-            } else if (input_tensor_b.is_sharded()) {
+            } else if (b_2d_sharded) {
                 mem_config_actual = operations::experimental::quasar::binary_ng::compute_mem_config_actual(
                     input_tensor_b, input_tensor_a.logical_shape());
                 log_debug(tt::LogOp, "BinaryNgDeviceOperation: Inheriting shard spec from input tensor B");

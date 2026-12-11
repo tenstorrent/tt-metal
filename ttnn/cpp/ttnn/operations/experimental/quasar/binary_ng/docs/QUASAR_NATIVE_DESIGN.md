@@ -471,8 +471,8 @@ NativeConfig resolve_native_config(const NativeTuning&, NativeMoves);   // set k
 | R, reader threads | C when an input moves, else 1 | a borrowed program runs 1 whatever is set |
 | W, writer threads | min(C, 6 - R) when the output moves, else 1 | R + W <= 6; 4,4,2 takes all 6 DM cores |
 | entries_per_thread | two batches, a multiple of each: 16, 8 or 4 | per-thread ring depth, see below |
-| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel and 2 on its where branch in a 16-bit DST, 2 on the SFPU kernel in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
-| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST), 2 on its where branch; else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, the SFPU kernel takes two slots per tile, and its where branch three (§3.6) |
+| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel and 2 on its where branch in a 16-bit DST, 2 on the SFPU kernel and 1 on its where branch in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
+| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST), 2 on its where branch (1 in a 32-bit DST); else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, the SFPU kernel takes two slots per tile, and its where branch three (§3.6) |
 
 R and W follow the effective C, so an override of C alone keeps R, W <= C and keeps the STRIDED ratio. A
 compute thread beside more reader or writer threads owns several tile counters of that ring, and a batch
@@ -842,7 +842,7 @@ gate admits the op, and any other op raises an error. This section covers neithe
 | Broadcast | every subtile and outer-dim broadcast | outer-dim broadcast in every dim through −6; ROW, COL, SCALAR, mixed and VALUE in bf16 and fp32 (in fp32 the reader expands ROW, COL and SCALAR) |
 | Operand b | a tensor or a scalar | a tensor, or a scalar in bf16 or fp32; for MAXIMUM and MINIMUM a tensor only, because the op sends their scalar to the unary clamp; with an MX operand or output, a tensor only |
 | Activations | on a, on b and on the result | the same, except none with an MX operand or output |
-| where with a scalar | yes | `where(c, s, t)` and `where(c, t, s)` (WHERE_TST, WHERE_TTS) with a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, and no activation; no other where with a scalar |
+| where with a scalar | yes | `where(c, s, t)` and `where(c, t, s)` (WHERE_TST, WHERE_TTS): c, t and the output all bf16 or all fp32; or c and t each bf16 or one MX format, with t's format out, or an MX output beside a bf16 c and t; c and t in every broadcast and placement of a and b; no activation. Refused: a bf16 and fp32 mix, two MX formats, MX beside fp32, int32, the block floats and row-major |
 | Quantization | yes | no |
 | Placements | interleaved (L1, DRAM), 2D shards, and ND shards (moved, never borrowed) | interleaved (L1, DRAM) and 2D shards (L1, DRAM), in any mix; no ND shards (F18) |
 | Selection | always | on Quasar, unless `TTNN_QSR_NATIVE=0` |
@@ -896,7 +896,7 @@ contiguous range. The tile count per cluster is the same: the first (tiles mod 3
 | | Production | Native |
 |---|---|---|
 | Threads | one reader, one compute and one writer kernel | R reader threads, C compute threads (Neos) and W writer threads. The rule: C = 4; R = 4 where an input moves, else 1; W = min(4, 6 − R) where the output moves, else 1. The `TTNN_QSR_*` knobs override each value |
-| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST, the where branch 2 (§3.6); else 1 |
+| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST, the where branch 2 in a 16-bit DST and 1 in a 32-bit DST (§3.6); else 1 |
 | Output at those settings | exact | exact, at any batch (§4.3) |
 | An activation on a or b | one intermediate ring of one compute batch, which the compute kernel fills and empties | one intermediate ring of one compute batch per compute thread: each Neo fills and empties its own tile counter |
 
@@ -948,8 +948,8 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
 - **The DST mode sets the room.** A DST section is the half of the DST that one compute batch fills. It holds 8
   tiles in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile. The SFPU kernel takes two
   slots per tile: one for a and one for b. Its where branch takes three: the condition, the tensor value and the
-  filled scalar, so it runs at most 2 tiles in a 16-bit DST. So the DST mode and the kernel bound the compute
-  batch; the data formats do not.
+  filled scalar, so it runs at most 2 tiles in a 16-bit DST and 1 in a 32-bit DST. So the DST mode and the kernel
+  bound the compute batch; the data formats do not.
 - **The data formats set the precision.** The unpacker converts each operand from its data format, and the
   packer converts the result to the output's. The FPU reads its operands from SrcA and SrcB. These hold 19-bit
   (TF32) datums in either DST mode. So a 32-bit DST keeps 32 bits of the FPU result, but not of its operands. The
@@ -962,11 +962,16 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
 | fp32 | fp32 | fp32 | 32-bit | SFPU kernel, at most 2 tiles | SFPU kernel, at most 2 tiles |
 | MX, one format | the same | that MX format or bf16 | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
 | bf16 | bf16 | an MX format | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
+| where: c bf16 or MX | t bf16 or MX, in c's MX format if both are MX | t's format, or an MX format beside a bf16 c and t | 16-bit | — | the where branch of the SFPU kernel, at most 2 tiles |
+| where: c fp32 | t fp32 | fp32 | 32-bit | — | the where branch of the SFPU kernel, at most 1 tile |
 | bf16 | fp32, or the reverse | bf16 or fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
 | bf16 | bf16 | fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
 
-The first four rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32, and two
-MX conversions: a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out. The
+The first six rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32, and two
+MX conversions: a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out. where with a
+scalar takes the condition c as a and the tensor value t as b; its scalar reaches the DST as t's datum, unrounded
+beside an fp32 t and rounded to bf16 to nearest even beside a bf16 or MX t. A bf16 c beside an fp32 t, or the
+reverse, is refused (F17). The
 unpacker and the packer convert MX through Float16_b, so an MX program has the 16-bit DST of bf16. A native
 program has a 16-bit DST for bf16 and MX and a 32-bit DST for fp32, and runs the rule's batch for its DST mode and
 its ring stride. The

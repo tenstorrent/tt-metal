@@ -112,6 +112,10 @@ ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::S
 
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b);
 
+// A sharded tensor with a 2D shard_spec(). An ND-sharded tensor is sharded with no 2D shard_spec(), and the native
+// gate refuses it, so code that reads the 2D spec before the gate must skip such a tensor.
+bool has_2d_shard_spec(const ttnn::Tensor& tensor);
+
 // A TTNN_QSR_* tuning knob for ProgramFactoryQuasarNative: an override for experiments. Unset, the rule
 // decides its value (resolve_native_config).
 struct NativeKnob {

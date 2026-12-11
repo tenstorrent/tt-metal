@@ -25,6 +25,7 @@ configuration: the tests in this process from the invocation's knobs, the arms f
 wrong output is a strict expected failure, and it passes only on exactly the predicted wrong tiles.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -36,6 +37,8 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar import binary_ng_mx_test_utils as mx
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar import mx_reference_codec as ref
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
     _ULP,
     _add_goldens,
@@ -795,7 +798,10 @@ def _config_params(configs, cases):
 # its own shape, and the entry's shape is the output's; "modes" lists the [A_MODE, B_MODE, A_OUTER_BCAST, B_OUTER_BCAST]
 # that the op's compute kernel must be built with, all 0 for a dense program, read from the kernel's JIT defines.
 # "scalar" runs tensor-scalar: b is that Python float, which reaches the kernel in the operands' format. It takes no
-# "maximum" or "minimum": the op sends a scalar to those through the unary clamp, never to binary_ng. An entry's tensors
+# "maximum" or "minimum": the op sends a scalar to those through the unary clamp, never to binary_ng. "where" runs
+# ttnn.experimental.quasar.where with a as the condition c and b as the tensor value t: "tst" runs where(c, s, t) and
+# "tts" runs where(c, t, s), with the scalar s of "s" (2.5 when unset). c is 0 in about half of its elements. It takes no
+# "op", "act", "scalar" or "in_place", and it passes no dtype: the output takes t's. An entry's tensors
 # stay alive until the last later entry that repeats its spec has run, so the repeat lands at new addresses and must hit
 # the program cache; the other entries' tensors are freed, so that many cases fit in L1 one after another. With
 # ARM_EXPECT_NEOS or ARM_EXPECT_DMS (and the device profiler on), every cluster must show that many Neos running the
@@ -972,7 +978,11 @@ try:
         # a and b take the output's shape unless a broadcast option gives them their own. A scalar b has no tensor; the
         # host packs it to the operands' format, rounding to nearest even.
         scalar = opts.get("scalar")
-        ta = ttnn.from_torch(torch.randn(opts.get("a_shape", shape), dtype=torch.float32), memory_config=mem, **cfg)
+        where = opts.get("where")
+        a_src = torch.randn(opts.get("a_shape", shape), dtype=torch.float32)
+        if where:
+            a_src = torch.where(torch.rand(a_src.shape) > 0.5, a_src, torch.zeros(a_src.shape))
+        ta = ttnn.from_torch(a_src, memory_config=mem, **cfg)
         tb = None
         if scalar is None:
             tb = ttnn.from_torch(
@@ -984,7 +994,16 @@ try:
         op_fn, op_extra, results = (OPS_FP32 if fp32 else OPS)[opts.get("op", "add")]
         act_kwargs, model = (ACTS_FP32 if fp32 else ACTS)[opts.get("act")]
         a = ttnn.to_torch(ta).float()
-        goldens = [model(a, b, op) for op in results]
+        if where:
+            # where selects, so its golden is exact: s as DST holds it, unrounded beside an fp32 t, else rounded to bf16
+            # to nearest even.
+            s = opts.get("s", 2.5)
+            s_held = torch.tensor(s, dtype=torch.float32)
+            s_held = s_held if fp32 else s_held.to(torch.bfloat16).float()
+            golden = torch.where(a != 0, s_held, b) if where == "tst" else torch.where(a != 0, b, s_held)
+            goldens = [golden.to(torch.float32 if fp32 else torch.bfloat16)]
+        else:
+            goldens = [model(a, b, op) for op in results]
         cached = device.num_program_cache_entries()
         logged = len(kernels_logged())
         op_kwargs = {}
@@ -1001,7 +1020,10 @@ try:
                     torch.zeros(shape), memory_config=memory_config(*opts["output_tensor"]), **cfg)
             if out_mem is not None:
                 op_kwargs["memory_config"] = out_mem
-            out = op_fn(ta, tb if scalar is None else scalar, dtype=dtype, **op_extra, **act_kwargs, **op_kwargs)
+            if where:
+                out = ttnn.experimental.quasar.where(*((ta, s, tb) if where == "tst" else (ta, tb, s)), **op_kwargs)
+            else:
+                out = op_fn(ta, tb if scalar is None else scalar, dtype=dtype, **op_extra, **act_kwargs, **op_kwargs)
         if "resolved_out" in opts and out.memory_config() != memory_config(*opts["resolved_out"]):
             failures.append("{}: the output took {}".format(name, out.memory_config()))
         spec = json.dumps(entry[1:])
@@ -1024,7 +1046,7 @@ try:
         got = ttnn.to_torch(out)
         # Integer ULP distance per element, as production measures it: the sign of a zero does not count. A bf16
         # golden is the kernel's exact rounding; fp32 allows the op's measured bound.
-        bound = _ULP[ttnn.float32][opts.get("op", "add")] if fp32 else 0
+        bound = _ULP[ttnn.float32][opts.get("op", "add")] if fp32 and not where else 0
         differ = _matches_none(got, goldens, bound)
         if differ.any():
             # Pad a partial last tile row or column with matches, so that the mask holds whole tiles.
@@ -3189,7 +3211,8 @@ def test_native_rule_follows_a_set_compute_count():
 # output must be exact. The line has six parts: every operand over the NoC, the output borrowed beside an input
 # that moves, the inputs borrowed beside an output that moves, all of them borrowed, the SFPU kernel over the NoC,
 # and its where branch over the NoC. Each case checks all six. With no knob set, the rule runs the FPU kernel at 8,
-# the SFPU kernel at 4 and 2, and its where branch at 2 (3 DST slots per tile), at every ring stride.
+# the SFPU kernel at 4 and 2, and its where branch at 2 and 1 (3 DST slots per tile: 8 / 3 and 4 / 3), at every ring
+# stride. The SFPU part and the where part each name the 16-bit DST and the 32-bit DST.
 # C = 1 alone gives 1,1,1 by the rule. R = 2 beside C = 1 makes each compute thread own two tile counters of the
 # input rings, so the rule's compute batch drops to 1 where the inputs move.
 _NOC_SHAPE = "the operands move over the NoC"
@@ -3217,7 +3240,10 @@ _LOG_CASES = {
                 "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 16-bit DST",
                 "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 32-bit DST",
             ],
-            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE)"],
+            _WHERE_BRANCH_SHAPE: [
+                "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 16-bit DST",
+                "tiles_per_cycle=1 (TTNN_QSR_TILES_PER_CYCLE) in a 32-bit DST",
+            ],
         },
     ),
     "rule": (
@@ -3238,7 +3264,10 @@ _LOG_CASES = {
                 "entries_per_thread=8 (rule) dm_batch=4 (rule) tiles_per_cycle=4 (rule) in a 16-bit DST",
                 "entries_per_thread=4 (rule) dm_batch=2 (rule) tiles_per_cycle=2 (rule) in a 32-bit DST",
             ],
-            _WHERE_BRANCH_SHAPE: ["entries_per_thread=4 (rule) dm_batch=2 (rule) tiles_per_cycle=2 (rule)"],
+            _WHERE_BRANCH_SHAPE: [
+                "entries_per_thread=4 (rule) dm_batch=2 (rule) tiles_per_cycle=2 (rule) in a 16-bit DST",
+                "entries_per_thread=2 (rule) dm_batch=1 (rule) tiles_per_cycle=1 (rule) in a 32-bit DST",
+            ],
         },
     ),
     "C1": (
@@ -3249,7 +3278,10 @@ _LOG_CASES = {
             _INPUTS_SHAPE: ["R=1 W=1 (rule) tiles_per_cycle=8 (rule)"],
             _ALL_SHAPE: ["R=1 W=1 tiles_per_cycle=8 (rule)"],
             _SFPU_SHAPE: ["tiles_per_cycle=4 (rule) in a 16-bit DST", "tiles_per_cycle=2 (rule) in a 32-bit DST"],
-            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=2 (rule)"],
+            _WHERE_BRANCH_SHAPE: [
+                "tiles_per_cycle=2 (rule) in a 16-bit DST",
+                "tiles_per_cycle=1 (rule) in a 32-bit DST",
+            ],
         },
     ),
     "R2C1": (
@@ -3265,7 +3297,10 @@ _LOG_CASES = {
             _INPUTS_SHAPE: ["R=1 W=1 (rule) tiles_per_cycle=8 (rule)"],
             _ALL_SHAPE: ["R=1 W=1 tiles_per_cycle=8 (rule)"],
             _SFPU_SHAPE: ["tiles_per_cycle=1 (rule) in a 16-bit DST", "tiles_per_cycle=1 (rule) in a 32-bit DST"],
-            _WHERE_BRANCH_SHAPE: ["tiles_per_cycle=1 (rule)"],
+            _WHERE_BRANCH_SHAPE: [
+                "tiles_per_cycle=1 (rule) in a 16-bit DST",
+                "tiles_per_cycle=1 (rule) in a 32-bit DST",
+            ],
         },
     ),
 }
@@ -3776,6 +3811,93 @@ def test_native_refused_op_raises(device, expect_error, name):
         getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)
 
 
+# An operand that has only an ND shard spec, with no 2D shard_spec: c and t (or a and b) in an L1 ND spec of shard
+# [2, 32, 32] on 8 cores, which no 2D spec describes. The binary_ng invoke and get_worker_grid read shard_spec() of a
+# sharded operand, which is empty here, so the op must check it and let the gate refuse the op with the "not supported"
+# error. Without the check the op dereferences an empty optional: the result is undefined (std::bad_alloc, a garbage
+# shard shape, or a dead process). So each case runs in a child process, and the parent asserts one fixed message. The
+# child is a fixed script; ARM_ND_CASE names the op: where(c, s, t), where(c, t, s) or add(a, b).
+_ND_SHARD_ARM_SRC = """
+import os
+import torch, ttnn
+
+case = os.environ["ARM_ND_CASE"]
+device = ttnn.open_device(device_id=0)
+try:
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 1))})
+    spec = ttnn.NdShardSpec(ttnn.Shape([2, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR)
+    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+               memory_config=ttnn.MemoryConfig(ttnn.BufferType.L1, spec))
+    a = ttnn.from_torch(torch.rand((4, 64, 64)), **cfg)
+    b = ttnn.from_torch(torch.rand((4, 64, 64)), **cfg)
+    if case == "where-tst":
+        ttnn.experimental.quasar.where(a, 1.5, b)
+    elif case == "where-tts":
+        ttnn.experimental.quasar.where(a, b, 1.5)
+    else:
+        ttnn.experimental.quasar.add(a, b)
+finally:
+    ttnn.close_device(device)
+print("ND_CASE_RAN")
+"""
+# The parent's one message when the child did not raise the "not supported" error: it ran, crashed, timed out or
+# raised another error.
+_ND_SHARD_NOT_REFUSED = "the op did not refuse its ND-sharded operands with the not-supported error"
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("case", ["where-tst", "where-tts", "add"])
+def test_native_nd_sharded_operands_are_refused(case):
+    """where(c, s, t), where(c, t, s) and add(a, b) with both operands in an ND shard spec raise the "not supported"
+    error, and nothing else. The child must exit nonzero, print no "ND_CASE_RAN", and show the error."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TTNN_QSR_")}
+    env.update({"TTNN_QSR_NATIVE": "1", "ARM_ND_CASE": case})
+    try:
+        p = subprocess.run(
+            [sys.executable, "-c", _ND_SHARD_ARM_SRC], env=env, capture_output=True, text=True, timeout=240
+        )
+        rc, log = p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        rc, log = None, "the child ran for more than 240 s"
+    refused = rc not in (0, None) and "ND_CASE_RAN" not in log and re.search(_NOT_SUPPORTED, log) is not None
+    assert refused, f"{_ND_SHARD_NOT_REFUSED}: exit {rc}\n{log[-3000:]}"
+
+
+# A tensor-scalar op with an ND-sharded operand a and a sharded memory_config with no shard spec. The output spec then
+# takes a's 2D shard spec, so compute_output_specs must skip an a that has none. The child is a fixed script.
+_ND_SPECLESS_OUT_ARM_SRC = """
+import torch, ttnn
+
+device = ttnn.open_device(device_id=0)
+try:
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 1))})
+    spec = ttnn.NdShardSpec(ttnn.Shape([2, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR)
+    a = ttnn.from_torch(torch.rand((4, 64, 64)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=ttnn.MemoryConfig(ttnn.BufferType.L1, spec))
+    ttnn.experimental.quasar.add(a, 1.5, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG)
+finally:
+    ttnn.close_device(device)
+print("ND_CASE_RAN")
+"""
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_nd_sharded_operand_beside_a_specless_sharded_output_is_refused():
+    """add(a, 1.5) with a in an ND shard spec and a specless L1 height-sharded memory_config raises the "not supported"
+    error, and nothing else. The child must exit nonzero, print no "ND_CASE_RAN", and show the error."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TTNN_QSR_")}
+    env["TTNN_QSR_NATIVE"] = "1"
+    try:
+        p = subprocess.run(
+            [sys.executable, "-c", _ND_SPECLESS_OUT_ARM_SRC], env=env, capture_output=True, text=True, timeout=240
+        )
+        rc, log = p.returncode, p.stdout + p.stderr
+    except subprocess.TimeoutExpired:
+        rc, log = None, "the child ran for more than 240 s"
+    refused = rc not in (0, None) and "ND_CASE_RAN" not in log and re.search(_NOT_SUPPORTED, log) is not None
+    assert refused, f"{_ND_SHARD_NOT_REFUSED}: exit {rc}\n{log[-3000:]}"
+
+
 # --- bf16 and fp32 output formats -------------------------------------------------------------------------------------
 #
 # The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
@@ -4021,13 +4143,25 @@ def test_native_output_formats_special_values(device, direction):
 #
 # ttnn.experimental.quasar.where runs where(c, s, t) (WHERE_TST) and where(c, t, s) (WHERE_TTS), two tensors (the
 # condition c and the value t) and one scalar s, on the native factory: the SFPU kernel copies c and t into DST, fills s
-# into a third DST slot, and selects. The native gate admits where with a bf16 c, t and output of one shape, each
-# interleaved in L1 or DRAM. The host rounds s to bf16, to nearest even, as torch does. where selects a value and
-# computes none, so the model is torch.where on the device operands, exact. The form of three tensors (TTT) and the form
-# of one tensor and two scalars (TSS) run the mainline ttnn.where; the OFT test_where runs them through this entry.
+# into a third DST slot, and selects. The native gate admits where with c, t and the output all bf16, all fp32, or in
+# the MX classes (an MX c or t beside the same MX format or bf16, and an MX output from an MX t or a preallocated MX
+# output beside a bf16 t); c and t with the outer-dim broadcast and the ROW, COL, SCALAR and VALUE broadcasts of c or of
+# t and the two mixes; each operand interleaved, an L1 shard (borrowed, with the tail rings) or a DRAM shard. It refuses
+# a bf16 and fp32 mix, two MX formats, MX beside fp32, int32, bfloat8_b and row-major. s reaches DST as the datum of t:
+# unrounded beside an fp32 t, rounded to bf16 to nearest even beside a bf16 or MX t (torch's result for a Python
+# scalar). where selects a value and computes none, so the model is torch.where on the device operands, exact. The form
+# of three tensors (TTT) and the form of one tensor and two scalars (TSS) run the mainline ttnn.where; the OFT
+# test_where runs them through this entry.
+#
+# Each test compares outside the assert: _where_expect compares the count and a sha256 of the differing indices with
+# the prediction and calls pytest.fail with a short message, so a large mismatch fails in seconds. A case that the
+# known defect D1 makes wrong is a strict expected failure that predicts the count and the sha256 of its differing
+# indices (_WHERE_D1, _WHERE_BCAST_SPECIAL, _WHERE_MX_SPECIAL).
+
+_WHERE_DTYPES = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32}
 
 # 1312 tiles: 41 per cluster on the NoC path, so the four compute threads take 11, 10, 10 and 10 tiles, in batches of 2
-# and a last batch of 1.
+# (bf16) and 1 (fp32), and in bf16 a last batch of 1.
 _WHERE_SHAPE = (32 * 32, 41 * 32)
 # placement -> (the memory config of c, of t, and the memory_config argument; None passes none)
 _WHERE_PLACEMENTS = {
@@ -4036,178 +4170,300 @@ _WHERE_PLACEMENTS = {
     # With no memory_config the output takes t's memory config, as the mainline ttnn.where does.
     "mixed": (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, None),
 }
-# The bf16 bit patterns of the special-value case: +0, -0, +inf, -inf, NaN, 1.5, -2, the largest finite value, the
-# smallest subnormals of both signs, the largest subnormal, the smallest normal and 1.0. c takes them in order, and t
-# takes them one element later, so each value is a condition, a selected value and a value not selected.
-_WHERE_SPECIAL_BITS = [
-    0x0000,
-    0x8000,
-    0x7F80,
-    0xFF80,
-    0x7FC0,
-    0x3FC0,
-    0xC000,
-    0x7F7F,
-    0x0001,
-    0x8001,
-    0x007F,
-    0x0080,
-    0x3F80,
-]
-# The scalar of the random and special cases: bf16 holds 2.5 exactly, and -inf is itself special.
-_WHERE_SCALAR = {"random": 2.5, "special": -math.inf}
-# The scalars that the host's rounding to bf16 changes. 1/3 rounds up to 0x3EAB. 1 + 2^-8 is a tie that rounds down
-# to the even 1.0, and 1 + 3 * 2^-8 a tie that rounds up to the even 1 + 2^-6. Truncation gives 0x3EAA, 1.0 and
-# 1 + 2^-7, and rounding a tie away from zero gives 1 + 2^-7 for the first tie.
-_WHERE_ROUNDED_SCALARS = (1 / 3, 1 + 2**-8, 1 + 3 * 2**-8)
-# (form, placement, kind). Every placement runs random operands. The special values and the rounded scalars run in
-# DRAM: the placement changes only where the operands sit, not the copy, the fill, the select or the pack.
+# The bit patterns of the special-value case, per dtype. bf16: +0, -0, +inf, -inf, NaN, 1.5, -2, the largest finite
+# value, the smallest subnormals of both signs, the largest subnormal, the smallest normal and 1.0. fp32: +0, -0, +inf,
+# -inf, NaN, 1.5, -2, the largest finite value, the smallest subnormals of both signs, the largest subnormal, a
+# subnormal that bf16 holds and its negative, the smallest normal, 1.0, 1/3 (low mantissa bits), 1 + 2^-23 (the last
+# mantissa bit) and 1 + 2^-8 (a bf16 tie). c takes them in order, and t takes them one element later, so each value is a
+# condition, a selected value and a value not selected.
+_WHERE_SPECIAL_BITS = {
+    "bf16": [0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FC0, 0x3FC0, 0xC000, 0x7F7F, 0x0001, 0x8001, 0x007F, 0x0080, 0x3F80],
+    "fp32": [
+        0x00000000,
+        0x80000000,
+        0x7F800000,
+        0xFF800000,
+        0x7FC00000,
+        0x3FC00000,
+        0xC0000000,
+        0x7F7FFFFF,
+        0x00000001,
+        0x80000001,
+        0x007FFFFF,
+        0x00400000,
+        0x80400000,
+        0x00800000,
+        0x3F800000,
+        0x3EAAAAAB,
+        0x3F800001,
+        0x3F808000,
+    ],
+}
+# The scalars of each kind. random: 2.5, which bf16 holds. rounding, bf16: 1/3 rounds up to 0x3EAB; 1 + 2^-8 is a tie
+# that rounds down to the even 1.0, and 1 + 3 * 2^-8 a tie that rounds up to the even 1 + 2^-6 (truncation gives
+# 0x3EAA, 1.0 and 1 + 2^-7). rounding, fp32: 1/3 (0x3EAAAAAB), 1 + 2^-20 (0x3F800008) and 1 + 2^-8 (0x3F808000) must
+# reach DST unrounded; a bf16 rounding gives 0x3EAB0000, 1.0 and 1.0.
+_WHERE_SCALARS = {
+    ("bf16", "random"): (2.5,),
+    ("fp32", "random"): (2.5,),
+    ("bf16", "rounding"): (1 / 3, 1 + 2**-8, 1 + 3 * 2**-8),
+    ("fp32", "rounding"): (1 / 3, 1 + 2**-20, 1 + 2**-8),
+}
+# The known defect D1, by the model of _where_d1_wrong. Quasar's where reads a condition by its bits: in bf16 as true
+# where its sign bit is set or its exponent is not 0, so -0 and a negative subnormal read as true and a positive
+# subnormal as false; in fp32 as true where any bit is set, so -0 reads as true. torch reads -0 as false and every
+# subnormal as true. A subnormal value or scalar that the where selects comes out as the zero of its sign, which torch
+# keeps. Measured on ttsim v1.17.0: the bf16 model on the native where (goal 1); the fp32 condition, value and scalar on
+# the where_tss kernel and the native SFPU kernel (the memo's probes P1, P2 and P5); every broadcast path reads and
+# keeps the bits as the copy does (probes B1 and B2, debug/where-goal2/probes). The special case runs s = -inf, and in
+# fp32 also the smallest subnormals +-2^-149, which flush.
+# (dtype, form) -> ((s, (count, the first 16 hex digits of the sha256 of the differing indices)), ...). The bf16
+# entries are measured; the fp32 entries come from the model.
+_WHERE_D1 = {
+    ("bf16", "tst"): ((-math.inf, (945, "b0bdd0a7492de0e0")),),
+    ("bf16", "tts"): ((-math.inf, (1575, "4d1b2375d1e185f6")),),
+    ("fp32", "tst"): (
+        (-math.inf, (236, "e3d0cf88b6e93237")),
+        (2.0**-149, (3648, "114358e0d8d44ab4")),
+        (-(2.0**-149), (3648, "114358e0d8d44ab4")),
+    ),
+    ("fp32", "tts"): (
+        (-math.inf, (1357, "2d8b94c9a8676abe")),
+        (2.0**-149, (1585, "c95bc5b5484e5fc0")),
+        (-(2.0**-149), (1585, "c95bc5b5484e5fc0")),
+    ),
+}
+# (dtype, form, placement, kind). Every placement runs random operands. The special values and the rounded scalars run
+# in DRAM: the placement changes only where the operands sit, not the copy, the fill, the select or the pack.
 _WHERE_CASES = [
-    ("tst", "l1", "random"),
-    ("tst", "dram", "random"),
-    ("tst", "mixed", "random"),
-    ("tts", "l1", "random"),
-    ("tts", "dram", "random"),
-    ("tts", "mixed", "random"),
-    ("tst", "dram", "special"),
-    ("tts", "dram", "special"),
-    ("tst", "dram", "rounding"),
-    ("tts", "dram", "rounding"),
+    (dtype, form, placement, "random")
+    for dtype in _WHERE_DTYPES
+    for form in ("tst", "tts")
+    for placement in _WHERE_PLACEMENTS
+] + [
+    (dtype, form, "dram", kind)
+    for dtype in _WHERE_DTYPES
+    for kind in ("special", "rounding")
+    for form in ("tst", "tts")
 ]
-# Measured on ttsim v1.17.0 with the mainline where(c, t, f), which runs the same where LLK: Quasar's where reads a
-# condition as true where its sign bit is set or its exponent is not 0, so -0 and a negative subnormal select the true
-# value and a positive subnormal the false value, where torch reads -0 as false and every subnormal as true; and the
-# copy into DST flushes a subnormal value to the zero of its sign, which torch keeps. The special case differs from
-# torch on exactly the elements that this model predicts (_where_special_wrong).
 _WHERE_SPECIAL_XFAIL = pytest.mark.xfail(
     raises=_WrongOutput,
     strict=True,
-    reason="Quasar where reads -0 and a negative subnormal condition as true and a positive subnormal one as false, "
-    "and flushes subnormal values",
+    reason="D1, tt-metal#56522: Quasar where reads a -0 condition (in bf16 also a negative subnormal one) as true and a "
+    "positive bf16 subnormal one as false, and flushes a selected subnormal value or scalar",
 )
 
 
-def _where_operands(kind, seed=0):
-    """c and t as float32 tensors that bf16 holds exactly. The random c is 0 in about half of its elements and a random
-    normal value of either sign elsewhere."""
+def _where_digest(indices):
+    """(count, the first 16 hex digits of the sha256) of flat indices, sorted, as little-endian int64 bytes."""
+    ordered = torch.as_tensor(indices, dtype=torch.int64).flatten().sort().values.contiguous()
+    return int(ordered.numel()), hashlib.sha256(ordered.numpy().astype("<i8").tobytes()).hexdigest()[:16]
+
+
+_WHERE_EXACT = _where_digest([])
+
+
+def _where_wrong(got, golden):
+    """The flat indices where got differs from golden at 0 ULP: NaN matches NaN, and zero signs are ignored."""
+    return torch.nonzero(_matches_none(got, [golden.to(got.dtype)]).flatten()).flatten()
+
+
+def _where_expect(wrong, predicted, what, model=None):
+    """The count of `wrong`, the differing flat indices, when their (count, digest) is the prediction; else the test
+    fails with a short message: the count, the digest, the first indices, and against the D1 `model` (indices) the first
+    unexpected and the first missing ones. The compare runs outside the assert, so a large mismatch fails in seconds."""
+    wrong = torch.as_tensor(wrong, dtype=torch.int64).flatten()
+    found = _where_digest(wrong)
+    if found == tuple(predicted):
+        return found[0]
+    message = (
+        f"{what}: {found[0]} elements differ (sha256 {found[1]}), the prediction is {predicted[0]} (sha256 "
+        f"{predicted[1]}); the first: {wrong[:8].tolist()}"
+    )
+    if model is not None:
+        model = torch.as_tensor(model, dtype=torch.int64).flatten()
+        unexpected = wrong[~torch.isin(wrong, model)][:8].tolist()
+        missing = model[~torch.isin(model, wrong)][:8].tolist()
+        message += f"; against the D1 model, unexpected {unexpected} and missing {missing}"
+    pytest.fail(message, pytrace=False)
+
+
+def _where_scalar(s, dtype):
+    """s as DST holds it, as float32: the C++ float of s, unrounded beside an fp32 t, else rounded to bf16 to nearest
+    even. An int converts to float to nearest even first, as torch does."""
+    held = torch.tensor(s, dtype=torch.float32)
+    return held if dtype == "fp32" else held.to(torch.bfloat16).float()
+
+
+def _where_golden(c, t, s, form):
+    """torch.where(c != 0, s, t) for where(c, s, t), and torch.where(c != 0, t, s) for where(c, t, s), in float32."""
+    c, t = c.float(), t.float()
+    return torch.where(c != 0, s, t) if form == "tst" else torch.where(c != 0, t, s)
+
+
+def _where_d1_wrong(c, t, s, form):
+    """The sorted flat indices where Quasar's where differs from torch's on these operands, by the D1 model above. c and
+    t hold the operands as the device holds them (bf16 or fp32, broadcast to the output's shape), and s is the scalar as
+    DST holds it. NaN matches NaN, and zero signs are ignored, as in _where_wrong."""
+    if c.dtype == torch.bfloat16:
+        view, mask, sign, exp = torch.int16, 0xFFFF, 0x8000, 0x7F80
+    else:
+        view, mask, sign, exp = torch.int32, 0xFFFFFFFF, 0x80000000, 0x7F800000
+    c, t = torch.broadcast_tensors(c, t)
+
+    def raw(x):
+        return x.to(c.dtype).contiguous().view(view).to(torch.int64) & mask
+
+    c_bits, t_bits = raw(c), raw(t)
+    s_bits = torch.full_like(c_bits, int(raw(torch.as_tensor(s).reshape(1))[0]))
+    magnitude = mask ^ sign
+    torch_true = (c_bits & magnitude) != 0
+    quasar_true = (((c_bits & sign) != 0) | ((c_bits & exp) != 0)) if view == torch.int16 else c_bits != 0
+    flushed = lambda b: torch.where((b & exp) == 0, b & sign, b)
+    true_value, false_value = (s_bits, t_bits) if form == "tst" else (t_bits, s_bits)
+    want = torch.where(torch_true, true_value, false_value)
+    got = torch.where(quasar_true, flushed(true_value), flushed(false_value))
+    nan = lambda b: ((b & exp) == exp) & ((b & magnitude & ~exp) != 0)
+    zero = lambda b: (b & magnitude) == 0
+    same = (want == got) | (nan(want) & nan(got)) | (zero(want) & zero(got))
+    return torch.nonzero(~same.flatten()).flatten()
+
+
+def _where_bits(bits, shape, dtype):
+    """A float32 tensor of `shape` whose elements take the `dtype` bit patterns `bits` in order, cyclically."""
+    n = math.prod(shape)
+    width = 16 if dtype == "bf16" else 32
+    signed = [v - (1 << width) if v >= 1 << (width - 1) else v for v in (bits[i % len(bits)] for i in range(n))]
+    if dtype == "bf16":
+        return torch.tensor(signed, dtype=torch.int16).view(torch.bfloat16).float().reshape(shape)
+    return torch.tensor(signed, dtype=torch.int32).view(torch.float32).reshape(shape)
+
+
+def _where_operands(kind, seed=0, dtype="bf16"):
+    """c and t as float32 tensors that the dtype holds exactly. The random c is 0 in about half of its elements and a
+    random normal value of either sign elsewhere; in fp32 every random value uses the low mantissa bits."""
     if kind == "special":
-        n = 64 * 64
-        bits = torch.tensor([_WHERE_SPECIAL_BITS[i % len(_WHERE_SPECIAL_BITS)] for i in range(n)], dtype=torch.int32)
-        c = bits.to(torch.int16).view(torch.bfloat16).float().reshape(64, 64)
+        c = _where_bits(_WHERE_SPECIAL_BITS[dtype], (64, 64), dtype)
         return c, torch.roll(c, 1, dims=-1)
     shape = _WHERE_SHAPE if kind == "random" else (64, 64)
     g = torch.Generator().manual_seed(seed)
     c = torch.where(torch.rand(shape, generator=g) > 0.5, torch.randn(shape, generator=g), torch.zeros(shape))
     t = torch.randn(shape, generator=g)
+    if dtype == "fp32":
+        return c, t
     return c.to(torch.bfloat16).float(), t.to(torch.bfloat16).float()
-
-
-def _where_special_wrong(form, s):
-    """The flat indices of the special case where Quasar's where differs from torch's, by the model above."""
-    c_bits = _where_operands("special")[0].to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
-    t_bits = torch.roll(c_bits, 1, dims=-1)
-    s_bits = int(torch.tensor(s, dtype=torch.float32).to(torch.bfloat16).view(torch.int16)) & 0xFFFF
-    torch_true = (c_bits & 0x7FFF) != 0
-    quasar_true = ((c_bits & 0x8000) != 0) | ((c_bits & 0x7F80) != 0)
-    t_flushed = torch.where((t_bits & 0x7F80) == 0, t_bits & 0x8000, t_bits)
-    if form == "tst":
-        want = torch.where(torch_true, s_bits, t_bits)
-        got = torch.where(quasar_true, s_bits, t_flushed)
-    else:
-        want = torch.where(torch_true, t_bits, s_bits)
-        got = torch.where(quasar_true, t_flushed, s_bits)
-    nan = lambda b: ((b & 0x7F80) == 0x7F80) & ((b & 0x007F) != 0)
-    zero = lambda b: (b & 0x7FFF) == 0
-    same = (want == got) | (nan(want) & nan(got)) | (zero(want) & zero(got))
-    return torch.nonzero(~same.flatten()).flatten().tolist()
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize(
-    "form, placement, kind",
-    [pytest.param(*case, marks=_WHERE_SPECIAL_XFAIL if case[2] == "special" else ()) for case in _WHERE_CASES],
+    "dtype, form, placement, kind",
+    [pytest.param(*case, marks=_WHERE_SPECIAL_XFAIL if case[3] == "special" else ()) for case in _WHERE_CASES],
     ids=["-".join(case) for case in _WHERE_CASES],
 )
-def test_native_where_with_a_scalar_is_exact(device, form, placement, kind):
+def test_native_where_with_a_scalar_is_exact(device, dtype, form, placement, kind):
     """where with two tensors and one scalar runs native, and equals torch.where on the device operands, with the scalar
-    rounded to bf16 to nearest even, exactly. NaN matches NaN, and zero signs are ignored. The output takes the
-    memory_config argument, else t's memory config. The rounding case runs its three scalars one after another. The
-    special case differs on exactly the predicted elements (_where_special_wrong)."""
+    as DST holds it (_where_scalar), exactly. NaN matches NaN, and zero signs are ignored. The output takes the
+    memory_config argument, else t's memory config. The rounding and special cases run their scalars one after another.
+    The special case differs on exactly the predicted elements (_WHERE_D1)."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     c_mem, t_mem, out_mem = _WHERE_PLACEMENTS[placement]
-    c, t = _where_operands(kind)
-    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    c, t = _where_operands(kind, dtype=dtype)
+    cfg = dict(dtype=_WHERE_DTYPES[dtype], layout=ttnn.TILE_LAYOUT, device=device)
     tc = ttnn.from_torch(c, memory_config=c_mem, **cfg)
     tt_ = ttnn.from_torch(t, memory_config=t_mem, **cfg)
-    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    c_held, t_held = ttnn.to_torch(tc), ttnn.to_torch(tt_)
     kwargs = {} if out_mem is None else {"memory_config": out_mem}
-    scalars = _WHERE_ROUNDED_SCALARS if kind == "rounding" else (_WHERE_SCALAR[kind],)
-    for s in scalars:
-        args = (tc, s, tt_) if form == "tst" else (tc, tt_, s)
-        out = ttnn.experimental.quasar.where(*args, **kwargs)
+    runs = _WHERE_D1[(dtype, form)] if kind == "special" else [(s, _WHERE_EXACT) for s in _WHERE_SCALARS[(dtype, kind)]]
+    differ = 0
+    for s, predicted in runs:
+        out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)), **kwargs)
         assert out.memory_config() == (out_mem or t_mem), f"the output took {out.memory_config()}"
-        got = ttnn.to_torch(out)
-        s_held = torch.tensor(s, dtype=torch.float32).to(torch.bfloat16).float()
-        golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
-        wrong = torch.nonzero(_matches_none(got, [golden.to(got.dtype)]).flatten()).flatten().tolist()
-        predicted = _where_special_wrong(form, s) if kind == "special" else []
-        assert wrong == predicted, f"scalar {s}: {len(wrong)} elements differ, the prediction is {len(predicted)}"
-    if wrong:
-        raise _WrongOutput(f"{len(wrong)} elements differ, as predicted")
+        s_held = _where_scalar(s, dtype)
+        model = _where_d1_wrong(c_held, t_held, s_held, form) if kind == "special" else None
+        wrong = _where_wrong(ttnn.to_torch(out), _where_golden(c_held, t_held, s_held, form))
+        differ += _where_expect(wrong, predicted, f"scalar {s}", model)
+    if differ:
+        raise _WrongOutput(f"{differ} elements differ, as predicted")
 
 
-# name -> (the dtype of c, the dtype of t, c's shape, t's shape, the memory config of all three: "dram" or
-# "height_sharded"). Each is a class of where with a scalar that the native gate refuses.
+# name -> (the dtype of c, the dtype of t, c's shape, t's shape, the placement, the dtype of a preallocated output or
+# None). Each is a class of where with a scalar that the native gate refuses, in both forms. The placement is "dram"
+# (c and t DRAM interleaved), "row_major" (c and t DRAM interleaved in row-major layout) or "nd_sharded" (c DRAM
+# interleaved, t in an L1 ND shard spec that no 2D spec describes, and a DRAM output config, so that only the gate reads
+# t's spec). Beside an MX t the output is t's MX format: a preallocated output in bf16, in fp32 or in another MX
+# format is refused. MX beside int32 raises the validation's own error (_WHERE_REFUSED_ERRORS).
 _WHERE_REFUSED_CASES = {
-    "float32": ("float32", "float32", (64, 64), (64, 64), "dram"),
-    "bfloat8_b": ("bfloat8_b", "bfloat8_b", (64, 64), (64, 64), "dram"),
-    "c-float32-t-bfloat16": ("float32", "bfloat16", (64, 64), (64, 64), "dram"),
-    "t-row": ("bfloat16", "bfloat16", (64, 64), (1, 64), "dram"),
-    "c-row": ("bfloat16", "bfloat16", (1, 64), (64, 64), "dram"),
-    "outer-dim": ("bfloat16", "bfloat16", (2, 64, 64), (1, 64, 64), "dram"),
-    "height-sharded": ("bfloat16", "bfloat16", (64, 64), (64, 64), "height_sharded"),
+    "bfloat8_b": ("bfloat8_b", "bfloat8_b", (64, 64), (64, 64), "dram", None),
+    "c-float32-t-bfloat16": ("float32", "bfloat16", (64, 64), (64, 64), "dram", None),
+    "c-bfloat16-t-float32": ("bfloat16", "float32", (64, 64), (64, 64), "dram", None),
+    "float32-out-beside-bfloat16": ("bfloat16", "bfloat16", (64, 64), (64, 64), "dram", "float32"),
+    "bfloat16-out-beside-float32": ("float32", "float32", (64, 64), (64, 64), "dram", "bfloat16"),
+    "int32": ("int32", "int32", (64, 64), (64, 64), "dram", None),
+    "row-major": ("bfloat16", "bfloat16", (64, 64), (64, 64), "row_major", None),
+    "nd-sharded": ("bfloat16", "bfloat16", (4, 64, 64), (4, 64, 64), "nd_sharded", None),
+    "two-mx-formats": ("mxint8", "mxfp4", (64, 64), (64, 64), "dram", None),
+    "c-mxint8-t-float32": ("mxint8", "float32", (64, 64), (64, 64), "dram", None),
+    "c-float32-t-mxint8": ("float32", "mxint8", (64, 64), (64, 64), "dram", None),
+    "mxint8-out-beside-float32": ("float32", "float32", (64, 64), (64, 64), "dram", "mxint8"),
+    "bfloat16-out-beside-mxint8": ("mxint8", "mxint8", (64, 64), (64, 64), "dram", "bfloat16"),
+    "float32-out-beside-mxint8": ("mxint8", "mxint8", (64, 64), (64, 64), "dram", "float32"),
+    "mxfp4-out-beside-mxint8": ("mxint8", "mxint8", (64, 64), (64, 64), "dram", "mxfp4"),
+    "c-mxint8-t-int32": ("mxint8", "int32", (64, 64), (64, 64), "dram", None),
 }
+# name -> the error of a class that the validation refuses before the gate; every other class raises _NOT_SUPPORTED.
+_WHERE_REFUSED_ERRORS = {"c-mxint8-t-int32": "MX/integer conversions are not supported yet"}
 
 
-def _where_refused_memory_config(placement):
-    if placement == "dram":
-        return ttnn.DRAM_MEMORY_CONFIG
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (1, 0))})
-    return ttnn.create_sharded_memory_config(
-        (32, 64), core_grid=grid, strategy=ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
-    )
+def _where_refused_tensor(device, dtype, shape, placement):
+    """A tensor of a refused class: int32 holds 0, 1 and 2; every other dtype random values in [0, 1)."""
+    x = torch.randint(0, 3, shape, dtype=torch.int32) if dtype == "int32" else torch.rand(shape)
+    layout = ttnn.ROW_MAJOR_LAYOUT if placement == "row_major" else ttnn.TILE_LAYOUT
+    if placement == "nd_sharded":
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 1))})
+        spec = ttnn.NdShardSpec(ttnn.Shape([2, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR)
+        mem = ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
+    else:
+        mem = ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.from_torch(x, dtype=getattr(ttnn, dtype), layout=layout, device=device, memory_config=mem)
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("form", ["tst", "tts"])
 @pytest.mark.parametrize("name", list(_WHERE_REFUSED_CASES))
 def test_native_where_refused_raises(device, expect_error, name, form):
-    """where with a scalar outside the gate's slice raises the "not supported" error."""
-    c_dtype, t_dtype, c_shape, t_shape, placement = _WHERE_REFUSED_CASES[name]
-    mem = _where_refused_memory_config(placement)
-    tc = ttnn.from_torch(
-        torch.rand(c_shape), dtype=getattr(ttnn, c_dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
-    )
-    tt_ = ttnn.from_torch(
-        torch.rand(t_shape), dtype=getattr(ttnn, t_dtype), layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
-    )
+    """where with a scalar outside the gate's slice raises the "not supported" error (MX beside int32: the validation's
+    own error)."""
+    c_dtype, t_dtype, c_shape, t_shape, placement, out_dtype = _WHERE_REFUSED_CASES[name]
+    tc = _where_refused_tensor(device, c_dtype, c_shape, "dram" if placement == "nd_sharded" else placement)
+    tt_ = _where_refused_tensor(device, t_dtype, t_shape, placement)
+    kwargs = {"memory_config": ttnn.DRAM_MEMORY_CONFIG} if placement == "nd_sharded" else {}
+    if out_dtype is not None:
+        kwargs["output_tensor"] = ttnn.from_torch(
+            torch.zeros(t_shape),
+            dtype=getattr(ttnn, out_dtype),
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
     args = (tc, 1.5, tt_) if form == "tst" else (tc, tt_, 1.5)
-    with expect_error(RuntimeError, _NOT_SUPPORTED):
-        ttnn.experimental.quasar.where(*args)
+    with expect_error(RuntimeError, _WHERE_REFUSED_ERRORS.get(name, _NOT_SUPPORTED)):
+        ttnn.experimental.quasar.where(*args, **kwargs)
 
 
-# The compute batch of where: each tile takes three DST slots, so a 16-bit DST section of 8 slots holds 2 tiles. A set
-# batch of 4, which the other SFPU ops run, is refused with its message; a set batch of 2 runs on _WHERE_SHAPE, where
-# each compute thread runs batches of 2, and is exact. The child is a fixed script, as _ARM_SRC: native_tuning() reads
-# the knobs once per process.
+# The compute batch of where: each tile takes three DST slots, so a 16-bit DST section of 8 slots holds 2 tiles, and a
+# 32-bit section of 4 slots holds 1. A set batch above that is refused with its message; a set batch of that size runs
+# on _WHERE_SHAPE, where each compute thread runs full batches, and is exact. The child is a fixed script, as
+# _ARM_SRC: native_tuning() reads the knobs once per process. ARM_WHERE_DTYPE names the dtype of c, t and the output.
 _WHERE_ARM_SRC = """
+import os
 import torch, ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import _matches_none
 
+dtype = getattr(ttnn, os.environ.get("ARM_WHERE_DTYPE", "bfloat16"))
 device = ttnn.open_device(device_id=0)
 try:
-    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cfg = dict(dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     g = torch.Generator().manual_seed(0)
     c = (torch.rand((32 * 32, 41 * 32), generator=g) > 0.5).float()
     t = torch.randn((32 * 32, 41 * 32), generator=g)
@@ -4220,23 +4476,33 @@ finally:
     ttnn.close_device(device)
 print("RAN, {} elements differ".format(differ))
 """
+# (id, TTNN_QSR_TILES_PER_CYCLE, the dtype, the refusal message or None)
 _WHERE_BATCH_ARMS = [
     (
         "batch-4",
         "4",
+        "bfloat16",
         "tiles_per_cycle=4 (TTNN_QSR_TILES_PER_CYCLE) exceeds 2, the most the SFPU where kernel runs in a ",
     ),
-    ("batch-2", "2", None),
+    ("batch-2", "2", "bfloat16", None),
+    (
+        "fp32-batch-2",
+        "2",
+        "float32",
+        "tiles_per_cycle=2 (TTNN_QSR_TILES_PER_CYCLE) exceeds 1, the most the SFPU where kernel runs in a 32-bit DST",
+    ),
+    ("fp32-batch-1", "1", "float32", None),
 ]
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("arm", _WHERE_BATCH_ARMS, ids=[a[0] for a in _WHERE_BATCH_ARMS])
 def test_native_where_batch_fits_the_dst(arm):
-    """A where batch above 2 tiles in a 16-bit DST is refused with its message; a batch of 2 runs and is exact."""
-    _, batch, message = arm
+    """A where batch above the tiles that a DST section holds (2 in a 16-bit DST, 1 in a 32-bit DST) is refused with its
+    message; a batch of that size runs and is exact."""
+    _, batch, dtype, message = arm
     env = {k: v for k, v in os.environ.items() if not k.startswith("TTNN_QSR_")}
-    env.update({"TTNN_QSR_NATIVE": "1", "TTNN_QSR_TILES_PER_CYCLE": batch})
+    env.update({"TTNN_QSR_NATIVE": "1", "TTNN_QSR_TILES_PER_CYCLE": batch, "ARM_WHERE_DTYPE": dtype})
     p = subprocess.run([sys.executable, "-c", _WHERE_ARM_SRC], env=env, capture_output=True, text=True, timeout=300)
     if message is None:
         assert p.returncode == 0 and "RAN, 0 elements differ" in p.stdout, f"{p.stdout}\n{p.stderr[-2000:]}"
@@ -4247,54 +4513,70 @@ def test_native_where_batch_fits_the_dst(arm):
 
 # The program cache of where. The scalar is in the program hash and is a runtime arg of the compute kernel, and a cache
 # hit sets only the tensor bindings again. So a new scalar must build a new program, and the same scalar again, beside
-# new tensors, must reuse its program and stay exact.
+# new tensors, must reuse its program and stay exact. The cache key compares the scalar's bytes, so -0.0 and +0.0 build
+# two programs; the output compare ignores zero signs, as everywhere. In fp32 two scalars that bf16 rounds to one value
+# build two programs, and each output keeps its own scalar.
+# leg -> (dtype, ((s, the seed of the operands, the programs that the call must build), ...))
+_WHERE_CACHE_LEGS = {
+    "bf16-scalars": ("bf16", ((2.5, 0, 1), (-1.5, 0, 1), (2.5, 1, 0))),
+    "bf16-signed-zeros": ("bf16", ((-0.0, 0, 1), (0.0, 0, 1), (-0.0, 1, 0))),
+    "fp32-below-bf16": ("fp32", ((1 / 3, 0, 1), (1 / 3 + 2**-24, 0, 1), (1 / 3, 1, 0))),
+}
+
+
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
-def test_native_where_program_cache_keys_on_the_scalar(device):
-    """where(c, s, t) with s = 2.5, then -1.5 on the same tensors, then 2.5 on new tensors: the first two build a
-    program each, the third reuses the first one's program, and each output equals torch.where on its device
-    operands."""
+@pytest.mark.parametrize("legs", list(_WHERE_CACHE_LEGS))
+def test_native_where_program_cache_keys_on_the_scalar(device, legs):
+    """where(c, s, t) with the three scalars of a leg, the third on new tensors: each call builds the programs that the
+    leg names, and each output equals torch.where on its device operands."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
-    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    first, second = _where_operands("rounding", seed=0), _where_operands("rounding", seed=1)
-    # Every leg's tensors stay alive to the end, so the third leg's new tensors cannot take the first leg's addresses.
+    dtype, calls = _WHERE_CACHE_LEGS[legs]
+    cfg = dict(
+        dtype=_WHERE_DTYPES[dtype], layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    # Every call's tensors stay alive to the end, so the third call's new tensors cannot take the first call's addresses.
     alive = []
-    for s, (c, t), new_programs in ((2.5, first, 1), (-1.5, first, 1), (2.5, second, 0)):
+    for s, seed, new_programs in calls:
+        c, t = _where_operands("rounding", seed=seed, dtype=dtype)
         tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
-        c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+        c_held, t_held = ttnn.to_torch(tc), ttnn.to_torch(tt_)
         entries = device.num_program_cache_entries()
         out = ttnn.experimental.quasar.where(tc, s, tt_)
         alive += [tc, tt_, out]
         built = device.num_program_cache_entries() - entries
         assert built == new_programs, f"scalar {s}: built {built} programs, expected {new_programs}"
-        got = ttnn.to_torch(out)
-        golden = torch.where(c_held != 0, torch.tensor(s), t_held).to(got.dtype)
-        differ = int(_matches_none(got, [golden]).sum())
-        assert differ == 0, f"scalar {s}: {differ} of {got.numel()} elements differ"
+        golden = _where_golden(c_held, t_held, _where_scalar(s, dtype), "tst")
+        _where_expect(_where_wrong(ttnn.to_torch(out), golden), _WHERE_EXACT, f"scalar {s}")
+
+
+# dtype -> the int scalar: -3, which bf16 holds; 16,777,219, which fp32 rounds to nearest even, to 16,777,220.
+# Truncation gives 16,777,218 and a bf16 rounding 16,777,216.
+_WHERE_INT_SCALARS = {"bf16": -3, "fp32": 16777219}
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("form", ["tst", "tts"])
-def test_native_where_takes_an_int_scalar(device, form):
-    """A Python int scalar is the float of the same value: where(c, -3, t) and where(c, t, -3) equal torch.where on the
-    device operands with -3.0, exactly. NaN matches NaN, and zero signs are ignored."""
-    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    c, t = _where_operands("rounding")
+@pytest.mark.parametrize("dtype", list(_WHERE_INT_SCALARS))
+def test_native_where_takes_an_int_scalar(device, dtype, form):
+    """A Python int scalar is the float of the same value, rounded to nearest even: where(c, s, t) and where(c, t, s)
+    equal torch.where on the device operands with that float, exactly. NaN matches NaN, and zero signs are ignored."""
+    cfg = dict(
+        dtype=_WHERE_DTYPES[dtype], layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    c, t = _where_operands("rounding", dtype=dtype)
     tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
-    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
-    s = -3
+    c_held, t_held = ttnn.to_torch(tc), ttnn.to_torch(tt_)
+    s = _WHERE_INT_SCALARS[dtype]
     out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)))
-    got = ttnn.to_torch(out)
-    s_held = torch.tensor(float(s))
-    golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
-    differ = int(_matches_none(got, [golden.to(got.dtype)]).sum())
-    assert differ == 0, f"{differ} of {got.numel()} elements differ"
+    golden = _where_golden(c_held, t_held, _where_scalar(s, dtype), form)
+    _where_expect(_where_wrong(ttnn.to_torch(out), golden), _WHERE_EXACT, f"int scalar {s}")
 
 
 # where on L1 operands whose slices the native factory borrows. Bank k of an L1-interleaved tensor holds its pages
 # k, k + 32, k + 64, ..., so 512 tiles leave 16 in each of the 32 banks, which the four compute threads divide: each
-# cluster computes its slices in place, 4 tiles per compute thread in batches of 2. The 1312-tile cases above leave 41
-# tiles per bank, which 4 does not divide, so they move every operand over the NoC.
+# cluster computes its slices in place, 4 tiles per compute thread, in batches of 2 (bf16) or 1 (fp32). The 1312-tile
+# cases above leave 41 tiles per bank, which 4 does not divide, so they move every operand over the NoC.
 _WHERE_BORROWED_SHAPE = (16 * 32, 32 * 32)
 # placement -> (the memory config of c, of t, and of a preallocated output; None passes none). "l1" borrows c, t and
 # the output; "mixed" reads c from DRAM and borrows t and the output; "l1-preallocated" borrows an output_tensor too.
@@ -4303,16 +4585,21 @@ _WHERE_BORROWED_PLACEMENTS = {
     "mixed": (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, None),
     "l1-preallocated": (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
 }
-_WHERE_BORROWED_CASES = [(form, placement) for form in ("tst", "tts") for placement in _WHERE_BORROWED_PLACEMENTS]
+_WHERE_BORROWED_CASES = [
+    (dtype, form, placement)
+    for dtype in _WHERE_DTYPES
+    for form in ("tst", "tts")
+    for placement in _WHERE_BORROWED_PLACEMENTS
+]
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize(
-    "form, placement", _WHERE_BORROWED_CASES, ids=["-".join(case) for case in _WHERE_BORROWED_CASES]
+    "dtype, form, placement", _WHERE_BORROWED_CASES, ids=["-".join(case) for case in _WHERE_BORROWED_CASES]
 )
-def test_native_where_on_borrowed_l1_slices_is_exact(device, form, placement):
+def test_native_where_on_borrowed_l1_slices_is_exact(device, dtype, form, placement):
     """where with two tensors and one scalar, on L1 operands whose slices the factory borrows, equals torch.where on the
-    device operands, with the scalar rounded to bf16, exactly. NaN matches NaN, and zero signs are ignored. The output
+    device operands, with the scalar as DST holds it, exactly. NaN matches NaN, and zero signs are ignored. The output
     takes t's memory config, and a preallocated output is the tensor that where writes."""
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
@@ -4321,10 +4608,10 @@ def test_native_where_on_borrowed_l1_slices_is_exact(device, form, placement):
     g = torch.Generator().manual_seed(2)
     c = torch.where(torch.rand(shape, generator=g) > 0.5, torch.randn(shape, generator=g), torch.zeros(shape))
     t = torch.randn(shape, generator=g)
-    cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    cfg = dict(dtype=_WHERE_DTYPES[dtype], layout=ttnn.TILE_LAYOUT, device=device)
     tc = ttnn.from_torch(c, memory_config=c_mem, **cfg)
     tt_ = ttnn.from_torch(t, memory_config=t_mem, **cfg)
-    c_held, t_held = ttnn.to_torch(tc).float(), ttnn.to_torch(tt_).float()
+    c_held, t_held = ttnn.to_torch(tc), ttnn.to_torch(tt_)
     s = 2.5
     kwargs = {}
     if out_mem is not None:
@@ -4333,10 +4620,572 @@ def test_native_where_on_borrowed_l1_slices_is_exact(device, form, placement):
     if out_mem is not None:
         assert out.buffer_address() == kwargs["output_tensor"].buffer_address(), "where did not write output_tensor"
     assert out.memory_config() == t_mem, f"the output took {out.memory_config()}"
-    got = ttnn.to_torch(out)
-    s_held = torch.tensor(s)
-    golden = torch.where(c_held != 0, s_held, t_held) if form == "tst" else torch.where(c_held != 0, t_held, s_held)
-    # Count the differing elements outside the assert: pytest's explanation of two long index lists takes minutes.
-    wrong = torch.nonzero(_matches_none(got, [golden.to(got.dtype)]).flatten()).flatten()
-    differ = int(wrong.numel())
-    assert differ == 0, f"{differ} of {got.numel()} elements differ; the first: {wrong[:20].tolist()}"
+    golden = _where_golden(c_held, t_held, _where_scalar(s, dtype), form)
+    _where_expect(_where_wrong(ttnn.to_torch(out), golden), _WHERE_EXACT, f"{dtype} {placement}")
+
+
+# --- where: broadcasts, in the shard arm ------------------------------------------------------------------------------
+#
+# Each case is a _SHARD_ARM_SRC entry with the option "where" (the form) and, for fp32, "dtype". a is c and b is t. The
+# child checks the modes, the walk and the output against torch.where on the device operands, exactly, in each
+# configuration of _WHERE_BCAST_CONFIGS. The rule runs R = C = 4 and the where batch of 2 (bf16) or 1 (fp32); R1C1W1
+# puts every tile of a cluster on one compute thread, so its batches of 2 hold two tiles of one held run or cross a
+# change; R1C4W1 and R2C4W2 are the counter pairings that the other held tests run. A ROW c or t goes into its DST slot
+# with unary_bcast<ROW> in bf16, and the reader fills it in fp32. A COL or SCALAR operand is held: expanded once per
+# page change, and copied from entry 0 for every tile. A VALUE operand is one ring entry. The form decides the DST slot
+# of t and of s, not of c, so a broadcast of c runs one form per dtype, and a broadcast of t runs both.
+_WHERE_BCAST_CONFIGS = {
+    "rule": {},
+    "R1C1W1": _threads(1, 1, 1),
+    "R1C4W1": _threads(1, 4, 1),
+    "R2C4W2": _threads(2, 4, 2),
+}
+
+
+def _where_bcast(name, c_shape, t_shape, modes, form, dtype="bf16", **opts):
+    """A _SHARD_ARM_SRC entry for where(c, s, t) ("tst") or where(c, t, s) ("tts") with c of c_shape and t of t_shape,
+    named name/dtype/form."""
+    if dtype == "fp32":
+        opts["dtype"] = "float32"
+    return _bcast(f"{name}/{dtype}/{form}", c_shape, t_shape, modes, where=form, **opts)
+
+
+# The outer-dim broadcast: c or t, or both, is 1 in a dim above the last two. The reader reads the operand through its
+# Map, so the compute runs FULL tiles. On the NoC path in DRAM, with a rank-7 output (c broadcasts dim -6 and t dim -5;
+# rank 7 takes no broadcast of dim -7) and partial tiles; in L1, where the bank anchor borrows only the operands of the
+# output's shape (128 tiles, 4 in each bank).
+_WHERE_OUTER = [
+    _where_bcast("outer_t", _OUTER_SHAPE, [1, 3, 64, 160], _modes(b_outer=True), "tst", walk=_NOC_WALK),
+    _where_bcast("outer_t", _OUTER_SHAPE, [2, 1, 64, 160], _modes(b_outer=True), "tts", walk=_NOC_WALK),
+    _where_bcast("outer_t", _OUTER_SHAPE, [1, 1, 64, 160], _modes(b_outer=True), "tst", "fp32", walk=_NOC_WALK),
+    _where_bcast(
+        "outer_t_L1",
+        [2, 1, 64, 1024],
+        [1, 1, 64, 1024],
+        _modes(b_outer=True),
+        "tts",
+        "fp32",
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        walk=_ANCHORED_WALK,
+    ),
+    _where_bcast("outer_c", [1, 3, 64, 160], _OUTER_SHAPE, _modes(a_outer=True), "tts", walk=_NOC_WALK),
+    _where_bcast("outer_c", [2, 1, 64, 160], _OUTER_SHAPE, _modes(a_outer=True), "tst", "fp32", walk=_NOC_WALK),
+    _where_bcast("outer_c", [1, 1, 64, 160], _OUTER_SHAPE, _modes(a_outer=True), "tts", "fp32", walk=_NOC_WALK),
+    _where_bcast(
+        "outer_c_L1",
+        [1, 1, 64, 1024],
+        [2, 1, 64, 1024],
+        _modes(a_outer=True),
+        "tst",
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        walk=_B_ANCHORED_WALK,
+    ),
+    _where_bcast(
+        "outer_both", [2, 1, 64, 160], [1, 3, 64, 160], _modes(a_outer=True, b_outer=True), "tst", walk=_NOC_WALK
+    ),
+    _where_bcast(
+        "outer_both",
+        [2, 1, 64, 160],
+        [1, 3, 64, 160],
+        _modes(a_outer=True, b_outer=True),
+        "tts",
+        "fp32",
+        walk=_NOC_WALK,
+    ),
+    _where_bcast(
+        "outer_both_rank7",
+        [2, 1, 2, 1, 2, 64, 64],
+        [2, 3, 1, 1, 2, 64, 64],
+        _modes(a_outer=True, b_outer=True),
+        "tts",
+        walk=_NOC_WALK,
+    ),
+    _where_bcast(
+        "outer_both_partial",
+        [2, 1, 50, 70],
+        [1, 3, 50, 70],
+        _modes(a_outer=True, b_outer=True),
+        "tst",
+        "fp32",
+        walk=_NOC_WALK,
+    ),
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", list(_WHERE_BCAST_CONFIGS.items()), ids=list(_WHERE_BCAST_CONFIGS))
+def test_native_where_outer_broadcast_matches_the_oracle(name, knobs):
+    """where with c, t or both broadcast in an outer dim runs native, in bf16 and fp32 and both forms, and equals
+    torch.where on the device operands, exactly. A Map that reads the wrong slab gives another row of c or t."""
+    p = _run_shard_arm(_WHERE_OUTER, timeout=1800, knobs=knobs)
+    _check_arm(p, f"where outer broadcast, {name}")
+
+
+# The subtile broadcasts on _OUTER_SHAPE, 60 tiles over the NoC: ROW, COL, SCALAR and VALUE of c (one form per dtype)
+# and of t (both forms), and the two mixes, a ROW and a COL operand (both forms). The SCALAR and COL operands change their
+# held page at each (N, C) slab and each tile row. col_t_split puts c and the output in two height shards of 40 x 6
+# tiles, which the anchor borrows, beside a COL t that moves: each compute thread walks 60 tiles in rows of 6, so its
+# batches of 2 end early where a held change falls inside them.
+_WHERE_SUBTILE = [
+    _where_bcast(name, c_shape, t_shape, modes, form, dtype, walk=_NOC_WALK)
+    for name, c_shape, t_shape, modes, forms in (
+        ("row_c", [2, 3, 1, 160], _OUTER_SHAPE, _modes(a="ROW"), {"bf16": ("tst",), "fp32": ("tts",)}),
+        ("col_c", [2, 3, 64, 1], _OUTER_SHAPE, _modes(a="COL"), {"bf16": ("tts",), "fp32": ("tst",)}),
+        ("scalar_c", [2, 3, 1, 1], _OUTER_SHAPE, _modes(a="SCALAR"), {"bf16": ("tst",), "fp32": ("tts",)}),
+        ("value_c", [1, 1], _OUTER_SHAPE, _modes(a="VALUE"), {"bf16": ("tts",), "fp32": ("tst",)}),
+        ("row_t", _OUTER_SHAPE, [2, 3, 1, 160], _modes(b="ROW"), {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")}),
+        ("col_t", _OUTER_SHAPE, [2, 3, 64, 1], _modes(b="COL"), {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")}),
+        ("scalar_t", _OUTER_SHAPE, [2, 3, 1, 1], _modes(b="SCALAR"), {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")}),
+        ("value_t", _OUTER_SHAPE, [1, 1, 1, 1], _modes(b="VALUE"), {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")}),
+        (
+            "row_c_col_t",
+            [2, 3, 1, 160],
+            [2, 3, 64, 1],
+            _modes(a="ROW", b="COL"),
+            {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")},
+        ),
+        (
+            "row_t_col_c",
+            [2, 3, 64, 1],
+            [2, 3, 1, 160],
+            _modes(a="COL", b="ROW"),
+            {"bf16": ("tst", "tts"), "fp32": ("tst", "tts")},
+        ),
+    )
+    for dtype, dtype_forms in forms.items()
+    for form in dtype_forms
+] + [
+    _where_bcast(
+        "col_t_split",
+        [1, 1, 2560, 192],
+        [1, 1, 2560, 1],
+        _modes(b="COL"),
+        form,
+        a=_H2_6,
+        b=_IL1,
+        out=_H2_6,
+        walk=_ANCHORED_WALK,
+    )
+    for form in ("tst", "tts")
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", list(_WHERE_BCAST_CONFIGS.items()), ids=list(_WHERE_BCAST_CONFIGS))
+def test_native_where_subtile_broadcast_matches_the_oracle(name, knobs):
+    """where with a ROW, COL, SCALAR or VALUE c or t, or a ROW and a COL operand, runs native in bf16 and fp32, and
+    equals torch.where on the device operands, exactly. A broadcast operand in the wrong DST slot, a held operand read
+    at entry i instead of 0, or a batch that crosses a held change gives other values of c or t."""
+    p = _run_shard_arm(_WHERE_SUBTILE, timeout=2400, knobs=knobs)
+    _check_arm(p, f"where subtile broadcast, {name}")
+
+
+_BCAST_TABLES.update({"where_outer": _WHERE_OUTER, "where_subtile": _WHERE_SUBTILE})
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_where_held_operand_with_more_readers_than_computes_raises():
+    """A COL t or a VALUE c beside more reader than compute threads makes the native gate refuse where, and the op
+    raises. A held or VALUE operand needs each compute thread to own one tile counter of its input ring, so R = 4 beside
+    C = 2 fails the gate's R <= C check. The same shape with a full t stays native at those knobs."""
+    picked = [
+        next(entry for entry in _WHERE_SUBTILE if entry[0] == "col_t/bf16/tst"),
+        next(entry for entry in _WHERE_SUBTILE if entry[0] == "value_c/bf16/tts"),
+    ]
+    for entry in picked:
+        trimmed = (*entry[:5], {k: v for k, v in entry[5].items() if k not in ("modes", "walk")})
+        p = _run_shard_arm([trimmed], timeout=900, knobs=_threads(4, 2, 2))
+        _check_refused(p, f"{entry[0]} at R=4 beside C=2")
+    full = ("full/bf16/tst", "dram", None, None, tuple(_OUTER_SHAPE), {"where": "tst"})
+    p = _run_shard_arm([full], timeout=900, knobs=_threads(4, 2, 2))
+    _check_arm(p, "a full t at R=4 beside C=2")
+
+
+# The known defect D1 on the broadcast paths: the special values of _WHERE_SPECIAL_BITS along the broadcast operand
+# (64 values, cyclically), beside a random operand (c 0 in about half of its elements), with s = -inf. Probes B1 and B2
+# (debug/where-goal2/probes) measured that every broadcast path, in bf16 and fp32, keeps the bits and reads the zeros
+# as the copy does, so the model of _where_d1_wrong applies to the expanded operands.
+# case -> (dtype, the special operand "c" or "t", c's shape, t's shape, form, (count, sha256 prefix))
+_WHERE_BCAST_SPECIAL = {
+    "bf16-row-c-tst": ("bf16", "c", (1, 64), (64, 64), "tst", (960, "75cc567f8b2ccacf")),
+    "bf16-col-t-tts": ("bf16", "t", (64, 64), (64, 1), "tts", (480, "98b8432c495aaad5")),
+    "fp32-col-c-tts": ("fp32", "c", (64, 1), (64, 64), "tts", (256, "dc625bbe67ca4b7c")),
+    "fp32-row-t-tst": ("fp32", "t", (64, 64), (1, 64), "tst", (540, "1ac23609f5449fd9")),
+}
+
+
+def _where_bcast_special_operands(case):
+    """c and t of a _WHERE_BCAST_SPECIAL case, as float32 tensors that the dtype holds exactly."""
+    dtype, special, c_shape, t_shape, _, _ = _WHERE_BCAST_SPECIAL[case]
+    g = torch.Generator().manual_seed(3)
+    if special == "c":
+        c = _where_bits(_WHERE_SPECIAL_BITS[dtype], c_shape, dtype)
+        t = torch.randn(t_shape, generator=g)
+    else:
+        c = torch.where(torch.rand(c_shape, generator=g) > 0.5, torch.randn(c_shape, generator=g), torch.zeros(c_shape))
+        t = _where_bits(_WHERE_SPECIAL_BITS[dtype], t_shape, dtype)
+    if dtype == "bf16":
+        return c.to(torch.bfloat16).float(), t.to(torch.bfloat16).float()
+    return c, t
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("case", [pytest.param(c, marks=_WHERE_SPECIAL_XFAIL) for c in _WHERE_BCAST_SPECIAL])
+def test_native_where_broadcast_special_values(device, case):
+    """The special values along a ROW or COL c or t: the output differs from torch.where on exactly the predicted
+    elements (D1, _where_d1_wrong), and equals it everywhere else."""
+    dtype, _, _, _, form, predicted = _WHERE_BCAST_SPECIAL[case]
+    c, t = _where_bcast_special_operands(case)
+    cfg = dict(
+        dtype=_WHERE_DTYPES[dtype], layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    tc, tt_ = ttnn.from_torch(c, **cfg), ttnn.from_torch(t, **cfg)
+    c_held, t_held = ttnn.to_torch(tc), ttnn.to_torch(tt_)
+    s = -math.inf
+    out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)))
+    s_held = _where_scalar(s, dtype)
+    c_full, t_full = torch.broadcast_tensors(c_held, t_held)
+    model = _where_d1_wrong(c_full, t_full, s_held, form)
+    wrong = _where_wrong(ttnn.to_torch(out), _where_golden(c_full, t_full, s_held, form))
+    if _where_expect(wrong, predicted, case, model):
+        raise _WrongOutput(f"{case}: wrong as predicted")
+
+
+# --- where: shards ----------------------------------------------------------------------------------------------------
+#
+# L1 shards with c, t and the output borrowed: height, block and width shards of 16 and 12 tiles, and uneven shards.
+# Shards whose tile count the compute threads do not divide: 1, 2, 3, 6 and 9 tiles; the tiles past the largest
+# multiple of C go through the tail rings, where the where batch runs n = 1. An output shard spec unlike the inputs'
+# (it moves). One ShardSpec in two layouts, which are two memory configs: the anchor borrows by memory-config equality,
+# not by shard-spec equality, so it borrows none of the three (measured with maximum on the shared anchor). A
+# preallocated sharded output; DRAM height, width and block shards; an L1-sharded c beside a DRAM t and an interleaved
+# output; a COL t beside a height-sharded c (production's borrow case); a sharded t beside a ROW c; an outer-broadcast t
+# in a height shard, with no memory_config, whose output shard spec must cover the output's shape (the entry adjusts
+# t's spec, as compute_mem_config_actual does); and a sub-core grid, on the NoC path and with an L1 shard on its cores.
+# A case names its walk where the borrow decides the program; a tail-ring case names none (its reader binds the tensors
+# for the tail copies).
+_WHERE_SHARD_CONFIGS = {"rule": {}, "R1C2W1-n1": {**_threads(1, 2, 1), **_COMPUTE_BATCH_1}}
+_WHERE_ALL_BORROWED = _walk(a=1, b=1, out=1)
+_WHERE_SHARDS = [
+    ("height16/bf16/tst", "height", [4 * 32, 4 * 32], (0, 0, 0, 3), (16 * 32, 4 * 32), {"where": "tst"}),
+    (
+        "block12/fp32/tts",
+        "block",
+        [3 * 32, 4 * 32],
+        (0, 0, 1, 1),
+        (6 * 32, 8 * 32),
+        {"where": "tts", "dtype": "float32", "walk": _WHERE_ALL_BORROWED},
+    ),
+    ("width16/bf16/tts", "width", [4 * 32, 4 * 32], (0, 0, 3, 0), (4 * 32, 16 * 32), {"where": "tts"}),
+    (
+        "block_corner_uneven/fp32/tst",
+        "block",
+        [2 * 32, 2 * 32],
+        (0, 0, 1, 1),
+        (3 * 32, 3 * 32),
+        {"where": "tst", "dtype": "float32"},
+    ),
+    # The tail rings: 1, 2, 3, 6 (4 + 2) and 9 (8 + 1) tiles per shard at C = 4, in each dtype and form.
+    ("height1/bf16/tst", "height", [32, 32], (0, 0, 0, 3), (4 * 32, 32), {"where": "tst"}),
+    ("uneven2/fp32/tts", "height", [2 * 32, 32], (0, 0, 0, 1), (3 * 32, 32), {"where": "tts", "dtype": "float32"}),
+    ("height_3/bf16/tts", "height", [3 * 32, 32], (0, 0, 0, 1), (6 * 32, 32), {"where": "tts"}),
+    (
+        "block_6/fp32/tst",
+        "block",
+        [2 * 32, 3 * 32],
+        (0, 0, 1, 1),
+        (4 * 32, 6 * 32),
+        {"where": "tst", "dtype": "float32"},
+    ),
+    ("height_9/bf16/tst", "height", [9 * 32, 32], (0, 0, 0, 1), (18 * 32, 32), {"where": "tst"}),
+    ("height_9/fp32/tts", "height", [9 * 32, 32], (0, 0, 0, 1), (18 * 32, 32), {"where": "tts", "dtype": "float32"}),
+    (
+        "height_in_width_out/bf16/tst",
+        "height",
+        [32, 4 * 32],
+        (0, 0, 0, 3),
+        (4 * 32, 4 * 32),
+        {"where": "tst", "out": ("width", [4 * 32, 32], (0, 0, 0, 3))},
+    ),
+    (
+        "one_spec_two_layouts/fp32/tts",
+        "height",
+        [4 * 32, 4 * 32],
+        (0, 0, 0, 3),
+        (16 * 32, 4 * 32),
+        {
+            "where": "tts",
+            "dtype": "float32",
+            "b": ("block", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+            "out": ("block", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+            "walk": _NOC_WALK,
+        },
+    ),
+    (
+        "height16_preallocated/fp32/tst",
+        "height",
+        [4 * 32, 4 * 32],
+        (0, 0, 0, 3),
+        (16 * 32, 4 * 32),
+        {"where": "tst", "dtype": "float32", "output_tensor": ("height", [4 * 32, 4 * 32], (0, 0, 0, 3))},
+    ),
+    ("dram_height/bf16/tst", "dram_height", [32 * 32, 2 * 32], None, (64 * 32, 2 * 32), {"where": "tst"}),
+    (
+        "dram_width/fp32/tts",
+        "dram_width",
+        [4 * 32, 8 * 32],
+        None,
+        (4 * 32, 16 * 32),
+        {"where": "tts", "dtype": "float32"},
+    ),
+    ("dram_block/bf16/tts", "dram_block", [4 * 32, 4 * 32], None, (4 * 32, 8 * 32), {"where": "tts"}),
+    (
+        "dram_block/fp32/tst",
+        "dram_block",
+        [4 * 32, 4 * 32],
+        None,
+        (4 * 32, 8 * 32),
+        {"where": "tst", "dtype": "float32"},
+    ),
+    (
+        "height_c_dram_t_l1_out/fp32/tst",
+        "height",
+        [4 * 32, 4 * 32],
+        (0, 0, 0, 3),
+        (16 * 32, 4 * 32),
+        {"where": "tst", "dtype": "float32", "b": ("dram", None, None), "out": ("l1", None, None)},
+    ),
+    _where_bcast(
+        "col_t_height_c",
+        [16 * 32, 4 * 32],
+        [16 * 32, 1],
+        _modes(b="COL"),
+        "tts",
+        a=("height", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+        out=("height", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+        walk=_ANCHORED_WALK,
+    ),
+    _where_bcast(
+        "height_t_row_c",
+        [1, 4 * 32],
+        [16 * 32, 4 * 32],
+        _modes(a="ROW"),
+        "tst",
+        "fp32",
+        b=("height", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+        out=None,
+        resolved_out=("height", [4 * 32, 4 * 32], (0, 0, 0, 3)),
+    ),
+    _where_bcast(
+        "outer_t_height",
+        [2, 1, 4 * 32, 4 * 32],
+        [1, 1, 4 * 32, 4 * 32],
+        _modes(b_outer=True),
+        "tts",
+        b=("height", [32, 4 * 32], (0, 0, 0, 3)),
+        out=None,
+        resolved_out=("height", [2 * 32, 4 * 32], (0, 0, 0, 3)),
+    ),
+    ("sub_grid_noc/bf16/tst", "dram", None, None, (4 * 32, 32 * 32), {"where": "tst", "grid": (0, 0, 1, 1)}),
+    (
+        "sub_grid_shard/fp32/tts",
+        "height",
+        [4 * 32, 4 * 32],
+        (0, 0, 0, 1),
+        (8 * 32, 4 * 32),
+        {"where": "tts", "dtype": "float32", "grid": (0, 0, 1, 1), "walk": _WHERE_ALL_BORROWED},
+    ),
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", list(_WHERE_SHARD_CONFIGS.items()), ids=list(_WHERE_SHARD_CONFIGS))
+def test_native_where_shards_match_the_oracle(name, knobs):
+    """where on L1 and DRAM shards, borrowed, moved and mixed, runs native in bf16 and fp32, and equals torch.where on
+    the device operands, exactly. A tail ring that the where batch skips, or an output spec that does not cover the
+    output, gives wrong tiles or an error."""
+    p = _run_shard_arm(_WHERE_SHARDS, timeout=2400, knobs=knobs)
+    _check_arm(p, f"where shards, {name}")
+
+
+# --- where: MX ----------------------------------------------------------------------------------------------------------
+#
+# The unpacker decodes an MX c or t to Float16_b, where takes s rounded to bf16, and the packer encodes an MX output.
+# The oracle starts from the bytes that the device holds: the reference decoder of mx_reference_codec.py (tt-regen-spec
+# 4.2) gives the operands, torch.where selects with s rounded to bf16, and for an MX output the reference encoder packs
+# the result; the reference decoder then reads the expected bytes and the device's bytes (binary_ng_mx_test_utils.py).
+# No golden goes through the ttnn MX codec. A separate check asserts that ttnn.to_torch reads each MX input as the
+# reference decoder does, so a host codec defect fails the test without moving the golden.
+_WHERE_MX_SHAPE = (2 * 32, 4 * 32)
+# placement -> its memory config, built on the device. "l1_height_33": shards of 33 tiles on two clusters, 32 borrowed
+# and 1 through the tail rings (an mxint8 page is 1,056 B); "l1": 128 tiles, 4 in each bank, borrowed.
+_WHERE_MX_MEMORY = {
+    "dram": lambda: ttnn.DRAM_MEMORY_CONFIG,
+    "l1": lambda: ttnn.L1_MEMORY_CONFIG,
+    "l1_height_33": lambda: ttnn.create_sharded_memory_config(
+        [33 * 32, 32],
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 1))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    ),
+}
+# case -> (the dtype of c, of t, c's shape, t's shape, form, placement, the dtype of a preallocated output or None).
+# Each MX format as c and t, the forms in turn; an MX c beside a bf16 t (bf16 output); a bf16 c beside an MX t (MX
+# output); an MX output from bf16 operands through a preallocated output; ROW, COL and SCALAR of an MX t and of an MX
+# c (a one-element MX operand is SCALAR, not VALUE); MX L1 shards with a tail ring; borrowed MX L1 slices.
+_WHERE_MX_CASES = {
+    **{
+        f"{mx.MX_FORMAT[d]}-{form}": (d, d, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, form, "dram", None)
+        for d, form in zip(ttnn.MX_DTYPES, ("tst", "tts") * 4)
+    },
+    "mxint8-c-bf16-t-tst": (ttnn.mxint8, ttnn.bfloat16, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tst", "dram", None),
+    "mxint8-c-bf16-t-tts": (ttnn.mxint8, ttnn.bfloat16, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tts", "dram", None),
+    "bf16-c-mxint8-t-tst": (ttnn.bfloat16, ttnn.mxint8, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tst", "dram", None),
+    "bf16-c-mxint8-t-tts": (ttnn.bfloat16, ttnn.mxint8, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tts", "dram", None),
+    "bf16-mxint8-out-tst": (ttnn.bfloat16, ttnn.bfloat16, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tst", "dram", ttnn.mxint8),
+    "bf16-mxfp4-out-tts": (ttnn.bfloat16, ttnn.bfloat16, _WHERE_MX_SHAPE, _WHERE_MX_SHAPE, "tts", "dram", ttnn.mxfp4),
+    "row-t-mxint8-tst": (ttnn.mxint8, ttnn.mxint8, _WHERE_MX_SHAPE, (1, 4 * 32), "tst", "dram", None),
+    "col-t-mxfp4-tts": (ttnn.mxfp4, ttnn.mxfp4, _WHERE_MX_SHAPE, (2 * 32, 1), "tts", "dram", None),
+    "scalar-t-mxint8-tst": (ttnn.mxint8, ttnn.mxint8, _WHERE_MX_SHAPE, (1, 1), "tst", "dram", None),
+    "row-c-mxint8-tts": (ttnn.mxint8, ttnn.mxint8, (1, 4 * 32), _WHERE_MX_SHAPE, "tts", "dram", None),
+    "col-c-mxint8-bf16-t-tst": (ttnn.mxint8, ttnn.bfloat16, (2 * 32, 1), _WHERE_MX_SHAPE, "tst", "dram", None),
+    "scalar-c-mxfp8_e4m3-tts": (ttnn.mxfp8_e4m3, ttnn.mxfp8_e4m3, (1, 1), _WHERE_MX_SHAPE, "tts", "dram", None),
+    "l1-height-33-mxint8-tst": (ttnn.mxint8, ttnn.mxint8, (65 * 32, 32), (65 * 32, 32), "tst", "l1_height_33", None),
+    "l1-mxint2-tts": (ttnn.mxint2, ttnn.mxint2, (16 * 32, 8 * 32), (16 * 32, 8 * 32), "tts", "l1", None),
+}
+
+
+def _where_mx_operand(device, x, dtype, memory_config):
+    """(device tensor, bfloat16 values as the unpacker gives them) of a c or t of `dtype`. An MX operand's values are the
+    reference decoding of its bytes; ttnn.to_torch must read the device tensor as the reference does (not the golden).
+    """
+    if dtype == ttnn.bfloat16:
+        t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+        return t, ttnn.to_torch(t)
+    t, values = mx.mx_operand(device, ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT), memory_config)
+    read = mx.wrong_elements(ttnn.to_torch(t).float(), values.float())
+    assert not read, f"ttnn.to_torch reads {len(read)} {dtype} values unlike the reference decoder, first at {read[:8]}"
+    return t, values
+
+
+def _where_mx_output_wrong(out, golden):
+    """The flat indices where the device output differs from the bf16 golden: for an MX output, packed by the reference
+    encoder and read by the reference decoder; for a bf16 output, as it is."""
+    if out.dtype in ttnn.MX_DTYPES:
+        return mx.mx_output_wrong(out, golden)
+    return mx.bf16_output_wrong(out, golden)
+
+
+def _where_mx_condition(shape, nonzero=0.5):
+    """A condition that is 0 in about 1 - `nonzero` of its elements, and elsewhere of magnitude in [1, 2) with a random
+    sign: no MX format rounds such a value to a zero, so no -0 reaches the where (D1)."""
+    sign = torch.where(torch.rand(shape) > 0.5, 1.0, -1.0)
+    return torch.where(torch.rand(shape) < nonzero, sign * (1 + torch.rand(shape)), torch.zeros(shape))
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("case", list(_WHERE_MX_CASES))
+def test_native_where_mx_is_exact(device, case):
+    """where with an MX c, an MX t or an MX output runs native, and its output equals torch.where on the decoded
+    operands with s rounded to bf16, packed by 4.2 for an MX output, exactly."""
+    c_dtype, t_dtype, c_shape, t_shape, form, placement, out_dtype = _WHERE_MX_CASES[case]
+    mem = _WHERE_MX_MEMORY[placement]()
+    torch.manual_seed(0)
+    # A one-element c is not 0, so the output follows t: a c read as 0 gives s.
+    tc, c = _where_mx_operand(
+        device, _where_mx_condition(c_shape, 1.0 if math.prod(c_shape) == 1 else 0.5), c_dtype, mem
+    )
+    tt_, t = _where_mx_operand(device, torch.randn(t_shape), t_dtype, mem)
+    s = 2.5
+    kwargs = {}
+    if out_dtype is not None:
+        out_shape = torch.broadcast_shapes(c_shape, t_shape)
+        kwargs["output_tensor"] = ttnn.from_torch(
+            torch.zeros(out_shape), dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
+        )
+    out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)), **kwargs)
+    expected_dtype = out_dtype or t_dtype
+    assert out.dtype == expected_dtype, f"the output is {out.dtype}, not {expected_dtype}"
+    c_full, t_full = torch.broadcast_tensors(c, t)
+    s_held = _where_scalar(s, "bf16")
+    assert not len(
+        _where_d1_wrong(c_full, t_full, s_held, form)
+    ), "the operands reach an element of the known defect D1"
+    golden = _where_golden(c_full, t_full, s_held, form).to(torch.bfloat16)
+    _where_expect(_where_mx_output_wrong(out, golden), _WHERE_EXACT, case)
+
+
+# The scalar beside an MX t rounds to bf16 to nearest even. The packer then quantizes each 2x16 block, which can hide a
+# rounding: so t is small (below 1/16 in magnitude) and c is not 0 in most elements, so that s = 1/3 sets the scale of
+# its blocks. bf16 rounds 1/3 up to 0x3EAB (mxint8 code 86 at the scale of 1/4); truncation gives 0x3EAA (code 85). The
+# test first checks on the host, with the reference codec, that the two give other bytes.
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_where_mx_scalar_rounds_to_bf16(device):
+    """where(c, 1/3, t) with an mxint8 t equals torch.where with s rounded to bf16 to nearest even, packed by 4.2."""
+    torch.manual_seed(0)
+    tc, c = _where_mx_operand(device, _where_mx_condition(_WHERE_MX_SHAPE, 0.9), ttnn.mxint8, ttnn.DRAM_MEMORY_CONFIG)
+    tt_, t = _where_mx_operand(device, torch.randn(_WHERE_MX_SHAPE) / 32, ttnn.mxint8, ttnn.DRAM_MEMORY_CONFIG)
+    s = 1 / 3
+    rounded = _where_golden(c, t, _where_scalar(s, "bf16"), "tst").to(torch.bfloat16)
+    truncated_s = (torch.tensor(s, dtype=torch.float32).view(torch.int32) & -65536).view(torch.float32)
+    truncated = _where_golden(c, t, truncated_s, "tst").to(torch.bfloat16)
+    assert not torch.equal(
+        mx.encode(rounded.float(), ttnn.mxint8), mx.encode(truncated.float(), ttnn.mxint8)
+    ), "the case cannot tell a rounded scalar from a truncated one"
+    out = ttnn.experimental.quasar.where(tc, s, tt_)
+    _where_expect(mx.mx_output_wrong(out, rounded), _WHERE_EXACT, "s = 1/3 beside an mxint8 t")
+
+
+# The MX special codes, written as raw bits. "c": an mxint8 c that holds every element code at the scales 127 and 126,
+# beside a bf16 t, with s = -inf; the codes decode to +0 or to normal values (the code -2^w is replaced, see the test).
+# "t": a t that holds every element code at the scales 255 (every datum NaN), 254
+# (the overflow to Inf of an MX float, the largest values of MXINT) and 127, beside a bf16 c that is 0 in about half of
+# its elements; the output is MX, so the NaN, Inf and saturated values pass through the packer.
+# case -> (the special operand, its dtype, the scales of its tiles, form, (count, sha256 prefix))
+_WHERE_MX_SPECIAL = {
+    "c-mxint8": ("c", ttnn.mxint8, (127, 126), "tst", _WHERE_EXACT),
+    "t-mxint8": ("t", ttnn.mxint8, (255, 254, 127), "tts", _WHERE_EXACT),
+    "t-mxfp8_e4m3": ("t", ttnn.mxfp8_e4m3, (255, 254, 127), "tst", _WHERE_EXACT),
+}
+
+
+def _where_mx_special_marks(case):
+    if _WHERE_MX_SPECIAL[case][4] == _WHERE_EXACT:
+        return []
+    return [_WHERE_SPECIAL_XFAIL]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("case", [pytest.param(c, marks=_where_mx_special_marks(c)) for c in _WHERE_MX_SPECIAL])
+def test_native_where_mx_special_codes(device, case):
+    """The MX special codes as c or as t: the output equals the oracle exactly, except the elements that D1 predicts."""
+    special, dtype, scales, form, predicted = _WHERE_MX_SPECIAL[case]
+    fmt = mx.MX_FORMAT[dtype]
+    codes = (torch.arange(32 * 32) % (1 << mx.element_bits(dtype))).reshape(32, 32)
+    if special == "c":
+        # 4.2 decodes the MXINT code -2^w to -0, but ttsim gives +0 on the SFPU kernel's way into DST. The condition takes
+        # the code of +0 there, so that it does not rest on that decode.
+        codes = torch.where(codes == 1 << (mx.element_bits(dtype) - 1), torch.zeros_like(codes), codes)
+    raw = torch.cat([ref.pack_tile(torch.full((32,), scale), codes, fmt) for scale in scales])
+    shape = (32, 32 * len(scales))
+    torch.manual_seed(1)
+    special_tensor, special_values = mx.mx_operand(
+        device, mx.mx_host_tensor(raw, dtype, shape), ttnn.DRAM_MEMORY_CONFIG
+    )
+    if special == "c":
+        tc, c = special_tensor, special_values
+        tt_, t = _where_mx_operand(device, torch.randn(shape), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        tc, c = _where_mx_operand(device, _where_mx_condition(shape), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+        tt_, t = special_tensor, special_values
+    s = -math.inf
+    out = ttnn.experimental.quasar.where(*((tc, s, tt_) if form == "tst" else (tc, tt_, s)))
+    s_held = _where_scalar(s, "bf16")
+    golden = _where_golden(c, t, s_held, form).to(torch.bfloat16)
+    model = _where_d1_wrong(c, t, s_held, form)
+    if _where_expect(_where_mx_output_wrong(out, golden), predicted, case, model):
+        raise _WrongOutput(f"{case}: wrong as predicted")
