@@ -129,7 +129,7 @@ def test_readout_fused_kernel(mesh_device):
         for _ in range(3):
             fused(batch=1)()
         for _ in range(3):
-            fused(True, 1, fast_silu=True)()
+            fused(True, 1, skip=15)()
         ttnn.synchronize_device(mesh_device)
         return
 
