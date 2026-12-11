@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "grouped_dynamic_conv_device_operation_types.hpp"
 #include "metal/ttnn_all_includes.hpp"

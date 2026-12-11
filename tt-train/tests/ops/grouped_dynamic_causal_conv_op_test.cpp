@@ -10,7 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
