@@ -63,10 +63,10 @@ void kernel_main() {
             matmul_block_init<true>(cb_qr_block, cb_wqb_block, 0, C, 1, kb_q);
             if constexpr (num_k_blocks > 1) {
                 cb_reserve_back(cb_q_interm, out_tiles);
-                PACK((pack_reconfig_data_format(cb_q_interm)));
+                pack_reconfig_data_format(cb_q_interm);
                 for (uint32_t kb = 0; kb + 1 < num_k_blocks; ++kb) {
                     if (kb == 1) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        pack_reconfig_l1_acc(1);
                     }
                     cb_wait_front(cb_qr_block, Rbp * kb_q);
                     cb_wait_front(cb_wqb_block, kb_q * C);
@@ -83,10 +83,10 @@ void kernel_main() {
                     cb_pop_front(cb_qr_block, Rbp * kb_q);
                     cb_pop_front(cb_wqb_block, kb_q * C);
                 }
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                pack_reconfig_l1_acc(0);
                 cb_push_back(cb_q_interm, out_tiles);
                 cb_wait_front(cb_q_interm, out_tiles);
-                PACK((pack_reconfig_data_format(cb_q_out)));
+                pack_reconfig_data_format(cb_q_out);
             }
             DeviceZoneScopedN("q_last");
             cb_wait_front(cb_qr_block, Rbp * kb_q);

@@ -41,6 +41,7 @@
 #include "indexer_fused_roles.hpp"
 #include "indexer_fused_rope.hpp"
 #include "key_ln_sfpu.hpp"
+#include "indexer_fused_dest_reuse_bcast.hpp"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 
@@ -211,44 +212,26 @@ ALWI void acc_arrival_dest(uint32_t i) {
     }
 }
 
-// FPU op on a DEST tile (moved to SrcA) with a row-broadcast CB operand in SrcB.
-template <EltwiseBinaryType op>
-ALWI void reuse_bcast_row_init(uint32_t cb) {
-    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
-    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-        cb, cb, 0)));
-}
-
-template <EltwiseBinaryType op>
-ALWI void reuse_bcast_row_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
-    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
-    MATH((llk_math_eltwise_binary<
-          op,
-          BroadcastType::ROW,
-          DST_ACCUM_MODE,
-          (op == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
-}
-
 // Key LayerNorm of the fp32 row in DEST[0..3], in place: SFPU mean / rstd / normalize (key_ln_sfpu.hpp), then
 // * gamma and + beta on the FPU with the DEST tile as SrcA and the row-broadcast affine tile as SrcB.
-// Raw LLK, one DEST window: the helpers (ckl::reduce x2, sub, square, mul x2, add) would take seven CB round trips of
-// R x 4 fp32 tiles, since no helper keeps a row in DEST across a row reduce and DestReuseBinary has no broadcast CB
-// operand. FIN + LayerNorm on one core is about 1.4x faster this way.
+// One DEST window (key_ln_sfpu.hpp and indexer_fused_dest_reuse_bcast.hpp wrap the LLK calls): the helpers
+// (ckl::reduce x2, sub, square, mul x2, add) would take seven CB round trips of R x 4 fp32 tiles, since no helper
+// keeps a row in DEST across a row reduce and DestReuseBinary has no broadcast CB operand. FIN + LayerNorm on one core
+// is about 1.4x faster this way.
 ALWI void key_ln_dest() {
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<eps_bits>, 0, VectorMode::RC_custom)));
+    key_ln_tile_init();
+    key_ln_tile<eps_bits>();
     // SrcA takes its format from a plain fp32 CB: the unpack-to-dest partial's format moves DEST to SrcA at bf16
     // precision.
     reconfig_data_format(cb_ln_stat, cb_gamma);
-    reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
+    dest_reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
     for (uint32_t j = 0; j < kTileRowTiles; ++j) {
-        reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);
+        dest_reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);
     }
     reconfig_data_format_srcb(cb_gamma, cb_beta);
-    reuse_bcast_row_init<EltwiseBinaryType::ELWADD>(cb_beta);
+    dest_reuse_bcast_row_init<EltwiseBinaryType::ELWADD>(cb_beta);
     for (uint32_t j = 0; j < kTileRowTiles; ++j) {
-        reuse_bcast_row_tile<EltwiseBinaryType::ELWADD>(cb_beta, j, j);
+        dest_reuse_bcast_row_tile<EltwiseBinaryType::ELWADD>(cb_beta, j, j);
     }
 }
 
