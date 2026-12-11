@@ -949,8 +949,8 @@
       # numbers depend on the power rating of the host, so they run here and not in the 8 kW GLM components leg.
       models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py -k perf || exit $?
       models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 3 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k ring_ring_4x4_perf || exit $?
-      # The rest of the stage's per-layer ops on the same carve, at GLM-5.3's production shape (SP 4 x TP 4, 2,560-token
-      # chunks): matmul_reduce_scatter_prefill (MLA q_a and o_proj, the indexer's key and weights projections, the dense
+      # The rest of the stage per-layer ops on the same carve, at the GLM-5.3 production shape (SP 4 x TP 4, 2,560-token
+      # chunks): matmul_reduce_scatter_prefill (MLA q_a and o_proj, the indexer key and weights projections, the dense
       # down projection), the dense FFN (fused all-gather matmul + matmul reduce-scatter) and the fused RMSNorm.
       models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 5 tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly/test_matmul_reduce_scatter_prefill_perf_bh.py -k ring_ring_4x4_perf || exit $?
       models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 models/demos/deepseek_v3_d_p/tests/pcc/test_ffn.py -k ring_ring_4x4_perf || exit $?
