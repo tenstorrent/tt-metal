@@ -145,7 +145,17 @@ Slurm allocation. Deadlines: `TT_SANITY_DEADLINE` (a row that must end) and
 their Python modules, within `TT_SANITY_STARTUP_S` (600 s by default). `TT_SANITY_MPI_PREFIX=/opt/openmpi-<version>` reruns the MPI
 rows, install group E included, against another install.
 
-### Single-host MPI with Docker
+### SC4 teardown on a single TM Fabric CPU runner
+
+TM Fabric runs the SC4 teardown driver on two containers attached to a private Docker bridge. Each container has its own hostname, IP address, PID namespace, SSH server, and `/tmp`. From the first container, CI uses the same command and assertions as the physical SC4 lane:
+
+```bash
+tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts node-a,node-b
+```
+
+The six launcher cases cover healthy completion, remote rank death, a hung rank reaching the job deadline, loss of the remote PRRTE daemon, and Ctrl-C in each of the two launch phases. The driver checks the surviving processes on each host. Both containers share the runner’s Linux kernel and physical NIC. The physical SC4 lane covers the inter-machine network and hardware.
+
+### Per-rank MPI containers
 
 Run the Docker group on a Linux host with Docker Engine and `mpirun-ulfm`. Use an image built for the tested commit with a compatible Open MPI/PMIx installation and native test binaries. Select an active host interface for TCP. The normal SC4 and local groups can still run independently.
 
