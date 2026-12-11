@@ -113,9 +113,9 @@ class QuasarArch(ArchGolden):
     l1 = _QUASAR_L1
 
     # Integers stay in their own width. Int32 is missing because it only unpacks
-    # to Dest or SrcS. MxFp4's 2x register formats are also left out: the
-    # hardware produces them, but this golden does not model their layout, so
-    # it refuses them instead of answering with the plain MxFp4 layout.
+    # to Dest or SrcS. MxFp4's 2x register formats are also left out, since
+    # their layout is not modelled here. Matmul asks for their family instead,
+    # see MatmulGolden's register_format_hint.
     unpack = Unpack(
         _QUASAR_L1,
         to_src_formats={
