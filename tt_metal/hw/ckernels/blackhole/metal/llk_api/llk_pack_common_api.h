@@ -117,10 +117,11 @@ inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_();
  * back to the math thread.
  *
  * @tparam is_fp32_dest_acc_en Enable FP32 accumulation in the destination register.
+ * @tparam select_first        Point the packer at the next half before the wait for the packer (half sync only).
  */
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, bool select_first = false>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
+    _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en, true, select_first>();
 }
 
 /**
