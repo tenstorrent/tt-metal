@@ -5,9 +5,8 @@
 
 Host side: ``layer_state_dict`` reads one decoder layer through the ML4 checkpoint reader
 (``reference/mistral_large_4/checkpoint.py``: Mistral-native names, fp8 block-128 dequantization, HF names) and
-hands it out in the ``TtPrefillBlock`` state-dict layout the shared modules read. ``check_layer_state_dict``
-validates every tensor's shape against the config and its per-layer schedules (NoPE width, KV sharing, indexer
-reuse). The routed experts stay lazy: one expert is read when it is indexed.
+hands it out in the ``TtPrefillBlock`` state-dict layout the shared modules read (the reader refuses a tensor set that
+differs from the layer's schedule). The routed experts stay lazy: one expert is read when it is indexed.
 
 Device side: ``build_layer_cache`` writes the layer's tensorbins through the shared modules' own converters, under
 the same stems as ``TtPrefillBlock.build_ttnn_cache`` and placed for the stage mesh; ``layer_cache_complete`` checks
@@ -79,96 +78,6 @@ def layer_state_dict(checkpoint: ML4Checkpoint, layer_idx: int) -> dict:
     else:
         state_dict["ffn_weights"] = layer["ffn"]
     return state_dict
-
-
-def expected_layer_shapes(hf_config, layer_idx: int) -> dict[str, tuple[int, ...]]:
-    """``{state-dict path: shape}`` of everything ``layer_state_dict`` gives for the layer, from the config and its
-    schedules. Paths are ``"<key>"`` or ``"<key>/<name>"``; ``routed_expert_weights/<proj>`` is every expert's."""
-    c = hf_config
-    hidden, heads, rope = c.hidden_size, c.num_attention_heads, c.qk_rope_head_dim
-    nope_layer = ttMLA.is_nope_layer(c, layer_idx)
-    # A NoPE layer has no rotary part: its q and k nope width is the whole qk width, and its latent no rope columns.
-    qk_nope = c.qk_nope_head_dim + (rope if nope_layer else 0)
-    shapes = {
-        "attn_norm_weight": (hidden,),
-        "ffn_norm_weight": (hidden,),
-        "mla_weights/q_proj.weight": (heads * (c.qk_nope_head_dim + rope), hidden),
-        "mla_weights/kv_b_proj.weight": (heads * (qk_nope + c.v_head_dim), c.kv_lora_rank),
-        "mla_weights/o_proj.weight": (hidden, heads * c.v_head_dim),
-        "mla_weights/softmax_scaling.scale": (heads,),
-        "mla_weights/softmax_scaling.bias": (heads,),
-    }
-    if ttMLA.owns_kv(c, layer_idx):
-        shapes["mla_weights/kv_a_proj_with_mqa.weight"] = (c.kv_lora_rank + (0 if nope_layer else rope), hidden)
-        shapes["mla_weights/kv_a_layernorm.weight"] = (c.kv_lora_rank,)
-    if c.indexer_types[layer_idx] == "full":
-        index_heads, index_dim = c.index_n_heads, c.index_head_dim
-        for name, shape in {
-            "indexer.q_input_norm.weight": (hidden,),
-            "indexer.q_input_norm.bias": (hidden,),
-            "indexer.wq_b.weight": (index_heads * index_dim, hidden),
-            "indexer.wk.weight": (index_dim, hidden),
-            "indexer.k_norm.weight": (index_dim,),
-            "indexer.k_norm_bias.weight": (index_dim,),
-            "indexer.weights_proj.weight": (index_heads, hidden),
-            "indexer.softmax_scaling.scale": (index_heads,),
-            "indexer.softmax_scaling.bias": (index_heads,),
-        }.items():
-            shapes[f"mla_weights/{name}"] = shape
-    if layer_idx < c.first_k_dense_replace:
-        inter = c.intermediate_size
-        shapes.update(
-            {
-                "ffn_weights/gate_proj": (inter, hidden),
-                "ffn_weights/up_proj": (inter, hidden),
-                "ffn_weights/down_proj": (hidden, inter),
-            }
-        )
-    else:
-        inter = c.moe_intermediate_size
-        shapes["gate_weights/weight"] = (c.n_routed_experts, hidden)
-        for key in ("shared_expert_weights", "routed_expert_weights"):
-            shapes.update(
-                {
-                    f"{key}/gate_proj": (inter, hidden),
-                    f"{key}/up_proj": (inter, hidden),
-                    f"{key}/down_proj": (hidden, inter),
-                }
-            )
-    return shapes
-
-
-def check_layer_state_dict(state_dict: dict, hf_config, layer_idx: int, *, experts_to_check: int = 1) -> None:
-    """Raise ValueError unless ``state_dict`` holds exactly the tensors of ``expected_layer_shapes``, at those shapes.
-
-    Of the routed experts, the count and the first ``experts_to_check`` experts are checked (each check reads one
-    expert from the checkpoint)."""
-    expected = expected_layer_shapes(hf_config, layer_idx)
-    found: dict[str, tuple[int, ...]] = {}
-    for key, value in state_dict.items():
-        if key == "routed_expert_weights":
-            if len(value) != hf_config.n_routed_experts:
-                raise ValueError(
-                    f"layer {layer_idx}: {len(value)} routed experts, expected {hf_config.n_routed_experts}"
-                )
-            for expert in range(experts_to_check):
-                for name, tensor in value[expert].items():
-                    shape = tuple(tensor.shape)
-                    if found.setdefault(f"{key}/{name}", shape) != shape:
-                        raise ValueError(f"layer {layer_idx}: routed expert {expert} {name} {shape} differs")
-        elif isinstance(value, dict):
-            found.update({f"{key}/{name}": tuple(tensor.shape) for name, tensor in value.items()})
-        else:
-            found[key] = tuple(value.shape)
-    problems = [f"missing {path}" for path in sorted(set(expected) - set(found))]
-    problems += [f"unexpected {path}" for path in sorted(set(found) - set(expected))]
-    problems += [
-        f"{path} {found[path]} != {expected[path]}"
-        for path in sorted(set(found) & set(expected))
-        if found[path] != expected[path]
-    ]
-    if problems:
-        raise ValueError(f"layer {layer_idx} state dict does not match the config: " + "; ".join(problems))
 
 
 def experts_per_chip(hf_config, mesh_shape) -> int:
@@ -329,7 +238,6 @@ def build_missing_layer_caches(
             continue
         logger.info(f"layer {layer_idx}: reading the checkpoint and building the cache at {cache_path}")
         state_dict = layer_state_dict(checkpoint, layer_idx)
-        check_layer_state_dict(state_dict, hf_config, layer_idx)
         build_layer_cache(state_dict, layer_idx, cache_path, mesh_device, hf_config, sp_axis=sp_axis)
         del state_dict
         if not layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, sp_axis=sp_axis):

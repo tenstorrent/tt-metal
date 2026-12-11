@@ -66,40 +66,6 @@ def _cache_path(monkeypatch) -> Path:
 # Shapes and names, from the config alone
 # ---------------------------------------------------------------------------------------------------------------
 
-# Hand-written from config.json: hidden 6144, 64 heads, qk_nope 64 + qk_rope 64, v 128, kv_lora 512, indexer 32 x 128,
-# dense FFN 24576 (layer 0), MoE I 6144 with 128 experts.
-_ATTENTION = {"q_proj.weight": (8192, 6144), "o_proj.weight": (6144, 8192), "softmax_scaling.scale": (64,)}
-_INDEXER = {
-    "indexer.wq_b.weight": (4096, 6144),
-    "indexer.wk.weight": (128, 6144),
-    "indexer.k_norm_bias.weight": (128,),
-    "indexer.weights_proj.weight": (32, 6144),
-    "indexer.q_input_norm.bias": (6144,),
-    "indexer.softmax_scaling.scale": (32,),
-}
-
-
-@pytest.mark.parametrize(
-    "layer, kv_a, kv_b, indexer, ffn",
-    [
-        (0, (576, 6144), (12288, 512), True, ("ffn_weights/gate_proj", (24576, 6144))),  # dense, RoPE, full indexer
-        (3, (512, 6144), (16384, 512), True, ("routed_expert_weights/gate_proj", (6144, 6144))),  # NoPE: no rope part
-        (17, (576, 6144), (12288, 512), False, ("shared_expert_weights/down_proj", (6144, 6144))),  # shared indexer
-        (39, None, (16384, 512), True, ("gate_weights/weight", (128, 6144))),  # NoPE, reads layer 35's KV
-    ],
-)
-def test_expected_layer_shapes(layer, kv_a, kv_b, indexer, ffn):
-    shapes = W.expected_layer_shapes(CONFIG, layer)
-    for name, shape in _ATTENTION.items():
-        assert shapes[f"mla_weights/{name}"] == shape
-    assert shapes["mla_weights/kv_b_proj.weight"] == kv_b
-    assert shapes.get("mla_weights/kv_a_proj_with_mqa.weight") == kv_a
-    assert ("mla_weights/kv_a_layernorm.weight" in shapes) == (kv_a is not None)
-    for name, shape in _INDEXER.items():
-        assert shapes.get(f"mla_weights/{name}") == (shape if indexer else None)
-    assert shapes[ffn[0]] == ffn[1]
-    assert ("ffn_weights/gate_proj" in shapes) == (layer == 0)
-
 
 def test_a_layer_that_owns_no_kv_has_no_kv_a_stems(expect_error):
     """A layer that reads another layer's KV (39 reads 35's) owns no KV branch: its cache stems have no kv_a."""
@@ -172,49 +138,6 @@ def test_mla_weights_names_the_indexer_k_norm_bias_as_ttindexer_does():
     assert sorted(out) == ["indexer.k_norm.weight", "indexer.k_norm_bias.weight", "q_proj.weight"]
 
 
-def _meta_state_dict(layer: int) -> dict:
-    """A state dict of meta tensors at the expected shapes (no memory)."""
-    sd: dict = {}
-    for path, shape in W.expected_layer_shapes(CONFIG, layer).items():
-        key, _, name = path.partition("/")
-        tensor = torch.empty(shape, device="meta")
-        if key == "routed_expert_weights":
-            sd.setdefault("_expert", {})[name] = tensor
-        elif name:
-            sd.setdefault(key, {})[name] = tensor
-        else:
-            sd[key] = tensor
-    if "_expert" in sd:
-        sd["routed_expert_weights"] = [sd.pop("_expert")] * CONFIG.n_routed_experts
-    return sd
-
-
-@pytest.mark.parametrize(
-    "layer, corrupt, message",
-    [
-        (
-            39,
-            lambda sd: sd["mla_weights"].update({"kv_a_layernorm.weight": torch.empty(512, device="meta")}),
-            "unexpected",
-        ),
-        (35, lambda sd: sd["mla_weights"].pop("kv_a_proj_with_mqa.weight"), "missing"),
-        (
-            3,
-            lambda sd: sd["mla_weights"].update({"kv_a_proj_with_mqa.weight": torch.empty(576, 6144, device="meta")}),
-            "!=",
-        ),
-        (1, lambda sd: sd.update({"routed_expert_weights": sd["routed_expert_weights"][:127]}), "127 routed experts"),
-    ],
-    ids=["kv-sharing-layer-with-kv_a", "kv-owner-without-kv_a", "nope-layer-with-rope-columns", "expert-count"],
-)
-def test_check_layer_state_dict_rejects(expect_error, layer, corrupt, message):
-    sd = _meta_state_dict(layer)
-    W.check_layer_state_dict(sd, CONFIG, layer)  # the uncorrupted dict passes
-    corrupt(sd)
-    with expect_error(ValueError, message):
-        W.check_layer_state_dict(sd, CONFIG, layer)
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # The real checkpoint
 # ---------------------------------------------------------------------------------------------------------------
@@ -224,7 +147,6 @@ def test_check_layer_state_dict_rejects(expect_error, layer, corrupt, message):
 @pytest.mark.parametrize("layer", REAL_LAYERS)
 def test_real_layer_state_dict(checkpoint, layer):
     sd = W.layer_state_dict(checkpoint, layer)
-    W.check_layer_state_dict(sd, CONFIG, layer)
     # The state dict carries the checkpoint's tensors under the shared names: q_proj is wq dequantized.
     assert torch.equal(sd["mla_weights"]["q_proj.weight"], checkpoint.tensor(f"layers.{layer}.attention.wq.weight"))
     assert sd["mla_weights"]["q_proj.weight"].dtype == torch.bfloat16
