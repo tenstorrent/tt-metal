@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only contracts for W1.2 (prefetcher scaling) and W1.3 (Saturn 3 MiB L1 / 120B memory budgets).
+"""Host-only unit tests for parameterized prefetcher topology and expert L1 output sizing.
 
 No device is opened: every test runs purely on the host in milliseconds.
 """
@@ -15,7 +15,6 @@ from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
 
 _MIB = 1 << 20
-_GIB = 1 << 30
 _SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
 
 
@@ -39,7 +38,7 @@ def _fake_weight(shape, dtype, device):
 
 
 # ---------------------------------------------------------------------------
-# W1.2: Parameterized NUM_PREFETCH_NODES, receiver grids, and DRAM banks
+# Parameterized NUM_PREFETCH_NODES, receiver grids, and DRAM banks
 # ---------------------------------------------------------------------------
 
 
@@ -186,7 +185,7 @@ def test_120b_projection_width_fits_saturn_3node_and_2node(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# W1.3: gate_up_output_memory_config tile-byte fix & Saturn Slide 2/3 budgets
+# Expert L1 output memory config and ring sizing under 3 MiB L1
 # ---------------------------------------------------------------------------
 
 
@@ -237,62 +236,16 @@ def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
         )
 
 
-def test_saturn_gpt_oss_120b_memory_budget_contracts():
-    """Enforce Saturn Slide 2 (1-Mod B=1 S=128K) & Slide 3 (8-Mod TP=8 B=4 S=128K) memory budgets.
-
-    Architecture constants from models/experimental/ops/quasar/gpt_oss/configs/gpt-oss-120b/config.json.
-    """
-    n_layers = 36
-    n_full_attn_layers = n_layers // 2  # 18 full-attention + 18 sliding-window-128 layers
-    n_swa_layers = n_layers // 2
-    swa_window = 128
-    hidden = 2880
-    intermediate = 2880
-    num_experts = 128
-    num_kv_heads = 8
-    head_dim = 64
-    vocab = 201088
-    seq_len = 128 * 1024
-
-    # 1. MXFP4 expert weights (544 B per 32x32 tile = 0.53125 B/elem) + BF16 dense weights
-    mxfp4_bytes_per_elem = 544 / 1024
-    expert_elems_per_layer = num_experts * 3 * hidden * intermediate
-    dense_attn_elems_per_layer = hidden * 5120 + 4096 * hidden + hidden * num_experts
-    embed_and_lm_head_elems = 2 * vocab * hidden
-
-    total_120b_mxfp4_bytes = (
-        n_layers * (expert_elems_per_layer * mxfp4_bytes_per_elem + dense_attn_elems_per_layer * 2)
-        + embed_and_lm_head_elems * 2
-    )
-    tp8_per_mod_120b_bytes = total_120b_mxfp4_bytes / 8
-    # Full 120B MXFP4 (~61 GB) lives in HBF; per-module TP=8 shard (~7.6 GB) fits in 32 GiB 8-view ttsim DRAM.
-    assert 55 * _GIB < total_120b_mxfp4_bytes < 68 * _GIB
-    assert tp8_per_mod_120b_bytes < 10 * _GIB
-
-    # Full 24-layer 20B MXFP4 (~10.2 GB) also fits inside 32 GiB 8-view ttsim DRAM.
-    total_20b_mxfp4_bytes = (
-        24 * (32 * 3 * hidden * intermediate * mxfp4_bytes_per_elem + dense_attn_elems_per_layer * 2)
-        + embed_and_lm_head_elems * 2
-    )
-    assert total_20b_mxfp4_bytes < 16 * _GIB
-
-    # 2. Hybrid KV cache at S=128K (18 full-attn layers at 128K + 18 SWA layers at 128 tokens)
-    kv_8bit_b1_1mod = (n_full_attn_layers * seq_len + n_swa_layers * swa_window) * 2 * num_kv_heads * head_dim * 1
-    kv_8bit_b4_tp8_per_mod = kv_8bit_b1_1mod * 4 / 8
-    assert abs(kv_8bit_b1_1mod / _GIB - 2.25) < 0.01
-    assert abs(kv_8bit_b4_tp8_per_mod / _GIB - 1.125) < 0.01
-
-    # 3. 1K-chunk prefill peak activation envelope <= 37 MiB (Saturn L1 + L3 budget).
-    # Attention and MoE execute sequentially in DecoderLayer (attention intermediates are freed before MLP).
-    chunk_tokens = 1024
-    peak_attn_1k_bf16_bytes = chunk_tokens * (hidden + hidden + 5120 + hidden) * 2  # ~26.9 MiB
-    peak_moe_1k_bf16_bytes = chunk_tokens * (hidden + hidden + 4 * intermediate) * 2  # ~33.75 MiB (routed top-4)
-    assert max(peak_attn_1k_bf16_bytes, peak_moe_1k_bf16_bytes) <= 37 * _MIB
-
-    # 4. Saturn 3 MiB per-core L1 envelope: MXFP4 2-K-block prefetch ring on 3 nodes fits well inside 1 MiB budget
-    mxfp4_ring_3node_tp1 = 2 * 2 * (90 // 3) * 544  # 2 double-buf * 2 K-blocks * 30 N-tiles * 544 B = 65,280 B
-    mxfp4_ring_3node_tp8 = 2 * 2 * (12 // 3) * 544  # 2 double-buf * 2 K-blocks * 4 N-tiles * 544 B = 8,704 B
-    assert mxfp4_ring_3node_tp1 < prefetch._RING_BUDGET
-    assert mxfp4_ring_3node_tp8 < prefetch._RING_BUDGET
-    # Even with the ring reserved, > 2.5 MiB remains per Saturn core for matmul output & partial buffers.
-    assert _SATURN_L1_BYTES - mxfp4_ring_3node_tp1 > 2.5 * _MIB
+def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    if not hasattr(ttnn, "mxfp4"):
+        pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    dev_saturn = _fake_device(1, 3, dram_x=8)
+    tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
+    tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
+    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
+    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring < prefetch._RING_BUDGET
+    assert tp8_ring < prefetch._RING_BUDGET
+    assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB

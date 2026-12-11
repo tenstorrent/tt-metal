@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""W2.1: Screen GPT-OSS-120B expert matmul shapes with native Quasar MXFP4 (and MXFP8 baseline).
+"""Screen GPT-OSS-120B expert matmul shapes with native Quasar MXFP4 (and MXFP8 over prefetcher).
 
 GPT-OSS-120B expert dimensions (hidden=2880, intermediate=2880, 128 experts):
   - TP=1 (1-Module):  gate/up/down -> K=2880, N=2880 (90 tiles)
@@ -91,7 +91,7 @@ def _check_mx_output(got: torch.Tensor, expected: torch.Tensor, label: str, pcc_
     got_f = got.float()
     assert torch.isfinite(got_f).all(), f"{label}: non-finite values in device output"
     pcc = _pcc(got_f, expected.float())
-    logger.info(f"[W2.1 MX screen] {label}: PCC={pcc:.6f} (threshold={pcc_threshold})")
+    logger.info(f"[MX screen] {label}: PCC={pcc:.6f} (threshold={pcc_threshold})")
     assert pcc >= pcc_threshold, f"{label}: PCC={pcc:.6f} < {pcc_threshold}"
 
 
