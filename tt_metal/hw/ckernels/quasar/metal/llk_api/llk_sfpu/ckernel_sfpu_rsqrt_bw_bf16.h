@@ -72,7 +72,7 @@ inline void calculate_rsqrt_bw_bf16() {
         vInt x_exp = exexp(x_class, ExponentMode::Biased);
         v_if(x_exp >= 255) {
             result = 0.0f;
-            v_if(vFloat(dst_reg[d]) < 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
+            v_if(x_class < 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
             v_if(exman(x_class) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;

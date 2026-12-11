@@ -49,9 +49,8 @@ inline void calculate_elu_bw_bf16() {
         v_if(x <= 0.0f) { result = scaled0; }
         v_endif;
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
-        vFloat x_class = dst_reg[d];
-        vInt x_exp = exexp(x_class, ExponentMode::Biased);
-        v_if(x_exp >= 255 && exman(x_class) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
+        vInt x_exp = exexp(x, ExponentMode::Biased);
+        v_if(x_exp >= 255 && exman(x) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
         dst_reg[d] = result;
     }
