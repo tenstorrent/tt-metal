@@ -5938,6 +5938,49 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   candidate with it after the others, best-first by a hard whole-run bound, each run abandoned once its hard bound on T
   passes the best (C++ threads). Debug hook `1D_ILR=0`: the fluid il price (§2.30 / round 6) as before. estimate() stays
   the fluid price; `estimate_req` / `req_bound` give the request price of one config.
+- **Round 12 (ILNOC1, measured offline, device A/B pending): the cross-door responses leave NoC0.** The il read's excess
+  over its whole-run bound is the door's DOOR_RD = 8 accepted reads held until their responses leave the door's NIU
+  (exact il_req, one change at a time on pcn 122 ibw 2 / 115 ibw 2 / 46 ibw 4 / 33 ibw 4 / 108 ibw 1 / chip 0's 81 ibw 1:
+  excess 16.4 / 4.8 / 6.8 / 5.0 / 1.3 / 2.1 %; unlimited door slots 1.9 / 0.8 / 0.05 / 0.05 / 1.4 / 0.5 %; in0 slots
+  + 1 / + 2, in1 slots + 1, NIU queue 40 with VC buffers 32: no change; a reader lookahead of one block: worse, up to 33
+  %). The slots are held because row 11 has two doors (bank 0 at (0,11), bank 4 at (9,11), the pre-relocation views):
+  on NoC0 (X then Y) bank 4's responses to readers west of x 9 wrap round through (0,11) -> (1,11), bank 0's to readers
+  east of x 9 pass (9,11) -> (10,11), and each door's slots wait behind the other's packets (a door with only its own
+  packets on its first link never waits: DOOR_LAT + FL = 180 <= DOOR_RD x door_cyc = 185.5 cycles at 1.349 GHz).
+  - **The change (debug hook `1D_ILNOC1=1`, off by default; `mode1d_program.cpp`, kernels `mm2d_in1_sender_writer.cpp`
+    under AMM_IL_NOC1, new `in0r_il.cpp`):** each receiver core reads the other side's door of the shared-row pair on
+    NoC1 (Y then X, north then west), from its NoC1 RISC: west cores (physical x < 9) the east bank, east cores the west
+    bank. The pair: the two banks (one of 0-3, one of 4-7) whose NoC0 endpoints share a row, from tt-metal's bank ->
+    worker anchors (WeightLayout::readers, j = 0), i.e. the die's runtime DRAM view; exactly one pair or none (none:
+    the program is unchanged). The NoC1 reads go through the weight's TensorAccessor on the NoC1 RISC, whose bank
+    coordinates are the NoC1 endpoints of the runtime view (pre / post SYS-4948 relocation alike; nothing hard-coded).
+    K1: RISCV_0 (in1 reader, writer) keeps NoC0, RISCV_1 (in0 receiver, wr_r1 writer) keeps NoC1. K2: the in0 sender
+    core reads everything on NoC0 as before (its NoC1 RISC runs the linked multicast); a receiver opens no multicast.
+    L1: three semaphores (ids 4-6: RISCV_0's block count, its block address, RISCV_1's count); no CB change.
+  - **The handoff, per block b:** RISCV_0 reserves in1 block b, stores its address, then its count b + 1 (one hart's
+    stores land in order), reads its tiles but the cross-door bank's, waits for its read barrier, then for RISCV_1's
+    count >= b + 1, then pushes block b. RISCV_1 (in0r_il.cpp): reserves in0 slot b, sends its credit to the sender,
+    waits for RISCV_0's count >= b + 1, issues its tiles of block b into that address, waits for the in0 data (VALID),
+    pushes in0 b, waits for its read barrier, posts its count b + 1. **No deadlock under any ordering:** RISCV_1 waits
+    on RISCV_0's count of block b only after its credit for b is sent (so the in0 multicast of b never waits on it);
+    RISCV_0 posts that count after reserving in1 slot b, which needs compute to release in1 block b - nslot1, which
+    needs in0 b - nslot1 and in1 b - nslot1, both pushed in iterations before b; RISCV_0 waits for RISCV_1's count of
+    b, which needs in0 slot b (released by compute of b - nslot0: earlier blocks), the in0 VALID of b (the sender's
+    multicast needs every receiver's credit of b, sent before any wait of RISCV_1 in iteration b) and RISCV_1's own
+    reads of b (RISCV_0's address and count are posted before RISCV_0 waits). Every wait is on an earlier block or on
+    a post the other side makes before its own wait in the same block; the counts only grow (no reset races).
+  - **wr_r1 (DRAM output: the writer on RISCV_1):** in0r_il.cpp runs the output writes after its block loop, as
+    in0r_wr.cpp does; its reads of every block have passed their barrier first, so writes and cross-door reads never
+    interleave on that RISC (one RISC per NoC still).
+  - **Offline (two-NoC exact model, fp_model/ibw/ilcf/il2.hpp: each NoC's own routers, VC buffers, links and NIUs; with
+    every read on NoC0 it reproduces il_req bit for bit; NoC1 background: the in0 multicast of Mt x ibw pages per block
+    over the readers' box and the credits):** the busiest link becomes each door's own first link (38.8k packets) and
+    the doors bind (900k cycles); the simulator's best on all 8 recorded harvests goes from 809-835 to 685-691 us
+    (-15 to -18 %); the multicast background moves T by -1.0 .. +1.8 %. With the change the whole-run bound is still
+    not the price (excess 5.6 % median at ibw 1, 16-23 % at ibw >= 4; the doors then starve together: request-network
+    head-of-line, VC buffers 16 -> 32 halve the ibw 4 excess; in0 slots + 1 cuts pcn 115 ibw 2's 6.9 -> 2.4 %; a reader
+    lookahead still hurts): pricing is parked until the device confirms the arrangement. Pre-registered A/B predictions:
+    fp_model/ibw/results/pred_ilnoc1/.
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
