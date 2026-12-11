@@ -468,7 +468,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | Field | Contents |
 |---|---|
 | `user` | The `header=` dict, checked at save to be JSON that reads back as written. `dcp.read_header(dir)` returns it without touching a device. Every field `save` writes is required on read, `train_state` included. |
-| `train_state` | Scheduler state, one copy for the group; dataloader state, one copy when the ranks' agree and one per rank (`dataloader_ranks`) when they differ; and an RNG block with one entry per rank, keyed by position in the group: the ttml generator, `ttml.init`'s weight-initialization generator, Python's, NumPy's, and torch's CPU generator when torch is imported. |
+| `train_state` | Scheduler state, one copy for the group; dataloader state, one copy when the ranks' states agree and one per rank (`dataloader_ranks`) when they differ; and an RNG block with one entry per rank, keyed by position in the group: the ttml generator, `ttml.init`'s weight-initialization generator, Python's, NumPy's, and torch's CPU generator when torch is imported. |
 | `checkpoint_id` | The directory's final name, so a copied or renamed checkpoint can be told apart from its source. |
 
 ### Rank numbers
