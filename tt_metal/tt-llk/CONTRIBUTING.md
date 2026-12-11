@@ -193,7 +193,7 @@ If you prefer to set up pre-commit manually or need to reinstall it, follow thes
 
 ### `clangd` setup for IDE Integration
 
-`tt-llk` headers and tests are indexed directly alongside the rest of `tt-metal` (across Wormhole, Blackhole, and Quasar) via the root `clangd` CMake workflow. From the `tt-metal` repository root, run:
+`tt-llk` headers are indexed directly alongside the rest of `tt-metal` (across Wormhole, Blackhole, and Quasar) via the root `clangd` CMake workflow. From the `tt-metal` repository root, run:
 
 ```bash
 cmake --workflow --preset clangd

@@ -117,7 +117,19 @@ list(
 set(COMPUTE_KERNEL_FILES "")
 set(DATAFLOW_KERNEL_FILES "")
 foreach(file ${ALL_KERNEL_FILES})
-    if(file MATCHES "/(dataflow|dm)/" OR file MATCHES "/(reader|writer|datamovement)[^/]*\\.(cpp|cc)$")
+    if(
+        file
+            MATCHES
+            "/(dataflow|dm|dispatch/kernels|fabric/impl/kernels)/"
+        OR (
+            NOT file
+                MATCHES
+                "/compute/"
+            AND file
+                MATCHES
+                "(reader|writer|datamovement)[^/]*\\.(cpp|cc)$"
+        )
+    )
         list(APPEND DATAFLOW_KERNEL_FILES ${file})
     else()
         list(APPEND COMPUTE_KERNEL_FILES ${file})
@@ -243,7 +255,6 @@ endif()
 set(_LLK_ROOT "${PROJECT_SOURCE_DIR}/tt_metal/tt-llk")
 set(_LLK_COMMON_INCLUDES
     "${_LLK_ROOT}/common"
-    "${_LLK_ROOT}/tests/helpers/include"
     "${PROJECT_SOURCE_DIR}/tt_metal/hw/inc"
 )
 set(_LLK_COMMON_DEFINES
@@ -287,33 +298,13 @@ endfunction()
 
 file(GLOB_RECURSE _LLK_WH_FILES "${_LLK_ROOT}/tt_llk_wormhole_b0/*.h")
 file(GLOB_RECURSE _LLK_COMMON_FILES "${_LLK_ROOT}/common/*.h")
-file(
-    GLOB_RECURSE _LLK_TEST_FILES
-    "${_LLK_ROOT}/tests/*.h"
-    "${_LLK_ROOT}/tests/sources/*.cpp"
-)
-set(_LLK_WH_TEST_FILES "")
-set(_LLK_BH_TEST_FILES "")
-set(_LLK_QSR_TEST_FILES "")
-foreach(file ${_LLK_TEST_FILES})
-    if(file MATCHES "/(sfpi|build|fused_tests)/")
-        continue()
-    elseif(file MATCHES "quasar")
-        list(APPEND _LLK_QSR_TEST_FILES ${file})
-    elseif(file MATCHES "blackhole")
-        list(APPEND _LLK_BH_TEST_FILES ${file})
-    else()
-        list(APPEND _LLK_WH_TEST_FILES ${file})
-    endif()
-endforeach()
-
 file(GLOB_RECURSE _LLK_BH_FILES "${_LLK_ROOT}/tt_llk_blackhole/*.h")
 file(GLOB_RECURSE _LLK_QSR_FILES "${_LLK_ROOT}/tt_llk_quasar/*.h")
 
 _tt_add_llk_index_target(
     tt_llk_wormhole_index
     "wh-ilp32"
-    FILES ${_LLK_WH_FILES} ${_LLK_COMMON_FILES} ${_LLK_WH_TEST_FILES}
+    FILES ${_LLK_WH_FILES} ${_LLK_COMMON_FILES}
     DEFINES ARCH_WORMHOLE LLK_BOOT_MODE_BRISC
     INCLUDES
         "${_LLK_ROOT}/tt_llk_wormhole_b0/common/inc"
@@ -327,7 +318,7 @@ _tt_add_llk_index_target(
 _tt_add_llk_index_target(
     tt_llk_blackhole_index
     "bh-ilp32"
-    FILES ${_LLK_BH_FILES} ${_LLK_BH_TEST_FILES}
+    FILES ${_LLK_BH_FILES}
     DEFINES ARCH_BLACKHOLE LLK_BOOT_MODE_BRISC
     INCLUDES
         "${_LLK_ROOT}/tt_llk_blackhole/common/inc"
@@ -341,7 +332,7 @@ _tt_add_llk_index_target(
 _tt_add_llk_index_target(
     tt_llk_quasar_index
     "qsr32-ilp32"
-    FILES ${_LLK_QSR_FILES} ${_LLK_QSR_TEST_FILES}
+    FILES ${_LLK_QSR_FILES}
     DEFINES ARCH_QUASAR LLK_BOOT_MODE_TRISC LLK_TRISC_ISOLATE_SFPU
     INCLUDES
         "${_LLK_ROOT}/tt_llk_quasar/common/inc"
