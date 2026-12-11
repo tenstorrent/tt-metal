@@ -19,6 +19,10 @@
 // callers pass base_addr = cb_write_address(...) and a compile-time page_stride derived from the output
 // descriptor (fifo_page_size == a single tile size assumption -- see experimental/2_0/llk_pack_untilize.h).
 
+// Fp8_e4m3 in one-tile blocks of a wider row loses data (#59140): the packer pads each 32-byte stream to 64 bytes.
+[[gnu::error("pack untilize: an Fp8_e4m3 output needs blocks of two or more tiles when a row has several blocks (#59140)")]] void
+pack_untilize_fp8_output_needs_blocks_of_two_or_more_tiles();
+
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
@@ -31,6 +35,11 @@ inline void llk_pack_untilize_init_impl(
     const std::uint32_t face_r_dim,
     const std::uint32_t num_faces) {
     LLK_ASSERT_BLOCK(are_packers_configured_correctly(pack_src_format, pack_dst_format));
+    if constexpr (block_ct_dim == 1 && full_ct_dim > 1 && !narrow_row) {
+        if (__builtin_constant_p(pack_dst_format) && static_cast<DataFormat>(pack_dst_format) == DataFormat::Fp8_e4m3) {
+            pack_untilize_fp8_output_needs_blocks_of_two_or_more_tiles();
+        }
+    }
 
     if constexpr (narrow_row || row_num_datums != TILE_C_DIM) {
         // Narrow-row packing is not modelled yet: https://github.com/tenstorrent/tt-metal/issues/56088
