@@ -1649,7 +1649,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
     reader_rt[0][0] = [a.buffer_address(), b.buffer_address(), tiles]
     writer_rt[0][0] = [out.buffer_address(), tiles]
     compute_rt[0][0] = [tiles]
-    binary = int(mode in (4, 5))
+    binary = int(mode in (4, 5, 7, 10))
     f32 = ttnn.float32
     cbs = [_cb(0, f32, 2, core_set), _cb(1, f32, 2, core_set), _cb(16, f32, 2, core_set)]
     kernels = [

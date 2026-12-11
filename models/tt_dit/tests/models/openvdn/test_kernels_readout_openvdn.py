@@ -447,4 +447,10 @@ def test_sfpu_exhaustive(mesh_device):
     )
     if int((differ & ~_near_tie(prod, 1 / 1024)).sum()):
         failures.append("gate multiply differs away from ties")
+    for mode, want in ((7, g), (8, 2 * a), (9, a * a), (10, a * g), (11, a.bfloat16().float())):
+        got_m = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt if mode in (7, 10) else None, mode)).float()
+        logger.info(
+            f"probe mode {mode}: max |got - want| {(got_m - want).abs().max().item():.3e}, "
+            f"examples {[got_m.reshape(-1)[:4].tolist(), want.reshape(-1)[:4].tolist()]}"
+        )
     assert not failures, "; ".join(failures)

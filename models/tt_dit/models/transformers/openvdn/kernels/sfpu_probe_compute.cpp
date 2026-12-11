@@ -29,6 +29,29 @@ inline void probe_silu() { vdn::silu_fast_tiles<1>(); }
 inline void probe_sigmoid() { vdn::sigmoid_fast_tiles<1>(); }
 inline void probe_sigmoid_fp32() { vdn::sigmoid_fast_tiles<1, false>(); }
 inline void probe_mul() { vdn::mul_round_tiles<1, 1>(); }
+// Bisection: 7 tile 0 <- tile 1; 8 tile 0 <- tile 0 * 2; 9 tile 0 <- tile 0 * tile 0; 10 tile 0 <- tile 0 * tile 1
+// (no rounding); 11 tile 0 <- bf16(tile 0) (convert only).
+template <int M>
+inline void probe_bisect() {
+#pragma GCC unroll 1
+    for (int v = 0; v < 32; ++v) {
+        sfpi::vFloat y;
+        if constexpr (M == 7) {
+            y = sfpi::dst_reg[32];
+        } else if constexpr (M == 8) {
+            y = sfpi::dst_reg[0] * 2.0f;
+        } else if constexpr (M == 9) {
+            const sfpi::vFloat x = sfpi::dst_reg[0];
+            y = x * x;
+        } else if constexpr (M == 10) {
+            y = sfpi::dst_reg[0] * sfpi::dst_reg[32];
+        } else {
+            y = sfpi::convert<sfpi::vFloat16b>(sfpi::dst_reg[0], sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[0] = y;
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -41,7 +64,7 @@ constexpr uint32_t cb_out = 16;
 void kernel_main() {
     const uint32_t tiles = get_arg_val<uint32_t>(0);
     constexpr uint32_t MODE = get_compile_time_arg_val(0);
-    constexpr bool BINARY = MODE == 4 || MODE == 5;
+    constexpr bool BINARY = MODE == 4 || MODE == 5 || MODE == 7 || MODE == 10;
     constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
@@ -78,6 +101,8 @@ void kernel_main() {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::probe_sigmoid, 0, VectorMode::RC_custom)));
             } else if constexpr (MODE == 6) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::probe_sigmoid_fp32, 0, VectorMode::RC_custom)));
+            } else if constexpr (MODE >= 7) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::probe_bisect<MODE>, 0, VectorMode::RC_custom)));
             } else {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::probe_mul, 0, VectorMode::RC_custom)));
             }
