@@ -31,6 +31,7 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
+#include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_fabric_test_interfaces.hpp"
 #include "tt_fabric_test_common_types.hpp"
@@ -2086,12 +2087,78 @@ public:
                 }
             }
         } else {
-            // Multicast: use the centralized trunk-and-spine logic
-            auto edges = get_multicast_traffic_edges(src_coord, hops, mesh_shape);
+            // For 2D multicast, trace the exact links encoded by encode_2d_mcast_maps() (including canonical reverse
+            // tree tie-breaks on Torus axes when both E and W or N and S hops are active), rather than assuming
+            // independent linear spines.
+            const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+            const auto* y_topo = is_2D_routing_enabled() ? control_plane.axis_topology(src_node_id.mesh_id, 0) : nullptr;
+            const auto* x_topo = is_2D_routing_enabled() ? control_plane.axis_topology(src_node_id.mesh_id, 1) : nullptr;
+            if (y_topo != nullptr && x_topo != nullptr) {
+                const auto& mesh_graph = control_plane.get_mesh_graph();
+                const uint32_t y_size = static_cast<uint32_t>(y_topo->axis_len);
+                const uint32_t x_size = static_cast<uint32_t>(x_topo->axis_len);
+                const uint32_t root_y = src_coord[0];
+                const uint32_t root_x = src_coord[1];
+                const auto hop_count = [&](RoutingDirection dir) -> uint32_t {
+                    auto it = hops.find(dir);
+                    return it == hops.end() ? 0u : it->second;
+                };
+                std::vector<uint8_t> mcast_trees(tt::tt_fabric::Routing2DCodec::MCAST_TREE_CAPACITY_BYTES, 0);
+                std::string failure;
+                const bool ok = tt::tt_fabric::embed_mcast_reverse_trees(
+                    mesh_graph,
+                    src_node_id.mesh_id,
+                    *y_topo,
+                    *x_topo,
+                    static_cast<int>(root_y),
+                    static_cast<int>(root_x),
+                    mcast_trees.data(),
+                    &failure);
+                TT_FATAL(ok, "2D multicast boundary trace failed for {}: {}", src_node_id, failure);
 
-            for (const auto& edge : edges) {
-                auto edge_node_id = get_fabric_node_id(src_node_id.mesh_id, edge.source);
-                traffic_per_boundary[edge_node_id][edge.direction]++;
+                std::vector<uint8_t> maps(y_size + x_size, 0);
+                tt::tt_fabric::encode_2d_mcast_maps(
+                    maps.data(),
+                    mcast_trees.data(),
+                    y_size,
+                    x_size,
+                    root_y,
+                    root_x,
+                    hop_count(RoutingDirection::N),
+                    hop_count(RoutingDirection::S),
+                    hop_count(RoutingDirection::E),
+                    hop_count(RoutingDirection::W));
+
+                for (uint32_t y = 0; y < y_size; ++y) {
+                    const uint8_t y_act = maps[y];
+                    const auto trunk_node = get_fabric_node_id(src_node_id.mesh_id, MeshCoordinate{y, root_x});
+                    if ((y_act & tt::tt_fabric::Routing2DCodec::ACTION_NORTH) != 0) {
+                        traffic_per_boundary[trunk_node][RoutingDirection::N]++;
+                    }
+                    if ((y_act & tt::tt_fabric::Routing2DCodec::ACTION_SOUTH) != 0) {
+                        traffic_per_boundary[trunk_node][RoutingDirection::S]++;
+                    }
+                    if ((y_act & tt::tt_fabric::Routing2DCodec::ACTION_LOCAL_DELIVER) != 0) {
+                        for (uint32_t x = 0; x < x_size; ++x) {
+                            const uint8_t x_act = maps[y_size + x];
+                            const auto spine_node = get_fabric_node_id(src_node_id.mesh_id, MeshCoordinate{y, x});
+                            if ((x_act & tt::tt_fabric::Routing2DCodec::ACTION_EAST) != 0) {
+                                traffic_per_boundary[spine_node][RoutingDirection::E]++;
+                            }
+                            if ((x_act & tt::tt_fabric::Routing2DCodec::ACTION_WEST) != 0) {
+                                traffic_per_boundary[spine_node][RoutingDirection::W]++;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 1D / fallback multicast: use the centralized trunk-and-spine logic
+                auto edges = get_multicast_traffic_edges(src_coord, hops, mesh_shape);
+
+                for (const auto& edge : edges) {
+                    auto edge_node_id = get_fabric_node_id(src_node_id.mesh_id, edge.source);
+                    traffic_per_boundary[edge_node_id][edge.direction]++;
+                }
             }
         }
 
