@@ -1616,6 +1616,35 @@ def test_finally_sees_a_loader_bound_before_a_handler_raises():
     )
 
 
+def _differing_finally_nest(depth, tail):
+    source = tail
+    for _level in range(depth):
+        source = (
+            "try:\n"
+            "    from importlib import import_module as load\n"
+            "    risky()\n"
+            "    load = fallback\n"
+            "finally:\n" + textwrap.indent(source, "    ")
+        )
+    return "from importlib import import_module as load\n" + source
+
+
+def test_nested_finally_reuses_cleanup_when_bindings_differ():
+    class CountingCollector(chk._ImportCollector):
+        def __init__(self):
+            super().__init__(_TTNN)
+            self.passes = 0
+
+        def visit_Pass(self, node):
+            self.passes += 1
+
+    for depth in (4, 12):
+        collector = CountingCollector()
+        collector.visit(ast.parse(_differing_finally_nest(depth, "pass")))
+        assert collector.passes == 2
+    assert statements(_differing_finally_nest(12, 'load("models")') + '\nload("models")\n', _TTNN) == ["load('models')"]
+
+
 def test_nested_finally_skips_a_second_visit_when_bindings_match():
     source = "pass"
     for _level in range(12):
