@@ -213,6 +213,8 @@ def test_conv_kv_kernel(mesh_device, shape, monkeypatch):
     [("0", ""), ("388", "")]  # all; compute only (no DRAM reads / writes, no halo exchange: 4 + 128 + 256)
     # Each kind of core alone, also compute only and with neither SFPU work nor more than one ELWMUL per tap (9).
     + [(d, kind) for kind in ("k", "v") for d in ("0", "388", "9")]
+    # v cores alone, each part switched off and combinations (SFPU 8, FPU 1, unpack volume 16, DRAM / halo / writes 388).
+    + [(d, "v") for d in ("8", "1", "16", "25", "396", "389", "404", "397", "413")]
     # The low-precision fidelity options.
     + [("0", "+fid3"), ("0", "+fid2")],
 )

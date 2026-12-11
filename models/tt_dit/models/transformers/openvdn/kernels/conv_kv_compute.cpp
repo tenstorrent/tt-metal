@@ -13,8 +13,8 @@
 //
 // TRISC0 unpacks, TRISC1 runs only FPU work, TRISC2 runs the SFPU work and the packs, on other Dst tiles at the same
 // time. Dst holds 8 fp32 tiles (no tile_regs flipping); each pair is handed between TRISC1 and TRISC2 by a Tensix
-// semaphore counting the filled tiles (max 2): S 6, 7 (spatial, packed to the ring), T 4, 5 (temporal: SiLU, then for
-// v packed out). k: the 4 SiLU tiles of the row in Dst 2..5 (SEM_N: 1 while they are there), Q 1 the sums of
+// semaphore counting the filled tiles (max 2): S 6, 7 (spatial, packed to the ring), T 0, 1 (temporal: SiLU, then for
+// v packed out). k: the 4 SiLU tiles of the row in Dst 0..3 (SEM_N: 1 while they are there), Q 4 the sums of
 // squares per token. TRISC2 zeroes each tile once packed (the FPU's ELWMULs accumulate).
 //
 // Spatial tap (i, j): SrcA = the window's 32 tokens shifted by (i - 2) gw + (j - 2) (two 512-datum UNPACRs, L then R
@@ -62,7 +62,9 @@ constexpr uint32_t LAG = 4;
 constexpr uint32_t RING = LAG + 3;
 constexpr uint32_t HALO = 3;
 constexpr uint32_t TAPS = 25;
-constexpr uint32_t Q_TILE = 1, K_T0 = 2, T_TILE = 4, S_TILE = 6;
+// Dst tiles. Each half of Dst (fp32: tiles 0-3, 4-7) serves one client at a time, so the SFPU's tiles (T, K) sit in
+// half 0 and the spatial tiles S, which the FPU fills while the SFPU runs, in half 1.
+constexpr uint32_t K_T0 = 0, T_TILE = 0, Q_TILE = 4, S_TILE = 6;
 constexpr uint32_t SEM_S = 0, SEM_T = 2, SEM_N = 7;
 // Timing knobs for the timing test only (results wrong): bit 0 one ELWMUL per tap, bit 3 no SFPU work on TRISC2,
 // bit 4 one 16-datum UNPACR per spatial tap. 0 in production.
