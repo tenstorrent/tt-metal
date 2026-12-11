@@ -23,31 +23,29 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t nblocks = get_arg_val<uint32_t>(1);
-    const uint32_t start_block = get_arg_val<uint32_t>(2);
-    const uint32_t nblocks_per_row = get_arg_val<uint32_t>(3);
-    const uint32_t tile_rows_per_batch = get_arg_val<uint32_t>(4);  // R_p / 32
-    const uint32_t logical_rows = get_arg_val<uint32_t>(5);         // R
-    const uint32_t logical_width = get_arg_val<uint32_t>(6);        // W
+    const uint32_t nblocks = get_arg(args::nblocks);
+    const uint32_t start_block = get_arg(args::start_block);
+    const uint32_t nblocks_per_row = get_arg(args::nblocks_per_row);
+    const uint32_t tile_rows_per_batch = get_arg(args::tile_rows_per_batch);  // R_p / 32
+    const uint32_t logical_rows = get_arg(args::logical_rows);                // R
+    const uint32_t logical_width = get_arg(args::logical_width);              // W
 
-    constexpr uint32_t bw_full = get_compile_time_arg_val(0);
-    constexpr uint32_t bw_last = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(2);
-    constexpr auto dst_args = TensorAccessorArgs<3>();
+    constexpr uint32_t bw_full = get_arg(args::bw_full);
+    constexpr uint32_t bw_last = get_arg(args::bw_last);
 
     constexpr uint32_t tile_height = 32;
     constexpr uint32_t tile_width = 32;
     constexpr uint32_t elem_bytes = 2;  // bf16 only (validated host-side)
 
     // Output pages are W-element logical sticks; the accessor's page size is the
-    // compile-time AlignedPageSize baked in by TensorAccessorArgs on the host.
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    // compile-time AlignedPageSize baked in by the host's tensor binding.
+    const auto s = TensorAccessor(tensor::dst);
 
     Noc noc;
-    DataflowBuffer dfb_out(cb_out);
+    DataflowBuffer dfb_out(dfb::out);
 
     // Blocks are tile-row-major over all batches: block -> (tile_row = b / nblocks_per_row,
     // pos = b % nblocks_per_row); tile_row -> (batch, row_in_batch). Maintained incrementally.
