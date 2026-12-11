@@ -102,7 +102,7 @@ DROP_PREFIX = (
     "-mno-tt-",
     "-ftree-",  # all tree-related options
     "-fno-tree-",
-    "--param=", # compilation parameters
+    "--param=",  # compilation parameters
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
     # Every LTO spelling, matched by prefix so the build's choice can change without
     # breaking lint again. clang's -flto= accepts only thin|full, so GCC's job-count
