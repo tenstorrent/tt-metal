@@ -2100,3 +2100,23 @@ restores bf16 / HiFi4 / fp32). The temporal layers keep bf16 q / o (`mem_merge` 
 
 The three past-frame precision changes together (fast GELU, LoFi matmuls, bf8 attention): 73.9 -> 67.7 ms for actions
 PCC 0.99923 -> 0.99911, back to this morning's level (0.99912 at 77.5 ms). Each has its own knob.
+
+### 2026-12-11: every MEM transfer carries h; the received K | V at LoFi (full policy 67.7 -> 67.2 ms)
+
+With C / D faster, all four chips of a camera now take about as long per temporal period (row-0 MEM ~18 ms, C / D
+done at ~17.5 ms), so the exchange schedule sets the pace. Per temporal layer (alone: 1-frame h ~60 us, 2-frame h ~84,
+1-frame K / V ~138, 2-frame K / V ~198), C and D each had ~420 us of transfers on their queue (C: CD, AC, CB;
+D: CD, DB, AD) and the schedule ended at ~474 us. Now A -> C, A -> D and C -> D carry h as well
+(`PI07_MEM_H_ALL=0` restores K / V there): C ~230 us of transfers + one 1-frame K | V linear, D ~230 + 1- and
+2-frame linears. The K | V linears (received past frames only) run at LoFi on the 12 x 10 grid with the auto config:
+1 frame 55 -> 41 us, 2 frames 107 -> 64 (alone; sharding the input first was no better).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf8 attention on past-frame chips | 67.7 ms | 43.2 | 24.6 | 46.2 | 0.99911 (0.99924) | 0.99950 |
+| + LoFi K \| V linears on B | 67.6 | 43.0 | 24.6 | 46.2 | 0.99916 (0.99925) | 0.99950 |
+| **+ h on every transfer** | **67.2** (min 67.1) | **42.6** | 24.6 | **46.0** | 0.99913 (0.99928) | 0.99950 |
+
+Not kept: B's 1-frame plain-layer SDPA at HiFi2 / bf16 DST / 128-256 chunks (132 -> 102 us alone, PCC 0.99974 vs
+0.99982): full policy unchanged (67.6 ms), B's own layers are not what row 0 waits on.
+Row 0 with no exchange at all (timing only): 41.4 ms vs 43.2 with it (before this change).

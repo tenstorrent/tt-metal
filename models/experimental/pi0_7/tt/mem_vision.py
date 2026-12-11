@@ -509,7 +509,8 @@ class TtMemVision:
                 bias=self.bkv[i],
                 dtype=self.kv_dt,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=at.compute_kernel_config_hifi4,
+                compute_kernel_config=_LOFI,  # past frames only (2 frames: 107 -> 64 us with the 12 x 10 grid)
+                core_grid=ttnn.CoreGrid(y=10, x=12),
             )
             for j in sorted(self.hslots)
         }
