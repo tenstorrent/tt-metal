@@ -440,7 +440,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_META] = ifa::cb::META;
         c[ct::CB_GAMMA] = ifa::cb::GAMMA;
         c[ct::CB_BETA] = ifa::cb::BETA;
-        c[ct::CB_REDUCE_SCALER] = ifa::cb::REDUCE_SCALER;
+        c[ct::CB_IDENT] = ifa::cb::IDENT;
         c[ct::R] = R;
         c[ct::KT_A] = plan.Kt_a;
         c[ct::KB_A] = plan.kb_a;
@@ -491,12 +491,12 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_META] = ifa::cb::META;
         c[ct::CB_GAMMA] = ifa::cb::GAMMA;
         c[ct::CB_BETA] = ifa::cb::BETA;
-        c[ct::CB_REDUCE_SCALER] = ifa::cb::REDUCE_SCALER;
+        c[ct::CB_IDENT] = ifa::cb::IDENT;
         c[ct::CB_LAND_K_FWD] = ifa::cb::LAND_K_FWD;
         c[ct::CB_K_PARTIAL] = ifa::cb::K_PARTIAL;
         c[ct::CB_W_PARTIAL] = ifa::cb::W_PARTIAL;
         c[ct::CB_KW_SEND] = ifa::cb::KW_SEND;
-        c[ct::CB_LN_STAT] = ifa::cb::LN_STAT;
+        c[ct::CB_FP32_SRCA_FMT] = ifa::cb::FP32_SRCA_FMT;
         c[ct::CB_K_CACHE] = ifa::cb::K_CACHE;
         c[ct::CB_WEIGHTS_OUT] = ifa::cb::WEIGHTS_OUT;
         c[ct::R] = R;

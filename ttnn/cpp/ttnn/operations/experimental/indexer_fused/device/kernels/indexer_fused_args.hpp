@@ -20,7 +20,7 @@ constexpr uint32_t WP_BLOCK = 6;
 constexpr uint32_t META = 7;
 constexpr uint32_t GAMMA = 8;
 constexpr uint32_t BETA = 9;
-constexpr uint32_t REDUCE_SCALER = 10;
+constexpr uint32_t IDENT = 10;       // bf16 identity tile: the k FIN row adds each arrival into DEST as I @ arrival
 constexpr uint32_t LAND_K_FWD = 11;  // LAND_K_FWD .. LAND_W_BWD consecutive (kernels index them by offset)
 constexpr uint32_t LAND_K_BWD = 12;
 constexpr uint32_t LAND_W_FWD = 13;
@@ -29,7 +29,7 @@ constexpr uint32_t K_PARTIAL = 15;
 constexpr uint32_t W_PARTIAL = 16;
 constexpr uint32_t KW_SEND = 17;
 constexpr uint32_t SYNC = 18;  // an exchange CB: the call's counters, kSync* below
-constexpr uint32_t LN_STAT = 20;
+constexpr uint32_t FP32_SRCA_FMT = 20;  // never pushed: a plain fp32 format for DEST -> SrcA (see the planner)
 constexpr uint32_t K_CACHE = 21;
 constexpr uint32_t WEIGHTS_OUT = 22;
 constexpr uint32_t META_WRITER = 23;
@@ -254,7 +254,7 @@ enum : uint32_t {
     CB_META,
     CB_GAMMA,
     CB_BETA,
-    CB_REDUCE_SCALER,
+    CB_IDENT,
     R,
     KT_A,
     KB_A,
@@ -295,12 +295,12 @@ enum : uint32_t {
     CB_META,
     CB_GAMMA,
     CB_BETA,
-    CB_REDUCE_SCALER,
+    CB_IDENT,
     CB_LAND_K_FWD,
     CB_K_PARTIAL,
     CB_W_PARTIAL,
     CB_KW_SEND,
-    CB_LN_STAT,
+    CB_FP32_SRCA_FMT,
     CB_K_CACHE,
     CB_WEIGHTS_OUT,
     R,

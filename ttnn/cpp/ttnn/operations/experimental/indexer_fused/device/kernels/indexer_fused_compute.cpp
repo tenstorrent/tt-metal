@@ -57,7 +57,8 @@ constexpr uint32_t cb_wp_block = get_compile_time_arg_val(ct::CB_WP_BLOCK);
 constexpr uint32_t cb_meta = get_compile_time_arg_val(ct::CB_META);
 constexpr uint32_t cb_gamma = get_compile_time_arg_val(ct::CB_GAMMA);
 constexpr uint32_t cb_beta = get_compile_time_arg_val(ct::CB_BETA);
-constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+constexpr uint32_t cb_ident =
+    get_compile_time_arg_val(ct::CB_IDENT);  // I @ arrival: the in-DEST k sum (reader fills it)
 constexpr uint32_t cb_land_k_fwd = get_compile_time_arg_val(ct::CB_LAND_K_FWD);
 constexpr uint32_t cb_land_k_bwd = cb_land_k_fwd + 1;
 constexpr uint32_t cb_land_w_fwd = cb_land_k_fwd + 2;
@@ -65,7 +66,7 @@ constexpr uint32_t cb_land_w_bwd = cb_land_k_fwd + 3;
 constexpr uint32_t cb_k_partial = get_compile_time_arg_val(ct::CB_K_PARTIAL);
 constexpr uint32_t cb_w_partial = get_compile_time_arg_val(ct::CB_W_PARTIAL);
 constexpr uint32_t cb_kw_send = get_compile_time_arg_val(ct::CB_KW_SEND);
-constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(ct::CB_LN_STAT);
+constexpr uint32_t cb_fp32_srca_fmt = get_compile_time_arg_val(ct::CB_FP32_SRCA_FMT);
 constexpr uint32_t cb_k_cache = get_compile_time_arg_val(ct::CB_K_CACHE);
 constexpr uint32_t cb_weights_out = get_compile_time_arg_val(ct::CB_WEIGHTS_OUT);
 constexpr uint32_t R = get_compile_time_arg_val(ct::R);
@@ -88,9 +89,6 @@ constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
 constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 constexpr uint32_t Rp = rows_per_block(R, row_blocks);
-// The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
-constexpr uint32_t cb_ident = cb_reduce_scaler;
-
 using ckl::Dst;
 using ckl::InputTileMapping;
 using ckl::PopPolicy;
@@ -223,7 +221,7 @@ ALWI void key_ln_dest() {
     key_ln_tile<eps_bits>();
     // SrcA takes its format from a plain fp32 CB: the unpack-to-dest partial's format moves DEST to SrcA at bf16
     // precision.
-    reconfig_data_format(cb_ln_stat, cb_gamma);
+    reconfig_data_format(cb_fp32_srca_fmt, cb_gamma);
     dest_reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
     for (uint32_t j = 0; j < kTileRowTiles; ++j) {
         dest_reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);

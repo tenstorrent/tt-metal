@@ -38,7 +38,7 @@ void kernel_main() {
     constexpr uint32_t cb_meta = get_compile_time_arg_val(ct::CB_META);
     constexpr uint32_t cb_gamma = get_compile_time_arg_val(ct::CB_GAMMA);
     constexpr uint32_t cb_beta = get_compile_time_arg_val(ct::CB_BETA);
-    constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+    constexpr uint32_t cb_ident = get_compile_time_arg_val(ct::CB_IDENT);
     constexpr uint32_t R = get_compile_time_arg_val(ct::R);
     constexpr uint32_t Kt_a = get_compile_time_arg_val(ct::KT_A);
     constexpr uint32_t kb_a = get_compile_time_arg_val(ct::KB_A);
@@ -173,18 +173,24 @@ void kernel_main() {
                 }
                 // bf16 identity tile (the compute adds each k arrival into its fp32 row in DEST as I @ arrival): 1.0
                 // on the diagonals of faces 0 and 3.
-                cb_reserve_back(cb_reduce_scaler, 1);
+                // A tile is four 16 x 16 faces stored face after face, each row-major: face 3 starts 3 faces in, and
+                // diagonal element d of a face sits at d * (kFaceDim + 1).
+                constexpr uint32_t kFaceDim = 16;
+                constexpr uint32_t kFaceElems = kFaceDim * kFaceDim;
+                constexpr uint32_t kTileWords = (4 * kFaceElems * sizeof(uint16_t)) / sizeof(uint32_t);  // bf16 tile
+                constexpr uint16_t kBf16One = 0x3F80;
+                cb_reserve_back(cb_ident, 1);
                 volatile tt_l1_ptr uint32_t* ident =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_reduce_scaler));
-                for (uint32_t w = 0; w < 512; ++w) {
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ident));
+                for (uint32_t w = 0; w < kTileWords; ++w) {
                     ident[w] = 0;
                 }
                 volatile tt_l1_ptr uint16_t* ident16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ident);
-                for (uint32_t d = 0; d < 16; ++d) {
-                    ident16[d * 17] = 0x3F80;
-                    ident16[768 + d * 17] = 0x3F80;
+                for (uint32_t d = 0; d < kFaceDim; ++d) {
+                    ident16[d * (kFaceDim + 1)] = kBf16One;
+                    ident16[(3 * kFaceElems) + (d * (kFaceDim + 1))] = kBf16One;
                 }
-                cb_push_back(cb_reduce_scaler, 1);
+                cb_push_back(cb_ident, 1);
                 noc_async_read_barrier();
                 cb_push_back(cb_gamma, kTileRowTiles);
                 cb_push_back(cb_beta, kTileRowTiles);

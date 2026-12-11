@@ -277,11 +277,13 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         {cb::META, DataType::UINT32, 1, kMetaStride},
         {cb::GAMMA, p.in.dtypes.affine, kTileRowTiles, 0},
         {cb::BETA, p.in.dtypes.affine, kTileRowTiles, 0},
-        {cb::REDUCE_SCALER, DataType::BFLOAT16, 1, 0},
+        {cb::IDENT, DataType::BFLOAT16, 1, 0},
         {cb::K_PARTIAL, f32, Rp * kTileRowTiles, 0},
         {cb::W_PARTIAL, f32, Rp * Hw, 0},
-        // never pushed: the fp32 (not unpack-to-dest) SrcA format of the key LayerNorm's dest-reuse affine
-        {cb::LN_STAT, f32, 1, 0},
+        // Never pushed: the plain fp32 format the key LayerNorm's DEST -> SrcA moves are configured from (* gamma,
+        // + beta). K_PARTIAL / W_PARTIAL / RELAY_ACC unpack to DEST (UnpackToDestFp32): configured from one of them,
+        // the move would run at bf16 precision.
+        {cb::FP32_SRCA_FMT, f32, 1, 0},
         {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
         {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
         {cb::META_WRITER, DataType::UINT32, 1, (3 * kMetaStride) + ::indexer_fused::writer_tables_bytes(Rp)},
