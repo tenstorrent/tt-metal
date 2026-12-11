@@ -3,10 +3,12 @@
 """
 Accurate exp with an input scale: exp(s * x) through calculate_exponential with SCALE_EN.
 
-The kernel takes s as an fp32 bit pattern. The compute API reaches it two ways:
-  * exp_tile with ScaleDType::Bf16 (the default) passes a bf16 scale in the high half
-    (scale << 16), so its scales are the ones exact in bf16 (BF16_SCALES);
-  * exp_tile with ScaleDType::Fp32 passes the fp32 scale as is (FP32_SCALES, not exact in bf16).
+The scale reaches the kernel as exp_tile passes it, in one of two encodings:
+  * ScaleDType::Bf16 (the default): bf16 bits, which the kernel multiplies by as an SFPMULI
+    immediate (BF16_SCALES);
+  * ScaleDType::Fp32: fp32 bits, which the kernel holds in a register and multiplies by with
+    SFPMUL (FP32_SCALES, not exact in bf16).
+The driver tells them apart by value: anything above 0xFFFF is fp32 bits.
 A kernel that dropped the low 16 bits of an FP32_SCALES scale would miss this golden:
 about 0.85 % at |s * x| = 80 for 1/sqrt(128), and 30 % for -log2(e). The step budgets in
 _max_ulp are tight enough to see the first.
@@ -34,8 +36,8 @@ FORMATS = [
     for output_format in [DataFormat.Float16_b, DataFormat.Float32]
 ]
 
-# Scales exact in bf16, as exp_tile passes them: 1.5 and -0.5.
-BF16_SCALES = [0x3FC00000, 0xBF000000]
+# bf16 scales, as exp_tile passes them with ScaleDType::Bf16: 1.5 and -0.5.
+BF16_SCALES = [0x3FC0, 0xBF00]
 # Scales that are not exact in bf16, as exp_tile passes them with ScaleDType::Fp32: 1/sqrt(128) and -log2(e).
 FP32_SCALES = [0x3DB504F3, 0xBFB8AA3B]
 
@@ -45,6 +47,9 @@ MAX_SCALED_INPUT = 80.0
 
 
 def _as_float(bits: int) -> float:
+    """The scale's value: fp32 bits, or bf16 bits when they fit in 16."""
+    if bits <= 0xFFFF:
+        bits <<= 16
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
@@ -91,11 +96,7 @@ def test_sfpu_exp_scaled(
 
     limit = MAX_SCALED_INPUT / abs(_as_float(scale))
     stimuli_size = (num_tiles * ELEMENTS_PER_TILE,)
-    src_A = (
-        torch.empty(stimuli_size, dtype=torch.float32)
-        .uniform_(-limit, limit)
-        .to(format_dict[formats.input_format])
-    )
+    src_A = torch.empty(stimuli_size, dtype=torch.float32).uniform_(-limit, limit).to(format_dict[formats.input_format])
     src_B = torch.zeros_like(src_A)
 
     golden_tensor = _golden(src_A, scale, dest_acc, formats.output_format)

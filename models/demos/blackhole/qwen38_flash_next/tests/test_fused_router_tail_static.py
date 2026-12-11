@@ -88,26 +88,31 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     close = next(i for i in range(loop, len(llk)) if llk[i].strip() == "}" and "dst_reg++" in llk[i - 1])
     assert [l.strip() for l in llk[close + 1 : close + 5]] == [
         "#else",
-        "_sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS>(exp_base_scale_factor);",
+        "_sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS, SCALE_FP32>(exp_base_scale_factor);",
         "#endif",
         "}",
     ], "the LLK's fp32-dest branch changed after its sfpi loop: re-derive exp_live.h"
     replay_tests = (fp.REPO_ROOT / "tests/tt_metal/tt_metal/llk/test_sfpu_exp_fp32_replay.cpp").read_text()
     assert "TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExact)" in replay_tests
     body = [l.strip() for l in llk[loop : close + 1]]
-    assert body[1:4] == [
+    # the copy is the bf16-scale branch (SCALE_FP32 false), calculate_exponential's default
+    assert body[1:9] == [
         "sfpi::vFloat val = sfpi::dst_reg[0];",
+        "if constexpr (SCALE_FP32) {",
+        "sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(",
+        "val, exp_base_scale_factor);",
+        "} else {",
         "sfpi::dst_reg[0] =",
-        "_ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+        "_ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+        "}",
     ], body
-    assert body[4] == "sfpi::dst_reg++;" and body[5] == "}"
+    assert body[9] == "sfpi::dst_reg++;" and body[10] == "}"
     expected = "\n".join(
         [
             "    for (int d = 0; d < end; d++) {",  # end = 2 * (last live pair + 1): the face step is CR-based (see the header)
             "        if ((pair_mask >> (d >> 1)) & 1u) {",
             "            sfpi::vFloat val = sfpi::dst_reg[0];",
-            "            sfpi::dst_reg[0] =",
-            "                _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
+            "            sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);",
             "        }",
             "        sfpi::dst_reg++;",
             "    }",
@@ -126,7 +131,7 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     # the fp32-dest path is the loop, not the bf16 replay body: pinned on the LLK source and on the copy
     llk = (fp.REPO_ROOT / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h").read_text()
     assert (
-        "_sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS>" in llk
+        "_sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS, SCALE_FP32>" in llk
     )  # the other branch
     assert _code('static_assert(is_fp32_dest_acc_en, "the live-vector exp is the precise fp32-dest path') in _code(
         header
@@ -161,8 +166,8 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     assert "constexpr std::size_t rows = (Faces * 8) << 1;" in traverse
     assert "_sfpu_check_<DST_SYNC_MODE>(idst, VectorMode::RC)" in header
     exp_api = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_unary/exp.h").read_text()
-    assert (
-        "(approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative))"
-        in exp_api
-    )
+    assert _code(
+        "(approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative),"
+        " (scale_dtype == ScaleDType::Fp32))"
+    ) in _code(exp_api)
     assert "int iterations = 8" in exp_api  # 8 vectors per face

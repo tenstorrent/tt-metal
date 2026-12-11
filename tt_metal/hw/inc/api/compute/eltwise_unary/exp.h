@@ -41,13 +41,6 @@ template <ScaleDType scale_dtype>
 inline constexpr uint32_t exp_scale_one =
     scale_dtype == ScaleDType::Fp32 ? p_sfpu::kCONST_1_FP32 : p_sfpu::kCONST_1_FP16B;
 
-// The scale as the float32 bit pattern the exp LLK takes. A Bf16 scale keeps only its low 16 bits, as
-// the uint16_t parameter it replaces did.
-template <ScaleDType scale_dtype>
-constexpr uint32_t exp_scale_to_fp32_bits(uint32_t scale) {
-    return scale_dtype == ScaleDType::Fp32 ? scale : (scale & 0xFFFFu) << 16;
-}
-
 /**
  * Please refer to documentation for any_init.
  *
@@ -127,10 +120,15 @@ ALWI void exp_tile(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,
-        (approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative)),
+        (approx,
+         is_fp32_dest_acc_en,
+         scale_en,
+         iterations,
+         (input_clamping == InputClamping::ClampToNegative),
+         (scale_dtype == ScaleDType::Fp32)),
         idst,
         vector_mode,
-        exp_scale_to_fp32_bits<scale_dtype>(scale)));
+        scale));
 }
 
 #ifndef ARCH_QUASAR
@@ -166,10 +164,15 @@ ALWI void exp_packthread_tile(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,
-        (approx, is_fp32_dest_acc_en, scale_en, iterations, (input_clamping == InputClamping::ClampToNegative)),
+        (approx,
+         is_fp32_dest_acc_en,
+         scale_en,
+         iterations,
+         (input_clamping == InputClamping::ClampToNegative),
+         (scale_dtype == ScaleDType::Fp32)),
         idst,
         vector_mode,
-        exp_scale_to_fp32_bits<scale_dtype>(scale)));
+        scale));
 }
 
 #endif

@@ -321,10 +321,10 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_base2_(sfpi::vFloat x) {
  *   - LREG12 = 1/ln2 (sfpi::vConstFloatPrgm0)
  *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff 4.791750e-15f
  */
-template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS>
+template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS, bool SCALE_FP32 = false>
 inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // Iteration-invariant constants:
-    //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN only)
+    //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN && SCALE_FP32 only)
     //   LREG3 = 127.0f                      (bias term in z = x/ln2 + 127)
     //   LREG5 = 7.839635491371155e-08f      (poly coeff c1)
     //   LREG6 = 1.0017248f                  (poly coeff c0)
@@ -340,7 +340,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
 
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x437f);
 
-    if constexpr (SCALE_EN) {
+    if constexpr (SCALE_EN && SCALE_FP32) {
         _sfpu_load_imm32_(p_sfpu::LREG4, exp_base_scale_factor);
     }
 
@@ -354,7 +354,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     //     SFPEXEXP, SFPEXMAN8, SFPSHFT, SFPEXMAN9, SFPCAST,
     //     SFPMAD poly1, SFPNOP, SFPMAD poly2,
     //     SFPLOADI, SFPSETEXP, SFPSTORE. INCRWC
-    //   + SCALE_EN ? 2 : 0                  (SFPMUL scale + SFPNOP)
+    //   + SCALE_EN ? 2 : 0                  (SFPMUL or SFPMULI scale + SFPNOP)
     //   + is_fp32_dest_acc_en ? 0 : 1       (SFP_STOCH_RND fp32→bf16)
     //   + CLAMP_NEGATIVE ? 2 : 0            (SFPSWAP + SFPNOP)
     constexpr unsigned BODY_LEN = 17 + (SCALE_EN ? 2 : 0) + (is_fp32_dest_acc_en ? 0 : 1) + (CLAMP_NEGATIVE ? 2 : 0);
@@ -378,9 +378,13 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // val = sfpi::dst_reg[0]
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
 
-    if constexpr (SCALE_EN) {
+    if constexpr (SCALE_EN && SCALE_FP32) {
         // val *= scale, the fp32 scale held in LREG4.
         TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        TTI_SFPNOP;
+    } else if constexpr (SCALE_EN) {
+        // val *= scale, the bf16 scale as the SFPMULI immediate (TT_: it may be a runtime value).
+        TT_SFPMULI(static_cast<std::uint16_t>(exp_base_scale_factor), p_sfpu::LREG0, 0);
         TTI_SFPNOP;
     }
 
@@ -520,8 +524,8 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
 // _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
 // sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
 // give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
-// float32-scale form, which calculate_exponential (exp_tile) uses, has its own name:
-// _ckernel_sfpu_exp_accurate_fp32_scale_.
+// float32-scale form, which calculate_exponential uses with SCALE_FP32 (exp_tile with ScaleDType::Fp32), has its own
+// name: _ckernel_sfpu_exp_accurate_fp32_scale_.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en, typename K0 = float, typename K1 = float, typename K2 = float>
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
     sfpi::vFloat val,
@@ -541,10 +545,12 @@ template <
     bool is_fp32_dest_acc_en,
     bool SCALE_EN = false,
     int ITERATIONS = 8,
-    bool CLAMP_NEGATIVE = true>
-void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP32) {
-    if constexpr (SCALE_EN) {
-        // The scale is float32 bits. A bfloat16 scale passed without its << 16 reads as a subnormal (zero exponent,
+    bool CLAMP_NEGATIVE = true,
+    bool SCALE_FP32 = false>
+void calculate_exponential(
+    const std::uint32_t exp_base_scale_factor = SCALE_FP32 ? p_sfpu::kCONST_1_FP32 : p_sfpu::kCONST_1_FP16B) {
+    if constexpr (SCALE_EN && SCALE_FP32) {
+        // The scale is float32 bits. A bfloat16 scale passed with SCALE_FP32 reads as a subnormal (zero exponent,
         // non-zero mantissa), which the SFPU flushes to zero: every output would silently be exp(0).
         LLK_ASSERT(
             (exp_base_scale_factor & 0x7F800000u) != 0 || (exp_base_scale_factor & 0x007FFFFFu) == 0,
@@ -553,18 +559,28 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
     if constexpr (!APPROXIMATION_MODE) {
         if constexpr (!is_fp32_dest_acc_en) {
             // bfloat16-accurate path: hand-tuned TTI exp_21f kernel.
-            _sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS>(exp_base_scale_factor);
+            _sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS, SCALE_FP32>(
+                exp_base_scale_factor);
         } else {
             // The range-reduction constants come from LREG12..14 (programmed by exp_init), not from
             // six SFPLOADIs per row.
             for (int d = 0; d < ITERATIONS; d++) {
                 sfpi::vFloat val = sfpi::dst_reg[0];
-                sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(
-                    val,
-                    exp_base_scale_factor,
-                    EXP_FP32_LOG2E_LREG,
-                    EXP_FP32_NEG_LN2_HI_LREG,
-                    EXP_FP32_NEG_LN2_LO_LREG);
+                if constexpr (SCALE_FP32) {
+                    sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(
+                        val,
+                        exp_base_scale_factor,
+                        EXP_FP32_LOG2E_LREG,
+                        EXP_FP32_NEG_LN2_HI_LREG,
+                        EXP_FP32_NEG_LN2_LO_LREG);
+                } else {
+                    sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(
+                        val,
+                        exp_base_scale_factor,
+                        EXP_FP32_LOG2E_LREG,
+                        EXP_FP32_NEG_LN2_HI_LREG,
+                        EXP_FP32_NEG_LN2_LO_LREG);
+                }
                 sfpi::dst_reg++;
             }
         }

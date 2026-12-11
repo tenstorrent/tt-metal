@@ -35,8 +35,8 @@
 // For each DEST mode and each fp32 scale s (neither exact in fp16b), one core runs reader_unary -> eltwise_sfpu ->
 // writer_unary three times over the same inputs:
 //   - the Fp32 scale s: held against the host's exp(x * s), the product rounded to fp32;
-//   - the Bf16 scale s >> 16 and the Fp32 scale s & 0xFFFF0000: bit-identical, since a Bf16 scale is the Fp32 one
-//     with the fp16b bits in the high half.
+//   - the Bf16 scale s >> 16 and the Fp32 scale s & 0xFFFF0000: bit-identical. The kernels multiply by the same
+//     value two ways, the Bf16 one by an SFPMULI immediate and the Fp32 one by an SFPMUL with the scale in a register.
 // fp32 DEST takes the unpack-to-dest path from Float32 CBs; bf16 DEST uses Float16_b CBs and inputs exact in bf16.
 // The inputs times s stay inside [-80, 80], where the fp32 DEST exp is within 2e-6 of the host and the bf16 DEST
 // exp within 1 %. With the scale cut to fp16b, |x * s| up to 80 misses the golden by up to 30 % (s = log2(e)).
@@ -215,7 +215,7 @@ void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
         max_rel_err);
     EXPECT_EQ(host_mismatches, 0u);
 
-    // The Bf16 scale is the Fp32 scale with the fp16b bits in the high half, bit for bit.
+    // The same value as a Bf16 scale (SFPMULI immediate) and as an Fp32 scale (SFPMUL by a register), bit for bit.
     const auto via_exp_tile = run_chain(mesh_device, input, fp32_dest, exp_tile_chain(scale >> 16));
     const auto via_scaled = run_chain(mesh_device, input, fp32_dest, exp_tile_fp32_scale_chain(scale & 0xFFFF0000u));
     ASSERT_EQ(via_exp_tile.size(), input.size());

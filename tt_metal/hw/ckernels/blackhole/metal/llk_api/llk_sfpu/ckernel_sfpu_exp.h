@@ -238,11 +238,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_prgm_(sfpi::vFloat val, C0 c0, C1 c1
  *   - LREG12 = 1/ln2 (sfpi::vConstFloatPrgm0)
  *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff 4.791750e-15f
  */
-template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS>
+template <bool SCALE_EN, bool is_fp32_dest_acc_en, bool CLAMP_NEGATIVE, int ITERATIONS, bool SCALE_FP32 = false>
 inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // Iteration-invariant constants. Loaded once before the loop.
     //
-    //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN only)
+    //   LREG4 = exp_base_scale_factor       (fp32 input scale; SCALE_EN && SCALE_FP32 only)
     //   LREG5 = 127.0f                      (bias term in z = x/ln2 + 127)
     //   LREG6 = 7.839635491371155e-08f      (poly coeff c1)
     //   LREG7 = 1.0017248f                  (poly coeff c0)
@@ -261,7 +261,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
 
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0x3c02);
 
-    if constexpr (SCALE_EN) {
+    if constexpr (SCALE_EN && SCALE_FP32) {
         _sfpu_load_imm32_(p_sfpu::LREG4, exp_base_scale_factor);
     }
 
@@ -274,7 +274,7 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     //     SFPEXEXP, SFPEXMAN8, SFPSHFT, SFPEXMAN9, SFPCAST,
     //     SFPMAD poly1, SFPGT mask, SFPMAD poly2,
     //     SFPAND, SFPSETEXP, SFPSTORE.
-    //   + SCALE_EN ? 1 : 0                  (SFPMUL scale)
+    //   + SCALE_EN ? 1 : 0                  (SFPMUL or SFPMULI scale)
     //   + is_fp32_dest_acc_en ? 0 : 1       (SFP_STOCH_RND fp32→bf16)
     constexpr int BODY_LEN = 15 + (SCALE_EN ? 1 : 0) + (is_fp32_dest_acc_en ? 0 : 1);
 
@@ -307,13 +307,16 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint32_t exp_base_scale_factor) {
     // The record goes through load_replay_buf, which brackets it with
     // disable_gathering()/enable_gathering() when ENABLE_GATHERING is defined
     // and compiles to the bare record otherwise.
-    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [store] {
+    load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [exp_base_scale_factor, store] {
         // val = sfpi::dst_reg[0]
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
 
-        if constexpr (SCALE_EN) {
+        if constexpr (SCALE_EN && SCALE_FP32) {
             // val *= scale, the fp32 scale held in LREG4.
             TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        } else if constexpr (SCALE_EN) {
+            // val *= scale, the bf16 scale as the SFPMULI immediate (TT_: it may be a runtime value).
+            TT_SFPMULI(static_cast<std::uint16_t>(exp_base_scale_factor), p_sfpu::LREG0, 0);
         }
 
         // xlog2 = val * (1/ln2) + 127.0f, into LREG3 (preserved past int-part work).
@@ -587,12 +590,14 @@ inline void _sfpu_exp_fp32_load_imm32_() {
  * head of the body, the input load through y *= inf, is recorded into slots [0, HEAD_LEN) and replayed; the
  * 9-instruction tail (exponent assembly, the overflow and underflow lanes, the store) is issued inline per vector.
  *
- * SCALE_EN holds the fp32 scale in LREG2, which the body uses as scratch from its SFPCAST on, so it reloads the
- * scale (two SFPLOADIs) before each replay: LREG0..7 all hold values or constants that live across the body.
+ * A bf16 scale (SCALE_FP32 false) is the immediate of an SFPMULI recorded into the head. An fp32 scale (SCALE_FP32)
+ * does not fit an immediate, so it is held in LREG2, which the body uses as scratch from its SFPCAST on: it is
+ * reloaded (two SFPLOADIs) before each replay, since LREG0..7 all hold values or constants that live across the body.
  *
  * @tparam SCALE_EN: Multiply the input by exp_base_scale_factor first
  * @tparam ITERATIONS: Vectors per call
- * @param exp_base_scale_factor: fp32 scale, read when SCALE_EN.
+ * @tparam SCALE_FP32: exp_base_scale_factor is float32 bits; otherwise bfloat16 bits in the low 16 bits
+ * @param exp_base_scale_factor: the scale, read when SCALE_EN.
  * @note Requires exp_init<false, scale, clamp, true> (LREG12..14). Writes LREG0..7 and replay
  * slots [0, 15 + SCALE_EN).
  * @note LREG12..14 are the SFPU's shared programmable constants (sfpi::vConstFloatPrgm0..2). Other SFPU ops'
@@ -602,32 +607,34 @@ inline void _sfpu_exp_fp32_load_imm32_() {
  * new to the fp32 DEST path: the sfpi form this replaces (still the Wormhole fp32 path) loads every constant
  * as an immediate, so an exp_init, other init, exp sequence that was correct with it is not correct here.
  */
-template <bool SCALE_EN, int ITERATIONS>
+template <bool SCALE_EN, int ITERATIONS, bool SCALE_FP32 = false>
 inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_factor) {
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG4, Converter::as_uint(EXP_FP32_P1)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG5, Converter::as_uint(EXP_FP32_C2)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG6, Converter::as_uint(EXP_FP32_C3)>();
     _sfpu_exp_fp32_load_imm32_<p_sfpu::LREG7, Converter::as_uint(EXP_FP32_C4)>();
 
-    // LREG2 = scale; the head's SFPCAST overwrites it, so it is reloaded before every replay below.
+    // LREG2 = fp32 scale; the head's SFPCAST overwrites it, so it is reloaded before every replay below.
     auto load_scale = [exp_base_scale_factor] {
-        if constexpr (SCALE_EN) {
+        if constexpr (SCALE_EN && SCALE_FP32) {
             _sfpu_load_imm32_(p_sfpu::LREG2, exp_base_scale_factor);
         }
     };
 
     // Instructions the head emits; MUST match the lambda exactly (load_replay_buf does not check the count, and a
     // mismatch misaligns every replay):
-    //   SFPLOAD, [SFPMUL scale], SFPMUL, SFPLOADI r0, SFP_STOCH_RND, SFPCAST,
+    //   SFPLOAD, [SFPMUL or SFPMULI scale], SFPMUL, SFPLOADI r0, SFP_STOCH_RND, SFPCAST,
     //   2 SFPMAD (f), 4 SFPMAD (Horner), SFPCAST, 2 SFPMAD (y, r), SFPMULI inf      = 15 + SCALE_EN
     constexpr std::uint32_t HEAD_LEN = 15 + (SCALE_EN ? 1 : 0);
     static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
 
-    auto head = [] {
-        // LREG1 = a (times the scale in LREG2); LREG3 = j = a / ln2; LREG0 = r0
+    auto head = [exp_base_scale_factor] {
+        // LREG1 = a (times the scale); LREG3 = j = a / ln2; LREG0 = r0
         TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
-        if constexpr (SCALE_EN) {
+        if constexpr (SCALE_EN && SCALE_FP32) {
             TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+        } else if constexpr (SCALE_EN) {
+            TT_SFPMULI(static_cast<std::uint16_t>(exp_base_scale_factor), p_sfpu::LREG1, 0);
         }
         TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, EXP_FP32_R0_FP16A);
@@ -740,8 +747,8 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
 // _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
 // sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
 // give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
-// float32-scale form, which calculate_exponential (exp_tile) uses, has its own name:
-// _ckernel_sfpu_exp_accurate_fp32_scale_.
+// float32-scale form, which calculate_exponential uses with SCALE_FP32 (exp_tile with ScaleDType::Fp32), has its own
+// name: _ckernel_sfpu_exp_accurate_fp32_scale_.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
     if constexpr (SCALE_EN) {
@@ -755,10 +762,12 @@ template <
     bool is_fp32_dest_acc_en,
     bool SCALE_EN = false,
     int ITERATIONS = 8,
-    bool CLAMP_NEGATIVE = true>
-void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP32) {
-    if constexpr (SCALE_EN) {
-        // The scale is float32 bits. A bfloat16 scale passed without its << 16 reads as a subnormal (zero exponent,
+    bool CLAMP_NEGATIVE = true,
+    bool SCALE_FP32 = false>
+void calculate_exponential(
+    const std::uint32_t exp_base_scale_factor = SCALE_FP32 ? p_sfpu::kCONST_1_FP32 : p_sfpu::kCONST_1_FP16B) {
+    if constexpr (SCALE_EN && SCALE_FP32) {
+        // The scale is float32 bits. A bfloat16 scale passed with SCALE_FP32 reads as a subnormal (zero exponent,
         // non-zero mantissa), which the SFPU flushes to zero: every output would silently be exp(0).
         LLK_ASSERT(
             (exp_base_scale_factor & 0x7F800000u) != 0 || (exp_base_scale_factor & 0x007FFFFFu) == 0,
@@ -771,7 +780,8 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
             // but on BH the negative-input handling is applied unconditionally
             // because the SFPGT mask hides in an SFPMAD latency window and is
             // effectively free (no other instruction to interleave with SFPMAD).
-            _sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS>(exp_base_scale_factor);
+            _sfpu_exp_21f_bf16_tti_<SCALE_EN, is_fp32_dest_acc_en, CLAMP_NEGATIVE, ITERATIONS, SCALE_FP32>(
+                exp_base_scale_factor);
         } else {
             // The replayed form uses no SFPLOADMACRO, but DISABLE_SFPLOADMACRO (TT_METAL_DISABLE_SFPLOADMACRO, the
             // simulator build) selects the sfpi form here too, so that switch gives the plain reference stream.
@@ -779,12 +789,17 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
 #ifdef DISABLE_SFPLOADMACRO
             for (int d = 0; d < ITERATIONS; d++) {
                 sfpi::vFloat val = sfpi::dst_reg[0];
-                sfpi::dst_reg[0] =
-                    _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
+                if constexpr (SCALE_FP32) {
+                    sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(
+                        val, exp_base_scale_factor);
+                } else {
+                    sfpi::dst_reg[0] =
+                        _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(val, exp_base_scale_factor);
+                }
                 sfpi::dst_reg++;
             }
 #else
-            _sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS>(exp_base_scale_factor);
+            _sfpu_exp_fp32_accurate_tti_<SCALE_EN, ITERATIONS, SCALE_FP32>(exp_base_scale_factor);
 #endif
         }
     } else if constexpr (APPROXIMATION_MODE && CLAMP_NEGATIVE) {

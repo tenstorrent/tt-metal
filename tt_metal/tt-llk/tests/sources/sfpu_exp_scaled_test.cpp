@@ -5,8 +5,9 @@
 // Driver for the accurate exp with an input scale: calculate_exponential<false, ..., SCALE_EN = true> from the metal
 // llk_api tree (hw/ckernels/<arch>/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h), over VectorMode::RC.
 //
-// calculate_exponential takes the scale as an fp32 bit pattern (SFPU_UNARY_SCALAR). exp_tile passes a ScaleDType::Bf16
-// scale in the high half (scale << 16) and a ScaleDType::Fp32 one as is; test_sfpu_exp_scaled.py sweeps both kinds.
+// SFPU_UNARY_SCALAR is the scale as exp_tile passes it: bfloat16 bits (ScaleDType::Bf16, calculate_exponential's
+// default, which multiplies by an SFPMULI immediate) or float32 bits (ScaleDType::Fp32, SCALE_FP32, which multiplies by
+// the scale in a register). A value above 0xFFFF is float32 bits; test_sfpu_exp_scaled.py sweeps both kinds.
 // The DEST mode picks the kernel: a 16-bit DEST runs the bf16 replay body, a 32-bit DEST the fp32 one.
 
 #include <cstdint>
@@ -25,6 +26,9 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr ckernel::DstSync DST_SYNC = ckernel::DstSync::SyncHalf;
 static_assert(!unpack_to_dest, "exp_scaled test requires source-stream unpack");
+
+// float32 scale bits (ScaleDType::Fp32) rather than bfloat16 ones.
+static constexpr bool SCALE_FP32 = SFPU_UNARY_SCALAR > 0xFFFFu;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -143,7 +147,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         DST_SYNC,
                         is_fp32_dest_acc_en,
                         calculate_exponential,
-                        (false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, true /* SCALE_EN */, 8 /* ITERATIONS */, true /* CLAMP_NEGATIVE */),
+                        (false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, true /* SCALE_EN */, 8 /* ITERATIONS */, true /* CLAMP_NEGATIVE */, SCALE_FP32),
                         0 /* dst_index */,
                         VectorMode::RC,
                         SFPU_UNARY_SCALAR);
