@@ -1067,13 +1067,20 @@ std::vector<detail::KernelMeta> experimental::collect_kernel_meta(
 CoreRangeSet experimental::GetKernelCores(const Program& program) { return program.impl().tensix_kernel_cores(); }
 
 CoreRangeSet ProgramImpl::tensix_kernel_cores() const {
+    // Callers may check these before every enqueue, so a compiled program, whose kernels can no longer change, keeps
+    // them from its first compile.
+    if (!compiled_.empty()) {
+        return compiled_tensix_kernel_cores_;
+    }
     const uint32_t index =
         MetalContext::instance(context_id_).hal().get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
-    CoreRangeSet cores;
+    std::vector<CoreRange> ranges;
     for (const auto& [handle, kernel] : kernels_.at(index)) {
-        cores = cores.merge(kernel->core_range_set());
+        const auto& kernel_ranges = kernel->core_range_set().ranges();
+        ranges.insert(ranges.end(), kernel_ranges.begin(), kernel_ranges.end());
     }
-    return cores;
+    // One merge for all kernels: each merge rebuilds the whole set.
+    return ranges.empty() ? CoreRangeSet() : CoreRangeSet().merge(ranges);
 }
 
 std::vector<detail::KernelMeta> ProgramImpl::collect_kernel_meta(IDevice* device) const {
@@ -3517,6 +3524,10 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->sub_device_ids_.clear();
     }
 
+    // No kernel can be added once the program is compiled.
+    if (compiled_.empty()) {
+        compiled_tensix_kernel_cores_ = tensix_kernel_cores();
+    }
     Inspector::program_compile_started(this, device, build_env.build_key());
 
     // Emule never links a real RISC-V kernel binary -- DispatchCompiledProgramToDevice already skips
