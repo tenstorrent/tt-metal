@@ -138,7 +138,8 @@ const LinkCheck& link_check(
                      key,
                      LinkCheck{
                          .verdict = check_links(mesh, cluster_axis, topology, num_links),
-                         .payload_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes())})
+                         .payload_bytes =
+                             static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*mesh))})
                  .first;
     }
     return it->second;

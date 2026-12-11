@@ -460,7 +460,7 @@ class BlockTopKRouting:
         cbs.append(self._cb(21, 1, cores, KTH_INDEX_WORDS * 4, ttnn.uint32))
         cbs.append(self._cb(23, 1, cores, self.nb_pad * 4, ttnn.uint32))
         cbs.append(self._cb(31, pool_units + 1, cores, 16, ttnn.uint32))
-        packet_tiles = min(4, ttnn.get_tt_fabric_max_payload_size_bytes() // TILE_BYTES_BF16)
+        packet_tiles = min(4, ttnn.get_tt_fabric_max_payload_size_bytes(self.mesh_device) // TILE_BYTES_BF16)
         assert packet_tiles >= 1, packet_tiles
         cbs.append(self._cb(6, 2 * DT, send_cores, TILE_BYTES_BF16, bf16))
         cbs.append(self._cb(3, 1, send_cores, flag_bytes, ttnn.uint32))

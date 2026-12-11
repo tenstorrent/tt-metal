@@ -733,7 +733,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
 
     // geometry
     const uint32_t row_bytes = t.input_tensor.buffer()->aligned_page_size();
-    const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*mesh_device));
     uint32_t B = 0;
     while (slot_rows_offset(B + 1) + (B + 1) * row_bytes <= max_payload) {
         ++B;

@@ -932,7 +932,7 @@ const MeshTopology& mesh_topology(
     MeshTopology topo;
     topo.num_links = num_links;
     topo.ring = ring;
-    topo.payload_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    topo.payload_bytes = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*mesh_device));
     for (const auto& grp : groups) {
         const auto G = static_cast<uint32_t>(grp.size());
         topo.G = G;

@@ -103,7 +103,12 @@ void place_heads(const CorePlan& core_plan, std::vector<uint32_t> order, ChipPla
 
 }  // namespace
 
-Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_t ring_size, uint32_t row_blocks) {
+Geometry make_geometry(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const Tensor& input_tensor,
+    const Tensor& weight,
+    uint32_t ring_size,
+    uint32_t row_blocks) {
     const auto& attn = input_tensor.logical_shape();
     Geometry g;
     g.n = ring_size;
@@ -131,7 +136,7 @@ Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_
     g.out_tile_bytes = tt::tt_metal::tile_size(DataType::BFLOAT8_B);
     g.stick_bytes = g.L * input_tensor.element_size();
     g.attn_page_bytes = static_cast<uint32_t>(input_tensor.buffer()->aligned_page_size());
-    const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(mesh_device));
     g.tiles_per_packet = std::min({g.Nt, kScatterMaxChunks, max_payload / g.out_tile_bytes});
     TT_FATAL(g.tiles_per_packet >= 1, "fabric payload smaller than one tile");
     g.l1_alignment =

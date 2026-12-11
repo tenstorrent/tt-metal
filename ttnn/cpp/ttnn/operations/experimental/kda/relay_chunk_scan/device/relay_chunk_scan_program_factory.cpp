@@ -440,7 +440,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     // columns at its own cb_eout address, in the head's slot.
     const auto eout_set = relay_set.merge(sender_set);
 
-    const uint32_t sender_slots = relay_chunk_scan_sender_slots(kt, mesh->arch());
+    const uint32_t sender_slots = relay_chunk_scan_sender_slots(*mesh, kt);
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*mesh);
     const uint32_t chron_slot_bytes = std::max(device_props.dram_alignment(), device_props.node_local_mem_alignment());
     // The landing buffer on each relay core, in place: a K x K entry state per head slot, then a final state per slot.
@@ -639,7 +639,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     sender_ct.insert(sender_ct.end(), chronology.begin(), chronology.end());
     sender_ct.insert(
         sender_ct.end(),
-        {kt * state_tile, relay_chunk_scan_packet_bytes(), kt, sender_slots, first_ack_semaphore_id, relay_heads});
+        {kt * state_tile, relay_chunk_scan_packet_bytes(*mesh), kt, sender_slots, first_ack_semaphore_id, relay_heads});
     tt::tt_metal::TensorAccessorArgs(in.actual_start.buffer()).append_to(sender_ct);
     sender_ct.push_back(uint32_t(unicast_peers));
     // The slab, its entry's tiles and the stage word its index lands at, the slab index and the slab itself: a rank's

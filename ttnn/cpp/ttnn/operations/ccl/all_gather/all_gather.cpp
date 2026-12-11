@@ -84,7 +84,7 @@ std::pair<bool, std::string> use_composite_all_gather(
              output_spec,
              gather_dim_from_end,
              num_devices,
-             tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+             tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*input_tensor.device()),
              /*reads_output=*/false)
              .has_value()) {
         return {

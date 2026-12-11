@@ -265,14 +265,14 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
 
     const uint32_t tiles_per_packet = kTilesPerPacket;
     TT_FATAL(
-        tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() >= tiles_per_packet * gathered_tile_size,
+        tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*device) >= tiles_per_packet * gathered_tile_size,
         "all_gather_minimal_matmul_outer_dim_async: the fabric packet payload ({} B) must hold {} gathered tiles of "
         "{} B",
-        tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+        tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(*device),
         tiles_per_packet,
         gathered_tile_size);
     const uint32_t slot_header_bytes = tt::round_up(
-        static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_packet_header_size_bytes()), kSendSlotAlignBytes);
+        static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_packet_header_size_bytes(*device)), kSendSlotAlignBytes);
     const uint64_t slot_bytes = slot_header_bytes + (static_cast<uint64_t>(tiles_per_packet) * gathered_tile_size);
     TT_FATAL(
         slot_bytes % kSendSlotAlignBytes == 0,

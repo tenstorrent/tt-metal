@@ -473,7 +473,7 @@ ConverseMeshPlan plan_converse(
     bool line,
     uint32_t row_blocks) {
     ConverseMeshPlan plan;
-    plan.geom = converse::make_geometry(input, weight, mesh_device.shape()[cluster_axis], row_blocks);
+    plan.geom = converse::make_geometry(mesh_device, input, weight, mesh_device.shape()[cluster_axis], row_blocks);
     plan.ring_plan = converse::solve_ring_plan(plan.geom, num_links, line);
     plan.core_plan =
         converse::plan_cores(mesh_device.compute_with_storage_grid_size(), plan.geom.H, plan.ring_plan.num_tx);
