@@ -2,8 +2,8 @@
 
 Status 2026-12-11: torch reference and CPU tests are done (`full_variant/torch_pi07_full.py`,
 `full_variant/test_torch_pi07_full.py`, 11 tests passing). On TT (16 chips, traced) the whole policy runs: 4 cameras ×
-6 MEM history frames + 3 subgoal images + 6 history state tokens + training-time RTC + metadata CFG in **88.6 ms**
-(66.1 ms per inference in throughput mode), actions PCC 0.99919 vs `sample_actions_full`
+6 MEM history frames + 3 subgoal images + 6 history state tokens + training-time RTC + metadata CFG in **88.0 ms**
+(65.5 ms per inference in throughput mode), actions PCC 0.99919 vs `sample_actions_full`
 (`full_variant/test_pcc_pi07_full16.py`; post_mortem.md, 2026-12-11: 106.2 ms at first light).
 Not yet: real π0.7 weights, the runtime loop, variable presence without rebuilds. This document gives the token and
 FLOP budget, and a mapping proposal for the Galaxy.

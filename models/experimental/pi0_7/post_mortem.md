@@ -1868,3 +1868,26 @@ norms 2.7), prefix 24.5 ms. The even chips spent 7.0 ms in `send_direct_async`, 
 | **+ MEM socket FIFO 4,352 B** | **88.6** | **64.2** | 24.4 | **66.1** | **0.99919 (0.99929)** | **0.99955** |
 
 4-camera regression (no MEM pairs): unchanged, 48.5 ms, PCC 0.99956 (new noise 0.99965).
+
+### 2026-12-11: MEM: post the recvs before the local SDPA (full policy 88.6 -> 88.0 ms)
+
+A send blocks until the receiving chip's recv runs. With the recvs after the local SDPA, the even chip's first send
+of the first temporal layer waited out the odd chip's SDPA (725 µs) and the even chips stayed ~0.6 ms behind the
+odd ones for the rest of the encoder; the image all-gather at its end absorbed the difference (749 µs on the odd
+chips, 139 µs of transfer). With send, then recv, then SDPA, the pair meets at the transfer every temporal layer:
+row 0 62.8 -> 61.9 ms in the profile, the gather 224-241 µs.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| MEM socket FIFO 4,352 B | 88.6 ms | 64.2 | 24.4 | 66.1 | 0.99919 (0.99929) | 0.99955 |
+| **+ recvs before the SDPA** | **88.0** | **63.6** | 24.4 | **65.5** | **0.99919 (0.99929)** | **0.99955** |
+
+Also measured (not kept): the SDPA streaming kernel (bf16 DST; the vision SDPA runs fp32 DST, i.e. the standard
+kernel) on the MEM shapes, traced on one chip: 248 -> 228 µs (plain, 2 frames), 319 -> 261 (temporal, 2 frames),
+167 -> 166 (1 frame), but output PCC vs fp32 0.99986 -> 0.99954, below HiFi2 with fp32 DST (0.99984), which already
+cost MEM accuracy. And `in0_block_w` > the shard width (3) for fc1, to overlap the fused GELU with more matmul: the
+block-sharded matmul requires in0_block_w to divide the shard width.
+
+Note: `test_tt_mem_vision.py` (one chip, no sockets) now reads 0.94057 vs the MEM reference (K = 1: 0.93041),
+0.94486 (0.93474) before the sigmoid-form GELU. That metric swings with any rounding change (bf16 residual with
+outliers ~220); the actions PCC went up with the same change (0.99916 -> 0.99919).

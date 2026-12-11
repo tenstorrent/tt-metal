@@ -241,18 +241,21 @@ class TtMemVision:
             vm = [ttnn.typecast(v, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for v in vs]
         else:
             km, vm = ks, vs
-        if self.pairs:  # even chip -> odd chip: its frames' K/V, while both run the local SDPA
+        # even chip -> odd chip: its frames' K/V. A send blocks until the odd chip's recv runs, so the recvs come
+        # before the local SDPA: posted after it, the even chip waited out the odd chip's SDPA at the first temporal
+        # layer and stayed that far behind until the gather at the end of the encoder
+        # (0.9 ms of row 0)
+        if self.pairs:
             for snd, _ in self.pairs:
                 for c in range(len(self.chunks)):
                     ttnn.experimental.send_direct_async(km[c], snd)
                     ttnn.experimental.send_direct_async(vm[c], snd)
-        for c in range(len(self.chunks)):
-            os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
-        if self.pairs:
             for _, rcv in self.pairs:
                 for c in range(len(self.chunks)):
                     ttnn.experimental.recv_direct_async(self.kr[c], rcv)
                     ttnn.experimental.recv_direct_async(self.vr[c], rcv)
+        for c in range(len(self.chunks)):
+            os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
         frames = lambda xs: [(x, b) for x, (a, e) in zip(xs, self.chunks) for b in range(e - a)]  # noqa: E731
         kv = [(k, v, b) for (k, b), (v, _) in zip(frames(km), frames(vm))]
         if self.pairs:
