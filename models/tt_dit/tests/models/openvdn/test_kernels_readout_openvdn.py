@@ -206,13 +206,27 @@ def test_readout_fused_kernel(mesh_device):
     ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gated():
-        return kernels.readout_fused(q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt)
+    def fused_gated(skip: int = 0):
+        return kernels.readout_fused(
+            q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt, skip=skip
+        )
 
-    fused_gated()
-    ttnn.synchronize_device(mesh_device)
-    gated = ttnn.to_torch(gated_tt).reshape(total, -1)
     emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
+    for skip in (16, 0):
+        fused_gated(skip)
+        ttnn.synchronize_device(mesh_device)
+        gated = ttnn.to_torch(gated_tt).reshape(total, -1)
+        frame = gated[row0 : row0 + f * slot].float()
+        emu = emulated[row0 : row0 + f * slot].float()
+        per_tile = [
+            round(((frame[:, 32 * c : 32 * c + 32] - emu[:, 32 * c : 32 * c + 32]).abs().mean() / emu[:, 32 * c : 32 * c + 32].abs().mean()).item(), 3)
+            for c in range(h * 4)
+        ]
+        ratio = (frame / emu.where(emu != 0, torch.ones_like(emu))).median().item()
+        logger.info(
+            f"gated diag skip={skip}: mismatches {int((gated != emulated).sum())}, rel error per column tile "
+            f"{per_tile}, median ratio {ratio:.4f}, zeros {int((frame == 0).sum())}"
+        )
     mismatches = int((gated != emulated).sum())
     gated_ms = _traced_ms(mesh_device, fused_gated)
     logger.info(

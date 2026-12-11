@@ -336,7 +336,7 @@ void kernel_main() {
         }
         // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
         // tile 0 with only its last k term (job 271632/271676).
-        if constexpr (GATE) {
+        if constexpr (GATE && !(SKIP & 16)) {
             // Gate tiles 0..2 before the w face (bf16, through SrcA); tile 3 once the first three are done.
             cb_wait_front(cb_g, HEAD_TILES);
             copy_init_for(cb_g);
@@ -346,6 +346,13 @@ void kernel_main() {
         }
         copy_init_for(cb_w);
         copy_to(cb_w, 0, 4);
+        if constexpr (GATE && (SKIP & 16)) {  // ordering experiment: the gate copies after the w face
+            cb_wait_front(cb_g, HEAD_TILES);
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < 3; ++c) {
+                copy_to(cb_g, c, 5 + c);
+            }
+        }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (GATE) {
             DeviceZoneScopedN("M-RMS");
