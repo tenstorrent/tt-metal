@@ -196,12 +196,12 @@ ProgramDescriptor build_converse_chip_program(
     reader.compile_time_args[cv::reader_ct::W_TILE_BYTES] = geom.w_tile_bytes;
     reader.compile_time_args[cv::reader_ct::TILE_H] = tt::constants::TILE_HEIGHT;
     reader.compile_time_args[cv::reader_ct::ROW_BLOCKS] = geom.row_blocks;
-    TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(input.buffer());                 // cv::reader_common::ATTN_ADDR
-        common.push_back(weight.buffer());                // cv::reader_common::W_ADDR
+        common.push_back(input.mesh_tensor());            // cv::reader_common::ATTN_ADDR
+        common.push_back(weight.mesh_tensor());           // cv::reader_common::W_ADDR
         common.push_back(static_cast<uint32_t>(grid.x));  // cv::reader_common::GRID_X
         common.append(reader_table);                      // cv::reader_common::TABLE
         uint32_t common_len = cv::reader_common::TABLE + static_cast<uint32_t>(reader_table.size());
@@ -268,10 +268,10 @@ ProgramDescriptor build_converse_chip_program(
     writer.compile_time_args[cv::writer_ct::CONSUMED_SEM1] = consumed_sems[1];
     writer.compile_time_args[cv::writer_ct::HEAD_STRIDE] = head_stride;
     writer.compile_time_args[cv::writer_ct::ROW_STRIDE] = row_stride;
-    TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(output.buffer());                               // cv::writer_common::OUT_ADDR
+        common.push_back(output.mesh_tensor());                          // cv::writer_common::OUT_ADDR
         common.push_back(r);                                             // cv::writer_common::MY_POS
         common.push_back(static_cast<uint32_t>(grid.x));                 // cv::writer_common::GRID_X
         common.push_back(cv::writer_common::COUNTERS + heads_per_core);  // cv::writer_common::TABLE_BASE
@@ -349,14 +349,14 @@ ProgramDescriptor build_converse_chip_program(
     tx_writer.compile_time_args[cv::tx_writer_ct::MAX_DESTS] = ring_plan.max_dests_per_tx;
     tx_writer.compile_time_args[cv::tx_writer_ct::HEAD_STRIDE] = head_stride;
     tx_writer.compile_time_args[cv::tx_writer_ct::ROW_STRIDE] = row_stride;
-    TensorAccessorArgs(*output.buffer()).append_to(tx_writer.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(tx_writer.compile_time_args);
     {
         static_assert(
             cv::tx_writer_common::OUT_ADDR == 0 && cv::tx_writer_common::MY_POS == 1 &&
                 cv::tx_writer_common::SEM_READY_ADDR == 2 && cv::tx_writer_common::SEM_DONE_ADDR == 3 &&
                 cv::tx_writer_common::COUNT == 4,
             "all_to_all_matmul (converse): tx writer common args out of sync with the args header");
-        tx_writer.emplace_common_runtime_args({output.buffer(), r, sems.ready_addr, sems.done_addr});
+        tx_writer.emplace_common_runtime_args({output.mesh_tensor(), r, sems.ready_addr, sems.done_addr});
     }
     for (const auto& [name, value] :
          tt::tt_metal::internal::get_fabric_kernel_defines(*mesh_device, tt::tt_fabric::FabricApiType::Linear)) {
