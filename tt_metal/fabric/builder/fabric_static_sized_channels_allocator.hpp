@@ -145,10 +145,20 @@ public:
                options_.channel_buffer_mode_by_vc[vc_id] == ChannelBufferMode::PACKED;
     }
 
-    size_t channel_size_bytes_for(size_t vc_id, size_t count) const {
+    size_t sender_channel_size_bytes_for(size_t vc_id, size_t count) const {
         if (count == 0) {
             return 0;
         }
+        // Packed VC0 sender channels use Zero-Overhang Wrap-to-0 (0 B overhang), recovering full FIXED_SLOT 8 KB depth.
+        return is_vc_packed(vc_id) ? count * PACKED_CHANNEL_QUANTUM_BYTES : count * channel_buffer_size_bytes;
+    }
+
+    size_t receiver_channel_size_bytes_for(size_t vc_id, size_t count) const {
+        if (count == 0) {
+            return 0;
+        }
+        // Packed VC0 receiver channel keeps Modulo-N_q contiguous overhang (q_max - 1) so TXQ0/RX0 stay sentinel-free
+        // and Torus BFC stays at 1 * q_max bubble.
         return is_vc_packed(vc_id) ? packed_channel_physical_bytes(count, channel_buffer_size_bytes)
                                    : count * channel_buffer_size_bytes;
     }

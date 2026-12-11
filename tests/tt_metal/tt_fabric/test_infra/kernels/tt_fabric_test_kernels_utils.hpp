@@ -1455,16 +1455,21 @@ struct SenderKernelTrafficConfig {
                 const uint8_t noc = get_fabric_worker_noc();
                 const uint8_t sync_cmd_buf = conn->sync_noc_cmd_buf;
 
-                const uint32_t max_used = n_q - q;
                 for (uint32_t pkt = warmup_end; pkt < num_packets; pkt++) {
+                    uint32_t step_q = q;
+                    if (wr_q + q > n_q) {
+                        step_q = (n_q - wr_q) + q;
+                        wr_q = 0;
+                    }
+                    const uint32_t max_used = n_q - step_q;
                     while ((wr_cnt - cached_rd) > max_used) {
                         invalidate_l1_cache();
                         cached_rd = *rd_ptr;
                     }
-                    wr_cnt += q;
+                    wr_cnt += step_q;
                     wr_q += q;
-                    if (wr_q >= n_q) {
-                        wr_q -= n_q;
+                    if (wr_q == n_q) {
+                        wr_q = 0;
                     }
                     noc_inline_dw_write_with_state<false, true, false, false, false, InlineWriteDst::REG>(
                         0, 0, sync_cmd_buf, noc);
@@ -1505,8 +1510,9 @@ struct SenderKernelTrafficConfig {
             if constexpr (STATEFUL_NOC) {
                 fabric_detail::update_credits_and_slots<true>(conn, total_packet_bytes);
             } else {
+                // n_q + 2 >= 2 * floor(n_q / q) + 2 for every q >= 2, and >= n_q for q == 1 (which never wraps early).
                 const uint32_t warmup_limit = conn->is_packed_channel
-                                                  ? static_cast<uint32_t>(conn->buffer_size_bytes)
+                                                  ? (static_cast<uint32_t>(conn->buffer_size_bytes) + 2u)
                                                   : static_cast<uint32_t>(conn->num_buffers_per_channel);
                 if (num_packets_processed < warmup_limit) {
                     conn->send_payload_flush_non_blocking_from_address(

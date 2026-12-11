@@ -122,20 +122,18 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         const size_t n_ch = n_rx + (has_worker ? 1 : 0) + n_fwd;
         TT_FATAL(n_ch > 0, "PackedChannels VC0 has zero active channels");
         TT_FATAL(
-            total_phys_q >= n_ch * (overhang_q + q_max),
-            "Insufficient L1 space ({} B = {} q) for {} packed VC0 channels (q_max={}, overhang={})",
+            total_phys_q >= n_rx * (overhang_q + q_max) + n_tx * q_max,
+            "Insufficient L1 space ({} B = {} q) for {} packed VC0 channels (q_max={}, rx_overhang={})",
             vc0_avail_bytes,
             total_phys_q,
             n_ch,
             q_max,
             overhang_q);
 
-        // Allocate VC0 channels directly in logical quanta (Modulo-N_q overhang): every channel gets N_q + overhang_q
-        // physical quanta. Start from the staged/legacy FIXED_SLOT slot ratios (which balance the longer worker->E0->
-        // link->E1->E0->worker RTT against the shorter E0<->E1 link RTT), snap forwarding channels to whole q_max
-        // multiples so fractional max-packet tails are not stranded, and raise RX to the next whole q_max multiple
-        // whenever the worker channel still retains its proportional whole-packet depth.
-        const size_t total_logical_q = total_phys_q - n_ch * overhang_q;
+        // Sender-Only Zero-Overhang Wrap-to-0: sender channels (WRK, FWD) pay 0 overhang and are sized as exact whole
+        // multiples of q_max (matching FIXED_SLOT 8 KB depth with 0 wrap waste on max-size streams); only RX0 keeps
+        // Modulo-N_q overhang (q_max - 1) so Ethernet TXQ0/RX0 stay sentinel-free and Torus BFC remains 1 * q_max.
+        const size_t total_logical_q = total_phys_q - n_rx * overhang_q;
         const size_t fixed_rx = n_rx > 0 ? num_receiver_buffer_slots_per_vc[0][0] : 0;
         const size_t fixed_wrk = has_worker ? num_sender_buffer_slots_per_vc[0][worker_ch] : 0;
         size_t fixed_fwd = 0;
@@ -148,31 +146,54 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         const size_t fixed_total = n_rx * fixed_rx + (has_worker ? fixed_wrk : 0) + n_fwd * fixed_fwd;
         TT_FATAL(fixed_total > 0, "PackedChannels VC0 fixed baseline has zero slots");
 
-        size_t nq_rx =
-            n_rx > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q * fixed_rx) / fixed_total)
+        // Preserve FIXED_SLOT whole-packet depth on RX0 and FWD first (RX0 governs link RTT & Torus BFC; FWD governs
+        // multi-hop transit), taking the single RX0 overhang slot out of WRK (which is deeper than RX0/FWD in
+        // FIXED_SLOT) and giving any remaining quanta to RX0.
+        size_t nq_fwd = n_fwd > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, fixed_fwd * q_max) : 0;
+        const size_t min_rx_q = n_rx > 0 ? (2 * q_max) : 0;
+        const size_t target_rx_q =
+            n_rx > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, std::max<size_t>(min_rx_q, fixed_rx * q_max))
                      : 0;
-        size_t nq_fwd =
-            n_fwd > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q * fixed_fwd) / fixed_total)
-                      : 0;
-        if (has_worker) {
-            const size_t prop_wrk = total_logical_q - n_rx * nq_rx - n_fwd * nq_fwd;
-            const size_t min_wrk_q = std::max<size_t>(q_max, (prop_wrk / q_max) * q_max);
-            if (n_fwd > 0 && nq_fwd >= q_max) {
-                nq_fwd = (nq_fwd / q_max) * q_max;
+        const size_t min_wrk_q = has_worker ? q_max : 0;
+        size_t nq_wrk = 0;
+        size_t nq_rx = 0;
+        if (n_rx == 0) {
+            const size_t desired_wrk =
+                has_worker ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, fixed_wrk * q_max) : 0;
+            if (desired_wrk + n_fwd * nq_fwd <= total_logical_q) {
+                nq_wrk = desired_wrk;
+            } else {
+                nq_fwd = n_fwd > 0 ? ((total_logical_q * fixed_fwd) / fixed_total / q_max) * q_max : 0;
+                nq_wrk = has_worker ? std::min<size_t>(
+                                          PACKED_CHANNEL_MAX_LOGICAL_QUANTA,
+                                          ((total_logical_q - n_fwd * nq_fwd) / q_max) * q_max)
+                                    : 0;
             }
-            if (n_rx > 0) {
-                const size_t rx_up =
-                    std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, ((nq_rx + q_max - 1) / q_max) * q_max);
-                const size_t rx_next =
-                    std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, ((nq_rx / q_max) + 1) * q_max);
-                const size_t target_rx = (rx_up > nq_rx) ? rx_up : rx_next;
-                if (n_rx * target_rx + n_fwd * nq_fwd + min_wrk_q <= total_logical_q) {
-                    nq_rx = target_rx;
-                }
-            }
+        } else if (n_fwd * nq_fwd + n_rx * target_rx_q + min_wrk_q <= total_logical_q) {
+            const size_t rem_for_wrk = total_logical_q - n_fwd * nq_fwd - n_rx * target_rx_q;
+            const size_t max_wrk_q =
+                has_worker ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, fixed_wrk * q_max) : 0;
+            nq_wrk = has_worker ? std::min<size_t>(max_wrk_q, (rem_for_wrk / q_max) * q_max) : 0;
+            nq_rx = std::min<size_t>(
+                PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q - n_fwd * nq_fwd - nq_wrk) / n_rx);
+        } else {
+            // Tight fallback: proportional split with sender channels snapped to whole q_max multiples.
+            nq_fwd = n_fwd > 0 ? std::max<size_t>(
+                                     q_max,
+                                     std::min<size_t>(
+                                         PACKED_CHANNEL_MAX_LOGICAL_QUANTA,
+                                         ((total_logical_q * fixed_fwd) / fixed_total / q_max) * q_max))
+                               : 0;
+            nq_rx = std::max<size_t>(
+                min_rx_q,
+                std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q * fixed_rx) / fixed_total));
+            const size_t rem_q = total_logical_q > (n_rx * nq_rx + n_fwd * nq_fwd)
+                                     ? (total_logical_q - n_rx * nq_rx - n_fwd * nq_fwd)
+                                     : q_max;
+            nq_wrk = has_worker ? std::min<size_t>(
+                                      PACKED_CHANNEL_MAX_LOGICAL_QUANTA, std::max<size_t>(q_max, (rem_q / q_max) * q_max))
+                                : 0;
         }
-        const size_t rem_q = total_logical_q - n_rx * nq_rx - n_fwd * nq_fwd;
-        const size_t nq_wrk = has_worker ? std::min<size_t>(rem_q, PACKED_CHANNEL_MAX_LOGICAL_QUANTA) : 0;
 
         for (size_t i = 0; i < n_tx; ++i) {
             num_sender_buffer_slots_per_vc[0][i] = (has_worker && i == worker_ch) ? nq_wrk : nq_fwd;
@@ -182,8 +203,8 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         }
         log_debug(
             tt::LogFabric,
-            "PackedChannels VC0 quanta-native allocation (Q=128 B, q_max={}, overhang={} q): rx={} q, worker={} q, "
-            "fwd(x{})={} q",
+            "PackedChannels VC0 sender-zero-overhang allocation (Q=128 B, q_max={}, rx_overhang={} q): rx={} q, "
+            "worker={} q, fwd(x{})={} q",
             q_max,
             overhang_q,
             nq_rx,
@@ -196,10 +217,10 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     size_t total_allocated_bytes = 0;
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         for (size_t i = 0; i < num_used_sender_channels_per_vc[vc]; ++i) {
-            total_allocated_bytes += channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
+            total_allocated_bytes += sender_channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
         }
         for (size_t i = 0; i < num_used_receiver_channels_per_vc[vc]; ++i) {
-            total_allocated_bytes += channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
+            total_allocated_bytes += receiver_channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
         }
 
         log_trace(tt::LogFabric, "VC{} num_sender_buffer_slots: {}", vc, num_sender_buffer_slots_per_vc[vc]);
@@ -217,13 +238,14 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         // set the sender channel sizes and num buffers
         for (uint32_t i = 0; i < num_used_sender_channels_per_vc[vc]; i++) {
-            this->sender_channels_size_bytes[vc][i] = channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
+            this->sender_channels_size_bytes[vc][i] =
+                sender_channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
             this->sender_channels_num_buffers[vc][i] = num_sender_buffer_slots_per_vc[vc][i];
         }
         // set the local receiver channel sizes and num buffers
         for (uint32_t i = 0; i < num_used_receiver_channels_per_vc[vc]; i++) {
             this->receiver_channels_size_bytes[vc][i] =
-                channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
+                receiver_channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
             this->receiver_channels_num_buffers[vc][i] = num_receiver_buffer_slots_per_vc[vc][i];
         }
     }
@@ -325,10 +347,16 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     const FabricStaticSizedChannelsAllocator& reference, const RouterChannelLayout& layout) :
     FabricStaticSizedChannelsAllocator(reference, sender_counts_of(layout)) {
     size_t end = buffer_region_start;
-    const auto place = [&](size_t vc, const RouterChannelLayout::Channel& channel, size_t& base, size_t& num_buffers, size_t& size) {
+    const auto place = [&](size_t vc,
+                           bool is_sender,
+                           const RouterChannelLayout::Channel& channel,
+                           size_t& base,
+                           size_t& num_buffers,
+                           size_t& size) {
         base = channel.base_address;
         num_buffers = channel.num_slots;
-        size = channel_size_bytes_for(vc, channel.num_slots);
+        size = is_sender ? sender_channel_size_bytes_for(vc, channel.num_slots)
+                         : receiver_channel_size_bytes_for(vc, channel.num_slots);
         end = std::max(end, base + size);
     };
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
@@ -341,6 +369,7 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
             place(
                 vc,
+                true,
                 layout.senders[vc][i],
                 sender_channels_base_address[vc][i],
                 sender_channels_num_buffers[vc][i],
@@ -349,6 +378,7 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
             place(
                 vc,
+                false,
                 layout.receivers[vc][i],
                 receiver_channels_base_address[vc][i],
                 receiver_channels_num_buffers[vc][i],

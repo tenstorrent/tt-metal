@@ -110,6 +110,8 @@ struct ChannelBufferTraits<VC, true> {
     static constexpr uint32_t overhang_quanta = q_max - 1;
     // Packet doorbell stream initial value (< 0x7FFu; cannot alias for any 1 <= pending <= 2047).
     static constexpr uint32_t doorbell_init = 0x400u;
+    // Impossible payload_size_bytes written at offset 40 when a zero-overhang sender ring wraps to slot 0.
+    static constexpr uint16_t wrap_sentinel_payload_size = 0xFFFFu;
 
     static constexpr uint32_t logical_span_bytes(uint32_t num_quanta) { return num_quanta << log2_quantum; }
     static constexpr uint32_t logical_end_addr(uint32_t first_addr, uint32_t num_quanta) {

@@ -77,15 +77,9 @@ void kernel_main() {
         const uint32_t q = (total_packet_bytes + 127u) >> 7;
         uint32_t num_warmup;
         if (conn->is_packed_channel) {
-            // Under Modulo-N_q advance (+q mod n_q), the orbit period from any starting wr_q is exact n_q / gcd(n_q, q).
-            uint32_t a = conn->buffer_size_bytes;
-            uint32_t b = q;
-            while (b != 0) {
-                uint32_t t = a % b;
-                a = b;
-                b = t;
-            }
-            num_warmup = static_cast<uint32_t>(conn->buffer_size_bytes) / a;
+            // Under Zero-Overhang Wrap-to-0, up to 1 lap aligns an arbitrary starting wr_q to 0 and a second lap
+            // populates all floor(n_q / q) steady-state slots plus the wrap sentinel at floor(n_q / q) * q.
+            num_warmup = 2u * (static_cast<uint32_t>(conn->buffer_size_bytes) / q) + 2u;
         } else {
             num_warmup = static_cast<uint32_t>(conn->num_buffers_per_channel);
         }

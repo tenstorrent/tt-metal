@@ -233,6 +233,14 @@ FORCE_INLINE uint32_t dense_noc_y(const DownstreamArgs& args, uint32_t dense) {
     return (args.noc_y_packed >> (dense * 8)) & 0xFF;
 }
 
+// Read-only 4-byte wrap sentinel address in L1 (payload_size_bytes = 0xFFFF) for zero-overhang packed sender rings.
+// Reuses edm_local_tensix_sync_ptr_addr (16B-aligned L1, unused without UDM/Tensix mux); offset by the 16B lane of
+// payload_size_bytes (40 & 0xF == 8) so NoC 4-byte writes match src/dst lane alignment; initialized in receiver::run().
+constexpr uint32_t packed_wrap_sentinel_lane =
+    offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes) & 0xFu;
+static_assert(packed_wrap_sentinel_lane + sizeof(uint32_t) <= 16);
+constexpr uint32_t packed_wrap_sentinel_l1_addr = edm_local_tensix_sync_ptr_addr + packed_wrap_sentinel_lane;
+
 // No presets: every forward writes its whole commands.
 template <size_t VC>
 struct StatelessForwards {
@@ -244,6 +252,17 @@ struct StatelessForwards {
     FORCE_INLINE static void forward(
         const DownstreamLink& link, uint32_t dst, uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
+    }
+
+    __attribute__((noinline)) static void write_wrap_sentinel(
+        const DownstreamLink& link, uint32_t dst, uint8_t trid) {
+        noc_async_write_one_packet_with_trid</*update_counter=*/is_blackhole_arch, /*posted=*/true>(
+            packed_wrap_sentinel_l1_addr,
+            link.noc_addr(dst + offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes)),
+            sizeof(uint32_t),
+            trid,
+            Traits::data_cmd_buf,
+            Traits::noc);
     }
 };
 
@@ -312,6 +331,22 @@ struct FullPresetForwards {
             Traits::noc);
     }
 
+    __attribute__((noinline)) static void write_wrap_sentinel(const DownstreamLink&, uint32_t dst, uint8_t trid) {
+        while (!noc_cmd_buf_ready(Traits::noc, Traits::data_cmd_buf));
+        ncrisc_noc_set_transaction_id</*skip_cmdbuf_chk=*/true>(Traits::noc, Traits::data_cmd_buf, trid);
+        ncrisc_noc_write_with_state<
+            DM_DEDICATED_NOC,
+            /*posted=*/true,
+            /*update_counter=*/is_blackhole_arch,
+            /*one_packet=*/false,
+            /*skip_cmdbuf_chk=*/true>(
+            Traits::noc,
+            Traits::data_cmd_buf,
+            packed_wrap_sentinel_l1_addr,
+            dst + offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes),
+            sizeof(uint32_t));
+    }
+
 private:
     // Whether a forward sets its credit register: where several VCs share the preset (their credit registers differ),
     // and on deadlock-avoiding routers, where every forward re-programs it to the address the preset holds
@@ -373,6 +408,27 @@ struct PartialPresetForwards {
             Traits::sync_cmd_buf,
             Traits::noc,
             node);
+    }
+
+    __attribute__((noinline)) static void write_wrap_sentinel(
+        const DownstreamLink& link, uint32_t dst, uint8_t trid) {
+        const uint32_t node = link.noc_coord;
+        while (!noc_cmd_buf_ready(Traits::noc, Traits::data_cmd_buf));
+        ncrisc_noc_set_transaction_id</*skip_cmdbuf_chk=*/true>(Traits::noc, Traits::data_cmd_buf, trid);
+        noc_wwrite_with_state<
+            DM_DEDICATED_NOC,
+            Traits::data_cmd_buf,
+            CQ_NOC_SNDL,
+            CQ_NOC_SEND,
+            CQ_NOC_wait,
+            /*update_counter=*/is_blackhole_arch,
+            /*posted=*/true,
+            /*update_addr_mid=*/false>(
+            Traits::noc,
+            packed_wrap_sentinel_l1_addr,
+            node,
+            dst + offsetof(tt::tt_fabric::PacketHeaderBase<PACKET_HEADER_TYPE>, payload_size_bytes),
+            sizeof(uint32_t));
     }
 
 private:
@@ -460,15 +516,26 @@ struct Downstreams {
     FORCE_INLINE void forward(uint32_t src_addr, uint32_t size_bytes, uint8_t trid, uint32_t units = 1u) {
         constexpr size_t entry = downstream_entry(NAME);
         DownstreamSenderChannelProgress& downstream = progress[entry];
-        const uint32_t dst = downstream.next_slot_addr;
-        ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
         if constexpr (Traits::is_packed) {
-            downstream.next_slot_addr = ChannelBufferTraits<VC, true>::advance_addr(
-                dst, links[entry].first_slot_addr + Traits::logical_span_bytes, Traits::logical_span_bytes, units);
-            downstream.free_slots -= units;
+            const uint32_t first = links[entry].first_slot_addr;
+            const uint32_t end = first + Traits::logical_span_bytes;
+            const uint32_t bytes = units << 7;
+            uint32_t dst = downstream.next_slot_addr;
+            uint32_t total_units = units;
+            if (__builtin_expect(dst + bytes > end, 0)) {
+                ForwardCommands<VC>::write_wrap_sentinel(links[entry], dst, trid);
+                total_units = ((end - dst) >> 7) + units;
+                dst = first;
+            }
+            ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
+            const uint32_t next = dst + bytes;
+            downstream.next_slot_addr = __builtin_expect(next == end, 0) ? first : next;
+            downstream.free_slots -= total_units;
             increment_local_update_ptr_val_masked<Traits::template local_credit_stream<entry>>(
-                -static_cast<int32_t>(units));
+                -static_cast<int32_t>(total_units));
         } else {
+            const uint32_t dst = downstream.next_slot_addr;
+            ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
             downstream.next_slot_addr = slot_after<VC>(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
             downstream.free_slots--;
             increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
@@ -492,7 +559,12 @@ private:
         if constexpr (NAMES != 0) {
             constexpr size_t name = lowest_bit(NAMES);
             if constexpr (Traits::is_packed) {
-                return ((((forward_to >> name) & 1u) != 0) & (progress[downstream_entry(name)].free_slots < units)) |
+                constexpr size_t entry = downstream_entry(name);
+                const uint32_t dst = progress[entry].next_slot_addr;
+                const uint32_t end = links[entry].first_slot_addr + Traits::logical_span_bytes;
+                const uint32_t bytes = units << 7;
+                const uint32_t need = dst + bytes > end ? (((end - dst) >> 7) + units) : units;
+                return ((((forward_to >> name) & 1u) != 0) & (progress[entry].free_slots < need)) |
                        any_without_free_units<without_lowest_bit(NAMES)>(forward_to, units);
             } else {
                 return ((((forward_to >> name) & 1u) != 0) & (progress[downstream_entry(name)].free_slots == 0)) |

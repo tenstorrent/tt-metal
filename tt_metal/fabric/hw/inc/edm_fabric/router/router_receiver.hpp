@@ -1253,6 +1253,13 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
     ReceiverChannelStates states;
     auto loop_copy = states.loop_local_progress();  // the loop-local VC's progress (ReceiverChannelStates)
     local_write_init();
+    if constexpr (vc_packed_channel_enabled[0]) {
+        static_assert(
+            num_ds_or_local_tensix_connections == 0,
+            "packed_wrap_sentinel_l1_addr reuses edm_local_tensix_sync_ptr_addr");
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(packed_wrap_sentinel_l1_addr) =
+            ChannelBufferTraits<0, true>::wrap_sentinel_payload_size;
+    }
     Credits credits(0);
     bool credit_frame_due = false;  // the credit counts changed since the last frame
 
