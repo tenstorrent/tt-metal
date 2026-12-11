@@ -245,6 +245,18 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         self._dflash.draft.set_draft_inputs(int(self._dflash.draft.mask_token_id), 0)
         self._dflash.verify.set_positions(0)
 
+    def _recapture_round_trace(self, feats, lo):
+        """Re-capture the round trace after a prompt that compiled new programs. The capture runs real rounds (its
+        compile pass) at position 0: the verify page table is pointed at vLLM's null block for them, so the target K / V
+        they write lands there and not in the previous request's blocks (which the new prompt may have been given), and
+        the drafter context they write over the prompt's first positions is rewritten from the prompt's features."""
+        self._upload_verify_page_table(torch.zeros(self._dflash_pt_width, dtype=torch.int32))
+        self._seed_round_inputs()
+        self._dflash.capture_traces()
+        from .runner import PROMPT_CHUNK
+
+        self._dflash.draft.add_prompt_context(feats, chunk=PROMPT_CHUNK, start=lo)
+
     def warmup_model_decode(self, *args, enable_trace=True, **kwargs):
         out = super().warmup_model_decode(*args, enable_trace=enable_trace, **kwargs)
         if enable_trace and self._dflash is not None:
@@ -354,8 +366,11 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
     def _refresh_verify_page_table(self):
         if self._page_table is None:
             return
+        self._upload_verify_page_table(self._pt_row())
+
+    def _upload_verify_page_table(self, row):
+        """Copy `row` into every row of the verify pass's page table (skipped when it is already there)."""
         v = self._dflash.verify
-        row = self._pt_row()
         if self._uploaded_pt is not None and torch.equal(row, self._uploaded_pt):
             return
         self._uploaded_pt = row
@@ -458,12 +473,12 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
                 model.layers[i].capture_input = None
         from .runner import PROMPT_CHUNK
 
-        self._dflash.draft.add_prompt_context(self._tap_features(), chunk=PROMPT_CHUNK, start=lo)
+        feats = self._tap_features()
+        self._dflash.draft.add_prompt_context(feats, chunk=PROMPT_CHUNK, start=lo)
         if self._dflash.round_trace is not None and mesh.num_program_cache_entries() != n0:
             # new programs' persistent buffers can sit where the round trace's intermediates were
             logger.warning(f"gpt-oss DFlash: prompt length {L} compiled new programs; re-capturing the round trace")
-            self._seed_round_inputs()
-            self._dflash.capture_traces()
+            self._recapture_round_trace(feats, lo)
         self._note_page_table(kwargs)
         self._pending = int(slots[0]) if slots is not None else 0
         return out

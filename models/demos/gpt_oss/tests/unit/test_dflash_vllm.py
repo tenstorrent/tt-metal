@@ -64,6 +64,8 @@ def _stub_modules():
     spec.PLACEHOLDER_TOKEN_ID = PLACEHOLDER
     spec.DraftOutput = lambda draft_token_ids, num_valid: _Out(draft_token_ids=draft_token_ids, num_valid=num_valid)
     spec.VerifyOutput = lambda spec_mode, argmax_ids, hidden: _Out(spec_mode=spec_mode, argmax_ids=argmax_ids)
+    spec.SpecPlan = lambda **kw: types.SimpleNamespace(accepted=True, **kw)
+    spec.SpecReject = lambda reason, supported_k: types.SimpleNamespace(accepted=False, reason=reason)
     plugin.spec_decode = spec
     return {
         "ttnn": ttnn,
@@ -228,3 +230,59 @@ def test_batched_allocated_drafts_uses_vllm_block_size(dflash):
     m, _ = _batched(dflash, rows_allocated=1)
     assert m._allocated_drafts(0, 28) == 3  # vLLM block 32; the drafter's 64 would say K
     assert m._allocated_drafts(0, 32) == -1
+
+
+def test_batched_requires_the_batch_32_model(dflash):
+    """The rounds verify on the batched dense-decode model, which only a batch-32 build has."""
+    _, batched = dflash
+    plan = batched.GptOssBatchedDFlashForCausalLM.spec_plan
+    assert plan(None, batched.USERS, K).accepted
+    for seqs in (1, 2, 8, 31, 64):
+        assert not plan(None, seqs, K).accepted, seqs
+
+
+def test_batched_page_table_covers_a_round_at_the_last_position(dflash):
+    """A round anchored at max_seq_len - 1 runs K positions past it: the target page table has entries (the null block)
+    for them, so the KV write reads no entry past the table, and the row offers no draft past max_seq_len."""
+    m, batched = _batched(dflash, rows_allocated=WIDTH)
+    kv = [[torch.zeros(1, 1, KV_BLOCK, 1)]]
+    built = {}
+
+    class _BatchedRunner:
+        def __init__(self, owner, model, pt, kv_cache, **kw):
+            built["pt"] = pt
+            raise RuntimeError("stop after the page table")
+
+    mod = types.ModuleType("models.demos.gpt_oss.tt.dflash.batched")
+    mod.BatchedDFlashRunner = _BatchedRunner
+    mod.hold_prefill_l1 = None
+    m.model = [None]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, mod.__name__, mod)
+        with pytest.raises(RuntimeError, match="stop after"):
+            m._build_dflash(kv)
+    width = built["pt"].shape[-1]
+    assert width * KV_BLOCK >= MAX_LEN + K
+    last = MAX_LEN - 1
+    assert (last + K) // KV_BLOCK < width
+    m._pt = torch.zeros(batched.USERS, width, dtype=torch.int32)
+    m._pt[:, :WIDTH] = _pt(WIDTH)
+    assert m._allocated_drafts(0, last) == 0  # the anchor's block only: no draft past max_seq_len
+
+
+def test_single_recapture_writes_to_the_null_block_and_restores_the_context(dflash, monkeypatch):
+    """A prompt that compiled new programs re-captures the round trace; the capture's real rounds write the target K / V
+    through a null-block page table (not the previous request's blocks) and the prompt's drafter context is rewritten
+    after them."""
+    m = _single(dflash, monkeypatch, blocks=4)
+    events = []
+    runner = types.ModuleType("models.demos.gpt_oss.tt.dflash.runner")
+    runner.PROMPT_CHUNK = 256
+    monkeypatch.setitem(sys.modules, runner.__name__, runner)
+    monkeypatch.setattr(m, "_upload_verify_page_table", lambda row: events.append(("pt", row.tolist())))
+    monkeypatch.setattr(m, "_seed_round_inputs", lambda: events.append(("seed",)))
+    m._dflash.capture_traces = lambda: events.append(("capture",))
+    m._dflash.draft.add_prompt_context = lambda f, chunk, start: events.append(("context", f, start))
+    feats = object()
+    m._recapture_round_trace(feats, 64)
+    assert events == [("pt", [0] * WIDTH), ("seed",), ("capture",), ("context", feats, 64)]

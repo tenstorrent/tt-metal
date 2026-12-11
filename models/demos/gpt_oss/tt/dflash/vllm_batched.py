@@ -45,8 +45,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
     def spec_plan(cls, vllm_config, max_num_seqs, requested_k):
         from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
 
-        if not 1 < int(max_num_seqs) <= USERS:
-            return SpecReject(reason=f"gpt-oss batched DFlash serves 2 to {USERS} sequences", supported_k=())
+        if int(max_num_seqs) != USERS:
+            # the rounds verify on the batched dense-decode model, which only a batch-32 build has (fused_decode/config.py
+            # dense_moe_decode_supported: the decode batch is --max-num-seqs); fewer requests run as padding rows
+            return SpecReject(
+                reason=f"gpt-oss batched DFlash requires --max-num-seqs {USERS} (it serves up to {USERS} sequences)",
+                supported_k=(),
+            )
         if int(requested_k) < K:
             return SpecReject(
                 reason=f"gpt-oss DFlash drafts {K} tokens per round (num_speculative_tokens {K})", supported_k=(K,)
@@ -87,7 +92,10 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         block_size = int(kv[0][0].shape[2])
         self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
-        self._dflash_pt_width = -(-int(args.max_seq_len) // block_size)
+        # wide enough for a whole round anchored at the last position (max_seq_len - 1 + K): a row near the end offers
+        # only the drafts before max_seq_len (propose_draft_tokens), and the round's rows past it read entries vLLM never
+        # fills (0, its null block), where they write their K / V
+        self._dflash_pt_width = -(-(int(args.max_seq_len) + K) // block_size)
         self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
         # (block 0 is vLLM's null block: rows no request owns write their K / V there)
         r = BatchedDFlashRunner(self, model, self._pt.clone(), kv, users=USERS, window=DRAFT_WINDOW, ring=RING,
