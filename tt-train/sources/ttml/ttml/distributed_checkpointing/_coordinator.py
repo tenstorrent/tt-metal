@@ -74,8 +74,8 @@ from ._state_dict import is_structural_scalar
 from ._topology import Chunk, Label, crc31
 from ._train_state import DATALOADER_RANKS, RNG_FORMAT, this_world_rank
 
-# The largest payload one transfer can carry: its length travels through all_gather_int, a C int, and MPI_Send /
-# MPI_Recv take an int count (tt-metal's MPI context throws past INT_MAX).
+# The largest payload one transfer can carry: MPI_Send / MPI_Recv take an int count (tt-metal's MPI context throws
+# past INT_MAX). Its length travels through all_gather_int, which carries 64-bit values.
 MAX_PAYLOAD = (1 << 31) - 1
 # The writer version an index records.
 WRITER_VERSION = "0.2"
