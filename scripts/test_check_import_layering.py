@@ -546,6 +546,120 @@ def test_conditional_override_keeps_a_reachable_loader():
     )
 
 
+def test_branch_join_keeps_every_loader_kind():
+    assert (
+        statements(
+            """
+        import importlib
+        if cond:
+            loader = importlib
+        else:
+            loader = __import__
+        loader.import_module("models")
+        loader("tests")
+        """,
+            _TTNN,
+        )
+        == ["loader.import_module('models')", "loader('tests')"]
+    )
+    assert (
+        statements(
+            """
+        import importlib
+        if cond:
+            load = importlib.import_module
+        else:
+            load = __import__
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_builtin_dunder_import_stays_a_loader():
+    assert (
+        statements(
+            """
+        from builtins import __import__
+        __import__("tests")
+        """,
+            _TTNN,
+        )
+        == ["__import__('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from builtins import __import__ as load
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from builtins import __import__ as load
+        load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
+def test_match_cases_keep_a_loader_from_any_arm():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case 0:
+                load = fallback
+            case 1:
+                pass
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case 0:
+                load = fallback
+            case _:
+                pass
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case 0:
+                load = fallback
+            case _:
+                load = fallback
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_decorators_and_defaults_keep_definition_order():
     assert (
         statements(
@@ -760,6 +874,81 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
                 break
         else:
             load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_break_runs_finally_before_the_loop_exits():
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                break
+            finally:
+                from importlib import import_module as load
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        while items:
+            try:
+                break
+            finally:
+                from importlib import import_module as load
+        else:
+            load = other
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                from importlib import import_module as load
+                break
+            finally:
+                load = other
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                try:
+                    break
+                finally:
+                    load = other
+            finally:
+                from importlib import import_module as load
+        else:
+            load = other
         load("models")
         """,
             _TTNN,
@@ -1224,8 +1413,57 @@ def test_notebook_import_module_binding_survives_later_cells():
     assert [statement for _lineno, _package, statement in hits] == ["import_module('tests.foo')"]
 
 
+def test_notebook_help_expression_keeps_the_cell_valid():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "ttnn.open_device?\nimport models\n"},
+            {"cell_type": "code", "source": "if ready:\n    ??ttnn.open_device\n"},
+            {"cell_type": "code", "source": "import tests\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["import models", "import tests"]
+
+
+def test_timeit_assignment_does_not_hide_a_loader():
+    text = _notebook(
+        [
+            {
+                "cell_type": "code",
+                "source": "from importlib import import_module as load\n%timeit load = str\nload('models')\n",
+            },
+            {"cell_type": "code", "source": "%%timeit\nload = str\n"},
+            {"cell_type": "code", "source": "load('tests.foo')\n"},
+            {"cell_type": "code", "source": "%timeit load('models.bar')\n"},
+            {"cell_type": "code", "source": "%%timeit -n 1\nimport tests\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == [
+        "load('models')",
+        "load('tests.foo')",
+        "load('models.bar')",
+        "import tests",
+    ]
+
+
 def test_tracer_tutorial_notebook_has_no_layering_violation():
     path = chk._REPO_ROOT / "ttnn/tutorials/ttnn_tracer_model.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    markdown = []
+    for cell in notebook["cells"]:
+        if cell.get("cell_type") != "markdown":
+            continue
+        source = cell.get("source", "")
+        markdown.append("".join(source) if isinstance(source, list) else source)
+    text = "\n".join(markdown)
+    assert "TTNN_TUTORIALS_MODELS_CLIP_PATH" not in text
+    assert "TTNN_TUTORIALS_MODELS_TRACER_PATH" in text
+    assert "config_google_bert.json" in text
+    assert "BertConfig" in text
+    assert "BertSelfOutput" in text
     grouped, errors = chk.scan([str(path)])
     assert errors == []
     assert chk.messages_over_pin(grouped, chk.PINS) == []

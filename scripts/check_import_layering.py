@@ -42,8 +42,12 @@ _TIMEIT_FLAGS = frozenset("cqot")
 _PRUN_WITH_ARG = frozenset("DlsT")
 _PRUN_FLAGS = frozenset("rq")
 _SUBPROCESS_PYTHON_CELLS = frozenset({"%%python", "%%python3"})
+_TIMEIT_MARKER = "_tt_layering_timeit"
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
+_HELP_LINE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:\?\??(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*|(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*\?\??)[ \t]*$"
+)
 _UNKNOWN = object()
 _MISSING = object()
 _ABSENT = object()
@@ -70,6 +74,14 @@ def _from_statement(node):
             part += f" as {alias.asname}"
         parts.append(part)
     return f"from {node.module} import {', '.join(parts)}"
+
+
+def _irrefutable_pattern(pattern):
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or _irrefutable_pattern(pattern.pattern)
+    if isinstance(pattern, ast.MatchOr):
+        return any(_irrefutable_pattern(part) for part in pattern.patterns)
+    return False
 
 
 def _target_names(node):
@@ -106,12 +118,43 @@ class _Scope:
         self.deferred = []
 
 
+def _kind_tags(kind):
+    if kind is None or kind is _ABSENT or kind == "":
+        return frozenset()
+    if isinstance(kind, frozenset):
+        return kind
+    if kind == _BOTH:
+        return frozenset({_MODULE, _LOADER})
+    if kind in (_MODULE, _LOADER, _DUNDER):
+        return frozenset({kind})
+    return frozenset()
+
+
+def _canonical_kind(tags):
+    tags = frozenset(tag for tag in tags if tag in (_MODULE, _LOADER, _DUNDER))
+    if tags == frozenset({_MODULE}):
+        return _MODULE
+    if tags == frozenset({_LOADER}):
+        return _LOADER
+    if tags == frozenset({_DUNDER}):
+        return _DUNDER
+    if tags == frozenset({_MODULE, _LOADER}):
+        return _BOTH
+    if not tags:
+        return ""
+    return tags
+
+
 def _is_module(kind):
-    return kind in (_MODULE, _BOTH)
+    return _MODULE in _kind_tags(kind)
 
 
 def _is_loader(kind):
-    return kind in (_LOADER, _BOTH)
+    return _LOADER in _kind_tags(kind)
+
+
+def _is_dunder(kind):
+    return _DUNDER in _kind_tags(kind)
 
 
 def _frame_value(frames, scope, name):
@@ -183,21 +226,17 @@ def _possible_kind(at_def, added):
 
 
 def _merge_kinds(kinds):
-    # A call is checked when any branch can still reach a loader.
-    present = {kind for kind in kinds if kind is not _ABSENT}
-    if not present:
+    # A join keeps every loader kind. A later call can use any of them.
+    tags = set()
+    saw_binding = False
+    for kind in kinds:
+        if kind is _ABSENT:
+            continue
+        saw_binding = True
+        tags.update(_kind_tags(kind))
+    if not saw_binding:
         return _ABSENT
-    has_loader = _LOADER in present or _BOTH in present
-    has_module = _MODULE in present or _BOTH in present
-    if has_loader and has_module:
-        return _BOTH
-    if has_loader:
-        return _LOADER
-    if _DUNDER in present:
-        return _DUNDER
-    if has_module:
-        return _MODULE
-    return ""
+    return _canonical_kind(tags)
 
 
 def _expr_kind(scope, node, frames):
@@ -269,33 +308,10 @@ def _relative_level(name):
     return level, name[level:]
 
 
-def _resolved_dynamic_module(scope, node, file_package, frames):
-    func = node.func
-    if isinstance(func, ast.Name):
-        kind = _lookup(scope, func.id, frames)
-    elif (
-        isinstance(func, ast.Attribute)
-        and func.attr == "import_module"
-        and isinstance(func.value, ast.Name)
-        and _is_module(_lookup(scope, func.value.id, frames))
-    ):
-        kind = _LOADER
-    else:
-        return None
-    if not (_is_loader(kind) or kind == _DUNDER):
-        return None
+def _loader_module_name(node):
     raw_name = _literal(_call_argument(node, 0, "name"), "str")
     if not isinstance(raw_name, str):
         return None
-    if kind == _DUNDER:
-        level = _literal(_call_argument(node, 4, "level"), "int")
-        if level is None:
-            level = 0
-        if not isinstance(level, int) or level < 0:
-            return None
-        if level == 0:
-            return raw_name
-        return _resolve_relative(raw_name, file_package, level)
     level, remainder = _relative_level(raw_name)
     if level == 0:
         return raw_name
@@ -305,10 +321,49 @@ def _resolved_dynamic_module(scope, node, file_package, frames):
     return _resolve_relative(remainder, package, level)
 
 
+def _dunder_module_name(node, file_package):
+    raw_name = _literal(_call_argument(node, 0, "name"), "str")
+    if not isinstance(raw_name, str):
+        return None
+    level = _literal(_call_argument(node, 4, "level"), "int")
+    if level is None:
+        level = 0
+    if not isinstance(level, int) or level < 0:
+        return None
+    if level == 0:
+        return raw_name
+    return _resolve_relative(raw_name, file_package, level)
+
+
+def _resolved_dynamic_modules(scope, node, file_package, frames):
+    func = node.func
+    if isinstance(func, ast.Name):
+        tags = _kind_tags(_lookup(scope, func.id, frames))
+    elif (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and _is_module(_lookup(scope, func.value.id, frames))
+    ):
+        tags = frozenset({_LOADER})
+    else:
+        return []
+    found = []
+    if _LOADER in tags:
+        resolved = _loader_module_name(node)
+        if isinstance(resolved, str):
+            found.append(resolved)
+    if _DUNDER in tags:
+        resolved = _dunder_module_name(node, file_package)
+        if isinstance(resolved, str) and resolved not in found:
+            found.append(resolved)
+    return found
+
+
 def _dynamic_label(scope, func, frames):
     if isinstance(func, ast.Name):
         kind = _lookup(scope, func.id, frames)
-        if _is_loader(kind) or kind == _DUNDER:
+        if _is_loader(kind) or _is_dunder(kind):
             return func.id
         return None
     if (
@@ -619,6 +674,8 @@ class _ImportCollector(ast.NodeVisitor):
             kind = ""
             if node.level == 0 and node.module == "importlib" and alias.name == "import_module":
                 kind = _LOADER
+            elif node.level == 0 and node.module == "builtins" and alias.name == "__import__":
+                kind = _DUNDER
             self._bind(bound, kind)
 
     def visit_If(self, node):
@@ -633,6 +690,24 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(statement)
         orelse = self._snapshot_state()
         self._merge_branches(scope, incoming, body, orelse)
+
+    def visit_Match(self, node):
+        self.visit(node.subject)
+        scope = self.scope
+        incoming = self._snapshot_state()
+        exits = []
+        covered = False
+        for case in node.cases:
+            self._restore_state(incoming)
+            self.visit(case)
+            exits.append(self._snapshot_state())
+            # A later case is unreachable once one case always matches.
+            if case.guard is None and _irrefutable_pattern(case.pattern):
+                covered = True
+                break
+        if not covered:
+            exits.append(incoming)
+        self._collapse(scope, exits)
 
     def visit_Assign(self, node):
         self.visit(node.value)
@@ -734,8 +809,38 @@ class _ImportCollector(ast.NodeVisitor):
             base = self._snapshot_state()
             self._merge_branches(scope, base, base, other)
 
+    def _replay_finally_on_breaks(self, finalbody, start, end):
+        # A break runs each enclosing finally before the loop merges that state.
+        if self._break_states is None or start is None or end is None or not finalbody:
+            return
+        pending = self._break_states[start:end]
+        if not pending:
+            return
+        saved_state = self._snapshot_state()
+        saved_breaks = self._break_states
+        saved_record = self._record_seen
+        saved_widen = self._widen_deferred
+        updated = []
+        self._record_seen = False
+        self._widen_deferred = True
+        try:
+            for state in pending:
+                self._restore_state(state)
+                self._break_states = None
+                for statement in finalbody:
+                    self.visit(statement)
+                updated.append(self._snapshot_state())
+        finally:
+            self._record_seen = saved_record
+            self._widen_deferred = saved_widen
+            self._break_states = saved_breaks
+            self._restore_state(saved_state)
+        if len(updated) == len(pending):
+            saved_breaks[start:end] = updated
+
     def visit_Try(self, node):
         scope = self.scope
+        break_start = len(self._break_states) if self._break_states is not None else None
         checkpoints = []
         for statement in node.body:
             checkpoints.append(self._snapshot_state())
@@ -761,6 +866,7 @@ class _ImportCollector(ast.NodeVisitor):
             finally:
                 self._handler_checkpoints = saved_checkpoints
         self._collapse(scope, [success, *handler_states])
+        break_end = len(self._break_states) if self._break_states is not None else None
         if not node.finalbody:
             return
         # An uncaught raise still runs finally, then propagates past the try.
@@ -768,6 +874,7 @@ class _ImportCollector(ast.NodeVisitor):
         if not exceptional:
             for statement in node.finalbody:
                 self.visit(statement)
+            self._replay_finally_on_breaks(node.finalbody, break_start, break_end)
             return
         continuing = self._snapshot_state()
         for statement in node.finalbody:
@@ -790,6 +897,7 @@ class _ImportCollector(ast.NodeVisitor):
             self._record_seen = saved_record
             self._widen_deferred = saved_widen
             self._restore_state(after_continuing)
+        self._replay_finally_on_breaks(node.finalbody, break_start, break_end)
 
     visit_TryStar = visit_Try
 
@@ -844,15 +952,38 @@ class _ImportCollector(ast.NodeVisitor):
     visit_DictComp = _comprehension
     visit_GeneratorExp = _comprehension
 
+    def _visit_in_child(self, statements):
+        # Timed code runs in a function: it can read kernel bindings, but its assignments stay local.
+        parent = self.scope
+        self._push("function")
+        try:
+            for statement in statements:
+                self.visit(statement)
+            self._flush(self.scope)
+        finally:
+            self.scope = parent
+
+    def _visit_timeit_marker(self, node):
+        source = node.args[0].value
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as exc:
+            exc.lineno = node.lineno
+            raise
+        if node.lineno > 1:
+            ast.increment_lineno(tree, node.lineno - 1)
+        self._visit_in_child(tree.body)
+
     def visit_Call(self, node):
+        if _is_timeit_marker(node):
+            self._visit_timeit_marker(node)
+            return
         label = _dynamic_label(self.scope, node.func, self._frames)
-        module_name = (
-            _resolved_dynamic_module(self.scope, node, self.package, self._frames) if label is not None else None
-        )
-        if module_name:
-            package = _package(module_name)
-            if package in self.forbidden:
-                self._add(node.lineno, package, f"{label}({module_name!r})")
+        if label is not None:
+            for module_name in _resolved_dynamic_modules(self.scope, node, self.package, self._frames):
+                package = _package(module_name)
+                if package in self.forbidden:
+                    self._add(node.lineno, package, f"{label}({module_name!r})")
         self.generic_visit(node)
 
 
@@ -1121,14 +1252,53 @@ def _strip_prun_options(rest):
 
 
 def _line_magic_statement(token, rest):
-    if token == "%timeit":
-        return _strip_timeit_options(rest)
     if token == "%prun":
         return _strip_prun_options(rest)
     if token == "%time":
         return rest.strip()
     if rest.startswith("import ") or rest.startswith("from "):
         return rest
+    return None
+
+
+def _is_timeit_marker(node):
+    return (
+        isinstance(node.func, ast.Name)
+        and node.func.id == _TIMEIT_MARKER
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    )
+
+
+def _timeit_marker_line(indent, statement, ending):
+    if statement is None or not statement.strip():
+        return f"{indent}pass{ending}"
+    return f"{indent}{_TIMEIT_MARKER}({statement.strip()!r}){ending}"
+
+
+def _help_pass_line(line):
+    # IPython's ? / ?? help is not Python. Keep the line so the rest of the cell still parses.
+    newline = "\n" if line.endswith("\n") else ""
+    body = line[:-1] if newline else line
+    match = _HELP_LINE.match(body)
+    if match is None:
+        return None
+    return f"{match.group('indent')}pass{newline}"
+
+
+def _timeit_cell_source(source):
+    # %%timeit runs the whole cell in a function, so none of its assignments belong to the notebook.
+    lines = source.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        token = _magic_token(line)
+        if not token:
+            continue
+        indent, magic, rest, ending = _split_magic_line(line)
+        if magic != "%%timeit":
+            return None
+        lines[index] = _python_or_pass(indent, _strip_timeit_options(rest), ending)
+        return "".join(lines)
     return None
 
 
@@ -1173,7 +1343,14 @@ def _normalize_cell(source):
             continue
         if _is_magic_token(token):
             indent, magic, rest, ending = _split_magic_line(line)
+            if magic == "%timeit":
+                normalized.append(_timeit_marker_line(indent, _strip_timeit_options(rest), ending))
+                continue
             normalized.append(_python_or_pass(indent, _line_magic_statement(magic, rest), ending))
+            continue
+        help_line = _help_pass_line(line)
+        if help_line is not None:
+            normalized.append(help_line)
             continue
         normalized.append(line)
     return "".join(normalized)
@@ -1260,15 +1437,25 @@ def _notebook_hits(rel, text, forbidden):
             except SyntaxError as exc:
                 errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
             continue
+        timeit_source = _timeit_cell_source(source)
+        if timeit_source is not None:
+            try:
+                tree = _parse_notebook_source(timeit_source, f"{rel} cell {index}")
+                if tree is not None:
+                    collector.cell = index
+                    collector._visit_in_child(tree.body)
+            except SyntaxError as exc:
+                errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
+            continue
         try:
             tree = _parse_notebook_source(source, f"{rel} cell {index}")
+            if tree is None:
+                continue
+            collector.cell = index
+            collector.visit(tree)
         except SyntaxError as exc:
             errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
             continue
-        if tree is None:
-            continue
-        collector.cell = index
-        collector.visit(tree)
     collector._finish()
     found.extend(collector.found)
     return found, errors
