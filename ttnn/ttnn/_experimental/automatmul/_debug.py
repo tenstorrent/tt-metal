@@ -32,8 +32,9 @@ ones this package applies (the ops' arguments):
                       the closed form (DESIGN.md 2.37; A / B only: the simulation is an offline analysis tool)
   BANDS_SIM=1         C++: the BANDS estimate by the block simulation instead of the closed form (DESIGN.md 2.38; A / B only)
   KRESP=rr            C++: door_kresp's deterministic round-robin form instead of the sampled one (DESIGN.md 2.38; A / B only)
-  IN0_PFWAIT=1        C++: the 2D in0 sender polls its own slot for the next block's prefetch through block k's read
-                      barrier and the receivers' wait, instead of checking it at one instant (DESIGN.md 2.37; A / B only)
+  IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
+                      kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
+                      since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)

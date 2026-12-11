@@ -73,7 +73,8 @@ void kernel_main() {
 #ifndef IN0_PFMIN
 #define IN0_PFMIN 48
 #endif
-    // IN0_PFWAIT = 1 (debug hook IN0_PFWAIT=1; absent: 0, today's kernel): the prefetch of block k + 1 does not depend on
+    // IN0_PFWAIT = 1 (the factory's default since INT4; debug hook IN0_PFWAIT=0: absent, 0, the earlier kernel): the
+    // prefetch of block k + 1 does not depend on
     // one instant. When the own slot is not free at the check, the sender keeps polling it while it waits for block k's
     // reads (the trid barrier) and for the receivers (sem_s), and issues the prefetch as soon as the slot frees. Both
     // waits come before block k's linked multicast opens (no read inside an open link, CATALOG NOC-28); same RISC, same

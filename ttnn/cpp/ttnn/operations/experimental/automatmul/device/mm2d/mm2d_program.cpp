@@ -626,9 +626,10 @@ Mm2dProgram build_mm2d_program(
         if (c.in0_amm) {  // in0_amm_defines(): AMM_IN0_PFCAP / PFMIN defaults
             k.defines.emplace_back("IN0_PFCAP", "32");
             k.defines.emplace_back("IN0_PFMIN", "48");
-            // debug hook IN0_PFWAIT=1 (DESIGN.md 2.37, default off: the define absent, today's program): the prefetch
-            // polls the own slot through the read barrier and the receivers' wait instead of one instant's check
-            if (nslot0 > 2 && debug::get("IN0_PFWAIT") == std::optional<std::string>("1")) {
+            // IN0_PFWAIT (DESIGN.md 2.37, default on since INT4: device A/B 272268, -2.7 to -3.2 % where the prefetch
+            // was late, never slower): the prefetch polls the own slot through the read barrier and the receivers' wait
+            // instead of one instant's check. Debug hook IN0_PFWAIT=0: the define absent (the earlier kernel, A / B only)
+            if (nslot0 > 2 && debug::get_or("IN0_PFWAIT", "1") != "0") {
                 k.defines.emplace_back("IN0_PFWAIT", "1");
             }
         }
