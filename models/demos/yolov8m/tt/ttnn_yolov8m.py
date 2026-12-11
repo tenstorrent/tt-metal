@@ -997,18 +997,23 @@ class TtDetectionModel:
         """Backbone + neck. Returns the three head inputs [P3 (80x80), P4 (40x40), P5 (20x20)] at 640x640."""
         N, C, H, W = x.shape
         min_channels = 16
+        # 640x640: pad + NCHW->NHWC permute in L1 and hand conv_0 a flat [1, 1, N*H*W, 16] tensor.
+        # The DRAM path (kept for larger resolutions) made conv_0 reshard a [409600, 16] row-major
+        # tensor with 32 B pages out of DRAM: ~1.56 ms -> ~0.38 ms, bit-exact conv_0 output.
+        prep_mem = ttnn.L1_MEMORY_CONFIG if self._use_l1 else ttnn.DRAM_MEMORY_CONFIG
         if C < min_channels:
             channel_padding_needed = min_channels - C
             x = ttnn.pad(
                 x,
                 ((0, 0), (0, channel_padding_needed), (0, 0), (0, 0)),
                 value=0.0,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=prep_mem,
             )
+        x = ttnn.permute(x, (0, 2, 3, 1), memory_config=prep_mem)  # NCHW -> NHWC
+        if self._use_l1:
+            x = ttnn.reshape(x, (1, 1, x.shape[0] * x.shape[1] * x.shape[2], x.shape[3]))
         else:
-            x = x
-        x = ttnn.permute(x, (0, 2, 3, 1), memory_config=ttnn.DRAM_MEMORY_CONFIG)  # NCHW -> NHWC
-        x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+            x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
         conv_0, out_h, out_w = self.conv_0(x)
         conv_1, out_h, out_w = self.conv_1(conv_0)
         ttnn.deallocate(conv_0)
