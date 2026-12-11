@@ -44,6 +44,8 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/concat_slice_op.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/grouped_dynamic_causal_conv_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.hpp
@@ -143,6 +145,12 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/subtract_at_target.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/device/subtract_at_target_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/device/subtract_at_target_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/grouped_dynamic_conv.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/scatter_to_dense/scatter_to_dense.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/scatter_to_dense/device/scatter_to_dense_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/scatter_to_dense/device/scatter_to_dense_program_factory.cpp
     # All-gather weight + minimal matmul (FSDP)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/all_gather_minimal_matmul_outer_dim_async.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_device_operation.cpp

@@ -30,6 +30,11 @@ autograd::TensorPtr all_gather(
     const int dim,
     const std::optional<uint32_t> cluster_axis = std::nullopt,
     const GradOutputType grad_output_type = GradOutputType::SHARDED);
+// This device's slice along `dim` of a tensor replicated over `cluster_axis`: a local copy, no communication. Its
+// backward all-gathers the slices' gradients, so the replicated input gets the full gradient on every device (the
+// adjoint of all_gather with GradOutputType::REPLICATED).
+autograd::TensorPtr partition(
+    const autograd::TensorPtr& tensor, const int dim, const std::optional<uint32_t> cluster_axis = std::nullopt);
 autograd::TensorPtr broadcast(
     const autograd::TensorPtr& tensor, const std::optional<uint32_t> cluster_axis = std::nullopt);
 autograd::TensorPtr ring_shift(

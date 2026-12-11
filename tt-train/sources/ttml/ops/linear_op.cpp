@@ -33,23 +33,26 @@ void ttnn_linear_backward(
     auto reshaped_grad = ttnn::reshape(
         out->get_grad(),
         ttnn::Shape({static_cast<uint32_t>(volume_without_features), out->get_grad().logical_shape()[-1]}));
-    auto reshaped_weight_grad =
-        ttnn_fixed::matmul(reshaped_grad, reshaped_tensor, /* transpose_a */ true, /* transpose_b */ false);
-    auto reshaped_tensor_grad =
-        ttnn_fixed::matmul(reshaped_grad, weight->get_value(), /* transpose_a */ false, /* transpose_b */ false);
     if (bias) {
         auto reshaped_bias_grad = ttnn_fixed::sum_over_dim(reshaped_grad, /* axis */ 0);
         auto bias_grad = ttnn::reshape(reshaped_bias_grad, bias->get_value().logical_shape());
         core::distributed::label_grad_like_parameter_shards(bias->get_value(), bias_grad);
         bias->add_grad(bias_grad);
     }
-    auto weight_grad = ttnn::reshape(reshaped_weight_grad, weight->get_value().logical_shape());
-    core::distributed::label_grad_like_parameter_shards(weight->get_value(), weight_grad);
-
-    auto tensor_grad = ttnn::reshape(reshaped_tensor_grad, tensor_value.logical_shape());
-
-    tensor->add_grad(tensor_grad);
-    weight->add_grad(weight_grad);
+    // Skip the matmul for a side that takes no gradient (a frozen weight, or an input such as data):
+    // add_grad would drop its result anyway.
+    if (weight->get_requires_grad()) {
+        auto reshaped_weight_grad =
+            ttnn_fixed::matmul(reshaped_grad, reshaped_tensor, /* transpose_a */ true, /* transpose_b */ false);
+        auto weight_grad = ttnn::reshape(reshaped_weight_grad, weight->get_value().logical_shape());
+        core::distributed::label_grad_like_parameter_shards(weight->get_value(), weight_grad);
+        weight->add_grad(weight_grad);
+    }
+    if (tensor->get_requires_grad()) {
+        auto reshaped_tensor_grad =
+            ttnn_fixed::matmul(reshaped_grad, weight->get_value(), /* transpose_a */ false, /* transpose_b */ false);
+        tensor->add_grad(ttnn::reshape(reshaped_tensor_grad, tensor_value.logical_shape()));
+    }
 }
 
 void moreh_linear_backward(

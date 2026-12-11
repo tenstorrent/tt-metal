@@ -62,6 +62,18 @@ autograd::TensorPtr all_gather(
     return out;
 }
 
+autograd::TensorPtr partition(
+    const autograd::TensorPtr& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {
+    auto out = autograd::create_tensor(ttnn_fixed::distributed::mesh_partition(tensor->get_value(), dim, cluster_axis));
+    autograd::GradFunction grad = [tensor, out, dim, cluster_axis]() {
+        if (out->is_grad_initialized()) {
+            tensor->add_grad(ttnn_fixed::distributed::all_gather(out->get_grad(), dim, cluster_axis));
+        }
+    };
+    out->set_node(autograd::add_backward_node(std::move(grad), out, tensor));
+    return out;
+}
+
 autograd::TensorPtr all_reduce(
     const autograd::TensorPtr& tensor, const bool noop_backward, const std::optional<uint32_t> cluster_axis) {
     auto out = autograd::create_tensor(ttnn_fixed::distributed::all_reduce(tensor->get_value(), cluster_axis));

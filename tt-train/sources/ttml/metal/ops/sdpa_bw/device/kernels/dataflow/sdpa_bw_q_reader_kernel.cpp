@@ -41,9 +41,10 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    constexpr uint32_t Kt = get_compile_time_arg_val(5);  // key/value sequence length in tiles; equals Ht for causal
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_output_args = TensorAccessorArgs<5>();
+    constexpr auto grad_output_args = TensorAccessorArgs<6>();
     constexpr auto attn_output_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto query_args = TensorAccessorArgs<attn_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
@@ -58,7 +59,8 @@ void kernel_main() {
 
     // Create TensorAccessor generators for inputs
     const auto grad_output_addr_generator = TensorAccessor(grad_output_args, grad_output_addr, tile_bytes);
-    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, tile_bytes);
+    const uint32_t attn_output_tile_bytes = get_tile_size(cb_attn_output);  // FP32 O with fp32_output
+    const auto attn_output_addr_generator = TensorAccessor(attn_output_args, attn_output_addr, attn_output_tile_bytes);
     const auto query_addr_generator = TensorAccessor(query_args, query_addr, tile_bytes);
     const auto key_addr_generator = TensorAccessor(key_args, key_addr, tile_bytes);
     const auto value_addr_generator = TensorAccessor(value_args, value_addr, tile_bytes);
@@ -78,7 +80,7 @@ void kernel_main() {
 
     auto read_row = [&](const uint32_t global_row_idx) {
         const uint32_t vo_start_idx = global_row_idx * vWt;
-        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
         const uint32_t q_start_idx = global_row_idx * qWt;
@@ -134,7 +136,7 @@ void kernel_main() {
 
         // Read attn_output and grad_output rows (V-dim width)
         const uint32_t vo_start_idx = global_row_idx * vWt;
-        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, attn_output_tile_bytes, vWt);
         read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
         // Read query row (Q/K-dim width)
@@ -154,8 +156,8 @@ void kernel_main() {
         const uint32_t kv_group_idx = q_head_idx / heads_per_group;
 
         // calculate the starting index of K and V to read (separate offsets due to different inner dims)
-        const uint32_t key_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * qWt;
-        const uint32_t value_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * vWt;
+        const uint32_t key_offset = (batch_idx * num_of_groups + kv_group_idx) * Kt * qWt;
+        const uint32_t value_offset = (batch_idx * num_of_groups + kv_group_idx) * Kt * vWt;
 
         // q_row_tile = position within sequence (0 to Ht-1)
         const uint32_t q_row_tile = global_row_idx % Ht;
@@ -164,12 +166,12 @@ void kernel_main() {
         // For causal mask: only read K/V tiles up to and including the diagonal
         const uint32_t num_kv_tiles_to_read = q_row_tile + 1;
 #else
-        const uint32_t num_kv_tiles_to_read = Ht;
+        const uint32_t num_kv_tiles_to_read = Kt;
 #endif
 
 #ifdef USE_ATTN_MASK
-        // Mask is (1, 1, S, S) - same mask for all batches/heads, indexed by sequence position only
-        const uint32_t mask_offset = q_row_tile * Ht;
+        // Mask is (1, 1, Sq, Sk) - same mask for all batches/heads, indexed by sequence position only
+        const uint32_t mask_offset = q_row_tile * Kt;
 #endif
 
         // read intermediates for current row of Q
@@ -183,7 +185,7 @@ void kernel_main() {
             interm_tile_bytes,
             num_of_interm_tiles);
 
-        for (uint32_t h = 0; h < num_kv_tiles_to_read; ++h) {
+        auto read_kv_tile = [&](const uint32_t h) {
             // Read one row of K (Q/K-dim width)
             read_tiles_by_row(cb_key, key_addr_generator, key_offset + h * qWt, qWt, tile_bytes, qWt);
 
@@ -196,7 +198,21 @@ void kernel_main() {
 
             // Read one row of V (V-dim width)
             read_tiles_by_row(cb_value, value_addr_generator, value_offset + h * vWt, vWt, tile_bytes, vWt);
+        };
+#ifdef KV_RANGES
+        // Only this row's key tile ranges: runtime arguments after the 10 fixed ones, 4 per row of this core.
+        const uint32_t range_arg = 10U + i * 4U;
+        for (uint32_t r = 0; r < 2U; ++r) {
+            const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+            for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {
+                read_kv_tile(h);
+            }
         }
+#else
+        for (uint32_t h = 0; h < num_kv_tiles_to_read; ++h) {
+            read_kv_tile(h);
+        }
+#endif
     }
 #endif
 }

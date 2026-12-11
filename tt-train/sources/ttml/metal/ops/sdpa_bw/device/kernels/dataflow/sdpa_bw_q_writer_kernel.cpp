@@ -31,7 +31,7 @@ void kernel_main() {
     constexpr uint32_t vWt = get_compile_time_arg_val(2);  // V/dO width in tiles (grad_gate / gated dO rows)
 
     // Generate helper tiles once at the start
-    generate_matmul_row_reduce_tile(cb_mat_mul_reduce);  // tile for matmul row reduce
+    generate_matmul_row_sum_all_columns_tile(cb_mat_mul_reduce);  // row sums of u in every column (exact read back)
 
 #ifdef CAUSAL_MASK
     // Generate causal mask tile ONCE - will be reused for every diagonal

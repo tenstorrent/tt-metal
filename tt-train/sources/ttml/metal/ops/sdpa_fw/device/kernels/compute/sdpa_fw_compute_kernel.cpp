@@ -43,7 +43,8 @@ constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(7);  // used to tr
     get_compile_time_arg_val(8);  // multi-tile K/V chunking factor (1 = single-tile inner loop)
 constexpr uint32_t pv_block_size = get_compile_time_arg_val(9);  // PV matmul_block ct_dim (cap = dst_size)
 constexpr uint32_t scaler_bf16_bits =
-    get_compile_time_arg_val(10);  // host-side RNE BF16 of scaler_bits, for the WH fused scale+exp
+    get_compile_time_arg_val(10);                      // host-side RNE BF16 of scaler_bits, for the WH fused scale+exp
+constexpr uint32_t Kt = get_compile_time_arg_val(11);  // key/value seq len / TILE_H; equals Ht for causal
 constexpr uint32_t pairs_per_seq = Ht / 2;
 
 constexpr uint32_t cb_query = tt::CBIndex::c_0;
@@ -65,6 +66,7 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
+constexpr uint32_t cb_exact_scores = tt::CBIndex::c_17;  // FP32 copy of the masked scores (UnpackToDestFp32)
 
 /**
  * Process a single row of the SDPA computation.
@@ -75,7 +77,7 @@ constexpr uint32_t cb_gate = tt::CBIndex::c_16;
  *
  * @param global_row_idx The global row index (across all batches/heads/sequences)
  */
-FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
+FORCE_INLINE void process_single_row(uint32_t global_row_idx, [[maybe_unused]] uint32_t local_row = 0U) {
     cb_wait_front(cb_query, qWt);
 
     // Calculate position within sequence for causal mask
@@ -89,10 +91,15 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     // out via the all-(-1e9) mask tile (cb_attn_mask[1]).
     const uint32_t num_kv_tiles_to_process = round_up(q_row_tile + 1U, Sk_chunk_t);
 #else
-    // Non-causal: process every K/V chunk in the sequence.
-    const uint32_t num_kv_tiles_to_process = Ht;
+    // Non-causal: process every K/V chunk of the key sequence.
+    const uint32_t num_kv_tiles_to_process = Kt;
 #endif
+#ifdef KV_RANGES
+    // The reader sends only this row's key chunk ranges; their length is a runtime argument after the start row.
+    const uint32_t num_kv_chunks = get_arg_val<uint32_t>(1U + local_row);
+#else
     const uint32_t num_kv_chunks = num_kv_tiles_to_process / Sk_chunk_t;
+#endif
 
 #if defined(CAUSAL_MASK) || defined(BALANCED_PARALLELISM)
     // Chunk that contains the diagonal tile and the position of the diagonal inside it.
@@ -162,10 +169,17 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_attention_weights, Sk_chunk_t);
+        cb_reserve_back(cb_exact_scores, Sk_chunk_t);
         for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
             pack_tile(n, cb_attention_weights);
         }
+        pack_reconfig_data_format(cb_attention_weights, cb_exact_scores);
+        for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
+            pack_tile(n, cb_exact_scores);
+        }
+        pack_reconfig_data_format(cb_exact_scores, cb_attention_weights);
         cb_push_back(cb_attention_weights, Sk_chunk_t);
+        cb_push_back(cb_exact_scores, Sk_chunk_t);
         tile_regs_release();
 
         if (k_chunk == diag_chunk) {
@@ -173,6 +187,9 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             cb_wait_front(cb_attention_weights, Sk_chunk_t);
             cb_pop_front(cb_attention_weights, Sk_chunk_t);
             cb_reserve_back(cb_attention_weights, Sk_chunk_t);
+            cb_wait_front(cb_exact_scores, Sk_chunk_t);
+            cb_pop_front(cb_exact_scores, Sk_chunk_t);
+            cb_reserve_back(cb_exact_scores, Sk_chunk_t);
 
             // Unpacker → mask CB (BF16); packer stays on cb_attention_weights (FP32).
             copy_init(cb_attn_mask);
@@ -188,11 +205,13 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 // pack_tile<true> packs DST[0] to cb_attention_weights[n]; with l1_acc=1 the
                 // packer reads the existing FP32 score, adds the FP32 mask in DST, writes FP32.
                 pack_tile</* out_of_order */ true>(/* dst */ 0, cb_attention_weights, /* offset */ n);
+                pack_tile</* out_of_order */ true>(/* dst */ 0, cb_exact_scores, /* offset */ n);
                 tile_regs_release();
             }
             pack_reconfig_l1_acc(0);
 
             cb_push_back(cb_attention_weights, Sk_chunk_t);
+            cb_push_back(cb_exact_scores, Sk_chunk_t);
         }
 #else
         // USE_ATTN_MASK (provided mask) and no-mask — a per-`n` matmul_tiles path.
@@ -218,9 +237,12 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             tile_regs_commit();
             tile_regs_wait();
             cb_reserve_back(cb_attention_weights, onetile);
+            cb_reserve_back(cb_exact_scores, onetile);
             pack_tile(matmul_accum_reg, cb_attention_weights);
+            pack_tile(matmul_accum_reg, cb_exact_scores);
             tile_regs_release();
             cb_push_back(cb_attention_weights, onetile);
+            cb_push_back(cb_exact_scores, onetile);
         }
 
 #ifdef USE_ATTN_MASK
@@ -243,7 +265,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
             /* do_eltwise_max */ k_chunk > 0);
 
         apply_exp_inplace_and_find_exp_sum<scaler_bits, scaler_bf16_bits, Sk_chunk_t>(
-            cb_attention_weights, alias_cb_cur_max, alias_cb_cur_sum_exp);
+            cb_attention_weights, cb_exact_scores, alias_cb_cur_max, alias_cb_cur_sum_exp);
 
         matmul_qk_by_v<Sk_chunk_t>(vWt, pv_block_size, cb_attention_weights, cb_value, alias_cb_cur_mm_out);
 
@@ -398,7 +420,7 @@ void kernel_main() {
     // Standard mode: process rows sequentially
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_single_row(global_row_idx);
+        process_single_row(global_row_idx, row);
     }
 #endif
 

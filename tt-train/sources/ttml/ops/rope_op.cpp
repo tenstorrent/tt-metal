@@ -4,6 +4,7 @@
 
 #include "ops/rope_op.hpp"
 
+#include <cmath>
 #include <numbers>
 #include <unordered_map>
 
@@ -411,6 +412,70 @@ RotaryEmbeddingParams build_rope_params(
         .head_dim = head_dim,
         .theta = theta,
 
+        .rope_scaling_params = scaling_params,
+    };
+}
+
+RotaryEmbeddingParams build_rope_params_at_positions(
+    const std::vector<uint32_t>& positions,
+    uint32_t head_dim,
+    float theta,
+    RopeScalingParams scaling_params,
+    const std::optional<std::vector<float>>& inv_freq_override) {
+    if (head_dim % 32U != 0U || head_dim == 0U || head_dim > 256U) {
+        throw std::invalid_argument(
+            fmt::format("RoPE head_dim must be a non-zero multiple of 32 up to 256, but is {}", head_dim));
+    }
+    const auto rows = static_cast<uint32_t>(positions.size());
+    if (rows == 0U || rows % ttnn::TILE_SIZE != 0U) {
+        throw std::invalid_argument(
+            fmt::format("build_rope_params_at_positions: {} positions is not a positive multiple of 32", rows));
+    }
+
+    // The same frequencies as gen_freqs (interleaved pairs: channels 2i and 2i+1 share frequency i), evaluated at each
+    // row's own position. Angles are formed in double: positions reach 1M, where a float product loses the phase.
+    xt::xarray<float> pair_idx = xt::cast<float>(xt::xarray<uint32_t>(xt::arange<uint32_t>(head_dim) / 2U));
+    pair_idx *= 2.0F / static_cast<float>(head_dim);
+    xt::xarray<float> inv_freq = 1.0F / xt::pow(theta, pair_idx);
+    if (inv_freq_override.has_value()) {
+        if (inv_freq_override->size() != head_dim / 2U) {
+            throw std::invalid_argument(fmt::format(
+                "build_rope_params_at_positions: inv_freq has {} values, head_dim {} needs {}",
+                inv_freq_override->size(),
+                head_dim,
+                head_dim / 2U));
+        }
+        for (uint32_t c = 0; c < head_dim; ++c) {
+            inv_freq(c) = (*inv_freq_override)[c / 2U];
+        }
+    } else if (scaling_params.scaling_factor != 1.0F) {
+        inv_freq = apply_rope_scaling(inv_freq, scaling_params);
+    }
+
+    xt::xarray<float> sin_freqs = xt::zeros<float>({1U, 1U, rows, head_dim});
+    xt::xarray<float> cos_freqs = xt::zeros<float>({1U, 1U, rows, head_dim});
+    constexpr double two_pi = 2.0 * std::numbers::pi;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < head_dim; ++c) {
+            const double angle =
+                std::fmod(static_cast<double>(positions[r]) * static_cast<double>(inv_freq(c)), two_pi);
+            sin_freqs(0, 0, r, c) = static_cast<float>(std::sin(angle));
+            cos_freqs(0, 0, r, c) = static_cast<float>(std::cos(angle));
+        }
+    }
+
+    auto* device = &autograd::ctx().get_device();
+    auto sin_cache = core::from_xtensor(sin_freqs, device, ttnn::Layout::TILE);
+    auto cos_cache = core::from_xtensor(cos_freqs, device, ttnn::Layout::TILE);
+    return {
+        .cos_cache = cos_cache,
+        .sin_cache = sin_cache,
+        .neg_cos_cache = cos_cache,
+        .neg_sin_cache = ttnn::neg(sin_cache),
+        .trans_mat = gen_trans_mat(),
+        .sequence_length = rows,
+        .head_dim = head_dim,
+        .theta = theta,
         .rope_scaling_params = scaling_params,
     };
 }

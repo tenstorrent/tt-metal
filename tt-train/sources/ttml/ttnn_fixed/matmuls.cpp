@@ -33,7 +33,13 @@ ttnn::Tensor matmul(
 }
 
 std::pair<ttnn::Tensor, ttnn::Tensor> matmul_backward(
-    const ttnn::Tensor& a, const ttnn::Tensor& b, const ttnn::Tensor& out_grad, bool transpose_a, bool transpose_b) {
+    const ttnn::Tensor& a,
+    const ttnn::Tensor& b,
+    const ttnn::Tensor& out_grad,
+    bool transpose_a,
+    bool transpose_b,
+    bool compute_a_grad,
+    bool compute_b_grad) {
     auto a_shape = a.logical_shape();
     auto b_shape = b.logical_shape();
     auto grad_shape = out_grad.logical_shape();
@@ -47,35 +53,40 @@ std::pair<ttnn::Tensor, ttnn::Tensor> matmul_backward(
     ttnn::Tensor reshaped_a_grad;
     ttnn::Tensor reshaped_b_grad;
 
-    if (!transpose_a) {
-        // A was used as is.
-        // grad_A = reshaped_grad * ( (transpose_b ? B^T : B) )^T.
-        // If transpose_b is false: (B)^T = B^T, if true: (B^T)^T = B.
-        reshaped_a_grad = ttnn_fixed::matmul(reshaped_grad, b, false, !transpose_b);
-    } else {
-        // A was transposed in the forward pass (i.e. we used A^T).
-        // Compute dA_eff = reshaped_grad * ( (transpose_b ? B^T : B) )^T.
-        // Then grad_A = (dA_eff)^T = ( (transpose_b ? B^T : B) ) * reshaped_grad^T.
-        if (!transpose_b)
-            reshaped_a_grad = ttnn_fixed::matmul(b, reshaped_grad, false, true);  // B as is, reshaped_grad transposed.
-        else
-            reshaped_a_grad =
-                ttnn_fixed::matmul(b, reshaped_grad, true, true);  // B transposed, reshaped_grad transposed.
+    if (compute_a_grad) {
+        if (!transpose_a) {
+            // A was used as is.
+            // grad_A = reshaped_grad * ( (transpose_b ? B^T : B) )^T.
+            // If transpose_b is false: (B)^T = B^T, if true: (B^T)^T = B.
+            reshaped_a_grad = ttnn_fixed::matmul(reshaped_grad, b, false, !transpose_b);
+        } else {
+            // A was transposed in the forward pass (i.e. we used A^T).
+            // Compute dA_eff = reshaped_grad * ( (transpose_b ? B^T : B) )^T.
+            // Then grad_A = (dA_eff)^T = ( (transpose_b ? B^T : B) ) * reshaped_grad^T.
+            if (!transpose_b) {
+                reshaped_a_grad =
+                    ttnn_fixed::matmul(b, reshaped_grad, false, true);  // B as is, reshaped_grad transposed.
+            } else {
+                reshaped_a_grad =
+                    ttnn_fixed::matmul(b, reshaped_grad, true, true);  // B transposed, reshaped_grad transposed.
+            }
+        }
     }
-
-    if (!transpose_b) {
-        // B was used as is.
-        // grad_B = ( (transpose_a ? A^T : A) )^T * d_out.
-        // If transpose_a is false: (A)^T = A^T, if true: (A^T)^T = A.
-        reshaped_b_grad = ttnn_fixed::matmul(reshaped_a, reshaped_grad, !transpose_a, false);
-    } else {
-        // B was transposed in the forward pass (i.e. we used B^T).
-        // Compute dB_eff = ( (transpose_a ? A^T : A) )^T * d_out,
-        // then grad_B = (dB_eff)^T = d_out^T * (transpose_a ? A^T : A).
-        reshaped_b_grad = ttnn_fixed::matmul(reshaped_grad, reshaped_a, true, transpose_a);
+    if (compute_b_grad) {
+        if (!transpose_b) {
+            // B was used as is.
+            // grad_B = ( (transpose_a ? A^T : A) )^T * d_out.
+            // If transpose_a is false: (A)^T = A^T, if true: (A^T)^T = A.
+            reshaped_b_grad = ttnn_fixed::matmul(reshaped_a, reshaped_grad, !transpose_a, false);
+        } else {
+            // B was transposed in the forward pass (i.e. we used B^T).
+            // Compute dB_eff = ( (transpose_a ? A^T : A) )^T * d_out,
+            // then grad_B = (dB_eff)^T = d_out^T * (transpose_a ? A^T : A).
+            reshaped_b_grad = ttnn_fixed::matmul(reshaped_grad, reshaped_a, true, transpose_a);
+        }
     }
-    auto a_grad = ttnn::reshape(reshaped_a_grad, a_shape);
-    auto b_grad = ttnn::reshape(reshaped_b_grad, b_shape);
+    ttnn::Tensor a_grad = compute_a_grad ? ttnn::reshape(reshaped_a_grad, a_shape) : ttnn::Tensor();
+    ttnn::Tensor b_grad = compute_b_grad ? ttnn::reshape(reshaped_b_grad, b_shape) : ttnn::Tensor();
     return {a_grad, b_grad};
 }
 }  // namespace ttml::ttnn_fixed

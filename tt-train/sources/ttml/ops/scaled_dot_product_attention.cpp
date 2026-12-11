@@ -247,10 +247,14 @@ autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask,
     float dropout_probability,
-    const std::optional<autograd::TensorPtr>& gate) {
+    const std::optional<autograd::TensorPtr>& gate,
+    const std::vector<uint32_t>& kv_tile_ranges) {
+    if (!kv_tile_ranges.empty() && !(mask.has_value() && mask.value())) {
+        throw std::invalid_argument("scaled_dot_product_attention: kv_tile_ranges need a mask");
+    }
     validate_qkv_shapes(query, key, value);
 
-    // Kernels support (1, 1, S, S) mask shape - same mask for all batches/heads
+    // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
     std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
     ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
     if (mask.has_value() && mask.value()) {
@@ -275,12 +279,18 @@ autograd::TensorPtr scaled_dot_product_attention(
         mask_tensor,
         dropout_probability,
         /*return_intermediates=*/true,  // Need intermediates for backward pass
-        gate_tensor);
+        gate_tensor,
+        kv_tile_ranges,
+        /*fp32_output=*/!gate_tensor.has_value());
+    // Without a gate the forward writes O in FP32: the backward computes u = rowsum(dO * O) from it (bf16 O skews the
+    // gradient where the softmax is peaked and the scores large), and the graph continues on a bf16 copy. With a gate
+    // the backward reuses O's buffer for grad_gate, so O stays in the query's dtype.
 
     auto attn_output = fw_result[0].value();    // (B, H, S, D), gated when a gate is given
     auto intermediates = fw_result[1].value();  // (B, H, S, 32) FP32 logsumexp per row for softmax
 
-    auto out = ttml::autograd::create_tensor(attn_output);
+    auto out = ttml::autograd::create_tensor(
+        gate_tensor.has_value() ? attn_output : ttnn::typecast(attn_output, query->get_value().dtype()));
 
     // ========== Register Backward Function using sdpa_bw kernel ==========
     // With a gate, sdpa_bw writes grad_gate into Y (attn_output): the Q reader reads each row of Y into L1 before
@@ -295,7 +305,8 @@ autograd::TensorPtr scaled_dot_product_attention(
                                          saved_attn_output = std::optional<ttnn::Tensor>(attn_output),
                                          intermediates,
                                          dropout_probability,
-                                         gate_ptr]() mutable {
+                                         gate_ptr,
+                                         kv_tile_ranges]() mutable {
         if (!saved_attn_output.has_value()) {
             throw std::runtime_error(
                 "scaled_dot_product_attention: backward ran twice with a gate. The first pass overwrote the "
@@ -324,7 +335,8 @@ autograd::TensorPtr scaled_dot_product_attention(
             mask_tensor,
             dropout_probability,
             gate_ptr ? std::make_optional(gate_ptr->get_value()) : std::nullopt,
-            /*preallocated_grad_gate=*/gate_ptr ? std::make_optional(attn_output) : std::nullopt);
+            /*preallocated_grad_gate=*/gate_ptr ? std::make_optional(attn_output) : std::nullopt,
+            kv_tile_ranges);
 
         query->add_grad(dL_dQ);
         key->add_grad(dL_dK);

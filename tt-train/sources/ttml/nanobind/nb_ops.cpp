@@ -22,18 +22,21 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/scatter_to_dense/scatter_to_dense.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
 #include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
+#include "ops/grouped_dynamic_causal_conv_op.hpp"
 #include "ops/layernorm_op.hpp"
 #include "ops/linear_op.hpp"
 #include "ops/losses.hpp"
@@ -189,6 +192,22 @@ void py_module(nb::module_& m) {
             "the tensor they belong to.\n"
             "Constraints (ValueError): stride, dilation >= 1; padded input >= effective kernel on every spatial\n"
             "axis. C_in and C_out are zero padded to the kernel's channel blocks on device and sliced back.");
+        py_conv.def(
+            "grouped_dynamic_causal_conv",
+            &ttml::ops::grouped_dynamic_causal_conv,
+            nb::arg("input"),
+            nb::arg("dynamic_kernel"),
+            nb::arg("base_kernel"),
+            nb::arg("block_size"),
+            nb::arg("group_size"),
+            "DFlash 2 grouped dynamic causal convolution (z-lab `_grouped_dynamic_convolve`) with autograd for all\n"
+            "inputs, causal inside independent blocks of block_size rows.\n"
+            "input:   [B, 1, S, C] TILE, S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
+            "padding).\n"
+            "dynamic_kernel: [B, 1, S, K * G], G = C / group_size a multiple of 32; column o * G + g is offset o, "
+            "group g.\n"
+            "base_kernel: [1, 1, K, C], K <= block_size.\n"
+            "Returns [B, 1, S, C].");
     }
 
     {
@@ -221,6 +240,13 @@ void py_module(nb::module_& m) {
             nb::arg("dim"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("grad_output_type") = ttml::ops::distributed::GradOutputType::SHARDED);
+        py_distributed.def(
+            "partition",
+            &ttml::ops::distributed::partition,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("cluster_axis") = nb::none(),
+            "This device's slice of a replicated tensor (no communication); backward all-gathers the gradient.");
         py_distributed.def(
             "broadcast", &ttml::ops::distributed::broadcast, nb::arg("tensor"), nb::arg("cluster_axis") = nb::none());
         py_distributed.def(
@@ -444,13 +470,18 @@ void py_module(nb::module_& m) {
             [](const autograd::TensorPtr& query,
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
-               const std::optional<autograd::TensorPtr>& mask) -> autograd::TensorPtr {
-                return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
+               const std::optional<autograd::TensorPtr>& mask,
+               const std::vector<uint32_t>& kv_tile_ranges) -> autograd::TensorPtr {
+                return ttml::ops::scaled_dot_product_attention(
+                    query, key, value, mask, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, kv_tile_ranges);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
-            nb::arg("mask") = std::nullopt);
+            nb::arg("mask") = std::nullopt,
+            nb::arg("kv_tile_ranges") = std::vector<uint32_t>{},
+            "With a mask, kv_tile_ranges (4 values per query tile: [start0, end0, start1, end1) in key tiles) limits "
+            "the key tiles each query tile visits; they must cover every tile the mask leaves visible.");
         // Overload 2: mask as ttnn.Tensor (or None) - wrap it in autograd::Tensor
         // ttnn.Tensor wraps ttnn::Tensor, so we accept that type
         py_attention.def(
@@ -531,6 +562,16 @@ void py_module(nb::module_& m) {
             nb::arg("theta") = 10000.0F,
             nb::arg("rope_scaling_params") = RopeScalingParams{});
         py_rope.def(
+            "build_rope_params_at_positions",
+            &ttml::ops::build_rope_params_at_positions,
+            nb::arg("positions"),
+            nb::arg("head_dim"),
+            nb::arg("theta") = 10000.0F,
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("inv_freq") = nb::none(),
+            "RoPE tables whose row i rotates by positions[i] (per-row positions). inv_freq (head_dim / 2 values) "
+            "replaces the frequencies derived from theta and rope_scaling_params.");
+        py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
             nb::arg("input"),
@@ -581,6 +622,20 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "concat",
+            &ttml::ops::concat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            "Concatenate rank-4 tensors along dim; backward slices the gradient back to each input.");
+        py_reshape.def(
+            "slice",
+            &ttml::ops::slice,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("start"),
+            nb::arg("end"),
+            "Rows [start, end) along dim; backward zero-fills the rest of the input's gradient.");
     }
 
     {
@@ -825,6 +880,19 @@ void py_module(nb::module_& m) {
             "output in moe_group's grouped layout; plan/offsets/grouped_scores\n"
             "are direct outputs of moe_group (grouped_scores already encodes\n"
             "scores[plan[i], k_slot] per row). Returns ungrouped [D,B,S,H].");
+        py_metal.def(
+            "scatter_to_dense",
+            &ttml::metal::scatter_to_dense,
+            nb::arg("ids"),
+            nb::arg("k"),
+            nb::arg("local_V"),
+            nb::arg("values") = nb::none(),
+            nb::arg("cluster_axis") = nb::none(),
+            nb::arg("first_v") = 0U,
+            "Dense [N, 1, S, local_V] TILE bf16 rows from k global ids per row (ROW_MAJOR UINT32, N leading, N * S * k "
+            "elements) and their values ([N, 1, S, k] TILE bf16; 1.0 when None). Each device keeps the ids in its "
+            "vocabulary window [first_v + r * local_V, first_v + (r + 1) * local_V), r its coordinate on cluster_axis "
+            "(0 without one), at column id - window start; every other element is zero.");
         py_metal.def(
             "swiglu_packed_fw",
             &ttml::metal::swiglu_packed_fw,

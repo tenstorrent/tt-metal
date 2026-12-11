@@ -19,7 +19,10 @@ try:
     # Ensure _ttml is also visible as a submodule of this package for relative imports
     sys.modules[__name__ + "._ttml"] = _ttml
 
-except ImportError:
+except ModuleNotFoundError as e:
+    # Only a missing module falls back; a _ttml that is found but fails to load must raise its own error.
+    if e.name != "_ttml":
+        raise
     from . import _ttml
 
 # --- Top-level symbols from _ttml ---

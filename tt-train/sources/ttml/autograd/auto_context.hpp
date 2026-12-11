@@ -119,6 +119,16 @@ public:
 
     [[nodiscard]] uint32_t get_seed() const;
 
+    // fp32 gradient accumulation: a parameter stored in fp32 keeps its gradient in fp32, so many backward passes
+    // (gradient accumulation) and the data-parallel sum add in fp32; the optimizer receives it rounded to bf16 once.
+    // Off: gradients keep the dtype the backward produced (bf16).
+    void set_fp32_gradient_accumulation(bool enabled) {
+        m_fp32_gradient_accumulation = enabled;
+    }
+    [[nodiscard]] bool fp32_gradient_accumulation() const {
+        return m_fp32_gradient_accumulation;
+    }
+
     std::optional<NodeId> add_backward_node(GradFunction&& grad_function, std::span<NodeId> links);
 
     void reset_graph();
@@ -179,6 +189,7 @@ public:
 private:
     AutoContext();
     uint32_t m_seed = 5489U;
+    bool m_fp32_gradient_accumulation = false;
     std::mt19937 m_generator;
 
     GradMode m_grads_mode = GradMode::ENABLED;

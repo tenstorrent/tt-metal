@@ -24,6 +24,7 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    constexpr uint32_t slots = get_compile_time_arg_val(5);            // partial slots per KV head (KV_RANGES)
 
 #ifdef CAUSAL_MASK
     // Generate causal mask tile ONCE - will be reused for every diagonal
@@ -35,7 +36,7 @@ void kernel_main() {
     const uint32_t tile_bytes_v = get_tile_size(cb_grad_value);
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_key_args = TensorAccessorArgs<5>();
+    constexpr auto grad_key_args = TensorAccessorArgs<6>();
     constexpr auto grad_value_args = TensorAccessorArgs<grad_key_args.next_compile_time_args_offset()>();
 
     // Create TensorAccessor generators for output gradients
@@ -75,6 +76,40 @@ void kernel_main() {
         write_row(heavy_global_row);
         write_row(light_global_row);
     }
+#elif defined(KV_RANGES)
+    // Units (key row, query heads [h0, h1)): fp32 partial sums into slot h0 * slots / heads_per_group of the row's KV
+    // head in a [B, groups * slots, Ht, D] tensor, zeros into the slots of the further pieces [h0, h1) covers, so
+    // every slot of every row is written once.
+    constexpr uint32_t cb_zero = tt::CBIndex::c_17;
+    const uint32_t zero_l1 = get_write_ptr(cb_zero);
+    fill_tile_zeros(zero_l1, tile_bytes_k);
+    noc_async_read_barrier();
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        const uint32_t unit_arg = 4U + 3U * i;
+        const uint32_t r = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t h0 = get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t h1 = get_arg_val<uint32_t>(unit_arg + 2U);
+        const uint32_t batch_idx = r / (num_of_groups * Ht);
+        const uint32_t s_tile_idx = r % Ht;
+        const uint32_t group_idx = (r / Ht) % num_of_groups;
+        const uint32_t slot = (batch_idx * num_of_groups + group_idx) * slots + h0 * slots / heads_per_group;
+        const uint32_t slot_end = slot + (h1 - h0) * slots / heads_per_group;
+        write_tiles_by_row(
+            cb_grad_value, grad_value_addr_generator, (slot * Ht + s_tile_idx) * vWt, vWt, tile_bytes_v, vWt);
+        write_tiles_by_row(
+            cb_grad_key, grad_key_addr_generator, (slot * Ht + s_tile_idx) * kWt, kWt, tile_bytes_k, kWt);
+        for (uint32_t z = slot + 1U; z < slot_end; ++z) {
+            for (uint32_t t = 0; t < vWt; ++t) {
+                noc_async_write(
+                    zero_l1, grad_value_addr_generator.get_noc_addr((z * Ht + s_tile_idx) * vWt + t), tile_bytes_v);
+            }
+            for (uint32_t t = 0; t < kWt; ++t) {
+                noc_async_write(
+                    zero_l1, grad_key_addr_generator.get_noc_addr((z * Ht + s_tile_idx) * kWt + t), tile_bytes_k);
+            }
+        }
+    }
+    noc_async_write_barrier();
 #else
     const uint32_t end_row = start_row + num_rows_to_process;
     for (uint32_t r = start_row; r < end_row; r++) {

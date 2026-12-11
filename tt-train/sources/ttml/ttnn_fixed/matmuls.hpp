@@ -13,10 +13,13 @@ ttnn::Tensor matmul(
     bool transpose_b = false,
     std::optional<ttnn::Tensor> output_tensor = std::nullopt);
 
+// Returns (grad_a, grad_b). A gradient not requested comes back as an empty tensor.
 std::pair<ttnn::Tensor, ttnn::Tensor> matmul_backward(
     const ttnn::Tensor& a,
     const ttnn::Tensor& b,
     const ttnn::Tensor& out_grad,
     bool transpose_a = false,
-    bool transpose_b = false);
+    bool transpose_b = false,
+    bool compute_a_grad = true,
+    bool compute_b_grad = true);
 }  // namespace ttml::ttnn_fixed

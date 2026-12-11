@@ -42,9 +42,10 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
+    // The sequence lengths may differ (checked against the mask type below).
     TT_FATAL(
-        query_shape[0] == key_shape[0] && query_shape[2] == key_shape[2],
-        "Batch and sequence dimensions must match between query {} and key {}",
+        query_shape[0] == key_shape[0],
+        "Batch dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
 
@@ -54,7 +55,16 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
     // intermediates are.
     const DeviceTensorRequirements any_memory_layout{.memory_layout = std::nullopt};
     check_device_tensor(grad_output, "SDPABackwardQ", "grad_output", any_memory_layout);
-    check_device_tensor(tensor_args.attn_output, "SDPABackwardQ", "attn_output", any_memory_layout);
+    // O may also be FP32 (the forward's fp32_output, no gate): its CB takes its dtype and the compute kernel then forms
+    // u from it on the SFPU.
+    check_device_tensor(
+        tensor_args.attn_output,
+        "SDPABackwardQ",
+        "attn_output",
+        {.dtypes = {tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::DataType::FLOAT32}, .memory_layout = std::nullopt});
+    TT_FATAL(
+        tensor_args.attn_output.dtype() == tt::tt_metal::DataType::BFLOAT16 || !tensor_args.gate.has_value(),
+        "SDPABackwardQ: an FP32 attn_output is supported only without a gate");
     check_device_tensor(query, "SDPABackwardQ", "query", any_memory_layout);
     check_device_tensor(key, "SDPABackwardQ", "key", any_memory_layout);
     check_device_tensor(value, "SDPABackwardQ", "value", any_memory_layout);
@@ -134,6 +144,14 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
+    TT_FATAL(kS == vS, "Key and Value must have the same sequence length. Got key={}, value={}", kS, vS);
+    // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
+    // K).
+    TT_FATAL(
+        qS == kS || operation_attributes.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got {} and {}. Pass an arbitrary mask instead.",
+        qS,
+        kS);
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
@@ -158,7 +176,7 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
             "Full (B, H, S, S) masks will be supported in a future PR.",
             mB,
@@ -167,15 +185,25 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
             mS2);
 
         TT_FATAL(
-            mS1 == qS && mS2 == qS,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qS && mS2 == kS,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qS,
-            qS);
+            kS);
+    }
+
+    if (!operation_attributes.tile_ranges.empty()) {
+        TT_FATAL(
+            operation_attributes.mask_type == AttentionMaskType::Arbitrary,
+            "tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        TT_FATAL(
+            operation_attributes.tile_ranges.size() == 4U * (qS / tt::constants::TILE_HEIGHT),
+            "tile_ranges must hold 4 values per row tile, got {}",
+            operation_attributes.tile_ranges.size());
     }
 
     // Validate mask type and mask tensor consistency
@@ -274,6 +302,14 @@ SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::
     return {grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec};
 }
 
+// Every attribute and tensor spec except the range values, which are runtime arguments of the cached program.
+ttsl::hash::hash_t SDPABackwardQDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.tile_ranges.assign(args.tile_ranges.empty() ? 0U : 1U, 0U);
+    return tt::tt_metal::operation::hash_operation<SDPABackwardQDeviceOperation>(keyed, tensor_args);
+}
+
 SDPABackwardQDeviceOperation::tensor_return_value_t SDPABackwardQDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     auto [grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec] =
@@ -318,11 +354,15 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    const std::vector<uint32_t>& tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .has_gate = gate.has_value()};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .has_gate = gate.has_value(),
+        .tile_ranges = tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,
