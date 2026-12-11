@@ -1281,17 +1281,18 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     if (b.has_value() && b->buffer()->buffer_type() == BufferType::DRAM) {
         dram_io_bytes += b->buffer()->size();
     }
-    // Require >= 6 MiB of DRAM traffic so the extra work-unit dispatch (~1-1.5 us) never hurts small BF16/BFP8 ops.
-    // Assign the rightmost quarter of the grid to swapped NOCs so the two NOCs balance DRAM read/write rings
-    // (on Blackhole/Wormhole grids, rightmost columns sit near the east DRAM controllers, reducing hop contention).
+    // For the FP32 SFPU Welford DRAM path, require >= 6 MiB of DRAM traffic so the extra work-unit
+    // dispatch overhead never outweighs the DRAM bandwidth gain on smaller tensors. Splitting the
+    // rightmost quarter of the logical compute grid onto swapped NOCs balances concurrent DRAM reads
+    // and writes across both NOC rings rather than saturating a single NOC.
     constexpr std::uint64_t kDualNocMinDramBytes = 6ULL * 1024 * 1024;
     constexpr std::uint32_t kDualNocMinGridWidth = 4;
     constexpr std::uint32_t kDualNocMinCores = 4;
     constexpr std::uint32_t kDualNocSwappedColumnNumerator = 3;
     constexpr std::uint32_t kDualNocSwappedColumnDenominator = 4;
-    const bool enable_dual_noc = !affine_mcast && !input_is_row_major && (dram_io_bytes >= kDualNocMinDramBytes) &&
-                                 (device->arch() != tt::ARCH::QUASAR) && (grid_size.x >= kDualNocMinGridWidth) &&
-                                 (num_cores >= kDualNocMinCores);
+    const bool enable_dual_noc = fp32_sfpu_finalizer && !affine_mcast && !input_is_row_major &&
+                                 (dram_io_bytes >= kDualNocMinDramBytes) && (device->arch() != tt::ARCH::QUASAR) &&
+                                 (grid_size.x >= kDualNocMinGridWidth) && (num_cores >= kDualNocMinCores);
     const std::uint32_t swapped_noc_start_x =
         (kDualNocSwappedColumnNumerator * grid_size.x) / kDualNocSwappedColumnDenominator;
     const auto uses_swapped_noc = [&](CoreCoord core) -> bool { return core.x >= swapped_noc_start_x; };

@@ -1117,6 +1117,9 @@ def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
         ((1, 1, 64, 4096), False, False, False, 1.5),
         ((1, 1, 64, 4096), True, True, False, 1.5),
         ((1, 1, 64, 4096), True, True, True, 1.5),
+        # >= 6 MiB DRAM I/O cases crossing kDualNocMinDramBytes (compact + large-tensor paths)
+        ((1, 1, 8192, 256), True, True, False, 1.5),
+        ((1, 1, 256, 4096), True, True, True, 1.5),
     ],
 )
 def test_layer_norm_welford_true_fp32_accuracy(device, shape, has_weight, has_bias, has_residual, offset):
@@ -1178,3 +1181,49 @@ def test_layer_norm_welford_true_fp32_accuracy(device, shape, has_weight, has_bi
     max_abs = (actual - expected).abs().max().item()
     assert rel_l2 < 2e-6, f"shape={shape} offset={offset}: rel_l2={rel_l2:.3e} >= 2e-6 (max_abs={max_abs:.3e})"
     assert max_abs < 2e-5, f"shape={shape} offset={offset}: max_abs={max_abs:.3e} >= 2e-5 (rel_l2={rel_l2:.3e})"
+
+
+@run_for_wormhole_b0_or_blackhole()
+def test_layer_norm_welford_true_fp32_dual_noc_program_cache_repeat(device):
+    """Verify repeated calls (program-cache hit) on the >= 6 MiB dual-NOC FP32 Welford path."""
+    shape = (1, 1, 8192, 256)  # 16 MiB DRAM I/O (>= 6 MiB dual-NOC threshold)
+    width = shape[-1]
+    eps = 1e-5
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    recip_tensor = create_recip_tensor(device, width, True)
+
+    for seed in (10, 20):
+        torch.manual_seed(seed)
+        torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + 1.5
+        torch_weight = torch.randn((width,), dtype=torch.float32) * 0.5 + 1.0
+        torch_bias = torch.randn((width,), dtype=torch.float32) * 0.5
+        expected = torch.nn.functional.layer_norm(
+            torch_input.double(),
+            normalized_shape=[width],
+            weight=torch_weight.double(),
+            bias=torch_bias.double(),
+            eps=eps,
+        ).float()
+
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_bias = ttnn.from_torch(torch_bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        output = ttnn.layer_norm(
+            tt_input,
+            epsilon=eps,
+            weight=tt_weight,
+            bias=tt_bias,
+            program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+            compute_kernel_config=compute_kernel_config,
+            recip_tensor=recip_tensor,
+        )
+        actual = ttnn.to_torch(output).float()
+        rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
+        max_abs = (actual - expected).abs().max().item()
+        assert rel_l2 < 2e-6, f"seed={seed}: rel_l2={rel_l2:.3e} >= 2e-6 (max_abs={max_abs:.3e})"
+        assert max_abs < 2e-5, f"seed={seed}: max_abs={max_abs:.3e} >= 2e-5 (rel_l2={rel_l2:.3e})"
