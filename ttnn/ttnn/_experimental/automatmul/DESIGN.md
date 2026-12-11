@@ -6568,6 +6568,16 @@ extrapolation); projected: consistent period-1 cases span rms |log| 0.27 % (no p
 0.71 %. Estimate level (sched in simulate's place, same rho loop and clock solve): 190 2D shapes, median top-10 rms
 0.10 %, 28 shapes above 0.5 %. Open: the in0 prefetch's mixed regime when in0 is the bottleneck (its choices form a
 balanced sequence, a prefetch every few blocks: lam is the mix's, not the always-policy's) and rho there.
+- Mechanisms 1 and 2 (PF4's m, the RX_S cross terms), exact: in a steady period the window period is lam, so m(lam) =
+  min(r d1 / (lam - r) (lam > 1.25 r, else r), r, ovP) and x(lam) = K min(1, wl / lam) (K = rx_s0 mc0 with wl the in1
+  window, or rx_s1 mc1 with wl the in0 window). The symbolic step carries, per matrix entry, how many m and x terms lie
+  on its path, so a critical cycle's equation is L lam = W0 + n_m m(lam) + n_x x(lam). Both terms are non-increasing in
+  lam, so the max cycle mean Lam(lam) is, and lam = Lam(lam) has one root, the largest of the cycles' own roots. On
+  each piece of the two mins the cycle's equation is linear, quadratic or cubic (both terms rational: L l^3 - (L r +
+  C) l^2 + (C r - A - B) l + B r = 0, trigonometric / Cardano roots). From Lam(inf) (a lower bound), each critical
+  cycle's root is <= lam*, so lam rises through them to lam* in finitely many steps. Before this the terms were read at
+  a non-steady window period (a period-4 case: lam 1.359 against the simulated 1.4306, now 1.4306). Check: the
+  free-policy inconsistent cases without prefetch fell from 141k to 98 calls; consistent cases' span rms 0.23 %.
 
 ## 3. Rejected or removed: do not retry
 

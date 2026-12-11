@@ -900,6 +900,7 @@ constexpr int NS = 20;
 struct TV {
     double v = NEG;
     std::array<double, NS> w;
+    std::array<uint8_t, NS> cm, cx;  // the period-dependent terms on each entry's path: PF4's m, the RX_S cross term
 };
 inline double val(double x) { return x; }
 inline double val(const TV& x) { return x.v; }
@@ -908,7 +909,10 @@ inline TV mx(const TV& a, const TV& b) {
     TV r;
     r.v = a.v > b.v ? a.v : b.v;
     for (int i = 0; i < NS; ++i) {
-        r.w[i] = a.w[i] > b.w[i] ? a.w[i] : b.w[i];
+        const bool l = a.w[i] > b.w[i];
+        r.w[i] = l ? a.w[i] : b.w[i];
+        r.cm[i] = l ? a.cm[i] : b.cm[i];
+        r.cx[i] = l ? a.cx[i] : b.cx[i];
     }
     return r;
 }
@@ -918,7 +922,22 @@ inline TV operator+(const TV& a, double c) {
     for (int i = 0; i < NS; ++i) {
         r.w[i] = a.w[i] + c;
     }
+    r.cm = a.cm;
+    r.cx = a.cx;
     return r;
+}
+// a period-dependent term on every path of x (its count: the exact cycle equation of mechanisms 1 and 2)
+inline void tag_m(double&) {}
+inline void tag_x(double&) {}
+inline void tag_m(TV& x) {
+    for (auto& c : x.cm) {
+        ++c;
+    }
+}
+inline void tag_x(TV& x) {
+    for (auto& c : x.cx) {
+        ++c;
+    }
 }
 inline TV operator-(const TV& a, double c) { return a + (-c); }
 template <class T>
@@ -932,6 +951,8 @@ inline TV cst<TV>(double c) {  // a constant: no dependence on the state (used o
     TV r;
     r.v = c;
     r.w.fill(NEG);
+    r.cm.fill(0);
+    r.cx.fill(0);
     return r;
 }
 
@@ -987,6 +1008,7 @@ struct Choice1 {
     double m = 0, d1x = 0, d = 0, busy = 0;
     int nseg = 0;
     bool r0in = false, r0out = false;  // the block prefetched before it / the next one prefetched by it
+    double xK = 0, xwl = 0;            // the cross term K min(1, wl / T) (RX_S: rx_s1 mc1 or rx_s0 mc0)
 };
 
 template <class T>
@@ -1008,7 +1030,10 @@ Seg0<T> seg0(const Blk& b, const T& t, double n, const T& stream, double tpg) {
 // simulate's loop body for block k (its JUMP aside): the same operations in the same order. mid: a steady middle block
 // (past every slot's first gate, not the first block nor the last of an output block, more blocks follow)
 template <class T>
-void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force& fo = Force{}) {
+void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force& fo = Force{}, double lamT = 0.0) {
+    // lamT > 0 (a steady middle block): the period, for the terms that read the window period (PF4, RX_S)
+    const bool per = mid && lamT > 0.0;
+    ch.xK = 0.0;
     const T NG = cst<T>(NEG);
     const bool g1 = mid || k >= b.nslot1, g0 = mid || k >= b.nslot0, more = mid || k + 1 < b.nbt;
     // ---- in1 sender iteration k
@@ -1052,17 +1077,22 @@ void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force&
     double m = 0.0;
     if (b.resp1 && rw) {  // PF4
         const double d1 = b.mc1 * slow1;
-        const double T_ = (s.nw1 >= 2 && val(s.w1s[0]) > val(s.w1s[1])) ? val(s.w1s[0]) - val(s.w1s[1])
-                                                                          : b.iss1 + d1 + C::C_LOOP0 / b.fk;
+        const double T_ = per ? lamT
+                              : (s.nw1 >= 2 && val(s.w1s[0]) > val(s.w1s[1])) ? val(s.w1s[0]) - val(s.w1s[1])
+                                                                              : b.iss1 + d1 + C::C_LOOP0 / b.fk;
         const double a_ = T_ > 1.25 * b.resp1 ? b.resp1 * d1 / (T_ - b.resp1) : b.resp1;
         m = a_;
         m = b.resp1 < m ? b.resp1 : m;
         m = b.ovP < m ? b.ovP : m;
         t = t + m;
+        tag_m(t);
     }
     double d1x = 0.0;
     if (b.rx_s1 && s.nw0 >= 2 && val(s.w0s[0]) > val(s.w0s[1])) {
-        d1x = b.rx_s1 * std::min(1.0, (s.w0e[0] - val(s.w0s[0])) / (val(s.w0s[0]) - val(s.w0s[1]))) * b.mc1;
+        const double wl = s.w0e[0] - val(s.w0s[0]);
+        d1x = b.rx_s1 * std::min(1.0, wl / (per ? lamT : val(s.w0s[0]) - val(s.w0s[1]))) * b.mc1;
+        ch.xK = b.rx_s1 * b.mc1;
+        ch.xwl = wl;
     }
     s.w1s[1] = s.w1s[0];
     s.w1e[1] = s.w1e[0];
@@ -1070,6 +1100,9 @@ void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force&
     s.w1e[0] = val(t) + b.mc1 * slow1 + d1x;
     s.nw1 = std::min(2, s.nw1 + 1);
     t = t + (b.mc1 * slow1 + d1x);
+    if (d1x > 0.0) {
+        tag_x(t);
+    }
     const T B = t + b.fl1;
     s.risc1 = b.tr ? t + C::C_LOOP0 / b.fk : t;  // PF2 (PF-1)
     // ---- in0 sender iteration k (IN0_CONC, one sender per row, kernel order)
@@ -1138,9 +1171,14 @@ void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force&
         s.sn[1] = s.sn[s.nseg - 1];
         s.nseg = 2;
     }
+    bool rx0 = false;
     if (b.rx_s0 && s.nw1 >= 2 && val(s.w1s[0]) > val(s.w1s[1])) {
-        const double ovf = std::min(1.0, (s.w1e[0] - val(s.w1s[0])) / (val(s.w1s[0]) - val(s.w1s[1])));
+        const double wl = s.w1e[0] - val(s.w1s[0]);
+        const double ovf = std::min(1.0, wl / (per ? lamT : val(s.w1s[0]) - val(s.w1s[1])));
         d += b.rx_s0 * ovf * b.mc0;
+        rx0 = ovf > 0.0;
+        ch.xK = b.rx_s0 * b.mc0;
+        ch.xwl = wl;
     }
     s.w0s[1] = s.w0s[0];
     s.w0e[1] = s.w0e[0];
@@ -1148,6 +1186,9 @@ void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force&
     s.w0e[0] = val(t) + d;
     s.nw0 = std::min(2, s.nw0 + 1);
     t = t + d;
+    if (rx0) {
+        tag_x(t);
+    }
     const T A_own = t;
     const T A = t + b.fl0;
     double loop = C::C_LOOP0;
@@ -1243,7 +1284,9 @@ void copy_numeric(const S& from, St<TV>& to) {
     to.A0 = from.A0;
     to.B0 = from.B0;
 }
-void period_matrix(const Blk& b, St<double> x, Mat& M, St<double>& x1, Choice1& ch, const Force& fo, int p = 1) {
+using CMat = std::array<std::array<uint8_t, NS>, NS>;
+void period_matrix(const Blk& b, St<double> x, Mat& M, St<double>& x1, Choice1& ch, const Force& fo, int p = 1,
+                   double lamT = 0.0, CMat* CM = nullptr, CMat* CX = nullptr) {
     St<TV> s;
     copy_numeric(x, s);
     const Vec a = comps(x);
@@ -1252,10 +1295,12 @@ void period_matrix(const Blk& b, St<double> x, Mat& M, St<double>& x1, Choice1& 
         c.v = a[i];
         c.w.fill(NEG);
         c.w[i] = 0.0;
+        c.cm.fill(0);
+        c.cx.fill(0);
         ++i;
     });
     for (int q = 0; q < p; ++q) {
-        step(b, s, 0, true, ch, fo);
+        step(b, s, 0, true, ch, fo, lamT);
     }
     x1 = x;
     Vec a1;
@@ -1264,6 +1309,10 @@ void period_matrix(const Blk& b, St<double> x, Mat& M, St<double>& x1, Choice1& 
         a1[j] = c.v;
         for (int q = 0; q < NS; ++q) {
             M[j][q] = c.w[q];
+            if (CM) {
+                (*CM)[j][q] = c.cm[q];
+                (*CX)[j][q] = c.cx[q];
+            }
         }
         ++j;
     });
@@ -1292,6 +1341,7 @@ inline bool gt(double a, double b) { return b == NEG ? a != NEG : a > b + 1e-12 
 struct Spec {
     double lam = NEG;
     int c = -1, L = 0;  // a node of the critical cycle, the cycle's length (blocks)
+    std::array<int, NS> pi;  // the final policy (each node's argmax predecessor): the critical cycle follows it from c
 };
 // Howard's policy iteration for the max cycle mean of M (Cochet-Terrasson, Cohen, Gaubert, McGettrick, Quadrat 1998):
 // exact, finite; -> the eigenvalue and a critical cycle
@@ -1420,6 +1470,7 @@ Spec howard(const Mat& M) {
             break;
         }
     }
+    sp.pi = pi;
     return sp;
 }
 
@@ -1467,6 +1518,143 @@ struct SchedInfo {
     double lam = 0.0;
 };
 
+// ---- mechanisms 1 and 2: the period-dependent terms. In a steady period the window period is lam itself: PF4's
+// m(lam) = min(r d1 / (lam - r) (lam > 1.25 r, else r), r, ovP) and the RX_S cross term x(lam) = K min(1, wl / lam).
+// Both are non-increasing in lam, so the max cycle mean Lam(lam) of M(lam) is, and lam = Lam(lam) has one root: the
+// largest of the cycles' own roots. A cycle's equation, L lam = W0 + n_m m(lam) + n_x x(lam), is on each piece of the
+// two mins linear, quadratic or cubic in lam: its root in closed form.
+double m_of(const Blk& b, double T) {
+    const double r = b.resp1, d1 = b.mc1 * C::MC_RESP_SLOW;
+    double m = T > 1.25 * r ? r * d1 / (T - r) : r;
+    m = r < m ? r : m;
+    return b.ovP < m ? b.ovP : m;
+}
+double x_of(double K, double wl, double T) { return K * std::min(1.0, wl / T); }
+
+// the real roots of a3 x^3 + a2 x^2 + a1 x + a0 (a3 != 0), trigonometric / Cardano
+std::vector<double> cubic_roots(double a3, double a2, double a1, double a0) {
+    const double A = a2 / a3, B = a1 / a3, Cc = a0 / a3;
+    const double Q = (3 * B - A * A) / 9, R = (9 * A * B - 27 * Cc - 2 * A * A * A) / 54, D = Q * Q * Q + R * R;
+    std::vector<double> out;
+    if (D > 0) {
+        const double sq = std::sqrt(D);
+        out.push_back(std::cbrt(R + sq) + std::cbrt(R - sq) - A / 3);
+    } else {
+        const double th = std::acos(std::max(-1.0, std::min(1.0, R / std::sqrt(-Q * Q * Q))));
+        for (int k = 0; k < 3; ++k) {
+            out.push_back(2 * std::sqrt(-Q) * std::cos((th + 2 * M_PI * k) / 3) - A / 3);
+        }
+    }
+    return out;
+}
+
+// the root of L lam = W0 + nm m(lam) + nx x(lam) (decreasing in lam)
+double cycle_root(const Blk& b, double L, double W0, int nm, int nx, double K, double wl) {
+    auto f = [&](double l) { return W0 + nm * m_of(b, l) + nx * x_of(K, wl, l) - L * l; };
+    const double r = b.resp1, cap = std::min(r, b.ovP);
+    std::vector<double> bp{0.0};
+    if (nm && r > 0) {
+        bp.push_back(1.25 * r);
+        if (cap > 0) {
+            bp.push_back(r + r * b.mc1 * C::MC_RESP_SLOW / cap);
+        }
+    }
+    if (nx && wl > 0) {
+        bp.push_back(wl);
+    }
+    std::sort(bp.begin(), bp.end());
+    bp.push_back(INF);
+    for (size_t q = 0; q + 1 < bp.size(); ++q) {
+        const double lo = bp[q], hi = bp[q + 1];
+        if (hi != INF && f(hi) > 0) {
+            continue;  // the root lies above this piece
+        }
+        if (lo > 0 && f(lo * (1 + 1e-15) + 1e-300) <= 0) {
+            return lo;  // f jumps across 0 at lo (m's step at 1.25 r)
+        }
+        // the piece's form: L l = Cc + Am / (l - r) + Bx / l
+        const double mid = hi == INF ? 2 * lo + 1.0 : 0.5 * (lo + hi);
+        double Cc = W0, Am = 0, Bx = 0;
+        if (nm) {
+            const double d1 = b.mc1 * C::MC_RESP_SLOW;
+            const bool rat = mid > 1.25 * r && r * d1 / (mid - r) < cap;
+            if (rat) {
+                Am = nm * r * d1;
+            } else {
+                Cc += nm * m_of(b, mid);
+            }
+        }
+        if (nx) {
+            if (wl < mid) {
+                Bx = nx * K * wl;
+            } else {
+                Cc += nx * K;
+            }
+        }
+        std::vector<double> cand;
+        if (Am == 0 && Bx == 0) {
+            cand.push_back(Cc / L);
+        } else if (Am == 0) {
+            cand.push_back((Cc + std::sqrt(Cc * Cc + 4 * L * Bx)) / (2 * L));
+        } else if (Bx == 0) {
+            const double bb = L * r + Cc, cc = Cc * r - Am;
+            cand.push_back((bb + std::sqrt(std::max(0.0, bb * bb - 4 * L * cc))) / (2 * L));
+        } else {
+            cand = cubic_roots(L, -(L * r + Cc), Cc * r - Am - Bx, Bx * r);
+        }
+        double best = NEG;
+        for (double c : cand) {
+            if (c >= lo * (1 - 1e-12) && (hi == INF || c <= hi * (1 + 1e-12))) {
+                best = std::max(best, c);
+            }
+        }
+        if (best != NEG) {
+            return std::max(lo, hi == INF ? best : std::min(hi, best));
+        }
+        return hi == INF ? lo : hi;  // (rounding at a piece's end)
+    }
+    return 0.0;
+}
+
+// the steady period with its period-dependent terms: from Lam(inf) (a lower bound) up through the critical cycles' own
+// roots (each <= lam*, finite) -> lam*, its matrix and Howard's spectrum
+Spec lam_fixed(const Blk& b, const St<double>& x, const Force& fo, int p, Mat& M, St<double>& x1, Choice1& ch) {
+    CMat CM, CX;
+    double lam = 1e30;
+    period_matrix(b, x, M, x1, ch, fo, p, lam, &CM, &CX);
+    Spec sp = howard(M);
+    const bool dep = b.resp1 > 0 || b.rx_s0 > 0 || b.rx_s1 > 0;
+    if (!dep) {
+        return sp;
+    }
+    lam = sp.lam / p;
+    for (int it = 0; it < 12; ++it) {
+        period_matrix(b, x, M, x1, ch, fo, p, lam, &CM, &CX);
+        sp = howard(M);
+        if (sp.lam / p <= lam * (1 + 1e-12)) {
+            break;
+        }
+        // the critical cycle's equation
+        double Wc = 0;
+        int nm = 0, nx = 0, len = 0;
+        int y = sp.c;
+        do {
+            const int z = sp.pi[y];
+            Wc += M[y][z];
+            nm += CM[y][z];
+            nx += CX[y][z];
+            ++len;
+            y = z;
+        } while (y != sp.c && len <= NS);
+        const double W0 = Wc - nm * m_of(b, lam) - nx * x_of(ch.xK, ch.xwl, lam);
+        const double nl = cycle_root(b, double(len * p), W0, nm, nx, ch.xK, ch.xwl);
+        lam = std::max(lam * (1 + 1e-12), nl);
+    }
+    period_matrix(b, x, M, x1, ch, fo, p, lam, &CM, &CX);
+    sp = howard(M);
+    return sp;
+}
+
 // max-plus matrix product (C = A after B: x'' = A (B x))
 Mat mat_mul(const Mat& A, const Mat& B) {
     Mat C;
@@ -1491,8 +1679,7 @@ St<double> proj_once(const Blk& b, const St<double>& x0, const St<double>& x, in
                      int& L, Choice1& ch, int p = 1) {
     Mat M;
     St<double> x1;
-    period_matrix(b, x, M, x1, ch, fo, p);
-    Spec sp = howard(M);
+    Spec sp = lam_fixed(b, x, fo, p, M, x1, ch);
     sp.lam /= double(p);  // per block
     lam = sp.lam;
     L = std::max(1, sp.L) * p;  // blocks per period of the projection
@@ -1546,7 +1733,7 @@ St<double> proj_once(const Blk& b, const St<double>& x0, const St<double>& x, in
     xn.B0 = x0.B0;
     Choice1 c2;
     for (int64_t r = 0; r < nr; ++r) {
-        step(b, xn, 0, true, c2, fo);
+        step(b, xn, 0, true, c2, fo, sp.lam);
     }
     return xn;
 }
@@ -1565,7 +1752,7 @@ St<double> project(const Blk& b, const St<double>& x0, int64_t n, SchedInfo& inf
         Choice1 ch, ch2;
         xn = proj_once(b, x0, x, n, fo, lam, info.L, ch);
         St<double> y = xn;
-        step(b, y, 0, true, ch2);
+        step(b, y, 0, true, ch2, Force{}, lam);
         const bool cons = same_choice(ch, ch2) && ch.r0in == ch.r0out;
         if (cons && (fo.early < 0 && fo.pf < 0)) {
             info.consistent = true;
