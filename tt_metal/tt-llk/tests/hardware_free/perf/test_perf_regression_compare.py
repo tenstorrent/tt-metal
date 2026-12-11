@@ -141,8 +141,7 @@ def test_unchanged_run_still_compares_every_point(tmp_path):
     assert len(result["records"]) == 2
 
 
-# perf_vif_targets was renamed perf_vif_equiv_sweep, which was then merged into
-# perf_eltwise_unary_sfpu: a baseline under either old name still compares.
+# a baseline under either old module name compares as perf_eltwise_unary_sfpu.
 @pytest.mark.parametrize("old_module", ["perf_vif_targets", "perf_vif_equiv_sweep"])
 def test_renamed_module_compares_through_schema_alias(tmp_path, old_module):
     baseline = [
