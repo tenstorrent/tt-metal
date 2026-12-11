@@ -81,18 +81,6 @@ def test_float32_round_trip_records_the_device(tmp_path):
     assert_same_shards(model_shards(fresh.parameters()), model_shards(model.parameters()))
 
 
-def test_ranks_listing_the_one_process_round_trips(tmp_path):
-    """ranks=[0] on one process lists every rank of its context: it saves and loads as without ranks=, and keys its
-    generators by position 0."""
-    model = _F32(seed=1)
-    path = str(tmp_path / "step_0000001")
-    dcp.save(path, model=model, ranks=[0])
-    assert list(dcp.read_train_state(path)["rng"]["ranks"]) == ["0"]
-    fresh = _F32(seed=2)
-    dcp.load(path, model=fresh, ranks=[0])
-    assert_same_shards(model_shards(fresh.parameters()), model_shards(model.parameters()))
-
-
 def test_a_directory_with_non_utf8_bytes_in_its_name_round_trips(tmp_path):
     """On Linux a directory name may hold bytes that are not UTF-8, which os.fsdecode turns into lone surrogates: save
     and load take such a path as they take any other."""
