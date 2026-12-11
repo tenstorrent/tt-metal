@@ -150,9 +150,11 @@ def fused_q_heads() -> bool:
 
 def idx_headmax() -> str:
     """M4_IDX_HEADMAX=loop (default): the index score's max over the 16 heads as per-head matmuls + a running
-    ttnn.maximum (no transposes); reduce: one matmul over all heads + ttnn.max(dim=1)."""
+    ttnn.maximum (48 ops, no transposes); tree: one batched matmul [1,16,cl,G] + a halving tree of ttnn.maximum (13 ops,
+    bit-exact with loop, but its slices copy the whole 16-head score: 42 vs 33 ms per dense layer at 128K C5120,
+    2026-12-11); reduce: one matmul over all heads + ttnn.max(dim=1) (transpose + reduce + transpose)."""
     v = os.getenv("M4_IDX_HEADMAX", "loop")
-    assert v in ("loop", "reduce"), f"M4_IDX_HEADMAX={v!r}: expected loop or reduce"
+    assert v in ("tree", "loop", "reduce"), f"M4_IDX_HEADMAX={v!r}: expected tree, loop or reduce"
     return v
 
 
@@ -390,7 +392,19 @@ class M4ChunkedAttention(M4PrefillAttention):
             q = ttnn.multiply(ttnn.rms_norm(q, epsilon=self.eps), self.idx_q_gain)
             q = self._rope_lead(q, tab["icos"], tab["isin"])
         with zone("idx_score"):
-            if idx_headmax() == "loop":  # max over heads as a running elementwise max of per-head scores [1,1,cl,G]
+            mode = idx_headmax()
+            if mode == "tree" and c.idx_heads & (c.idx_heads - 1) == 0:  # max over heads: halve the head dim
+                scores = ttnn.matmul(q, kp, transpose_b=True)  # [1,16,cl,G]
+                n = c.idx_heads
+                while n > 1:
+                    n //= 2
+                    lo = ttnn.slice(scores, [0, 0, 0, 0], [1, n, cl, g])
+                    hi = ttnn.slice(scores, [0, n, 0, 0], [1, 2 * n, cl, g])
+                    ttnn.deallocate(scores)
+                    scores = ttnn.maximum(lo, hi)
+                    ttnn.deallocate(lo)
+                    ttnn.deallocate(hi)
+            elif mode in ("tree", "loop"):  # max over heads as a running elementwise max of per-head scores [1,1,cl,G]
                 # (ttnn.max over dim 1 is transpose + reduce + transpose: ~50 ms per layer at 128K, C5120)
                 scores = None
                 for h in range(c.idx_heads):
