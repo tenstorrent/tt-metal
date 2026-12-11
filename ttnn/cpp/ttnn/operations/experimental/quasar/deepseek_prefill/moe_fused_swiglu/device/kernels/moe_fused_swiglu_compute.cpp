@@ -184,10 +184,8 @@ constexpr uint32_t TILE_H = 32;
 // The running sum stays in DEST for the WHOLE fold, packed to L1 once: `acc_to_dest` makes one
 // `add_tiles` fold two contributors. Raw compute API because `eltwise_chain` element specs are
 // compile-time and this reads one CB at a RUNTIME tile offset.
-template <uint32_t ACC, uint32_t IN>
-ALWI void fold_dest(uint32_t num_contributors, uint32_t n) {
-    DataflowBuffer in_buf(IN);
-    DataflowBuffer acc_buf(ACC);
+template <uint32_t ACC, uint32_t IN, typename InDFB, typename AccDFB>
+ALWI void fold_dest(InDFB& in_buf, AccDFB& acc_buf, uint32_t num_contributors, uint32_t n) {
     in_buf.wait_front(num_contributors * n);
     acc_buf.reserve_back(n);
     // RECONFIG BEFORE INIT, BOTH sides: `*_init` sets the math MOP but NOT the unpacker's format
@@ -248,19 +246,16 @@ ALWI void fold_dest(uint32_t num_contributors, uint32_t n) {
 
 // Fold `num_contributors` contributors of `IN` into `ACC`, all accumulating in DEST behind ONE pack. See
 // `fold_dest` for the reconfig-before-init requirement this hides.
-template <uint32_t ACC, uint32_t IN>
-ALWI void fold_chain(uint32_t num_contributors, uint32_t n) {
-    fold_dest<ACC, IN>(num_contributors, n);
+template <uint32_t ACC, uint32_t IN, typename InDFB, typename AccDFB>
+ALWI void fold_chain(InDFB& in_buf, AccDFB& acc_buf, uint32_t num_contributors, uint32_t n) {
+    fold_dest<ACC, IN>(in_buf, acc_buf, num_contributors, n);
 }
 
 // The only eltwise_convenience use in this kernel: a blocked, FIFO-preserving
 // elementwise multiply.  Keeping it here avoids carrying the generic eltwise
 // chain library (and its unrelated operation catalogue) onto origin/main.
-template <uint32_t A, uint32_t B, uint32_t OUT>
-ALWI void mul_blocked(uint32_t n) {
-    DataflowBuffer a_buf(A);
-    DataflowBuffer b_buf(B);
-    DataflowBuffer out_buf(OUT);
+template <uint32_t A, uint32_t B, uint32_t OUT, typename ADFB, typename BDFB, typename OutDFB>
+ALWI void mul_blocked(ADFB& a_buf, BDFB& b_buf, OutDFB& out_buf, uint32_t n) {
     reconfig_data_format(A, B);
     pack_reconfig_data_format(OUT);
     mul_init(A, B);
@@ -291,11 +286,9 @@ ALWI void mul_blocked(uint32_t n) {
 #ifdef FUSED_BINARY_ACT
 // Reduce both halves and apply the binary activation while their sums are still in DEST. Four gate
 // and four up outputs fill the eight-tile window, eliminating the old pack-to-L1 + reload boundary.
-template <uint32_t GATE, uint32_t UP, uint32_t OUT>
-ALWI void fold_binary_act_blocked(uint32_t num_contributors, uint32_t n) {
-    DataflowBuffer gate_in(GATE);
-    DataflowBuffer up_in(UP);
-    DataflowBuffer out_buf(OUT);
+template <uint32_t GATE, uint32_t UP, uint32_t OUT, typename GateDFB, typename UpDFB, typename OutDFB>
+ALWI void fold_binary_act_blocked(
+    GateDFB& gate_in, UpDFB& up_in, OutDFB& out_buf, uint32_t num_contributors, uint32_t n) {
     constexpr uint32_t OUTPUTS_PER_WINDOW = DEST_LIMIT / 2;
     pack_reconfig_data_format(OUT);
     gate_in.wait_front(num_contributors * n);
@@ -379,17 +372,33 @@ ALWI void fold_binary_act_blocked(uint32_t num_contributors, uint32_t n) {
 // `slice_start` is this core's first tile in the block's flat `m * HN_PAD + n` layout, so the bias
 // column of slice tile j is `(slice_start + j) % HN_PAD` -- a scattered slice is not a contiguous
 // column range, which is why the bias CBs hold the column's whole HN_PAD window.
-template <uint32_t GATE, uint32_t UP, uint32_t OUT, uint32_t SG, uint32_t SU>
+template <
+    uint32_t GATE,
+    uint32_t UP,
+    uint32_t OUT,
+    uint32_t SG,
+    uint32_t SU,
+    typename GateDFB,
+    typename UpDFB,
+    typename SgDFB,
+    typename SuDFB,
+    typename OutDFB>
 ALWI void fold_binary_act_biased(
-    uint32_t num_contributors, uint32_t n, uint32_t slice_start, uint32_t cb_gbias, uint32_t cb_ubias) {
-    DataflowBuffer sg_in(SG);
-    DataflowBuffer su_in(SU);
-    DataflowBuffer out_buf(OUT);
+    GateDFB& gate_in,
+    UpDFB& up_in,
+    SgDFB& sg_in,
+    SuDFB& su_in,
+    OutDFB& out_buf,
+    uint32_t num_contributors,
+    uint32_t n,
+    uint32_t slice_start,
+    uint32_t cb_gbias,
+    uint32_t cb_ubias) {
     constexpr uint32_t OUTPUTS_PER_WINDOW = DEST_LIMIT / 2;
     // Pass one: the same reductions, packed out instead of held in DEST. Pops both gather CBs by
     // num_contributors * n, so the caller's drain accounting is unchanged.
-    fold_chain<SG, GATE>(num_contributors, n);
-    fold_chain<SU, UP>(num_contributors, n);
+    fold_chain<SG, GATE>(gate_in, sg_in, num_contributors, n);
+    fold_chain<SU, UP>(up_in, su_in, num_contributors, n);
 
     sg_in.wait_front(n);
     su_in.wait_front(n);
@@ -504,6 +513,11 @@ void kernel_main() {
     DataflowBuffer h_buf(cb_h);
     DataflowBuffer out_interm_buf(cb_out_interm);
     DataflowBuffer out_tiles_buf(cb_out_tiles);
+#ifdef FUSE_BIAS
+    DataflowBuffer gate_bias_buf(cb_gate_bias);
+    DataflowBuffer up_bias_buf(cb_up_bias);
+    DataflowBuffer down_bias_buf(cb_down_bias);
+#endif
 
     // One contributor's slot in the landing CBs. Always pushed WHOLE, which is what returns every
     // core's write pointer to the CB base and lets a contributor use its OWN pointer as the
@@ -749,7 +763,7 @@ void kernel_main() {
                     // A binary activation fuses both reductions with the SFPU pass below.
 #else
                     // KGROUPS-1 contributors fold here; the last one rides the SiLU-fused add below.
-                    fold_chain<cb_slice_gate, cb_gather_gate>(KGROUPS - 1, slice_tiles);
+                    fold_chain<cb_slice_gate, cb_gather_gate>(gg_buf, sg_buf, KGROUPS - 1, slice_tiles);
                     // The final gate add, with SiLU on the packer thread. Chunked to DEST_LIMIT because
                     // a slice can exceed one DEST window (slice_tiles is m_eff*HN_PAD/workers, e.g. 9 at
                     // HN_PAD 9); each chunk pairs the partial with its corresponding final gate tile.
@@ -763,7 +777,7 @@ void kernel_main() {
                     }
                     gg_buf.pop_front(slice_tiles);
 
-                    fold_chain<cb_slice_up, cb_gather_up>(KGROUPS, slice_tiles);
+                    fold_chain<cb_slice_up, cb_gather_up>(gu_buf, su_buf, KGROUPS, slice_tiles);
 #endif
                 }
             }
@@ -778,13 +792,23 @@ void kernel_main() {
                     // slice_assigned hands out a contiguous range at `row * (t / w)`, so this
                     // core's first tile in the block's flat layout is my_row * slice_tiles.
                     fold_binary_act_biased<cb_gather_gate, cb_gather_up, cb_h_slice, cb_slice_gate, cb_slice_up>(
-                        KGROUPS, slice_tiles, my_row * slice_tiles, cb_gate_bias, cb_up_bias);
+                        gg_buf,
+                        gu_buf,
+                        sg_buf,
+                        su_buf,
+                        h_slice_buf,
+                        KGROUPS,
+                        slice_tiles,
+                        my_row * slice_tiles,
+                        cb_gate_bias,
+                        cb_up_bias);
 #elif defined(FUSED_BINARY_ACT)
-                    fold_binary_act_blocked<cb_gather_gate, cb_gather_up, cb_h_slice>(KGROUPS, slice_tiles);
+                    fold_binary_act_blocked<cb_gather_gate, cb_gather_up, cb_h_slice>(
+                        gg_buf, gu_buf, h_slice_buf, KGROUPS, slice_tiles);
 #else
                     // Inherits phase 1's hoisted cb_gate_acc pack format, which is correct exactly
                     // because cb_h_slice is bfp8 — the epilogue's single dtype boundary.
-                    mul_blocked<cb_gate_silu, cb_slice_up, cb_h_slice>(slice_tiles);
+                    mul_blocked<cb_gate_silu, cb_slice_up, cb_h_slice>(silu_buf, su_buf, h_slice_buf, slice_tiles);
 #endif
                     // Drain the landing CBs' padding tail so the pop total equals the reader's
                     // WHOLE-CB push. That is not tidiness: the whole-CB push is what returns the
@@ -961,9 +985,6 @@ void kernel_main() {
         // The reader pushes these once per expert and single-buffers them, so the next expert's
         // reserve blocks until this one drains. Popped here rather than inside the M-block loop:
         // every block of this expert reads the same windows.
-        DataflowBuffer gate_bias_buf(cb_gate_bias);
-        DataflowBuffer up_bias_buf(cb_up_bias);
-        DataflowBuffer down_bias_buf(cb_down_bias);
         gate_bias_buf.wait_front(HN_PAD);
         gate_bias_buf.pop_front(HN_PAD);
         up_bias_buf.wait_front(HN_PAD);
