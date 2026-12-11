@@ -32,6 +32,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tensor/flatbuffer/tensor_file_layout.hpp"
 #include "tensor/flatbuffer/tensor_flatbuffer.hpp"
 #include "tensor/flatbuffer/tensor_spec_flatbuffer.hpp"
 
@@ -211,15 +212,7 @@ std::optional<Tensor> load_tensor_file_staged(
 
     uint64_t header_size = 0;
     pread_fully(fd, reinterpret_cast<std::byte*>(&header_size), sizeof(header_size), 0, file_name);
-    TT_FATAL(
-        sizeof(header_size) + header_size <= file_size,
-        "Tensor file \"{}\" is truncated or corrupt (header_size={}, file_size={})",
-        file_name,
-        header_size,
-        file_size);
-    TT_FATAL(
-        header_size < flatbuffers::Verifier::Options().max_size,
-        "Tensor header size is too large; this most likely indicates data corruption.");
+    check_tensor_header_size(header_size, file_size, file_name);
     std::vector<uint8_t> header(header_size);
     pread_fully(fd, reinterpret_cast<std::byte*>(header.data()), header_size, sizeof(header_size), file_name);
     flatbuffers::Verifier verifier(header.data(), header.size());
