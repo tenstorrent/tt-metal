@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <map>
 #include <filesystem>
+#include <cstdlib>
 #include <memory>
 #include <algorithm>
 #include <chrono>
@@ -34,6 +35,7 @@
 #include "tt_fabric_telemetry_manager.hpp"
 #include "tt_fabric_test_constants.hpp"
 #include "tt_fabric_test_host_rdma.hpp"
+#include "tt_fabric_test_inter_domain.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -137,8 +139,23 @@ public:
 
     bool open_devices(
         const TestFabricSetup& fabric_setup, ChannelTrimmingMode channel_trimming_mode = ChannelTrimmingMode::NONE) {
-        return fixture_->open_devices(fabric_setup, channel_trimming_mode);
+        if (!fixture_->open_devices(fabric_setup, channel_trimming_mode)) {
+            return false;
+        }
+        // exp 14 (measurement only): two domains under one tt-run job; connect the chosen cables to the peer domain.
+        // TT_FDP_XD_CABLES: "all" (default), "one-per-pair", or "<d0 chip>:<d0 plane>,..." (InterDomainSession).
+        if (tt::tt_fabric::fabric_tests::InterDomainSession::enabled()) {
+            if (!inter_domain_) {
+                inter_domain_ = std::make_unique<tt::tt_fabric::fabric_tests::InterDomainSession>();
+            }
+            const char* sel = std::getenv("TT_FDP_XD_CABLES");
+            inter_domain_->connect(fixture_->get_mesh_device(), sel != nullptr ? sel : "all");
+        }
+        return true;
     }
+
+    // exp 14: the inter-domain session, when this run is one of two domains (else nullptr).
+    tt::tt_fabric::fabric_tests::InterDomainSession* inter_domain() const { return inter_domain_.get(); }
 
     void compile_programs();
 
@@ -200,7 +217,12 @@ public:
 
     void initialize_latency_results_csv_file();
 
-    void close_devices() { fixture_->close_devices(); }
+    void close_devices() {
+        if (inter_domain_) {
+            inter_domain_->disconnect();
+        }
+        fixture_->close_devices();
+    }
 
     void set_performance_test_mode(PerformanceTestMode mode) { performance_test_mode_ = mode; }
 
@@ -329,6 +351,7 @@ private:
     std::unique_ptr<CodeProfiler> code_profiler_;
     std::unique_ptr<TelemetryManager> telemetry_manager_;
     tt::tt_fabric::fabric_tests::HostRdmaDriver host_rdma_driver_;
+    std::unique_ptr<tt::tt_fabric::fabric_tests::InterDomainSession> inter_domain_;
     // A host RDMA flow whose stimulus core may still get more flows, which decides where the flow's ring lies.
     struct PendingHostRdmaFlow {
         tt::tt_fabric::fabric_tests::HostRdmaFlow flow;
