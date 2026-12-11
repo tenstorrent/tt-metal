@@ -274,6 +274,25 @@ def _expr_kind(scope, node, frames):
     return ""
 
 
+def _kind_token(kind):
+    if isinstance(kind, frozenset):
+        return tuple(sorted(kind))
+    return kind
+
+
+def _binding_key(mapping):
+    return tuple((name, _kind_token(kind)) for name, kind in sorted(mapping.items()))
+
+
+def _state_key(state):
+    scopes, frames = state
+    scope_key = tuple((id(scope), _binding_key(kinds)) for scope, kinds in scopes)
+    frame_key = tuple(
+        tuple(sorted((id(scope), _binding_key(names)) for scope, names in frame.items())) for frame in frames
+    )
+    return scope_key, frame_key
+
+
 def _call_argument(node, index, keyword):
     # name= is the module when the positional argument is absent.
     positional = None
@@ -415,6 +434,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._widen_deferred = False
         # A later pass of a loop. Hits already recorded on an earlier pass are not reported again.
         self._replay = False
+        # Cleanup result for one try and one incoming binding state.
+        self._finally_cache = {}
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
@@ -1000,9 +1021,54 @@ class _ImportCollector(ast.NodeVisitor):
             base = self._snapshot_state()
             self._merge_branches(scope, base, base, other)
 
-    def _replay_finally_on_states(self, finalbody, states, start, end):
+    def _cleanup_key(self, node, state):
+        scopes, _frames = state
+        possible = tuple(None if scope.possible is None else _binding_key(scope.possible) for scope, _kinds in scopes)
+        return (
+            id(node),
+            _state_key(state),
+            possible,
+            self._break_states is None,
+            self._continue_states is None,
+        )
+
+    def _remember_finally(self, key, breaks, break_base, continues, continue_base):
+        # Each incoming state keeps the exit recorded for that state.
+        self._finally_cache[key] = (
+            self._snapshot_state(),
+            list(breaks[break_base:]) if breaks is not None else None,
+            list(continues[continue_base:]) if continues is not None else None,
+        )
+
+    def _reuse_finally(self, cached):
+        outgoing, breaks, continues = cached
+        self._restore_state(outgoing)
+        if self._break_states is not None and breaks:
+            self._break_states.extend(breaks)
+        if self._continue_states is not None and continues:
+            self._continue_states.extend(continues)
+
+    def _visit_finalbody(self, node):
+        # Same bindings reuse this cleanup instead of walking every nested path again.
+        if not node.finalbody:
+            return
+        incoming = self._snapshot_state()
+        key = self._cleanup_key(node, incoming)
+        cached = self._finally_cache.get(key)
+        if cached is not None:
+            self._reuse_finally(cached)
+            return
+        breaks = self._break_states
+        continues = self._continue_states
+        break_base = len(breaks) if breaks is not None else None
+        continue_base = len(continues) if continues is not None else None
+        for statement in node.finalbody:
+            self.visit(statement)
+        self._remember_finally(key, breaks, break_base, continues, continue_base)
+
+    def _replay_finally_on_states(self, node, states, start, end):
         # A break or continue runs each enclosing finally before the loop merges that state.
-        if states is None or start is None or end is None or not finalbody:
+        if states is None or start is None or end is None or not node.finalbody:
             return
         pending = states[start:end]
         if not pending:
@@ -1022,8 +1088,7 @@ class _ImportCollector(ast.NodeVisitor):
                 self._restore_state(state)
                 self._break_states = None
                 self._continue_states = None
-                for statement in finalbody:
-                    self.visit(statement)
+                self._visit_finalbody(node)
                 updated.append(self._snapshot_state())
         finally:
             self._record_seen = saved_record
@@ -1035,9 +1100,9 @@ class _ImportCollector(ast.NodeVisitor):
         if len(updated) == len(pending):
             states[start:end] = updated
 
-    def _replay_finally_on_jumps(self, finalbody, break_start, break_end, continue_start, continue_end):
-        self._replay_finally_on_states(finalbody, self._break_states, break_start, break_end)
-        self._replay_finally_on_states(finalbody, self._continue_states, continue_start, continue_end)
+    def _replay_finally_on_jumps(self, node, break_start, break_end, continue_start, continue_end):
+        self._replay_finally_on_states(node, self._break_states, break_start, break_end)
+        self._replay_finally_on_states(node, self._continue_states, continue_start, continue_end)
 
     def visit_Try(self, node):
         scope = self.scope
@@ -1080,13 +1145,11 @@ class _ImportCollector(ast.NodeVisitor):
                 self._forward_uncaught(saved_points, exceptional)
                 return
             if not exceptional:
-                for statement in node.finalbody:
-                    self.visit(statement)
-                self._replay_finally_on_jumps(node.finalbody, break_start, break_end, continue_start, continue_end)
+                self._visit_finalbody(node)
+                self._replay_finally_on_jumps(node, break_start, break_end, continue_start, continue_end)
                 return
             continuing = self._snapshot_state()
-            for statement in node.finalbody:
-                self.visit(statement)
+            self._visit_finalbody(node)
             after_continuing = self._snapshot_state()
             saved_record = self._record_seen
             saved_widen = self._widen_deferred
@@ -1101,15 +1164,14 @@ class _ImportCollector(ast.NodeVisitor):
                 self._merge_branches(scope, continuing, continuing, exceptional_state)
                 # Skip the second visit when uncaught bindings match the ones already checked.
                 if not self._same_state(self._snapshot_state(), continuing):
-                    for statement in node.finalbody:
-                        self.visit(statement)
+                    self._visit_finalbody(node)
             finally:
                 self._record_seen = saved_record
                 self._widen_deferred = saved_widen
                 self._replay = saved_replay
                 self._restore_state(after_continuing)
-            self._forward_try_exit(saved_points, node.finalbody, exceptional_state, continuing, after_continuing)
-            self._replay_finally_on_jumps(node.finalbody, break_start, break_end, continue_start, continue_end)
+            self._forward_try_exit(saved_points, node, exceptional_state, continuing, after_continuing)
+            self._replay_finally_on_jumps(node, break_start, break_end, continue_start, continue_end)
         finally:
             self._exception_points = saved_points
 
@@ -1133,7 +1195,7 @@ class _ImportCollector(ast.NodeVisitor):
             if state is not None:
                 saved_points.append(state)
 
-    def _finally_on_state(self, finalbody, state):
+    def _finally_on_state(self, node, state):
         saved_state = self._snapshot_state()
         saved_breaks = self._break_states
         saved_continues = self._continue_states
@@ -1151,8 +1213,7 @@ class _ImportCollector(ast.NodeVisitor):
             self._restore_state(state)
             self._break_states = None
             self._continue_states = None
-            for statement in finalbody:
-                self.visit(statement)
+            self._visit_finalbody(node)
             return self._snapshot_state()
         finally:
             self._record_seen = saved_record
@@ -1164,14 +1225,14 @@ class _ImportCollector(ast.NodeVisitor):
             self._continue_states = saved_continues
             self._restore_state(saved_state)
 
-    def _forward_try_exit(self, saved_points, finalbody, exceptional_state, continuing, after_continuing):
+    def _forward_try_exit(self, saved_points, node, exceptional_state, continuing, after_continuing):
         if saved_points is None:
             return
         # Same incoming bindings mean the finally result already in hand is the uncaught exit.
         if self._same_state(exceptional_state, continuing):
             saved_points.append(after_continuing)
             return
-        saved_points.append(self._finally_on_state(finalbody, exceptional_state))
+        saved_points.append(self._finally_on_state(node, exceptional_state))
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)
