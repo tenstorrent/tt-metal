@@ -773,7 +773,7 @@ void log_router(const InterDomainPort& port) {
         int(port.eth_chan),
         port.plane,
         port.link_trained ? "live" : "relaying",
-        enchantum::to_string(get_inter_domain_state(port)),
+        enchantum::to_string(get_inter_domain_control(port).state),
         status,
         semaphores);
 }
@@ -782,7 +782,8 @@ void log_router(const InterDomainPort& port) {
 bool wait_settled(const std::vector<InterDomainPort>& ports) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     auto settled = [](const InterDomainPort& p) {
-        return get_inter_domain_state(p) == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
+        return get_inter_domain_control(p).state ==
+               (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
     };
     while (!std::all_of(ports.begin(), ports.end(), settled)) {
         if (std::chrono::steady_clock::now() > deadline) {
@@ -849,9 +850,11 @@ TEST(InterDomain, RelayingPlanes) {
     // A domain may run several processes (a mesh, or a mesh's host rank, each): each writes its own files, and reads
     // all of the peer domain's
     using Process = std::tuple<uint32_t, uint32_t, uint32_t>;  // domain, mesh, host rank
+    // named per test: the tests of one gtest run share TT_INTER_DOMAIN_DIR, and a file never goes away
+    const std::string test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
     auto file = [&](const Process& p, const std::string& what) {
         const auto& [d, m, r] = p;
-        return dir / fmt::format("d{}.m{}.r{}.{}", d, m, r, what);
+        return dir / fmt::format("d{}.m{}.r{}.{}.{}", d, m, r, test, what);
     };
     const Process me{*domain, my_mesh, *my_rank};
     auto mine = [&](const std::string& what) { return file(me, what); };
@@ -910,7 +913,8 @@ TEST(InterDomain, RelayingPlanes) {
             .owned = port.owns_plane,
             .md = get_inter_domain_metadata(port, *domain),
             .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1});
-        EXPECT_EQ(get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
+        EXPECT_EQ(
+            get_inter_domain_control(port).state, port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
             << port.node << " chan " << int(port.eth_chan);
         relaying += !port.link_trained;
     }
@@ -1288,7 +1292,7 @@ TEST(InterDomain, RelayingPlanes) {
         step("ready");
         for (const auto& [port, q] : cables) {
             connect_inter_domain(port, *domain, q.md);
-            EXPECT_EQ(get_inter_domain_state(port), InterDomainState::SERVICE_TRAFFIC);
+            EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
         }
         step("connected");
 
@@ -1532,11 +1536,11 @@ TEST(InterDomain, RelayingPlanes) {
 
         for (const auto& [port, q] : cables) {
             disconnect_inter_domain(port);
-            EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+            EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
         for (const auto& port : ports) {
             if (!port.link_trained) {
-                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::RELAY);
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::RELAY);
             }
         }
         step("done");
