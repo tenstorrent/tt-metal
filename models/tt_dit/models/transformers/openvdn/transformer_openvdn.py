@@ -28,6 +28,8 @@ class OpenVDNTransformer3DModel(MiniMaxH3Transformer3DModel):
         **kwargs,
     ) -> None:
         super().__init__(is_fsdp=is_fsdp, **kwargs)
+        # The H3 block options its attention takes but does not keep as attributes.
+        attention_kwargs = {k: kwargs[k] for k in ("dynamic_length", "norm_row_capacity", "agmm_mode") if k in kwargs}
         for block in self.transformer_blocks:
             dense = block.attn
             block.attn = OpenVDNHybridAttention(
@@ -46,6 +48,7 @@ class OpenVDNTransformer3DModel(MiniMaxH3Transformer3DModel):
                 is_fsdp=is_fsdp,
                 kv_gather_capacity=dense.kv_gather_capacity,
                 use_persistent_ccl_buffers=dense.use_persistent_ccl_buffers,
+                **attention_kwargs,
             )
 
     def set_layout(self, layout: HybridLayout | None) -> None:

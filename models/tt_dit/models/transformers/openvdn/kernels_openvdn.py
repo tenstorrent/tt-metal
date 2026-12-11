@@ -204,6 +204,7 @@ def frame_scan(
     shape = list(transition.shape)
     frames, heads = shape[0], shape[1]
     assert shape[2:] == [128, 128] and list(injection.shape) == shape, f"frame_scan: {shape}, {list(injection.shape)}"
+    assert transition.dtype == injection.dtype == ttnn.float32 and transition.layout == ttnn.TILE_LAYOUT
     has_start = text_state is not None
     if has_start:
         assert list(text_state.shape) == [1, heads, 128, 128] and text_state.dtype == ttnn.float32
@@ -261,10 +262,17 @@ def frame_scan(
 # ---------------------------------------------------------------------------------------------- features
 
 
+#: L1 per core for `conv_temporal_features`' weights, which every core holds for all channels (5 fp32 tiles per
+#: 32 channels: 640 KB at 1024 channels).
+CONV_WEIGHTS_L1_BYTES = 640 * 1024
+
+
 def conv_fits(device: ttnn.MeshDevice, channels: int) -> bool:
-    """`conv_spatial` gives each 32-channel group its own cores, so the groups must fit the grid."""
+    """`conv_spatial` gives each 32-channel group its own cores, so the groups must fit the grid, and every core of
+    `conv_temporal_features` holds all channels' temporal taps."""
     grid = device.compute_with_storage_grid_size()
-    return channels % 128 == 0 and channels // TILE <= grid.x * grid.y
+    weights = 5 * (channels // TILE) * FP32_TILE_BYTES
+    return channels % 128 == 0 and channels // TILE <= grid.x * grid.y and weights <= CONV_WEIGHTS_L1_BYTES
 
 
 def conv_spatial(
@@ -289,6 +297,8 @@ def conv_spatial(
     S, channels = gh * gw, x.shape[-1]
     rt, c_tiles, heads = math.ceil(S / TILE), channels // TILE, channels // 128
     taps = kernel * kernel
+    assert channels % 128 == 0 and x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT
+    assert weights.dtype == ttnn.float32 and list(weights.shape) == [taps, 1, TILE, channels]
     stride = S if frame_stride is None else frame_stride
     assert stride >= S and row0 + (frames - 1) * stride + S <= x.shape[-2], "frames past the end of x"
     assert channels % 128 == 0 and x.dtype == ttnn.bfloat16 and list(weights.shape) == [taps, 1, TILE, channels]
@@ -357,7 +367,9 @@ def readout(
     frames, heads, rows, _ = query.shape
     hi, lo = state_t
     assert rows % TILE == 0 and row0 % TILE == 0 and frame_stride % TILE == 0 and frame_stride >= rows
-    assert list(hi.shape) == [frames, heads, 128, 128] and hi.dtype == lo.dtype == ttnn.bfloat16
+    assert list(hi.shape) == list(lo.shape) == [frames, heads, 128, 128] and hi.dtype == lo.dtype == ttnn.bfloat16
+    assert query.dtype == ttnn.bfloat16 and query.shape[-1] == 128 and query.layout == ttnn.TILE_LAYOUT
+    assert weight_rows.dtype == ttnn.float32 and list(weight_rows.shape) == [1, 1, TILE, 128]
     assert out.dtype == ttnn.float32 and out.shape[-1] == heads * 128
     assert row0 + (frames - 1) * frame_stride + rows <= out.shape[-2]
     rt = rows // TILE
@@ -417,7 +429,8 @@ def copy_rows(src: ttnn.Tensor, dst: ttnn.Tensor, *, row_tiles: ttnn.Tensor) -> 
     device = src.device()
     _, heads, rows, width = src.shape
     assert dst.shape[1] == heads and dst.shape[3] == width and src.dtype == dst.dtype
-    assert rows % TILE == 0 and rows <= dst.shape[2]
+    assert rows % TILE == 0 and rows <= dst.shape[2] and width % TILE == 0
+    assert src.shape[0] == dst.shape[0] == 1 and src.layout == dst.layout == ttnn.TILE_LAYOUT
     rt, wt = rows // TILE, width // TILE
     work = _split_work(device, heads * rt * wt)
     _, core_set = _cores(device, len(work))
@@ -467,6 +480,7 @@ def conv_temporal_features(
     if rows is not None:
         assert weights is None
         frames, S, row0, stride = rows
+        assert y.shape[-1] % 128 == 0, f"conv_temporal_features: {y.shape[-1]} channels, not whole heads"
         heads = y.shape[-1] // 128
         assert S % TILE == 0 and row0 % TILE == 0 and stride % TILE == 0
         assert row0 + (frames - 1) * stride + S <= y.shape[-2], "frames past the end of y"

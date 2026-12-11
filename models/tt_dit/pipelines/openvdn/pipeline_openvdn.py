@@ -60,7 +60,7 @@ WEIGHTS_DIR_ENV = "OPENVDN_WEIGHTS_DIR"
 
 # Per-mesh-shape serving defaults over `MiniMaxH3Pipeline`'s own preset for the shape (axes, links, topology),
 # Blackhole only. Eager and unbucketed: the frame-aligned length is the bucket (`_select_bucket`). A traced denoise
-# (2.02 s/step against 2.15 eager on the 4x8, same output) is opt-in, with the persistent CCL buffers it needs.
+# (about 6 % faster per step, same output) is opt-in, with the persistent CCL buffers it needs.
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (4, 8): dict(
         dynamic_length=False,
@@ -69,7 +69,7 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         trace_audio=False,
         use_persistent_ccl_buffers=False,
         dit_fsdp=False,
-        # Every stage stays loaded (fits at 5 s on the 4x8; 92 s per request against 183 s reloading).
+        # Every stage stays loaded (fits at 5 s on the 4x8, and halves the request time against reloading).
         coresident=True,
         # The tests warm themselves; a server passes warmup=True.
         warmup=False,
@@ -298,9 +298,10 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         layout = _aligned_packed_sequence(layout, self._aligned_rows, total)
         # Untraced and unbucketed (the 4x8 preset), every prompt-length class is its own sequence length, and the
         # device state cached per length would stay resident for good: the sparse ring SDPA's K/V gather pair (keyed
-        # by shape, no capacity) and the hybrid layers' masks and windows. Warmup over the 9 prompt-length classes
-        # filled the 4x8's DRAM that way. So the layers keep only the current layout's state, and the gather buffers
-        # this denoise allocates are freed when it returns. A traced denoise keeps everything its captures replay.
+        # by shape, no capacity) and the hybrid layers' masks, windows and per-length buffers, enough to fill the
+        # 4x8's DRAM over the warmup classes. So the layers keep only the current layout's state, and the gather
+        # buffers this denoise allocates are freed when it returns. A traced denoise keeps everything its captures
+        # replay.
         transient = not self.trace_denoise and self.kv_gather_capacity is None
         if transient:
             transformer.release_layout_state(keep=hybrid)

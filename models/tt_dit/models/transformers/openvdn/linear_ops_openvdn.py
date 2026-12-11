@@ -55,12 +55,12 @@ def split_matmul(
     a: ttnn.Tensor | list[ttnn.Tensor],
     b: ttnn.Tensor | list[ttnn.Tensor],
     *,
-    parts: int = 2,
     config: ttnn.DeviceComputeKernelConfig,
 ) -> ttnn.Tensor:
-    """fp32-grade `a @ b`: both operands split into bf16 parts, cross terms below the leading residual dropped."""
-    a_parts = a if isinstance(a, list) else split_bf16(a, parts)
-    b_parts = b if isinstance(b, list) else split_bf16(b, parts)
+    """fp32-grade `a @ b`: both operands split into bf16 hi/lo parts, cross terms below the leading residual
+    dropped."""
+    a_parts = a if isinstance(a, list) else split_bf16(a, 2)
+    b_parts = b if isinstance(b, list) else split_bf16(b, 2)
     keep = max(len(a_parts), len(b_parts))
     out = None
     for i, ai in enumerate(a_parts):
@@ -81,6 +81,12 @@ def cached(device: ttnn.MeshDevice, key: tuple, make) -> ttnn.Tensor:
     if key not in _constants:
         _constants[key] = (device, make())
     return _constants[key][1]
+
+
+def release(device: ttnn.MeshDevice) -> None:
+    """Free every tensor cached for `device`; the next use makes them again. Some are per sequence length."""
+    for key in [k for k in _constants if k[0] == id(device)]:
+        ttnn.deallocate(_constants.pop(key)[1])
 
 
 def constant(device: ttnn.MeshDevice, key: tuple, make, dtype: ttnn.DataType) -> ttnn.Tensor:

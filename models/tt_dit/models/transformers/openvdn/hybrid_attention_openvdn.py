@@ -94,6 +94,8 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         self.sp_factor = self.parallel_config.sequence_parallel.factor
         if self.vsa_config is not None or self.sp_factor < 2:
             raise NotImplementedError("OpenVDN hybrid attention: no VSA, and the sequence must be split over SP")
+        if self.dynamic_length:
+            raise NotImplementedError("OpenVDN hybrid attention: the layout fixes the length, no dynamic length")
         if anchor_frames != "both":
             raise NotImplementedError(f"anchor_frames={anchor_frames!r}; the released checkpoints use 'both'")
         self.radius = radius
@@ -155,14 +157,16 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         return window_bounds(layout.num_frames, self.radius, self.chunk)
 
     def release_layout_state(self, keep: HybridLayout) -> None:
-        """Drop the windows and cached masks unless they are `keep`'s, so one layout's state stays resident, not one
-        per served length. Untraced runs only: a captured trace replays into these buffers."""
+        """Drop the windows, cached masks and the device's shared cached tensors unless they are `keep`'s, so one
+        layout's state stays resident, not one per served length. Untraced runs only: a captured trace replays into
+        these buffers."""
         if keep in self._windows:
             return
         for t in self._cache.values():
             ttnn.deallocate(t)
         self._cache.clear()
         self._windows.clear()
+        ops.release(self.mesh_device)
 
     def _window(self, layout: HybridLayout) -> WindowSoftmax:
         if layout not in self._windows:
@@ -170,7 +174,6 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
                 self.mesh_device,
                 layout.window_layout(),
                 self.bounds(layout),
-                anchor_frames=self.anchor_frames,
                 sp_axis=self.sp_mesh_axis,
                 sp_factor=self.sp_factor,
                 ring_sdpa=self._ring_sdpa,

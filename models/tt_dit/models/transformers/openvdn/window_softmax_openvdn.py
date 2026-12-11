@@ -50,10 +50,9 @@ class WindowLayout:
         return self.video_start + self.num_frames * self.tokens_per_frame
 
 
-def window_groups(
-    layout: WindowLayout, bounds: Sequence[Range], anchor_frames: str = "both"
-) -> list[tuple[Range, list[Range]]]:
-    """`(query rows, key row ranges)` per group; the query ranges partition the sequence. Key order follows the
+def window_groups(layout: WindowLayout, bounds: Sequence[Range]) -> list[tuple[Range, list[Range]]]:
+    """`(query rows, key row ranges)` per group; the query ranges partition the sequence. The anchor frames (first
+    and last) are dense both ways: their rows see every key, and every frame sees them. Key order follows the
     reference: globals, the window's frames, then anchor columns outside the window."""
     vs, ve, f_count, s = layout.video_start, layout.video_end, layout.num_frames, layout.tokens_per_frame
     full = [(0, layout.total)]
@@ -64,9 +63,9 @@ def window_groups(
 
     def keys_for(frame: int) -> list[Range]:
         lo, hi = max(bounds[frame][0], 0), min(bounds[frame][1], f_count - 1)
-        if anchor_frames in ("rows", "both") and frame in (0, f_count - 1):
+        if frame in (0, f_count - 1):
             return full
-        extra = [a for a in ((0, f_count - 1) if anchor_frames in ("columns", "both") else ()) if not lo <= a <= hi]
+        extra = [a for a in (0, f_count - 1) if not lo <= a <= hi]
         return global_keys + [frame_rows(lo, hi)] + [frame_rows(a, a) for a in extra]
 
     groups = [((r0, r1), full) for r0, r1 in global_keys]
@@ -124,7 +123,6 @@ def _sparse_block_mask(
     geo: AlignedGeometry,
     bounds: Sequence[Range],
     *,
-    anchor_frames: str,
     sp_axis: int,
     sp_factor: int,
     num_heads: int,
@@ -147,7 +145,7 @@ def _sparse_block_mask(
 
     vs, ve = layout.video_start, layout.video_end
     keep = torch.zeros(num_blocks, num_blocks, dtype=torch.int32)
-    for (q0, q1), key_ranges in window_groups(layout, bounds, anchor_frames):
+    for (q0, q1), key_ranges in window_groups(layout, bounds):
         if q1 <= vs or q0 >= ve:
             continue
         for r0, r1 in key_ranges:
@@ -198,7 +196,6 @@ class WindowSoftmax:
         layout: WindowLayout,
         bounds: Sequence[Range],
         *,
-        anchor_frames: str,
         sp_axis: int,
         sp_factor: int,
         ring_sdpa: Callable[..., tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]],
@@ -220,7 +217,6 @@ class WindowSoftmax:
             layout,
             geo,
             bounds,
-            anchor_frames=anchor_frames,
             sp_axis=sp_axis,
             sp_factor=sp_factor,
             num_heads=num_heads,
@@ -235,7 +231,8 @@ class WindowSoftmax:
         mask = torch.zeros(1, 1, self.split_rows // sp_factor, geo.total)
         mask[..., ~geo.valid] = float("-inf")
         self.global_mask = tensor.from_torch(mask, device=device, dtype=ttnn.bfloat16)
-        # Each device's own shard goes into its slot of the gather buffer, at a tile offset read on device.
+        # Each device's own shard goes into its slot of the gather buffer, at a tile offset read on device (word 0 of
+        # one 32-byte uint32 page, `copy_rows`' offset operand).
         slot = torch.zeros(sp_factor, 1, 1, 8, dtype=torch.int32)
         slot[:, 0, 0, 0] = torch.arange(sp_factor) * (self.shard // ttnn.TILE_SIZE)
         self.slot_tiles = tensor.from_torch(
