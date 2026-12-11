@@ -47,6 +47,9 @@ void bind_copy(nb::module_& mod) {
                 ``BFLOAT4_B`` `input_a` can be copied into a ``FLOAT32`` or ``BFLOAT16`` `input_b`, and a ``BFLOAT16``
                 `input_a` into a ``FLOAT32`` `input_b` when its values are not NaN or -0.0.
 
+                A ``FLOAT32`` `input_a` copied into a ``BFLOAT16`` `input_b` rounds to nearest (ties away from zero). As
+                a side effect the packer narrows NaN to inf and -0.0 to +0.0.
+
                 On Blackhole, `input_a` and `input_b` can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 
             Memory Support:
@@ -104,6 +107,9 @@ void bind_assign(nb::module_& mod) {
                 An output dtype other than the input's needs a TILE input: a ``BFLOAT8_B`` or ``BFLOAT4_B`` input can
                 give a ``FLOAT32`` or ``BFLOAT16`` output, and a ``BFLOAT16`` input a ``FLOAT32`` output when its
                 values are not NaN or -0.0.
+
+                A ``FLOAT32`` input with a ``BFLOAT16`` output rounds to nearest (ties away from zero). As a side
+                effect the packer narrows NaN to inf and -0.0 to +0.0.
 
                 On Blackhole, the input and the output can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 

@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <tt-metalium/data_formats/data_format.hpp>
+
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 
@@ -72,6 +74,13 @@ inline tt::DataFormat bit_exact_compute_format(tt::DataFormat fmt, tt::ARCH arch
 // Deprecated: use requires_unpack_to_dest(fmt) directly. Kept until all callers migrate.
 inline bool needs_fp32_unpack_to_dest(bool fp32_dest_acc_en, tt::tt_metal::DataType dtype) {
     return fp32_dest_acc_en && requires_unpack_to_dest(dtype);
+}
+
+// fp32 -> bf16 datacopy: a 32-bit DEST makes the packer round to nearest instead of the 16-bit-DEST
+// unpacker truncating. Side effect: the packer saturates NaN -> inf and -0.0 -> +0.0 (SFPU typecast too).
+inline bool datacopy_rounds_fp32_to_bf16(tt::ARCH arch, tt::DataFormat input_format, tt::DataFormat output_format) {
+    return arch != tt::ARCH::QUASAR && input_format == tt::DataFormat::Float32 &&
+           output_format == tt::DataFormat::Float16_b;
 }
 
 ttnn::Shape squeeze_shape_to_ND(const ttnn::Shape& output_shape, uint32_t);
