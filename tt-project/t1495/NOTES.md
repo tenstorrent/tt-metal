@@ -660,3 +660,42 @@ reboot -> launch both again (a new detach name each time).
   processes, the box's chips. No sudo, no reset. Machine change #8478 ends 01:03 EST 12-13.
 - Next step at `W/CLIP` (wake1495.sh exits 0): as in "Run 6456" (rows1495.py line, the two look sheets, outcome by
   Addendum 18); a wake on `W/FAILED` or `W/EXIT` reads `W/go.log` and the last 20 lines of the box's job log first.
+
+## Run 6642 (15:39-16:10 EST 12-11): arm W's clip is rendered; fetch over the cut route, first read, no verdict yet
+
+- What had happened: job bean1495wr4 ended rc 0 at 15:43 EST 12-10 ("DONE: 243 frames ... 108263 s of driver
+  time"; done.json: arm W, seed 43, 243 frames, p1 896x512 `simple 8`, p2 1344x768 `linear_quadratic 3 at denoise
+  0.3`, lcm, shift [12.0, 3.0], split_attn false; ref.json: the start picture fed as reference, latent
+  [1,24,1,32,56]). The chain's fetch of the clip then failed 4 times on the route to yyz2-d26u08 (cut every few
+  minutes), wrote `W/FAILED` and `W/EXIT` (1) and ended. The render is whole on the box in
+  `/home/smarton/fasth3-d26u08/cpu1495/out-W` (606 files in `out.sha256`). `W/FAILED`, `W/EXIT` and `W/chain` are
+  now in `handled`.
+- Fetch: `bean/fetch1495p.sh W yyz2-d26u08 /home/smarton/fasth3-d26u08/cpu1495/out-W 150`, detached as
+  `fetch1495wp` (run folder 6642; one rsync stream gets about 23 KB/s, so 6 streams for the frames). Markers, each
+  written only after the sha256 check: `W/FRAMES-FIRST` (frames 0-24 and 120; there since 15:56 EST), `W/FRAMES`
+  (all 243 frames, json, logs; 290 MB), `W/FETCHED` (the rest). Progress: `W/fetch.progress`, `W/fetch.log`,
+  `W/fetch/<stream>.txt`. It never writes `W/CLIP`. A rerun resumes.
+- Rows: `bean/after1495.sh W W-s43 <run 6642>/fetch1495wp.rc <t1490 job>/v1tp-ex4s-10-f8-2c-s43.mp4`, detached as
+  `rows1495w`: waits for `W/FRAMES`, runs rows1495.py through fasth3-cpu, writes `W/ROWS` (rows and sheets in
+  `W/rows/`, log `W/rows.log`) or `W/ROWS-FAILED`. It decides nothing.
+- First read (first1495.py, lossless frames 0-24 and 120 only; files `rows-W-s43-first.json`,
+  `look-W-s43-first*.jpg` in private/head-dip/t1495): D 6 px (the reader hit its 24 px search edge on the rise),
+  dy 1-12 = 4 6 5 2 -5 -13 -22 -24 -24 -24 -24 -24, dx = 2 5 8 12 16 19 23 23 24 24 24 22; sign window against
+  frame 0: 0.24 (f8), 0.16 (f12), 0.03 (f24), 0.05 (f120); luma 122.5 | 123.1 | 122.1 | 119.9 at 0 | 8 | 24 | 120.
+  By eye: the head lowers a little over frames 1-3, then rises as the eyes open; the shop sign and the green poster
+  stay readable at frames 12 and 24 (ours dissolves by 12); the camera pushes in from about frame 4, and frame
+  120 is framed closer with new small posters on the wall. Our tree on record (C-s43): D 13 | 13, sign flicker
+  5.87, repainted by frame 24.
+- Not decided: D 6 px is the rule's 'dips' line exactly and the export read can differ by a pixel; the camera
+  push-in may count as "the camera drifts off". The outcome is read only on all 243 frames (export and lossless
+  rows, sign and leaves flicker, fur detail, the clip over its 8x difference video).
+- Untouched: arm N's chain go1495nh (pid 144361, run 6409; it starts only on `W/CLIP`, which nothing of this run
+  writes before W's outcome is read), Quad's files, the box's chips. Machine change #8478 ends 01:03 EST 12-13.
+- Next step at `W/ROWS`: read `W/rows.log`, `W/rows/rows-W-s43.json`, the sheets `look-W-s43.jpg` and
+  `look-W-s43-late.jpg` and frames of `clips/W-s43-over-diff.mp4` (1x crops before numbers); copy them to
+  private/head-dip/t1495; outcome by Addendum 18. (1) W as ours: `ttp detach --stop go1495nh --why ...` (run
+  6409), arm N written off as not rendered, rows to the user. W clean: write `W/CLIP` so arm N starts, renew
+  change #8478, note to Quad. 'Between': 'unclear', rows as they are. Then, once `W/FETCHED`:
+  `bash tt-project/t1495/bean/clean1495.sh W`, end note to Quad, close #8478 unless N uses the box.
+  At `W/ROWS-FAILED`: read `W/rows.log`, `W/fetch.log` and `W/fetch/*.txt` first; relaunch the two scripts
+  detached (they resume).
