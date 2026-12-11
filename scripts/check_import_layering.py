@@ -806,10 +806,14 @@ class _ImportCollector(ast.NodeVisitor):
         self._merge_branches(scope, true_state, body, orelse)
 
     def visit_Assert(self, node):
-        true_state, _false_state = self._condition_states(node.test)
-        self._restore_state(true_state)
+        # The message runs only when the test fails, and that failure can enter a handler.
+        true_state, false_state = self._condition_states(node.test)
         if node.msg is not None:
+            self._restore_state(false_state)
             self.visit(node.msg)
+            if self._exception_points is not None:
+                self._exception_points.append(self._snapshot_state())
+        self._restore_state(true_state)
 
     def visit_BoolOp(self, node):
         true_state, false_state = self._boolop_states(node)
@@ -1070,10 +1074,11 @@ class _ImportCollector(ast.NodeVisitor):
             self._collapse(scope, [success, *handler_states])
             break_end = len(self._break_states) if self._break_states is not None else None
             continue_end = len(self._continue_states) if self._continue_states is not None else None
-            if not node.finalbody:
-                return
-            # An uncaught raise still runs finally, then propagates past the try.
+            # An uncaught raise still runs finally, then can enter an enclosing handler.
             exceptional = [*checkpoints, *else_checkpoints, *handler_checkpoints]
+            if not node.finalbody:
+                self._forward_uncaught(saved_points, exceptional)
+                return
             if not exceptional:
                 for statement in node.finalbody:
                     self.visit(statement)
@@ -1103,6 +1108,7 @@ class _ImportCollector(ast.NodeVisitor):
                 self._widen_deferred = saved_widen
                 self._replay = saved_replay
                 self._restore_state(after_continuing)
+            self._forward_try_exit(saved_points, node.finalbody, exceptional_state, continuing, after_continuing)
             self._replay_finally_on_jumps(node.finalbody, break_start, break_end, continue_start, continue_end)
         finally:
             self._exception_points = saved_points
@@ -1118,6 +1124,54 @@ class _ImportCollector(ast.NodeVisitor):
             if self._handler_checkpoints is not None:
                 self._handler_checkpoints.append(self._snapshot_state())
             self.visit(statement)
+
+    def _forward_uncaught(self, saved_points, states):
+        # These exits can enter an enclosing handler. They are not the path after the try.
+        if saved_points is None:
+            return
+        for state in states:
+            if state is not None:
+                saved_points.append(state)
+
+    def _finally_on_state(self, finalbody, state):
+        saved_state = self._snapshot_state()
+        saved_breaks = self._break_states
+        saved_continues = self._continue_states
+        saved_record = self._record_seen
+        saved_widen = self._widen_deferred
+        saved_replay = self._replay
+        saved_points = self._exception_points
+        saved_handlers = self._handler_checkpoints
+        self._record_seen = False
+        self._widen_deferred = True
+        self._replay = True
+        self._exception_points = None
+        self._handler_checkpoints = None
+        try:
+            self._restore_state(state)
+            self._break_states = None
+            self._continue_states = None
+            for statement in finalbody:
+                self.visit(statement)
+            return self._snapshot_state()
+        finally:
+            self._record_seen = saved_record
+            self._widen_deferred = saved_widen
+            self._replay = saved_replay
+            self._exception_points = saved_points
+            self._handler_checkpoints = saved_handlers
+            self._break_states = saved_breaks
+            self._continue_states = saved_continues
+            self._restore_state(saved_state)
+
+    def _forward_try_exit(self, saved_points, finalbody, exceptional_state, continuing, after_continuing):
+        if saved_points is None:
+            return
+        # Same incoming bindings mean the finally result already in hand is the uncaught exit.
+        if self._same_state(exceptional_state, continuing):
+            saved_points.append(after_continuing)
+            return
+        saved_points.append(self._finally_on_state(finalbody, exceptional_state))
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)
@@ -1140,6 +1194,9 @@ class _ImportCollector(ast.NodeVisitor):
     def _comprehension(self, node):
         if node.generators:
             self.visit(node.generators[0].iter)
+        # No items skips the element, so that assignment is not the only binding.
+        scope = self.scope
+        skipped = self._snapshot_state()
         self._push("comp")
         for index, generator in enumerate(node.generators):
             for name in _target_names(generator.target):
@@ -1155,6 +1212,7 @@ class _ImportCollector(ast.NodeVisitor):
         else:
             self.visit(node.elt)
         self._pop()
+        self._merge_branches(scope, skipped, self._snapshot_state(), skipped)
 
     visit_ListComp = _comprehension
     visit_SetComp = _comprehension

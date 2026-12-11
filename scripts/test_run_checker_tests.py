@@ -38,8 +38,11 @@ def test_unrelated_path_runs_nothing():
     assert runner.tests_for(["tt_metal/tt-llk/tt_llk_blackhole/common/inc/ckernel.h"]) == []
 
 
-def test_pre_commit_config_runs_the_layering_suite():
-    assert runner.tests_for([".pre-commit-config.yaml"]) == ["scripts/test_check_import_layering.py"]
+def test_pre_commit_config_runs_the_runner_and_layering_suites():
+    assert runner.tests_for([".pre-commit-config.yaml"]) == [
+        "scripts/test_run_checker_tests.py",
+        "scripts/test_check_import_layering.py",
+    ]
 
 
 def test_in_scope_symlink_runs_the_layering_suite():

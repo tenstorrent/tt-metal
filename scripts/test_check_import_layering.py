@@ -1168,6 +1168,108 @@ def test_short_circuit_keeps_a_loader_a_walrus_would_replace():
     )
 
 
+def test_assert_message_does_not_bind_on_success():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        assert ready, (load := fallback)
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        load = fallback
+        assert ready, (load := import_module)
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        load = fallback
+        try:
+            assert ready, (load := import_module)
+        except AssertionError:
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert statements('assert ready, importlib.import_module("models")', _TTNN) == ["importlib.import_module('models')"]
+
+
+def test_empty_comprehension_keeps_a_loader():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        [(load := fallback) for item in items]
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        [(load := fallback) for item in items if keep]
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        {(load := fallback) for item in items}
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        {item: (load := fallback) for item in items}
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        [item for item in (load := fallback)]
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert statements('[importlib.import_module("models") for item in items]', _TTNN) == [
+        "importlib.import_module('models')"
+    ]
+
+
 def test_next_iteration_sees_a_loader_bound_in_the_loop():
     assert (
         statements(
@@ -1313,6 +1415,75 @@ def test_handler_sees_a_loader_bound_before_a_nested_raise():
             _TTNN,
         )
         == ["load('tests')"]
+    )
+
+
+def test_uncaught_inner_try_reaches_the_enclosing_handler():
+    assert (
+        statements(
+            """
+        try:
+            try:
+                from importlib import import_module as load
+                raise ValueError()
+            finally:
+                pass
+        except ValueError:
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        try:
+            try:
+                from importlib import import_module as load
+                raise ValueError()
+            finally:
+                load = fallback
+        except ValueError:
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        try:
+            try:
+                from importlib import import_module as load
+                raise ValueError()
+            except TypeError:
+                load = fallback
+        except ValueError:
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            try:
+                load = fallback
+                raise ValueError()
+            finally:
+                pass
+        except ValueError:
+            load = other
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == []
     )
 
 

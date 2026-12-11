@@ -27,6 +27,7 @@ CHECKS = (
                 RUNNER,
                 "scripts/test_run_checker_tests.py",
                 "scripts/validate_no_global_torch_imports.py",
+                ".pre-commit-config.yaml",
             }
         ),
     ),
