@@ -886,7 +886,7 @@ class OpenVDNLinearBranch(Module):
         # A and B left in the statistics cores' L1 for the fused delta solve (no DRAM round trip) unless
         # OPENVDN_KERNELS leaves out "statsl1".
         split_scan = kernels.enabled("solve") and kernels.enabled("scan") and kernels.enabled("scan2")
-        stats_l1 = in_l1 and split_scan and kernels.enabled("statsl1")
+        stats_l1 = in_l1 and split_scan and kernels.enabled("statsl1") and os.environ.get("OPENVDN_PREP_DEBUG") != "nostatsl1"
         a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride, l1_out=stats_l1)
         if in_l1:
             ttnn.deallocate(features.buffer)
@@ -919,6 +919,10 @@ class OpenVDNLinearBranch(Module):
         prep = None
         if fused_readout and split_scan and kernels.enabled("prep") and (gate_in_kernel or rows.gate_down is None):
             prep = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
+        dbg = os.environ.get("OPENVDN_PREP_DEBUG", "")
+        companion = None if dbg in ("alone", "after") else prep
+        if prep is not None and dbg == "alone":
+            prep.launch()
         # The one-tile-per-core scan takes the transition already split by the delta solve.
         if joint_text:
             ta, tb = text_ab
@@ -929,12 +933,12 @@ class OpenVDNLinearBranch(Module):
                 max_eig=1.0 + per_frame,
                 extra=(ta, tb, 1.0 + (text[1] - text[0])),
                 split_transition=split_scan,
-                companion=prep,
+                companion=companion,
             )
             text_state = ttnn.multiply(text_injection, self.TEXT_STATE_SCALE)
         elif split_scan:
             transition, injection = kernels.delta_solve(
-                a, b, alpha, max_eig=1.0 + per_frame, split_transition=True, companion=prep
+                a, b, alpha, max_eig=1.0 + per_frame, split_transition=True, companion=companion
             )
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
@@ -957,6 +961,8 @@ class OpenVDNLinearBranch(Module):
                 prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config
             )
         mark("state gather")
+        if prep is not None and dbg == "after":
+            prep.launch()
 
         total = q_heads.shape[-2]
         if fused_readout:
