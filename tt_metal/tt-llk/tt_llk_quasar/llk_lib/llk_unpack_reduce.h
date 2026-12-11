@@ -64,8 +64,9 @@ inline void _llk_unpack_reduce_mop_config_(
             swap_operands ? TT_OP_UNPACR0_TILE_INC(0, 0, buf_desc_id_1, 1 /*Set Dvalid*/) : TT_OP_UNPACR1_TILE_INC(0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
     }
 
-    // A full 16-row face unpack rewrites every SrcA row that MOVB2A and the pool touch, so the clear is only for partial faces and clear_data_src (MxFp4_2x).
     ckernel_template temp(num_tiles, num_faces, unpack_data_face);
+    // A full 16-row face unpack rewrites every data row the math reads (SrcA, or SrcB when the operands are swapped),
+    // so the clear is only needed for partial faces and for clear_data_src (MxFp4_2x).
     if (tensor_shape.face_r_dim < MAX_FACE_R_DIM || clear_data_src)
     {
         const std::uint32_t clear_data_bank =
@@ -74,6 +75,7 @@ inline void _llk_unpack_reduce_mop_config_(
     }
     temp.set_start_op(unpack_scaler);
     temp.set_last_inner_loop_instr(unpack_data_face_last);
+    temp.set_last_outer_loop_instr(unpack_data_face);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
