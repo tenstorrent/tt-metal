@@ -211,7 +211,11 @@ void kernel_main() {
     init_context_switch_state();
     finish_phase<Phase::STREAMS_SET>();
 
-    // Phase: local setup.
+    // Phase: local setup. set_keepalive() runs after STREAMS_SET, so the receiver ERISC's init_txqs() has already put
+    // its TX queue in packet (keepalive) mode. The link settings follow it, so the resend timeout they may lower stays
+    // above the keepalive period (teardown restores them in the opposite order).
+    set_keepalive();
+    set_link_settings();
     RuntimeArgs args;
     read_runtime_args(args);
     if constexpr (is_sender_role) {

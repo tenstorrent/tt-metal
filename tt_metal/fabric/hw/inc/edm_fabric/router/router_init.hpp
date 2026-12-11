@@ -123,22 +123,36 @@ struct FirmwareKeepalive {
 };
 FirmwareKeepalive firmware_keepalive;  // the firmware's values, restored at teardown
 
-__attribute__((noinline)) void set_keepalive() {
+// Lowering ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT while the TXQ's 32-bit keepalive counter is already past `target` misses
+// the hardware equality comparator and stalls keepalives for 2^32 cycles (~3.18 s at 1.35 GHz). Wait for an outgoing
+// packet/keepalive (ETH_TXQ_PKT_START_CNT change), which resets the counter to 0, before writing a smaller timeout.
+// The wait is bounded by `prev` polls, each at least one cycle, so it spans a full keepalive period; if nothing goes
+// out by then, the timeout is written anyway. Cold (optimized for size): it runs once at init and once at teardown.
+__attribute__((noinline, cold)) uint32_t write_keepalive(uint32_t q, uint32_t target) {
+    const uint32_t prev = eth_txq_reg_read(q, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT);
+    if (target < prev && (eth_txq_reg_read(q, ETH_TXQ_CTRL) & ETH_TXQ_CTRL_KEEPALIVE) != 0) {
+        const uint32_t start = eth_txq_reg_read(q, ETH_TXQ_PKT_START_CNT);
+        for (uint32_t i = 0; i < prev && eth_txq_reg_read(q, ETH_TXQ_PKT_START_CNT) == start; ++i) {
+        }
+    }
+    eth_txq_reg_write(q, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT, target);
+    return prev;
+}
+
+__attribute__((noinline, cold)) void set_keepalive() {
     if constexpr (sets_keepalive) {
-        firmware_keepalive.sender_queue = eth_txq_reg_read(sender_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT);
-        eth_txq_reg_write(sender_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT, keepalive_timeout);
+        firmware_keepalive.sender_queue = write_keepalive(sender_txq_id, keepalive_timeout);
         if constexpr (receiver_txq_id != sender_txq_id) {
-            firmware_keepalive.receiver_queue = eth_txq_reg_read(receiver_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT);
-            eth_txq_reg_write(receiver_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT, keepalive_timeout);
+            firmware_keepalive.receiver_queue = write_keepalive(receiver_txq_id, keepalive_timeout);
         }
     }
 }
 
-__attribute__((noinline)) void restore_keepalive() {
+__attribute__((noinline, cold)) void restore_keepalive() {
     if constexpr (sets_keepalive) {
-        eth_txq_reg_write(sender_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT, firmware_keepalive.sender_queue);
+        write_keepalive(sender_txq_id, firmware_keepalive.sender_queue);
         if constexpr (receiver_txq_id != sender_txq_id) {
-            eth_txq_reg_write(receiver_txq_id, ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT, firmware_keepalive.receiver_queue);
+            write_keepalive(receiver_txq_id, firmware_keepalive.receiver_queue);
         }
     }
 }
@@ -209,8 +223,6 @@ FORCE_INLINE void zero_credit_counters(size_t block_addr) {
 
 __attribute__((noinline)) void init_txqs() {
     eth_txq_reg_write(sender_txq_id, ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD, DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD);
-    set_keepalive();
-    set_link_settings();
     if constexpr (receiver_txq_id != sender_txq_id) {
         if constexpr (is_receiver_role) {
             // The receiver's queue carries completion credits; its counters start at 0. The block holds a count per
