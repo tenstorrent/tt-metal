@@ -1787,6 +1787,15 @@ constexpr bool is_quant_byte_binop(const BinaryOp op)
            op == BinaryOp::DEQUANT_INT8;
 }
 
+#ifdef ARCH_BLACKHOLE
+constexpr bool is_bw_bf16_binop(const BinaryOp op)
+{
+#define SFPU_BW_BF16_MATCH(ENUM, NAME) op == BinaryOp::ENUM ||
+    return SFPU_BW_BF16_OPS(SFPU_BW_BF16_MATCH) false;
+#undef SFPU_BW_BF16_MATCH
+}
+#endif
+
 /**
  * Calls only the init portion of a binary SFPU operation.
  * Must be paired with a subsequent call_binary_sfpu_operation() for the calculate step.
@@ -1802,15 +1811,6 @@ constexpr bool is_quant_byte_binop(const BinaryOp op)
  * is the fp32 bit pattern of the zero point: +zp for QUANT and REQUANT, -zp for
  * DEQUANT. out_zero_point is the fp32 bit pattern of requant's output zero point.
  */
-#ifdef ARCH_BLACKHOLE
-constexpr bool is_bw_bf16_binop(BinaryOp op)
-{
-#define SFPU_BW_BF16_MATCH(ENUM, NAME) op == BinaryOp::ENUM ||
-    return SFPU_BW_BF16_OPS(SFPU_BW_BF16_MATCH) false;
-#undef SFPU_BW_BF16_MATCH
-}
-#endif
-
 template <bool APPROXIMATION_MODE, bool DST_ACCUM_MODE, BinaryOp BINOP, int ITERATIONS = 32, std::uint32_t MATH_FORMAT = 0, bool SIGN_MAGNITUDE_FORMAT = false>
 void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point = 0, [[maybe_unused]] std::uint32_t out_zero_point = 0)
 {
