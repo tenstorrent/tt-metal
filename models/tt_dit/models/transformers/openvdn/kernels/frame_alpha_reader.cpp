@@ -23,7 +23,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
-#include "api/debug/kernel_profiler.hpp"
+#include "vdn_zones.h"
 
 namespace {
 constexpr uint32_t cb_mean = 0;
@@ -92,7 +92,7 @@ void kernel_main() {
         const auto down = TensorAccessor(down_args, down_addr);
         const uint32_t f32_bytes = mean_buf.get_entry_size();
         const uint32_t bf16_bytes = down_buf.get_entry_size();
-        DeviceZoneScopedN("ALPHA-R-READ");
+        VDN_ZONE("ALPHA-R-READ");
         // The mean tiles' padding rows (past the last mean row) are not zeroed: a matmul output row depends only on
         // its own input row, so they only reach la's padding rows, and the gather's selectors are zero there (a zero
         // operand gives a zero product in the matrix unit whatever the other). Row tile by row tile, so the compute
@@ -157,13 +157,13 @@ void kernel_main() {
 
     auto* sem_a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     {
-        DeviceZoneScopedN("ALPHA-R-SEM-A");
+        VDN_ZONE("ALPHA-R-SEM-A");
         noc_semaphore_wait(sem_a, senders);
     }
     noc_semaphore_set(sem_a, 0);
     in_a.push_back(senders);
     auto* sem_b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
-    DeviceZoneScopedN("ALPHA-R-SEM-B");
+    VDN_ZONE("ALPHA-R-SEM-B");
     noc_semaphore_wait(sem_b, COLUMNS);
     noc_semaphore_set(sem_b, 0);
     in_b.push_back(COLUMNS);

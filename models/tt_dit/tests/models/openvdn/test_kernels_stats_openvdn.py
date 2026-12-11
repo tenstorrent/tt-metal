@@ -31,10 +31,12 @@ from models.tt_dit.utils import tensor
 FP32_PCC, FP32_RMSE = 0.99999, 0.005
 HEAD_DIM = 128
 
-# OPENVDN_STATS_PROFILE=<prefix>: run under the streaming profiler, ops and zone CSVs at <prefix>_ops.csv and
-# <prefix>_zones.csv (set here, before the device opens, so the job's build does not see it).
+# OPENVDN_STATS_PROFILE=<prefix>: run under the streaming profiler with the kernels' zones compiled in, ops and zone
+# CSVs at <prefix>_ops.csv and <prefix>_zones.csv (set here, before the device opens, so the job's build does not see
+# it).
 if os.environ.get("OPENVDN_STATS_PROFILE"):
     _prefix = os.environ["OPENVDN_STATS_PROFILE"]
+    os.environ["OPENVDN_KERNEL_ZONES"] = "1"
     os.environ["TT_METAL_STREAMING_PROFILER"] = "1"
     os.environ["TT_METAL_STREAMING_PROFILER_OPS_CSV"] = f"{_prefix}_ops.csv"
     os.environ["TT_METAL_STREAMING_PROFILER_ZONE_CSV"] = f"{_prefix}_zones.csv"
@@ -120,22 +122,16 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
         logger.info(f"frame_stats reference_fp32_{name}[{tag}]: PCC {pcc:.8f}, RMSE/std {rmse:.2e}")
 
     # Time per launch, back to back (device-bound when the queue stays full), kernel vs composite.
-    a2, b2 = kernels.frame_statistics(k_tt, v_tt, beta_tt, row_mop=True)
-    assert bool((ttnn.to_torch(a2).double() == a_out).all()) and bool((ttnn.to_torch(b2).double() == b_out).all()), (
-        "row MOP differs"
-    )
     # All cores, units split over cores with the cross-core reduction.
     a_s, b_s = kernels.frame_statistics(k_tt, v_tt, beta_tt, spread=True)
     _check(f"frame_stats_kernel_spread_A[{tag}]", ttnn.to_torch(a_s).double(), a_ref, shape=tag)
     _check(f"frame_stats_kernel_spread_B[{tag}]", ttnn.to_torch(b_s).double(), b_ref, shape=tag)
 
-    # Timed in this order (the profiler's op list follows it). Measured on device (job 271737): reader on NoC 1
-    # instead of 0: 231 vs 138 us; 4 row tiles per read barrier instead of 1: 152 vs 138 us.
+    # Timed in this order (the profiler's op list follows it).
     for name, fn in (
         ("kernel", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt)),
         ("composite", lambda: ops.frame_statistics(k_tt, v_tt, beta_tt, config=config)),
         ("kernel_spread", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt, spread=True)),
-        ("kernel_chunk8", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt, chunk=8)),
     ):
         reps = 20
         ttnn.synchronize_device(mesh_device)
@@ -147,24 +143,13 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
         logger.info(f"frame_stats {name} [{tag}]: {ms:.3f} ms per launch ({reps} back to back)")
 
 
-def _env_variants() -> list[tuple[str, dict[str, str]]]:
-    """`OPENVDN_STATS_VARIANTS="name:K=V+K2=V2 name2:"`: env settings to run the timed kernel under (default: one run,
-    "default", with the environment as it is)."""
-    spec = os.environ.get("OPENVDN_STATS_VARIANTS", "default:")
-    out = []
-    for item in spec.split():
-        name, _, assigns = item.partition(":")
-        out.append((name, dict(a.split("=", 1) for a in assigns.split("+") if a)))
-    return out
-
-
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 def test_frame_stats_l1_kernel(mesh_device):
     """`frame_statistics` on features left in the conv cores' L1 (`conv_kv_features(..., l1=True)`), the block's
     path, at the production per-device shape (35 frames of 24 x 42 tokens in 1024-row slots, 2 heads): fp32 bars vs
     float64 statistics of the same bf16 features (`V beta` rounded to bf16, as the reference), and the device time per
-    call from a traced loop, for each `OPENVDN_STATS_VARIANTS` setting."""
+    call from a traced loop, with A and B to DRAM and left in L1 (`l1_out`)."""
     gen = torch.Generator().manual_seed(31)
     frames, (gh, gw), slot, heads = 35, (24, 42), 1024, 2
     channels, s = heads * HEAD_DIM, gh * gw
@@ -189,64 +174,39 @@ def test_frame_stats_l1_kernel(mesh_device):
     a_ref, b_ref = _expected(k_t, v_t, bt)
     features = kernels.conv_kv_features(*args, **place, l1=True)
 
-    # A and B left in L1 (l1_out) feed the delta solve exactly as the DRAM ones do.
     a, b = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+    for part, got, exp in (("A", a, a_ref), ("B", b, b_ref)):
+        _check(f"frame_stats_l1 {part}", ttnn.to_torch(got).double(), exp)
+
+    # A and B left in L1 (l1_out) feed the delta solve exactly as the DRAM ones do.
     stats = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True)
     _, j_dram = kernels.delta_solve(a, b, None, max_eig=1009.0)
     _, j_l1 = kernels.delta_solve(stats, None, None, max_eig=1009.0)
-    if not stats.kept:
-        ttnn.deallocate(stats.buffer)
+    ttnn.deallocate(stats.buffer)
     assert bool((ttnn.to_torch(j_dram) == ttnn.to_torch(j_l1)).all()), "solve from L1 statistics differs"
 
     def run_stats(l1_out):
         if l1_out:
-            stats = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True)
-            if not stats.kept:
-                ttnn.deallocate(stats.buffer)
+            ttnn.deallocate(kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True).buffer)
         else:
             kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
 
-    for l1_out, keep in ((False, "0"), (True, "0"), (True, "1")):  # eager: host time per call
-        os.environ["OPENVDN_STATS_L1_KEEP"] = keep
-        run_stats(l1_out)
+    for l1_out in (False, True):
+        run_stats(l1_out)  # compile (no new binaries during capture)
         ttnn.synchronize_device(mesh_device)
-        t0 = time.perf_counter()
-        for _ in range(10):
+        per_trace, replays = 10, 5
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        for _ in range(per_trace):
             run_stats(l1_out)
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        t0 = time.perf_counter()
+        for _ in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh_device)
-        logger.info(f"frame_stats_l1 eager l1_out={l1_out} keep={keep}: {(time.perf_counter() - t0) * 1e2:.4f} ms per call")
-    del os.environ["OPENVDN_STATS_L1_KEEP"]
-
-    for name, env in _env_variants():
-        l1_out = env.get("OPENVDN_STATS_TEST_L1_OUT") == "1"
-        saved = {k: os.environ.get(k) for k in env}
-        os.environ.update(env)
-        try:
-            a, b = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
-            for part, got, exp in (("A", a, a_ref), ("B", b, b_ref)):
-                if "OPENVDN_STATS_SKIP" not in env:  # the timing probes compute wrong results
-                    _check(f"frame_stats_l1[{name}] {part}", ttnn.to_torch(got).double(), exp)
-            run_stats(l1_out)  # compile (no new binaries during capture)
-            ttnn.synchronize_device(mesh_device)
-            per_trace, replays = 10, 5
-            trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-            for _ in range(per_trace):
-                run_stats(l1_out)
-            ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-            t0 = time.perf_counter()
-            for _ in range(replays):
-                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh_device)
-            ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
-            ttnn.release_trace(mesh_device, trace_id)
-            logger.info(f"frame_stats_l1[{name}] {env}: {ms:.4f} ms per call (traced)")
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
+        ttnn.release_trace(mesh_device, trace_id)
+        logger.info(f"frame_stats_l1 l1_out={l1_out}: {ms:.4f} ms per call (traced)")
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
@@ -442,10 +402,9 @@ def test_delta_solve_split_transition(mesh_device):
     logger.info(f"delta_solve split transition: max |hi + lo - t| / max |t| = {err:.2e}")
     assert err < 2.0**-14
 
-    # The default (split in DST, converged stop) vs the split in DST with the full count vs the split through L1: all
-    # vs the reference's factors.
+    # The default (converged stop) and the full count, both vs the reference's factors.
     t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
-    modes = (("DST split + stop", {}), ("DST split", {"stop": False}), ("L1 split", {"dst_split": False}))
+    modes = (("converged stop", {}), ("full count", {"stop": False}))
     for name, kw in modes:
         t_m, j_m = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, **kw)
         for part, out, exp in (("transition", t_m, t_ref), ("injection", j_m, j_ref)):
@@ -464,8 +423,8 @@ def test_delta_solve_split_transition(mesh_device):
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 def test_delta_solve_timing(mesh_device):
     """The delta solve as the block runs it (35 frames x 2 heads, correlated statistics, alpha, split transition):
-    device time per call from a traced loop for each `OPENVDN_SOLVE_VARIANTS` setting (`name:K=V+K2=V2 ..`), and
-    each lossless variant's outputs against the default's (bit for bit, or the max difference logged)."""
+    device time per call from a traced loop, with the converged stop and with the full count, and their outputs'
+    difference."""
     gen = torch.Generator().manual_seed(9)
     key, value, beta = _inputs(35, 2, 1008, "correlated", gen)
     a_ref, b_ref = ref.frame_statistics(key, value, beta)
@@ -482,44 +441,30 @@ def test_delta_solve_timing(mesh_device):
 
     (hi0, lo0), j0 = run()
     base = [ttnn.to_torch(x).double() for x in (hi0, lo0, j0)]
-    spec = os.environ.get("OPENVDN_SOLVE_VARIANTS", "default:")
-    for item in spec.split():
-        name, _, assigns = item.partition(":")
-        env = dict(x.split("=", 1) for x in assigns.split("+") if x)
-        saved = {k: os.environ.get(k) for k in env}
-        os.environ.update(env)
-        try:
-            (hi, lo), j = run()
-            if "OPENVDN_SOLVE_SKIP" not in env:
-                got = [ttnn.to_torch(x).double() for x in (hi, lo, j)]
-                diff = max((g - b0).abs().max().item() for g, b0 in zip(got, base))
-                t = got[0] + got[1]
-                pcc, rmse = _metrics(t, t_ref.double())
-                pcc_j, rmse_j = _metrics(got[2], j_ref.double())
-                logger.info(
-                    f"delta_solve[{name}] max |diff| vs default {diff:.3e}; transition RMSE/std {rmse:.3e}, "
-                    f"injection RMSE/std {rmse_j:.3e}"
-                )
-            ttnn.synchronize_device(mesh_device)
-            per_trace, replays = 4, 5
-            trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-            for _ in range(per_trace):
-                run()
-            ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-            t0 = time.perf_counter()
-            for _ in range(replays):
-                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh_device)
-            ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
-            ttnn.release_trace(mesh_device, trace_id)
-            logger.info(f"delta_solve[{name}] {env}: {ms:.4f} ms per call (traced)")
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+    for name, kw in (("converged stop", {}), ("full count", {"stop": False})):
+        (hi, lo), j = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, split_transition=True, **kw)
+        got = [ttnn.to_torch(x).double() for x in (hi, lo, j)]
+        diff = max((g - b0).abs().max().item() for g, b0 in zip(got, base))
+        _, rmse = _metrics(got[0] + got[1], t_ref.double())
+        _, rmse_j = _metrics(got[2], j_ref.double())
+        logger.info(
+            f"delta_solve[{name}] max |diff| vs default {diff:.3e}; transition RMSE/std {rmse:.3e}, "
+            f"injection RMSE/std {rmse_j:.3e}"
+        )
+        ttnn.synchronize_device(mesh_device)
+        per_trace, replays = 4, 5
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        for _ in range(per_trace):
+            kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, split_transition=True, **kw)
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        t0 = time.perf_counter()
+        for _ in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
+        ttnn.release_trace(mesh_device, trace_id)
+        logger.info(f"delta_solve[{name}]: {ms:.4f} ms per call (traced)")
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
