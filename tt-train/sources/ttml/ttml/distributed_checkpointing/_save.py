@@ -318,13 +318,10 @@ def save(
     replicas that drifted apart, say through a gradient that was not all-reduced, load back as that one copy on every
     device. ``ttml.Sharding.from_tensor(t).gather(t, verify_replicas=True)`` checks a tensor when in doubt.
 
-    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules) over the ranks
-    of the current context, or over the ranks listed in ``ranks`` (ranks of the current context, sorted; every listed
-    rank passes the same list and the others do not call it), as when a world also holds ranks that do not train: each
-    rank writes the shards of the coordinates it holds into its own files in a shared directory, and the group's first
-    rank merges the ranks' parts into one index. A listed rank must hold its whole mesh with the other listed ranks;
-    one whose mesh an unlisted rank shares is refused before anything is touched. The ranks' scheduler states must be
-    equal, and so must their optimizers' scalars (steps, learning rates; every rank passes an optimizer or none), since
+    Under ``tt-run`` with several ranks the call is collective over the ranks of the current context, or over the
+    ranks listed in ``ranks`` (the package docstring has the rules): each rank writes the shards of the coordinates it
+    holds into its own files in a shared directory, and the group's first rank merges the ranks' parts into one index.
+    The ranks' scheduler states must be equal, and so must their optimizers' scalars (steps, learning rates; every rank passes an optimizer or none), since
     the checkpoint stores one copy; their generators are stored per rank, and their dataloader states once when equal
     and per rank otherwise (a data-parallel loader that keeps a seed or a shard of its own), keyed by the rank's
     position in the group. The user header stored is the first rank's. The result on each rank lists that rank's files
