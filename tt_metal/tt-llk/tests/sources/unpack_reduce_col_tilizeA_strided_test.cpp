@@ -15,15 +15,6 @@
 
 using namespace ckernel;
 
-inline std::uint32_t dvalids_per_tile([[maybe_unused]] const std::uint32_t num_faces)
-{
-#ifdef ARCH_BLACKHOLE
-    return 1;
-#else
-    return num_faces;
-#endif
-}
-
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
@@ -83,8 +74,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // One SrcA and one SrcB dvalid per tile on Blackhole, per face on Wormhole.
-            _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(LOOP_FACTOR * TILE_CNT * dvalids_per_tile(num_faces));
+            // Both architectures set one SrcA and one SrcB dvalid per face.
+            _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(LOOP_FACTOR * TILE_CNT * num_faces);
         }
         else
         {
@@ -122,7 +113,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const int num_faces_c_dim_A         = params.num_faces_c_dim_A;
 #endif
     TEST_TENSOR_SHAPE(tensor_shape, TEST_FACE_R_DIM, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
-    [[maybe_unused]] const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
 
     {
         START_PERF_MEASURE("INIT")
@@ -138,7 +129,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(LOOP_FACTOR * TILE_CNT * dvalids_per_tile(num_faces));
+            _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(LOOP_FACTOR * TILE_CNT * num_faces);
         }
         else
         {

@@ -273,9 +273,6 @@ inline void llk_unpack_tilizeA_B(
  * Unpack and tilize a block of srcA column tiles against srcB by repeatedly calling
  * llk_unpack_tilizeA_B.
  *
- * On Blackhole this sets one dvalid per tile, so pair it only with reduce consumers and not with a consumer
- * that waits for every face, such as eltwise binary.
- *
  * @tparam neginf_srcA      Initialize srcA padding with negative infinity (for reduce-max).
  * @tparam reload_srcB      Whether srcB is reloaded each iteration.
  * @tparam zero_srcA        Zero out srcA.
