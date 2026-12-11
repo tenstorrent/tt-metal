@@ -646,7 +646,6 @@ static std::string group_string_tag(std::string_view string_tag, MPI_Group group
 #endif
 
 ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const {
-    check_sub_context_ranks(ranks, *size(), *rank());
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
@@ -661,6 +660,9 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
         call = "MPI_Comm_create_from_group";
         const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
         rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
+#else
+        MPI_Group_free(&sub_grp);
+        TT_THROW("MPI_Comm_create_from_group is not in this MPI library");
 #endif
     }
     MPI_Group_free(&sub_grp);
@@ -673,23 +675,38 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
     return std::make_shared<MPIContext>(sub_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const { return make_sub_context(ranks, std::nullopt); }
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+    check_sub_context_ranks(ranks, *size(), *rank());
+    return make_sub_context(ranks, std::nullopt);
+}
 
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
     check_sub_context_tag(tag);
+    check_sub_context_ranks(ranks, *size(), *rank());
     if (ranks.size() == 1) {
         // This rank alone: no message to collide with, and MPI_Comm_create_group needs no launcher, where a process
         // started without one cannot make even this context with a tag.
         return make_sub_context(ranks, std::nullopt);
     }
+    // The same on every rank of the job, so every listed rank refuses alike, before any message.
+    TT_FATAL(
+        supports_tagged_sub_context(),
+        "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5) and a job launched by "
+        "mpirun, prterun or tt-run; use create_sub_context(ranks)");
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
     // The caller's tag, '#' and 16 hex digits, and the NUL.
     static_assert(kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
+#endif
     return make_sub_context(ranks, tag);
+}
+
+bool MPIContext::supports_tagged_sub_context() const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    // Open MPI constructs the group through the launcher's runtime, which only PRRTE (mpirun, prterun, tt-run) provides
+    // and marks with PRTE_LAUNCHED: under srun --mpi=pmix, one member is refused and the others wait forever.
+    return std::getenv("PRTE_LAUNCHED") != nullptr;
 #else
-    TT_THROW(
-        "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5), which this MPI library "
-        "lacks; use create_sub_context(ranks)");
+    return false;
 #endif
 }
 

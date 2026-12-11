@@ -115,6 +115,7 @@ TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     std::array<int, 2> repeated = {0, 0};
     EXPECT_THROW((void)single_host_context.create_sub_context(repeated), std::invalid_argument);
     EXPECT_THROW((void)single_host_context.create_sub_context(ttsl::Span<int>{}), std::invalid_argument);
+    EXPECT_TRUE(single_host_context.supports_tagged_sub_context());
     const ContextPtr tagged = single_host_context.create_sub_context(self, "tt-metal.test.tag");
     ASSERT_NE(tagged, nullptr);
     EXPECT_EQ(*tagged->size(), 1);

@@ -264,6 +264,9 @@ public:
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const = 0;
     // The longest string tag create_sub_context takes, on every context.
     static constexpr std::size_t kMaxSubContextTagLength = 255;
+    // Whether create_sub_context(ranks, tag) can make a context of several ranks here: under MPI, it needs
+    // MPI_Comm_create_from_group and a job launched by mpirun, prterun or tt-run.
+    [[nodiscard]] virtual bool supports_tagged_sub_context() const = 0;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------

@@ -66,6 +66,7 @@ public:
     [[nodiscard]] ContextPtr split(Color color, Key key) const override;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const override;
+    [[nodiscard]] bool supports_tagged_sub_context() const override;
     void revoke_and_shrink() override;
 
     /* ------------- message snooping ------------- */

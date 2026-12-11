@@ -415,8 +415,8 @@ TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
 // the job world 4; on one rank, only the list checks run.
 TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
     const auto& world = multihost::DistributedContext::get_current_world();
-    if (*world->size() < 2) {
-        GTEST_SKIP() << "needs two ranks or more";
+    if (*world->size() < 2 || !world->supports_tagged_sub_context()) {
+        GTEST_SKIP() << "needs two ranks or more, and tagged sub-contexts";
     }
     // Rank 1 sends rank 0 a tag-0 message that rank 0 receives only after both make the sub-context. Made with
     // create_sub_context(ranks), the creation can take that message and leave one of its own in its place.
@@ -454,8 +454,8 @@ TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
 TEST(MpiSubContext, CreateSubContextWithTagOfSomeRanksOnly) {
     // Only the listed ranks call it: in the job world, ranks 1 and 2 make a context while the others take no part.
     auto job_world = multihost::DistributedContext::get_world_context();
-    if (*job_world->size() < 3) {
-        GTEST_SKIP() << "needs three ranks or more";
+    if (*job_world->size() < 3 || !job_world->supports_tagged_sub_context()) {
+        GTEST_SKIP() << "needs three ranks or more, and tagged sub-contexts";
     }
     const int me = *job_world->rank();
     std::array<int, 2> members = {1, 2};
@@ -473,8 +473,8 @@ TEST(MpiSubContext, CreateSubContextWithOneTagForGroupsThatShareTheirFirstRank) 
     // names a group after its tag, first member and size alone, so without the members in the tag these two would meet
     // under one name and hang.
     auto job_world = multihost::DistributedContext::get_world_context();
-    if (*job_world->size() < 3) {
-        GTEST_SKIP() << "needs three ranks or more";
+    if (*job_world->size() < 3 || !job_world->supports_tagged_sub_context()) {
+        GTEST_SKIP() << "needs three ranks or more, and tagged sub-contexts";
     }
     const int me = *job_world->rank();
     for (const int other : {1, 2}) {
@@ -503,6 +503,9 @@ TEST(MpiSubContext, CreateSubContextWithTagOfThisRankAlone) {
 TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     const auto& world = multihost::DistributedContext::get_current_world();
     const int size = *world->size();
+    if (size > 1 && !world->supports_tagged_sub_context()) {
+        GTEST_SKIP() << "needs tagged sub-contexts";
+    }
     std::vector<int> reversed(size);
     for (int i = 0; i < size; ++i) {
         reversed[i] = size - 1 - i;
@@ -511,6 +514,16 @@ TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     EXPECT_EQ(*sub->size(), size);
     EXPECT_EQ(*sub->rank(), size - 1 - *world->rank());
     world->barrier();
+}
+
+TEST(MpiSubContext, CreateSubContextWithTagIsSupportedUnderMpirun) {
+    // The tagged tests skip where tagged sub-contexts are not supported; under mpirun (and tt-run, which launches with
+    // it), they must be, or those tests would skip unseen.
+    const auto& world = multihost::DistributedContext::get_current_world();
+    if (std::getenv("OMPI_COMM_WORLD_SIZE") == nullptr) {
+        GTEST_SKIP() << "not launched by mpirun";
+    }
+    EXPECT_TRUE(world->supports_tagged_sub_context());
 }
 
 TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
