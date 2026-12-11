@@ -254,6 +254,7 @@ struct SaturnMockFabricSetup {
     uint32_t num_modules = 0;                 // fabric nodes; 0 = as many as the grid fits for the axis
     bool common_queue = false;                // router common (spill) queue enabled
     uint32_t delay_max_steps = 0;             // mock DMA seeded random per-queue delays; 0 = off
+    std::string api = "a2a";                  // API surface the workers call: "a2a" (a2a/api.h) or "fabric" (Fabric)
 };
 
 struct TestFabricSetup {

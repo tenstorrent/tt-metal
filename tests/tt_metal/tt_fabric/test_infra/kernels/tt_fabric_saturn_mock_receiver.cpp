@@ -21,9 +21,9 @@
 // checked, the receiver overwrites the bytes its slot is polled on with the inverse of what the slot's next packet will
 // put there (so a later poll cannot pass on the old lap's data), then counts a credit. Every credit_batch credits, and
 // for the remainder once the config is done, it returns them to the sender's counter by fabric atomic inc, through the
-// Saturn router like any other request, without waiting for any fabric completion first. The increment goes through
-// the header-less a2a API (fabric_unicast_noc_unicast_atomic_inc), which publishes through
-// SaturnWorkerSender::publish().
+// Saturn router like any other request, without waiting for any fabric completion first. Compile arg use_a2a picks
+// the API the increment goes through: the header-less a2a API (fabric_unicast_noc_unicast_atomic_inc) or the
+// Fabric worker API (fabric_pull.hpp). Both publish through SaturnWorkerSender::publish().
 //
 // Runtime args: table_l1, result_l1 (result words, then the abort word at result_l1 + kAbortOffset).
 
@@ -32,13 +32,16 @@
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/a2a/api.h"
+#include "tt_metal/fabric/hw/inc/fabric_pull.hpp"
 #include "tt_fabric_saturn_mock_common.hpp"
 
 using namespace tt::tt_fabric::fabric_tests;
 using namespace tt::tt_fabric::fabric_tests::saturn_mock;
 
 constexpr uint32_t kMaxConfigs = get_arg(args::max_configs);
+constexpr bool kUseA2a = get_arg(args::use_a2a) != 0;
 constexpr uint32_t kNoWord = 0xFFFFFFFFu;
+constexpr auto kTopology = tt::tt_fabric::Topology::AllToAll;
 
 namespace {
 
@@ -94,6 +97,12 @@ void kernel_main() {
     volatile uint32_t* abort = uncached(result_l1 + kAbortOffset);
     const uint32_t num_configs = table[kHdrNumConfigs];
     volatile uint32_t* cfgs = table + kHdrWords;
+
+    using RequestSet =
+        tt::tt_fabric::FabricPullRequestSet<FabricPacketHeader<kTopology>, tt::tt_fabric::fabric_max_routes<kTopology>>;
+    Scratchpad<volatile RequestSet> requests(scratch::fabric_requests);
+    auto* request = &*requests.local_mem();
+    Fabric fabric;
 
     uint32_t done[kMaxConfigs];
     uint32_t seed[kMaxConfigs];
@@ -205,10 +214,21 @@ void kernel_main() {
                 if (unreturned[c] >= cfg[kCfgCreditBatch] || done[c] == cfg[kCfgNumPackets]) {
                     const uint64_t credit_addr =
                         get_noc_addr(cfg[kCfgCreditNocX], cfg[kCfgCreditNocY], cfg[kCfgCreditAddr]);
-                    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_atomic_inc(
-                        static_cast<uint8_t>(cfg[kCfgCreditNode]),
-                        /*dst_mesh_id=*/0,
-                        tt::tt_fabric::NocUnicastAtomicIncCommandHeader(credit_addr, unreturned[c], /*flush=*/true));
+                    if constexpr (kUseA2a) {
+                        tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_atomic_inc(
+                            static_cast<uint8_t>(cfg[kCfgCreditNode]),
+                            /*dst_mesh_id=*/0,
+                            tt::tt_fabric::NocUnicastAtomicIncCommandHeader(
+                                credit_addr, unreturned[c], /*flush=*/true));
+                    } else {
+                        FabricMcastRouteArgs<kTopology> route{};
+                        route.routes[0].peer_mask = 1u << cfg[kCfgCreditNode];
+                        route.routes[0].self_node = static_cast<uint8_t>(cfg[kCfgRecvNode]);
+                        route.num_routes = 1;
+                        route.include_self = false;
+                        fabric.set_atomic_inc_multicast_state<kTopology>(request, route);
+                        fabric.atomic_inc_multicast_with_state(request, credit_addr, unreturned[c], /*flush=*/true);
+                    }
                     unreturned[c] = 0;
                 }
             }
