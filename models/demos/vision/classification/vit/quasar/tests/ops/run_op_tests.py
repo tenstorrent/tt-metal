@@ -83,6 +83,7 @@ class _Results:
         )
         if changes.stdout.strip():
             self.commit += " + uncommitted changes in quasar/"
+        self.simulator = _simulator()
 
     def _saved(self):
         if not os.path.exists(self.state):
@@ -144,6 +145,28 @@ class _Results:
         if report:
             with open(os.path.join(HERE, f"STATUS_{self.platform}.md"), "w") as stream:
                 stream.write(_report(self))
+
+
+def _simulator():
+    """The simulator's commit and when its library was built. The library is built by hand: a pull without a
+    build moves the checkout past what the library runs, which the build time shows."""
+    library = os.environ.get("TT_METAL_SIMULATOR")
+    if not library or not os.path.exists(library):
+        return None
+    name = os.path.basename(library)
+    built_at = os.path.getmtime(library)
+    built = f"{name} built {datetime.datetime.fromtimestamp(built_at, datetime.timezone.utc):%Y-%m-%d %H:%M} UTC"
+    where = os.path.dirname(os.path.realpath(library))
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=where)
+    if head.returncode:
+        return f"ttsim {built}"
+    # When the checkout last moved to its HEAD: the commit's own date says when it was written upstream.
+    moved = subprocess.run(
+        ["git", "reflog", "-1", "--date=unix", "--format=%gd"], capture_output=True, text=True, cwd=where
+    )
+    moved_at = re.search(r"\{(\d+)\}", moved.stdout)
+    before = ", before that commit was checked out" if moved_at and built_at < int(moved_at.group(1)) else ""
+    return f"ttsim {head.stdout.strip()} ({built}{before})"
 
 
 @functools.cache
@@ -235,6 +258,7 @@ def _report(results):
     run = [
         datetime.date.today().isoformat(),
         f"commit {results.commit}",
+        *([results.simulator] if results.simulator else []),
         f"grid end {os.environ.get('TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE', 'full')}",
     ]
     if results.pytest_args:
