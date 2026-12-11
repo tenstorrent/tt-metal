@@ -203,3 +203,68 @@ def test_mxfp4_120b_tp8_with_prefetcher(ttnn_mesh_device, monkeypatch, prefetch_
 
     got = ttnn.to_torch(tt_out).reshape(M, N)
     _check_mx_output(got, expected, f"{mx_dtype}_prefetch [{M}x{K}]x[{K}x{N}]", pcc_threshold=_PCC_THRESHOLD)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="MXFP4 native cache test requires Quasar")
+@G.with_default_mesh()
+def test_mxfp4_native_nd_shard_cache_skips_relayout(ttnn_mesh_device, monkeypatch, prefetch_cleanup, tmp_path):
+    """Caching receiver-contiguous NdShardSpec MXFP4 weights in TT_CACHE_PATH skips _relayout()."""
+    _require_quasar_mx(ttnn_mesh_device)
+    if not ttnn.experimental.is_tensor_prefetcher_supported(ttnn_mesh_device):
+        pytest.skip("tensor prefetcher is not available on this device")
+    nodes = prefetch.num_prefetch_nodes(ttnn_mesh_device)
+    grid = get_compute_grid_size(ttnn_mesh_device)
+    if grid.x * grid.y < nodes:
+        pytest.skip(f"prefetch needs {nodes} compute nodes; grid is {grid.x}x{grid.y}")
+
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    M, K, N = 32, 2880, 384
+    torch.manual_seed(11)
+    pt_a = torch.randn(1, 1, M, K) * 0.5
+    pt_b = torch.randn(K, N) * 0.02
+    expected = _mx_round_trip(_mx_round_trip(pt_a, ttnn.mxfp4)[0, 0] @ _mx_round_trip(pt_b, ttnn.mxfp4), ttnn.bfloat16)
+
+    mem_cfg = prefetch.weight_memory_config_for_load(ttnn_mesh_device, (K, N), ttnn.mxfp4, grouped=False)
+    assert mem_cfg.nd_shard_spec is not None
+    cache_prefix = str(tmp_path / "tp8_gate_up_mxfp4")
+
+    # Cold cache generation directly into receiver-contiguous NdShardSpec layout.
+    cold_b = ttnn.as_tensor(
+        pt_b.to(torch.float32),
+        device=ttnn_mesh_device,
+        dtype=ttnn.mxfp4,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=mem_cfg,
+        cache_file_name=cache_prefix,
+    )
+    assert cold_b.memory_config().nd_shard_spec is not None
+    cold_b.deallocate(True)
+
+    # Warm reload from disk with host tensor=None; fail immediately if _relayout() is ever called.
+    def _forbid_relayout(*args, **kwargs):
+        raise AssertionError("prefetch._relayout() must not run when weight is cached in NdShardSpec layout")
+
+    monkeypatch.setattr(prefetch, "_relayout", _forbid_relayout)
+
+    warm_b = ttnn.as_tensor(
+        None,
+        device=ttnn_mesh_device,
+        dtype=ttnn.mxfp4,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=mem_cfg,
+        cache_file_name=cache_prefix,
+    )
+    assert warm_b.memory_config().nd_shard_spec is not None
+    prepared_b = prefetch.prepare_dense_weight(warm_b)
+    assert prepared_b is warm_b
+
+    tt_a = _to_device(ttnn_mesh_device, pt_a, ttnn.mxfp4)
+    tt_out = prefetch.experimental_matmul(
+        tt_a,
+        prepared_b,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=_lofi_compute_config(ttnn_mesh_device),
+    )
+    got = ttnn.to_torch(tt_out).reshape(M, N)
+    _check_mx_output(got, expected, "mxfp4_native_cache [32x2880]x[2880x384]", pcc_threshold=_PCC_THRESHOLD)
