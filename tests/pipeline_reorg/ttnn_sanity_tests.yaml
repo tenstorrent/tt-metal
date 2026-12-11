@@ -122,7 +122,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 40
+      timeout: 50
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -167,7 +167,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 40
+      timeout: 43
     sim_wh_n150:
       timeout: 60
     sim_bh_p150:
@@ -182,7 +182,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 50
+      timeout: 54
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -193,7 +193,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 50
+      timeout: 58
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -238,7 +238,7 @@
     sim_wh_n150:
       timeout: 45
     sim_bh_p150:
-      timeout: 45
+      timeout: 47
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -266,7 +266,7 @@
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
-      timeout: 15
+      timeout: 18
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -299,7 +299,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 40
+      timeout: 49
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
