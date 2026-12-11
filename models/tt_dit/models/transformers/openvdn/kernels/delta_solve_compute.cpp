@@ -15,7 +15,8 @@
 // and symmetrisation run on the SFPU in fp32; fp32 tiles enter DST unpacked to DST (exact). The whole matrix and its
 // split parts stay in L1 between iterations.
 //
-// Compile-time args: iterations, has_alpha, split_t. Runtime args: number of matrices for this core, alpha here.
+// Compile-time args: iterations, has_alpha, split_t, e_split, units, main cores, grid width (this core's matrices as in
+// delta_solve_reader.cpp).
 
 #include <cstdint>
 
@@ -149,9 +150,14 @@ void kernel_main() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
     constexpr bool split_t = get_compile_time_arg_val(2) != 0;  // transition out as bf16 hi / lo parts
     constexpr bool e_split = get_compile_time_arg_val(3) != 0;  // the update X E with E split too (the old way)
-    const uint32_t num_matrices = get_arg_val<uint32_t>(0);
+    constexpr uint32_t units = get_compile_time_arg_val(4);
+    constexpr uint32_t main_cores = get_compile_time_arg_val(5);
+    constexpr uint32_t grid_x = get_compile_time_arg_val(6);
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
     // A core of the second set of matrices (no alpha, see delta_solve's `extra`) computes no transition.
-    const bool has_alpha = get_compile_time_arg_val(1) != 0 && get_arg_val<uint32_t>(1) != 0;
+    const bool in_main = index < main_cores;
+    const uint32_t num_matrices = in_main ? units / main_cores + (index < units % main_cores ? 1 : 0) : 1;
+    const bool has_alpha = get_compile_time_arg_val(1) != 0 && in_main;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
