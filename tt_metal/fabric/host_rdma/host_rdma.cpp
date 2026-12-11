@@ -356,25 +356,10 @@ void HostRdmaService::log_test_service_counters() const {
             w[7]);
         return;
     }
-    if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
-        log_info(
-            tt::LogFabric,
-            "TESTPROF chip={} packets={} busy={} retire={} send={} idle={} form={} read={} slot_load={}",
-            chip_,
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            w[4],
-            w[5],
-            w[6],
-            w[7]);
-        return;
-    }
     log_info(
         tt::LogFabric,
-        "TESTSVC chip={} mode={} packets={} slot_waits={} wait_cycles={} span_cycles={} route_writes={} "
-        "starve_cycles={} window_fulls={} delay_env={}",
+        "TESTSVC chip={} mode={} packets={} slot_waits={} wait_cycles={} span_cycles={} route_computes={} "
+        "starve_cycles={} route_copies={}",
         chip_,
         w[0],
         w[1],
@@ -383,8 +368,7 @@ void HostRdmaService::log_test_service_counters() const {
         w[4],
         w[5],
         w[6],
-        w[7],
-        std::getenv("TT_FDP_TEST_SERVICE_DELAY") != nullptr ? std::getenv("TT_FDP_TEST_SERVICE_DELAY") : "0");
+        w[7]);
 }
 
 uint32_t HostRdmaService::read_word(uint32_t addr) const {
@@ -597,12 +581,6 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
         return {};
     }
     std::map<std::string, std::string> defines{{"TEST_SERVICE_MODE", std::to_string(mode)}};
-    if (const char* delay = std::getenv("TT_FDP_TEST_SERVICE_DELAY"); delay != nullptr && delay[0] != '\0') {
-        defines["TEST_SERVICE_DELAY"] = std::to_string(std::stoul(delay));
-    }
-    if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
-        defines["TEST_SERVICE_PROFILE"] = "1";
-    }
     // TT_FDP_TEST_SERVICE_PMC=<ev3>,<ev4>: the PMC window (selects as in TT_METAL_PROFILE_RISCV_PMC, hex or decimal).
     if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
         const std::string sel(pmc);
@@ -617,8 +595,8 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
     if (const char* group = std::getenv("TT_FDP_TEST_SERVICE_GROUP"); group != nullptr && group[0] != '\0') {
         defines["TEST_SERVICE_GROUP"] = std::to_string(std::stoul(group));
     }
-    if (const char* opt = std::getenv("TT_FDP_TEST_SERVICE_OPT"); opt != nullptr && opt[0] != '\0') {
-        defines["TEST_SERVICE_OPT"] = std::to_string(std::stoul(opt));
+    if (const char* each = std::getenv("TT_FDP_TEST_SERVICE_ROUTE_EACH_REQUEST"); each != nullptr && each[0] == '1') {
+        defines["TEST_SERVICE_ROUTE_EACH_REQUEST"] = "1";
     }
     if (const char* flush = std::getenv("TT_FDP_TEST_SERVICE_FLUSH"); flush != nullptr && flush[0] != '\0') {
         defines["TEST_SERVICE_FLUSH"] = std::string(1, flush[0]);

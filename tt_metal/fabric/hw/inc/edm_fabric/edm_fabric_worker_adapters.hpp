@@ -454,30 +454,6 @@ struct WorkerToFabricEdmSenderBase {
         this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc);
     }
 
-    // fabric_domains_perf exp 13 (measurement only; must never ship; ISSUES.md #9): the transaction-ID send without its
-    // per-packet extras. The ID is set only when SET_TRID (the command buffer keeps it); after the ID set, which waited
-    // for the buffer and issued nothing, the write skips its own ready poll; without it, the write waits once. The
-    // data write does not update the software write counters: the caller adds them (nonposted issued and acked) once
-    // per batch, before anything checks them. The credit write and slot advance are the usual ones.
-    template <bool SET_TRID>
-    FORCE_INLINE void send_current_slot_stateful_lean_with_trid(
-        uint32_t packet_source_l1_addr, uint32_t packet_size_bytes, uint32_t trid, uint8_t noc) {
-        const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
-        if constexpr (SET_TRID) {
-            ncrisc_noc_set_transaction_id(noc, this->data_noc_cmd_buf, trid);
-        } else {
-            while (!noc_cmd_buf_ready(noc, this->data_noc_cmd_buf));
-        }
-        ncrisc_noc_write_with_state<
-            noc_mode,
-            /*posted=*/false,
-            /*update_counter=*/false,
-            /*one_packet=*/false,
-            /*skip_cmdbuf_chk=*/true>(
-            noc, this->data_noc_cmd_buf, packet_source_l1_addr, slot_l1_addr, packet_size_bytes);
-        this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc);
-    }
-
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking_from_address_with_trid(
         uintptr_t packet_source_l1_addr,

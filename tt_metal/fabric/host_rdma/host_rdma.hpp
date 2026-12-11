@@ -47,9 +47,10 @@ namespace tt::tt_fabric::host_rdma {
 enum class ServiceCore { Tensix, Dram, TensixInCallerProgram };
 inline constexpr const char* kServiceKernelSource = "tt_metal/fabric/impl/kernels/host_rdma_service.cpp";
 // Measurement only (fabric_domains_perf exp 13; must never ship): TT_FDP_TEST_SERVICE=data|l1|replay runs the test
-// service (tests/tt_metal/tt_fabric/test_infra/kernels/host_rdma_test_service.cpp) in place of kServiceKernelSource;
-// TT_FDP_TEST_SERVICE_DELAY=<cycles> adds a busy wait per packet; TT_FDP_TEST_SERVICE_FLUSH=0|1|2 sends the write flush
-// before a completion never, when it goes to another core (the library's), always. Counters are logged as TESTSVC.
+// service (tests/tt_metal/tt_fabric/test_infra/kernels/host_rdma_test_service.cpp) in place of kServiceKernelSource.
+// Its switches: TT_FDP_TEST_SERVICE_GROUP (slots per group), _FLUSH=0|1|2 (write flush before a completion: never, to
+// another core as the library, always), _ROUTE_EACH_REQUEST=1, _PMC=<ev3>,<ev4>, _ICOUNT=1|2. Counters are logged as
+// TESTSVC, TESTPMC, TESTICOUNT.
 const char* service_kernel_source();
 std::map<std::string, std::string> service_kernel_extra_defines();
 
