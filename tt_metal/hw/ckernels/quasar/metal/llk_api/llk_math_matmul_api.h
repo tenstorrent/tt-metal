@@ -28,6 +28,10 @@
 * Input 0 dim = [rt_dim, 1], Input 1 dim = [1, ct_dim]
 * Output is a matrix block of dimension [rt_dim, ct_dim]
 * Operand tile shapes are read from circular-buffer metadata. The 2x path requires full 32x32 tiles.
+*
+* @note Known limit, 4-row variant: an MxFp4 operand runs on the table format (Float16_b), see matmul_operand_is_2x.
+* No run has exercised a matmul on the 4-row variant (the functional simulator cannot run one), so this path is
+* unverified. The paired llk_unpack_AB_matmul_init rejects a transposed MxFp4 operand there.
 */
 template <ckernel::MathFidelity math_fidelity>
 inline void llk_math_matmul_init(

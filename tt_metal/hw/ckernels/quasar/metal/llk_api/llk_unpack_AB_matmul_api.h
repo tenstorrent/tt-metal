@@ -36,6 +36,10 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
 * the DFB ids are used only to fetch buffer info, never as BFD ids. Mind the role flip: operandA feeds
 * UNPACR1 -> SrcB (Unp1) and operandB feeds UNPACR0 -> SrcA (Unp0).
 * Operand tile shapes are read from circular-buffer metadata.
+*
+* @note Known limit, 4-row variant: an MxFp4 operand is unpacked to the table format (Float16_b), see
+* matmul_operand_is_2x. No run has exercised a matmul on the 4-row variant (the functional simulator cannot run
+* one), so this path is unverified. A transposed MxFp4 operand (TRANSPOSE_EN) is rejected by LLK_ASSERT there.
 */
 template <bool TRANSPOSE_EN>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
@@ -58,6 +62,11 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     // are currently unsupported with transpose.
     LLK_ASSERT(
         !TRANSPOSE_EN || !matmul_operand_is_2x(operandB_id), "matmul SrcA transpose is not supported for 2x-format inputs");
+    // The 4-row variant unpacks MxFp4 to the table format instead, and no run has exercised that with transpose.
+    LLK_ASSERT(
+        !TRANSPOSE_EN || ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT ||
+            static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
+        "matmul SrcA transpose of an MxFp4 input is unverified on the 4-row variant");
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandA_id);
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
