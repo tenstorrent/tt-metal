@@ -5,8 +5,9 @@
 """The reference output cache.
 
 A reference runs only when `--rerun_reference` asks for it; otherwise its output comes from here.
-Entries live in `$TT_DIT_PERF_CACHE` (default `~/.cache/tt_dit_perf`) under
-`references/<model_name>/<key>/`. The key hashes the reference spec without its bounds and notes, plus
+Entries live in the golden cache directory, `$TT_DIT_TEST_GOLDEN_CACHE_DIR` (for the harness it
+defaults to `~/.cache/tt_dit/golden`; see `models.tt_dit.utils.golden`), under
+`perf_references/<model_name>/<key>/`. The key hashes the reference spec without its bounds and notes, plus
 the torch version for a torch reference, so anything that changes the output gives a new key. The
 commit is not in the key: `meta.json` records it, and `result.json` repeats it so a stale reference is
 visible.
@@ -20,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -41,7 +41,10 @@ class ReferenceNotCached(LookupError):
 
 
 def cache_root() -> Path:
-    return Path(os.environ.get("TT_DIT_PERF_CACHE", "~/.cache/tt_dit_perf")).expanduser()
+    """The golden cache directory: the tests and the harness share one variable."""
+    from models.tt_dit.utils.golden import DEFAULT_HARNESS_GOLDEN_DIR, golden_dir
+
+    return golden_dir(DEFAULT_HARNESS_GOLDEN_DIR)
 
 
 def cache_key(spec: ReferenceFreeModelPerfSpec) -> str:
@@ -54,7 +57,7 @@ def cache_key(spec: ReferenceFreeModelPerfSpec) -> str:
 
 
 def entry_dir(spec: ReferenceFreeModelPerfSpec) -> Path:
-    return cache_root() / "references" / spec.model_name / cache_key(spec)
+    return cache_root() / "perf_references" / spec.model_name / cache_key(spec)
 
 
 def write_video(clip: np.ndarray, path: Path, fps: int) -> None:

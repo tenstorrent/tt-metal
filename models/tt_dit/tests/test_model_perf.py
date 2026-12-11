@@ -15,7 +15,7 @@ closes it before the metrics, as the command line does; the `mesh_device` fixtur
 the device VBench scorer needs the chips for a mesh of its own. On a multi-host run the scored metrics
 are left pending and the test passes on everything else; score them afterwards with
 `python -m models.tt_dit.tools.model_perf --score_run <dir>`. References are read from the cache; CI never
-reruns them, so they must be there (see TT_DIT_PERF_CACHE). result.json goes to $TT_DIT_PERF_OUT
+reruns them, so they must be there (see TT_DIT_TEST_GOLDEN_CACHE_DIR). result.json goes to $TT_DIT_PERF_OUT
 (default `runs/`).
 """
 

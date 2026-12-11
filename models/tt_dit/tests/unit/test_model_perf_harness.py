@@ -71,7 +71,7 @@ class FakeScaleRunner(runners.Runner):
 
 @pytest.fixture(autouse=True)
 def _fake_model(monkeypatch, tmp_path):
-    monkeypatch.setenv("TT_DIT_PERF_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("TT_DIT_TEST_GOLDEN_CACHE_DIR", str(tmp_path / "golden"))
     FakeScaleRunner.runs = 0
 
 

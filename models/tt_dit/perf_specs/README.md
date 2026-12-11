@@ -38,7 +38,11 @@ Exit code 0 is pass, 1 fail, 2 error.
 `proposed_reference_perf_spec.json`) next to `result.json`. Copy the proposal into the config by
 hand, in the same PR as the change that moved the numbers; the tool never edits a config.
 
-Reference outputs are cached in `$TT_DIT_PERF_CACHE` (default `~/.cache/tt_dit_perf`).
+Reference outputs are cached in the golden cache directory, `$TT_DIT_TEST_GOLDEN_CACHE_DIR`, which the
+tt-dit tests use too. The tests cache nothing when it is unset; the harness defaults it to
+`~/.cache/tt_dit/golden`. Harness references live under `perf_references/`. The Wan2.2 block's torch
+reference is a golden entry shared with `test_wan_transformer_block`, keyed by its shape and seed, not
+the mesh.
 
 The harness opens the config's mesh itself, from the CLI and from pytest alike, and closes it before
 computing metrics.
