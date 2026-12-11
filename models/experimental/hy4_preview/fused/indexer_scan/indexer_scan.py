@@ -336,15 +336,22 @@ class Scan:
         shape = tuple(keys.shape)
         # tables (with frames=(Geometry, rank)): the users' tables at the start, and the key cache is then read through
         # tables ONLY: it may have fewer slots than ``users`` x layers (a pool of frames: kv_store/frames.py Store,
-        # key_slots_for), and ``slots`` addresses nothing (the reader's argument is the layer's slot step).
+        # key_slots_for) or be frame-major (``cap == 1``, shape ``[frames * layers, 1, 256, 128]``), and ``slots``
+        # addresses nothing (the reader's argument is the layer's slot step).
         self.paged = tables is not None
         assert not self.paged or (
             frames is not None and not isinstance(frames[0], int)
         ), "tables: frames=(Geometry, rank)"
-        assert shape[1:] == (1, cfg.stripe_rows, KEY_DIM) and (self.paged or max(self.slots) < shape[0]), (
-            shape,
-            self.slots,
-        )
+        if self.paged:
+            from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+            expected_rows = frames[0].slot_stride * kv_frames.FRAME_ROWS
+            assert shape[1:] == (1, expected_rows, KEY_DIM), (shape, expected_rows)
+        else:
+            assert shape[1:] == (1, cfg.stripe_rows, KEY_DIM) and max(self.slots) < shape[0], (
+                shape,
+                self.slots,
+            )
         rows, cols = tuple(mesh_device.shape)
         self.coords = [(r, c) for r in range(rows) for c in range(cols)] if coords is None else list(coords)
         self.chip_index = chip_index or (lambda coord: coord[0] * cols + coord[1])
@@ -376,11 +383,13 @@ class Scan:
             self.geometry = geometry
             self.frame_tables = kv_device.FrameTables(mesh_device, self.cores, rows=cfg.users)
             if tables is not None:
-                assert len(tables) == cfg.users and geometry.frame_stride == 1
+                assert len(tables) == cfg.users and (geometry.frame_stride == 1 or geometry.slot_stride == 1)
                 assert (
                     shape[0] % geometry.kind.layers == 0
-                    and cfg.stripe_rows == geometry.slot_stride * kv_frames.FRAME_ROWS
-                )
+                    and shape[2] == geometry.slot_stride * kv_frames.FRAME_ROWS
+                    and cfg.stripe_rows % kv_frames.FRAME_ROWS == 0
+                    and cfg.stripe_rows <= kv_frames.TABLE_FRAMES * kv_frames.FRAME_ROWS
+                ), (shape, geometry, cfg.stripe_rows)
                 self.set_frames(tables)
             elif geometry.frame_stride == 1:
                 self.set_frames([geometry.identity_table(u) for u in range(cfg.users)])

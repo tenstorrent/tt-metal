@@ -17,8 +17,8 @@ written whenever a pass of the stack fills the lower half of a frame, and, when 
 inside the pool (``copy_pool``, about 1 ms) instead of running the pass (about 1 s). The rows of positions below
 8,192 j + 4,096 depend on the tokens below it only, so the copy is what the pass would write. A frame's lower
 half is written by a pass that starts at the frame's first position, by a decode pass that appends below its
-middle, or by such a copy: each bumps the half's version, and a record is used only at the version it was made at.
-Nothing changes for vLLM: the chunk is done.
+middle, by such a copy, or by an external KV connector load: each bumps the half's version, and a record is used
+only at the version it was made at. Nothing changes for vLLM: the chunk is done.
 """
 
 from __future__ import annotations
@@ -96,6 +96,17 @@ class HYV4EngineTopUp(HYV4EngineForCausalLM):
         for row, (frames, _, position) in steps.items():  # (the verify's rows and the drafter's behind them)
             self._appended(frames, position, position + 2 * self.max_block)
         return super()._block_pass(steps, drafts, left)
+
+    def note_kv_blocks_loaded(self, block_ids) -> None:
+        """Invalidate both the workbench (base class) and recorded lower halves after an external KV connector load."""
+        super().note_kv_blocks_loaded(block_ids)
+        if block_ids is None:
+            self._halves.clear()
+            return
+        for block in block_ids:
+            frame = int(block)
+            if 0 < frame < self.pool_frames:
+                self._low[frame] += 1
 
     def stats(self) -> dict:
         return dict(super().stats(), halves_on_record=len(self._halves))

@@ -298,7 +298,9 @@ class PrefillDecodeModel:
         pool's index-key store is 8 slots of max_positions (Stack.set_indexer's shape: 8 x max_positions / 8,192 key
         frames whatever the pool has). "auto": K slots of max_positions, K the fewest that hold the pool
         (kv_store/frames.py key_slots_for; with pool_frames="auto" the pool and K are solved together, pool_for: the
-        keys' bytes come out of the pool's room); a number: that many slots (1 .. 8; the pool at most its frames).
+        keys' bytes come out of the pool's room); "frame": frame-major index-key pool of ``pool_frames`` frames
+        (``[pool_frames * full_layers, 1, 256, 128]``, ``cap == 1``, required for direct-DRAM NIXL transfer with
+        packed per-frame descriptors); a number: that many slots (1 .. 8; the pool at most its frames).
         The decode side's programs are the same (the key tensor's shape and address aside): its rows read and
         append keys through their frame tables only (DecodeModel: a key store of fewer slots).
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
@@ -378,10 +380,10 @@ class PrefillDecodeModel:
             key_slots = os.environ.get("HY4_KEY_SLOTS", "") or "auto"
         if key_slots == "off" or not self.pooled:
             key_slots = None  # ("off": 8 slots of max_positions; in place there is no pool: the stack's caches, 8 rows)
-        self.key_slots = key_slots if key_slots in (None, "auto") else int(key_slots)
+        self.key_slots = key_slots if key_slots in (None, "auto", "frame") else int(key_slots)
         assert (
-            self.key_slots in (None, "auto") or 1 <= self.key_slots <= ROWS
-        ), f"key_slots {key_slots}: auto or 1 .. {ROWS}"
+            self.key_slots in (None, "auto", "frame") or 1 <= self.key_slots <= ROWS
+        ), f"key_slots {key_slots}: frame, auto, off, or 1 .. {ROWS}"
         self._tables_stale = False
         self.copy_s, self.copy_frames, self.table_s, self.table_writes = 0.0, 0, 0.0, 0
         self.capture_free_mb = self.capture_peak_mb = None
@@ -823,7 +825,23 @@ class PrefillDecodeModel:
         ), f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
         self.bench_frames = frames
         key_tensor = None
-        if self.key_slots is not None:  # (K slots of max_positions: read through tables only)
+        if self.key_slots == "frame":
+            if pool_frames == "auto":
+                view = RS.dram_view(mesh)
+                margin = POOL_MARGIN_MB.get(self.layers, 128)
+                room = view["largest"] * banks - (need_mb + margin << 20)
+                pool_frames = room // (lat.frame_bytes_per_chip + idx.frame_bytes_per_chip)
+                assert pool_frames >= ROWS, (
+                    f"{view['free'] * banks >> 20} MB of DRAM a chip free beside the stack and the decode range: "
+                    f"no room for a frame-major pool beside a pass's {need_mb} MB"
+                )
+            else:
+                pool_frames = int(pool_frames)
+                assert (
+                    pool_frames >= ROWS
+                ), f"key_slots='frame': pool_frames={pool_frames} must be at least {ROWS} (a frame per decode row)"
+            keys = kv_frames.Store(idx, pool_frames, 1)  # (frame-major: a frame a slot)
+        elif self.key_slots is not None:  # (K slots of max_positions: read through tables only)
             auto = pool_frames == "auto"
             pool_frames, keys = self._key_slots(lat, idx, frames, pool_frames, need_mb)
             if auto:
@@ -878,8 +896,13 @@ class PrefillDecodeModel:
             + (
                 ""
                 if self.key_slots is None
-                else f"; key_slots={self.key_slots}: the key store is {keys.slots} slots of {frames} frames "
-                f"({keys.frames} key frames; 8 slots would be {ROWS * frames * idx.frame_bytes_per_chip >> 20} MB)"
+                else (
+                    f"; key_slots=frame: frame-major key store of {keys.slots} frames "
+                    f"({keys.frames} key frames; 8 slots would be {ROWS * frames * idx.frame_bytes_per_chip >> 20} MB)"
+                    if self.key_slots == "frame"
+                    else f"; key_slots={self.key_slots}: the key store is {keys.slots} slots of {frames} frames "
+                    f"({keys.frames} key frames; 8 slots would be {ROWS * frames * idx.frame_bytes_per_chip >> 20} MB)"
+                )
                 + (
                     ""
                     if key_tensor is None
