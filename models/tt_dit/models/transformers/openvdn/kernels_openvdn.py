@@ -223,6 +223,8 @@ def frame_statistics(
     head_split: tuple[int, int] | None = None,
     chunk: int = STATS_CHUNK,
     row_mop: bool = False,
+    reader_noc0: bool = True,
+    read_batch: int = 1,
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
 
@@ -240,7 +242,8 @@ def frame_statistics(
     rt = math.ceil(rows / TILE)
     # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
     chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
-    batch = max(b for b in (1, 2, 4) if chunk % b == 0)  # the reader's row tiles per barrier
+    # The reader's row tiles per barrier: 1 measured fastest (138 us against 152 for 4 at the production shape).
+    batch = max(b for b in (1, 2, 4) if chunk % b == 0 and b <= read_batch)
     if beta_rows is None:
         assert head_split is None and head0 == 0
         assert list(beta.shape) == [frames, heads, rows, 1], f"frame_statistics: beta {beta.shape}"
@@ -278,7 +281,9 @@ def frame_statistics(
             ]
             writer_rt[core.x][core.y] = [a.buffer_address(), b.buffer_address(), first, n]
             compute_rt[core.x][core.y] = [n, rt]
-        return _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop)
+        return _frame_stats_program(
+            key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0
+        )
 
     io = [key, value, beta, a, b]
     if head_split is None:
@@ -296,7 +301,7 @@ def frame_statistics(
     return a, b
 
 
-def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop):
+def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0):
     """The frame-statistics program for the given runtime args (see `frame_statistics`)."""
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
@@ -309,9 +314,12 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
         _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
         _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
         _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
-        _cb(16, f32, 4, cores),  # out
+        _cb(16, f32, 32, cores),  # out: a whole unit, so the compute never waits on the writes
         _cb(24, f32, 26, cores),  # accumulators
     ]
+    # DRAM reads from cores spread over the grid are much faster on NoC 0 than on NoC 1 (one endpoint per channel
+    # there): 138 against 231 us for this kernel at the production shape. So the reader takes NoC 0, the writer NoC 1.
+    read_noc, write_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if reader_noc0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/frame_stats_reader.cpp",
@@ -319,7 +327,7 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
             core_ranges=cores,
             compile_time_args=_accessor_args(key, value, beta),
             runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
@@ -327,7 +335,7 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
             core_ranges=cores,
             compile_time_args=_accessor_args(a, b),
             runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
