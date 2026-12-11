@@ -707,6 +707,7 @@ from models.tt_dit.tests.models.openvdn.test_kernels_stats_openvdn import (  # n
     test_frame_alpha_kernel,
     test_frame_stats_kernel,
     test_frame_stats_kernel_rows,
+    test_frame_stats_l1_kernel,
     test_state_gather_kernel,
 )
 from models.tt_dit.tests.models.openvdn.test_kernels_conv_openvdn import (  # noqa: E402, F401

@@ -11,7 +11,7 @@
 // tile c) has P cores k_units + (h 4 + c) P + j, core j the rows from first_j, n_j = base + (j < extra), tile row s of
 // frame f at tile f n_j + s - first_j. Tile t is at the buffer address + t 2048 on its core.
 //
-// Compile-time args: the tensor accessor args of beta.
+// Compile-time args: the tensor accessor args of beta, then SKIP (timing probes: 1 reads no features, 2 no beta).
 // Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra, and
 // the conv cores' NoC coordinates (x | y << 16), in list order.
 // Runtime args: as frame_stats_reader.cpp.
@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
@@ -38,9 +39,9 @@ constexpr uint32_t cb_in[2] = {26, 27};
 constexpr uint32_t ACC_TILES = 26;
 constexpr uint32_t LAYOUT = 3;  // first layout common arg
 
-inline uint64_t core_addr(uint32_t i, uint32_t addr) {
+inline uint64_t core_addr(uint32_t i, uint32_t addr, uint8_t noc = noc_index) {
     const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 5 + i);
-    return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
+    return get_noc_addr(xy & 0xFFFF, xy >> 16, addr, noc);
 }
 }  // namespace
 
@@ -64,6 +65,20 @@ void kernel_main() {
     const uint32_t segments = get_arg_val<uint32_t>(9);
 
     constexpr auto beta_args = TensorAccessorArgs<0>();
+    if constexpr ((get_compile_time_arg_val(beta_args.next_compile_time_args_offset()) & 4) != 0) {
+        return;  // timing probe: launch only
+    }
+    // Timing probes only (wrong results): 1 reads no features, 2 no beta; the buffers are pushed as they are.
+    constexpr uint32_t SKIP = get_compile_time_arg_val(beta_args.next_compile_time_args_offset());
+    // DEPTH > 0: up to DEPTH rows' feature reads in flight (one transaction id each), the segment's beta read once at
+    // its start, instead of BATCH rows per barrier.
+    constexpr uint32_t DEPTH = get_compile_time_arg_val(beta_args.next_compile_time_args_offset() + 1);
+    // With DEPTH: ROTATE, each core takes its segment's rows from a core-dependent start (wrapping), so cores at the
+    // same point of their work read different feature cores; V_NOC1, the v tiles over the other NoC.
+    constexpr uint32_t ORDER = get_compile_time_arg_val(beta_args.next_compile_time_args_offset() + 2);
+    constexpr bool ROTATE = (ORDER & 1) != 0;
+    constexpr bool V_NOC1 = (ORDER & 2) != 0;
+    constexpr uint8_t v_noc = V_NOC1 ? 1 - noc_index : noc_index;
 
     Noc noc;
     DataflowBuffer k_buf(cb_k);
@@ -106,16 +121,116 @@ void kernel_main() {
         // The features' own frame and (device-local) head of the unit.
         const uint32_t f = u / units_per_frame;
         const uint32_t h = u % units_per_frame;
-        for (uint32_t s0 = s_first; s0 < s_end; s0 += BATCH) {
+        // Row s's feature reads into the buffers at `k_l1` / `v_l1`.
+        const auto read_row = [&](uint32_t s, uint32_t k_l1, uint32_t v_l1) {
+            noc_async_read(
+                core_addr(h * RT + s, feat_addr + f * HEAD_TILES * TILE_BYTES), k_l1, HEAD_TILES * TILE_BYTES);
+            const uint32_t big = extra * (base + 1);
+            const uint32_t jc = s < big ? s / (base + 1) : extra + (s - big) / base;
+            const uint32_t nj = base + (jc < extra ? 1 : 0);
+            const uint32_t first = jc < extra ? jc * (base + 1) : big + (jc - extra) * base;
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                const uint32_t core = k_units + (h * HEAD_TILES + c) * P + jc;
+                noc_async_read(
+                    core_addr(core, feat_addr + (f * nj + s - first) * TILE_BYTES, v_noc),
+                    v_l1 + c * tile_bytes,
+                    TILE_BYTES,
+                    v_noc);
+            }
+        };
+        // beta^T tile of row s from its two faces at `src` (row 0 of faces 0 and 1; the broadcast reads only row 0).
+        const auto build_bt = [&](uint32_t s, const volatile tt_l1_ptr uint16_t* src) {
+            auto* bt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bt_buf.get_write_ptr());
+            const uint32_t r0 = s * 32;
+            for (uint32_t r = 0; r < FACE_ROW_ELEMS; ++r) {
+                bt[r] = real_head && r0 + r < rows ? src[r * FACE_ROW_ELEMS + elem] : 0;
+                bt[FACE_ELEMS + r] = real_head && r0 + 16 + r < rows ? src[FACE_ELEMS + r * FACE_ROW_ELEMS + elem] : 0;
+            }
+        };
+        if constexpr (DEPTH > 0) {
+            constexpr uint32_t BETA_TRID = 15;
+            if (real_head && (SKIP & 2) == 0) {
+                noc_async_read_set_trid(BETA_TRID);
+                for (uint32_t s = s_first; s < s_end; ++s) {
+                    const uint32_t page = (beta_row_tile + s) * width + head / 32;
+                    for (uint32_t q = 0; q < 2; ++q) {
+                        noc.async_read(
+                            beta,
+                            scratch,
+                            FACE_BYTES,
+                            {.page_id = page, .offset_bytes = (2 * q + face) * FACE_BYTES},
+                            {.offset_bytes = (2 * (s - s_first) + q) * FACE_BYTES});
+                    }
+                }
+            }
+            // A row's slot in a buffer, `j` rows past the write pointer (the buffers wrap at row boundaries).
+            const auto slot = [](uint32_t cb, uint32_t write_ptr, uint32_t bytes) {
+                const auto& itf = get_local_cb_interface(cb);
+                uint32_t raw = itf.fifo_wr_ptr + bytes;
+                if (raw >= itf.fifo_limit) {
+                    raw -= itf.fifo_size;
+                }
+                return raw + (write_ptr - itf.fifo_wr_ptr);
+            };
+            const uint32_t row_bytes = HEAD_TILES * tile_bytes;
+            bool beta_ready = !(real_head && (SKIP & 2) == 0);
+            const uint32_t len = s_end - s_first;
+            const uint32_t rot = ROTATE ? (get_absolute_logical_x() * 7 + get_absolute_logical_y() * 3) % len : 0;
+            const auto row_at = [&](uint32_t j) { return s_first + (j + rot) % len; };
+            uint32_t issued = 0;
+            for (uint32_t j = 0; j < len; ++j) {
+                const uint32_t s = row_at(j);
+                while (issued < len && issued - j < DEPTH) {
+                    const uint32_t ahead = issued - j;
+                    k_buf.reserve_back((ahead + 1) * HEAD_TILES);
+                    v_buf.reserve_back((ahead + 1) * HEAD_TILES);
+                    if constexpr ((SKIP & 1) == 0) {
+                        noc_async_read_set_trid(issued % DEPTH);
+                        if constexpr (V_NOC1) {
+                            noc_async_read_set_trid(issued % DEPTH, v_noc);
+                        }
+                        read_row(
+                            row_at(issued),
+                            slot(cb_k, k_buf.get_write_ptr(), ahead * row_bytes),
+                            slot(cb_v, v_buf.get_write_ptr(), ahead * row_bytes));
+                    }
+                    ++issued;
+                }
+                bt_buf.reserve_back(1);
+                if (!beta_ready) {
+                    noc_async_read_barrier_with_trid(BETA_TRID);
+                    beta_ready = true;
+                }
+                build_bt(s, faces + 2 * (s - s_first) * FACE_ELEMS);
+                if constexpr ((SKIP & 1) == 0) {
+                    noc_async_read_barrier_with_trid(j % DEPTH);
+                    if constexpr (V_NOC1) {
+                        noc_async_read_barrier_with_trid(j % DEPTH, v_noc);
+                    }
+                }
+                k_buf.push_back(HEAD_TILES);
+                v_buf.push_back(HEAD_TILES);
+                bt_buf.push_back(1);
+            }
+            noc_async_read_set_trid(0);
+            if constexpr (V_NOC1) {
+                noc_async_read_set_trid(0, v_noc);
+            }
+        }
+        for (uint32_t s0 = s_first; s0 < s_end && DEPTH == 0; s0 += BATCH) {
             const uint32_t n = s_end - s0 < BATCH ? s_end - s0 : BATCH;
-            k_buf.reserve_back(n * HEAD_TILES);
-            v_buf.reserve_back(n * HEAD_TILES);
-            bt_buf.reserve_back(n);
+            {
+                DeviceZoneScopedN("SR-RESERVE");
+                k_buf.reserve_back(n * HEAD_TILES);
+                v_buf.reserve_back(n * HEAD_TILES);
+                bt_buf.reserve_back(n);
+            }
             const uint32_t k_l1 = k_buf.get_write_ptr();
             const uint32_t v_l1 = v_buf.get_write_ptr();
             for (uint32_t j = 0; j < n; ++j) {
                 const uint32_t s = s0 + j;
                 // k: one read of the row's 4 contiguous tiles.
+                if constexpr (SKIP == 0) {
                 noc_async_read(
                     core_addr(h * RT + s, feat_addr + f * HEAD_TILES * TILE_BYTES),
                     k_l1 + j * HEAD_TILES * tile_bytes,
@@ -132,7 +247,8 @@ void kernel_main() {
                         v_l1 + (j * HEAD_TILES + c) * tile_bytes,
                         TILE_BYTES);
                 }
-                if (real_head) {
+                }
+                if (real_head && (SKIP & 2) == 0) {
                     const uint32_t page = (beta_row_tile + s) * width + head / 32;
                     noc.async_read(
                         beta,
@@ -148,7 +264,10 @@ void kernel_main() {
                         {.offset_bytes = (2 * j + 1) * FACE_BYTES});
                 }
             }
-            noc.async_read_barrier();
+            {
+                DeviceZoneScopedN("SR-BARRIER");
+                noc.async_read_barrier();
+            }
 
             for (uint32_t j = 0; j < n; ++j) {
                 auto* bt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bt_buf.get_write_ptr() + j * tile_bytes);
