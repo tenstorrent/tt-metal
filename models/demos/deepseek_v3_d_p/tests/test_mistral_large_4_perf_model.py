@@ -115,9 +115,10 @@ def test_the_ml4_calibration_solves_its_two_calibration_probes():
     for idx in (min(periods), max(periods)):
         ml4 = max(pm.stage_time(pm.ML4, f, c, idx * pm.CHUNK, pm.CENTRAL, glm, fit).total_ms for f, c in pm.SPLIT)
         assert ml4 == pytest.approx(periods[idx], rel=1e-9)
-    # ~1.3 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute (1.27 and
-    # 1.49 at cut 35 with ML4's own full-layer attention anchor; 1.14 and 1.48 when it borrowed GLM-5.3's).
-    assert fit.excess_ms == pytest.approx(1.27, abs=0.1)
+    # ~1.2 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute (1.15 and
+    # 1.49 at cut 35 with ML4's own full-layer attention anchor and its MoE block re-centred on b09u08; 1.27 with the
+    # block's earlier c10u14 numbers, 0.11 ms faster a layer; 1.14 and 1.48 when it borrowed GLM-5.3's attention).
+    assert fit.excess_ms == pytest.approx(1.15, abs=0.1)
     assert fit.depth_ratio == pytest.approx(1.5, abs=0.1)
 
 
