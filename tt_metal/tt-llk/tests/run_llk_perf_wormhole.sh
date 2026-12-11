@@ -81,10 +81,10 @@ mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
 export LLK_WINDOW_HASH=1 PERF_KEEP_RUNS=100
 export LLK_PERF_RUN_TYPES="L1_TO_L1,MATH_ISOLATE"
 i=0
-for seed in ${LLK_LAYOUT_SEEDS:-zero $(seq -s " " 1 64) 1 zero}; do
+for seed in ${LLK_LAYOUT_SEEDS:-zero $(seq -s " " 1 16) 1 zero}; do
   i=$((i + 1))
-  export LLK_LAYOUT_SEED="$seed" PERF_RUN_TAG="seed-${seed}-${i}"
-  echo "=== layout seed $seed (#$i) $(date -u +%H:%M:%S)"
+  export LLK_LAYOUT_FUNC_SEED="$seed" PERF_RUN_TAG="fseed-${seed}-${i}"
+  echo "=== function layout seed $seed (#$i) $(date -u +%H:%M:%S)"
   timeout -k 60 1800 pytest $PYTEST_COMPILE_EXTRA --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
     --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}" || true
