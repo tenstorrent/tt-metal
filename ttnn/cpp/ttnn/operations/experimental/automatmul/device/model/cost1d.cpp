@@ -1108,6 +1108,93 @@ IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
     return r;
 }
 
+// ILCF2 (DESIGN.md 2.33 round 13): the il price in closed form (default); debug hook 1D_ILCF=0: the fluid il read and
+// the request-level refine (1D_ILR) as before
+bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
+// ILNOC1 (round 12): the program reads the shared-row door pair's cross banks on NoC1 (mode1d_program.cpp, the same hook)
+bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "") == "1"; }
+// the NoC1 endpoint of each channel (blackhole_140_arch.yaml dram_views, worker_endpoint[1], the views EP_NOC0 follows)
+constexpr std::array<XY, 8> EP_NOC1_IL{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
+
+// The read's loads of a layout: every door's reads (one channel per bank) and the busiest response link's packets, over
+// both NoCs: own-side banks' responses on NoC0 (X then Y, +x / +y from the bank's NoC0 endpoint); with ILNOC1 the
+// shared-row pair's cross bank (bank b_e for cores west of x 9, b_w for cores east; not the in0 sender's core) on NoC1
+// (Y then X, -y / -x, from the bank's NoC1 endpoint). ncmax: the widest reader's columns.
+struct IlLoad {
+    std::array<double, 8> bank{};
+    double link = 0.0;
+    int64_t ncmax = 0;
+};
+
+const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool>;
+    thread_local std::map<K, IlLoad> memo;
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1};
+    const auto it = memo.find(key);
+    if (it != memo.end()) {
+        return it->second;
+    }
+    std::optional<std::pair<int, int>> pr;
+    for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
+        for (int be = 4; be < 8; ++be) {
+            if (noc::EP_NOC0[bw].second == noc::EP_NOC0[be].second) {
+                pr = std::make_pair(bw, be);
+                break;
+            }
+        }
+    }
+    const auto R = il_readers(geo, Nt, pcn, w_tb);
+    IlLoad L;
+    std::array<std::vector<double>, 2> lk{std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0),
+                                          std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0)};
+    for (size_t i = 0; i < R.rd.size(); ++i) {
+        const auto& r = R.rd[i];
+        L.ncmax = std::max(L.ncmax, r[3]);
+        std::array<int64_t, 8> cnt{};
+        for (int64_t k = 0; k < std::min<int64_t>(Kt, 8); ++k) {  // the bank map repeats every 8 K rows
+            const int64_t rep = (Kt - k + 7) / 8;
+            for (int64_t w = 0; w < r[3]; ++w) {
+                cnt[size_t((k * Nt + r[2] + w) % 8)] += rep;
+            }
+        }
+        const int x0 = int(r[0]), y0 = int(r[1]);
+        for (int b = 0; b < 8; ++b) {
+            if (!cnt[size_t(b)]) {
+                continue;
+            }
+            const double c = double(cnt[size_t(b)]);
+            L.bank[size_t(b)] += c;
+            const bool n1 = pr && int64_t(i) != R.snd &&
+                            ((b == pr->second && x0 < 9) || (b == pr->first && x0 > 9));
+            if (!n1) {
+                int x = noc::EP_NOC0[size_t(b)].first, y = noc::EP_NOC0[size_t(b)].second;
+                while (x != x0) {
+                    lk[0][size_t((y * IL_GX + x) * 2)] += c;
+                    x = (x + 1) % IL_GX;
+                }
+                while (y != y0) {
+                    lk[0][size_t((y * IL_GX + x) * 2 + 1)] += c;
+                    y = (y + 1) % IL_GY;
+                }
+            } else {
+                int x = EP_NOC1_IL[size_t(b)].first, y = EP_NOC1_IL[size_t(b)].second;
+                while (y != y0) {
+                    lk[1][size_t((y * IL_GX + x) * 2 + 1)] += c;
+                    y = (y - 1 + IL_GY) % IL_GY;
+                }
+                while (x != x0) {
+                    lk[1][size_t((y * IL_GX + x) * 2)] += c;
+                    x = (x - 1 + IL_GX) % IL_GX;
+                }
+            }
+        }
+    }
+    for (int n = 0; n < 2; ++n) {
+        L.link = std::max(L.link, *std::max_element(lk[size_t(n)].begin(), lk[size_t(n)].end()));
+    }
+    return memo.emplace(key, L).first->second;
+}
+
 double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt) {
     const auto R = il_readers(geo, Nt, pcn, w_tb);
     std::array<int64_t, 8> tot{};
@@ -1839,7 +1926,26 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             return q->disp_bin > per ? q->disp_bin : per;
         };
     }
-    if (ilq) {
+    if (ilq && il_cf_enabled()) {
+        // ILCF2: the read's bottleneck R (the busiest response link's packets x FL, the busiest door's reads x its
+        // channel time per read, the door's DOOR_RD slots each held DOOR_LAT + FL), from the first request's issue and
+        // round trip; each reader's own chain (block issue + round trip, nb blocks); then the last block's compute, or
+        // the compute chain (cycles)
+        const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled());
+        const double door_cyc = double(w_tb) / (noc::CH_GBPS / f);
+        const double FLc = double(w_tb / 64 + 1);
+        const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
+        const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
+        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
+        const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb, chain);
+        IlOut o;
+        o.C_last = std::max(read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk) / fk;
+        o.last = read_end / fk;
+        o.A0 = (IL_ISS0 + IL_ISS + IL_RT) / fk;
+        o.B0 = o.A0;
+        ilo = o;
+    } else if (ilq) {
         ilo = simulate_il(Kt, Nt, w_tb, cfg, f, nb, nslot0, nslot1, t_blk, reload, rd0, L0, mc0, fl0, cred, iss0,
                           q_frac, n, din, w_in0, own, atb, n0);
         if (t_ilr) {
@@ -2011,6 +2117,17 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
         const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
         return std::make_pair(d > per ? d : per, tm);
     };
+    if (il_applies(cfg) && il_cf_enabled()) {
+        // ILCF2: T(f) is a max of a + b / f terms (the door channel's time per read is fixed in us, every other term
+        // counts cycles) and the activity does not depend on f: the clock's fixed point in closed form
+        const auto& cv = clk::curve_cached(dtype, fid, cfg.dst16);
+        if (cv.monotone) {
+            const double busy = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, C::F_MAX, dtype, segs, act_cyc).second.busy;
+            const auto fT = clk::fixed_clock([&](double f) { return run(f).first; }, busy, cv);
+            const double f = std::max(fT.first, f_lo);
+            return run(f);
+        }
+    }
     auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
@@ -2175,6 +2292,12 @@ double req_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, c
 
 double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
                    const std::string& dtype, const Segs& segs) {
+    if (il_applies(cfg) && il_cf_enabled()) {  // ILCF2: the closed form at F_MAX (no term grows with f)
+        const auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, C::F_MAX, dtype, segs, 0.0);
+        const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, C::F_MAX);
+        const double per = cost2d::period(span, tm.cores), dd = dt ? dt->disp_bin : 0.0;
+        return dd > per ? dd : per;
+    }
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
     const int64_t n = cdiv(Nt, pcn);
     const auto [gx, gy] = cfg.bbox ? *cfg.bbox : bbox(n);
@@ -2257,7 +2380,24 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     const double tie = 1.0 + TIE;
     // IBW round 11: the in-place il candidates are priced by the request-level read (il_req_refine) after the others
     // (their fluid lower_bound is no bound on it); 1D_ILR=0: every candidate by the fluid price, as before
-    const bool req = il_req_enabled();
+    const bool req = il_req_enabled() && !il_cf_enabled();  // ILCF2: the closed form prices il in the B&B
+    // ILCF2 (DESIGN.md 2.33 round 13): il candidates whose closed-form prices tie (the read is the door channel's bound
+    // on most layouts) are ordered by the direction of the mechanism the bound leaves out (the doors starve together at
+    // block turnovers and on request head-of-line, both growing with each reader's per-block burst): the smallest
+    // per-reader burst per block (ibw x pcn tiles), then more readers, then _pref
+    const bool il_cf = il_cf_enabled();
+    auto prefer = [&](const Cfg& c, const Cfg& b) {
+        if (il_cf && il_applies(c) && il_applies(b)) {
+            const int64_t bc = int64_t(c.ibw) * int64_t(c.pcn), bb = int64_t(b.ibw) * int64_t(b.pcn);
+            if (bc != bb) {
+                return bc < bb;
+            }
+            if (c.n != b.n) {
+                return c.n > b.n;
+            }
+        }
+        return pref(c, w_tb, &segs) > pref(b, w_tb, &segs);
+    };
     std::vector<const Cfg*> ils;
     std::vector<char> is_il(cands.size(), 0);
     for (size_t i = 0; i < cands.size(); ++i) {
@@ -2275,8 +2415,7 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
             break;
         }
         const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
-        if (!best || t < best->t / tie ||
-            (t <= best->t * tie && pref(c, w_tb, &segs) > pref(best->cfg, w_tb, &segs))) {
+        if (!best || t < best->t / tie || (t <= best->t * tie && prefer(c, best->cfg))) {
             best = Choice{t, c, tm};
         }
     }

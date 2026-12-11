@@ -6000,6 +6000,34 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
+- **Round 13 (ILCF2): the il price in closed form (default; debug hook `1D_ILCF=0`: the fluid il read and the
+  request-level refine as before).** ILNOC1's device A/B (exabox 272080, QB2 p03t06 d0-d3; PCC unchanged): with the
+  cross-door banks on NoC1 every measured config is 0.79-0.86 of tt at ibw 1-2 (712-764 vs tt 887-928 us) and 0.94-0.98
+  at ibw 8; on/off within 0.03 of the il2 prediction on p45 / newbest, the pick off by -0.075..+0.057 and ibw 8 by
+  +0.075..+0.105 (it gains 0.6-2.8 % where 8-11 % was predicted). With the release bar "the pick beats tt", the il
+  price is the whole-run bound: per layout (cached) every door's reads and the busiest response link's packets over both
+  NoCs (own-side banks on NoC0; with ILNOC1 the shared-row pair's cross bank on NoC1 from its NoC1 endpoint, the sender
+  core excepted); R = max(busiest link x FL, busiest door x door_cyc, the door slot loop); the read ends at IL_ISS0 +
+  IL_ISS + IL_RT + R, or at each reader's own chain nb (IL_ISS0 + IL_ISS ibw ncols + IL_RT); then the last block's
+  compute, or the compute chain; simulate's output tail; the clock by clk::fixed_clock (T is a max of a + b / f terms:
+  the door channel's time is fixed in us, the rest counts cycles; the activity does not depend on f). lower_bound is
+  the same form at F_MAX (no term grows with f). il_req_refine and the fluid il_coupled leave the planning path
+  (1D_ILCF=0 only). il_head plans in 21-43 ms on one Apple M4 core (802 candidates; was 7.0 s on the QB2 host with 16
+  threads), il_q27 2-6 ms.
+  - **Ties.** Under ILNOC1 the bound is the door channel on nearly every layout (N_b x door_cyc: the same for all), so the
+    pick is decided among ties. What the bound leaves out (1-25 % in the two-NoC request model, il2; 712-764 us across
+    ibw 1-2 on the device) is the doors starving together at block turnovers and on request head-of-line, which grows
+    with each reader's per-block burst. Closed-network supply bounds were checked and do not bind (asymptotic bound and
+    Little's law per door never exceed the door bound: 20-100 readers each hold 5-40 requests per door per block, far
+    above the bandwidth-delay product; Schweitzer MVA picks ibw 10-16, wrong sign). Tie rule (no fitted quantity: the
+    order of the mechanism's own variable): among il candidates whose prices tie within TIE, the smallest per-reader
+    burst per block (ibw x pcn tiles), then more readers, then _pref. Against _pref's order on the bound (fp_model/ibw/
+    ilcf/tie.py): two-NoC simulator loss of the pick vs its best, 8 harvests: _pref +0.0..+30.6 % (worst p01t06 d0,
+    63/2 1x1), burst-first +5.7..+11.8 %; on the 16 measured configs (applied to each die's measured set) _pref picks
+    within +2.7 % of the measured best, burst-first the measured best on every die. Burst-first has the smaller
+    worst case in both: kept. ibw >= 4 is not excluded (one ibw >= 4 config measured); the tie rule steers away from
+    large bursts when bounds tie. Device check of each die's pick: pending.
+
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
   reload, d = 16 x phases x Mt pcn Kt / per_core (C++ `cost1d::simulate`, _pyref `_mode1d.simulate`). It counted every
