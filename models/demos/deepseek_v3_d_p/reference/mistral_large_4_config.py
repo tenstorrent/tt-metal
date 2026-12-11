@@ -212,6 +212,10 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         index_rope_interleave=True,
         index_rope_dim=C.INDEX_ROPE_DIM,
         index_k_norm_eps=C.INDEX_K_NORM_EPS,
+        # Full indexer layers run their local top-k beside the SP gather of the KV prefix (the worker row below the
+        # Ethernet row; top-k on the other nine rows), as GLM-5.3 and Kimi K3.1 do. Shared layers reuse the indices,
+        # and on SP=1 the layer stays serial.
+        sparse_mla_overlap_profile="auto",
         # Per-layer schedules.
         indexer_types=C.indexer_types(),
         no_rope_layers=C.no_rope_layers(),
