@@ -461,7 +461,6 @@ class _Fake:
 
         class T:
             def __init__(self):
-                self.broken = None
                 self.rank = rank
                 self.size = fake.size
                 self.world_rank = rank
@@ -631,7 +630,7 @@ def _dies_sending(group, fake):
     group.transport.send_bytes = broken
 
 
-def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends():
+def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends(monkeypatch):
     def gather_body(group, fake):
         if group.rank == 1:
             _dies_sending(group, fake)
@@ -643,25 +642,20 @@ def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends():
         group.broadcast(b"the election" if group.is_coordinator else None)
 
     for body in (gather_body, broadcast_body):
-        transports = {}
-
-        def recording(group, fake, body=body):
-            transports[group.rank] = group.transport
-            body(group, fake)
-
-        _, errors = _run_ranks(2, recording)
+        monkeypatch.setattr(_coordinator, "_FATAL", None)  # the threads share one process's record
+        _, errors = _run_ranks(2, body)
         assert set(errors) == {0, 1}, body.__name__
         assert all(type(e) is CheckpointFatalError for e in errors.values()), (body.__name__, errors)
         assert all("point-to-point transfer failed" in str(e) for e in errors.values()), (body.__name__, errors)
-        # Both ends record the failure, so no later save or load in either process attempts an exchange.
-        assert all("point-to-point transfer failed" in (t.broken or "") for t in transports.values()), body.__name__
+        # The failure is recorded, so no later save or load of the process attempts an exchange.
+        assert "point-to-point transfer failed" in _coordinator._FATAL, body.__name__
 
 
 def test_no_exchange_after_a_fatal_failure(expect_error):
     """A rank whose collective fails (a peer died, under ULFM) raises CheckpointFatalError, and a retry must not reach
     the other ranks: MPI pairs collectives by order, so an exchange on a communicator that failed could hang, or be
-    paired with an unrelated one on a rank that moved on. The transport outlives the group of one save or load and
-    records the failure, so a group built later on it raises before exchanging anything."""
+    paired with an unrelated one on a rank that moved on. The process records the failure, so a group built later
+    raises before exchanging anything."""
     fake = _Fake(2)
     fake.die.add(1)
     transport = fake.transport(1)

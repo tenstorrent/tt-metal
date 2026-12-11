@@ -138,9 +138,8 @@ def checked_payload(payload: bytes, what: str) -> bytes:
 
 
 class Transport(Protocol):
-    """What the coordinator needs from a communicator. ``broken`` is the first failed exchange, or ``None``."""
+    """What the coordinator needs from a communicator."""
 
-    broken: str | None
     rank: int
     size: int
     world_rank: int
@@ -161,7 +160,6 @@ class MpiTransport:
     position in the group."""
 
     def __init__(self, context, world_rank: int) -> None:
-        self.broken: str | None = None
         self.context = context
         self.rank = int(context.rank())
         self.size = int(context.size())
@@ -222,7 +220,6 @@ class LoopbackTransport:
     point-to-point transfer ever happens. ``world_rank`` is the process's rank in the MPI world, which a group of one in
     a larger world (a one-rank sub context of a split launch, or ``ranks=[r]``) has too."""
 
-    broken: str | None = None
     rank = 0
     size = 1
 
@@ -260,19 +257,18 @@ class Group:
         return self.rank == 0
 
     def _fatal(self, what: str) -> CheckpointFatalError:
-        """Record a failed exchange on the transport, which outlives this group, and for the process, so no later save
-        or load attempts another; return the error to raise."""
+        """Record a failed exchange for the process (``_FATAL``), so no later exchange of any group of it is
+        attempted; return the error to raise."""
         global _FATAL
         message = f"rank {self.rank}{self.numbering}: {what}"
-        self.transport.broken = message
         _FATAL = _FATAL or message
         return CheckpointFatalError(message)
 
     def allgather(self, value: int) -> list[int]:
-        if self.transport.broken:
+        if _FATAL is not None:
             raise CheckpointFatalError(
-                f"rank {self.rank}: an exchange between the ranks already failed in this process "
-                f"({self.transport.broken}); no further exchange is attempted"
+                f"rank {self.rank}: an exchange between the ranks already failed in this process ({_FATAL}); no "
+                "further exchange is attempted"
             )
         try:
             return self.transport.allgather_int(int(value))
