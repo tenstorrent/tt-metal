@@ -699,3 +699,66 @@ reboot -> launch both again (a new detach name each time).
   `bash tt-project/t1495/bean/clean1495.sh W`, end note to Quad, close #8478 unless N uses the box.
   At `W/ROWS-FAILED`: read `W/rows.log`, `W/fetch.log` and `W/fetch/*.txt` first; relaunch the two scripts
   detached (they resume).
+
+## ROWS head-dip authors-cpu (run 6645, from 18:30 EST 12-11): arm W read, outcome (1) of Addendum 18
+Clip: arm W = the card's workflow as written (start picture also fed as reference image, node
+MiniMaxH3ReferenceToVideo: `W/out/ref.json`, run.log cond keys `minimax_refs`), seed 43, hedgehog ex4 start picture,
+243 frames, 1344x768. 8 LCM forwards at 896x512 (simple 8), learned upscaler x1.5, 3 LCM refines at 1344x768
+(linear_quadratic, denoise 0.3), shift 12/3 (`W/out/done.json`). Reference: the authors' ComfyUI code on CPU
+(yyz2-d26u08, cores 40-63, 24 threads), fp32, full (dense) attention, unquantized v1t file
+`10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors`, pass 2 without split attention. Forwards: pass 1 4,503-5,060 s each
+(10.5 h), pass 2 20,177-21,226 s each (17.4 h); ended 15:43 EST 12-10. The 266 frame and record files on blx04 are equal
+to the box's by sha256 (`W/FRAMES`).
+
+Rows (`/home/smarton/fasth3/private/head-dip/t1495/rows-W-s43.json`, `rows-W-s43.log`; script `rows1495.py`):
+| row | W-s43 (authors' code, feed on) | ours C-s43 (task 1490, device, no feed, ComfyUI's noise) | as served s43 | read on |
+|---|---|---|---|---|
+| D, largest downward head shift, frames 1-8 | 6 px | 13 px | 9 px | W: raw export (x264 veryfast crf 17) 6, lossless frames 6 |
+| dy frames 1-8 | 4, 6, 5, 2, -5, -13, -22, -24 | 4, 8, 11, 13, 12, 8, 2, -6 | 2, 5, 7, 9, 8, 4, -1, -6 | same; W's reader is at its 24 px search edge on the rise (frames 7-8), the downward part is not touched by it |
+| sign-window flicker, frames 24-242 (grey levels a frame) | 2.70 | 5.87 | 0.35 | raw export |
+| leaves flicker | 4.48 | - | - | raw export |
+| sign window correlation to frame 0 at f8 / f12 / f24 / f120 / f242 | 0.24 / 0.15 / 0.03 / 0.05 / 0.02 | - | - | raw export |
+| fur detail against the start picture f8 / f24 / f120 | 1.96 / 2.08 / 2.81 | 1.40 / 2.03 / 3.17 | 1.54 / 2.04 / 2.08 | raw export, fixed window 100,330,320,240 |
+| whole-frame luma f0 / f8 / f24 / f120 / f242 | 122.6 / 123.2 / 122.2 / 120.0 / 118.7 | - | - | raw export |
+Also in the json: dx frames 1-12 = 2, 5, 8, 12, 16, 19, 23, 23, 24, 24, 24, 22 px (the picture slides sideways: the
+push-in), fur-window luma against the start picture -4.2 / -18.6 / -20.1 / +8.8 at f0 / f8 / f24 / f120 (the fixed
+window slides off the fur during the push-in: not a darkening, whole-frame luma stays flat), band detail finest
+1.10 / 1.26 / 1.40 / 1.37.
+
+Look by eye (1x crops and whole frames from the lossless frames: `look-W-s43.jpg`, `look-W-s43-late.jpg`; frames 2, 8,
+24, 60, 120, 180 of the 8x difference clip: `overdiff-sheet-W-s43.jpg`; clips in `clips/`: `W-s43.mp4`,
+`W-s43-over-diff.mp4`, `W-s43-beside.mp4` = W left, task 1490's served clip `v1tp-ex4s-10-f8-2c-s43.mp4` right):
+- Head: lowers a little over frames 1-3 (4, 6, 5, 2 px), then rises as the hedgehog opens its eyes and lifts its arms.
+  Half of our tree's 13 px, and the shape differs (ours stays down through frame 6).
+- Background: the camera pushes in from the first frames (the difference clip lights every background edge at frames
+  2, 8, 24 and 60). By about frame 60 the framing is much closer, the shop sign at the right is cut off by the frame
+  edge and small posters that the start picture does not have are on the back wall. From about frame 120 the camera
+  is still and only the characters move. The sign stays readable at frames 12 and 24 (in our tree's clip it dissolves
+  by frame 12 and the scene is repainted by frame 24). The prompt asks for a steady shot ('The camera frames a
+  steady, well-lit medium shot of a wooden display counter.'), and the as-served clip at this seed keeps the camera
+  still (0.35).
+- Picture: sharp and clean to the last frame, no darkening.
+
+Verdict by Addendum 18 (`/home/smarton/fasth3/private/head-dip/RULE.txt:564-632`, not rewritten): W dips (D 6 px, the
+line is D >= 6 px) and loses the background (sign-window flicker 2.70, the line is 1.0; by eye the camera drifts off).
+W is 'as ours' -> outcome (1): the behaviour is the recipe's own on this draw. The reference-image feed of the card's
+workflow does not give a clean clip on the authors' own code at seed 43. No product change and no compare job is named.
+Arm N (no feed) is not rendered: outcome (1) asks for none, and its chain had ended by itself (rc 7, 14:08 PST 12-11,
+'arm W did not render in 48 h: arm N not started'; nothing of N was staged or run).
+What the verdict rests on, and what is not known:
+- One seed (43), one scene, one clip. D sits exactly on the line (6 px against ours 13 and served 9).
+- The form differs from ours: a camera push-in with a readable sign against our dissolve and repaint. The rule counts
+  both as background lost; whether the authors' code without the feed dissolves the sign as our tree does is not known
+  (arm N not rendered).
+- Reference hardware and precision are not the card's: CPU fp32 with full attention and the unquantized file here; the
+  card runs 10% block-sparse attention on CUDA with quantized files (workflow nodes n100, n30, n15, n3). Whether the
+  card's own path gives the same clip is not known.
+- Not the card's defaults in two places, on purpose: sizes 896x512 then 1344x768 (the served sizes; card 0.3 MP then
+  1 MP), and no post (card: RTX x1.3 upscale and film grain 0.005).
+Model-card line: card = 8 steps simple, lcm, shift 12/3, no CFG, learned upscaler, 3 refines linear_quadratic at
+denoise 0.3, keyframe aug 0.999, reference feed on (sub11 from n190), one seed for both passes, keyframe latent the VAE
+mean; our tree = the same steps, sampler, shift, upscaler and refines, reference feed refused (`policy.py:633-635`),
+seed+1000 in the refine (`pipeline_minimax_h3.py:248-254`), keyframe latent a seed-42 sample, full attention, v1t bf16.
+Arm W ran the card's side of each of these except attention, files, sizes and post (above).
+Sources: the card's workflow file as staged (`W/stage/.../fasth3-t1495/in/`), nodes as cited in the table of 12-08
+above (lines 135-146); our side read from origin/ltx-rt 9ef37adb150f.
