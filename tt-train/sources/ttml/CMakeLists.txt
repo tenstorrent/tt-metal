@@ -219,6 +219,8 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/clip_grad_norm.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_program_factory.cpp
     # Frobenius Normalize
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/frobenius_normalize.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/device/frobenius_normalize_device_operation.cpp
