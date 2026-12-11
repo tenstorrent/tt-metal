@@ -6095,10 +6095,18 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     GHz and tt at 1.049 GHz land on it exactly, so each runs at or under 333.6 and sust40 cannot rank them there; a
     long replay (cmp4r `AMM_CMP_LONG_R`) resolves it. No DRAM-side term binds at 333.6 (the cell's 53.9 MB at 333.6 us
     is 162 GB/s, a third of the channels' 506).
-  - **The price.** il0's model for our pick with a bf16 Dst: clock 0.934 GHz (measured 0.929-0.930: +0.5 %), price
-    361.3 us = 337 k cycles at its clock; measured at most 333.6 x 0.930 = 310 k: the cycles are at least 9 % high (the
-    fp32-Dst price 363.9 at 0.929 GHz against 0.86-0.96 measured hides the same excess behind a clock 6 % high). Which
-    cycle term is high needs the long-replay time; not attributed here.
+  - **The price.** il0's model for our pick as the device ran it (bf16 Dst, bf8 output): 347.9 us at 0.9035 GHz
+    (c_last 342.1, out_door 29.2 = the busiest door's pages x WR_DOOR_CYC x osc 0.53, tail 4.4), about 314 k cycles
+    against at most 310 k measured (333.6 x 0.930; burst 288-296): the cycles hold to about 1.5 %; the clock is 2.9 %
+    low (measured 0.929-0.930), which puts the price at least 4.3 % high. (A first reading of 9 % high cycles priced a
+    bf16 output: the P8 harness case and the records' `*_priced`, whose plan() takes the weight's default output
+    dtype; 2D's out_write already scales by osc as 1D and the BANDS sim do.) The GDDR-time form of the write door
+    (bytes / WR_DOOR_GBPS 60.4 GB/s) was considered again and rejected: N14's in-situ points at lower clocks fit only
+    the AICLK-cycle form (lm_head M=256 at 1.069 GHz: 19.8 k cycles measured, 14.5 k GDDR form, 18.3 k cycle form;
+    lmh_odd at 1.22 GHz the same; the N14 bullet "The write door's pace is in AICLK cycles, not GDDR time"). The
+    page-size scaling (osc) is untested beyond 2 KB pages: probe WRDOOR (p_wrdoor.py, 2048 / 1088 / 576 B pages, one
+    door and all doors on each NoC, cycles per page = a + b x flits) checks whether part of the 45.8 cycles is fixed
+    per page.
   - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
