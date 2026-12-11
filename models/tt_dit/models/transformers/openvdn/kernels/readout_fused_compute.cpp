@@ -325,13 +325,15 @@ void kernel_main() {
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 copy_to(cb_x, c, 4 + c);
             }
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul, 0, VectorMode::RC_custom)));
+            if constexpr (!(SKIP & (512 | 1024))) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul, 0, VectorMode::RC_custom)));
+            }
             tile_regs_commit();
             cb_pop_front(cb_g, HEAD_TILES);
             cb_pop_front(cb_x, HEAD_TILES);
             tile_regs_wait();
-            pack_tiles(0, HEAD_TILES, cb_out);
+            pack_tiles((SKIP & 512) ? 4 : 0, HEAD_TILES, cb_out);  // probes: 512 packs x, 1024 the gate
             tile_regs_release();
         }
 
