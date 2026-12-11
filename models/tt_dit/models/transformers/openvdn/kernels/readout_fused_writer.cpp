@@ -15,6 +15,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 constexpr uint32_t cb_out = 16;
@@ -45,7 +46,10 @@ void kernel_main() {
         const uint32_t head = group % heads;
         const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
         const uint32_t i = (u - first) % W_BATCH;
-        out_buf.wait_front((i + 1) * HEAD_TILES);
+        {
+            DeviceZoneScopedN("WR-WAIT");
+            out_buf.wait_front((i + 1) * HEAD_TILES);
+        }
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             noc.async_write(
                 out_buf,
@@ -55,6 +59,7 @@ void kernel_main() {
                 {.page_id = row_tile * col_tiles + head * HEAD_TILES + c});
         }
         if (i + 1 == W_BATCH || u + 1 == first + count) {
+            DeviceZoneScopedN("WR-FLUSH");
             noc.async_writes_flushed();
             out_buf.pop_front((i + 1) * HEAD_TILES);
         }

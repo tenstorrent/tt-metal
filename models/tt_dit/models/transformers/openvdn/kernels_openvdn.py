@@ -475,8 +475,8 @@ def readout_fused(
     frame_stride: int,
     lofi_lo: bool = False,
     skip: int = 0,
-    q_batch: int = 2,
-    w_batch: int = 2,
+    q_batch: int = 1,
+    w_batch: int = 1,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.

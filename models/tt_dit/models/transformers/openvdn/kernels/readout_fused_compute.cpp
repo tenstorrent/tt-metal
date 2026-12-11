@@ -31,6 +31,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/debug/kernel_profiler.hpp"
 
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
@@ -198,13 +199,19 @@ void kernel_main() {
 
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
+            DeviceZoneScopedN("C-SPLIT");
             split_state<(SKIP & 8) != 0>();
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
 
         // Phase A: q features.
-        cb_wait_front(cb_q, HEAD_TILES);
+        {
+            DeviceZoneScopedN("C-QWAIT");
+            cb_wait_front(cb_q, HEAD_TILES);
+        }
+        {
+        DeviceZoneScopedN("C-A");
         tile_regs_acquire();
         copy_init_for(cb_q);
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
@@ -225,8 +232,10 @@ void kernel_main() {
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, cb_qn);
         tile_regs_release();
+        }
 
         // Phase B: q^ state^T, RMSNorm, w.
+        DeviceZoneScopedN("C-B");
         cb_wait_front(cb_qn, HEAD_TILES);
         tile_regs_acquire();
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);

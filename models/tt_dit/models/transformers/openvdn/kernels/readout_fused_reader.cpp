@@ -22,6 +22,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 constexpr uint32_t cb_q = 0;
@@ -64,6 +65,8 @@ void kernel_main() {
 
     // The w face, first: the compute needs it only after its first split and q features. cb_wrows is scratch
     // (reserved, never pushed).
+    {
+    DeviceZoneScopedN("RD-W");
     wrows_buf.reserve_back(HEAD_TILES);
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
         noc.async_read(w, wrows_buf, s_bytes, {.page_id = c}, {.offset_bytes = c * s_bytes});
@@ -93,6 +96,7 @@ void kernel_main() {
         }
         w_buf.push_back(1);
     }
+    }
 
     // Q_BATCH units of q (and the state of a group starting among them, first) per read barrier. A batch holds at
     // most one group start (Q_BATCH <= RT); the state goes first so the compute's split never waits on q.
@@ -100,6 +104,7 @@ void kernel_main() {
         const uint32_t n = (first + count - u0) < Q_BATCH ? (first + count - u0) : Q_BATCH;
         for (uint32_t u = u0; u < u0 + n; ++u) {
             if (u == first || u % rt_count == 0) {
+                DeviceZoneScopedN("RD-S");
                 const uint32_t group = u / rt_count;
                 s_buf.reserve_back(STATE_TILES);
                 for (uint32_t t = 0; t < STATE_TILES; ++t) {
@@ -110,7 +115,11 @@ void kernel_main() {
                 s_buf.push_back(STATE_TILES);
             }
         }
-        q_buf.reserve_back(n * HEAD_TILES);
+        {
+            DeviceZoneScopedN("RD-QWAIT");
+            q_buf.reserve_back(n * HEAD_TILES);
+        }
+        DeviceZoneScopedN("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
             const uint32_t group = u / rt_count;
