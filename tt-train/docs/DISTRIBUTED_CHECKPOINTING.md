@@ -74,9 +74,9 @@ if latest is not None:
   newer version, a missing field.
 - **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout ranks of an
   asynchronous GRPO run, pass `ranks=` to `save` and `load`: the ranks that save or load, as ranks of the current
-  context, sorted. Only the listed ranks call them, each with the same list; the other ranks are left alone. A listed
-  rank must not share its mesh with an unlisted one. The ranks that load need not be the ones that saved, nor as many
-  ([section 5](#rank-numbers)).
+  context, a single rank or every rank of it. Only the listed ranks call them, each with the same list; the other ranks
+  are left alone. A listed rank must not share its mesh with an unlisted one. The ranks that load need not be the ones
+  that saved, nor as many ([section 5](#rank-numbers)).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
@@ -256,8 +256,8 @@ only some mesh coordinates. The coordinator turns the ranks' pieces into one che
 goes over MPI; tensor bytes go through the shared filesystem, each rank writing its own files.
 
 **Requirements.** `save` and `load` are collective: every rank of the current context calls them at the same point,
-with the same directory and options. With `ranks=`, the listed ranks do, every one of them with the same list, and no
-other rank calls them; ranks that pass different lists cannot form their communicator and wait for each other forever,
+with the same directory and options. With `ranks=`, a single rank or every rank of the context, the listed ranks do,
+every one of them with the same list, and no other rank calls them; ranks that pass different lists cannot form their communicator and wait for each other forever,
 as ranks that call different collectives do. A listed rank's mesh must be held by listed ranks only, which every rank
 checks before any device work: a rank outside the list that shares a mesh would never join the FSDP reshard or a
 load's device allocations. The directory must be on a filesystem every host sees.
@@ -268,12 +268,8 @@ finalizes.
 
 **Its own communicator.** The ranks of a save or load exchange their metadata on an MPI communicator of their own,
 which they make together on their first save or load and keep: every rank of the context duplicates the context's
-communicator, and listed ranks make one of their own with `create_sub_context`, which the other ranks take no part in.
-Other MPI traffic between the same ranks, on the world communicator or any other, never mixes with it, with one
-exception for listed ranks: when they make their communicator, on their first save or load together, no
-point-to-point message with tag 0 may be outstanding between them. tt-metal makes it under tag 0, and Open MPI matches
-that against such a message: the save or load fails or hangs, or the creation takes that message in place of one of
-its own, so a later receive gets the wrong bytes (#67864).
+communicator, and a single listed rank needs none. Other MPI traffic between the same ranks, on the world communicator
+or any other, never mixes with it.
 
 ```mermaid
 sequenceDiagram
@@ -484,8 +480,8 @@ whole world the two are equal.
 
 When `tt-run` splits a job into sub-contexts, for example a GRPO trainer and a rollout server launched together, each
 sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `w004_...` to `w007_...` and stores its
-state under positions 0 to 3. So does a group listed with `ranks=`: ranks 0, 3 and 5 store theirs under positions 0, 1
-and 2. A load restores to each rank the state stored at its position, and the index lists every file by exact name, so
+state under positions 0 to 3. So does a rank listed alone with `ranks=`: rank 5 stores its state under position 0. A
+load restores to each rank the state stored at its position, and the index lists every file by exact name, so
 a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
 `dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's position in the
 group their `ranks=` lists, as `save` and `load` number it.

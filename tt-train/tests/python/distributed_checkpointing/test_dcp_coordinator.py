@@ -21,7 +21,7 @@ from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expe
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
-from ttml.distributed_checkpointing import _coordinator, _load, _save, _state_dict
+from ttml.distributed_checkpointing import _coordinator, _load, _ranks, _save, _state_dict
 from ttml.distributed_checkpointing._coordinator import (
     Election,
     Group,
@@ -725,6 +725,7 @@ def test_a_group_makes_its_own_communicator_once(monkeypatch):
     whole = _coordinator.current_transport()
     assert whole is _coordinator.current_transport() is _coordinator.current_transport([0, 1, 2])
     assert (whole.rank, whole.size, whole.world_rank) == (1, 3, 5)
+    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
     pair = _coordinator.current_transport([1, 2])
     assert (pair.rank, pair.size, pair.world_rank) == (0, 2, 5)
     assert made == ["duplicate", [1, 2]], "one communicator per group, made once"
@@ -740,6 +741,7 @@ def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkey
     list raises at once, without making a communicator or reaching the transport, since a peer may still wait in
     the collective this rank left."""
     made = _current_context(monkeypatch, rank=1, size=3)
+    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
     group = _coordinator.current_group([1, 2])
 
     def failing(value):
@@ -787,11 +789,28 @@ def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
         ([1, 3], ValueError, r"ranks \[1, 3\] are not all ranks of the current context, 0 to 2"),
         ([-1, 1], ValueError, r"ranks \[-1, 1\] are not all ranks of the current context, 0 to 2"),
         ([0, 2], ValueError, r"rank 1 is not in ranks \[0, 2\]: only the listed ranks call save and load"),
+        (
+            [1, 2],
+            ValueError,
+            r"ranks \[1, 2\] lists 2 of the 3 ranks of the current context; ranks= takes a single rank or every "
+            "rank of it",
+        ),
         ("12", TypeError, r"ranks must be a list of ranks, not str"),
         ([0, 1.0], TypeError, r"ranks must be a list of int ranks, got \[0, 1.0\]"),
         (1, TypeError, r"ranks must be a list of int ranks, got 1"),
     ],
-    ids=["empty", "unsorted", "duplicate", "past_the_end", "negative", "not_listed", "str", "float", "int"],
+    ids=[
+        "empty",
+        "unsorted",
+        "duplicate",
+        "past_the_end",
+        "negative",
+        "not_listed",
+        "some_ranks",
+        "str",
+        "float",
+        "int",
+    ],
 )
 def test_ranks_are_checked_before_any_message(monkeypatch, expect_error, ranks, cause, message):
     """A ranks list that is not valid is refused before any communicator is made or any message sent, as a

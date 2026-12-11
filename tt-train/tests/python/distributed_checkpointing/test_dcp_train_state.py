@@ -32,7 +32,7 @@ from dcp_oracle import (
 
 import ttml
 from ttml.common.schedulers import CosineAnnealingScheduler, LinearScheduler, SequentialScheduler, StepScheduler
-from ttml.distributed_checkpointing import _train_state
+from ttml.distributed_checkpointing import _ranks, _train_state
 from ttml.distributed_checkpointing._errors import CheckpointError, IncompleteCheckpointError, VersionError
 from ttml.distributed_checkpointing._index import read_header_json, write_header
 from ttml.distributed_checkpointing._train_state import (
@@ -132,6 +132,7 @@ def test_capture_and_restore_default_to_this_process_position(monkeypatch, expec
         ("distributed_context_world_rank", 7),
     ):
         monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
+    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
     assert this_position() == 3 and this_position([1, 3]) == 1
     state = capture_rng()
     assert list(state["ranks"]) == ["3"] and list(capture_rng(ranks=[1, 3])["ranks"]) == ["1"]

@@ -35,6 +35,7 @@ from tp_block import fresh_tp
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import set_seed
+from ttml.distributed_checkpointing import _ranks
 from ttml.distributed_checkpointing._state_dict import local_coords, mesh_id
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -48,7 +49,10 @@ NOTES = {0: b"rank 0 is left out", 2: b"rank 2 is listed"}  # sent to rank 1 on 
 @pytest.fixture(scope="module")
 def three_ranks():
     what = "three ranks, one alone on a [1, 2] mesh and two sharing a [1, 4] mesh"
-    with rank_world(3, MESHES.__getitem__, "ranks", what) as (rank, root):
+    # The pair of mesh 1 saves and loads as a group of two of the three ranks, which ranks= refuses for now: the module
+    # lifts that check to run the path such a group takes, its own communicator made with create_sub_context.
+    with pytest.MonkeyPatch.context() as patch, rank_world(3, MESHES.__getitem__, "ranks", what) as (rank, root):
+        patch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)
         meshes = [int(v) for v in ttnn.distributed_context_allgather_int(mesh_id())]
         assert meshes == [0, 1, 1], f"the descriptor placed the ranks on meshes {meshes}"
         yield rank, root
