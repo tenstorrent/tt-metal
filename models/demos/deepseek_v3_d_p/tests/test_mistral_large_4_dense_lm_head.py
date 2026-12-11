@@ -62,7 +62,7 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates (proposed by the implementer from the measurements in the work notes; the owner decides).
+# Gates, from the measurements below.
 # Mean |log p - log p_trace| over the trace's top-100 tokens: device 0.114 on 32 steps (host 0.054 on the same steps,
 # 0.016-0.050 on 8), no cap 16.1 (host, 8 steps) and 29.9 (device, 32 steps).
 LOGPROB_MEAN_ERROR_GATE = 0.15

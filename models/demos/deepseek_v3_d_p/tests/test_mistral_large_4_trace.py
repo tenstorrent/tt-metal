@@ -472,7 +472,7 @@ def _check(layer: int, measured: Measured) -> None:
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's bars run. Dense 0;
+# The default (not slow) layers: one layer per family of FAMILY_BARS, so every family's bars run. Dense 0;
 # MoE RoPE with its own indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV
 # source; MoE NoPE KV consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family
 # the code path is the same and only the weights differ: the other layers are ``slow``, an on-demand diagnostic that
