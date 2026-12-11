@@ -397,7 +397,11 @@ class SolPrepass(Module):
             ttnn.ReaderConfigDescriptor(),
         )
         writer = kernel_descriptor(
-            os.path.join(KERNEL_DIR, "sol_pool_writer.cpp"), cores, ct + acc_out, [0, 0, 0], ttnn.WriterConfigDescriptor()
+            os.path.join(KERNEL_DIR, "sol_pool_writer.cpp"),
+            cores,
+            ct + acc_out,
+            [0, 0, 0],
+            ttnn.WriterConfigDescriptor(),
         )
         # fp32 DST holds 4 tiles per section in half-sync mode and 8 in full-sync mode
         # (tests/ttnn/unit_tests/kernel_lib/test_chain_oob.py). The pool kernel uses head_dim_tiles (<= 4) tiles and
