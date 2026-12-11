@@ -300,12 +300,11 @@ inline void binary_bcast_row_band_(const std::uint32_t data_addr, const std::uin
  * @note Re-run after any op that records into math replay bank 0 slots 0..13 (COL) / 0..5 (ROW) or,
  *       for COL, writes LREG6 (a ROW binary_bcast call does both).
  */
-template <BinaryOp BINOP, BroadcastType BCAST_DIM>
+template <BinaryOp BINOP, BroadcastType Dim>
 inline void init_binary_bcast() {
-    static_assert(
-        BCAST_DIM == BroadcastType::COL || BCAST_DIM == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
+    static_assert(Dim == BroadcastType::COL || Dim == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
 
-    if constexpr (BCAST_DIM == BroadcastType::COL) {
+    if constexpr (Dim == BroadcastType::COL) {
         binary_bcast_build_col0_mask_();
         load_replay_buf<BCAST_COL_FOLD_REPLAY_SLOT, BCAST_COL_FOLD_REPLAY_LEN>([] { binary_bcast_col_fold_(); });
         load_replay_buf<BCAST_COL_OP_REPLAY_SLOT, BCAST_COL_OP_REPLAY_LEN>([] { binary_bcast_col_op_<BINOP>(); });
@@ -321,17 +320,16 @@ inline void init_binary_bcast() {
  * @note Call once per tile under VectorMode::None, after @ref init_binary_bcast with the same template
  *       args. Overwrites LREG0-5 (COL) or LREG0-7 (ROW); the output tile may alias either input.
  */
-template <BinaryOp BINOP, BroadcastType BCAST_DIM>
+template <BinaryOp BINOP, BroadcastType Dim>
 inline void calculate_binary_bcast(
     const std::uint32_t dst_index_data, const std::uint32_t dst_index_bcast, const std::uint32_t dst_index_out) {
-    static_assert(
-        BCAST_DIM == BroadcastType::COL || BCAST_DIM == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
+    static_assert(Dim == BroadcastType::COL || Dim == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
 
     const std::uint32_t data_base = dst_index_data * BCAST_DEST_TILE_STRIDE;
     const std::uint32_t bcast_base = dst_index_bcast * BCAST_DEST_TILE_STRIDE;
     const std::uint32_t out_base = dst_index_out * BCAST_DEST_TILE_STRIDE;
 
-    if constexpr (BCAST_DIM == BroadcastType::COL) {
+    if constexpr (Dim == BroadcastType::COL) {
         for (std::uint32_t face_pair = 0; face_pair < BCAST_FACE_PAIRS; face_pair++) {
             for (std::uint32_t band = 0; band < BCAST_BANDS_PER_FACE_PAIR; band++) {
                 const std::uint32_t offset = face_pair * BCAST_FACE_PAIR_STRIDE + band * BCAST_ROW_BAND_STRIDE;
@@ -357,17 +355,16 @@ inline void calculate_binary_bcast(
 // There one init per broadcast dim serves ADD, SUB and MUL; here the binop is recorded into the
 // replay body, so each call records it (init_binary_bcast) before running the tile.
 
-template <BroadcastType BCAST_DIM>
+template <BroadcastType Dim>
 inline void _sfpu_binary_bcast_init_() {
-    static_assert(
-        BCAST_DIM == BroadcastType::COL || BCAST_DIM == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
+    static_assert(Dim == BroadcastType::COL || Dim == BroadcastType::ROW, "binary_bcast only supports COL and ROW");
 }
 
-template <BinaryOp BINOP, BroadcastType BCAST_DIM>
+template <BinaryOp BINOP, BroadcastType Dim>
 inline void _calculate_sfpu_binary_bcast_full_tile_(
     const std::uint32_t dst_index_data, const std::uint32_t dst_index_bcast, const std::uint32_t dst_index_out) {
-    init_binary_bcast<BINOP, BCAST_DIM>();
-    calculate_binary_bcast<BINOP, BCAST_DIM>(dst_index_data, dst_index_bcast, dst_index_out);
+    init_binary_bcast<BINOP, Dim>();
+    calculate_binary_bcast<BINOP, Dim>(dst_index_data, dst_index_bcast, dst_index_out);
 }
 
 // ============================================================================
