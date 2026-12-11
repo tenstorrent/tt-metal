@@ -134,17 +134,22 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
     dfb.pop_front(static_cast<uint16_t>(pad));
 }
 
-#ifdef FP32_SFPU_PRE_EXP
-// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
-constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
 // exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
 ALWI void exp_sub_max_tile(std::uint32_t idst) {
+#ifdef ARCH_QUASAR
+    exp_tile<EXP_APPROX>(idst);
+#else
     if constexpr (EXP_APPROX) {
         exp_tile<true>(idst);
     } else {
         exp_nonpositive_tile(idst);
     }
+#endif
 }
+
+#ifdef FP32_SFPU_PRE_EXP
+// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
+constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
 
 // Copies `len` tiles of in to Dest, applies op(n, t) to Dest tiles 0..n-1 (tiles t..t+n-1 of the pass) and packs them
 // to out. Groups stay inside one blk block, so no indexed read or packed group crosses the end of a ring.
@@ -576,7 +581,11 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
 #endif
         dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
         for (std::uint32_t cur_dst = 0; cur_dst < rem; cur_dst++) {
+#ifdef NUMERIC_STABLE
+            exp_sub_max_tile(cur_dst);
+#else
             exp_tile<EXP_APPROX>(cur_dst);  // exp on DST[0]
+#endif
         }
         tile_regs_wait();
         tile_regs_commit();
