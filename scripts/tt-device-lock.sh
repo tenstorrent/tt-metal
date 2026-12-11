@@ -23,13 +23,26 @@
 # a whole host) resets the whole host, after every other region's run has finished. A region marked reset=none (a
 # Galaxy: no agent may reset it; recovery is the site's recover-hosts) is never reset: a clean run releases it as it
 # is, and a run that left it dirty (a hang) QUARANTINES it -- leasing skips it until it is recovered (its
-# /tmp/tt-device.dirty.<chips> flag removed), and fails once every region of the pool is quarantined.
+# /tmp/tt-device.dirty.<chips> flag removed), and fails once every region of the pool is quarantined (unless a machine
+# reset is pending: then it waits for it).
 #
-# tt_device_machine_reset_if_quarantined   opt-in recovery: a regions file with "machine_reset": "<command>" (a Galaxy
-#                        whose owner allows "tt-smi -glx_reset") lets the caller reset the whole machine at a safe
-#                        point (eval_test_runner.sh: the start of a golden run, before any lease) when a region is
-#                        quarantined. New leases hold off, it waits for every running region job (exclusive host
-#                        lock), runs the command, checks every chip came back, and clears the quarantine flags.
+# Machine reset (opt-in: a regions file with "machine_reset": "<command>", a Galaxy whose owner allows
+# "tt-smi -glx_reset"): a quarantined region is reset as soon as it is lost, not left for recover-hosts.
+#   tt_device_machine_reset <reason>       resets the whole machine: it takes the reset marker (new leases hold off),
+#                        waits for every running region job (the host lock, exclusive; at most
+#                        TT_DEVICE_RESET_DRAIN_MAX_S), runs the command, checks every chip came back and clears the
+#                        quarantine flags. One reset at a time: the marker names its owner, every change to it happens
+#                        under its own lock, only the owner removes it, and a second caller waits for the first one's
+#                        reset. A failed reset keeps the flags and writes TT_DEVICE_RESET_FAILED: no new reset for
+#                        TT_DEVICE_RESET_RETRY_S after it (remove the file after recovering the machine by hand).
+#   Called by: tt_device_recover_lost_region (the exit of a run that left its region dirty, once it has given its
+#   locks back), leasing (a quarantined region found: a run killed halfway, a reset that never happened) and
+#   tt_device_machine_reset_if_quarantined (eval_test_runner.sh, the start of a golden run).
+#
+# Repeat-hang guard (any reset=none region in the pool: there a hang costs a region or a machine reset):
+#   tt_device_record_hang <key> <label>    after a hang; tt_device_hang_key builds the key (checkout + test selection)
+#   tt_device_hang_guard <key> <label>     before a run: refuses (1, message on stderr) a key that hung
+#                        TT_DEVICE_HANG_LIMIT times (2) in the last TT_DEVICE_HANG_WINDOW_S (1800 s)
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -39,6 +52,7 @@ tt_device_lock_setup() {
     TT_DEVICE_CHIPS=()
     TT_DEVICE_RESET_SCOPE="boards"
     TT_DEVICE_REGION_POOL=()
+    TT_DEVICE_MACHINE_RESET_CMD=""
     if [[ -n "${TT_VISIBLE_DEVICES:-}" ]]; then
         _tt_device_use_chips "$TT_VISIBLE_DEVICES"
     elif [[ -n "${TT_DEVICE_REGIONS:-}" ]]; then
@@ -51,6 +65,8 @@ tt_device_lock_setup() {
         fi
         # A split run: share the whole-host lock with the other regions' runs.
         TT_DEVICE_LOCK_MODE="-s"
+        TT_DEVICE_MACHINE_RESET_CMD="$(python3 -I "$helper" machine-reset "$TT_DEVICE_REGIONS" 2>/dev/null)" \
+            || TT_DEVICE_MACHINE_RESET_CMD=""
     fi
 }
 
@@ -91,14 +107,48 @@ _tt_device_release_chips() {
     for ((f = 20; f < 20 + $#; f++)); do eval "exec ${f}<&-"; done
 }
 
-# A region waiting to reset the whole host (reset=host) writes its pid here; new leases hold off until it is done,
-# so busy neighbours cannot starve it (flock gives a waiting exclusive lock no priority over new shared ones).
+# A process waiting to reset the whole host (a reset=host region, a machine reset) owns this marker (it holds its pid);
+# new leases hold off until it is done, so busy neighbours cannot starve it (flock gives a waiting exclusive lock no
+# priority over new shared ones).
 TT_DEVICE_RESET_PENDING="/tmp/tt-device.reset-pending"
+# Written by a failed machine reset (when, why, what): no new one for TT_DEVICE_RESET_RETRY_S after it.
+TT_DEVICE_RESET_FAILED="/tmp/tt-device.reset-failed"
+# One line per hang on a reset=none region: epoch, key, region, label (tt_device_record_hang).
+TT_DEVICE_HANG_LOG="/tmp/tt-device.hangs"
+
+# Several users can share a node: create shared files world-writable.
+_tt_device_touch_shared() {
+    [[ -e "$1" ]] || (umask 000 && : >> "$1") 2>/dev/null
+}
+
+# A live process (any user's: kill -0 fails on another user's pid).
+_tt_device_pid_alive() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [[ -d "/proc/$1" ]]
+}
 
 _tt_device_reset_pending() {
-    local pid
-    pid="$(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)" || return 1
-    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+    _tt_device_pid_alive "$(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)"
+}
+
+# claim | release the reset marker, under the marker's own lock so two resets never share it or remove each other's.
+# claim: 0 when this process owns it now (it was free, its owner is gone, or it was already ours); 1 when another live
+# process owns it. release: removes it only when this process owns it.
+_tt_device_reset_marker() {
+    local op="$1" fd owner rc=1
+    _tt_device_touch_shared "${TT_DEVICE_RESET_PENDING}.lock"
+    exec {fd}<"${TT_DEVICE_RESET_PENDING}.lock" || return 1
+    flock -x "$fd"
+    owner="$(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)"
+    if [[ "$op" == claim ]]; then
+        if [[ "$owner" == "$$" ]] || ! _tt_device_pid_alive "$owner"; then
+            (umask 000 && echo "$$" > "$TT_DEVICE_RESET_PENDING") 2>/dev/null && rc=0
+        fi
+    else
+        [[ "$owner" == "$$" ]] && rm -f "$TT_DEVICE_RESET_PENDING"
+        rc=0
+    fi
+    exec {fd}<&-
+    return $rc
 }
 
 # The dirty flag of chip list $1 (comma separated), as _tt_device_use_chips names it.
@@ -120,10 +170,18 @@ _tt_device_dirty_overlap() {
 }
 
 _tt_device_lease_region() {
-    local n=${#TT_DEVICE_REGION_POOL[@]} start i name chips scope exports waited=0 quarantined
+    local n=${#TT_DEVICE_REGION_POOL[@]} start i name chips scope exports waited=0 quarantined lost
     start=$(($$ % n))
     while :; do
         quarantined=()
+        # A quarantine nobody is resetting (a run killed halfway, a reset that never ran), anywhere in the machine:
+        # reset the machine first, holding no lock (the reset waits for every running region job), then lease.
+        if _tt_device_machine_reset_allowed && lost="$(_tt_device_leftover_flags)" && [[ -n "$lost" ]]; then
+            flock -u 9
+            tt_device_machine_reset "quarantined chips $(sed 's|/tmp/tt-device.dirty.||' <<< "$lost" | paste -sd' ') found while leasing"
+            flock -s 9 || return 1
+            continue
+        fi
         if ! _tt_device_reset_pending; then
             for ((i = 0; i < n; i++)); do
                 IFS=$'\t' read -r name chips scope exports <<< "${TT_DEVICE_REGION_POOL[$(((start + i) % n))]}"
@@ -147,13 +205,13 @@ _tt_device_lease_region() {
             done
         fi
         if ((${#quarantined[@]} == n)); then
-            echo "tt-device-lock: every region of ${TT_DEVICE_REGIONS} is quarantined after a hang (${quarantined[*]}); recover the machine (recover-hosts), then remove /tmp/tt-device.dirty.*" >&2
+            echo "tt-device-lock: every region of ${TT_DEVICE_REGIONS} is quarantined after a hang (${quarantined[*]}); recover the machine (recover-hosts), then remove /tmp/tt-device.dirty.*${TT_DEVICE_MACHINE_RESET_CMD:+ and ${TT_DEVICE_RESET_FAILED}}" >&2
             return 1
         fi
         if ((waited % 60 == 0)); then
             ((${#quarantined[@]})) && echo "tt-device-lock: quarantined after a hang, skipped: ${quarantined[*]}" >&2
             if _tt_device_reset_pending; then
-                echo "tt-device-lock: a region is resetting the host, waiting (${waited}s)" >&2
+                echo "tt-device-lock: a whole-host reset is pending (pid $(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)), waiting (${waited}s)" >&2
             else
                 echo "tt-device-lock: all ${n} regions of ${TT_DEVICE_REGIONS} busy, waiting (${waited}s)" >&2
             fi
@@ -204,6 +262,7 @@ _tt_device_leftover_flags() {
         [[ -e "$f" ]] || continue
         if ( for c in $(tr '-' ' ' <<< "${f#/tmp/tt-device.dirty.}"); do
                  [[ "$c" =~ ^[0-9]+$ ]] || exit 1
+                 _tt_device_touch_shared "/tmp/tt-device.lock.chip$c"  # no lock file yet: nobody holds the chip
                  exec {fd}<"/tmp/tt-device.lock.chip$c" 2>/dev/null || exit 1
                  flock -n "$fd" || exit 1
              done ); then
@@ -212,39 +271,162 @@ _tt_device_leftover_flags() {
     done
 }
 
-tt_device_machine_reset_if_quarantined() {
-    [[ -n "${TT_DEVICE_REGIONS:-}" ]] || return 0
-    local helper cmd n0 n1 rc=0 fd
-    helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tt_regions.py"
-    cmd="$(python3 -I "$helper" machine-reset "$TT_DEVICE_REGIONS" 2>/dev/null)" || return 0
-    [[ -n "$cmd" ]] || return 0
-    [[ -n "$(_tt_device_leftover_flags)" ]] || return 0
-    echo "tt-device-lock: quarantined: $(_tt_device_leftover_flags | sed 's|/tmp/tt-device.dirty.||' | paste -sd' '); waiting for the running region jobs, then '$cmd'" >&2
-    (umask 000 && echo $$ > "$TT_DEVICE_RESET_PENDING") 2>/dev/null
-    [[ -e /tmp/tt-device.lock ]] || (umask 000 && : >> /tmp/tt-device.lock) 2>/dev/null
+# 0 while a failed machine reset is younger than TT_DEVICE_RESET_RETRY_S (default 1800 s).
+_tt_device_reset_failed_recently() {
+    local at
+    at="$(stat -c %Y "$TT_DEVICE_RESET_FAILED" 2>/dev/null)" || return 1
+    (( $(date +%s) - at < ${TT_DEVICE_RESET_RETRY_S:-1800} ))
+}
+
+# 0 when this process may start a machine reset now: the regions file has a machine_reset command, no reset is
+# pending and the last one did not fail recently.
+_tt_device_machine_reset_allowed() {
+    [[ -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" ]] || return 1
+    _tt_device_reset_pending && return 1
+    ! _tt_device_reset_failed_recently
+}
+
+# Who holds or waits for the host lock (pid and command), for the reset's progress lines.
+_tt_device_lock_holders() {
+    local p out=""
+    for p in $(lslocks --noheadings --raw --output PID,PATH 2>/dev/null \
+            | awk '$2 == "/tmp/tt-device.lock" && $1 != "0" {print $1}' | sort -u | head -8); do
+        [[ "$p" == "$$" ]] && continue
+        out+="${p} ($(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-100)); "
+    done
+    echo "${out:-unknown}"
+}
+
+# One machine_reset record in the run's device timing log: ok, drain s, reset s, devices, reason.
+_tt_device_reset_event() {
+    [[ -n "${TT_DEVICE_TIMING_LOG:-}" ]] || return 0
+    local reason="${5//\\/\\\\}"
+    reason="${reason//\"/\\\"}"
+    printf '{"event":"machine_reset","at_ms":%s,"ok":%s,"drain_s":%d,"seconds":%d,"devices":%d,"reason":"%s"}\n' \
+        "$(date +%s%3N)" "$1" "$2" "$3" "$4" "$reason" >> "$TT_DEVICE_TIMING_LOG" 2>/dev/null || true
+}
+
+# A failed machine reset: $1 what failed, $2 why the reset ran. The quarantine stays.
+_tt_device_reset_failed() {
+    echo "tt-device-lock: machine reset FAILED ($1): the quarantine stays; no new machine reset for ${TT_DEVICE_RESET_RETRY_S:-1800} s (remove ${TT_DEVICE_RESET_FAILED} after recovering the machine by hand)" >&2
+    (umask 000 && printf '%s pid %s: %s (reset for: %s)\n' "$(date '+%F %T')" "$$" "$1" "$2" > "$TT_DEVICE_RESET_FAILED") 2>/dev/null
+}
+
+# Reset the whole machine for reason $1 with the regions file's machine_reset command. Call it holding no device lock.
+# Returns 0 when no quarantine is left. See the header.
+tt_device_machine_reset() {
+    local reason="$1" cmd="${TT_DEVICE_MACHINE_RESET_CMD:-}" fd t0 drain n0 n1 rc=0
+    [[ -n "$cmd" ]] || return 1
+    if ! _tt_device_reset_marker claim; then
+        echo "tt-device-lock: a machine reset is already pending (pid $(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)); waiting for it" >&2
+        while _tt_device_reset_pending; do sleep 2; done
+        [[ -z "$(_tt_device_leftover_flags)" ]]
+        return
+    fi
+    if _tt_device_reset_failed_recently; then
+        _tt_device_reset_marker release
+        echo "tt-device-lock: no machine reset: the last one failed less than ${TT_DEVICE_RESET_RETRY_S:-1800} s ago ($(head -c 300 "$TT_DEVICE_RESET_FAILED" 2>/dev/null)); remove ${TT_DEVICE_RESET_FAILED} after recovering the machine by hand" >&2
+        return 1
+    fi
+    echo "tt-device-lock: machine reset (${reason}): new leases wait; waiting for the running region jobs to finish, then '${cmd}'" >&2
+    _tt_device_touch_shared /tmp/tt-device.lock
     exec {fd}</tmp/tt-device.lock
-    flock -x "$fd"
+    t0=$SECONDS
+    until flock -x -w "${TT_DEVICE_RESET_POLL_S:-60}" "$fd"; do
+        if ((SECONDS - t0 >= ${TT_DEVICE_RESET_DRAIN_MAX_S:-1800})); then
+            _tt_device_reset_failed "region jobs still running after $((SECONDS - t0)) s: $(_tt_device_lock_holders)" "$reason"
+            _tt_device_reset_event false "$((SECONDS - t0))" 0 0 "$reason"
+            exec {fd}<&-
+            _tt_device_reset_marker release
+            return 1
+        fi
+        echo "tt-device-lock: machine reset: still waiting for running region jobs ($((SECONDS - t0)) s): $(_tt_device_lock_holders)" >&2
+    done
+    drain=$((SECONDS - t0))
     # Holding the host lock exclusively, no region job runs: every dirty flag left is a quarantine.
     if compgen -G "/tmp/tt-device.dirty.*" > /dev/null; then
         n0=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
-        local t0=$SECONDS
-        bash -c "$cmd" >&2; rc=$?
+        t0=$SECONDS
+        # Its own session, with the stop signals ignored: a caller's timeout or Ctrl-C must not stop a reset halfway.
+        ( trap '' HUP INT TERM; exec env -u TT_VISIBLE_DEVICES setsid -w bash -c "$cmd" ) >&2
+        rc=$?
         n1=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
         if [[ $rc -eq 0 && $n1 -ge $n0 ]]; then
-            rm -f /tmp/tt-device.dirty.*
-            echo "tt-device-lock: machine reset done in $((SECONDS - t0)) s ($n1 devices); quarantine cleared" >&2
-            if [[ -n "${TT_DEVICE_TIMING_LOG:-}" ]]; then
-                printf '{"event":"machine_reset","at_ms":%s,"seconds":%d,"devices":%d}\n' "$(date +%s%3N)" "$((SECONDS - t0))" "$n1" \
-                    >> "$TT_DEVICE_TIMING_LOG" 2>/dev/null || true
-            fi
+            rm -f /tmp/tt-device.dirty.* "$TT_DEVICE_RESET_FAILED"
+            echo "tt-device-lock: machine reset done in $((SECONDS - t0)) s, after waiting ${drain} s for the running jobs ($n1 devices); quarantine cleared" >&2
+            _tt_device_reset_event true "$drain" "$((SECONDS - t0))" "$n1" "$reason"
+            rc=0
         else
-            echo "tt-device-lock: machine reset FAILED (exit $rc, devices $n0 -> $n1): the quarantine stays" >&2
+            _tt_device_reset_failed "exit $rc, devices $n0 -> $n1" "$reason"
+            _tt_device_reset_event false "$drain" "$((SECONDS - t0))" "$n1" "$reason"
             rc=1
         fi
+    else
+        echo "tt-device-lock: machine reset: nothing quarantined any more after the ${drain} s wait; no reset" >&2
     fi
-    flock -u "$fd"; exec {fd}<&-
-    rm -f "$TT_DEVICE_RESET_PENDING"
+    flock -u "$fd"
+    exec {fd}<&-
+    _tt_device_reset_marker release
     return $rc
+}
+
+# eval_test_runner.sh, at the start of a golden run (before any lease): reset when a region is quarantined.
+tt_device_machine_reset_if_quarantined() {
+    [[ -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" ]] || return 0
+    local flags
+    flags="$(_tt_device_leftover_flags | sed 's|/tmp/tt-device.dirty.||' | paste -sd' ')"
+    [[ -n "$flags" ]] || return 0
+    tt_device_machine_reset "chips ${flags} quarantined at the start of a golden run"
+}
+
+# A run's exit handler, once the run is over: a run that left its reset=none region dirty (a hang, stuck Ethernet
+# cores, a failed health check) lost the region. With a machine_reset command, give the chip and host locks back and
+# reset the machine now: the caller returns once it is done. No-op otherwise, and for a run stopped by a signal
+# (TT_DEVICE_SIGNALLED set: the next lease resets instead). $1: what happened, for the log.
+tt_device_recover_lost_region() {
+    [[ "${TT_DEVICE_RESET_SCOPE:-}" == none && -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" && -z "${TT_DEVICE_SIGNALLED:-}" ]] \
+        || return 0
+    [[ -n "${TT_DEVICE_DIRTY_FLAG:-}" && -e "$TT_DEVICE_DIRTY_FLAG" ]] || return 0
+    _tt_device_release_chips "${TT_DEVICE_CHIPS[@]}"
+    { flock -u 9; exec 9>&-; } 2>/dev/null
+    tt_device_machine_reset "region ${TT_DEVICE_REGION_NAME:-?} (chips $(IFS=,; echo "${TT_DEVICE_CHIPS[*]}")) lost: ${1:-its run left it dirty}"
+}
+
+# --- Repeat-hang guard (see the header) ---
+
+# Any reset=none region in the pool, or a leased one.
+_tt_device_hang_guarded() {
+    local line
+    for line in "${TT_DEVICE_REGION_POOL[@]}"; do
+        [[ "$(cut -f3 <<< "$line")" == none ]] && return 0
+    done
+    [[ "${TT_DEVICE_RESET_SCOPE:-}" == none ]]
+}
+
+# A short key for "the same run": the checkout and the words that select what it runs.
+tt_device_hang_key() {
+    printf '%s\0' "$@" | sha1sum | cut -c1-16
+}
+
+tt_device_record_hang() {
+    _tt_device_hang_guarded || return 0
+    _tt_device_touch_shared "$TT_DEVICE_HANG_LOG"
+    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "${TT_DEVICE_REGION_NAME:-?}" "${2//$'\t'/ }" \
+        >> "$TT_DEVICE_HANG_LOG" 2>/dev/null || true
+}
+
+tt_device_hang_guard() {
+    _tt_device_hang_guarded || return 0
+    local key="$1" label="$2" limit="${TT_DEVICE_HANG_LIMIT:-2}" window="${TT_DEVICE_HANG_WINDOW_S:-1800}"
+    local now hangs h seen="" again
+    now=$(date +%s)
+    mapfile -t hangs < <(awk -F'\t' -v k="$key" -v t="$((now - window))" '$2 == k && $1 >= t {print $1 "\t" $3}' \
+        "$TT_DEVICE_HANG_LOG" 2>/dev/null | sort -n)
+    ((${#hangs[@]} >= limit)) || return 0
+    for h in "${hangs[@]}"; do seen+="${seen:+, }$(date -d "@${h%%$'\t'*}" +%H:%M) on ${h#*$'\t'}"; done
+    again=$(( ${hangs[${#hangs[@]} - limit]%%$'\t'*} + window ))
+    echo "tt-device-lock: REFUSED: ${label} hung ${#hangs[@]} times in the last $((window / 60)) min (${seen}). On this machine every hang takes a device region out of service and resets the whole machine, stalling every other run. Find the cause in those runs' triage reports and fix it before running this again; it is accepted again at $(date -d "@${again}" +%H:%M)." >&2
+    return 1
 }
 
 # reset=none: this machine is never reset by an agent (tt_device_reset refuses; a clean run is released as it is).
@@ -254,19 +436,24 @@ tt_device_no_reset() {
 
 tt_device_reset() {
     if tt_device_no_reset; then
-        echo "tt-device-lock: region ${TT_DEVICE_REGION_NAME:-?} (chips ${TT_DEVICE_CHIPS[*]}): no agent reset on this machine (reset=none); it stays quarantined (${TT_DEVICE_DIRTY_FLAG}) until it is recovered (recover-hosts)" >&2
+        if [[ -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" ]]; then
+            echo "tt-device-lock: region ${TT_DEVICE_REGION_NAME:-?} (chips ${TT_DEVICE_CHIPS[*]}): no region reset on this machine (reset=none); it stays quarantined (${TT_DEVICE_DIRTY_FLAG}) and the whole machine resets when this run ends (machine_reset), once the other regions' running jobs finish" >&2
+        else
+            echo "tt-device-lock: region ${TT_DEVICE_REGION_NAME:-?} (chips ${TT_DEVICE_CHIPS[*]}): no agent reset on this machine (reset=none); it stays quarantined (${TT_DEVICE_DIRTY_FLAG}) until it is recovered (recover-hosts)" >&2
+        fi
         return 1
     fi
     if [[ "${TT_DEVICE_RESET_SCOPE:-boards}" == host && "$TT_DEVICE_LOCK_MODE" == "-s" ]]; then
         # These boards only reset as a whole host: wait for every other split run to finish (they hold fd 9's
         # lock shared), reset everything, then share the host again.
         echo "tt-device-lock: region ${TT_DEVICE_REGION_NAME:-?} needs a whole-host reset; waiting for the other regions" >&2
-        (umask 000 && echo $$ > "$TT_DEVICE_RESET_PENDING") 2>/dev/null
-        flock -x 9 || { rm -f "$TT_DEVICE_RESET_PENDING"; return 1; }
+        # Another whole-host reset pending: let it run (it needs this run's shared lock gone), then take the marker.
+        while ! _tt_device_reset_marker claim; do flock -u 9; sleep 2; flock -s 9; done
+        flock -x 9 || { _tt_device_reset_marker release; return 1; }
         env -u TT_VISIBLE_DEVICES tt-smi -r
         local rc=$?
         rm -f /tmp/tt-device.dirty.* 2>/dev/null  # every board was reset: other regions' flags are stale
-        rm -f "$TT_DEVICE_RESET_PENDING"
+        _tt_device_reset_marker release
         flock -s 9
         return $rc
     fi

@@ -81,7 +81,15 @@ _emit_device_timing() {
     fi
     return $ec
 }
-trap _emit_device_timing EXIT
+# The EXIT handler. _emit_device_timing goes first: it records the exit status from $?. A reset=none region (a Galaxy
+# row) this probe left dirty: once the probe is over, give the locks back and reset the machine (regions file
+# machine_reset; waits for the other regions' running jobs). No-op otherwise.
+_probe_on_exit() {
+    _emit_device_timing
+    declare -F emit_missing_ttexalens_warning >/dev/null && emit_missing_ttexalens_warning
+    tt_device_recover_lost_region "${TT_PROBE_LOST_REASON:-}"
+}
+trap _probe_on_exit EXIT
 
 # --- Parse flags ---
 DEV_MODE=false
@@ -186,7 +194,6 @@ emit_missing_ttexalens_warning() {
         echo "TT_PROBE: Install with: uv pip install -r tools/triage/requirements.txt"
     fi
 }
-trap '_emit_device_timing; emit_missing_ttexalens_warning' EXIT
 
 # --- Dev-mode instrumentation ---
 # Mirrors run_safe_pytest.sh --dev. On hardware this enables ebreak ASSERTs and
@@ -215,6 +222,14 @@ if [[ "$DEV_MODE" == true ]]; then
         export TT_METAL_WATCHER_DISABLE_ASSERT=1
         echo "TT_PROBE: [dev] asserts=ebreak llk_asserts=ON watcher=polling triage=ON timeout=${DISPATCH_TIMEOUT}s"
     fi
+fi
+
+# --- Repeat-hang guard (hardware; a machine with reset=none regions, see scripts/tt-device-lock.sh) ---
+# The same probe script from the same checkout that hung twice in the last 30 min is refused.
+HANG_KEY="$(tt_device_hang_key "$REPO_DIR" "$SCRIPT")"
+if [[ "$SIM_MODE" == false ]] && ! tt_device_hang_guard "$HANG_KEY" "this probe script (last saved as ${PROBE_REL})"; then
+    echo "TT_PROBE_ERROR: refused: this probe script hung repeatedly on this machine (see the message above)"
+    exit 3
 fi
 
 # --- Acquire flock (hardware only) ---
@@ -267,6 +282,7 @@ _signal_cleanup() {
     echo ""
     echo "TT_PROBE: Caught SIG${sig} — killing probe, marking device dirty"
     [[ "$SIM_MODE" == false ]] && touch "$DIRTY_FLAG" 2>/dev/null
+    TT_DEVICE_SIGNALLED=1  # no machine reset from a probe being stopped: the next lease does it
     if [[ -n "$CHILD_PID" ]]; then
         pkill -KILL -P "$CHILD_PID" 2>/dev/null || true
         kill -KILL "$CHILD_PID" 2>/dev/null || true
@@ -324,6 +340,10 @@ if [[ "$SIM_MODE" == true ]] && grep -q "hang watchdog fired" "$PROBE_STDOUT_LOG
     grep -A4 "hang watchdog fired" "$PROBE_STDOUT_LOG" > "$TRIAGE_LOG"
 fi
 if [[ -s "$TRIAGE_LOG" ]]; then
+    if [[ "$SIM_MODE" == false ]]; then
+        tt_device_record_hang "$HANG_KEY" "tt-probe ${REPO_DIR}: ${PROBE_REL}"
+        TT_PROBE_LOST_REASON="hang in ${PROBE_REL}"
+    fi
     echo "TT_PROBE: HANG DETECTED"
     cat "$TRIAGE_LOG"
     if [[ "$SIM_MODE" == false && -s "$TRIAGE_REPORT" ]]; then

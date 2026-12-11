@@ -169,6 +169,9 @@ _on_exit() {
     _emit_device_timing
     declare -F _print_total_runtime >/dev/null && _print_total_runtime
     declare -F emit_missing_ttexalens_warning >/dev/null && emit_missing_ttexalens_warning
+    # A reset=none region (a Galaxy row) this run left dirty: once the run is over, give the locks back and reset the
+    # machine (regions file machine_reset; waits for the other regions' running jobs). No-op otherwise.
+    tt_device_recover_lost_region "${SAFE_PYTEST_LOST_REASON:-}"
 }
 trap _on_exit EXIT
 
@@ -453,6 +456,16 @@ _print_total_runtime() {
     printf 'SAFE_PYTEST_TOTAL_RUNTIME: %dm%02ds (%ds total, device-lock-acquired -> exit)\n' \
         $((elapsed / 60)) $((elapsed % 60)) "$elapsed" >&2
 }
+
+# --- Repeat-hang guard (hardware; a machine with reset=none regions, see scripts/tt-device-lock.sh) ---
+# The same test selection from the same checkout that hung twice in the last 30 min is refused: on such a machine
+# every hang costs a device region and a machine reset that stalls every other run.
+HANG_KEY="$(tt_device_hang_key "$REPO_DIR" "${PYTEST_ARGS[@]}")"
+HANG_LABEL="$(printf '%q ' "${PYTEST_ARGS[@]}" | cut -c1-300)"
+if [[ "$SIM_MODE" == false ]] && ! tt_device_hang_guard "$HANG_KEY" "this test selection (${HANG_LABEL% })"; then
+    echo "SAFE_PYTEST_ERROR: refused: this test selection hung repeatedly on this machine (see the message above)"
+    exit 3
+fi
 
 # --- Acquire flock (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
@@ -801,6 +814,7 @@ _signal_cleanup() {
     echo ""
     echo "SAFE_PYTEST: Caught SIG${sig} — killing pytest, marking device dirty"
     [[ "$SIM_MODE" == false ]] && touch "$DIRTY_FLAG" 2>/dev/null
+    TT_DEVICE_SIGNALLED=1  # no machine reset from a run being stopped: the next lease does it
     if [[ -n "$CHILD_PID" ]]; then
         pkill -KILL -P "$CHILD_PID" 2>/dev/null || true
         kill -KILL "$CHILD_PID" 2>/dev/null || true
@@ -867,6 +881,7 @@ fi
 _clear_dirty_flag() {
     if [[ "$ETH_STUCK" == true ]] && declare -F tt_device_no_reset >/dev/null && tt_device_no_reset; then
         echo "SAFE_PYTEST: Active Ethernet cores stuck after the run; no reset on this machine (reset=none): region quarantined"
+        SAFE_PYTEST_LOST_REASON="active Ethernet cores stuck after the run"
     elif [[ "$ETH_STUCK" == true ]]; then
         echo "SAFE_PYTEST: Active Ethernet cores stuck after the run, resetting device..."
         if tt_device_reset; then
@@ -927,6 +942,8 @@ fi
 # stuck Ethernet cores (ETH_STUCK above), which reset on every exit path.
 if [[ "$IS_HANG" == true ]]; then
     if [[ "$SIM_MODE" == false ]]; then
+        tt_device_record_hang "$HANG_KEY" "run_safe_pytest ${REPO_DIR}: ${HANG_LABEL% }"
+        SAFE_PYTEST_LOST_REASON="hang in ${HANG_LABEL% }"
         echo "SAFE_PYTEST: Resetting device..."
         if tt_device_reset; then
             sleep 2

@@ -34,9 +34,11 @@ boards only reset as a whole: a reset waits until every other region is idle and
 agents must not reset it; recovery is the site's recover-hosts): never reset; a clean run releases the region as it
 is, and a hang quarantines it (leasing skips it while its dirty flag exists).
 machine_reset (opt-in, a machine the infra may recover itself, e.g. a Galaxy whose owner allows "tt-smi -glx_reset"):
-the command that resets the WHOLE machine. eval_test_runner.sh runs it at the start of a golden run when a region is
-quarantined: new leases hold off, it waits for every running region job, resets, checks every chip came back, and
-clears the quarantine flags (tt-device-lock.sh tt_device_machine_reset_if_quarantined). Never mid-test.
+the command that resets the WHOLE machine as soon as a region is lost: the run that lost it runs it at its end, once
+it has given its locks back (run_safe_pytest.sh, tt-probe.sh, eval_test_runner.sh), and leasing runs it when it finds
+a quarantine nobody reset (a run killed halfway). New leases hold off, it waits for every running region job, resets,
+checks every chip came back, and clears the quarantine flags; one reset at a time, a failed one is not retried for
+30 min (tt-device-lock.sh tt_device_machine_reset). Never mid-test.
 
 Commands:
     tt_regions.py check <file>                   validate; print the regions
@@ -279,8 +281,11 @@ def main(argv=None):
         choices=RESET_SCOPES,
         help="default: none for more than 8 chips (a Galaxy: no agent reset), else boards",
     )
-    g.add_argument("--machine-reset", help="whole-machine reset command the infra may run at safe points "
-                   "(e.g. 'tt-smi -glx_reset'); omitted = never")
+    g.add_argument(
+        "--machine-reset",
+        help="whole-machine reset command the infra runs as soon as a region is lost "
+        "(e.g. 'tt-smi -glx_reset'); omitted = never",
+    )
     g.add_argument("--prefix", default="r")
     g.add_argument("--out")
     g.set_defaults(fn=cmd_gen)
