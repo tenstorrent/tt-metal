@@ -4,6 +4,13 @@
 its own execution for every M from a cost model; there is no per-shape program config to tune. The weight's storage
 dtype and math fidelity are the only choices left to the model.
 
+The op is C++ (`ttnn/cpp/ttnn/operations/experimental/automatmul`: the planner, the cost models, the program factories,
+the weight preparation); this package is its Python face (argument checks, the torch-side weight split, the weight
+objects; see Files). The Python planner that the C++ op was ported from (`_pyref`) was removed on 2026-12-11 (DESIGN.md
+§2.34). Python module names in the dated sections below (`_bands.py`, `_cost_bands.py`, `_cost2d.py`, `_mode1d.py`,
+`_rowsmode.py`, `_l1s.py`, `_hw.py`, `_clockcal.py`, ...) name that removed code; the C++ op carries the same functions
+under `device/model/` (pricing and planning), `device/<mode>/` (program factories) and `device/amm_hw.cpp`.
+
 ```python
 import ttnn
 amm = ttnn.experimental.automatmul
@@ -169,7 +176,8 @@ shape, and no estimate is scaled to measured times.
 | 2D, M / N chunks | Consecutive programs when one config does not fit L1 (M), or when a wide N would leave K-blocks thinner than ~4 tiles (N). | Fitting L1. | Each N chunk re-reads the whole activation. |
 | **ROWS** (narrow N, M >= 110 row tiles) | Every core computes whole output rows (1-2 row tiles over all 110 cores) and reads its own activation rows; the weight is resident in every core, multicast once per grid rectangle. | The activation dominates: its reads are spread over the whole grid (~365 GB/s, vs ~230 from 2D's one reader column). qsa_kv M=4096 98 us vs 108 for 2D. | The weight must fit L1 next to the activation; cores with two rows set the tail. |
 
-**Cost models** (`_cost2d.py`, `_cost_bands.py`; derivation, constants and validation in qwen38-mm-bw/fp_model
+**Cost models** (C++ `device/model/`: `cost2d.cpp`, `cost_bands*.cpp`, `cost_rows.cpp`, `cost1d*.cpp`, `clock.cpp`,
+`noc.cpp`; derivation, constants and validation in qwen38-mm-bw/fp_model
 REPORT_2D.md / REPORT_BANDS.md, constants in MEAS_dm.md / MEAS_cp.md). Every constant is a measured hardware rate,
 latency or cycle count with its source next to it; there are no fitted end-to-end factors.
 
@@ -209,7 +217,7 @@ variants and 2D configs with N chunks are all close).
 | 2D: every grid split, subblock (one row of the widest width <= 4 dividing the last column, below HiFi4 also the widest dividing pcn with the last column padded), every K block up to the cap that fits L1, both activation senders, both weight senders where program_2d builds the read-ahead one (pcm <= 2), M chunks (fewest that fit) x N chunks 1-4 | The configuration space program_2d builds; the model prices each (K blocks that are not multiples of the 8 banks are priced by the bank balance of their pages, two-block configs by the reload, padding by the padded compute, each N chunk's activation re-read as a program of its own). |
 
 **Data-movement choices inside a BANDS program**: priced per candidate (`variants()`), the cheapest is built
-(`plan.terms["variant"]`):
+(`w.last_info`: `swap`, `compact`, `corner`, ...):
 
 | choice | options | how it is decided |
 |---|---|---|
@@ -220,7 +228,7 @@ variants and 2D configs with N chunks are all close).
 | L1-interleaved activation at decode | BANDS like a DRAM activation (the pull-relay rule was removed 2026-11-18: it never measured faster than the noswap BANDS variants, MEAS_dm s10.12-10.18; 5120x1024 HiFi4 M=8 15.65 vs 14.27 us on one die, 42 vs 15 us on the 27B 1x4 mesh) | priced |
 
 
-**Choices inside a 2D program**: all priced (`_cost2d.choose`), including tt-metal's vs automatmul's activation sender
+**Choices inside a 2D program**: all priced (`cost2d::choose`), including tt-metal's vs automatmul's activation sender
 and the read-ahead weight sender. Where the model prices two configs within 0.05 % (a tie), the activation sender that
 measured faster wins (automatmul's below HiFi4 with <= 8 M tiles per core, tt-metal's at HiFi4), then fewer cores.
 
@@ -229,8 +237,8 @@ model ranks first), qsa_kv M=1024 DRAM (8-tile K block 30.7 us beats 4 tiles 35.
 shared_fused M >= 512 run 14-25 % faster than modelled).
 
 Inspect a decision with `w.plan(M, th=32, io="dram" | "l1")` (the chosen plan and the candidates that were priced) and,
-after a call, `w.last_info`. Force a path with `amm.matmul(a, w, plan="2D" | "BANDS" | "ROWS" | P)`. Offline (no
-device): `_cost_bands.offline_weight(K, N, dtype, fidelity, anchor=6).plan(M)`, or `handover/estimate_time.py --offline`.
+after a call, `w.last_info`. Force a path with `amm.matmul(a, w, plan="2D" | "BANDS" | "ROWS" | P)`. There is no
+offline (device-free) planner entry point in the package since the Python planner was removed (DESIGN.md §4 NPY-1).
 
 Tiny tiles: with M <= 16 the planner prefers 8- or 16-row tiles (`amm.input_tile_height(w, M)`). 32-row tiles always
 work; at decode they cost only the extra activation bytes.
@@ -290,7 +298,7 @@ shapes, M = 64, 128) faster on 17 / 20, median 0.70x, losing up to 5 % on narrow
 86-95 % of the busiest DRAM channel's rate.
 
 Kernels: `l1s_astream.cpp` (activation senders and output writer), with the stock `wstream.cpp` and `compute.cpp`.
-Program builder: `_l1s.py`. Tests: `tests/ttnn/unit_tests/operations/matmul/test_automatmul_l1s.py`.
+Program builder: C++ `device/l1s/` with the BANDS factory (`device/bands/bands_program.cpp`). Tests: `tests/ttnn/unit_tests/operations/matmul/test_automatmul_l1s.py`.
 
 ## Fused activation
 
@@ -319,7 +327,7 @@ defines (`AMM_SFPU_ACT`, `AMM_ACT_P0..2`). Where it runs:
 | 2D | the last K block, per output subblock, after the partials reload and the last block's matmul |
 | ROWS, L1S | as BANDS (same compute kernel) |
 
-**Implementations (2026-11-18, `kernels/amm_act.h`, `_hw.act_variant`).** The epilogue form rides in P2 of the
+**Implementations (2026-11-18, `kernels/amm_act.h`, C++ `hw::act_variant`).** The epilogue form rides in P2 of the
 activation key (tt-metal's third kernel parameter, unused by every fused op), so plans, programs and prices are keyed
 on it. A bf16 output runs form 4 (since 2026-11-24: form H's instructions on an SFPLOADMACRO co-issue modulo schedule,
 at the issue-slot floor; see below and DESIGN.md §2.15) with the rows form at decode (the SFPU on the valid rows only);
@@ -390,7 +398,7 @@ pack thread's SFPU against the math thread's next subblock. It already holds in 
 subblock). In the full-sync BANDS Dst path nothing remains to overlap: all of K ends at once. That path's remedy is
 fewer tiles per core, i.e. the column split, which the planner prices.
 
-**Cost** (`_hw.ACT_AB`, a + b r cycles per output tile, r = SFPU rows covered; `kernels/act_probe.cpp`, QB2
+**Cost** (C++ `hw::act_ab`, a + b r cycles per output tile, r = SFPU rows covered; `kernels/act_probe.cpp`, QB2
 p02t05 / p01t01, 2026-11-18; a2_bench.py probe; fit residual <= 9 cycles):
 
 | op | tt-metal fp32 (b / row; 32 / 16 / 4 rows) | exp_21f form 1, removed (b; 32 rows) | form H (b; 32 / 16 / 4 rows) |
@@ -420,7 +428,7 @@ erf gelu at M = 2048: +95.0 (FAST=1) / +32.4 (H) / +116.8 (unfused). (SwiGLU's "
 gate silu at M = 32 was the model's outlier with FAST=1 (planner picks column split 3, device +8.5 us against a modelled
 +2.4: W3's column-split price); with form H's cheaper SFPU the planner keeps column split 1 and pays +2.5.
 
-**K-split / spill partials** (`_hw.p32_partials`). compute.cpp copied the fp32 partials into Dst
+**K-split / spill partials** (the Python `_hw.p32_partials`, removed; the C++ factories size them). compute.cpp copied the fp32 partials into Dst
 through SrcA (TF32). That cost accuracy on the K-split sum: 83.4 -> 85.6 % correctly rounded, up to 25-77 ulp on
 near-zero outputs. It also limited an fp32 output to 6.5e-4 / 4.9e-4 relative error, against 3.1e-4 on the Dst path.
 Now cb_recv (the K-split partials) always unpacks straight to Dst (UnpackToDestFp32, as the 2D / 1D kernels do):
@@ -455,12 +463,12 @@ weights cannot be paired (their columns are not in pair order): prepare from tor
 **fp32 output.** `dtype=ttnn.float32`: the output CB and tensor are fp32 and the fp32 Dst / partials are packed as they
 are (after the activation or SwiGLU); everything else is unchanged. The bf16 output is this tensor rounded by the packer.
 
-**Pricing** (the activation's hook pattern): `_hw.act_tail_cycles` with `ACT_CYC["SWIGLU"]` per computed tile (estimate
+**Pricing** (the activation's hook pattern): `hw::act_tail_cycles` with `act_ab["SWIGLU"]` per computed tile (estimate
 882 / faces 0-1 445 cycles, one silu + one multiply per pair over two tiles, until `test_automatmul_epi.py::
-test_swiglu_sfpu_cycles` measures it); `_hw.out_scale(act, dtype)` (output bytes per computed tile vs bf16: 0.5 SwiGLU,
-2 fp32) scales every model's output writes, output DRAM / NoC bytes and output CBs (`_cost_bands` BANDS / ROWS, `_cost2d`
-and `_mode1d` through the candidates' `oscale` / `ocb`); `AutoMatmulWeight.epi_kw` passes the pair constraint to the 2D /
-1D candidates. Plans and programs are cached per (activation, output dtype).
+test_swiglu_sfpu_cycles` measures it); `hw::out_scale(act, dtype)` (output bytes per computed tile vs bf16: 0.5 SwiGLU,
+2 fp32) scales every model's output writes, output DRAM / NoC bytes and output CBs (`cost_bands` BANDS / ROWS, `cost2d`
+and `cost1d` through the candidates' `oscale` / `ocb`); the planner passes the pair constraint to the 2D / 1D
+candidates. Plans and programs are cached per (activation, output dtype).
 
 Model prices (offline, `qwen38-mm-bw/fp_model/gaps`), us per call, fused vs the two matmuls (gate with fused silu + up,
 the `ttnn.mul` not counted): 27B MLP 5120 x 2 x 4352 bf4 LoFi M = 1 / 32: 55.8 / 57.1 vs 60.6 / 61.7; M = 128 / 160 (1D):
@@ -529,7 +537,7 @@ Tests: `test_automatmul_raw.py`.
 
 ## 1D activation-multicast mode (M = 33-512; W2, 2026-11-17)
 
-`_mode1d.py`: tt-metal's `MatmulMultiCoreReuseMultiCast1DProgramConfig` (mcast_in0) rebuilt on the automatmul weight.
+C++ `device/mode1d/`: tt-metal's `MatmulMultiCoreReuseMultiCast1DProgramConfig` (mcast_in0) rebuilt on the automatmul weight.
 n = ceil(Nt / pcn) cores, each with the whole activation (per_core_M = Mt) and pcn output columns; one in0 sender reads
 each K block (DRAM or L1 interleaved) and multicasts it, from NoC1's start corner (SE), into the cores' bounding box;
 every core reads its own weight columns (strip rows, `mm2d_in1_sender_writer.cpp` with `SKIP_MCAST`) and writes its
@@ -543,7 +551,7 @@ Switches: `AMM_1D` (default 1: in the planner since 2026-11-18, see the last two
 out; `plan="1D"` forces it); experiments
 `AMM_1D_PLACE=blind|near`, `AMM_1D_IN0=tt|amm`, `AMM_1D_CORNER=0|1`, `AMM_1D_IBW`, `AMM_1D_SUB=HxW`.
 
-Cost model (in `_mode1d.py`, on `_cost2d`'s constants and terms: page reads incl. the 34-cycle L1 page and issue costs,
+Cost model (C++ `device/model/cost1d*.cpp`, on `cost2d`'s constants and terms: page reads incl. the 34-cycle L1 page and issue costs,
 request queue, linked multicast + MC_2S, own-core slot chain, per-reader cap, compute, reload, writer table, TDP clock).
 Its own terms: the start-corner reservation over the rectangle span (MEAS_dm s3), and the DRAM delivery of the per-core
 strip reads, measured directly with the 1D read pattern alone (`stream/probes/fp/w2_rd1d.py`, 17 configurations of 9
@@ -607,22 +615,31 @@ Measured (QB2 p04t03, TTOP; one die; sustained protocol; results in `qwen38-mm-b
 
 ## Files
 
-* `__init__.py`: public API and argument checks
-* `_bands.py`: weight conversion, planner, BANDS program builder, program cache
-* `_mm2d.py`: 2D multicast program builder and its config choice (priced by `_cost2d.py`)
-* `_rowsmode.py`: ROWS program builder (priced by `_cost_bands.py`)
-* `_cost2d.py`: 2D time model and the shared AICLK (TDP contour) model
-* `_cost_bands.py`: BANDS and ROWS time models, die geometry, offline weights
-* `_l1s.py`: sharded L1 activations and outputs
-* `_hw.py`: measured cycles per tile pair, strip widths, core geometry helpers
-* `kernels/`: `amm_act.h` (fused activation epilogue, half-tile form), `act_probe.cpp` / `act_probe_io.cpp` (SFPU cycle
+The package (`ttnn/ttnn/_experimental/automatmul/`):
+* `__init__.py`: public API, argument checks, the torch-side weight split, the weight objects; every call goes to the
+  C++ op (`ttnn.experimental.automatmul_*` bindings, `automatmul_nanobind.cpp`)
+* `_ccl.py`: the fused collectives' prices, path choice and persistent buffers (from the C++ op), for tests
+* `_debug.py`: the C++ op's experiment hooks (`AMM_DEBUG`, `force()`)
+* `kernels/`: the device kernels the C++ factories build from (the package passes their directory as `kernel_dir`):
+  `amm_act.h` (fused activation epilogue, half-tile form), `act_probe.cpp` / `act_probe_io.cpp` (SFPU cycle
   measurement, not used by the op), `mm2d_in1_receiver_writer.cpp` (tt-metal's 2D receiver-writer with permuted output
   columns, in-place interleaved weights only), `wstream.cpp` (BANDS weight stream + forwarding), `astream_out.cpp` (activation senders + output writer;
   also ROWS' per-core reader), `l1s_astream.cpp` (the same reading input shards), `compute.cpp` (BANDS / ROWS
   compute), `mm2d_compute.cpp` (2D compute), `mm_fast.h` (the matmul inner loop: one MOP run per output row, unpack
   addresses advanced in hardware, within 0.1-1 cycle per tile pair of the FPU), `mm2d_in1_sender_writer.cpp` (2D weight
   sender reading the strips), `mm2d_in0_sender.cpp` (2D activation sender with read-ahead),
-  `wdist.cpp` (ROWS weight distribution), `coord_probe.cpp` (reads core NoC coordinates once per device)
+  `wdist.cpp` (ROWS weight distribution); `clk_*.cpp` and `coord_probe.cpp` belonged to the removed Python clock
+  calibration and coordinate probe (no C++ user yet; DESIGN.md §4 NPY-1)
+
+The op (`ttnn/cpp/ttnn/operations/experimental/automatmul/`):
+* `automatmul.cpp`, `native_matmul.cpp`, `matmul_io.cpp`, `automatmul_ops.cpp`: the call path (I/O conversions, planning
+  per call signature, launch); `weight_prep.cpp`: `prepare_weight`'s layouts; `die_contour.cpp`: the per-die clock
+  contour; `ccl_ops.cpp`: the fused collectives; `automatmul_nanobind.cpp`: the bindings
+* `device/model/`: the planner (`planner.cpp`, `plan_bands.cpp`, `call_path.cpp`) and the cost models (`cost_bands*.cpp`,
+  `cost_rows.cpp`, `cost2d.cpp`, `cost1d*.cpp`, `il_req.hpp`, `clock.cpp`, `noc.cpp`, `dispatch.cpp`)
+* `device/bands/`, `device/mm2d/`, `device/mode1d/`, `device/rows/`, `device/l1s/`, `device/mlp/`, `device/ccl/`: the
+  program factories; `device/amm_hw.cpp` (cycle tables, activation keys and defines, strip widths), `device/amm_guard.hpp`
+  (the K5 / K6 / K7 broadcast rules), `device/arg_tables.cpp`, `device/amm_debug.cpp`
 
 Tests: `tests/ttnn/unit_tests/operations/matmul/test_automatmul.py`, `test_automatmul_l1s.py`, `test_automatmul_act.py`,
 `test_automatmul_epi.py` (SwiGLU, fp32 output)
@@ -692,9 +709,10 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
 
 * **Clock.** Galaxy sites cap each chip's TDP (75 W on exabox `bh_110a_sc16`; 130-190 W on other racks; firmware
   default 130 W). At 75 W a chip runs on the 0.800 GHz floor from about 88 busy cores up. automatmul ships a measured
-  75 W contour and uses it for a Galaxy chip with no cached calibration; under any other cap run
-  `amm.calibrate_clock(device)` once per chip (about 2.5 min on a Galaxy chip: 1 s / 2 s probe runs, since the firmware
-  takes up to ~0.6 s to settle). The cache is keyed by chip id, firmware and TDP limit.
+  75 W contour and uses it for a Galaxy chip with no cached calibration. Under any other cap a chip needs its own
+  contour in the cache (keyed by chip id, firmware and TDP limit) or `AMM_DIE_CONTOUR`; the probe that measured one,
+  `calibrate_clock`, was Python and went with the Python planner (DESIGN.md §2.34, §4 NPY-1): until the C++ op has
+  one, such a chip is priced on the default contour.
 * **Fused collectives (GCL, 2026-12-01).** `all_gather_matmul` / `matmul_reduce_scatter` run on the 8 x 4 mesh on
   either axis: pass `cluster_axis` to `prepare_ag_weight` / `prepare_rs_weight` (0: the four 8-die columns, the TP8
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x

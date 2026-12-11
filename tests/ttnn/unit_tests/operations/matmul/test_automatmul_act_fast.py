@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul activation epilogue implementations (kernels/amm_act.h; _hw.act_variant: form 4 = form H with
+"""automatmul activation epilogue implementations (kernels/amm_act.h; the C++ hw::act_variant: form 4 = form H with
 SFPLOADMACRO co-issue and the rows form for a bf16 output; the debug hooks ACT_FAST (0 = tt-metal's fp32-accurate forms,
 3 = form H) / ACT_ROWS=0 (faces 0-1) give the references):
   * accuracy of the bf16-grade forms (silu, sigmoid, gelu, gelu_tanh, SwiGLU) against fp64 torch in every mode, with
@@ -10,7 +10,7 @@ SFPLOADMACRO co-issue and the rows form for a bf16 output; the debug hooks ACT_F
   * the rows form is an exact rearrangement: bit-identical to the faces 0-1 epilogue on every valid row;
   * form H with SFPLOADMACRO co-issue (4) is form H's arithmetic in another schedule: bit-identical to 3 everywhere;
   * an fp32 output keeps tt-metal's fp32-accurate forms;
-  * pack-thread cycles per tile of every form (act_probe.cpp): the source of _hw.ACT_AB."""
+  * pack-thread cycles per tile of every form (act_probe.cpp): the source of the C++ hw::act_ab table."""
 import contextlib
 import math
 import os
@@ -270,12 +270,13 @@ def test_lm_identical(device, case, act):
 def test_fp32_out_keeps_accurate(device, act):
     """dtype=float32: the fp32-accurate forms whatever ACT_FAST says (the key's P2 has no fast bits); the result is
     within TF32 of fp64"""
-    from ttnn._experimental.automatmul import _hw as H
+    key = amm._op().automatmul_act_key  # the C++ op's hw::act_key / act_variant
 
-    assert H.act_fast(H.act_variant(H.act_key(act), "bf16")) == 4  # the default form for a bf16 output
+    p2 = key(act, variant=True)[3]
+    assert (p2 & 3) | (4 if p2 & 8 else 0) == 4  # the default form for a bf16 output (hw::act_fast)
     with Env(fast=3, rows=1):
-        assert H.act_variant(H.act_key(act), "fp32")[3] & 3 == 0
-        assert H.act_variant(H.act_key(act), "bf16")[3] & 3 == 3
+        assert key(act, ttnn.float32, variant=True)[3] & 3 == 0
+        assert key(act, ttnn.bfloat16, variant=True)[3] & 3 == 3
         got, g, _ = run_act(device, act, 32, 2560, 1024 if act != "swiglu" else 512, dtype=ttnn.float32, scale=2.0)
     rel = float((got.double() - g).pow(2).mean().sqrt() / g.pow(2).mean().sqrt())
     print(f"FP32OUT {act} rel_rms {rel:.3e}")
@@ -285,8 +286,6 @@ def test_fp32_out_keeps_accurate(device, act):
 # ---------------------------------------------------------------------------------------------- cycle probe
 def probe_cycles(device, defs, R, pack=False):
     """pack-thread AICLK cycles of R passes over 8 Dst tiles (kernels/act_probe.cpp, runtime R)"""
-    from ttnn._experimental.automatmul import _hw as H
-
     torch.manual_seed(0)
     x = ttnn.from_torch(torch.randn(32, 256) * 2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     out = ttnn.from_torch(torch.zeros(1, 512), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
@@ -294,7 +293,7 @@ def probe_cycles(device, defs, R, pack=False):
     rt = ttnn.RuntimeArgs()
     rt[0][0] = [x.buffer_address(), out.buffer_address()]
     io = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(H.KDIR, "act_probe_io.cpp"),
+        kernel_source=os.path.join(amm.KDIR, "act_probe_io.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core,
         compile_time_args=ttnn.TensorAccessorArgs(x).get_compile_time_args()
@@ -308,7 +307,7 @@ def probe_cycles(device, defs, R, pack=False):
     crt = ttnn.RuntimeArgs()
     crt[0][0] = [R]
     ck = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(H.KDIR, "act_probe.cpp"),
+        kernel_source=os.path.join(amm.KDIR, "act_probe.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core,
         compile_time_args=[0],
@@ -338,14 +337,14 @@ def per_tile(device, defs, pack=False, r1=8, r2=136):
 
 
 def probe_defs(act, fast=0, rows=0):
-    """act_probe defines for an activation name, a fast form (0 .. 4) and the rows covered (0: whole tile)"""
-    from ttnn._experimental.automatmul import _hw as H
-
+    """act_probe defines for an activation name, a fast form (0 .. 4) and the rows covered (0: whole tile): the C++
+    op's hw::act_key / act_defines"""
     if act is None:
         return []
-    k = H.act_key(act)
-    k = (k[0], k[1], k[2], (fast & 3) | (8 if fast & 4 else 0))
-    return [d for d in H.act_defines(k, half=rows or False) if d[0] != "AMM_PACK_RELU"]
+    op = amm._op()
+    k = op.automatmul_act_key(act)
+    k = "KEY:%s:%d:%d:%d" % (k[0], k[1], k[2], (fast & 3) | (8 if fast & 4 else 0))
+    return [d for d in op.automatmul_act_defines(k, rows or 0) if d[0] != "AMM_PACK_RELU"]
 
 
 PROBE_FORMS = {"silu": (0, 3, 4), "sigmoid": (0, 3, 4), "gelu": (0, 3, 4), "gelu_tanh": (0, 3, 4), "swiglu": (0, 3, 4)}
@@ -353,7 +352,7 @@ PROBE_FORMS = {"silu": (0, 3, 4), "sigmoid": (0, 3, 4), "gelu": (0, 3, 4), "gelu
 
 def test_act_fast_cycles(device):
     """pack-thread cycles per output tile: SFPU only (whole tile, faces 0-1, rows 8, rows 4) and the epilogue with its
-    packs over the packs alone (whole tile), every form; prints ACTCYC lines (the source of _hw.ACT_AB)"""
+    packs over the packs alone (whole tile), every form; prints ACTCYC lines (the source of the C++ hw::act_ab table)"""
     base = per_tile(device, [])
     pack0 = per_tile(device, [], pack=True)
     print(f"ACTCYC base sfpu_pass {base:.2f} pack_only {pack0:.2f}")
@@ -369,7 +368,7 @@ def test_act_fast_cycles(device):
 
 def test_act_selu_softplus_cycles(device):
     """NAT round 3: pack-thread cycles per tile of tt-metal's SELU / SOFTPLUS forms (whole tile and faces 0-1), the
-    measurement _hw.ACT_AB's entries for them come from; prints ACTCYC lines"""
+    measurement the C++ hw::act_ab entries for them come from; prints ACTCYC lines"""
     base = per_tile(device, [])
     for act in ("selu", "softplus"):
         full = per_tile(device, probe_defs(act, 0, 0)) - base

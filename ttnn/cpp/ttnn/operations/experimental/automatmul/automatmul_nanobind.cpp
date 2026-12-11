@@ -90,7 +90,7 @@ void bind_automatmul(nb::module_& mod) {
     nb::class_<prim::LaunchSpec>(
         mod,
         "AutomatmulLaunchSpec",
-        R"doc(One planned automatmul program: the descriptor the Python builder made and where the io addresses
+        R"doc(One planned automatmul program: its program descriptor and where the io addresses
         (0 activation, 1 weight, 2 output) go. Built once per call signature.)doc")
         .def(
             "__init__",
@@ -732,11 +732,52 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("dtype") = nb::none(),
         nb::arg("cb_room") = nb::none(),
         nb::arg("kernel_dir") = "",
-        R"doc(The program a C++ factory builds for these tensors (before the arg-table conversion): on-device parity of
-        compile-time args, defines and CBs against the Python builders.)doc");
+        R"doc(The program a C++ factory builds for these tensors (before the arg-table conversion): its compile-time
+        args, defines and CBs, for inspection.)doc");
 
     mod.def("automatmul_generation", &amm::generation);
     mod.def("automatmul_bump_generation", &amm::bump_generation);
+
+    // NPY (2026-12-11): the activation-key helpers (hw::act_*) for the epilogue tests and the SFPU cycle probes
+    // (kernels/act_probe.cpp), which read them from the removed Python planner before. activation: what the package
+    // passes to automatmul_matmul (a name, or "KEY:op:p0:p1:p2"); a key comes back as (op, p0, p1, p2).
+    mod.def(
+        "automatmul_act_key",
+        [](const std::optional<std::string>& activation,
+           const std::optional<tt::tt_metal::DataType>& dtype,
+           bool variant) -> std::optional<std::tuple<std::string, uint32_t, uint32_t, uint32_t>> {
+            auto k = prim::hw::act_key(activation);
+            if (variant) {
+                k = prim::hw::act_variant(k, amm::odt_of(dtype));
+            }
+            if (!k.has_value()) {
+                return std::nullopt;
+            }
+            return std::make_tuple(k->op, k->p0, k->p1, k->p2);
+        },
+        nb::arg("activation"),
+        nb::arg("dtype") = nb::none(),
+        nb::arg("variant") = false,
+        R"doc(The activation's key (op, p0, p1, p2), or None; variant=True: with the epilogue form bits a call with
+        output dtype `dtype` (None: bf16) runs under the current debug hooks (hw::act_variant).)doc");
+    mod.def(
+        "automatmul_act_half",
+        [](const std::optional<std::string>& activation, uint32_t M, uint32_t th) {
+            return prim::hw::act_half(prim::hw::act_key(activation), M, th);
+        },
+        nb::arg("activation"),
+        nb::arg("M"),
+        nb::arg("th"),
+        R"doc(Rows of every output tile the epilogue covers when it may run on part of a tile, else 0 (hw::act_half).)doc");
+    mod.def(
+        "automatmul_act_defines",
+        [](const std::optional<std::string>& activation, uint32_t half) {
+            return prim::hw::act_defines(prim::hw::act_key(activation), half);
+        },
+        nb::arg("activation"),
+        nb::arg("half") = 0,
+        R"doc([(name, value)]: the compute-kernel defines of the activation (kernels/amm_act.h; hw::act_defines); half:
+        the rows covered on part of a tile (0: whole tiles).)doc");
 
     // ---- the registered ops (ttnn.experimental.automatmul_*): the package ttnn.experimental.automatmul calls these
     namespace ops = ttnn::operations::experimental;

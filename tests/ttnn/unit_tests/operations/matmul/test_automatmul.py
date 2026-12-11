@@ -313,7 +313,7 @@ def test_automatmul_wraps_ttnn_weight(device, M):
 
 
 # VOC (2026-11-26): strip widths with no common weight ring within the ring budget (w / w + 1 with w > 8: 9 / 10 at
-# 4096 x 9728; the vocabulary head's 60 / 61 at 5120 x 62080) run on slot-padded rings (_bands.width_rings / ring_slot,
+# 4096 x 9728; the vocabulary head's 60 / 61 at 5120 x 62080) run on slot-padded rings (bands_geometry width_rings / ring_slot,
 # AMM_WSLOT in wstream.cpp / compute.cpp): decode (P1), M bands with forwarding partners (P2, P3), the K split, L1 input,
 # fp32 output and the L1-sharded GATHER program.
 @pytest.mark.parametrize("M, plan, in_l1", [(1, "P1c1k1", False), (32, "P1c1k1", False), (8, "P1c1k1", True),

@@ -13,8 +13,8 @@ set_target_properties(
             api
 )
 
-# The kernels ship with the Python package (ttnn/ttnn/_experimental/automatmul/kernels): the planner and the program
-# builders that reference them are Python. This target is the per-call launch path only.
+# The kernels ship with the Python package (ttnn/ttnn/_experimental/automatmul/kernels); the package passes their
+# directory to the op (kernel_dir). The planner, the cost models and the program factories are this target.
 target_sources(
     ttnn_op_experimental_automatmul
     PUBLIC
@@ -26,7 +26,8 @@ target_sources(
         ${TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS}
 )
 
-# the first-principles model must round as its Python reference does (no FMA contraction): parity is bit-exact
+# the first-principles model rounds without FMA contraction: its prices (and so its picks) stay as measured and recorded
+# (DESIGN.md; the Python parity reference it was checked against bit for bit was removed, §2.34)
 set_source_files_properties(
     device/model/noc.cpp
     device/model/clock.cpp
