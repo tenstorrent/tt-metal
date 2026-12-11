@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Runs one op call of the model on the device and checks it against the host op of
+``tt_host_fallback``, from inputs made like the model's: the test files ``generate_op_tests.py``
+writes call ``check_call``.
+"""
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.vision.classification.vit.quasar.tt.tt_host_fallback import (
+    _TORCH_DTYPES,
+    _reason,
+    _tensors,
+    forced,
+    qttnn,
+)
+
+PCC = 0.99
+# Largest difference allowed, as a fraction of the largest host value: PCC alone misses a wrong scale or
+# offset, and a few wrong tiles in a large output.
+MAX_DIFF = 0.1
+
+# Stands for the test's device in a call's arguments.
+DEVICE = object()
+
+
+class T:
+    """An input tensor: its spec, and values from ``choices``, else integers in [``low``, ``high``]
+    (``unique`` ones if asked), else floats of mean ``mean`` and spread ``std`` clipped to [``low``,
+    ``high``], ``special_share`` of them replaced by ``specials``. ``memory_config`` None makes a host
+    tensor."""
+
+    def __init__(
+        self,
+        shape,
+        dtype,
+        layout,
+        memory_config,
+        choices=None,
+        low=0,
+        high=1,
+        unique=False,
+        mean=0.0,
+        std=1.0,
+        specials=(),
+        special_share=0.0,
+    ):
+        self.shape, self.dtype, self.layout, self.memory_config = shape, dtype, layout, memory_config
+        self.choices, self.low, self.high, self.unique, self.mean, self.std = choices, low, high, unique, mean, std
+        self.specials, self.special_share = specials, special_share
+
+    def values(self, generator):
+        shape, torch_dtype = self.shape, _TORCH_DTYPES[self.dtype]
+        if self.choices is not None:
+            choices = torch.tensor(self.choices, dtype=torch.float64)
+            index = torch.randint(len(self.choices), shape, generator=generator)
+            return choices[index].to(torch_dtype)
+        if not torch_dtype.is_floating_point:
+            count = int(torch.Size(shape).numel())
+            if self.unique and self.high - self.low + 1 >= count:
+                drawn = torch.randperm(self.high - self.low + 1, generator=generator)[:count] + self.low
+            else:
+                drawn = torch.randint(self.low, self.high + 1, (count,), generator=generator)
+            return drawn.reshape(shape).to(torch_dtype)
+        # Spread as the model's values are, not evenly over their range: a few outliers set the range,
+        # and evenly drawn q and k of an unscaled attention give logits no bf16 softmax resolves.
+        drawn = self.mean + self.std * torch.randn(shape, generator=generator, dtype=torch.float64)
+        drawn = drawn.clamp(self.low, self.high)
+        if self.specials:
+            replaced = torch.rand(shape, generator=generator) < self.special_share
+            specials = torch.tensor(self.specials, dtype=torch.float64)
+            drawn = torch.where(
+                replaced, specials[torch.randint(len(self.specials), shape, generator=generator)], drawn
+            )
+        return drawn.to(torch_dtype)
+
+    def make(self, device, generator):
+        values = self.values(generator)
+        if self.memory_config is None:
+            return ttnn.from_torch(values, dtype=self.dtype, layout=self.layout)
+        return ttnn.from_torch(
+            values, dtype=self.dtype, layout=self.layout, device=device, memory_config=self.memory_config
+        )
+
+
+def _build(value, device, generator):
+    if value is DEVICE:
+        return device
+    if isinstance(value, T):
+        return value.make(device, generator)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_build(item, device, generator) for item in value)
+    if isinstance(value, dict):
+        return {key: _build(item, device, generator) for key, item in value.items()}
+    return value
+
+
+def _run(name, device, args, kwargs, where, device_error=None):
+    """The call's tensor outputs in torch, with every device tensor of the call freed:
+    the inputs fill L1 as they did in the model, which had room for one call at a time. An op that
+    raises ``device_error`` is an expected failure; any other error fails the test."""
+    generator = torch.Generator().manual_seed(0)
+    args, kwargs = _build(args, device, generator), _build(kwargs, device, generator)
+    with forced(where):
+        try:
+            result = getattr(qttnn, name)(*args, **kwargs)
+        except RuntimeError as error:
+            if device_error is not None and _reason(error) == device_error:
+                pytest.xfail(device_error)
+            raise
+    outputs = result if isinstance(result, (tuple, list)) else (result,)
+    outputs = [ttnn.to_torch(output) for output in outputs if isinstance(output, ttnn.Tensor)]
+    for tensor in _tensors([args, list(kwargs.values()), result]):
+        if ttnn.is_tensor_storage_on_device(tensor) and tensor.is_allocated():
+            ttnn.deallocate(tensor)
+    return outputs
+
+
+def _mismatch(host, dev):
+    """Why the device output does not match the host output, or None."""
+    if not host.is_floating_point():
+        return None if torch.equal(host.long(), dev.long()) else f"{(host.long() != dev.long()).sum()} values differ"
+    # float64: products of large outputs, exp's included, overflow float32.
+    host, dev = host.flatten().double(), dev.flatten().double()
+    both_inf = torch.isinf(host) & (host == dev)
+    host, dev = torch.where(both_inf, 0, host), torch.where(both_inf, 0, dev)
+    if torch.equal(host, dev):
+        return None
+    inf_nan = f"inf/nan host {host.isinf().sum()}/{host.isnan().sum()} device {dev.isinf().sum()}/{dev.isnan().sum()}"
+    if not (host.isfinite().all() and dev.isfinite().all()):
+        return inf_nan
+    diff, scale = (host - dev).abs().max().item(), host.abs().max().item()
+    if not diff <= MAX_DIFF * max(scale, 1e-6):
+        return f"max diff {diff:.4g}, max host value {scale:.4g}"
+    # A constant or one-value output has no correlation to measure; the difference check covers it.
+    if host.numel() > 1 and host.std() > 0:
+        pcc = torch.corrcoef(torch.stack([host, dev]))[0, 1].item()
+        if not pcc >= PCC:
+            return f"PCC {pcc:.5f}, max diff {diff:.4g}"
+    return None
+
+
+def check_call(name, device, args, kwargs, device_error=None):
+    """``qttnn.<name>(*args, **kwargs)`` on the device matches the host op. ``device_error``: the
+    reason the op raised on the device in the recorded run; the same error again is an xfail."""
+    expected = _run(name, device, args, kwargs, "host")
+    actual = _run(name, device, args, kwargs, "device", device_error)
+    assert len(actual) == len(expected), f"{len(actual)} device outputs, {len(expected)} host outputs"
+    for i, (host, dev) in enumerate(zip(expected, actual)):
+        assert host.numel() == dev.numel(), f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
+        mismatch = _mismatch(host, dev)
+        assert mismatch is None, f"output {i}: {mismatch}"

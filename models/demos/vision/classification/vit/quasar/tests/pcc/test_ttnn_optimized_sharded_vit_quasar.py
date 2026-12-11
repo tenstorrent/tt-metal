@@ -162,6 +162,8 @@ def test_vit_attention(device, model_name, batch_size, sequence_size, model_loca
         custom_preprocessor=ttnn_optimized_sharded_vit.custom_preprocessor,
     )
 
+    # In the model's placement (block-sharded L1, or DRAM when the model runs from DRAM): the bfloat16 input
+    # does not fit interleaved in the L1 of a small grid.
     encoder_input = ttnn.from_torch(
         torch_hidden_states,
         dtype=ttnn.bfloat16,
@@ -238,6 +240,8 @@ def test_vit_layer(device, model_name, batch_size, sequence_size, model_location
         device=device,
     )
 
+    # In the model's placement (block-sharded L1, or DRAM when the model runs from DRAM): the bfloat16 input
+    # does not fit interleaved in the L1 of a small grid.
     encoder_input = ttnn.from_torch(
         torch_hidden_states,
         dtype=ttnn.bfloat16,
@@ -281,6 +285,8 @@ def test_vit_encoder(device, model_name, batch_size, sequence_size, model_locati
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=device,
+        # vit_encoder moves it to the model's placement; the bfloat16 input does not fit interleaved in the L1 of a
+        # small grid.
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
