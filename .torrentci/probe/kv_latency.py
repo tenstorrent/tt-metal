@@ -59,9 +59,9 @@ def proxy_addr():
     return u.hostname, u.port
 
 
-def http_client():
+def http_client(timeout=10):
     h, p = proxy_addr()
-    return http.client.HTTPConnection(h, p, timeout=10)
+    return http.client.HTTPConnection(h, p, timeout=timeout)
 
 
 def path(k):
@@ -84,13 +84,23 @@ def bench_proxy(size, conc):
     lat, wall, st = run_phase(conc, keys, http_client, lambda c, k: http_req(c, "PUT", k, body))
     out["put"] = summarize(lat, wall, {"status": st})
     # PUT is write-behind: wait until every object is visible upstream.
-    c = http_client()
+    c = http_client(120)
     t0 = time.time()
     pending = list(keys)
-    while pending and time.time() - t0 < 120:
-        pending = [k for k in pending if http_req(c, "HEAD", k) != 200]
+    first_head = None
+    while pending and time.time() - t0 < 150:
+        t1 = time.time()
+        try:
+            pending = [k for k in pending if http_req(c, "HEAD", k) != 200]
+        except Exception as e:
+            print("drain HEAD error", repr(e), "after", round(time.time() - t1, 1), "s", flush=True)
+            c = http_client(120)
+        if first_head is None:
+            first_head = round(time.time() - t1, 2)
+            print("first drain pass took", first_head, "s,", len(pending), "pending", flush=True)
         if pending:
             time.sleep(0.2)
+    out["first_drain_pass_s"] = first_head
     out["upload_drain_s"] = round(time.time() - t0, 2)
     out["not_visible_after_drain"] = len(pending)
     lat, wall, st = run_phase(conc, keys, http_client, lambda c, k: http_req(c, "GET", k))
