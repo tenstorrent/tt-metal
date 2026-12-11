@@ -664,13 +664,19 @@
   sp_config: sc1
 
 - name: "(Kimi-K3.1) media on a 4x4 stage: bit-exact eager splice, traced vs torch, traced production shape, video refs over H2D"
+  # The 4x4 tests open a torus fabric and skip on a CI Galaxy without this profile, so each run must pass a test.
+  fabric_profile: torus_xy
   cmd: |
     timeout -k 1m 5m mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -e
+      set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
       T=models/demos/deepseek_v3_d_p/tests
-      $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_splice_4x4.py $T/kimi_k3/test_media_splice_traced.py -k "4x4" -vvv --tb=short
-      $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_refs_h2d.py -vvv --tb=short
+      passed() {  # passed <command...>: the command passes at least one test
+        "$@" 2>&1 | tee /tmp/k31_media_4x4.out
+        grep -qE "[0-9]+ passed" /tmp/k31_media_4x4.out || { echo "::error::no test passed (skipped?): $*"; exit 1; }
+      }
+      passed $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_splice_4x4.py $T/kimi_k3/test_media_splice_traced.py -k "4x4" -vvv --tb=short
+      passed $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_refs_h2d.py -vvv --tb=short
     '
   test_type: k31_media_splice_4x4
   test_tags: [kimi_k3_1, media, k31_media_splice_4x4]
@@ -740,15 +746,16 @@
   budget_type: demo
   sp_config: sc1
 
-- name: "(Kimi-K3-2.8T) MoonViT-V2 vision attention and block accuracy 64k, full model small-image accuracy and traced perf, real weights"
+- name: "(Kimi-K3-2.8T) MoonViT-V2 vision attention and block accuracy 64k, full model small-image and video accuracy and traced perf, real weights"
   # Attention and block: sampled rows from each ring chip vs an fp32 CPU reference.
-  # Full model: a 48x48-patch image vs an fp32 CPU reference.
+  # Full model: a 48x48-patch image and video chunks of 2 to 4 frames, one on two chips, vs an fp32 CPU reference.
+  # Media module: videos between images through prepare and encode.
   # Perf: traced full model on the largest grid, time only.
   # Real weights from the MXFP4 checkpoint, the only K3 checkpoint on Weka with the vision weights.
   # The tests skip without it, so the job checks for it first.
   fabric_profile: torus_xy
   cmd: |
-    timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
       set -e
       export OMP_NUM_THREADS=$(nproc)
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
@@ -758,14 +765,15 @@
         models/experimental/kimi_k3_moonvit_v2/tests/test_vision_block.py \
         models/experimental/kimi_k3_moonvit_v2/tests/test_full_size.py \
         models/experimental/kimi_k3_moonvit_v2/tests/test_vision_model.py \
-        -m real -k "real_rows_from_each_chip or model_trace_perf or small_image" -vvv --tb=short
+        models/experimental/kimi_k3_moonvit_v2/tests/test_media_encoder.py \
+        -m real -k "real_rows_from_each_chip or model_trace_perf or small_image or vision_model_video or encode_video" -vvv --tb=short
     '
   test_type: kimi_k3_moonvit
   test_tags: [kimi_k3, accuracy]
   test_group: module
   skus:
     bh_sc1:
-      timeout: 12
+      timeout: 17
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -1779,6 +1787,37 @@
   team: shield
   budget_type: demo
   sp_config: sc4
+
+# Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
+# above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary) and 5 slots, the most one galaxy holds
+# at the 1M context (run_multirank_pcc.sh). Perf only, as on SC4: the output-finite check, and throughput and TTFT at
+# @1020k gated on perf_baselines.json glm54/sc1.
+- name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_sc1]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      # Measured by hand on bh-glx-120-c02u02 (dff6b4908f2): the launcher took 8 min -- the rank ready 360-425 s after
+      # launch, the 204-chunk request 77 s, the step over ~25 s after that. The bound is the SC4 leg's, for the
+      # slowest failing run: the launcher's 25 min readiness wait, <=2 min of request, 10.5 min for the stall
+      # watchdog, 10.25 min of stacks and tt-triage, then the exit trap's Inspector collection (<=2 min) and summary
+      # and Gantt (<=5 min): ~55 min. 62 min leaves 7 min over it.
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
 
 
 # SC1 model perf jobs (Kimi-K3, Kimi-K3.1, GLM-5.3): one per model, all run the same way. Two 4x4 stages, one per tray

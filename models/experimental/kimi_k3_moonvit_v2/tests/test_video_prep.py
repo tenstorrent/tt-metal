@@ -12,7 +12,7 @@ import math
 import numpy as np
 import pytest
 
-from models.experimental.kimi_k3_moonvit_v2.tt import image_prep, video_prep
+from models.experimental.kimi_k3_moonvit_v2.tt import host_fill, image_prep, video_prep
 
 
 # Clips whose token counts Moonshot's hosted K3 estimator gave (SGLang's test_kimi_k3_video_plan_matches_hosted_api):
@@ -119,6 +119,33 @@ def test_video_chunks_resize_each_frame_as_an_image_at_the_frame_limit(config):
         for frame, i in zip(chunk, indices):
             assert np.array_equal(frame, image_prep.resize_array(frames[i], resize))
     assert chunks[0].shape[1:] == (plan.frame.grid_h * 14, plan.frame.grid_w * 14, 3)
+
+
+def test_video_chunks_on_the_pool_match_each_frame_resized_alone(config):
+    """A video large enough that its frames are resized on several pool threads, each into its chunk's array, gives
+    the chunks that resizing every frame alone gives, bit for bit, the shorter last chunk included."""
+    frames = np.random.default_rng(1).integers(0, 256, (11, 720, 1280, 3), dtype=np.uint8)
+    chunks, _, plan = video_prep.video_chunks(frames, 8.0, config)
+    assert [c.shape[0] for c in chunks] == [4, 4, 3]
+    assert len(plan.indices) * chunks[0][0].size >= 2 * host_fill.MIN_TASK_ELEMENTS
+    resize = video_prep.frame_config(config)
+    for chunk, indices in zip(chunks, plan.chunks):
+        assert chunk.flags.c_contiguous and chunk.flags.owndata
+        for frame, i in zip(chunk, indices):
+            assert np.array_equal(frame, image_prep.resize_array(frames[i], resize))
+
+
+def test_resize_array_into_out(config, expect_error):
+    """`out` receives the padded result and is returned; an array of another shape or type is refused."""
+    image = np.random.default_rng(2).integers(0, 256, (200, 300, 3), dtype=np.uint8)
+    expected = image_prep.resize_array(image, config)
+    out = np.full(expected.shape, 9, np.uint8)
+    assert image_prep.resize_array(image, config, out=out) is out
+    assert np.array_equal(out, expected)
+    with expect_error(ValueError, "out must be uint8"):
+        image_prep.resize_array(image, config, out=np.empty((1, *expected.shape[1:]), np.uint8))
+    with expect_error(ValueError, "out must be uint8"):
+        image_prep.resize_array(image, config, out=np.empty(expected.shape, np.float32))
 
 
 def test_video_chunks_last_chunk_is_shorter(config):

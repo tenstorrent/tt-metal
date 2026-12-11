@@ -185,6 +185,7 @@ class K3Video:
 K3Item = K3Image | K3Video
 # The stored value's kind of each item type (`service/format.py`).
 KIND_OF = {K3Image: "image", K3Video: "video"}
+KINDS = tuple(KIND_OF.values())
 
 
 def _clear_frames(error: BaseException) -> None:
@@ -247,9 +248,11 @@ class KimiK3Media:
         self.config = MoonViTConfig.from_hf_config(hf_config)
         self.hidden = self.config.text_hidden_size
         # <|media_pad|>: the frontend renders the chat with one <|media_pad|> per image or video as its media prompts,
-        # so each item arrives as this one token. expansion replaces it with the item's whole prompt.
+        # so each item arrives as this one token. expansion replaces it with the item's whole prompt. A service takes
+        # the kinds it serves from this map; "video" is listed because `stored_row_layout` tells it how to store a
+        # video's chunks.
         pad = hf_config["media_placeholder_token_id"]
-        self.placeholder_token_ids = {"image": pad, "video": pad}
+        self.placeholder_token_ids = dict.fromkeys(KINDS, pad)
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
         source = tokenizer_source(weights_path)
         self.tokenizer = load_tokenizer(source)
@@ -290,7 +293,7 @@ class KimiK3Media:
         fits the device's rows as one grid. With `plan`, the video's `video_plan`, media is only the frames the plan
         samples, in order, and the item is the same as for every frame without it.
         """
-        if kind not in self.placeholder_token_ids:
+        if kind not in KINDS:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
         if kind == "video":
             if fps is None:
@@ -381,7 +384,7 @@ class KimiK3Media:
         mesh_device of None; RuntimeError for a second load before close. A failed load frees what it put on the chips
         before it raises.
         """
-        if kind not in self.placeholder_token_ids:
+        if kind not in KINDS:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
         if self._stub or self._model is not None or self._traces is not None:
             raise RuntimeError("load after load: close first")

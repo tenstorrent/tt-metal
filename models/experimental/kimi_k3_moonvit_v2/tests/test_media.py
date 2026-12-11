@@ -260,7 +260,7 @@ def test_video_expansion(media):
     frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
     item = media.prepare("video", frames, fps=10.0)
     runs = media.expansion(item)
-    pad = media.placeholder_token_ids["video"]
+    pad = media.placeholder_token_ids["image"]
     assert [n for token, n in runs if token == pad] == [item.chunk_tokens] * len(item.chunks)
     assert all(n == 1 for token, n in runs if token != pad)
     text = media.tokenizer.decode([token for token, _ in runs])

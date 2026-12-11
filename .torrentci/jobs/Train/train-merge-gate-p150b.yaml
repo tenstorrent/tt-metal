@@ -11,6 +11,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -24,11 +25,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -36,6 +37,14 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
       LOGURU_LEVEL: INFO
       TT_LOGGER_LEVEL: warn
       TT_METAL_RUNTIME_ROOT: /workspace
@@ -71,6 +80,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -84,11 +94,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -96,6 +106,14 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
       LOGURU_LEVEL: INFO
       TT_LOGGER_LEVEL: warn
       TT_METAL_RUNTIME_ROOT: /workspace
@@ -131,6 +149,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -144,11 +163,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -156,6 +175,14 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
       LOGURU_LEVEL: INFO
       TT_LOGGER_LEVEL: warn
       TT_METAL_RUNTIME_ROOT: /workspace
@@ -191,6 +218,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -204,11 +232,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -216,6 +244,14 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
       LOGURU_LEVEL: INFO
       TT_LOGGER_LEVEL: warn
       TT_METAL_RUNTIME_ROOT: /workspace

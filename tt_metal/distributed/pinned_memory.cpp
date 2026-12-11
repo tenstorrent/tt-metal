@@ -21,7 +21,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
-#include "impl/dispatch/system_memory_manager.hpp"
+#include "impl/dispatch/host_cq.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
@@ -330,8 +330,7 @@ void PinnedMemoryImpl::add_barrier_event(const distributed::MeshEvent& event) {
         bool all_devices_completed = true;
         for (const auto& coord : event.impl().device_range()) {
             auto* physical_device = event.device()->impl().get_device(coord);
-            if (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
-                event.impl().id()) {
+            if (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
                 all_devices_completed = false;
                 break;
             }
@@ -485,25 +484,4 @@ std::shared_ptr<PinnedMemory> HostBufferGetPinnedMemory(HostBuffer& host_buffer)
     return HostBufferPinnedMemoryHelper::GetPinnedMemory(host_buffer);
 }
 
-class ShardDataTransferHelper {
-public:
-    static void SetPinnedMemory(
-        distributed::ShardDataTransfer& shard_data_transfer, std::shared_ptr<PinnedMemory> pinned_memory) {
-        shard_data_transfer.pinned_memory_ = std::move(pinned_memory);
-    }
-    static const std::shared_ptr<PinnedMemory>& GetPinnedMemory(
-        const distributed::ShardDataTransfer& shard_data_transfer) {
-        return shard_data_transfer.pinned_memory_;
-    }
-};
-
-void ShardDataTransferSetPinnedMemory(
-    distributed::ShardDataTransfer& shard_data_transfer, std::shared_ptr<PinnedMemory> pinned_memory) {
-    ShardDataTransferHelper::SetPinnedMemory(shard_data_transfer, std::move(pinned_memory));
-}
-
-const std::shared_ptr<PinnedMemory>& ShardDataTransferGetPinnedMemory(
-    const distributed::ShardDataTransfer& shard_data_transfer) {
-    return ShardDataTransferHelper::GetPinnedMemory(shard_data_transfer);
-}
 }  // namespace tt::tt_metal::experimental

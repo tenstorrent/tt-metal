@@ -217,9 +217,7 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
             if (!nd.has_value() || nd->shard_shape.rank() != 1) {
                 return;
             }
-            const uint32_t alignment = mc.buffer_type() == tt::tt_metal::BufferType::DRAM
-                                           ? props.dram_alignment()
-                                           : props.node_local_mem_alignment();
+            const uint32_t alignment = props.alignment(mc.buffer_type());
             const uint32_t shard_bytes = nd->shard_shape[0] * element_size;
             if (shard_bytes % alignment == 0) {
                 return;
