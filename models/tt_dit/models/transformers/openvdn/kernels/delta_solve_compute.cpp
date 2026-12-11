@@ -54,6 +54,8 @@ constexpr uint32_t cb_b_lo = 15;
 // outputs, fp32
 constexpr uint32_t cb_tr = 16;
 constexpr uint32_t cb_inj = 17;
+constexpr uint32_t cb_tr_hi = 18;  // bf16, with split_t
+constexpr uint32_t cb_tr_lo = 19;
 
 constexpr uint32_t IDENTITY = 0, ZEROS = 1, START = 2;
 
@@ -130,6 +132,7 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
 
 void kernel_main() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
+    constexpr bool split_t = get_compile_time_arg_val(2) != 0;  // transition out as bf16 hi / lo parts
     const uint32_t num_matrices = get_arg_val<uint32_t>(0);
     // A core of the second set of matrices (no alpha, see delta_solve's `extra`) computes no transition.
     const bool has_alpha = get_compile_time_arg_val(1) != 0 && get_arg_val<uint32_t>(1) != 0;
@@ -233,11 +236,23 @@ void kernel_main() {
                     mul_binary_tile(0, 1, 0);
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, cb_tr);
+                    if constexpr (split_t) {
+                        pack_to(0, cb_tmp);
+                        pack_to(0, cb_tr_hi);
+                    } else {
+                        pack_to(0, cb_tr);
+                    }
                     tile_regs_release();
                 }
             }
             cb_pop_front(cb_alpha, NT);
+            if constexpr (split_t) {
+                // The scan's operand split, once here rather than in each of its cores at every step.
+                cb_wait_front(cb_tmp, TILES);
+                cb_wait_front(cb_tr_hi, TILES);
+                make_lo(cb_tmp, cb_tr_hi, cb_tr_lo, 0);
+                cb_pop_front(cb_tmp, TILES);
+            }
         }
 
         // injection = B X.

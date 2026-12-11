@@ -276,6 +276,72 @@ def test_state_gather_kernel(mesh_device, text_state):
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("frames", [35, 102])
+@pytest.mark.parametrize("text_state", [False, True], ids=["zero_start", "text_start"])
+def test_frame_scan_split_kernel(mesh_device, frames, text_state):
+    """`kernels.frame_scan_split` (one state tile per core, row peers exchanging every step) vs the reference's
+    `run_scans` (fp32 bars, as test_frame_scan_kernel) and vs `kernels.frame_scan` on the same split transition."""
+    gen = torch.Generator().manual_seed(3)
+    f, h = frames, 2
+    key, value, beta = _inputs(f, h, 1008, "correlated", gen)
+    a_ref, b_ref = ref.frame_statistics(key, value, beta)
+    alpha = 0.8 + 0.2 * torch.rand(f, h, HEAD_DIM, generator=gen)
+    t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
+    start = 0.5 * j_ref[0] if text_state else None
+    prefix_ref, suffix_ref = ref.run_scans(t_ref, j_ref, start)
+
+    def dev(x):
+        return tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+
+    t_tt, j_tt = dev(t_ref), dev(j_ref)
+    parts = ops.split_bf16(t_tt, 2)
+    start_tt = None if start is None else dev(start.unsqueeze(0))
+    prefix, suffix = kernels.frame_scan_split(tuple(parts), j_tt, text_state=start_tt)
+    tag = f"{'text_start' if text_state else 'zero_start'}-F{f}"
+    p_out, s_out = ttnn.to_torch(prefix).double(), ttnn.to_torch(suffix).double()
+    _check(f"frame_scan_split_prefix[{tag}]", p_out, prefix_ref, shape=tag)
+    _check(f"frame_scan_split_suffix[{tag}]", s_out, suffix_ref, shape=tag)
+    p_old, s_old = kernels.frame_scan(t_tt, j_tt, text_state=start_tt)
+    for name, new, old in (("prefix", p_out, p_old), ("suffix", s_out, s_old)):
+        pcc, rmse = _metrics(new, ttnn.to_torch(old).double())
+        logger.info(f"frame_scan_split vs frame_scan {name} [{tag}]: PCC {pcc:.8f}, RMSE/std {rmse:.2e}")
+
+    for name, fn in (
+        ("frame_scan", lambda: kernels.frame_scan(t_tt, j_tt, text_state=start_tt)),
+        ("frame_scan_split", lambda: kernels.frame_scan_split(tuple(parts), j_tt, text_state=start_tt)),
+    ):
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(10):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"{name} [{tag}]: {(time.perf_counter() - t0) * 1e3 / 10:.3f} ms per launch")
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_delta_solve_split_transition(mesh_device):
+    """`delta_solve(split_transition=True)`: hi + lo equals the fp32 transition of the plain launch (to the bf16
+    split's 16 bits), the injection is unchanged."""
+    gen = torch.Generator().manual_seed(9)
+    key, value, beta = _inputs(35, 2, 1008, "correlated", gen)
+    a_ref, b_ref = ref.frame_statistics(key, value, beta)
+    alpha = 0.8 + 0.2 * torch.rand(35, 2, HEAD_DIM, generator=gen)
+
+    def dev(x):
+        return tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+
+    a, b, alpha_tt = dev(a_ref), dev(b_ref), dev(alpha.reshape(35, 2, 1, HEAD_DIM))
+    t, j = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0)
+    (t_hi, t_lo), j2 = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, split_transition=True)
+    assert bool((ttnn.to_torch(j) == ttnn.to_torch(j2)).all()), "injection differs"
+    t32 = ttnn.to_torch(t).double()
+    parts = ttnn.to_torch(t_hi).double() + ttnn.to_torch(t_lo).double()
+    err = ((parts - t32).abs().max() / t32.abs().max()).item()
+    logger.info(f"delta_solve split transition: max |hi + lo - t| / max |t| = {err:.2e}")
+    assert err < 2.0**-14
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_delta_solve_joint_text(mesh_device):
     """`kernels.delta_solve(..., extra=text)`: the frames' solve (35 frames x 2 heads, with alpha) and the text
     state's (64 tokens, 2 heads, no alpha) in one launch. The frames' outputs must equal the frames-only launch bit for
