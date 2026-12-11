@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // JIT-compile tests for tensor_accessor::is_local_page_valid, the device rule for which pages of a node's L1 region
-// hold sharded tensor data. Each kernel checks the rule with static_assert, so a wrong answer fails the compile
+// hold tensor data. Each kernel checks the rule with static_assert, so a wrong answer fails the compile
 // (mock Wormhole).
 
 #include <gtest/gtest.h>
@@ -136,6 +136,24 @@ void kernel_main() {}
 TEST_F(ProgramSpecTestGen1, CPU_NoPageIsValidOnANodeWithoutABank) {
     // A node outside the tensor's shard grid holds no tensor data.
     Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kNoBankSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// An interleaved bank whose first 2 slots hold pages; its next slot is padding.
+constexpr const char* kInterleavedSource = R"(
+#include "internal/tensor/lta_layout.h"
+using tensor_accessor::is_local_page_valid;
+constexpr tensor_accessor::LtaLayout kLayout{.is_interleaved = true, .num_valid_pages = 2};
+static_assert(is_local_page_valid(kLayout, 0));
+static_assert(is_local_page_valid(kLayout, 1));
+static_assert(!is_local_page_valid(kLayout, 2));
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecTestGen1, CPU_OnlyTheFirstValidPagesOfAnInterleavedBankAreValid) {
+    // On an interleaved bank, the pages after the bank's last page of tensor data are padding.
+    Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kInterleavedSource));
 
     EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
 }

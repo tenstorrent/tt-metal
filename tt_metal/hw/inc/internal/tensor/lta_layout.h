@@ -11,9 +11,9 @@
 
 namespace tensor_accessor {
 
-// The layout of a sharded tensor's pages in one node's L1 region, as a LocalTensorAccessor sees it.
+// The layout of a tensor's pages in one node's L1 region, as a LocalTensorAccessor sees it.
 // Plain data, so that an LLK operand can carry a copy.
-// Invariant: rank <= MAX_RANK, and every shape dim is nonzero.
+// Invariant: for a sharded tensor, rank <= MAX_RANK, and every shape dim is nonzero.
 struct LtaLayout {
     uint32_t rank = 0;
     uint32_t num_banks = 0;
@@ -23,6 +23,10 @@ struct LtaLayout {
     bool is_shard_contiguous = false;
     uint32_t tensor_shape_in_pages[MAX_RANK] = {};
     uint32_t shard_shape_in_pages[MAX_RANK] = {};
+    // An interleaved tensor: only num_valid_pages is used.
+    bool is_interleaved = false;
+    // For an interleaved tensor, the number of this node's local pages that hold data: they are the first ones.
+    uint32_t num_valid_pages = 0;
 };
 
 // Returns whether page `local_page` of this node's L1 region holds tensor data.
