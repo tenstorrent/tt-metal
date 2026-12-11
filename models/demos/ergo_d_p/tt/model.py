@@ -88,8 +88,8 @@ class ErgoModel:
         with_embedding=True,
         with_head=True,
         expert_dtype=ttnn.bfloat4_b,
-        movable_experts=False,
-        expert_replicas=False,
+        movable_experts=True,
+        expert_replicas=True,
     ):
         assert movable_experts or not expert_replicas, "expert replicas need movable experts"
         self.mesh_device = mesh_device

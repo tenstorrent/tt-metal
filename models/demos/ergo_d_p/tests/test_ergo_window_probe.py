@@ -201,7 +201,7 @@ def test_window_replicas_exact(mesh_device, device_params):
     """100K logits with planned swaps and replicas equal those of fixed identity and final placements, bit for bit."""
     adapter = get_adapter("ergo_d_p")
     params = _params(adapter, 64, DEPTH, 1)
-    hf_config, runtime = _runtime(mesh_device, adapter, params, online_expert_swaps=True, expert_replicas=True)
+    hf_config, runtime = _runtime(mesh_device, adapter, params)
     kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     runtime.compile(kv)
     ids = json.loads(TTFT_DOC.read_text())["ids"][:THROUGHPUT_TOKENS]

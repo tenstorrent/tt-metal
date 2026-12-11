@@ -45,7 +45,7 @@ from .runners.adapters.ergo import ErgoKvCaches
 
 
 class ErgoPrefillRuntime(TtPrefillRuntime):
-    def __init__(self, *args, online_expert_swaps: bool = False, expert_replicas: bool = False, **kwargs):
+    def __init__(self, *args, online_expert_swaps: bool = True, expert_replicas: bool = True, **kwargs):
         self.online_expert_swaps = online_expert_swaps
         self.expert_replicas = expert_replicas
         super().__init__(*args, **kwargs)
