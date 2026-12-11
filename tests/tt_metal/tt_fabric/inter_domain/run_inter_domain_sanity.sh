@@ -44,6 +44,7 @@ MGD_B=${4:-$MGD_A}
 
 OUT=${OUT:-$(mktemp -d)}
 mkdir -p "$OUT"
+rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}

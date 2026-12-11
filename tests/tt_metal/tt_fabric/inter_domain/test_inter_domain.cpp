@@ -381,7 +381,7 @@ bool wait_settled(const std::vector<InterDomainPort>& ports) {
     return true;
 }
 
-// domain + 1: no stream word is 0, the cleared receive buffer's value
+// domain + 1: the same words as with domains numbered from 1
 uint32_t relay_pattern(uint32_t domain, uint32_t slot, uint32_t round, uint32_t i) {
     return ((domain + 1) << 24) ^ (slot << 16) ^ (round << 12) ^ (i * 0x9E3779B9u);
 }
@@ -432,6 +432,7 @@ protected:
     bool saved_graph_builder_ = false;
     bool saved_inter_domain_ = false;
     bool saved_telemetry_ = false;
+    tt::llrt::FabricTelemetrySettings saved_telemetry_settings_;
 
     LocalChipMap chips_;
     CableMap cables_;
@@ -468,6 +469,7 @@ protected:
         saved_graph_builder_ = rto.get_fabric_graph_builder();
         saved_inter_domain_ = rto.get_fabric_inter_domain();
         saved_telemetry_ = rto.get_enable_fabric_telemetry();
+        saved_telemetry_settings_ = rto.get_fabric_telemetry_settings();
         active_ = true;
         rto.set_fabric_graph_builder(true);
         rto.set_fabric_inter_domain(true);
@@ -482,6 +484,8 @@ protected:
         ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << (fabric_env ? fabric_env : "");
         // TT_INTER_DOMAIN_ROUTING_PLANES_<domain>: this domain routes on fewer planes than it has links
         const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(domain_)).c_str());
+        ASSERT_TRUE(!routing_planes || (*routing_planes >= 1 && *routing_planes <= 255))
+            << "TT_INTER_DOMAIN_ROUTING_PLANES_" << domain_ << "=" << *routing_planes << ": a plane count is 1 to 255";
         SetFabricConfig(
             *fabric,
             FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
@@ -505,6 +509,7 @@ protected:
         rto.set_fabric_graph_builder(saved_graph_builder_);
         rto.set_fabric_inter_domain(saved_inter_domain_);
         rto.set_enable_fabric_telemetry(saved_telemetry_);
+        rto.set_fabric_telemetry_settings(saved_telemetry_settings_);
         active_ = false;
     }
 
@@ -617,10 +622,11 @@ protected:
             rx.emplace(r.asic, r);
         }
         for (const auto& r : domain_rx_all) {
-            domain_rx.emplace(r.asic, r);
+            ASSERT_TRUE(domain_rx.emplace(r.asic, r).second) << "duplicate asic " << r.asic << " in domain " << domain_;
         }
         for (const auto& r : peer_rx_all) {
-            peer_rx.emplace(r.asic, r);
+            ASSERT_TRUE(peer_rx.emplace(r.asic, r).second)
+                << "duplicate asic " << r.asic << " in domain " << peer_domain_;
         }
         const auto by_port = [](const RoutedPort& a, const RoutedPort& b) {
             return std::pair{a.asic, a.chan} < std::pair{b.asic, b.chan};
@@ -793,6 +799,8 @@ protected:
         const auto gathered_probes = all_gather_by_rank<Probe>(*world_, probes_into_me);
         for (int r = 0; r < static_cast<int>(gathered_probes.size()); ++r) {
             for (const auto& pr : gathered_probes[r]) {
+                ASSERT_EQ(pr.planner, static_cast<uint32_t>(r)) << "a probe from rank " << r << " names planner "
+                                                                << pr.planner;
                 Role role = Role::None;
                 if (r == my_rank) {
                     role = Role::Check;
