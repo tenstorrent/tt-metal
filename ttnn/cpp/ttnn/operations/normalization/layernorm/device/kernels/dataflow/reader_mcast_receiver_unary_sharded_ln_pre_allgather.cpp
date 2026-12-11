@@ -20,7 +20,13 @@ struct RemoteCoord {
 void kernel_main() {
     constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
-    constexpr bool is_all_to_all_worker = get_arg(args::is_all_to_all_worker) == 1;
+    // Only the all-to-all group gathers the other cores' partials and is given runtime arguments, so
+    // everything that gathers is guarded by the preprocessor.
+#ifdef IS_ALLGATHER_WORKER
+    constexpr bool is_all_to_all_worker = true;
+#else
+    constexpr bool is_all_to_all_worker = false;
+#endif
     constexpr auto num_tiles_per_worker = get_arg(args::num_tiles_per_worker);
     constexpr auto num_tiles_per_worker_last = get_arg(args::num_tiles_per_worker_last);
     constexpr bool row_major = static_cast<bool>(get_arg(args::row_major));
@@ -35,11 +41,14 @@ void kernel_main() {
     constexpr bool rms_norm = false;
 #endif
 
+#ifdef IS_ALLGATHER_WORKER
     const bool is_last_all_to_all_worker = get_arg(args::is_last_all_to_all_worker) == 1;
     const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
     const bool is_second_stage_reader = get_arg(args::is_second_stage_reader) == 1;
     const uint32_t start_x = get_arg(args::start_x);
     const uint32_t start_y = get_arg(args::start_y);
+    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
+#endif
 
     // The NOC coordinates of this core's remote peers arrive as a positional block: num_x X
     // coordinates followed by num_y Y coordinates. A core that only waits for the multicast is given a
@@ -52,8 +61,6 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_y; ++i) {
         in0_remote_noc_y[i] = get_vararg(num_x + i);
     }
-
-    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
 
     Noc noc;
     Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
@@ -68,69 +75,69 @@ void kernel_main() {
 
     RemoteCoord remote_coords_first_stage[is_all_to_all_worker ? num_blocks_first_stage : 1];
     RemoteCoord remote_coords_second_stage[is_all_to_all_worker ? num_blocks_second_stage : 1];
-    if constexpr (is_all_to_all_worker) {
-        if constexpr (use_two_stage_reduce) {
-            uint32_t x = start_x;
-            uint32_t y = start_y;
-            for (uint32_t i = 0; i < num_blocks_first_stage; ++i) {
-                remote_coords_first_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
-                if constexpr (row_major) {
-                    ++x;
-                    if (x == num_x) {
-                        x = 0;
-                    }
-                } else {
-                    ++y;
-                    if (y == num_y) {
-                        y = 0;
-                    }
-                }
-            }
+#ifdef IS_ALLGATHER_WORKER
+    if constexpr (use_two_stage_reduce) {
+        uint32_t x = start_x;
+        uint32_t y = start_y;
+        for (uint32_t i = 0; i < num_blocks_first_stage; ++i) {
+            remote_coords_first_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
             if constexpr (row_major) {
-                x = start_x;
-                y = 0;
+                ++x;
+                if (x == num_x) {
+                    x = 0;
+                }
             } else {
-                x = 0;
-                y = start_y;
-            }
-            for (uint32_t i = 0; i < num_blocks_second_stage; ++i) {
-                remote_coords_second_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
-                if constexpr (row_major) {
-                    ++y;
-                } else {
-                    ++x;
+                ++y;
+                if (y == num_y) {
+                    y = 0;
                 }
             }
+        }
+        if constexpr (row_major) {
+            x = start_x;
+            y = 0;
         } else {
-            uint32_t x = start_x;
-            uint32_t y = start_y;
-            for (uint32_t i = 0; i < num_blocks; ++i) {
-                remote_coords_first_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
-                if constexpr (row_major) {
-                    ++x;
-                    if (x == num_x) {
-                        x = 0;
-                        ++y;
-                        if (y == num_y) {
-                            y = 0;
-                        }
-                    }
-                } else {
+            x = 0;
+            y = start_y;
+        }
+        for (uint32_t i = 0; i < num_blocks_second_stage; ++i) {
+            remote_coords_second_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
+            if constexpr (row_major) {
+                ++y;
+            } else {
+                ++x;
+            }
+        }
+    } else {
+        uint32_t x = start_x;
+        uint32_t y = start_y;
+        for (uint32_t i = 0; i < num_blocks; ++i) {
+            remote_coords_first_stage[i] = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
+            if constexpr (row_major) {
+                ++x;
+                if (x == num_x) {
+                    x = 0;
                     ++y;
                     if (y == num_y) {
                         y = 0;
-                        ++x;
-                        if (x == num_x) {
-                            x = 0;
-                        }
+                    }
+                }
+            } else {
+                ++y;
+                if (y == num_y) {
+                    y = 0;
+                    ++x;
+                    if (x == num_x) {
+                        x = 0;
                     }
                 }
             }
         }
-    } else {
-        remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
-        remote_coords_second_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
     }
+#else
+    remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
+    remote_coords_second_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
+#endif
 
     const auto& global_reduce_receiver = [&](auto& dfb_partial_obj,
                                              auto& dfb_external_obj,
@@ -146,7 +153,8 @@ void kernel_main() {
         reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
         reduce_sender_sem.wait(VALID);
 
-        if constexpr (is_all_to_all_worker) {
+#ifdef IS_ALLGATHER_WORKER
+        {
             uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
             l1_read_addr_ex_par += all_to_all_tile_offset_bytes;
             uint32_t l1_read_addr_ex = 0;
@@ -216,6 +224,7 @@ void kernel_main() {
                 static_cast<uint16_t>(num_tiles_per_partial_result * num_tiles_to_read));
             reduce_second_stage_sem.up(noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
         }
+#endif
 
         dfb_partial_obj.pop_front(static_cast<uint16_t>(num_tiles_per_partial_result * block_h));
 
@@ -223,10 +232,9 @@ void kernel_main() {
         // is left balanced. This pop is deliberately not ordered against the second-stage reader's
         // NOC gather. It is safe because the producer reserves this buffer exactly once per kernel;
         // see the note at that reserve in compute/layernorm_sharded_pre_allgather.cpp.
-        if constexpr (is_all_to_all_worker) {
-            dfb_reduce_first_stage_obj.pop_front(
-                static_cast<uint16_t>(num_tiles_per_partial_result * num_tiles_to_read));
-        }
+#ifdef IS_ALLGATHER_WORKER
+        dfb_reduce_first_stage_obj.pop_front(static_cast<uint16_t>(num_tiles_per_partial_result * num_tiles_to_read));
+#endif
     };
     global_reduce_receiver(dfb_ex_partial2_obj, dfb_ex_external2_obj, dfb_ex2_obj);
     noc.async_atomic_barrier();
