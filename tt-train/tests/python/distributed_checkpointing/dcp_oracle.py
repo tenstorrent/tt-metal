@@ -23,6 +23,7 @@ import zlib
 from itertools import product
 
 import numpy as np
+import ttnn
 
 import ttml.init
 from ttml.distributed_checkpointing._boxes import Box
@@ -261,6 +262,18 @@ def host_draws() -> tuple:
         torch.rand(3).tolist() if torch is not None else None,
         ttml.init.get_rng_state(),  # what the next layer's initial weights are drawn from
     )
+
+
+def fake_context(monkeypatch, rank: int, size: int, world_rank: int | None = None) -> None:
+    """Make this process rank ``rank`` of a current distributed context of ``size`` ranks, at MPI world rank
+    ``world_rank`` (by default ``rank``), as ttnn's context functions report it."""
+    for name, value in (
+        ("distributed_context_is_initialized", True),
+        ("distributed_context_get_size", size),
+        ("distributed_context_get_rank", rank),
+        ("distributed_context_world_rank", rank if world_rank is None else world_rank),
+    ):
+        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
 
 
 class Loader:

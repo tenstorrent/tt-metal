@@ -17,7 +17,17 @@ from types import SimpleNamespace
 
 import pytest
 import ttnn
-from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
+from dcp_oracle import (
+    FakeCheckpoint,
+    Loader,
+    arange,
+    assert_shards_equal,
+    expected_shards,
+    fake_context,
+    info,
+    tp_split_of,
+    world,
+)
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
@@ -687,13 +697,7 @@ def _current_context(monkeypatch, rank, size, world_rank=None):
     """Make this process rank ``rank`` of a current context of ``size`` ranks; returns the lists the communicators
     were made from."""
     monkeypatch.setattr(_coordinator, "_TRANSPORTS", {})
-    for name, value in (
-        ("distributed_context_is_initialized", True),
-        ("distributed_context_get_size", size),
-        ("distributed_context_get_rank", rank),
-        ("distributed_context_world_rank", rank if world_rank is None else world_rank),
-    ):
-        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
+    fake_context(monkeypatch, rank, size, world_rank)
     made = []
 
     class World:
@@ -1000,13 +1004,7 @@ def test_param_group_members_merge_across_ranks(expect_error):
 def test_one_rank_sub_context_keeps_its_world_rank(monkeypatch):
     """A split launch can leave a process alone in its sub context: still the group of one, at position 0, which keys
     its state, but under its MPI world rank, which names its data files."""
-    for name, value in (
-        ("distributed_context_is_initialized", True),
-        ("distributed_context_get_size", 1),
-        ("distributed_context_get_rank", 0),
-        ("distributed_context_world_rank", 3),
-    ):
-        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
+    fake_context(monkeypatch, 0, 1, world_rank=3)
     group = _coordinator.current_group()
     assert isinstance(group.transport, LoopbackTransport)
     assert (group.rank, group.size, group.world_rank) == (0, 1, 3) and this_world_rank() == 3

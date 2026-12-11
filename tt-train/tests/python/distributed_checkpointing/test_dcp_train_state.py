@@ -17,13 +17,13 @@ import warnings
 import numpy as np
 import pytest
 import torch
-import ttnn
 
 from dcp_oracle import (
     MISREAD_RNG,
     WRONG_LENGTH_RNG,
     Loader,
     advance_generators,
+    fake_context,
     generator_states,
     host_draws,
     perturb_generators,
@@ -124,13 +124,7 @@ def test_capture_and_restore_default_to_this_process_position(monkeypatch, expec
     its current context (0 without a distributed context, here 3 under a faked one, so a default hard-coded to 0
     fails), never its MPI world rank, 7 here, which differs in a split launch. A negative position is refused."""
     assert this_position() == 0 and list(capture_rng()["ranks"]) == ["0"]
-    for name, value in (
-        ("distributed_context_is_initialized", True),
-        ("distributed_context_get_rank", 3),
-        ("distributed_context_get_size", 5),
-        ("distributed_context_world_rank", 7),
-    ):
-        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
+    fake_context(monkeypatch, 3, 5, world_rank=7)
     assert this_position() == 3
     state = capture_rng()
     assert list(state["ranks"]) == ["3"]
