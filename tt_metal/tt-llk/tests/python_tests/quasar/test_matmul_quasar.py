@@ -15,7 +15,7 @@ from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    REGISTER_FORMAT_FAMILY,
+    REGISTER_FORMATS,
     MatmulLayout,
     MatmulSpec,
     get_golden,
@@ -276,7 +276,7 @@ def heavyweight_golden_applies(formats):
     return (
         formats.input_format == formats.input_format_B
         and not formats.output_format.is_mx_format()
-        and (hint is None or hint in REGISTER_FORMAT_FAMILY)
+        and (hint is None or hint in REGISTER_FORMATS)
     )
 
 

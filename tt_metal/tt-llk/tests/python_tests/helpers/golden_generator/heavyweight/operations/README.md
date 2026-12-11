@@ -395,7 +395,7 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 | `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
 | `_product(srcA, srcB, layout, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
 | `operand_geometry`, `output_geometry` | Each operand's tile shape from `MatmulLayout`, see "Tiny tiles". |
-| `_default_src_format`, `_resolve_dest_format` | The hint's family for both src registers and a 16-bit Dest, see "MxFp4_2x". Without a hint, the base class's. |
+| `_default_src_format`, `_resolve_dest_format` | The hint's family for both src registers and a 16-bit Dest, see "2x register formats". Without a hint, the base class's. |
 
 Module functions in `pipelines/matmul.py`, not class members, since no
 architecture overrides them:
@@ -498,30 +498,36 @@ not modelled.
 A transposed SrcA needs a full B tile. The unpack refuses a partial one, as
 the kernel's assert does, and `test_matmul_tiny` only transposes 32x32 B tiles.
 
-### MxFp4_2x
+### 2x register formats
 
 `MatmulSpec(MathFidelity.LoFi, register_format_hint=DataFormat.MxFp4_2x_A)`
-is the harness's `register_format_hint`. Without it an MxFp4 input unpacks to
-Float16_b like every MX format. With it both src registers hold the 2x format,
-which changes three things:
+is the harness's `register_format_hint`. `REGISTER_FORMATS` lists the ones
+modelled, each a `RegisterFormat(family, l1_format)`. With a hint both src
+registers hold the 2x format, which changes three things:
 
-| | Plain MxFp4 | `MxFp4_2x_A` | `MxFp4_2x_B` |
-|---|---|---|---|
-| src family | Float16_b | Float16 | Float16_b |
-| 16-bit Dest | Float16_b | Float16 | Float16_b |
-| Dest writes per K tile | 2 | 1 | 1 |
+| | Plain MxFp4 | `MxFp4_2x_A` | `MxFp4_2x_B` | Plain Int8 | `Int8_2x` |
+|---|---|---|---|---|---|
+| L1 input | MxFp4 | MxFp4 | MxFp4 | Int8 | Int8 |
+| src family | Float16_b | Float16 | Float16_b | Int8 | Int8 |
+| 16-bit Dest | Float16_b | Float16 | Float16_b | Int8 | Int8 |
+| Dest writes per K tile | 2 | 1 | 1 | 2 | 1 |
 
 SrcA expands two datums per element, so one MVMUL contracts the whole 32-wide
-K and the kernel runs 8 MVMULs per tile instead of 16. Each K tile is then one
-exact sum rounded once into Dest. With fp4 operands a Float16 Dest holds both
-halves' sums exactly, so only 2x_B shows the single rounding, and only 2x_A
-shows the wider Dest.
+K and the kernel runs half the MVMULs per tile. Each K tile is then one exact
+sum rounded once into Dest. With fp4 operands a Float16 Dest holds both halves'
+sums exactly, so only 2x_B shows the single rounding, and only 2x_A shows the
+wider Dest. An integer sum is exact in the Int32 Dest `test_matmul_int8_2x`
+runs, so `Int8_2x` gives the plain Int8 result and the hint only decides which
+kernel path is checked.
+
+`MxFp4_2x_A/B` exist only on the 8-row arch and `Int8_2x` only on the 4-row
+one. The golden does not know which arch it models, so the tests choose.
 
 The golden refuses what the 2x path cannot run: a fidelity other than LoFi, a
-transposed SrcA, a non-MxFp4 input, a tile other than 32x32, and a 16-bit
-`dest_format` outside the hint's family. With `dest_acc` Dest is Float32 as
-usual. `MxFp4_2x_A/B` stay out of the architecture's L1 and src tables. The
-pipeline asks for the family instead.
+transposed SrcA, an input other than the hint's `l1_format`, a tile other than
+32x32, and a 16-bit `dest_format` outside the hint's family. With `dest_acc`
+Dest is 32-bit as usual. The 2x formats stay out of the architecture's L1 and
+src tables. The pipeline asks for the family instead.
 
 ### Multi-tile operands
 
