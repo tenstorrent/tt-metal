@@ -45,14 +45,14 @@ ALWI void mul_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     static_assert(data_format == DataFormat::Int32, "Unsupported data format for mul_int on Quasar. Supported: Int32");
     // Int8 copy_tile + fp32_dest_acc FPU writes sign-magnitude Int32 into dest.
     // Native Int32 tiles use 2's-comp dest and keep SIGN_MAGNITUDE_FORMAT=false.
-    MATH((llk_math_eltwise_binary_sfpu_mul_int<APPROX, data_format, 8 /*ITERATIONS*/, true /*SIGN_MAGNITUDE_FORMAT*/>(
+    MATH_WORK((llk_math_eltwise_binary_sfpu_mul_int<APPROX, data_format, 8 /*ITERATIONS*/, true /*SIGN_MAGNITUDE_FORMAT*/>(
         idst0, idst1, odst)));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for mul_int. Supported data formats are: Int32, UInt32, UInt16");
     if constexpr (data_format == DataFormat::UInt16) {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _mul_int_,
@@ -75,15 +75,15 @@ template <DataFormat data_format>
 ALWI void mul_int_tile_init() {
 #if defined(ARCH_QUASAR)
     static_assert(data_format == DataFormat::Int32, "Unsupported data format for mul_int on Quasar. Supported: Int32");
-    MATH((llk_math_eltwise_binary_sfpu_mul_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_mul_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for mul_int. Supported data formats are: Int32, UInt32, UInt16");
     if constexpr (data_format == DataFormat::UInt16) {
-        MATH((SFPU_BINARY_INIT_FN(mul_uint16, sfpu::_init_mul_int_, (APPROX))));
+        MATH_WORK((SFPU_BINARY_INIT_FN(mul_uint16, sfpu::_init_mul_int_, (APPROX))));
     } else {
-        MATH((SFPU_BINARY_INIT_FN(mul_int32, sfpu::mul_int32_init, (APPROX))));
+        MATH_WORK((SFPU_BINARY_INIT_FN(mul_int32, sfpu::mul_int32_init, (APPROX))));
     }
 #endif
 }
@@ -123,7 +123,7 @@ ALWI void mul_int_tile_sm_and_shift23(uint32_t idst0, uint32_t idst1, uint32_t o
     static_assert(
         data_format == DataFormat::Int32,
         "Unsupported data format for mul_int_tile_sm_and_shift23 on Quasar. Supported: Int32");
-    MATH((llk_math_eltwise_binary_sfpu_mul_int_sm_shift23<APPROX, data_format, 8 /*ITERATIONS*/, sign_magnitude_format>(
+    MATH_WORK((llk_math_eltwise_binary_sfpu_mul_int_sm_shift23<APPROX, data_format, 8 /*ITERATIONS*/, sign_magnitude_format>(
         idst0, idst1, odst)));
 #else
     static_assert(data_format == DataFormat::Invalid, "mul_int_tile_sm_and_shift23 is implemented on Quasar only");
@@ -139,7 +139,7 @@ ALWI void mul_int_tile_sm_and_shift23_init() {
     static_assert(
         data_format == DataFormat::Int32,
         "Unsupported data format for mul_int_tile_sm_and_shift23 on Quasar. Supported: Int32");
-    MATH((llk_math_eltwise_binary_sfpu_mul_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_mul_int_init<APPROX, data_format>()));
 #else
     static_assert(data_format == DataFormat::Invalid, "mul_int_tile_sm_and_shift23 is implemented on Quasar only");
 #endif

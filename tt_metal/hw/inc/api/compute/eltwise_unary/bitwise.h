@@ -29,7 +29,7 @@ namespace ckernel {
 // clang-format on
 template <DataFormat data_format>
 ALWI void bitwise_and_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_unary_bitwise,
@@ -56,7 +56,7 @@ ALWI void bitwise_and_tile(uint32_t idst, uint32_t param0) {
 // clang-format on
 template <DataFormat data_format>
 ALWI void bitwise_or_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_unary_bitwise,
@@ -83,7 +83,7 @@ ALWI void bitwise_or_tile(uint32_t idst, uint32_t param0) {
 // clang-format on
 template <DataFormat data_format>
 ALWI void bitwise_xor_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_unary_bitwise,
@@ -96,16 +96,16 @@ ALWI void bitwise_xor_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void bitwise_and_tile_init() { MATH(SFPU_UNARY_INIT(bitwise_and)); }
+ALWI void bitwise_and_tile_init() { MATH_WORK(SFPU_UNARY_INIT(bitwise_and)); }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void bitwise_or_tile_init() { MATH(SFPU_UNARY_INIT(bitwise_or)); }
+ALWI void bitwise_or_tile_init() { MATH_WORK(SFPU_UNARY_INIT(bitwise_or)); }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void bitwise_xor_tile_init() { MATH(SFPU_UNARY_INIT(bitwise_xor)); }
+ALWI void bitwise_xor_tile_init() { MATH_WORK(SFPU_UNARY_INIT(bitwise_xor)); }
 
 }  // namespace ckernel

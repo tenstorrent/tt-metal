@@ -44,7 +44,7 @@ void kernel_main() {
     // BRISC zeroed the sync words: UNPACK waits for its cb_misc push; MATH and PACK block in get_tile_address's
     // mailbox read until UNPACK has passed that wait and posted the address (cb_api.h), so none reads a stale sync
     // word.
-    UNPACK((cb_wait_front(cb_misc, 1)));
+    UNPACK_SYNC((cb_wait_front(cb_misc, 1)));
     const uint32_t misc_l1 = get_tile_address(cb_misc, 0);
     const uint32_t idx_l1 = get_tile_address(cb_idx, 0);
     const uint32_t table_image_l1 = get_tile_address(cb_table_image, 0);

@@ -40,7 +40,7 @@ namespace experimental {
 // clang-format on
 template <EltwiseBinaryType eltwise_binary_type, DataFormat AFormat, TensorShape AShape>
 ALWI void binary_tiles_init(LLKOperand<AFormat, AShape> /*a*/, bool acc_to_dest = false) {
-    MATH((llk_math_eltwise_binary_init<
+    MATH_WORK((llk_math_eltwise_binary_init<
           LLKOperand<AFormat, AShape>::descriptor,
           eltwise_binary_type,
           BroadcastType::NONE,
@@ -130,9 +130,9 @@ ALWI void add_tiles(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "add_tiles: illegal tile shape for operand A.");
     static_assert(same_tile_shape(AShape, BShape), "add_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
+    UNPACK_WORK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           LLKOperand<AFormat, AShape>::descriptor,
           EltwiseBinaryType::ELWADD,
           BroadcastType::NONE,
@@ -168,9 +168,9 @@ ALWI void sub_tiles(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "sub_tiles: illegal tile shape for operand A.");
     static_assert(same_tile_shape(AShape, BShape), "sub_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
+    UNPACK_WORK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           LLKOperand<AFormat, AShape>::descriptor,
           EltwiseBinaryType::ELWSUB,
           BroadcastType::NONE,
@@ -206,9 +206,9 @@ ALWI void mul_tiles(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "mul_tiles: illegal tile shape for operand A.");
     static_assert(same_tile_shape(AShape, BShape), "mul_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
+    UNPACK_WORK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           LLKOperand<AFormat, AShape>::descriptor,
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
@@ -345,13 +345,13 @@ template <
 ALWI void binary_reuse_dest_init(LLKOperand<Format, Shape> /*in*/) {
     static_assert(is_legal_tile_shape(Shape), "binary_reuse_dest_init: illegal tile shape for the L1 operand.");
     // BH: accumulate the unpacked operand into DST at the unpacker (acc_to_dest = true).
-    UNPACK((llk_unpack_A_init<
+    UNPACK_WORK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             true /*acc_to_dest*/,
             reuse_dest>()));
-    MATH((llk_math_eltwise_binary_init<
+    MATH_WORK((llk_math_eltwise_binary_init<
           LLKOperand<Format, Shape>::descriptor,
           eltwise_binary_type,
           BroadcastType::NONE,
@@ -370,13 +370,13 @@ template <
 ALWI void binary_reuse_dest_tiles(
     LLKOperand<Format, Shape> in, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
     static_assert(is_legal_tile_shape(Shape), "binary_reuse_dest_tiles: illegal tile shape for the L1 operand.");
-    UNPACK((llk_unpack_A<
+    UNPACK_WORK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             true /*acc_to_dest*/,
             reuse_dest>(tile_address(in, in_tile_index))));
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           LLKOperand<Format, Shape>::descriptor,
           eltwise_binary_type,
           BroadcastType::NONE,

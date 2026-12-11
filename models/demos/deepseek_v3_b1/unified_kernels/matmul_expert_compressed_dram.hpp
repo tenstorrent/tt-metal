@@ -730,13 +730,13 @@ struct MatmulExpertCompressedDRAM {
                     cb_reserve_back(CTArgs::cb_out, cb_out_num_pages);
 
                     if (dram_idx == 0) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     } else if (dram_idx == 1) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
 
-                    UNPACK((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
                     const volatile uint32_t* fmt_base_ptr = reinterpret_cast<const volatile uint32_t*>(
                         CTArgs::fmt_cb_l1_addr + fmt_slot * CTArgs::fmt_cb_page_size);
                     uint32_t fmt_meta_offset = 0;
@@ -791,8 +791,8 @@ struct MatmulExpertCompressedDRAM {
                         tile_regs_release();
                     }
 
-                    UNPACK((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
                     fmt_slot ^= 1;
 
                     // Per-expert push/pop on cb_out — required for packer state
@@ -809,7 +809,7 @@ struct MatmulExpertCompressedDRAM {
                     ++dram_idx;
                 }
 
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
                 if constexpr (CTArgs::primary_at_last_offset) {
                     // After all per-expert work is done, sender TRISC sem_atomic_inc's
@@ -819,7 +819,7 @@ struct MatmulExpertCompressedDRAM {
                     // exactly once per iter, after all packs have landed.
                     if constexpr (CTArgs::is_in_bank_secondary) {
                         if (num_dram_experts > 0) {
-                            PACK((unified_kernels::sem_atomic_inc(CTArgs::gather_sync_sem_addr, 1)));
+                            PACK_SYNC((unified_kernels::sem_atomic_inc(CTArgs::gather_sync_sem_addr, 1)));
                         }
                     } else {
                         // Receiver: PACK polls partial_sem (sender NCRISC increments
@@ -882,8 +882,8 @@ struct MatmulExpertCompressedDRAM {
                         continue;
                     }
 
-                    UNPACK((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
                     const volatile uint32_t* fmt_base_ptr = reinterpret_cast<const volatile uint32_t*>(
                         CTArgs::fmt_cb_l1_addr + fmt_slot * CTArgs::fmt_cb_page_size);
                     uint32_t fmt_meta_offset = 0;
@@ -916,8 +916,8 @@ struct MatmulExpertCompressedDRAM {
                         cb_pop_front(CTArgs::cb_in1, tiles_per_block);
                     }
 
-                    UNPACK((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
                     fmt_slot ^= 1;
                     dst_base += CTArgs::subblock_n;
                 }
@@ -945,7 +945,7 @@ struct MatmulExpertCompressedDRAM {
                             }
                             unified_kernels::sem_atomic_dec(CTArgs::partial_sem_addr, num_senders);
                         }));
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
 
                     for (uint32_t t = 0; t < total_tiles; t++) {
@@ -955,7 +955,7 @@ struct MatmulExpertCompressedDRAM {
                     cb_push_back(CTArgs::cb_out, max_tiles);
 
                     if constexpr (CTArgs::is_reducer) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     }
 
                     // Wait here is needed to trisc0 to block until the current code block finishes,
@@ -985,7 +985,7 @@ struct MatmulExpertCompressedDRAM {
                         cb_reserve_back(CTArgs::cb_out_silu, 1);
                         tile_regs_acquire();
                         copy_tile(CTArgs::cb_out_silu, 0, 0);
-                        MATH(SFPU_UNARY_CALL(
+                        MATH_WORK(SFPU_UNARY_CALL(
                             DST_SYNC_MODE,
                             DST_ACCUM_MODE,
                             calculate_silu,
@@ -1014,7 +1014,7 @@ struct MatmulExpertCompressedDRAM {
                 uint32_t num_dram_pushed = 0;
 
                 if constexpr (CTArgs::fuse_silu) {
-                    PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
+                    PACK_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
                 }
 
                 for (uint32_t exp_i = 0; exp_i < num_active_experts; exp_i++) {
@@ -1036,8 +1036,8 @@ struct MatmulExpertCompressedDRAM {
                         continue;
                     }
 
-                    UNPACK((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_wait(CTArgs::fmt_sem_addr_1)));
                     const volatile uint32_t* fmt_base_ptr = reinterpret_cast<const volatile uint32_t*>(
                         CTArgs::fmt_cb_l1_addr + fmt_slot * CTArgs::fmt_cb_page_size);
                     uint32_t fmt_meta_offset = 0;
@@ -1087,7 +1087,7 @@ struct MatmulExpertCompressedDRAM {
                             PACK(TT_SETC16(
                                 DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                             for (uint32_t sn = 0; sn < CTArgs::subblock_n; sn++) {
-                                PACK(SFPU_UNARY_CALL(
+                                PACK_WORK(SFPU_UNARY_CALL(
                                     DST_SYNC_MODE,
                                     DST_ACCUM_MODE,
                                     calculate_silu,
@@ -1106,8 +1106,8 @@ struct MatmulExpertCompressedDRAM {
                         cb_push_back(CTArgs::cb_out, CTArgs::subblock_n);
                     }
 
-                    UNPACK((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
-                    MATH((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
+                    UNPACK_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_0)));
+                    MATH_SYNC((fmt_sync::consumer_release(CTArgs::fmt_sem_addr_1)));
                     fmt_slot ^= 1;
                     num_dram_pushed++;
                 }

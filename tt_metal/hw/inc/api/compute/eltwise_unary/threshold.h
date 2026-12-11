@@ -28,7 +28,7 @@ namespace ckernel {
 */
 // clang-format on
 ALWI void threshold_tile(uint32_t idst, uint32_t param0, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_threshold_,
@@ -42,6 +42,6 @@ ALWI void threshold_tile(uint32_t idst, uint32_t param0, uint32_t param1) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void threshold_tile_init() { MATH(SFPU_UNARY_INIT(threshold)); }
+ALWI void threshold_tile_init() { MATH_WORK(SFPU_UNARY_INIT(threshold)); }
 
 }  // namespace ckernel

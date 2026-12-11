@@ -35,7 +35,7 @@ namespace ckernel {
  * | Function   | ocb  | The identifier of the output circular buffer (CB) | uint32_t | 0 to 31     | True     |
  */
 // clang-format on
-ALWI void pack_block_contiguous_init(uint32_t ocb) { PACK((llk_pack_block_contiguous_mop_config(ocb))); }
+ALWI void pack_block_contiguous_init(uint32_t ocb) { PACK_WORK((llk_pack_block_contiguous_mop_config(ocb))); }
 
 // clang-format off
 /**
@@ -65,7 +65,7 @@ ALWI void pack_block_contiguous_init(uint32_t ocb) { PACK((llk_pack_block_contig
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_block_contiguous(uint32_t ifrom_dst, uint32_t ocb, uint32_t num_tiles) {
-    PACK((llk_pack_block_contiguous<is_fp32_dest_acc_en>(ifrom_dst, ocb, num_tiles)));
+    PACK_WORK((llk_pack_block_contiguous<is_fp32_dest_acc_en>(ifrom_dst, ocb, num_tiles)));
 }
 
 #endif

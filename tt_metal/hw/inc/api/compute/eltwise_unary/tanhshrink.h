@@ -24,7 +24,7 @@ ALWI void tanhshrink_tile(uint32_t idst) {
             VectorMode::None);
         return;
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_tanhshrink,
@@ -34,6 +34,6 @@ ALWI void tanhshrink_tile(uint32_t idst) {
 }
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void tanhshrink_tile_init() { MATH(SFPU_UNARY_INIT_FN(unused, sfpu::tanhshrink_init, (APPROX, is_fp32_dest_acc_en))); }
+ALWI void tanhshrink_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(unused, sfpu::tanhshrink_init, (APPROX, is_fp32_dest_acc_en))); }
 
 }  // namespace ckernel

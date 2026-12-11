@@ -29,7 +29,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void hardtanh_tile(uint32_t idst, uint32_t param0, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_hardtanh,
@@ -43,12 +43,12 @@ ALWI void hardtanh_tile(uint32_t idst, uint32_t param0, uint32_t param1) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void hardtanh_tile_init() { MATH(SFPU_UNARY_INIT(hardtanh)); }
+ALWI void hardtanh_tile_init() { MATH_WORK(SFPU_UNARY_INIT(hardtanh)); }
 
 #ifndef ARCH_QUASAR
 // Pack-thread variants: Quasar has no pack-thread SFPU, so these are gated off there.
 ALWI void hardtanh_tile_pack(uint32_t idst, uint32_t param0, uint32_t param1) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_hardtanh,
@@ -59,7 +59,7 @@ ALWI void hardtanh_tile_pack(uint32_t idst, uint32_t param0, uint32_t param1) {
         param1));
 }
 
-ALWI void hardtanh_tile_init_pack() { PACK(SFPU_UNARY_INIT(hardtanh)); }
+ALWI void hardtanh_tile_init_pack() { PACK_WORK(SFPU_UNARY_INIT(hardtanh)); }
 #endif  // !ARCH_QUASAR
 
 }  // namespace ckernel

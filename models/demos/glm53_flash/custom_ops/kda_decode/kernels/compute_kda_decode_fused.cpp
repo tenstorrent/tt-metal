@@ -97,14 +97,14 @@ template <uint32_t IT_H>
 struct Sfpu {
     static void silu(uint32_t d, bool half) {
         if (half) {
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_silu, (true, IT_H), d, VectorMode::R));
+            MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_silu, (true, IT_H), d, VectorMode::R));
         } else {
             silu_tile(d);
         }
     }
     static void sigmoid(uint32_t d, bool half) {
         if (half) {
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_sigmoid, (false, true, IT_H), d, VectorMode::R));
+            MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_sigmoid, (false, true, IT_H), d, VectorMode::R));
         } else {
             sigmoid_tile(d);
         }
@@ -118,14 +118,14 @@ struct Sfpu {
     }
     static void rsqrt(uint32_t d, bool half) {
         if (half) {
-            MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_rsqrt, (false, IT_H, true, false), d, VectorMode::R));
+            MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, true, calculate_rsqrt, (false, IT_H, true, false), d, VectorMode::R));
         } else {
             rsqrt_tile(d);
         }
     }
     static void mul_scalar(uint32_t d, uint32_t bits, bool half) {
         if (half) {
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 true,
                 calculate_binop_with_scalar,
@@ -139,7 +139,7 @@ struct Sfpu {
     }
     static void add_scalar(uint32_t d, uint32_t bits, bool half) {
         if (half) {
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 true,
                 calculate_binop_with_scalar,
@@ -153,7 +153,7 @@ struct Sfpu {
     }
     static void add(uint32_t a, uint32_t b, uint32_t o, bool half) {
         if (half) {
-            MATH((SFPU_BINARY_CALL(
+            MATH_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 true,
                 calculate_sfpu_binary,
@@ -168,7 +168,7 @@ struct Sfpu {
     }
     static void mul(uint32_t a, uint32_t b, uint32_t o, bool half) {
         if (half) {
-            MATH((SFPU_BINARY_CALL(
+            MATH_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 true,
                 calculate_sfpu_binary,

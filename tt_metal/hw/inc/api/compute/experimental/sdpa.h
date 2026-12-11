@@ -44,26 +44,26 @@ template <
     std::uint32_t num_tiles,
     bool dense = false>
 ALWI void sdpa_bcast_col_reuse_tiles_init(std::uint32_t icb0) {
-    UNPACK((llk_unpack_A_sdpa_init<num_tiles, BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(
+    UNPACK_WORK((llk_unpack_A_sdpa_init<num_tiles, BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(
         false, false, icb0)));
-    MATH((llk_math_sdpa_bcast_col_srcb_reuse_init_with_operands<eltwise_binary_type, num_tiles, MATH_FIDELITY, dense>(
+    MATH_WORK((llk_math_sdpa_bcast_col_srcb_reuse_init_with_operands<eltwise_binary_type, num_tiles, MATH_FIDELITY, dense>(
         icb0, icb0)));
 }
 
 template <bool clear_dest = false>
 ALWI void sdpa_bcast_col_reuse_preamble() {
-    UNPACK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
-    MATH((llk_math_sdpa_bcast_col_srcb_reuse_preamble<DST_SYNC_MODE, DST_ACCUM_MODE, clear_dest>()));
+    UNPACK_WORK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
+    MATH_WORK((llk_math_sdpa_bcast_col_srcb_reuse_preamble<DST_SYNC_MODE, DST_ACCUM_MODE, clear_dest>()));
 }
 
-ALWI void sdpa_bcast_col_reuse_postamble() { MATH((llk_math_sdpa_bcast_col_srcb_reuse_postamble())); }
+ALWI void sdpa_bcast_col_reuse_postamble() { MATH_WORK((llk_math_sdpa_bcast_col_srcb_reuse_postamble())); }
 
 template <EltwiseBinaryType eltwise_binary_type = EltwiseBinaryType::ELWADD, std::uint32_t num_tiles>
 ALWI void sdpa_bcast_col_reuse_tiles(
     std::uint32_t in0_cb_id, std::uint32_t in1_cb_id, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
-    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(in0_cb_id, in_tile_index)));
-    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(in1_cb_id, in_tile_index)));
-    MATH((llk_math_sdpa_bcast_col_srcb_reuse<eltwise_binary_type, num_tiles, DST_ACCUM_MODE, MATH_FIDELITY>(
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(in0_cb_id, in_tile_index)));
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(in1_cb_id, in_tile_index)));
+    MATH_WORK((llk_math_sdpa_bcast_col_srcb_reuse<eltwise_binary_type, num_tiles, DST_ACCUM_MODE, MATH_FIDELITY>(
         dst_tile_index)));
 }
 
@@ -84,7 +84,7 @@ template <
     std::uint32_t num_tiles,
     bool skip_addrmod = false>
 ALWI void sdpa_bcast_col_srca_srcb_reuse_tiles_init(std::uint32_t icb0) {
-    MATH((llk_math_sdpa_bcast_col_srca_srcb_reuse_init_with_operands<
+    MATH_WORK((llk_math_sdpa_bcast_col_srca_srcb_reuse_init_with_operands<
           eltwise_binary_type,
           num_tiles,
           MATH_FIDELITY,
@@ -93,8 +93,8 @@ ALWI void sdpa_bcast_col_srca_srcb_reuse_tiles_init(std::uint32_t icb0) {
 
 template <bool clear_dest = false>
 ALWI void sdpa_bcast_col_srca_srcb_reuse_preamble(std::uint32_t isrc) {
-    UNPACK((llk_unpack_A_sdpa_set_srca_srcb_dummy_valid()));
-    MATH((llk_math_sdpa_bcast_col_srca_srcb_reuse_preamble<DST_SYNC_MODE, DST_ACCUM_MODE, clear_dest>(isrc)));
+    UNPACK_WORK((llk_unpack_A_sdpa_set_srca_srcb_dummy_valid()));
+    MATH_WORK((llk_math_sdpa_bcast_col_srca_srcb_reuse_preamble<DST_SYNC_MODE, DST_ACCUM_MODE, clear_dest>(isrc)));
 }
 
 template <
@@ -103,7 +103,7 @@ template <
     bool skip_signalling = false,
     std::uint32_t output_granularity>
 ALWI void sdpa_bcast_col_srca_srcb_reuse_tiles(std::uint32_t dst_tile_index) {
-    MATH((llk_math_sdpa_bcast_col_srca_srcb_reuse<
+    MATH_WORK((llk_math_sdpa_bcast_col_srca_srcb_reuse<
           eltwise_binary_type,
           num_tiles,
           DST_ACCUM_MODE,
@@ -136,7 +136,7 @@ ALWI void sdpa_mul_bcast_col_srca_srcb_reuse_tiles(std::uint32_t dst_tile_index)
 
 template <MathFidelity math_fidelity, std::uint32_t num_tiles, bool skip_addrmod = false>
 ALWI void sdpa_mul_bcast_col_srca_srcb_reuse_tiles_init_fidelity(std::uint32_t icb0) {
-    MATH((llk_math_sdpa_bcast_col_srca_srcb_reuse_init_with_operands<
+    MATH_WORK((llk_math_sdpa_bcast_col_srca_srcb_reuse_init_with_operands<
           EltwiseBinaryType::ELWMUL,
           num_tiles,
           math_fidelity,
@@ -149,7 +149,7 @@ template <
     bool skip_signalling = false,
     std::uint32_t output_granularity>
 ALWI void sdpa_mul_bcast_col_srca_srcb_reuse_tiles_fidelity(std::uint32_t dst_tile_index) {
-    MATH((llk_math_sdpa_bcast_col_srca_srcb_reuse<
+    MATH_WORK((llk_math_sdpa_bcast_col_srca_srcb_reuse<
           EltwiseBinaryType::ELWMUL,
           num_tiles,
           DST_ACCUM_MODE,
@@ -181,18 +181,18 @@ constexpr MathFidelity sdpa_fidelity_from_sel() {
 
 template <DataFormat format>
 ALWI void sdpa_reduce_row_init() {
-    MATH((llk_math_sfpu_sdpa_reduce_row_init<APPROX, DST_ACCUM_MODE, format>()));
+    MATH_WORK((llk_math_sfpu_sdpa_reduce_row_init<APPROX, DST_ACCUM_MODE, format>()));
 }
 
 template <DataFormat format, std::uint32_t block_width>
 ALWI void sdpa_reduce_max_row(std::uint32_t src_index, std::uint32_t dst_index, bool prev_max = false) {
-    MATH((llk_math_sfpu_sdpa_reduce_max_row<APPROX, DST_ACCUM_MODE, format, block_width>(
+    MATH_WORK((llk_math_sfpu_sdpa_reduce_max_row<APPROX, DST_ACCUM_MODE, format, block_width>(
         src_index, dst_index, prev_max)));
 }
 
 template <DataFormat format, std::uint32_t block_width>
 ALWI void sdpa_reduce_sum_row(std::uint32_t src_index, std::uint32_t dst_index, bool prev_sum = false) {
-    MATH((llk_math_sfpu_sdpa_reduce_sum_row<APPROX, DST_ACCUM_MODE, format, block_width>(
+    MATH_WORK((llk_math_sfpu_sdpa_reduce_sum_row<APPROX, DST_ACCUM_MODE, format, block_width>(
         src_index, dst_index, prev_sum)));
 }
 
@@ -381,12 +381,12 @@ void compute_sdpa_chunk(
     cb_wait_front(cb_k, num_tiles_k * chunk_size);
     // Q @ K (FPU)
     // Make sure SFPU of previous chunk is done (sem is zero)
-    MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
+    MATH_SYNC((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
     sdpa_custom_mm_block<transpose_k, qk_signal_granularity, configure_mask_extent, num_tiles_k>(
         cb_q, cb_k, cb_mask, 0, 0, mm1_dst_offset, qk_kt, chunk_size, mask_chunk);
 
     // Reduce Max (SFPU)
-    PACK((llk_math_sfpu_sdpa_reduce_max_row<
+    PACK_WORK((llk_math_sfpu_sdpa_reduce_max_row<
           false,
           DST_ACCUM_MODE,
           DataFormat::Float16_b,
@@ -396,7 +396,7 @@ void compute_sdpa_chunk(
     // Bcast Sub (FPU)
     // Wait for SFPU to finish (sem is 0)
     sdpa_sub_bcast_col_srca_srcb_reuse_tiles_init<chunk_size>(cb_q);  // For tile shape
-    MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
+    MATH_SYNC((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
     sdpa_bcast_col_srca_srcb_reuse_preamble(max_dst_offset);
     sdpa_sub_bcast_col_srca_srcb_reuse_tiles<chunk_size, false, exp_signal_granularity>(mm1_dst_offset);
     if (!first_chunk) {
@@ -404,7 +404,7 @@ void compute_sdpa_chunk(
         // Signal FPU that tile is ready
         // This should just init an lreg constant and is what's needed for non-approx exp
         PACK((non_approx_exp_mul_prev<exp_approx_mode, scale_bf16>(sum_dst_offset, corr_exp_dst_offset)));
-        PACK((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
+        PACK_SYNC((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
         // Bcast Mul (FPU)
         // Wait for SFPU that tile is ready (sem is non-zero)
 #ifdef TRISC_MATH
@@ -419,7 +419,7 @@ void compute_sdpa_chunk(
                 sdpa_fidelity_from_sel<corr_fidelity_sel>(),
                 num_tiles_v>(cb_q);
         }
-        MATH((t6_semaphore_wait_on_zero<p_stall::STALL_MATH>(SFPU_FPU)));
+        MATH_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_MATH>(SFPU_FPU)));
         sdpa_bcast_col_srca_srcb_reuse_preamble(corr_exp_dst_offset);
         if constexpr (corr_fidelity_sel == SDPA_FIDELITY_PROGRAM_DEFAULT) {
             sdpa_mul_bcast_col_srca_srcb_reuse_tiles<num_tiles_v, true, 1>(mm2_dst_offset);
@@ -431,13 +431,13 @@ void compute_sdpa_chunk(
                 1>(mm2_dst_offset);
         }
         // FPU has consumed the tile
-        MATH((t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU)));
+        MATH_SYNC((t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU)));
         // Reset to 0
         // No stall since we stalled math already
-        MATH((t6_semaphore_get<p_stall::NONE>(SFPU_FPU)));
+        MATH_SYNC((t6_semaphore_get<p_stall::NONE>(SFPU_FPU)));
     } else {
         // Dummy inc used so we can decrement to signal SFPU is done the current chunk
-        MATH((t6_semaphore_post<p_stall::NONE>(semaphore::FPU_SFPU)));
+        MATH_SYNC((t6_semaphore_post<p_stall::NONE>(semaphore::FPU_SFPU)));
     }
     // Exp Mul Scale (SFPU)
     static_assert(
@@ -445,13 +445,13 @@ void compute_sdpa_chunk(
         "compute_sdpa_chunk: chunk_size must be divisible by exp_signal_granularity");
     for (std::uint32_t i = 0; i < chunk_size; i++) {
         if (i % exp_signal_granularity == 0) {
-            PACK((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(semaphore::FPU_SFPU)));
+            PACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(semaphore::FPU_SFPU)));
         }
         // Each tile is 8x32, which is the same as a full 16x16 face
         PACK((fast_approx_exp(mm1_dst_offset + i * packed_tile_size)));
         if (i % exp_signal_granularity == exp_signal_granularity - 1) {
-            PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(semaphore::FPU_SFPU)));
-            PACK((t6_semaphore_post<p_stall::NONE>(SFPU_FPU)));
+            PACK_SYNC((t6_semaphore_get<p_stall::WAIT_SFPU>(semaphore::FPU_SFPU)));
+            PACK_SYNC((t6_semaphore_post<p_stall::NONE>(SFPU_FPU)));
         }
     }
 
@@ -485,10 +485,10 @@ void compute_sdpa_chunk(
 
     // Reduce Sum (SFPU)
     PACK((ckernel::sfpu::_init_sdpa_reduce_sum_row_8x32_replay_buffers_()));
-    PACK((llk_math_sfpu_sdpa_reduce_sum_row<false, DST_ACCUM_MODE, DataFormat::Float16_b, chunk_size, true>(
+    PACK_WORK((llk_math_sfpu_sdpa_reduce_sum_row<false, DST_ACCUM_MODE, DataFormat::Float16_b, chunk_size, true>(
         mm1_dst_offset, sum_dst_offset, !first_chunk)));
     // Signal SFPU is done for the chunk (so QK MM can reuse the space next iteration)
-    PACK((llk_math_sdpa_sfpu_signal_chunk_done()));
+    PACK_SYNC((llk_math_sdpa_sfpu_signal_chunk_done()));
     cb_pop_front(cb_k, num_tiles_k * chunk_size);
     if constexpr (separate_v) {
         cb_pop_front(cb_v, num_tiles_v * chunk_size);
@@ -505,14 +505,14 @@ void compute_sdpa_recip(
     std::uint32_t cb_q, std::uint32_t sum_dst_offset, std::uint32_t recip_dst_offset, std::uint32_t mm2_dst_offset) {
     constexpr std::uint16_t scale_bf16 = scale_fp32 >> 16;
     PACK((recip_sum<exp_approx_mode, scale_bf16>(sum_dst_offset, recip_dst_offset)));
-    PACK((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
+    PACK_SYNC((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
     if constexpr (fidelity_sel == SDPA_FIDELITY_PROGRAM_DEFAULT) {
         sdpa_mul_bcast_col_srca_srcb_reuse_tiles_init<num_tiles_v>(cb_q);
     } else {
         sdpa_mul_bcast_col_srca_srcb_reuse_tiles_init_fidelity<sdpa_fidelity_from_sel<fidelity_sel>(), num_tiles_v>(
             cb_q);
     }
-    MATH((t6_semaphore_wait_on_zero<p_stall::STALL_MATH>(SFPU_FPU)));
+    MATH_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_MATH>(SFPU_FPU)));
     sdpa_bcast_col_srca_srcb_reuse_preamble(recip_dst_offset);
     if constexpr (fidelity_sel == SDPA_FIDELITY_PROGRAM_DEFAULT) {
         sdpa_mul_bcast_col_srca_srcb_reuse_tiles<num_tiles_v, false, output_granularity>(mm2_dst_offset);
@@ -523,7 +523,7 @@ void compute_sdpa_recip(
             false,
             output_granularity>(mm2_dst_offset);
     }
-    MATH((t6_semaphore_get<p_stall::MATH>(SFPU_FPU)));
+    MATH_SYNC((t6_semaphore_get<p_stall::MATH>(SFPU_FPU)));
 }
 
 // =============================================================================
@@ -603,7 +603,7 @@ ALWI void sdpa_tail_ms_reduce(
 
     // Not final reduction: pack out stats and release regs
     if constexpr (!normalize) {
-        PACK((llk_pack_init<
+        PACK_WORK((llk_pack_init<
               ckernel::PackMode::Default /* untilize=false, tilize=false */,
               false /* zero_output */,
               true /* skip_addrmod_config */>(cb_cur_ms)));

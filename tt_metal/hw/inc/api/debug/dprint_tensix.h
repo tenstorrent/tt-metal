@@ -336,7 +336,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
     if constexpr (UnpackToDestEn) {
         // The sync retires the previous section's UNPACK_MATH get, so a nonzero count is this section's post.
         MATH(ckernel::tensix_sync());
-        MATH(_llk_sync_spin_until_posted_(semaphore::UNPACK_MATH));
+        MATH_WORK(_llk_sync_spin_until_posted_(semaphore::UNPACK_MATH));
     } else {
         UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
         MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());

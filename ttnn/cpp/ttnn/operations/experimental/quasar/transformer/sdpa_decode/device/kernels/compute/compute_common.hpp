@@ -82,20 +82,20 @@ ALWI void sdpa_pack_operand_tracker_reset() {
 }
 
 ALWI void sdpa_reduce_copy_tile_to_dst_init_short(uint32_t cbid, uint32_t transpose = 0) {
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, true /*transpose within 16x16 face*/, cbid)));
 
 #ifdef ARCH_QUASAR
     // Quasar's llk_math_eltwise_unary_datacopy_init takes no PackMode param; its trailing template
     // args are bools (unpack_to_dest, is_int_fpu_en, tilize).
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           DST_ACCUM_MODE,
           BroadcastType::NONE,
           false /*unpack_to_dest*/,
           false /*is_int_fpu_en*/>(cbid)));
 #else
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           DST_ACCUM_MODE,
           BroadcastType::NONE,
@@ -354,7 +354,7 @@ void recip_block_inplace(InDFB& dfb_in, uint32_t num_tiles) {
     recip_tile_init();
 #else
     // The first-column helper uses SFPI, not full-tile LOADMACRO/replay state.
-    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
 #endif
     pack_reconfig_out(in_dfb);
 
@@ -418,7 +418,7 @@ void sub_exp_block_bcast_cols_inplace(
     // ARCH_QUASAR branch below, which applies scale_fp32 via a separate multiply before an
     // unscaled exp). CLAMP_NEGATIVE matches the WH packer-ReLU-zeroes-negatives intent, so the
     // ReLU config below stays shared for both archs (it's a no-op once inputs are already clamped).
-    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
 
     dfb_in0.wait_front(rows * cols);
     dfb_in1.wait_front(rows + in1_offset);
@@ -486,19 +486,19 @@ void sub_exp_block_bcast_cols_inplace(
                 // to reduce row x cols tiles to rows x 1 tiles.
                 if (u > 0) {
                     // If on the same row, keep accumulating
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
                 for (uint32_t j = 0; j < dst_tiles; ++j) {
                     pack_tile<true>(j, dfb_reduce.get_id(), i);
                     if (u == 0 && j == 0) {
                         // If this was the first tile of a row, start accumulating
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
             }
             tile_regs_release();
             if constexpr (do_reduce) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             }
         }
     }
@@ -506,7 +506,7 @@ void sub_exp_block_bcast_cols_inplace(
         dfb_reduce.push_back(rows);
     }
 
-    PACK((llk_pack_relu_config(ReluConfig::none())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
 }
 
 /**
@@ -570,7 +570,7 @@ void mul_block_bcast_cols(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out) {
         constexpr uint32_t dst_tiles = 1;
         constexpr uint32_t granularity = cols;
 #endif
-        PACK((llk_pack_reconfig_l1_acc(pack_accumulate)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(pack_accumulate)));
         if (!pack_accumulate) {
             dfb_out.reserve_back(num_tiles);
         }
@@ -593,7 +593,7 @@ void mul_block_bcast_cols(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out) {
         dfb_in1.pop_front(rows);
         dfb_in0.pop_front(num_tiles);
         if (pack_accumulate) {
-            PACK((llk_pack_reconfig_l1_acc(false)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(false)));
             dfb_out.pop_front(num_tiles);
             dfb_out.reserve_back(num_tiles);
             // Requires Quasar pack-side drain
@@ -1194,7 +1194,7 @@ void sigmoid_sub(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t num
         // exp_tile<false, true /*SCALE_EN*/>(0, (int)VectorMode::C, (uint16_t)0xBF80 /*bf16(-1.0) scale*/);
         MATH((exp_tile_first_column<false /*APPROX_MODE*/, (uint16_t)0xBF80 /*bf16(-1.0) scale*/>(0)));
         // add_unary_tile(0 /*dst_index*/, 0x3F800000); // Call the macro directly to get access to VectorMode argument
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_binop_with_scalar,
@@ -1248,7 +1248,7 @@ void logsigmoid_sub(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t 
         // Negate input to softplus by swapping inputs to sub
         sub_tiles(in1_dfb, in0_dfb, i, i, 0);
         // softplus_tile(0, 0x3F800000, 0x3F800000, 0x41A00000);  // beta, beta_reciprocal, threshold
-        // MATH((llk_math_eltwise_unary_sfpu_softplus<APPROX>(
+        // MATH_WORK((llk_math_eltwise_unary_sfpu_softplus<APPROX>(
         //     0,
         //     const_1_fp32 /*beta*/,
         //     const_1_fp32 /*beta_reciprocal*/,
@@ -1505,14 +1505,14 @@ void apply_padded_mask_lightweight_runtime(
     reconfig_data_format_srca(neginf_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(neginf_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         stamp_tile_range_l1_acc<dst_batch>(
             neginf_dfb, neginf_tile_idx, out_dfb, (row_base + row) * num_cols + start, num_padded);
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -1537,7 +1537,7 @@ void apply_partial_mask_lightweight(
     reconfig_data_format_srca(mask_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(mask_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         tile_regs_acquire();
@@ -1548,7 +1548,7 @@ void apply_partial_mask_lightweight(
         tile_regs_release();
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -1575,7 +1575,7 @@ void apply_causal_mask_lightweight(
     reconfig_data_format_srca(mask_dfb);
     pack_reconfig_out(out_dfb);
     copy_init(mask_dfb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         uint32_t row_offset = row * num_cols;
@@ -1626,7 +1626,7 @@ void apply_causal_mask_lightweight(
         }
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**

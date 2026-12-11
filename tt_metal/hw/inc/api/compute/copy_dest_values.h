@@ -35,7 +35,7 @@ template <DataFormat DATA_FORMAT, int ITERATIONS = 8>
 ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out, VectorMode vector_mode = VectorMode::RC) {
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "copy_dest_values: ITERATIONS is fixed at 8 on Quasar");
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_value,
@@ -45,7 +45,7 @@ ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out, VectorMode vecto
         0 /*unused*/,
         vector_mode)));
 #else
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_value,
@@ -77,7 +77,7 @@ ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out) {
     // Routes through the deprecated 1-template-arg `copy_dest_value<APPROXIMATE>` overload in
     // ckernel::sfpu (the format-agnostic sfpi::vFloat path). New code should use the
     // DataFormat-templated overload above.
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_value,
@@ -88,6 +88,6 @@ ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out) {
         VectorMode::RC)));
 }
 
-ALWI void copy_dest_values_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::copy_dest_value_init))); }
+ALWI void copy_dest_values_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::copy_dest_value_init))); }
 
 }  // namespace ckernel

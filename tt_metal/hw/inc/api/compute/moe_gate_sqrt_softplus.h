@@ -42,7 +42,7 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void moe_gate_sqrt_softplus_add_bias_tile(uint32_t idst_x, uint32_t idst_bias) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_moe_gate_sqrt_softplus_add_bias,
@@ -57,7 +57,7 @@ ALWI void moe_gate_sqrt_softplus_add_bias_tile(uint32_t idst_x, uint32_t idst_bi
  * Please refer to documentation for any_init.
  */
 ALWI void moe_gate_sqrt_softplus_add_bias_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::moe_gate_sqrt_softplus_init)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::moe_gate_sqrt_softplus_init)));
 }
 
 // clang-format off
@@ -85,7 +85,7 @@ ALWI void moe_gate_sqrt_softplus_add_bias_tile_init() {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sqrt_softplus_tile(uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold) {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sqrt_softplus,

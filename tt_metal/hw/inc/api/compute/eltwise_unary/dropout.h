@@ -29,7 +29,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void dropout_tile(uint32_t idst, uint32_t probability, uint32_t scale_factor) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_dropout, (APPROX), idst, VectorMode::RC, probability, scale_factor));
 }
 
@@ -37,7 +37,7 @@ ALWI void dropout_tile(uint32_t idst, uint32_t probability, uint32_t scale_facto
  * This init should be called once in kernel
  */
 ALWI void dropout_kernel_init(uint32_t seed = 0) {
-    MATH(SFPU_UNARY_INIT_FN_ARGS(dropout, sfpu::dropout_init, (APPROX), seed));
+    MATH_WORK(SFPU_UNARY_INIT_FN_ARGS(dropout, sfpu::dropout_init, (APPROX), seed));
 }
 
 }  // namespace ckernel

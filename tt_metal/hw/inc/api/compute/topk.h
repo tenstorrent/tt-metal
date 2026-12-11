@@ -81,7 +81,7 @@ ALWI void topk_local_sort(
     static_assert(
         !stable_sort || tie_order != TopkTieOrder::Unset,
         "comparator-stable topk requires an explicit tie_order");
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_bitonic_topk_phases_steps,
@@ -143,7 +143,7 @@ ALWI void topk_merge(uint32_t idst, int m_iter, int k) {
     static_assert(
         !stable_sort || tie_order != TopkTieOrder::Unset,
         "comparator-stable topk requires an explicit tie_order");
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_bitonic_topk_merge,
@@ -207,7 +207,7 @@ ALWI void topk_rebuild(uint32_t idst, bool idir, int m_iter, int k, int logk, in
     static_assert(
         !stable_sort || tie_order != TopkTieOrder::Unset,
         "comparator-stable topk requires an explicit tie_order");
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_bitonic_topk_rebuild,
@@ -232,7 +232,7 @@ ALWI void topk_rebuild(uint32_t idst, bool idir, int m_iter, int k, int logk, in
 template <bool fused = false, bool rank_stamped = false, std::uint32_t tag_bits = 16>
 ALWI void topk_tile_init() {
     static_assert(rank_stamped || tag_bits == 16, "tag_bits applies to the rank-stamped mode only");
-    MATH(SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (true /* APPROXIMATE */, fused, rank_stamped, tag_bits)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (true /* APPROXIMATE */, fused, rank_stamped, tag_bits)));
 }
 
 // clang-format off
@@ -254,7 +254,7 @@ ALWI void topk_tile_init() {
 // clang-format on
 template <bool largest>
 ALWI void topk_fuse_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_topk_fuse,
@@ -282,7 +282,7 @@ ALWI void topk_fuse_tile(uint32_t idst) {
 // clang-format on
 template <bool largest>
 ALWI void topk_defuse_tile(uint32_t idst, uint32_t num_tiles) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_topk_defuse,
@@ -317,7 +317,7 @@ ALWI void topk_defuse_tile(uint32_t idst, uint32_t num_tiles) {
 // clang-format on
 template <bool largest, std::uint32_t tag_bits = 16>
 ALWI void topk_stamp_local_positions(std::uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_topk_stamp_local_positions,
@@ -350,7 +350,7 @@ ALWI void topk_stamp_local_positions(std::uint32_t idst) {
 // clang-format on
 template <bool largest, std::uint32_t tag_bits = 16>
 ALWI void topk_stamp_tile_rank_range(uint32_t idst, uint32_t dst_tile_index, uint32_t rank_base) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_topk_stamp_tile_rank_range,
@@ -368,7 +368,7 @@ ALWI void topk_stamp_tile_rank_range(uint32_t idst, uint32_t dst_tile_index, uin
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_canonicalize_negzero_values(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_topk_canonicalize_negzero,

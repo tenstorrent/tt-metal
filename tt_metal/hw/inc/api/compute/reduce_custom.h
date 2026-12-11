@@ -64,9 +64,9 @@ namespace ckernel {
 template <std::uint32_t block_ct_dim, bool respect_trigger = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_block_max_row_init(
     const ckernel::TensorShape& tensor_shape, std::uint32_t icb, std::uint32_t icb_scaler, std::uint32_t ocb) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
-    MATH((llk_math_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en>(icb, icb_scaler, tensor_shape)));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
+    MATH_WORK((llk_math_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en>(icb, icb_scaler, tensor_shape)));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -125,12 +125,12 @@ ALWI void reduce_block_max_row(
 #ifdef ARCH_QUASAR
     // Quasar programs the unpack MOP at execute -- pass the caller tensor_shape so unpack and math share
     // one source of truth for the tile geometry (WH/BH build the unpack MOP from this shape at init).
-    UNPACK((llk_unpack_AB_reduce_block_max_row<block_ct_dim, respect_trigger>(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row<block_ct_dim, respect_trigger>(
         icb, icb_scaler, row_start_index, tensor_shape)));
 #else
-    UNPACK((llk_unpack_AB_reduce_block_max_row<block_ct_dim, respect_trigger>(icb, icb_scaler, row_start_index)));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row<block_ct_dim, respect_trigger>(icb, icb_scaler, row_start_index)));
 #endif
-    MATH((llk_math_reduce_block_max_row<block_ct_dim, is_fp32_dest_acc_en>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce_block_max_row<block_ct_dim, is_fp32_dest_acc_en>(idst, tensor_shape)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -171,9 +171,9 @@ ALWI void reduce_block_max_row(
 // clang-format on
 template <std::uint32_t block_ct_dim, bool respect_trigger = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_block_max_row_reinit_short(const ckernel::TensorShape& tensor_shape, std::uint32_t ocb) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
-    MATH((llk_math_reduce_block_max_row_reinit_with_mop<block_ct_dim>(tensor_shape)));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
+    MATH_WORK((llk_math_reduce_block_max_row_reinit_with_mop<block_ct_dim>(tensor_shape)));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -191,9 +191,9 @@ ALWI void reduce_block_max_row_reinit_short(std::uint32_t ocb) {
  */
 template <std::uint32_t block_ct_dim, bool respect_trigger = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_block_max_row_reinit_minimal(const ckernel::TensorShape& tensor_shape, std::uint32_t ocb) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
-    MATH((llk_math_reduce_block_max_row_reinit_minimal()));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init<block_ct_dim, is_fp32_dest_acc_en, respect_trigger>(tensor_shape)));
+    MATH_WORK((llk_math_reduce_block_max_row_reinit_minimal()));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -214,10 +214,10 @@ ALWI void reduce_block_max_row_reinit_minimal_runtime(
     std::uint32_t ocb,
     std::uint32_t block_ct_dim,
     bool respect_trigger = false) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init_runtime<is_fp32_dest_acc_en>(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init_runtime<is_fp32_dest_acc_en>(
         block_ct_dim, respect_trigger, tensor_shape)));
-    MATH((llk_math_reduce_block_max_row_reinit_minimal_runtime()));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    MATH_WORK((llk_math_reduce_block_max_row_reinit_minimal_runtime()));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -237,10 +237,10 @@ ALWI void reduce_block_max_row_reinit_short_runtime(
     std::uint32_t ocb,
     std::uint32_t block_ct_dim,
     bool respect_trigger = false) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init_runtime<is_fp32_dest_acc_en>(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init_runtime<is_fp32_dest_acc_en>(
         block_ct_dim, respect_trigger, tensor_shape)));
-    MATH((llk_math_reduce_block_max_row_reinit_short_runtime<is_fp32_dest_acc_en>(block_ct_dim, tensor_shape)));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    MATH_WORK((llk_math_reduce_block_max_row_reinit_short_runtime<is_fp32_dest_acc_en>(block_ct_dim, tensor_shape)));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -286,19 +286,19 @@ ALWI void reduce_block_max_row_reinit_short_runtime(
 template <bool respect_trigger = false>
 ALWI void reduce_block_max_row_uninit(std::uint32_t icb) {
 #ifdef ARCH_BLACKHOLE
-    MATH((llk_math_reduce_uninit()));
+    MATH_WORK((llk_math_reduce_uninit()));
 #elif defined(ARCH_QUASAR)
     // The custom block reduce math uninit is a no-op (addrmods are reprogrammed by the next init).
     (void)icb;
-    MATH((llk_math_reduce_block_max_row_uninit<DST_ACCUM_MODE>()));
+    MATH_WORK((llk_math_reduce_block_max_row_uninit<DST_ACCUM_MODE>()));
 #else
     // Required because MOVB2D/D2B depends on SrcA ALU Format - Hi/Lo16 does not work with Tf32 (only on WH)
     // This is needed because FP32 data from L1 that is unpacked to Src registers is reduced to Tf32
     // See _llk_math_reduce_init_ for more details
-    MATH((llk_math_reduce_uninit(icb)));
+    MATH_WORK((llk_math_reduce_uninit(icb)));
 #endif
-    PACK((llk_pack_reduce_mask_clear()));
-    UNPACK((llk_unpack_AB_reduce_block_max_row_uninit<respect_trigger>()));
+    PACK_WORK((llk_pack_reduce_mask_clear()));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_uninit<respect_trigger>()));
 }
 
 // Runtime variants - block_ct_dim and respect_trigger are runtime parameters. The input CBs
@@ -313,7 +313,7 @@ ALWI void reduce_block_max_row_init_runtime(
     std::uint32_t icb_scaler,
     bool respect_trigger = false) {
 #ifdef ARCH_QUASAR
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(
         block_ct_dim, respect_trigger, icb, icb_scaler, tensor_shape)));
 #else
     // WH/BH bind the operand at execute (relative addressing), so the input CBs are unused at init.
@@ -322,8 +322,8 @@ ALWI void reduce_block_max_row_init_runtime(
     UNPACK(
         (llk_unpack_AB_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(block_ct_dim, respect_trigger, tensor_shape)));
 #endif
-    MATH((llk_math_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(block_ct_dim, icb, icb_scaler, tensor_shape)));
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
+    MATH_WORK((llk_math_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(block_ct_dim, icb, icb_scaler, tensor_shape)));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(ocb)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -354,13 +354,13 @@ ALWI void reduce_block_max_row_runtime(
     bool overlap_first_half = false) {
 #ifdef ARCH_QUASAR
     // Pass the caller tensor_shape so unpack and math share one source of truth for the tile geometry.
-    UNPACK((llk_unpack_AB_reduce_block_max_row_runtime(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_runtime(
         icb, icb_scaler, row_start_index, tensor_shape, respect_trigger, overlap_first_half)));
 #else
-    UNPACK((llk_unpack_AB_reduce_block_max_row_runtime(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_runtime(
         icb, icb_scaler, row_start_index, respect_trigger, overlap_first_half)));
 #endif
-    MATH((llk_math_reduce_block_max_row_runtime<is_fp32_dest_acc_en>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce_block_max_row_runtime<is_fp32_dest_acc_en>(idst, tensor_shape)));
 }
 
 // num_faces convenience overload: constructs a TensorShape from a flat face count (2 or 4).
@@ -385,16 +385,16 @@ ALWI void reduce_block_max_row_runtime(
 ALWI void reduce_block_max_row_uninit_runtime(
     std::uint32_t icb, bool respect_trigger = false, bool overlap_first_half = false) {
 #ifdef ARCH_BLACKHOLE
-    MATH((llk_math_reduce_uninit()));
+    MATH_WORK((llk_math_reduce_uninit()));
 #elif defined(ARCH_QUASAR)
     // The custom block reduce math uninit is a no-op (addrmods are reprogrammed by the next init).
     (void)icb;
-    MATH((llk_math_reduce_block_max_row_uninit_runtime<DST_ACCUM_MODE>()));
+    MATH_WORK((llk_math_reduce_block_max_row_uninit_runtime<DST_ACCUM_MODE>()));
 #else
-    MATH((llk_math_reduce_uninit(icb)));
+    MATH_WORK((llk_math_reduce_uninit(icb)));
 #endif
-    PACK((llk_pack_reduce_mask_clear()));
-    UNPACK((llk_unpack_AB_reduce_block_max_row_uninit_runtime(respect_trigger, overlap_first_half)));
+    PACK_WORK((llk_pack_reduce_mask_clear()));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_uninit_runtime(respect_trigger, overlap_first_half)));
 }
 
 }  // namespace ckernel

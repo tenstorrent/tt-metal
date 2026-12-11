@@ -42,9 +42,9 @@ enum class WelfordInitMode : std::uint8_t {
  */
 template <WelfordInitMode mode = WelfordInitMode::ClearStats>
 ALWI void welford_init() {
-    MATH((llk_math_welfords_sfpu_init()));
+    MATH_WORK((llk_math_welfords_sfpu_init()));
     if constexpr (mode == WelfordInitMode::ClearStats) {
-        MATH((llk_math_welfords_sfpu_clear_previous_mean_and_m2()));
+        MATH_WORK((llk_math_welfords_sfpu_clear_previous_mean_and_m2()));
     }
 }
 
@@ -58,9 +58,9 @@ ALWI void welford_init() {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void welford_reinit(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(cbid, call_line);
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         /*transpose=*/0, /*transpose_within_16x16_face=*/false, cbid)));
-    MATH((llk_math_welfords_sfpu_reinit<is_fp32_dest_acc_en>(cbid)));
+    MATH_WORK((llk_math_welfords_sfpu_reinit<is_fp32_dest_acc_en>(cbid)));
 }
 #endif
 
@@ -69,7 +69,7 @@ ALWI void welford_reinit(std::uint32_t cbid, std::uint32_t call_line = __builtin
  * This call is blocking and is only available on the compute engine.
  * This function should be called before calling `welford_update` for a new set of values.
  */
-ALWI void welford_clear() { MATH((llk_math_welfords_sfpu_clear_previous_mean_and_m2())); }
+ALWI void welford_clear() { MATH_WORK((llk_math_welfords_sfpu_clear_previous_mean_and_m2())); }
 
 /**
  * @brief Initializes the SFPU state used by the two-pass statistics helpers.
@@ -78,7 +78,7 @@ ALWI void welford_clear() { MATH((llk_math_welfords_sfpu_clear_previous_mean_and
  * programming Welford's unused replay buffer. The first shifted update with
  * `TwoPassAnchor::Initialise` initialises the accumulators.
  */
-ALWI void two_pass_stats_init_shifted() { MATH((llk_math_two_pass_sfpu_init())); }
+ALWI void two_pass_stats_init_shifted() { MATH_WORK((llk_math_two_pass_sfpu_init())); }
 
 /**
  * @brief Accumulates squared differences from the current mean over a row range.
@@ -90,7 +90,7 @@ ALWI void two_pass_stats_init_shifted() { MATH((llk_math_two_pass_sfpu_init()));
 template <bool dual_m2 = true>
 ALWI void two_pass_stats_update_rows(std::uint32_t input_dst_idx, std::uint32_t start_row, std::uint32_t num_rows) {
     ASSERT(start_row + num_rows <= TILE_HEIGHT);
-    MATH((llk_math_two_pass_sfpu_update_rows<dual_m2>(input_dst_idx, start_row, num_rows)));
+    MATH_WORK((llk_math_two_pass_sfpu_update_rows<dual_m2>(input_dst_idx, start_row, num_rows)));
 }
 
 enum class TwoPassAccumulation : std::uint8_t { ShiftedSum, CentredM2 };
@@ -112,7 +112,7 @@ ALWI void two_pass_stats_update_shifted_rows(
     constexpr bool initialize_anchor = anchor == TwoPassAnchor::Initialise;
     ASSERT(start_row + num_rows <= TILE_HEIGHT);
     ASSERT(!initialize_anchor || num_rows > 0);
-    MATH((llk_math_two_pass_sfpu_update_shifted_rows<accumulate_m2, initialize_anchor, dual_accumulator>(
+    MATH_WORK((llk_math_two_pass_sfpu_update_shifted_rows<accumulate_m2, initialize_anchor, dual_accumulator>(
         input_dst_idx, start_row, num_rows)));
 }
 
@@ -125,11 +125,11 @@ ALWI void two_pass_stats_update_shifted_rows(
 template <bool dual_sum = true, bool retain_anchor = false>
 ALWI void two_pass_stats_finish_shifted_mean(std::uint32_t reciprocal_bits) {
     static_assert(!retain_anchor || dual_sum, "anchor retention requires the dual-accumulator statistics path");
-    MATH((llk_math_two_pass_sfpu_finish_shifted_mean<dual_sum, retain_anchor>(reciprocal_bits)));
+    MATH_WORK((llk_math_two_pass_sfpu_finish_shifted_mean<dual_sum, retain_anchor>(reciprocal_bits)));
 }
 
 /** @brief Clears the two-pass mean, sum, and M2 accumulator registers. */
-ALWI void two_pass_stats_clear() { MATH((llk_math_two_pass_sfpu_clear_stats())); }
+ALWI void two_pass_stats_clear() { MATH_WORK((llk_math_two_pass_sfpu_clear_stats())); }
 
 /**
  * @brief Stores the current mean and M2 state in consecutive DST tiles.
@@ -138,7 +138,7 @@ ALWI void two_pass_stats_clear() { MATH((llk_math_two_pass_sfpu_clear_stats()));
  */
 template <bool dual_m2 = true>
 ALWI void two_pass_stats_save_state(std::uint32_t mean_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_store_mean_m2_to_dst<dual_m2>(mean_dst_idx)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_mean_m2_to_dst<dual_m2>(mean_dst_idx)));
 }
 
 /**
@@ -149,7 +149,7 @@ ALWI void two_pass_stats_save_state(std::uint32_t mean_dst_idx) {
  */
 template <bool dual_m2 = true>
 ALWI void two_pass_stats_finalize_split_mean_to_row(std::uint32_t mean_dst_idx, std::uint32_t reciprocal_bits) {
-    MATH((llk_math_two_pass_sfpu_store_split_mean_var_to_dst_row<dual_m2>(mean_dst_idx, reciprocal_bits)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_split_mean_var_to_dst_row<dual_m2>(mean_dst_idx, reciprocal_bits)));
 }
 
 /**
@@ -157,7 +157,7 @@ ALWI void two_pass_stats_finalize_split_mean_to_row(std::uint32_t mean_dst_idx, 
  * @param anchor_dst_idx Index of the destination tile.
  */
 ALWI void two_pass_stats_save_anchor(std::uint32_t anchor_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_store_anchor_to_dst(anchor_dst_idx)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_anchor_to_dst(anchor_dst_idx)));
 }
 
 /**
@@ -165,7 +165,7 @@ ALWI void two_pass_stats_save_anchor(std::uint32_t anchor_dst_idx) {
  * @param anchor_dst_idx Index of the source tile.
  */
 ALWI void two_pass_stats_restore_anchor(std::uint32_t anchor_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_load_anchor_from_dst(anchor_dst_idx)));
+    MATH_WORK((llk_math_two_pass_sfpu_load_anchor_from_dst(anchor_dst_idx)));
 }
 
 /**
@@ -173,7 +173,7 @@ ALWI void two_pass_stats_restore_anchor(std::uint32_t anchor_dst_idx) {
  * @param mean_dst_idx Index of the saved mean/M2 state.
  */
 ALWI void two_pass_stats_save_anchor_to_state(std::uint32_t mean_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_store_anchor_to_state_dst(mean_dst_idx)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_anchor_to_state_dst(mean_dst_idx)));
 }
 
 /**
@@ -181,7 +181,7 @@ ALWI void two_pass_stats_save_anchor_to_state(std::uint32_t mean_dst_idx) {
  * @param mean_dst_idx Index of the saved mean/M2 state.
  */
 ALWI void two_pass_stats_restore_anchor_from_state(std::uint32_t mean_dst_idx) {
-    MATH((llk_math_two_pass_sfpu_load_anchor_from_state_dst(mean_dst_idx)));
+    MATH_WORK((llk_math_two_pass_sfpu_load_anchor_from_state_dst(mean_dst_idx)));
 }
 
 /**
@@ -194,7 +194,7 @@ ALWI void two_pass_stats_restore_anchor_from_state(std::uint32_t mean_dst_idx) {
 template <bool dual_m2 = true>
 ALWI void two_pass_stats_combine_block(
     std::uint32_t mean_dst_idx, std::uint32_t total_reciprocal_bits, std::uint32_t block_n_bits) {
-    MATH((llk_math_two_pass_sfpu_combine_block_to_dst<dual_m2>(mean_dst_idx, total_reciprocal_bits, block_n_bits)));
+    MATH_WORK((llk_math_two_pass_sfpu_combine_block_to_dst<dual_m2>(mean_dst_idx, total_reciprocal_bits, block_n_bits)));
 }
 
 /**
@@ -206,7 +206,7 @@ ALWI void two_pass_stats_combine_block(
  */
 template <bool dual_m2 = true, bool store_mean = true>
 ALWI void two_pass_stats_finalize_to_row(std::uint32_t mean_dst_idx, std::uint32_t reciprocal_bits) {
-    MATH((llk_math_two_pass_sfpu_store_mean_var_to_dst_row<dual_m2, store_mean>(mean_dst_idx, reciprocal_bits)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_mean_var_to_dst_row<dual_m2, store_mean>(mean_dst_idx, reciprocal_bits)));
 }
 
 /**
@@ -219,7 +219,7 @@ ALWI void two_pass_stats_finalize_to_row(std::uint32_t mean_dst_idx, std::uint32
 template <bool dual_m2 = true>
 ALWI void two_pass_stats_finalize_to_face(
     std::uint32_t mean_dst_idx, std::uint32_t group_id, std::uint32_t reciprocal_bits) {
-    MATH((llk_math_two_pass_sfpu_store_mean_var_to_dst_raw<dual_m2>(mean_dst_idx, group_id, reciprocal_bits)));
+    MATH_WORK((llk_math_two_pass_sfpu_store_mean_var_to_dst_raw<dual_m2>(mean_dst_idx, group_id, reciprocal_bits)));
 }
 
 #if defined(WELFORD_SFPU_LOCAL_COMBINE) || defined(WELFORD_SFPU_LEAF_COMBINE)
@@ -235,7 +235,7 @@ ALWI void two_pass_stats_finalize_to_face(
 template <bool dual_m2 = true, bool average_variance = true>
 ALWI void two_pass_stats_finalize_and_combine_to_face(
     std::uint32_t mean_dst_idx, std::uint32_t group_id, std::uint32_t reciprocal_bits) {
-    MATH((llk_math_two_pass_sfpu_store_combined_mean_var_to_dst_raw<dual_m2, average_variance>(
+    MATH_WORK((llk_math_two_pass_sfpu_store_combined_mean_var_to_dst_raw<dual_m2, average_variance>(
         mean_dst_idx, group_id, reciprocal_bits)));
 }
 #endif
@@ -270,7 +270,7 @@ ALWI void welford_update(
     // Check limits on the reciprocal lookup table.
     ASSERT((reciprocal_size == 0) || (start_idx < reciprocal_size));
 
-    MATH((llk_math_welfords_sfpu_calculate_welfords_tile_<reciprocal_size>(input_dst_idx, start_idx, reciprocal_lut)));
+    MATH_WORK((llk_math_welfords_sfpu_calculate_welfords_tile_<reciprocal_size>(input_dst_idx, start_idx, reciprocal_lut)));
 }
 
 /* -------------------------------------------------------------------------------------------------
@@ -295,7 +295,7 @@ ALWI void welford_update_rows(
     // Check limits on the start row and number of rows.
     ASSERT(start_row + num_rows <= TILE_HEIGHT);
 
-    MATH((llk_math_welfords_sfpu_calculate_welfords_partial_tile_<reciprocal_size>(
+    MATH_WORK((llk_math_welfords_sfpu_calculate_welfords_partial_tile_<reciprocal_size>(
         input_dst_idx, start_idx, start_row, num_rows, reciprocal_lut)));
 }
 
@@ -311,7 +311,7 @@ ALWI void welford_update_rows(
  * @return None. The mean and m2 values are stored in the tile in the dst reg.
  */
 ALWI void welford_save_state(std::uint32_t mean_dst_idx) {
-    MATH((llk_math_welfords_sfpu_store_mean_m2_to_dst(mean_dst_idx)));
+    MATH_WORK((llk_math_welfords_sfpu_store_mean_m2_to_dst(mean_dst_idx)));
 }
 
 /**
@@ -324,7 +324,7 @@ ALWI void welford_save_state(std::uint32_t mean_dst_idx) {
  * @return None. The mean and m2 values are loaded into the SFPU.
  */
 ALWI void welford_restore_state(std::uint32_t mean_dst_idx) {
-    MATH((llk_math_welfords_sfpu_load_mean_m2_from_dst(mean_dst_idx)));
+    MATH_WORK((llk_math_welfords_sfpu_load_mean_m2_from_dst(mean_dst_idx)));
 }
 /**
  * @brief Converts the accumulated M2 (sum of squares of differences from the mean) to variance and
@@ -357,7 +357,7 @@ ALWI void welford_finalize_to_row(
     // Check limits on the reciprocal lookup table.
     ASSERT((reciprocal_size == 0) || (scale_idx < reciprocal_size));
 
-    MATH((llk_math_welfords_sfpu_store_mean_var_to_dst_row<reciprocal_size>(mean_dst_idx, scale_idx, reciprocal_lut)));
+    MATH_WORK((llk_math_welfords_sfpu_store_mean_var_to_dst_row<reciprocal_size>(mean_dst_idx, scale_idx, reciprocal_lut)));
 }
 
 /**
@@ -390,7 +390,7 @@ ALWI void welford_finalize_to_face(
     // Check limits on the reciprocal lookup table.
     ASSERT((reciprocal_size == 0) || (scale_idx < reciprocal_size));
 
-    MATH((llk_math_welfords_sfpu_store_mean_var_to_dst_raw<reciprocal_size>(mean_dst_idx, scale_idx, reciprocal_lut)));
+    MATH_WORK((llk_math_welfords_sfpu_store_mean_var_to_dst_raw<reciprocal_size>(mean_dst_idx, scale_idx, reciprocal_lut)));
 }
 
 /**
@@ -403,7 +403,7 @@ ALWI void welford_finalize_to_face(
 template <bool dual_accumulator>
 ALWI void two_pass_stats_switch_group(
     std::uint32_t mean_dst_idx, std::uint32_t save_group_id, std::uint32_t restore_group_id) {
-    MATH((llk_math_two_pass_sfpu_switch_group<dual_accumulator>(mean_dst_idx, save_group_id, restore_group_id)));
+    MATH_WORK((llk_math_two_pass_sfpu_switch_group<dual_accumulator>(mean_dst_idx, save_group_id, restore_group_id)));
 }
 
 /* -------------------------------------------------------------------------------------------------
@@ -413,11 +413,11 @@ ALWI void two_pass_stats_switch_group(
  * -------------------------------------------------------------------------------------------------
  */
 ALWI void welford_save_state(std::uint32_t mean_dst_idx, std::uint32_t group_id) {
-    MATH((llk_math_welfords_sfpu_store_mean_m2_to_dst(mean_dst_idx, group_id)));
+    MATH_WORK((llk_math_welfords_sfpu_store_mean_m2_to_dst(mean_dst_idx, group_id)));
 }
 
 ALWI void welford_restore_state(std::uint32_t mean_dst_idx, std::uint32_t group_id) {
-    MATH((llk_math_welfords_sfpu_load_mean_m2_from_dst(mean_dst_idx, group_id)));
+    MATH_WORK((llk_math_welfords_sfpu_load_mean_m2_from_dst(mean_dst_idx, group_id)));
 }
 
 template <std::size_t reciprocal_size>
@@ -429,7 +429,7 @@ ALWI void welford_finalize_to_face(
     // Check limits on the reciprocal lookup table.
     ASSERT((reciprocal_size == 0) || (scale_idx < reciprocal_size));
 
-    MATH((llk_math_welfords_sfpu_store_mean_var_to_dst_raw<reciprocal_size>(
+    MATH_WORK((llk_math_welfords_sfpu_store_mean_var_to_dst_raw<reciprocal_size>(
         mean_dst_idx, group_id, scale_idx, reciprocal_lut)));
 }
 }  // namespace ckernel

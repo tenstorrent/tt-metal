@@ -89,7 +89,7 @@ inline void router_topk_key() {
 // LLK's unary SFPU launcher - wrapped once here, compute-API style
 template <uint32_t id_mask>
 ALWI void router_topk_key_tile(uint32_t idst) {
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::router_topk_key<id_mask>, idst, VectorMode::RC_custom)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::router_topk_key<id_mask>, idst, VectorMode::RC_custom)));
 }
 
 // The top-K calls on fused keys (the id in the key: no id tiles; not comparator-stable - each key holds a distinct

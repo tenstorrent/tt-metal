@@ -37,8 +37,8 @@ namespace ckernel {
  */
 ALWI void deepseek_mul_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, MATH_FIDELITY>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, MATH_FIDELITY>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
 }
 
 /**
@@ -47,13 +47,13 @@ ALWI void deepseek_mul_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t 
 template <bool fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void deepseek_mul_tiles_bcast_scalar(
     uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::SCALAR,
           fp32_dest_acc_en,
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true)));
-    UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
 // Reuse one scalar SrcB across a block of full 32x32 tiles. The caller owns
@@ -61,8 +61,8 @@ ALWI void deepseek_mul_tiles_bcast_scalar(
 ALWI void mul_tiles_bcast_scalar_block_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
     MATH(SAN_HOOK(unsupported()));
-    MATH((_llk_math_eltwise_mul_scalar_block_init_()));
-    UNPACK((llk_unpack_AB_scalar_block_init(icb0, icb1)));
+    MATH_WORK((_llk_math_eltwise_mul_scalar_block_init_()));
+    UNPACK_WORK((llk_unpack_AB_scalar_block_init(icb0, icb1)));
 }
 
 // addrmod_scope = PerCall (default): each call programs and restores the math address mode it walks with.
@@ -73,18 +73,18 @@ template <AddrModScope addrmod_scope = AddrModScope::PerCall>
 ALWI void mul_tiles_bcast_scalar_block(
     uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst, uint32_t block_size) {
     MATH(SAN_HOOK(unsupported()));
-    MATH((_llk_math_eltwise_mul_scalar_block_<addrmod_scope>(idst, block_size)));
-    UNPACK((llk_unpack_AB_scalar_block(icb0, icb1, itile0, itile1, block_size)));
+    MATH_WORK((_llk_math_eltwise_mul_scalar_block_<addrmod_scope>(idst, block_size)));
+    UNPACK_WORK((llk_unpack_AB_scalar_block(icb0, icb1, itile0, itile1, block_size)));
 }
 
 ALWI void mul_tiles_bcast_scalar_block_addrmod_set() {
     MATH(SAN_HOOK(unsupported()));
-    MATH((_llk_math_eltwise_mul_scalar_block_addrmod_set_()));
+    MATH_WORK((_llk_math_eltwise_mul_scalar_block_addrmod_set_()));
 }
 
 ALWI void mul_tiles_bcast_scalar_block_addrmod_restore() {
     MATH(SAN_HOOK(unsupported()));
-    MATH((_llk_math_eltwise_mul_scalar_block_addrmod_restore_()));
+    MATH_WORK((_llk_math_eltwise_mul_scalar_block_addrmod_restore_()));
 }
 
 // Source-compatible spelling for callers already using the short initializer.
@@ -103,7 +103,7 @@ ALWI void deepseek_mul_tiles_bcast_scalar_init_short(
 template <EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::DEST_TO_SRCA>
 ALWI void deepseek_binary_dest_reuse_tiles_init(uint32_t icb0, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, call_line);
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, binary_reuse_dest>(false, false, icb0)));
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, true, binary_reuse_dest>(false, false, icb0)));
     // Init and execute must use the same face height: the HiFi partial-face
     // path advances DEST separately after each face (tt-metal#50658).
     MATH(
@@ -119,8 +119,8 @@ template <
     bool fp32_dest_acc_en = DST_ACCUM_MODE,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::DEST_TO_SRCA>
 ALWI void deepseek_binary_dest_reuse_tiles(uint32_t icb, uint32_t in_tile_index, uint32_t idst) {
-    UNPACK((llk_unpack_A<BroadcastType::NONE, true, binary_reuse_dest>(icb, in_tile_index)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, true, binary_reuse_dest>(icb, in_tile_index)));
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
           fp32_dest_acc_en,

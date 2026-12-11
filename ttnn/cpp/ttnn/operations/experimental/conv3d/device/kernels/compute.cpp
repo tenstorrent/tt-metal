@@ -494,7 +494,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_matmul_in0, cb_weight_tiled, cb_matmul_interm_tiled);
     matmul_init(cb_matmul_in0, cb_weight_tiled);
-    MATH((llk_math_reconfig_remap(true)));
+    MATH_WORK((llk_math_reconfig_remap(true)));
 
     // Load range parameters
     uint32_t argidx = 0;

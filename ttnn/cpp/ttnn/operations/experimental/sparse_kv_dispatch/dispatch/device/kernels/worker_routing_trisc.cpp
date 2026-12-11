@@ -356,7 +356,7 @@ void kernel_main() {
 
     // the worker's release (after the chip barrier, the plans' packet numbers zeroed); MATH and PACK wait in
     // get_tile_address's mailbox until UNPACK has passed it
-    UNPACK((cb_wait_front(cb_plan, 1)));
+    UNPACK_SYNC((cb_wait_front(cb_plan, 1)));
     const uint32_t plan_base = align64(get_tile_address(cb_plan, 0));
     const uint32_t ctrl = get_tile_address(cb_ctrl, 0);
     const uint32_t pool_base = align64(get_tile_address(cb_pool, 0));

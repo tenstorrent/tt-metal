@@ -50,7 +50,7 @@ void kernel_main() {
     }
 #if PROBE_MODE == 1
     // the last pack done before the gasket mode goes back to the configured value
-    PACK((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
+    PACK_SYNC((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
     PACK((ckernel::cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(0)));
 #endif
 }

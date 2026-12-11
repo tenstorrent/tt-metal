@@ -611,11 +611,11 @@ ALWI void matmul_block(
                         if constexpr (packer_l1_acc) {
                             if constexpr (pack_last_to_interm) {
                                 // Interm target: L1 accumulates across all blocks in the same region.
-                                PACK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
+                                PACK_WORK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
                             } else {
                                 // Out target: the last block's partial was reloaded into DST, so the
                                 // pack must NOT re-accumulate.
-                                PACK((llk_pack_reconfig_l1_acc(0)));
+                                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                             }
                         }
 
@@ -658,7 +658,7 @@ ALWI void matmul_block(
                             PACK((pack_reconfig_data_format(interm_cb_id)));
                         }
                         if constexpr (packer_l1_acc) {
-                            PACK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
+                            PACK_WORK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
                         }
 
                         if constexpr (spill_row_grouped) {

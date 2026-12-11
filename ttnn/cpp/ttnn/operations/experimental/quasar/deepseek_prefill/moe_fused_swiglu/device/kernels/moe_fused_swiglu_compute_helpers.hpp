@@ -58,7 +58,7 @@ inline void calculate_moe_silu_fast() {
 namespace ckernel {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void moe_silu_fast_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_moe_silu_fast,
@@ -161,8 +161,8 @@ ALWI void matmul_row_major(
         }
         if constexpr (target == MatmulTarget::Out) {
             if (reload_partials) {
-                UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
             }
         }
 
@@ -206,14 +206,14 @@ ALWI void matmul_row_major(
                     tile_regs_wait();
                     const uint32_t target_cb = target == MatmulTarget::Interm ? interm_cb : out_cb;
                     PACK((pack_reconfig_data_format(target_cb)));
-                    PACK((llk_pack_reconfig_l1_acc(target == MatmulTarget::Interm ? (k_block == 0 ? 0 : 1) : 0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(target == MatmulTarget::Interm ? (k_block == 0 ? 0 : 1) : 0)));
                     pack_row_strided(target_cb, column, out_row_width, shape.subblock_h, shape.subblock_w);
                     tile_regs_release();
                 } else {
                     tile_regs_commit();
                     tile_regs_wait();
                     PACK((pack_reconfig_data_format(interm_cb)));
-                    PACK((llk_pack_reconfig_l1_acc(k_block == 0 ? 0 : 1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(k_block == 0 ? 0 : 1)));
                     pack_row_strided(interm_cb, column, out_row_width, shape.subblock_h, shape.subblock_w);
                     tile_regs_release();
                 }
@@ -224,7 +224,7 @@ ALWI void matmul_row_major(
         if constexpr (target == MatmulTarget::Out) {
             reload_partials = k_block + 2 == shape.k_blocks;
             if (reload_partials) {
-                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
             }
         }
         if constexpr (!retain_in0) {

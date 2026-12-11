@@ -27,7 +27,7 @@ namespace ckernel {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tile_regs_acquire_math_clear() {
     tile_regs_acquire();
-    MATH((_llk_math_clear_dest_section_<DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+    MATH_SYNC((_llk_math_clear_dest_section_<DST_SYNC_MODE, is_fp32_dest_acc_en>()));
 }
 
 /**
@@ -36,7 +36,7 @@ ALWI void tile_regs_acquire_math_clear() {
  * the kernel so MATH clears each section before reusing it.
  */
 ALWI void tile_regs_release_math_clear() {
-    PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false /* clear_dest */>()));
+    PACK_SYNC((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false /* clear_dest */>()));
 }
 
 }  // namespace ckernel

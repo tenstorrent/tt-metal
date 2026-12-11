@@ -64,15 +64,15 @@ ALWI void triangle_solve_tile(
     })
     // UNPACK resolves the tile's L1 address and mailboxes it to MATH and PACK.
     const uint32_t l1_base = get_tile_address(cb_l, l_tile_idx);
-    MATH((llk_math_triangle_solve_sfpu_tile<L_FORMAT, L_NEGATED, L_CACHED>(l1_base, idst_in, idst_out)));
+    MATH_WORK((llk_math_triangle_solve_sfpu_tile<L_FORMAT, L_NEGATED, L_CACHED>(l1_base, idst_in, idst_out)));
     // MATH loads L from L1 itself; UNPACK pops cb_l after this call. Problem: the pop can precede MATH's last load.
     // Solution: the MATH entry posts a release when its loads have returned; UNPACK consumes it before returning.
-    UNPACK((llk_unpack_triangle_solve_wait_l_released()));
+    UNPACK_SYNC((llk_unpack_triangle_solve_wait_l_released()));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void triangle_solve_tile_init() { MATH((llk_math_triangle_solve_sfpu_init())); }
+ALWI void triangle_solve_tile_init() { MATH_WORK((llk_math_triangle_solve_sfpu_init())); }
 
 }  // namespace ckernel

@@ -374,7 +374,7 @@ void sub_exp_block_bcast_cols(
     tile_regs_commit();
 
     tile_regs_wait();
-    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "EXP");
         uint32_t dst_index = 0;
@@ -406,15 +406,15 @@ void sub_exp_block_bcast_cols(
 #pragma GCC unroll 1
             for (uint32_t i = 0; i < tiles_per_row; i++) {
                 if (global_col_base > 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 } else {
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                 }
 #pragma GCC unroll 1
                 for (uint32_t j = 0; j < tiles_per_column; ++j) {
                     pack_tile<true>(dst_index++, reduce_cb, max_row_base + i);  // HOT: softmax exp, keep inline
                     if (global_col_base == 0 && j == 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
             }
@@ -424,8 +424,8 @@ void sub_exp_block_bcast_cols(
     tile_regs_release();
 
     // Restore packer ReLU config after all exp operations complete
-    PACK((llk_pack_relu_config(ReluConfig::none())));
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -1108,7 +1108,7 @@ static void sdpa_inner_loop_step(
                 // Signal the first half is committed so run()#1 overlaps the second-half
                 // pack. STALL_PACK drains the L1 writes before the token retires.
                 if (overlap_first_half && kt_subblock == first_half_last_sb) {
-                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::UNPACK_MATH_DONE)));
+                    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::UNPACK_MATH_DONE)));
                 }
                 kt_index_offset += actual_sbw;
             }
@@ -1189,7 +1189,7 @@ static void sdpa_inner_loop_step(
         // cb_qkt_im writer; gates run()#2 (and run()#1 on the non-overlap path). STALL_PACK drains
         // the writes; one post / one uninit get stays balanced (wait_on_zero is non-consuming).
         if (reduce_trigger) {
-            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::FPU_SFPU)));
+            PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::FPU_SFPU)));
         }
 
         // Max reduce: reads from cb_qkt_im at q_subblock position
@@ -1299,14 +1299,14 @@ static void sdpa_inner_loop_step(
                         // PACK half only; SEMGET head-of-line-blocks the unpack thread, so the
                         // UNPACK half waits just before the matmul instead of stalling the setup
                         // below, none of which reads cb_qkt_im tile data.
-                        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                     }
                     if (kt_sub == 0) {
                         CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
                         CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
                     }
                     if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
 
                     {
@@ -1321,8 +1321,8 @@ static void sdpa_inner_loop_step(
                         configure_row_pack_width(out_cb, qktv_subblock_w);
                         if constexpr (qktv_first_group_reads_inplace_row) {
                             // UNPACK half of the rendezvous posted above.
-                            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                            UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                            UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
                         }
                         for (uint32_t v_subblock = 0; v_subblock < qktv_v_num_subblocks; ++v_subblock) {
                             const uint32_t qktv_in1_index = kt_sub * matmul_inner * vDHt + v_index_offset;
@@ -1345,7 +1345,7 @@ static void sdpa_inner_loop_step(
                     }
 
                     if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     }
                 }
             } else {
@@ -1360,7 +1360,7 @@ static void sdpa_inner_loop_step(
                 static_assert(qktv_h == 1, "in-place V is single-tile Q");
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                     cb_qkt_im, cur.max, cur.sum, KT_stride, q_num_subblocks - 1, 0, qkt_subblock_h, actual_sbw);
-                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                 CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
                     const bool prepare_next_block = kt_sub + 1 < kt_num_full_subblocks;
@@ -1375,13 +1375,13 @@ static void sdpa_inner_loop_step(
                             (kt_sub + 1) * actual_sbw,
                             qkt_subblock_h,
                             actual_sbw);
-                        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                     }
                     // Block kt's in-place exp must be committed before its V matmul unpacks it.
-                    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
                     if (accumulate_in_l1) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
                     {
                         MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
@@ -1398,7 +1398,7 @@ static void sdpa_inner_loop_step(
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                     }
                     if (accumulate_in_l1) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     }
                 }
             }
@@ -1411,9 +1411,9 @@ static void sdpa_inner_loop_step(
         // (PACK writes); the upcoming V matmul (UNPACK reads) targets those same positions.
         // Without an explicit handshake, UNPACK can see stale L1 bytes — observed as wildly
         // wrong V matmul output (rmse > 1) on small-DHt + small-chunk causal shapes.
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 
         // Per-row normalization lambda — fires on last K chunk (standard or deferred norm).
         // Takes sbh so it works for both full subblocks (qktv_h) and remainder (qktv_remainder_h).
@@ -1442,7 +1442,7 @@ static void sdpa_inner_loop_step(
         // remainder (sbh=qktv_remainder_h). Normalization is independently guarded at call sites.
         // prev.out is consumed row-by-row: always read from CB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and cb_exp_max_diff are popped row-by-row (read from front).
@@ -1462,7 +1462,7 @@ static void sdpa_inner_loop_step(
             }
             CircularBuffer(cb_exp_max_diff).pop_front(sbh);
             CircularBuffer(prev.out).pop_front(sbh * vDHt);
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
         };
 
         // q_subblock 1..N-1 (+ optional remainder): SALAD(prev) overlapped with matmul(cur)

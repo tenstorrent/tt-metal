@@ -37,10 +37,10 @@ ALWI void recip_tile_init() {
 #ifdef ARCH_WORMHOLE
     // Match the explicit BF16 rounding in calculate_reciprocal. Other users
     // of the shared reciprocal helper retain its default minimax constants.
-    MATH(SFPU_UNARY_INIT_FN(
+    MATH_WORK(SFPU_UNARY_INIT_FN(
         reciprocal, sfpu::recip_init, (approximate, is_fp32_dest_acc_en, !approximate && !is_fp32_dest_acc_en)));
 #else
-    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::recip_init, (approximate, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(reciprocal, sfpu::recip_init, (approximate, is_fp32_dest_acc_en)));
 #endif
 }
 // clang-format off
@@ -67,7 +67,7 @@ template <
     ReciprocalApproxMode approximation = ReciprocalApproxMode::Default>
 ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
     [[maybe_unused]] constexpr bool is_fp32_dest_acc_en = dest_acc == ReciprocalDestAcc::FP32;
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_reciprocal,

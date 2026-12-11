@@ -42,8 +42,8 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void mul_reduce_scalar_init(uint32_t icb0, uint32_t icb1) {
-    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
-    MATH((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, false /*acc_to_dest*/)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, false /*acc_to_dest*/)));
 }
 
 namespace detail {
@@ -72,22 +72,22 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
     // Step 1: Unpack input tiles from both circular buffers and perform multiplication. ELWMUL accumulates
     // into DEST, so with accumulate_in_one_tile every product lands in dest[0].
     for (uint32_t i = 0; i < num_tiles; i++) {
-        UNPACK((llk_unpack_AB(icb0, icb1, i, i)));
-        MATH((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, mul_f>(accumulate_in_one_tile ? 0 : i, icb0)));
+        UNPACK_WORK((llk_unpack_AB(icb0, icb1, i, i)));
+        MATH_WORK((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, mul_f>(accumulate_in_one_tile ? 0 : i, icb0)));
     }
 
     // Step 2: Switch UNPACK state for reduce phase (reset counters, set DVALID)
-    UNPACK((llk_unpack_mul_reduce_scalar_switch_to_reduce()));
+    UNPACK_WORK((llk_unpack_mul_reduce_scalar_switch_to_reduce()));
 
     // Step 3: Initialize reduce operation
-    MATH((llk_math_mul_reduce_scalar_reduce_init<is_fp32_dest_acc_en, reduce_f>()));
+    MATH_WORK((llk_math_mul_reduce_scalar_reduce_init<is_fp32_dest_acc_en, reduce_f>()));
 
     // Step 4: Prepare data for first tile's scalar reduction
     // Move dest[0] (first multiply result) to srcA
-    MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(0)));
+    MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(0)));
 
     // Populate srcB with the scaler value
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_fill_,
@@ -95,10 +95,10 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
         0 /*dst_index*/,
         VectorMode::RC_custom,
         scaler));
-    MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0)));
+    MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0)));
 
     // Clear dest[0] - this will accumulate scalar reduction results from all tiles
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_fill_,
@@ -108,24 +108,24 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
         0.0f));
 
     // Step 5: Configure packer for scalar reduction
-    PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_SCALAR, PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_SCALAR, PackMode::Default>(ocb)));
 
     // Step 6: Perform column reduction for each product tile, accumulating into dest[0]
     // First iteration (i=0) - no move needed
-    MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0)));
+    MATH_WORK((llk_math_mul_reduce_column<reduce_f>(0, icb0)));
 
     // Remaining iterations - always move
     const uint32_t product_tiles = accumulate_in_one_tile ? 1 : num_tiles;
     for (uint32_t i = 1; i < product_tiles; i++) {
-        MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(i)));
-        MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0)));
+        MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(i)));
+        MATH_WORK((llk_math_mul_reduce_column<reduce_f>(0, icb0)));
     }
 
     // Step 7: Perform final scalar reduction
-    MATH((llk_math_mul_reduce_scalar<reduce_f>()));
+    MATH_WORK((llk_math_mul_reduce_scalar<reduce_f>()));
 
     // Step 8: Clear data valid flags
-    MATH((llk_math_mul_reduce_scalar_clear_dvalid()));
+    MATH_WORK((llk_math_mul_reduce_scalar_clear_dvalid()));
 }
 }  // namespace detail
 
@@ -188,8 +188,8 @@ ALWI void mul_reduce_scalar_tile(uint32_t icb0, uint32_t icb1, uint32_t ocb, uin
 // clang-format on
 template <MathFidelity mul_fidelity>
 ALWI void mul_reduce_scalar_init_fidelity(uint32_t icb0, uint32_t icb1) {
-    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
-    MATH((llk_math_eltwise_mul_reduce_scalar_init<mul_fidelity>(icb0, false /*acc_to_dest*/)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_mul_reduce_scalar_init<mul_fidelity>(icb0, false /*acc_to_dest*/)));
 }
 
 // clang-format off
@@ -266,15 +266,15 @@ ALWI void mul_reduce_scalar_chunked_tile(uint32_t icb0, uint32_t icb1, uint32_t 
         for (uint32_t j = 0; j < count; ++j) {
             // Products reuse DEST slots across chunks; preserve the running
             // accumulator while clearing only the next multiplication's tile.
-            MATH((llk_math_mul_reduce_scalar_clear_product_tile<dst_capacity, is_fp32_dest_acc_en>(j)));
-            UNPACK((llk_unpack_AB(icb0, icb1, input_start + j, input_start + j)));
-            MATH((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, MATH_FIDELITY>(j, icb0)));
+            MATH_WORK((llk_math_mul_reduce_scalar_clear_product_tile<dst_capacity, is_fp32_dest_acc_en>(j)));
+            UNPACK_WORK((llk_unpack_AB(icb0, icb1, input_start + j, input_start + j)));
+            MATH_WORK((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, MATH_FIDELITY>(j, icb0)));
         }
 
-        UNPACK((llk_unpack_mul_reduce_scalar_switch_to_reduce()));
-        MATH((llk_math_mul_reduce_scalar_reduce_init<is_fp32_dest_acc_en, MATH_FIDELITY>()));
-        MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(0)));
-        MATH(SFPU_UNARY_CALL(
+        UNPACK_WORK((llk_unpack_mul_reduce_scalar_switch_to_reduce()));
+        MATH_WORK((llk_math_mul_reduce_scalar_reduce_init<is_fp32_dest_acc_en, MATH_FIDELITY>()));
+        MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(0)));
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_fill_,
@@ -282,8 +282,8 @@ ALWI void mul_reduce_scalar_chunked_tile(uint32_t icb0, uint32_t icb1, uint32_t 
             0 /*dst_index*/,
             VectorMode::RC_custom,
             scaler));
-        MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0)));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0)));
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_fill_,
@@ -293,15 +293,15 @@ ALWI void mul_reduce_scalar_chunked_tile(uint32_t icb0, uint32_t icb1, uint32_t 
             0.0f));
 
         if (batch == 0) {
-            PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_SCALAR, ckernel::PackMode::Default>(ocb)));
+            PACK_WORK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_SCALAR, ckernel::PackMode::Default>(ocb)));
         }
-        MATH((llk_math_mul_reduce_column<MATH_FIDELITY>(0, icb0)));
+        MATH_WORK((llk_math_mul_reduce_column<MATH_FIDELITY>(0, icb0)));
         for (uint32_t j = 1; j < count; ++j) {
-            MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(j)));
-            MATH((llk_math_mul_reduce_column<MATH_FIDELITY>(0, icb0)));
+            MATH_WORK((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(j)));
+            MATH_WORK((llk_math_mul_reduce_column<MATH_FIDELITY>(0, icb0)));
         }
-        MATH((llk_math_mul_reduce_scalar<MATH_FIDELITY>()));
-        MATH((llk_math_mul_reduce_scalar_clear_dvalid()));
+        MATH_WORK((llk_math_mul_reduce_scalar<MATH_FIDELITY>()));
+        MATH_WORK((llk_math_mul_reduce_scalar_clear_dvalid()));
         add_binary_tile<DstRoundingMode::Default, is_fp32_dest_acc_en>(accumulator, 0, accumulator);
     }
 }
@@ -318,6 +318,6 @@ ALWI void mul_reduce_scalar_chunked_tile(uint32_t icb0, uint32_t icb1, uint32_t 
  * Return value: None
  */
 // clang-format on
-ALWI void mul_reduce_scalar_uninit() { PACK((llk_pack_reduce_mask_clear())); }
+ALWI void mul_reduce_scalar_uninit() { PACK_WORK((llk_pack_reduce_mask_clear())); }
 
 }  // namespace ckernel

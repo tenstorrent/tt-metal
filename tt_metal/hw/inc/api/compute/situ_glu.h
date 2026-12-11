@@ -46,7 +46,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void situ_glu_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_situ_glu,
@@ -60,7 +60,7 @@ ALWI void situ_glu_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMod
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void situ_glu_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init))); }
+ALWI void situ_glu_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init))); }
 
 }  // namespace ckernel
 

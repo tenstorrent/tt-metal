@@ -17,10 +17,10 @@ namespace ckernel {
 #if defined(ARCH_BLACKHOLE)
 
 ALWI void generic_moe_gate_init(uint32_t icb0, uint32_t icb1) {
-    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
 
     // Init copy add (FPU)
-    MATH((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
+    MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
           EltwiseBinaryType::ELWADD,
           DeepseekMoeGateEltwiseBinaryMode::COPY,
           MATH_FIDELITY>(icb0, icb1, false)));
@@ -60,8 +60,8 @@ ALWI void generic_moe_gate(uint32_t icb0, uint32_t icb1, uint32_t eps, uint32_t 
         "16-bit Dst: fp32_dest_acc_en=false and is_fp32_dest_acc_en=false");
 
     // Copy add (FPU)
-    UNPACK((llk_unpack_AB(icb0, icb1, 0, 0)));
-    MATH((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
+    UNPACK_WORK((llk_unpack_AB(icb0, icb1, 0, 0)));
+    MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
         icb0, icb1, 0, true)));
 
     // Topk SFPU

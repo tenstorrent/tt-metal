@@ -51,7 +51,7 @@ inline void _sfpu_bcast_col_band_check_(uint32_t data_band, uint32_t bcast_band)
  */
 // clang-format on
 ALWI void sfpu_bcast_col_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::COL))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::COL))));
 }
 
 ALWI void sfpu_sub_bcast_col_init() { sfpu_bcast_col_init(); }
@@ -108,7 +108,7 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_sub_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, VectorMode vector_mode = VectorMode::RC) {
     MATH((_sfpu_bcast_col_mode_check_(vector_mode)));
     if (vector_mode == VectorMode::R) {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_col_rows_0_15_,
@@ -118,7 +118,7 @@ ALWI void sfpu_sub_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
             dst_data_idx,
             VectorMode::None)));
     } else {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_full_tile_,
@@ -134,7 +134,7 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_add_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, VectorMode vector_mode = VectorMode::RC) {
     MATH((_sfpu_bcast_col_mode_check_(vector_mode)));
     if (vector_mode == VectorMode::R) {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_col_rows_0_15_,
@@ -144,7 +144,7 @@ ALWI void sfpu_add_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
             dst_data_idx,
             VectorMode::None)));
     } else {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_full_tile_,
@@ -160,7 +160,7 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, VectorMode vector_mode = VectorMode::RC) {
     MATH((_sfpu_bcast_col_mode_check_(vector_mode)));
     if (vector_mode == VectorMode::R) {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_col_rows_0_15_,
@@ -170,7 +170,7 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
             dst_data_idx,
             VectorMode::None)));
     } else {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             _calculate_sfpu_binary_bcast_full_tile_,
@@ -390,7 +390,7 @@ ALWI void sfpu_residual_normalize_bcast_col(
 ALWI void sfpu_normalize_bcast_scalar_init() {
     // Scalar broadcast needs the common SFPU config and zero-stride address modifier,
     // but not the persistent column-broadcast mask or replay program.
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::ROW))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::ROW))));
 }
 
 // clang-format off
@@ -449,7 +449,7 @@ ALWI void sfpu_normalize_bcast_scalar(
  * Return value: None
  */
 // clang-format on
-ALWI void sfpu_bcast_scalar_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::_sfpu_bcast_scalar_init_))); }
+ALWI void sfpu_bcast_scalar_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::_sfpu_bcast_scalar_init_))); }
 
 // clang-format off
 /**
@@ -477,7 +477,7 @@ ALWI void sfpu_bcast_scalar_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, s
  */
 // clang-format on
 ALWI void sfpu_bcast_scalar_load(uint32_t dst_scalar_idx) {
-    MATH((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+    MATH_WORK((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _sfpu_bcast_scalar_load_,
@@ -518,7 +518,7 @@ template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_mul_bcast_scalar(uint32_t dst_data_idx, VectorMode vector_mode = VectorMode::RC) {
     static_assert(is_fp32_dest_acc_en, "sfpu_mul_bcast_scalar: the parked scalar and the tiles are fp32 DEST only");
     static_assert(ITERATIONS >= 1 && ITERATIONS <= 8, "sfpu_mul_bcast_scalar: ITERATIONS is 1..8 vectors per face");
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_mul_bcast_scalar_,
@@ -572,7 +572,7 @@ ALWI void sfpu_mul_bcast_scalar(
  */
 // clang-format on
 ALWI void sfpu_bcast_row_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::ROW))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::_sfpu_binary_bcast_init_, (ckernel::BroadcastType::ROW))));
 }
 
 ALWI void sfpu_sub_bcast_row_init() { sfpu_bcast_row_init(); }
@@ -612,7 +612,7 @@ ALWI void sfpu_mul_bcast_row_init() { sfpu_bcast_row_init(); }
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_sub_bcast_row(uint32_t dst_data_idx, uint32_t dst_row_vec_idx) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_sfpu_binary_bcast_full_tile_,
@@ -625,7 +625,7 @@ ALWI void sfpu_sub_bcast_row(uint32_t dst_data_idx, uint32_t dst_row_vec_idx) {
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_add_bcast_row(uint32_t dst_data_idx, uint32_t dst_row_vec_idx) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_sfpu_binary_bcast_full_tile_,
@@ -638,7 +638,7 @@ ALWI void sfpu_add_bcast_row(uint32_t dst_data_idx, uint32_t dst_row_vec_idx) {
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sfpu_mul_bcast_row(uint32_t dst_data_idx, uint32_t dst_row_vec_idx) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_sfpu_binary_bcast_full_tile_,

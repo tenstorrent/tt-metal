@@ -66,10 +66,10 @@ inline void fast_silu_glu_init() {
 #endif  // TRISC_MATH
 
 namespace ckernel {
-ALWI void fast_silu_glu_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, ckernel::sfpu::fast_silu_glu_init))); }
+ALWI void fast_silu_glu_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, ckernel::sfpu::fast_silu_glu_init))); }
 
 ALWI void fast_silu_glu_tile(uint32_t gate, uint32_t up, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_fast_silu_glu,

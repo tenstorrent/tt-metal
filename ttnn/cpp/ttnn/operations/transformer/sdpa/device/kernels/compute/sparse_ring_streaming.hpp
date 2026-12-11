@@ -236,7 +236,7 @@ static SR_WH_UNPACK_INLINE void res_pv_member(
             configure_pack_width(cb_prev_out, want);
             pk_w = want;
         }
-        PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
         for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
             const uint32_t idx = (out_row0 + r) * vDHt + v0;
             if (blocked) {
@@ -247,7 +247,7 @@ static SR_WH_UNPACK_INLINE void res_pv_member(
                 }
             }
         }
-        PACK((llk_pack_reconfig_l1_acc(0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
         tile_regs_release();
     }
 }
@@ -284,7 +284,7 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
     if (st.uu > 0) {
         tile_regs_commit();
         tile_regs_wait();
-        PACK((llk_pack_relu_config(ReluConfig::zero())));
+        PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
@@ -292,9 +292,9 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         res_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
-        PACK((llk_pack_relu_config(ReluConfig::none())));
+        PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
         if (st.batch_completes) {
-            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
         }
         tile_regs_release();
         st.uu = 0;
@@ -315,8 +315,8 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
             st.v_waited = true;
         }
         if (g == 0 || st.cbatch[g] != st.cbatch[g - 1]) {
-            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+            UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
         }
         if (!st.mm_fmt) {
             sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_v_in, cb_qkt_im, cb_qkt_im>();
@@ -610,7 +610,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             configure_single_tile_pack(cb_qkt_im);
             reconfig_data_format_srcb(cb_qkt_im, cb_pooled_bias);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
             for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                 const uint32_t out_base = sidx(g, r, 0);
                 constexpr uint32_t kBatch = compute_kernel_lib::DEST_AUTO_LIMIT;
@@ -772,9 +772,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                 tile_regs_release();
                 nd += nb;
             }
-            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+            PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
             tile_regs_acquire();
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_exp_max_diff, cb_identity_scale_in, cb_exp_max_diff);
             for (uint32_t i = 0; i < nd; ++i) {
@@ -786,7 +786,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             configure_single_tile_pack(cb_exp_max_diff);
             sdpa_pack_tile_ooo(0, cb_exp_max_diff, 0);
             tile_regs_release();
-            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
             UNPACK({
                 ckernel::tensix_sync();
                 while (ckernel::semaphore_read(semaphore::PACK_DONE) == 0) {
@@ -882,9 +882,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             }
             tile_regs_release();
         }
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 
         // ---- S4 (rescale only). ----
         if (rescale) {
@@ -989,11 +989,11 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             tile_regs_commit();
             tile_regs_wait();
             bool acc_on = false;
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             for (uint32_t gg = 0; gg < n_g; ++gg) {
                 const bool acc = slot_init(g0 + gg);
                 if (acc != acc_on) {
-                    PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
                     acc_on = acc;
                 }
                 const uint32_t out_row0 = slots[g0 + gg] * Sq_chunk_t;
@@ -1002,7 +1002,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                 }
             }
             if (acc_on) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             }
             tile_regs_release();
         }
@@ -1013,9 +1013,9 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     CircularBuffer(cb_qkt_im).pop_front(qk_cap);
     CircularBuffer(cb_max_scratch).pop_front(stats_cap);
     CircularBuffer(cb_exp_max_diff).pop_front(stats_cap);
-    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
 /**

@@ -63,20 +63,20 @@ ALWI void custom_mm_block_init(
     [[maybe_unused]] constexpr auto in1_descriptor = experimental::LLKOperand<F1, S1>::descriptor;
     constexpr auto in1_register_format = infer_unpack_dst_format_2op<F1, F0>(fp32_dest_acc_en);
 
-    UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en, in1_descriptor, in0_descriptor>()));
-    UNPACK((_llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
+    UNPACK_WORK((llk_unpack_hw_configure<fp32_dest_acc_en, in1_descriptor, in0_descriptor>()));
+    UNPACK_WORK((_llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
         S0.face_r_dim, static_cast<std::uint32_t>(in1_register_format), ct_dim, S1.total_num_faces())));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
     // Match the unpacker's physical ordering, including the source-format
     // caches maintained by current Metal: weights -> SrcA, activations -> SrcB.
-    MATH((llk_math_hw_configure<fp32_dest_acc_en, in1_descriptor, in0_descriptor>()));
-    MATH((_llk_math_custom_mm_init_<transpose, layout, clear_src>(S0.face_r_dim, ct_dim, S1.total_num_faces())));
+    MATH_WORK((llk_math_hw_configure<fp32_dest_acc_en, in1_descriptor, in0_descriptor>()));
+    MATH_WORK((_llk_math_custom_mm_init_<transpose, layout, clear_src>(S0.face_r_dim, ct_dim, S1.total_num_faces())));
 
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
-    PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_WORK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK_WORK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 template <
@@ -126,10 +126,10 @@ ALWI void custom_mm_block_init(
             get_operand_face_r_dim(in0_id), ct_dim, S1.total_num_faces());
     }));
 
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
-    PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_WORK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK_WORK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 template <
@@ -157,11 +157,11 @@ ALWI void custom_mm_block_init_short(
         "custom_mm_block: in1 tile shape must be [32, 32], or [32, 16] ([16, 32] with transpose)");
 
     constexpr auto in1_register_format = infer_unpack_dst_format_2op<F1, F0>(DST_ACCUM_MODE);
-    UNPACK((_llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
+    UNPACK_WORK((_llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
         S0.face_r_dim, static_cast<std::uint32_t>(in1_register_format), ct_dim, S1.total_num_faces())));
-    MATH((_llk_math_custom_mm_init_<transpose, layout, clear_src>(S0.face_r_dim, ct_dim, S1.total_num_faces())));
+    MATH_WORK((_llk_math_custom_mm_init_<transpose, layout, clear_src>(S0.face_r_dim, ct_dim, S1.total_num_faces())));
 
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 template <
@@ -194,7 +194,7 @@ ALWI void custom_mm_block_init_short(
             get_operand_face_r_dim(in0_id), ct_dim, S1.total_num_faces());
     }));
 
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 template <
@@ -230,7 +230,7 @@ ALWI void custom_mm_block_init_short(
             get_operand_face_r_dim(in0_id), ct_dim, S1.total_num_faces());
     }));
 
-    PACK((_llk_pack_custom_mm_init_<layout>(infer_pack_reg_fmt(FO, fp32_dest_acc_en))));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(infer_pack_reg_fmt(FO, fp32_dest_acc_en))));
 }
 
 template <
@@ -254,9 +254,9 @@ ALWI void custom_mm_block(
     static_assert(experimental::is_legal_tile_shape(S1), "Illegal weight tile shape");
     constexpr std::uint32_t in0_tile_size = experimental::tile_stride_words(F0, S0);
     constexpr std::uint32_t in1_tile_size = experimental::tile_stride_words(F1, S1);
-    UNPACK((_llk_unpack_AB_custom_mm_<read_transposed>(
+    UNPACK_WORK((_llk_unpack_AB_custom_mm_<read_transposed>(
         in1.l1_address, in0.l1_address, in1_tile_index, in0_tile_index, in1_tile_size, in0_tile_size, kt_dim, ct_dim)));
-    MATH((llk_math_custom_mm<layout, finalize, experimental::LLKOperand<F0, S0>::descriptor>(
+    MATH_WORK((llk_math_custom_mm<layout, finalize, experimental::LLKOperand<F0, S0>::descriptor>(
         dst_index, kt_dim, ct_dim, S1.total_num_faces())));
 }
 
@@ -302,7 +302,7 @@ template <
     DataFormat FO,
     TensorShape SO>
 ALWI void custom_mm_block_uninit(experimental::LLKOperand<FO, SO> /*out*/) {
-    PACK((_llk_pack_custom_mm_uninit_<layout>(infer_pack_reg_fmt(FO, fp32_dest_acc_en))));
+    PACK_WORK((_llk_pack_custom_mm_uninit_<layout>(infer_pack_reg_fmt(FO, fp32_dest_acc_en))));
 }
 
 }  // namespace ckernel

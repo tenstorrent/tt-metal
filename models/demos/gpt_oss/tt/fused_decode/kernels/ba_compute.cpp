@@ -82,12 +82,12 @@ inline void exp_accurate(uint32_t i) {
 // the running state's SFPU ops on the pack thread (the same calls as binary_max_tile / sub_binary_tile /
 // add_binary_tile / exp_accurate, issued by PACK)
 inline void pk_max_c(uint32_t a, uint32_t b, uint32_t o) {
-    PACK((SFPU_BINARY_INIT_FN(max, sfpu::binary_max_min_init, (true))));
-    PACK((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binary_max_min, (true), a, b, o, VectorMode::C)));
+    PACK_WORK((SFPU_BINARY_INIT_FN(max, sfpu::binary_max_min_init, (true))));
+    PACK_WORK((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binary_max_min, (true), a, b, o, VectorMode::C)));
 }
 inline void pk_sub(uint32_t a, uint32_t b, uint32_t o) {
-    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::SUB))));
-    PACK((SFPU_BINARY_CALL(
+    PACK_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::SUB))));
+    PACK_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,
@@ -98,8 +98,8 @@ inline void pk_sub(uint32_t a, uint32_t b, uint32_t o) {
         VectorMode::RC)));
 }
 inline void pk_add(uint32_t a, uint32_t b, uint32_t o) {
-    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::ADD))));
-    PACK((SFPU_BINARY_CALL(
+    PACK_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::ADD))));
+    PACK_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,
@@ -116,7 +116,7 @@ inline void pk_exp_accurate(uint32_t i) {
 
 // sub / add of the state tiles on the math thread over faces 0 and 2 only (their values sit in column 0)
 inline void mt_sub_c(uint32_t a, uint32_t b, uint32_t o) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,
@@ -127,7 +127,7 @@ inline void mt_sub_c(uint32_t a, uint32_t b, uint32_t o) {
         VectorMode::C)));
 }
 inline void mt_add_c(uint32_t a, uint32_t b, uint32_t o) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,

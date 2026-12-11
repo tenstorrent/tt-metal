@@ -126,7 +126,7 @@ constexpr uint32_t SEL_PRE = 0, SEL_POST = 1, SEL_COMB = 2, BASE_PRE = 3, BASE_P
 constexpr uint32_t TWO_BITS = 0x40000000u;
 constexpr uint32_t SS_GROUP = 2, SS_LANE = 4;  // column 24 of the partial tile carries the sum of squares
 
-FORCE_INLINE void release_keep_dest() { PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>())); }
+FORCE_INLINE void release_keep_dest() { PACK_SYNC((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>())); }
 
 // the packer's output format follows the CB it packs into (bf16 and fp32 CBs alternate in this kernel). The
 // "last packed CB" cache is reset at every kernel_main entry (not a function-local static): a static would
@@ -368,7 +368,7 @@ FORCE_INLINE void sinkhorn_dst(uint32_t nb) {
     exp_tile_init();
     exp_tile(0);
     sfpu_bcast_col_init();
-    MATH((_llk_math_eltwise_binary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
         mhc_sfpu::sinkhorn_bands, 0, 1, 0, VectorMode::None, nb, ITERS, EPS_BITS)));
     tile_regs_commit();
     tile_regs_wait();
@@ -491,7 +491,7 @@ FORCE_INLINE void project_partial_tiles(uint32_t x0, uint32_t f0, uint32_t cnt) 
         copy_tile(CB_X, x0 + i, i);
     }
     sfpu_bcast_col_init();
-    MATH((_llk_math_eltwise_binary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
         mhc_sfpu::rowsum_sq_into, 4, 0, 4, VectorMode::None, cnt, SS_GROUP, SS_LANE)));
     tile_regs_commit();
     tile_regs_wait();
@@ -527,7 +527,7 @@ FORCE_INLINE void project_partial_exact(uint32_t col) {
         for (uint32_t q = 0; q < FREP; ++q) {
             copy_tile(CB_FN, (col * N + i) * FREP + q, 1 + q);
         }
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::proj_exact_tile, 4, 0, 4, VectorMode::None, 1, 5)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::proj_exact_tile, 4, 0, 4, VectorMode::None, 1, 5)));
     }
     // the rows' sum of squares of x into column 24
     reconfig_data_format_srca(CB_FN, CB_X);
@@ -535,7 +535,7 @@ FORCE_INLINE void project_partial_exact(uint32_t col) {
     for (uint32_t i = 0; i < N; ++i) {
         copy_tile(CB_X, col * N + i, i);
     }
-    MATH((_llk_math_eltwise_binary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
         mhc_sfpu::rowsum_sq_into, 4, 0, 4, VectorMode::None, N, SS_GROUP, SS_LANE)));
     tile_regs_commit();
     tile_regs_wait();
@@ -591,7 +591,7 @@ FORCE_INLINE void coordinator_coefficients(uint32_t nb) {
     rsqrt_tile_init();
     rsqrt_tile<RsqrtMode::Default>(1);
     sfpu_bcast_col_init();
-    MATH((_llk_math_eltwise_binary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
         mhc_sfpu::scale_rows_from_lane, 0, 1, 0, VectorMode::None, SS_GROUP, SS_LANE)));
     tile_regs_commit();
     tile_regs_wait();
@@ -623,10 +623,10 @@ FORCE_INLINE void coordinator_coefficients(uint32_t nb) {
     copy_init(CB_SCOMB);
     copy_tile(CB_SCOMB, 0, 2);
     sfpu_bcast_col_init();
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 0, 3, 3, VectorMode::None, N)));
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 1, 4, 4, VectorMode::None, N)));
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 2, 5, 5, VectorMode::None, N, 0)));
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 2, 6, 6, VectorMode::None, N, 1)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 0, 3, 3, VectorMode::None, N)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 1, 4, 4, VectorMode::None, N)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 2, 5, 5, VectorMode::None, N, 0)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 2, 6, 6, VectorMode::None, N, 1)));
     tile_regs_commit();
     tile_regs_wait();
     pack_to(CB_COEF_OUT);
@@ -647,8 +647,8 @@ FORCE_INLINE void coordinator_coefficients(uint32_t nb) {
         copy_init(CB_SCOMB);
         copy_tile(CB_SCOMB, 0, 0);
         sfpu_bcast_col_init();
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 0, 1, 1, VectorMode::None, N, 2)));
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 0, 2, 2, VectorMode::None, N, 3)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 0, 1, 1, VectorMode::None, N, 2)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 0, 2, 2, VectorMode::None, N, 3)));
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -675,9 +675,9 @@ FORCE_INLINE void mix_h(uint32_t count) {
         for (uint32_t i = 0; i < N; ++i) {
             copy_tile(CB_X, col * N + i, i);
         }
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::pre_mix, 6 + col, 5, 6 + col, VectorMode::None, N)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::pre_mix, 6 + col, 5, 6 + col, VectorMode::None, N)));
     }
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::rowsum_sq_fill, 5, 6, 5, VectorMode::None, count)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::rowsum_sq_fill, 5, 6, 5, VectorMode::None, count)));
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t col = 0; col < count; ++col) {

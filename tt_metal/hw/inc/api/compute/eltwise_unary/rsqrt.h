@@ -18,7 +18,7 @@ enum class RsqrtMode { Default, Fast };
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void rsqrt_tile_init() { MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (APPROX))); }
+ALWI void rsqrt_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (APPROX))); }
 
 // clang-format off
 /**
@@ -48,7 +48,7 @@ ALWI void rsqrt_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
     static_assert(ITERATIONS == 8, "rsqrt_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
     [[maybe_unused]] constexpr bool FAST_APPROX = mode == RsqrtMode::Fast;
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_rsqrt,

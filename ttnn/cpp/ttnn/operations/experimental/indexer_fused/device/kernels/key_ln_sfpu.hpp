@@ -131,9 +131,9 @@ inline void calculate_key_ln() {
 
 // API-style entry points, declared on every compute thread (the SFPU code above exists only under TRISC_MATH):
 // key_ln_tile_init() once, then key_ln_tile<eps bits>() normalizes the 4-tile fp32 row in DEST[0..3] in place.
-ALWI void key_ln_tile_init() { MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>())); }
+ALWI void key_ln_tile_init() { MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>())); }
 
 template <std::uint32_t EPS_BITS>
 ALWI void key_ln_tile() {
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<EPS_BITS>, 0, VectorMode::RC_custom)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<EPS_BITS>, 0, VectorMode::RC_custom)));
 }

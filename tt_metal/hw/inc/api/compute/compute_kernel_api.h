@@ -16,6 +16,16 @@
 
 #define ALWI inline __attribute__((always_inline))
 
+#ifndef LLK_WORK
+// Trial only: LLK_NULL_WORK (set per kernel by TT_LLK_NULL) drops the unpack, math and pack work and keeps the
+// CB and dest syncs, so the op runs as if the LLK took no time.
+#ifdef LLK_NULL_WORK
+#define LLK_WORK(...) { if (false) { __VA_ARGS__; } }
+#else
+#define LLK_WORK(...) __VA_ARGS__
+#endif
+#endif
+
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
@@ -81,8 +91,12 @@
 #include "ckernel_sfpu_max_pool_indices.h"
 #endif
 #define MATH(...) __VA_ARGS__
+#define MATH_SYNC(...) __VA_ARGS__
+#define MATH_WORK(...) LLK_WORK(__VA_ARGS__)
 #else
 #define MATH(...)
+#define MATH_SYNC(...)
+#define MATH_WORK(...)
 #endif
 
 #ifdef TRISC_PACK
@@ -97,8 +111,12 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 #define PACK(...) __VA_ARGS__
+#define PACK_SYNC(...) __VA_ARGS__
+#define PACK_WORK(...) LLK_WORK(__VA_ARGS__)
 #else
 #define PACK(...)
+#define PACK_SYNC(...)
+#define PACK_WORK(...)
 #endif
 
 // Quasar SFPU thread (TRISC3). Expands to nothing on the other three threads.
@@ -118,8 +136,12 @@
 #endif
 #include "llk_io_unpack.h"
 #define UNPACK(...) __VA_ARGS__
+#define UNPACK_SYNC(...) __VA_ARGS__
+#define UNPACK_WORK(...) LLK_WORK(__VA_ARGS__)
 #else
 #define UNPACK(...)
+#define UNPACK_SYNC(...)
+#define UNPACK_WORK(...)
 #endif
 
 namespace ckernel {
@@ -131,9 +153,9 @@ namespace ckernel {
 template <bool fast_and_approx = false>
 ALWI void sigmoid_tile_init() {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(sigmoid));
+    MATH_WORK(SFPU_UNARY_INIT(sigmoid));
 #else
-    MATH(SFPU_UNARY_INIT_FN(sigmoid, sfpu::sigmoid_init, (fast_and_approx)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(sigmoid, sfpu::sigmoid_init, (fast_and_approx)));
 #endif
 }
 
@@ -168,9 +190,9 @@ template <
     int iterations = 8>
 ALWI void sigmoid_tile(uint32_t idst) {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sigmoid, (iterations), idst, vec_mode));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_sigmoid, (iterations), idst, vec_mode));
 #else
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sigmoid,
@@ -198,10 +220,10 @@ ALWI void sigmoid_tile(uint32_t idst) {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void silu_tile(uint32_t idst) {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_silu, (8 /*ITERATIONS*/), idst, ::ckernel::VectorMode::RC));
 #else
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_silu,
@@ -213,9 +235,9 @@ ALWI void silu_tile(uint32_t idst) {
 
 ALWI void silu_tile_init() {
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(silu));
+    MATH_WORK(SFPU_UNARY_INIT(silu));
 #else
-    MATH(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX)));
 #endif
 }
 
@@ -228,7 +250,7 @@ ALWI void silu_tile_init() {
  */
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tanh_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(tanh, sfpu::tanh_init, (fast_and_approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(tanh, sfpu::tanh_init, (fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 // TODO: Move to trigonometry.h (https://github.com/tenstorrent/tt-metal/issues/47942)
@@ -252,7 +274,7 @@ ALWI void tanh_tile_init() {
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tanh_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_tanh,
@@ -260,7 +282,7 @@ ALWI void tanh_tile(uint32_t idst) {
         idst,
         VectorMode::RC));
 #else
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_tanh, (8 /* ITERATIONS */), idst, ::ckernel::VectorMode::RC));
 #endif
 }
@@ -288,7 +310,7 @@ ALWI void tanh_tile(uint32_t idst) {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, VectorMode vec_mode = VectorMode::RC, int iterations = 8>
 ALWI void square_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_square,
@@ -297,7 +319,7 @@ ALWI void square_tile(uint32_t idst) {
         vec_mode));
 #else
     static_assert(vec_mode == VectorMode::RC && iterations == 8, "Quasar square_tile computes whole tiles only");
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (SFPU_ITERATIONS), idst, VectorMode::RC));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_square, (SFPU_ITERATIONS), idst, VectorMode::RC));
 #endif
 }
 
@@ -306,9 +328,9 @@ ALWI void square_tile(uint32_t idst) {
  */
 ALWI void square_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(square));
+    MATH_WORK(SFPU_UNARY_INIT(square));
 #else
-    MATH(SFPU_UNARY_INIT(square, sfpu::init_square));
+    MATH_WORK(SFPU_UNARY_INIT(square, sfpu::init_square));
 #endif
 }
 
@@ -316,12 +338,12 @@ ALWI void square_tile_init() {
 
 template <bool fast_and_approx = false>
 ALWI void sigmoid_tile_init_pack() {
-    PACK(SFPU_UNARY_INIT_FN(sigmoid, sfpu::sigmoid_init, (fast_and_approx)));
+    PACK_WORK(SFPU_UNARY_INIT_FN(sigmoid, sfpu::sigmoid_init, (fast_and_approx)));
 }
 
 template <VectorMode vec_mode = VectorMode::RC, bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sigmoid_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sigmoid,
@@ -338,7 +360,7 @@ ALWI void sigmoid_tile_pack(uint32_t idst) {
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log_tile_init() {
     // TODO(AP): move out init
-    MATH(SFPU_UNARY_INIT_FN(log, sfpu::log_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(log, sfpu::log_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 // clang-format off
@@ -360,7 +382,7 @@ ALWI void log_tile_init() {
 // clang-format on
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_log,
@@ -376,7 +398,7 @@ ALWI void log_tile(uint32_t idst) {
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log_with_base_tile_init() {
     // TODO(AP): move out init
-    MATH(SFPU_UNARY_INIT_FN(log_with_base, sfpu::log_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(log_with_base, sfpu::log_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 // clang-format off
@@ -396,7 +418,7 @@ ALWI void log_with_base_tile_init() {
 // clang-format on
 template <bool fast_and_approx = false, bool base_is_two = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log_with_base_tile(uint32_t idst, uint32_t base_scale) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_log,
@@ -409,12 +431,12 @@ ALWI void log_with_base_tile(uint32_t idst, uint32_t base_scale) {
 #ifndef ARCH_QUASAR  // pack-thread SFPU is BH/WH only
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tanh_tile_init_pack() {
-    PACK(SFPU_UNARY_INIT_FN(tanh, sfpu::tanh_init, (fast_and_approx, is_fp32_dest_acc_en)));
+    PACK_WORK(SFPU_UNARY_INIT_FN(tanh, sfpu::tanh_init, (fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tanh_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_tanh,
@@ -429,7 +451,7 @@ ALWI void tanh_tile_pack(uint32_t idst) {
  * Please refer to documentation for any_init.
  */
 ALWI void signbit_tile_init() {
-    MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::signbit>(ckernel::sfpu::signbit_init));
+    MATH_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::signbit>(ckernel::sfpu::signbit_init));
 }
 
 // clang-format off
@@ -447,7 +469,7 @@ ALWI void signbit_tile_init() {
  */
 // clang-format on
 ALWI void signbit_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
 
@@ -455,7 +477,7 @@ ALWI void signbit_tile(uint32_t idst) {
  * Please refer to documentation for any_init.
  */
 ALWI void signbit_tile_int32_init() {
-    MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::signbit>(ckernel::sfpu::signbit_int32_init));
+    MATH_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::signbit>(ckernel::sfpu::signbit_int32_init));
 }
 
 // clang-format off
@@ -473,7 +495,7 @@ ALWI void signbit_tile_int32_init() {
  */
 // clang-format on
 ALWI void signbit_tile_int32(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_signbit_int32, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
 
@@ -502,14 +524,14 @@ ALWI void abs_tile(uint32_t idst) {
             VectorMode::None);
         return;
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX, 8, DST_ACCUM_MODE), idst, VectorMode::RC));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void abs_tile_init() { MATH(SFPU_UNARY_INIT(abs)); }
+ALWI void abs_tile_init() { MATH_WORK(SFPU_UNARY_INIT(abs)); }
 
 // clang-format off
 /**
@@ -532,7 +554,7 @@ ALWI void abs_tile_init() { MATH(SFPU_UNARY_INIT(abs)); }
  */
 // clang-format on
 ALWI void abs_tile_int32(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs_int32, (APPROX), idst, VectorMode::RC));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs_int32, (APPROX), idst, VectorMode::RC));
 }
 
 // clang-format off
@@ -550,14 +572,14 @@ ALWI void abs_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void sign_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sign, (APPROX), idst, VectorMode::RC, 1 /* exponent_size_8 */));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void sign_tile_init() { MATH(SFPU_UNARY_INIT(sign)); }
+ALWI void sign_tile_init() { MATH_WORK(SFPU_UNARY_INIT(sign)); }
 
 // clang-format off
 /**
@@ -574,13 +596,13 @@ ALWI void sign_tile_init() { MATH(SFPU_UNARY_INIT(sign)); }
  */
 // clang-format on
 ALWI void tiled_prod_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_tiled_prod, (APPROX), idst, VectorMode::RC_custom));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_tiled_prod, (APPROX), idst, VectorMode::RC_custom));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void tiled_prod_tile_init() { MATH(SFPU_UNARY_INIT(tiled_prod)); }
+ALWI void tiled_prod_tile_init() { MATH_WORK(SFPU_UNARY_INIT(tiled_prod)); }
 
 // POWER : y = x^(const param0)
 // clang-format off
@@ -600,7 +622,7 @@ ALWI void tiled_prod_tile_init() { MATH(SFPU_UNARY_INIT(tiled_prod)); }
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void power_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_unary_power,
@@ -614,7 +636,7 @@ ALWI void power_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void power_tile_init() {
-    MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::power>(ckernel::sfpu::sfpu_unary_pow_init));
+    MATH_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::power>(ckernel::sfpu::sfpu_unary_pow_init));
 }
 
 // POWER_ITERATIVE : y = x^(const param0)
@@ -636,7 +658,7 @@ ALWI void power_tile_init() {
  */
 // clang-format on
 ALWI void power_iterative_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_power_iterative,
@@ -649,7 +671,7 @@ ALWI void power_iterative_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void power_iterative_tile_init() { MATH(SFPU_UNARY_INIT(power)); }
+ALWI void power_iterative_tile_init() { MATH_WORK(SFPU_UNARY_INIT(power)); }
 
 // clang-format off
 // exp2 : y = 2 ^ x  ==> [y = exp(x * log(2))]
@@ -678,7 +700,7 @@ ALWI void exp2_tile(uint32_t idst) {
             VectorMode::None);
         return;
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exp2,
@@ -692,7 +714,7 @@ ALWI void exp2_tile(uint32_t idst) {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp2_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(exp2, sfpu::exp2_init, (true /*APPROXIMATE*/, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(exp2, sfpu::exp2_init, (true /*APPROXIMATE*/, is_fp32_dest_acc_en)));
 }
 
 // heaviside : y = 0 if x < 0 , 1 if x > 0 , else value
@@ -712,13 +734,13 @@ ALWI void exp2_tile_init() {
  */
 // clang-format on
 ALWI void heaviside_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_heaviside, (APPROX), idst, VectorMode::RC, param0));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_heaviside, (APPROX), idst, VectorMode::RC, param0));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void heaviside_tile_init() { MATH(SFPU_UNARY_INIT(heaviside)); }
+ALWI void heaviside_tile_init() { MATH_WORK(SFPU_UNARY_INIT(heaviside)); }
 
 // expm1 : (exp(x) - 1)
 // clang-format off
@@ -744,7 +766,7 @@ ALWI void heaviside_tile_init() { MATH(SFPU_UNARY_INIT(heaviside)); }
 // clang-format on
 template <bool approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int iterations = 8>
 ALWI void expm1_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_expm1,
@@ -758,13 +780,13 @@ ALWI void expm1_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
  */
 template <bool approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void expm1_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(expm1, sfpu::expm1_init, (approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(expm1, sfpu::expm1_init, (approx, is_fp32_dest_acc_en)));
 }
 
 #ifndef ARCH_QUASAR  // Quasar has no pack-thread SFPU
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void silu_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_silu,
@@ -772,7 +794,7 @@ ALWI void silu_tile_pack(uint32_t idst) {
         idst,
         VectorMode::RC));
 }
-ALWI void silu_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX))); }
+ALWI void silu_tile_init_pack() { PACK_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX))); }
 
 #endif  // !ARCH_QUASAR
 
@@ -839,7 +861,7 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
 #ifdef ARCH_QUASAR
     // Quasar's calculate_reduce takes the Dest sync mode as its fifth template parameter, so the
     // kernel sizes its Dest section to match the program. On WH/BH that slot is the output format.
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_reduce,
@@ -849,7 +871,7 @@ ALWI void sfpu_reduce(uint32_t idst, uint32_t ct_dim = 1, uint32_t rt_dim = 1) {
         ct_dim,
         rt_dim));
 #else
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_reduce,
@@ -879,7 +901,7 @@ ALWI void sfpu_reduce_init() {
         sfpu_reduce_format_supported(format),
         "Unsupported data format. Supported formats: " SFPU_REDUCE_SUPPORTED_FORMATS);
 
-    MATH(SFPU_UNARY_INIT_FN_ARGS(
+    MATH_WORK(SFPU_UNARY_INIT_FN_ARGS(
         reduce, sfpu::init_reduce, (pool_type, format, is_fp32_dest_acc_en), 1 /* block_ct_dim */));
 }
 
@@ -909,7 +931,7 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void max_reduce_with_indices(uint32_t idst, uint32_t idst_idx, uint32_t chunk = 0) {
     static_assert(num_rows <= 32, "num_rows must be <= 32");
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_max_pool_with_indices,
@@ -926,7 +948,7 @@ ALWI void max_reduce_with_indices(uint32_t idst, uint32_t idst_idx, uint32_t chu
  */
 template <ckernel::DataLayout layout = ckernel::DataLayout::TILE>
 ALWI void max_reduce_with_indices_init() {
-    MATH((SFPU_BINARY_INIT_FN(
+    MATH_WORK((SFPU_BINARY_INIT_FN(
         max_pool_with_indices, sfpu::init_max_pool_with_indices, (true /* APPROXIMATE */, layout))));
 }
 
@@ -959,7 +981,7 @@ ALWI void sfpu_add_top_row(uint32_t dst_tile_0, uint32_t dst_tile_1, uint32_t ds
         format == DataFormat::Float32 || format == DataFormat::Int32 || is_uint32_format(format),
         "Unsupported data format. Supported formats: Float32, Int32, UInt32");
 
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_add_top_row,
@@ -973,7 +995,7 @@ ALWI void sfpu_add_top_row(uint32_t dst_tile_0, uint32_t dst_tile_1, uint32_t ds
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void sfpu_add_top_row_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(add_top_row, sfpu::init_add_top_row))); }
+ALWI void sfpu_add_top_row_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(add_top_row, sfpu::init_add_top_row))); }
 
 #ifndef ARCH_QUASAR  // debug halt and Dest readback are BH/WH only
 /**
@@ -1033,7 +1055,7 @@ ALWI void dbg_read_dest_acc_row(int row_addr, uint32_t* rd_data) {
  */
 // clang-format on
 ALWI void unary_max_int32_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min_int32,
@@ -1047,7 +1069,7 @@ ALWI void unary_max_int32_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void unary_max_int32_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(unary_max_int32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, false /* IS_UINT */)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(unary_max_int32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, false /* IS_UINT */)));
 }
 
 #ifdef ARCH_QUASAR
@@ -1079,7 +1101,7 @@ ALWI void unary_max_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_max_uint32_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min_int32,
@@ -1093,7 +1115,7 @@ ALWI void unary_max_uint32_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void unary_max_uint32_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(unary_max_uint32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, true /* IS_UINT */)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(unary_max_uint32, sfpu::unary_max_min_int32_init, (true /* IS_MAX */, true /* IS_UINT */)));
 }
 #endif  // !ARCH_QUASAR
 
@@ -1114,7 +1136,7 @@ ALWI void unary_max_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_max_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min,
@@ -1127,7 +1149,7 @@ ALWI void unary_max_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void unary_max_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_max, sfpu::unary_max_min_init, (true /* IS_MAX */))); }
+ALWI void unary_max_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(unary_max, sfpu::unary_max_min_init, (true /* IS_MAX */))); }
 
 // clang-format off
 /**
@@ -1145,14 +1167,14 @@ ALWI void unary_max_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_max, sfpu::unary
  */
 // clang-format on
 ALWI void alt_complex_rotate90_tile(uint32_t idst) {
-    MATH(
+    MATH_WORK(
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_alt_complex_rotate90, (APPROX), idst, VectorMode::RC));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void alt_complex_rotate90_tile_init() { MATH(SFPU_UNARY_INIT(alt_complex_rotate90)); }
+ALWI void alt_complex_rotate90_tile_init() { MATH_WORK(SFPU_UNARY_INIT(alt_complex_rotate90)); }
 
 // unary_min : if x < value --> x, else value
 // clang-format off
@@ -1171,7 +1193,7 @@ ALWI void alt_complex_rotate90_tile_init() { MATH(SFPU_UNARY_INIT(alt_complex_ro
  */
 // clang-format on
 ALWI void unary_min_int32_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min_int32,
@@ -1185,7 +1207,7 @@ ALWI void unary_min_int32_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void unary_min_int32_tile_init() {
-    MATH(
+    MATH_WORK(
         SFPU_UNARY_INIT_FN(unary_min_int32, sfpu::unary_max_min_int32_init, (false /* IS_MAX */, false /* IS_UINT */)));
 }
 
@@ -1218,7 +1240,7 @@ ALWI void unary_min_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_min_uint32_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min_int32,
@@ -1232,7 +1254,7 @@ ALWI void unary_min_uint32_tile(uint32_t idst, uint32_t param0) {
  * Please refer to documentation for any_init.
  */
 ALWI void unary_min_uint32_tile_init() {
-    MATH(
+    MATH_WORK(
         SFPU_UNARY_INIT_FN(unary_min_uint32, sfpu::unary_max_min_int32_init, (false /* IS_MAX */, true /* IS_UINT */)));
 }
 #endif  // !ARCH_QUASAR
@@ -1254,7 +1276,7 @@ ALWI void unary_min_uint32_tile_init() {
  */
 // clang-format on
 ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_unary_max_min,
@@ -1267,7 +1289,7 @@ ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary_max_min_init, (false /* IS_MAX */))); }
+ALWI void unary_min_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary_max_min_init, (false /* IS_MAX */))); }
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 ALWI uint32_t get_compute_special_value_flags() {
@@ -1288,7 +1310,7 @@ ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_
     return ret_val;
 }
 
-ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
+ALWI void clear_compute_special_value_flags() { MATH_WORK((llk_math_clear_compute_special_value_flags())); }
 #endif
 
 }  // namespace ckernel

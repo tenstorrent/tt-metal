@@ -31,7 +31,7 @@ namespace ckernel {
 // clang-format on
 ALWI void pack_init(std::uint32_t ocb, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::PACK>(ocb, call_line);
-    PACK((llk_pack_init(ocb)));
+    PACK_WORK((llk_pack_init(ocb)));
 }
 
 // clang-format off
@@ -87,9 +87,9 @@ template <bool out_of_order_output = false, bool is_fp32_dest_acc_en = DST_ACCUM
 ALWI void pack_tile(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t output_tile_index = 0) {
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
-    PACK((llk_pack<is_fp32_dest_acc_en, out_of_order_output, PackMode::Default>(ifrom_dst, icb, output_tile_index)));
+    PACK_WORK((llk_pack<is_fp32_dest_acc_en, out_of_order_output, PackMode::Default>(ifrom_dst, icb, output_tile_index)));
 #else
-    PACK((llk_pack<out_of_order_output>(ifrom_dst, icb, output_tile_index)));
+    PACK_WORK((llk_pack<out_of_order_output>(ifrom_dst, icb, output_tile_index)));
 #endif
 }
 
@@ -134,9 +134,9 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_block(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t ntiles) {
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
-    PACK((llk_matmul_pack<is_fp32_dest_acc_en, false, PackMode::Default>(ifrom_dst, icb, ntiles)));
+    PACK_WORK((llk_matmul_pack<is_fp32_dest_acc_en, false, PackMode::Default>(ifrom_dst, icb, ntiles)));
 #else
-    PACK((llk_pack_block(ifrom_dst, icb, ntiles)));
+    PACK_WORK((llk_pack_block(ifrom_dst, icb, ntiles)));
 #endif
 }
 
@@ -164,7 +164,7 @@ ALWI void pack_block(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t n
  * | cb_id    | The identifier of the CB whose WAIT/PUSH this orders      | uint32_t  | 0 to 31     | True     |
  * */
 // clang-format on
-ALWI void dummy_pack(std::uint32_t cb_id) { PACK((llk_pack_dummy(cb_id))); }
+ALWI void dummy_pack(std::uint32_t cb_id) { PACK_WORK((llk_pack_dummy(cb_id))); }
 
 // clang-format off
 /**
@@ -187,7 +187,7 @@ ALWI void dummy_pack(std::uint32_t cb_id) { PACK((llk_pack_dummy(cb_id))); }
  * | Function   | l1_acc_en | L1 accumulation enable flag        | uint32_t | 0 or 1      | True     |
  */
 // clang-format on
-ALWI void pack_reconfig_l1_acc(const std::uint32_t l1_acc_en) { PACK((llk_pack_reconfig_l1_acc(l1_acc_en))); }
+ALWI void pack_reconfig_l1_acc(const std::uint32_t l1_acc_en) { PACK_WORK((llk_pack_reconfig_l1_acc(l1_acc_en))); }
 
 /**
  * Configures packer ReLU activation at runtime.
@@ -198,6 +198,6 @@ ALWI void pack_reconfig_l1_acc(const std::uint32_t l1_acc_en) { PACK((llk_pack_r
  * |------------|--------|----------------------------------------------|------------|-------------|----------|
  * | Function   | config | ReLU configuration (mode + optional threshold) | ReluConfig | Any         | True     |
  */
-ALWI void pack_relu_config(const ReluConfig& config) { PACK((llk_pack_relu_config(config))); }
+ALWI void pack_relu_config(const ReluConfig& config) { PACK_WORK((llk_pack_relu_config(config))); }
 
 }  // namespace ckernel

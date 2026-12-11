@@ -147,8 +147,8 @@ inline void _llk_math_add_bias_(uint32_t input_index) {
 /**
  * @brief Initializes the bias-broadcast-add SFPU operation.
  */
-inline void add_bias_init() { MATH((_llk_math_add_bias_init_())); }
+inline void add_bias_init() { MATH_WORK((_llk_math_add_bias_init_())); }
 
-ALWI void add_bias(uint32_t input_index) { MATH((_llk_math_add_bias_(input_index))); }
+ALWI void add_bias(uint32_t input_index) { MATH_WORK((_llk_math_add_bias_(input_index))); }
 
 }  // namespace ckernel

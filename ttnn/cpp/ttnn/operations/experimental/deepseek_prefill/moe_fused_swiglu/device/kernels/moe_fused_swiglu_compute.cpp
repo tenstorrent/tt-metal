@@ -76,8 +76,8 @@ using namespace moe_fused_swiglu::compute;
 // Named rather than spelled `FP32_DEST_ACC_EN != 0` inside the template argument list, which
 // clang-format reads as a comparison and respaces into something unreadable.
 constexpr bool kFp32DestAccEn = FP32_DEST_ACC_EN != 0;
-#define BINARY_ACT_INIT() MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
-#define BINARY_ACT_TILE(g, u, o) MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu<kFp32DestAccEn>(g, u, o)))
+#define BINARY_ACT_INIT() MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
+#define BINARY_ACT_TILE(g, u, o) MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu<kFp32DestAccEn>(g, u, o)))
 #elif defined(SITU_GLU)
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()
@@ -451,7 +451,7 @@ void kernel_main() {
     // Round FPU results into the bf16 DEST stochastically: the default rounding biases long bf16-DEST
     // accumulations 2-5% high, which compounds across layers into lower end-to-end KV PCC. The PRNG
     // is reseeded on every launch so the rounding, and so the output, is bitwise reproducible.
-    UNPACK((_llk_unpack_configure_stoch_rnd_<ckernel::StochRndType::Fpu>()));
+    UNPACK_WORK((_llk_unpack_configure_stoch_rnd_<ckernel::StochRndType::Fpu>()));
     MATH((ckernel::init_prng_seed(0x5EED1234u)));
 
     (void)get_arg_val<uint32_t>(0);  // retained runtime slot for cache-compatible argument layout

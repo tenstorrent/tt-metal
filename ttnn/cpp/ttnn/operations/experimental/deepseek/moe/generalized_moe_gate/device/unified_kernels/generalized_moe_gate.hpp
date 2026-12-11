@@ -332,7 +332,7 @@ struct GeneralizedMoeGate {
                 generalized_moe_gate_place_field_from_interm<0, 4, 6, 0, 4>();
                 // merge {0,2}+{4,6} -> global top-8 + normalize + step2. srcb dummy-valid AFTER the transposes.
                 generalized_moe_gate_combine_init<false>();
-                UNPACK((llk_unpack_set_srcb_dummy_valid()));
+                UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
                 generalized_moe_gate_combine_finalize<false, CTArgs::topk, CTArgs::output_softmax>(
                     CTArgs::eps, CTArgs::scaling_factor);
                 tile_regs_commit();

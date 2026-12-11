@@ -161,8 +161,8 @@ void kernel_main() {
             mailbox_write(ckernel::ThreadId::MathThreadId, ready);
             mailbox_write(ckernel::ThreadId::PackThreadId, ready);
         }));
-        MATH((ready = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
-        PACK((ready = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
+        MATH_SYNC((ready = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
+        PACK_SYNC((ready = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
         return ready != 0;
     };
 
@@ -245,7 +245,7 @@ void kernel_main() {
             }
             if (fused && last_super) {  // chain start: known up front
                 PACK((pack_reconfig_data_format(cb_finished)));
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                 fin_buf.reserve_back(P);
             }
             uint32_t a_rd0 = 0, w_rd0 = 0, a_step = 0, w_step = 0;
@@ -308,11 +308,11 @@ void kernel_main() {
                                 bwd_buf.wait_front(P);
                             }
                             PACK((pack_reconfig_data_format(cb_finished)));
-                            PACK((llk_pack_reconfig_l1_acc(0)));
+                            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                             fin_buf.reserve_back(P);
                         } else {
                             late = true;
-                            PACK((llk_pack_reconfig_l1_acc(0)));  // the (DEST + hold) sum overwrites the hold
+                            PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // the (DEST + hold) sum overwrites the hold
                         }
                     }
                     const uint32_t col_base = sr * row_group + sc * sb_w;
@@ -334,7 +334,7 @@ void kernel_main() {
                             ch.fifo_wr_ptr = wr;
                         }));
                     } else {
-                        PACK((llk_pack_reconfig_l1_acc(g == 0 || late ? 0 : 1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(g == 0 || late ? 0 : 1)));
                         pack_subblock_row_strided(0, cb_partial_hold, col_base, cols, sb_h, sb_w);
                     }
                     tile_regs_release();
@@ -353,7 +353,7 @@ void kernel_main() {
                 ckernel::tensix_sync();
                 mailbox_write(ckernel::ThreadId::UnpackThreadId, 1);
             }));
-            UNPACK(((void)mailbox_read(ckernel::ThreadId::PackThreadId)));
+            UNPACK_SYNC(((void)mailbox_read(ckernel::ThreadId::PackThreadId)));
         }
         if (fused) {
             if (rows * cols < P) {
@@ -375,7 +375,7 @@ void kernel_main() {
         } else if (!(fusable && hold_prev)) {  // (a fusable entry with earlier super-blocks pushed its slot already)
             hold_buf.push_back(P);
         }
-        PACK((llk_pack_reconfig_l1_acc(0)));  // the finish chains pack plainly
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // the finish chains pack plainly
         return fused;
     };
 

@@ -89,7 +89,7 @@ inline void math_pool(uint32_t idst) {
  *  replay slots 0-3, as reduce_block_max_row_init does; the next op's init reprograms them. */
 template <uint32_t k_tiles>
 ALWI void init() {
-    UNPACK((llk_unpack_AB_reduce_block_max_row_init<k_tiles, DST_ACCUM_MODE, false>(
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_init<k_tiles, DST_ACCUM_MODE, false>(
         ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, 4))));
     MATH((math_init<k_tiles>()));
 }
@@ -98,11 +98,11 @@ ALWI void init() {
  *  [idst, idst + block_max_pooled_tiles(k_tiles)). DEST must be acquired. */
 template <uint32_t k_tiles>
 ALWI void pool(uint32_t icb, uint32_t scaler_cb, uint32_t first_tile, uint32_t idst) {
-    UNPACK((llk_unpack_AB_reduce_block_max_row<k_tiles>(icb, scaler_cb, first_tile)));
+    UNPACK_WORK((llk_unpack_AB_reduce_block_max_row<k_tiles>(icb, scaler_cb, first_tile)));
     MATH((math_pool(idst)));
 }
 
 /** After the last pool(): restores the unpacker tile descriptor. */
-ALWI void uninit() { UNPACK((llk_unpack_AB_reduce_block_max_row_uninit<false>())); }
+ALWI void uninit() { UNPACK_WORK((llk_unpack_AB_reduce_block_max_row_uninit<false>())); }
 
 }  // namespace indexer_block_maxima

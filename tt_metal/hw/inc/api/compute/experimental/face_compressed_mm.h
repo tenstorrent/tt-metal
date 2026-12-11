@@ -82,9 +82,9 @@ namespace ckernel {
 template <std::uint32_t ct_dim = 1, bool transpose = false>
 ALWI void face_compressed_mm_block_init_short(
     const std::uint32_t in0_cb_id, const std::uint32_t in1_cb_id, const std::uint32_t out_cb_id) {
-    UNPACK((llk_unpack_AB_face_compressed_mm_init<transpose>(in0_cb_id, in1_cb_id)));
+    UNPACK_WORK((llk_unpack_AB_face_compressed_mm_init<transpose>(in0_cb_id, in1_cb_id)));
 
-    MATH((llk_math_face_compressed_mm_init<ct_dim>(in0_cb_id, in1_cb_id)));
+    MATH_WORK((llk_math_face_compressed_mm_init<ct_dim>(in0_cb_id, in1_cb_id)));
 
     constexpr bool dense_packing = true;  // only dense packing is supported
     if constexpr (dense_packing) {
@@ -133,9 +133,9 @@ ALWI void face_compressed_mm_block(
     const std::uint32_t base_address_meta,
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim) {
-    UNPACK((llk_unpack_AB_face_compressed_mm<ct_dim, clear_src, finalize>(
+    UNPACK_WORK((llk_unpack_AB_face_compressed_mm<ct_dim, clear_src, finalize>(
         in0_cb_id, in1_cb_id, base_address_meta, kt_dim)));
-    MATH((llk_math_face_compressed_mm<ct_dim, finalize>(in0_cb_id, in1_cb_id, base_address_meta, dst_index, kt_dim)));
+    MATH_WORK((llk_math_face_compressed_mm<ct_dim, finalize>(in0_cb_id, in1_cb_id, base_address_meta, dst_index, kt_dim)));
 }
 
 // clang-format off
@@ -173,7 +173,7 @@ ALWI void face_compressed_mm_block_unpack(
     const std::uint32_t in1_cb_id,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim) {
-    UNPACK((llk_unpack_AB_face_compressed_mm<ct_dim, clear_src, finalize>(
+    UNPACK_WORK((llk_unpack_AB_face_compressed_mm<ct_dim, clear_src, finalize>(
         in0_cb_id, in1_cb_id, base_address_meta, kt_dim)));
 }
 
@@ -213,7 +213,7 @@ ALWI void face_compressed_mm_block_math(
     const std::uint32_t base_address_meta,
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim) {
-    MATH((llk_math_face_compressed_mm<ct_dim, finalize>(in0_cb_id, in1_cb_id, base_address_meta, dst_index, kt_dim)));
+    MATH_WORK((llk_math_face_compressed_mm<ct_dim, finalize>(in0_cb_id, in1_cb_id, base_address_meta, dst_index, kt_dim)));
 }
 
 // clang-format off
@@ -230,7 +230,7 @@ ALWI void face_compressed_mm_block_math(
  */
 // clang-format on
 ALWI void face_compressed_mm_block_uninit(const std::uint32_t in0_cb_id, const std::uint32_t in1_cb_id) {
-    UNPACK((llk_unpack_AB_face_compressed_mm_uninit(in0_cb_id, in1_cb_id)));
+    UNPACK_WORK((llk_unpack_AB_face_compressed_mm_uninit(in0_cb_id, in1_cb_id)));
     constexpr bool dense_packing = true;  // only dense packing is supported
     if constexpr (dense_packing) {
         // Restore default packing stride of 64 rows between tiles
@@ -259,7 +259,7 @@ ALWI void face_compressed_mm_block_uninit(const std::uint32_t in0_cb_id, const s
  * | Function   | ocb  | The identifier of the output circular buffer (CB) | uint32_t | 0 to 31     | True     |
  */
 // clang-format on
-ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK((llk_pack_init_mutex_ADC(ocb))); }
+ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK_WORK((llk_pack_init_mutex_ADC(ocb))); }
 
 // clang-format off
 /**
@@ -282,7 +282,7 @@ ALWI void pack_init_mutex_ADC(std::uint32_t ocb) { PACK((llk_pack_init_mutex_ADC
 // clang-format on
 template <bool out_of_order_output = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_tile_mutex_ADC(std::uint32_t ifrom_dst, std::uint32_t icb, std::uint32_t output_tile_index = 0) {
-    PACK((llk_pack_mutex_ADC<is_fp32_dest_acc_en, out_of_order_output>(ifrom_dst, icb, output_tile_index)));
+    PACK_WORK((llk_pack_mutex_ADC<is_fp32_dest_acc_en, out_of_order_output>(ifrom_dst, icb, output_tile_index)));
 }
 
 #endif  // ARCH_BLACKHOLE

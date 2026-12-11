@@ -60,13 +60,13 @@ ALWI void unary_bcast_init(uint32_t icb) {
                                        (dst_format == (std::uint32_t)DataFormat::Int32);
 
     if (enable_unpack_to_dest) {
-        UNPACK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, true>(
+        UNPACK_WORK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, true>(
             false, false /*transpose within 16x16 face*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, bcast_type>(icb)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, bcast_type>(icb)));
     } else {
-        UNPACK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(
+        UNPACK_WORK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(
             false, false /*transpose within 16x16 face*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<
               unary_bcast_data_copy_type<bcast_type>,
               is_fp32_dest_acc_en,
               bcast_type,
@@ -84,9 +84,9 @@ ALWI void unary_bcast_init(uint32_t icb) {
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     // With UnpackToDestEn, operands that fit DEST (32-bit on a 32-bit DEST, 16-bit on a 16-bit one) broadcast from
     // DEST; the rest broadcast from SrcB (B2D).
-    UNPACK((llk_unpack_A_init<bcast_type, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_init<bcast_type, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((
+    MATH_WORK((
         llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(icb)));
 #endif
 #endif
@@ -103,12 +103,12 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
                                        (dst_format == (std::uint32_t)DataFormat::Int32);
 
     if (enable_unpack_to_dest) {
-        UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, true>(icb, in_tile_index)));
-        MATH((
+        UNPACK_WORK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, true>(icb, in_tile_index)));
+        MATH_WORK((
             llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, bcast_type, true>(dst_tile_index, icb)));
     } else {
-        UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(icb, in_tile_index)));
-        MATH((llk_math_eltwise_unary_datacopy<
+        UNPACK_WORK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(icb, in_tile_index)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               unary_bcast_data_copy_type<bcast_type>,
               is_fp32_dest_acc_en,
               bcast_type,
@@ -120,10 +120,10 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
     // Broadcast mode is fixed in unary_bcast_init. A DEST operand is unpacked under a loan from MATH and broadcast by
     // math after the return; with UnpackToDestEn false the borrow and return do nothing.
     tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         icb, in_tile_index, dst_tile_index)));
     tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
+    MATH_WORK((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
         dst_tile_index, icb)));
 #endif
 #endif
@@ -138,19 +138,19 @@ ALWI void unary_bcast_uninit(uint32_t icb) {
                                        (dst_format == (std::uint32_t)DataFormat::UInt32) ||
                                        (dst_format == (std::uint32_t)DataFormat::Int32);
 
-    UNPACK((llk_unpack_A_uninit<bcast_type>()));
+    UNPACK_WORK((llk_unpack_A_uninit<bcast_type>()));
 
     if (enable_unpack_to_dest) {
-        MATH((llk_math_eltwise_unary_datacopy_uninit<bcast_type, true>()));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_uninit<bcast_type, true>()));
     } else {
-        MATH((llk_math_eltwise_unary_datacopy_uninit<bcast_type, false>()));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_uninit<bcast_type, false>()));
     }
 #endif
 #else
-    UNPACK((llk_unpack_A_uninit<bcast_type>()));
+    UNPACK_WORK((llk_unpack_A_uninit<bcast_type>()));
     // Quasar's llk_math_eltwise_unary_datacopy_uninit is a no-op for both unpack_to_dest values,
     // so no runtime dispatch on dst format is needed here.
-    MATH((llk_math_eltwise_unary_datacopy_uninit<bcast_type>()));
+    MATH_WORK((llk_math_eltwise_unary_datacopy_uninit<bcast_type>()));
 #endif
 }
 
@@ -159,13 +159,13 @@ ALWI void unary_bcast_uninit(uint32_t icb) {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sub_tiles_bcast_cols(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::COL,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
 }
 
 /**
@@ -173,13 +173,13 @@ ALWI void sub_tiles_bcast_cols(uint32_t icb0, uint32_t icb1, uint32_t itile0, ui
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sub_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::SCALAR,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
 /**
@@ -187,13 +187,13 @@ ALWI void sub_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, 
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void mul_tiles_bcast_cols(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::COL,
           is_fp32_dest_acc_en,
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
 }
 
 /**
@@ -205,13 +205,13 @@ ALWI void mul_tiles_bcast_rows(
 #ifdef ARCH_QUASAR
     LLK_ASSERT(bcast_row_idx == 0, "non-default bcast_row_idx not supported on Quasar");
 #endif
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::ROW,
           is_fp32_dest_acc_en,
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
 }
 
 /**
@@ -223,13 +223,13 @@ ALWI void add_tiles_bcast_rows(
 #ifdef ARCH_QUASAR
     LLK_ASSERT(bcast_row_idx == 0, "non-default bcast_row_idx not supported on Quasar");
 #endif
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::ROW,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
 }
 
 /**
@@ -241,13 +241,13 @@ ALWI void sub_tiles_bcast_rows(
 #ifdef ARCH_QUASAR
     LLK_ASSERT(bcast_row_idx == 0, "non-default bcast_row_idx not supported on Quasar");
 #endif
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::ROW,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::ROW>(icb0, icb1, itile0, itile1, bcast_row_idx)));
 }
 
 /**
@@ -255,13 +255,13 @@ ALWI void sub_tiles_bcast_rows(
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void add_tiles_bcast_cols(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::COL,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::COL>(icb0, icb1, itile0, itile1)));
 }
 
 /**
@@ -269,13 +269,13 @@ ALWI void add_tiles_bcast_cols(uint32_t icb0, uint32_t icb1, uint32_t itile0, ui
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void add_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::SCALAR,
           is_fp32_dest_acc_en,
           MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
 /*
@@ -290,9 +290,9 @@ ALWI void any_tiles_bcast(
         LLK_ASSERT(bcast_row_idx == 0, "non-default bcast_row_idx not supported on Quasar");
     }
 #endif
-    MATH((llk_math_eltwise_binary<tBcastOp, tBcastDim, is_fp32_dest_acc_en, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
+    MATH_WORK((llk_math_eltwise_binary<tBcastOp, tBcastDim, is_fp32_dest_acc_en, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
         icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<tBcastDim>(icb0, icb1, itile0, itile1, bcast_row_idx)));
+    UNPACK_WORK((llk_unpack_AB<tBcastDim>(icb0, icb1, itile0, itile1, bcast_row_idx)));
 }
 
 // clang-format off
@@ -369,8 +369,8 @@ ALWI void mul_tiles_bcast(
  */
 ALWI void add_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW, MathFidelity::LoFi>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW, MathFidelity::LoFi>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
 }
 
 /**
@@ -379,9 +379,9 @@ ALWI void add_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line =
  */
 ALWI void sub_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::ROW, MathFidelity::LoFi>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::ROW, MathFidelity::LoFi>(icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
 }
 
 /**
@@ -390,9 +390,9 @@ ALWI void sub_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line =
  */
 ALWI void add_bcast_cols_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::COL, MathFidelity::LoFi>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::COL, MathFidelity::LoFi>(icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
 
 /**
@@ -401,10 +401,10 @@ ALWI void add_bcast_cols_init(uint32_t icb0, uint32_t icb1, uint32_t call_line =
  */
 ALWI void add_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::SCALAR, MathFidelity::LoFi>(
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::SCALAR, MathFidelity::LoFi>(
         icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
 }
 
 /**
@@ -413,9 +413,9 @@ ALWI void add_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line
  */
 ALWI void mul_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, MATH_FIDELITY>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, MATH_FIDELITY>(icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
 }
 
 /**
@@ -423,13 +423,13 @@ ALWI void mul_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void mul_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::SCALAR,
           is_fp32_dest_acc_en,
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
 // clang-format off
@@ -451,10 +451,10 @@ ALWI void mul_tiles_bcast_scalar(uint32_t icb0, uint32_t icb1, uint32_t itile0, 
 ALWI void mul_bcast_cols_init(
     uint32_t icb0, uint32_t icb1, bool acc_to_dest = false, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
         icb0, icb1, acc_to_dest)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
 
 /**
@@ -462,9 +462,9 @@ ALWI void mul_bcast_cols_init(
  */
 ALWI void mul_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MATH_FIDELITY>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MATH_FIDELITY>(icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::ROW>(icb0, icb1)));
 }
 
 /**
@@ -473,9 +473,9 @@ ALWI void mul_bcast_rows_init(uint32_t icb0, uint32_t icb1, uint32_t call_line =
  */
 ALWI void sub_bcast_cols_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::COL, MathFidelity::LoFi>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::COL, MathFidelity::LoFi>(icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
 
 /**
@@ -484,10 +484,10 @@ ALWI void sub_bcast_cols_init(uint32_t icb0, uint32_t icb1, uint32_t call_line =
  */
 ALWI void sub_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::SCALAR, MathFidelity::LoFi>(
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWSUB, BroadcastType::SCALAR, MathFidelity::LoFi>(
         icb0, icb1)));
     // FIXME: API Update needed in compute kernel?
-    UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
 }
 
 
@@ -510,8 +510,8 @@ ALWI void sub_bcast_scalar_init(uint32_t icb0, uint32_t icb1, uint32_t call_line
 template <EltwiseBinaryType tBcastOp, BroadcastType tBcastDim>
 ALWI void bcast_init(uint32_t icb0, uint32_t icb1, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<tBcastOp, tBcastDim, MATH_FIDELITY>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<tBcastDim>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<tBcastOp, tBcastDim, MATH_FIDELITY>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<tBcastDim>(icb0, icb1)));
 }
 
 }  // namespace ckernel

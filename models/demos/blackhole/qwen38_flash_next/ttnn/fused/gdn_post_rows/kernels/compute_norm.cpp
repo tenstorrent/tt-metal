@@ -92,7 +92,7 @@ void kernel_main() {
             // numeric.h's scale_dest = binop_with_scalar_tile_init() + mul_unary_tile(dst0, 1/W), with APPROX = true
             // in place of the kernel's: calculate_binop_with_scalar<true, MUL_UNARY, 8, false>.
             binop_with_scalar_tile_init();
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 false /* is_fp32_dest_acc_en */,
                 calculate_binop_with_scalar,
@@ -118,8 +118,8 @@ void kernel_main() {
             add_tiles(cb_ex2, cb_eps, 0, 0, dst0);
             // rsqrt_tile_init() / rsqrt_tile(dst0) as layernorm.cpp calls them, with APPROX = true in place of the
             // kernel's: rsqrt_init<true> and calculate_rsqrt<true, 8, false, false>, as math_approx_mode selects.
-            MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (true /* APPROX */)));
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (true /* APPROX */)));
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 false /* is_fp32_dest_acc_en */,
                 calculate_rsqrt,

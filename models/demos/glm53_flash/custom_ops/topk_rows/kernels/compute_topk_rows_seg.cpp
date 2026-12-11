@@ -253,7 +253,7 @@ FORCE_INLINE void reduce_segmented_row(CircularBuffer& input, uint32_t num_chunk
 template <uint32_t K>
 FORCE_INLINE void mark_neginf_indices(uint32_t dst) {
     MATH((ckernel::sfpu::glm53_topk_large_indices_mark_neginf_indices_init_()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(
         ckernel::sfpu::glm53_topk_large_indices_mark_neginf_indices_<K>, dst, VectorMode::RC_custom)));
 }
 

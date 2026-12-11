@@ -38,11 +38,11 @@ ALWI void binary_tiles_init(
     std::uint32_t icb0, std::uint32_t icb1, bool acc_to_dest = false, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
 
-    MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY>(
+    MATH_WORK((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY>(
         icb0, icb1, acc_to_dest)));
 
     if constexpr (full_init) {
-        UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1, Transpose::None)));
+        UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1, Transpose::None)));
     }
 }
 
@@ -59,8 +59,8 @@ ALWI void binary_reuse_dest_init(std::uint32_t icb0, std::uint32_t call_line) {
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb0)));
-    MATH((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY, reuse_dest>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb0)));
+    MATH_WORK((llk_math_eltwise_binary_init<eltwise_binary_type, BroadcastType::NONE, MATH_FIDELITY, reuse_dest>(
         icb0, icb0, false /* acc_to_dest */)));
 }
 }  // namespace detail
@@ -235,8 +235,8 @@ ALWI void mul_tiles(
     // mul_tiles_initf();
     // first = false;
 
-    UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
@@ -265,8 +265,8 @@ ALWI void mul_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void add_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
-    UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
@@ -295,8 +295,8 @@ ALWI void add_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sub_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
-    UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
@@ -433,12 +433,12 @@ ALWI void binary_reuse_dest_tiles(std::uint32_t in_cb_id, std::uint32_t in_tile_
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
     // Fidelity applies to ELWMUL only, as in add_tiles/sub_tiles.
     MATH(
         constexpr MathFidelity math_fidelity =
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi);
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           eltwise_binary_type,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,

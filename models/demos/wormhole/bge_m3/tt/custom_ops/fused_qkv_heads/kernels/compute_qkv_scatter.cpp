@@ -455,12 +455,12 @@ void kernel_main() {
                 cb_in1.pop_front(in1_block_num_tiles);
                 reuse_in0_block = false;
                 if (k_block == 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
             }
 
             cb_intermediate.push_back(out_block_num_tiles);
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
             // Q/K/V boundaries are aligned to N blocks. Pack Q as BF8 and
             // K/V as BF4 directly from the BF16 accumulator, eliminating the

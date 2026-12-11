@@ -47,7 +47,7 @@ ALWI void geglu_tanh_tile(
     [[maybe_unused]] uint32_t odst,
     [[maybe_unused]] VectorMode vector_mode = VectorMode::RC) {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_geglu_tanh,
@@ -67,7 +67,7 @@ ALWI void geglu_tanh_tile(
 template <bool on_board = false>
 ALWI void geglu_tanh_tile_init() {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::geglu_tanh_init)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::geglu_tanh_init)));
 #else
     static_assert(on_board, "geglu_tanh_tile_init: Blackhole and Quasar only");
 #endif

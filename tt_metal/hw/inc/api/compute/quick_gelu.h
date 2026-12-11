@@ -37,7 +37,7 @@ namespace ckernel {
 template <bool on_board = false>
 ALWI void quick_gelu_tile([[maybe_unused]] uint32_t idst) {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_quick_gelu, (APPROX, DST_ACCUM_MODE, 8), idst, VectorMode::RC));
 #else
     static_assert(on_board, "quick_gelu_tile: Blackhole and Quasar only");
@@ -50,7 +50,7 @@ ALWI void quick_gelu_tile([[maybe_unused]] uint32_t idst) {
 template <bool on_board = false>
 ALWI void quick_gelu_tile_init() {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::quick_gelu>(sfpu::quick_gelu_init)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::quick_gelu>(sfpu::quick_gelu_init)));
 #else
     static_assert(on_board, "quick_gelu_tile_init: Blackhole and Quasar only");
 #endif

@@ -30,9 +30,9 @@ template <
     MathFidelity math_fidelity,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
-    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
+    UNPACK_WORK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
-    MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, math_fidelity>(
+    MATH_WORK((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, math_fidelity>(
         icb0, false /*acc_to_dest*/)));
 }
 
@@ -48,9 +48,9 @@ template <
     std::uint32_t num_tiles,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
-    UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
+    UNPACK_WORK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
-    MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, MATH_FIDELITY>(
+    MATH_WORK((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, MATH_FIDELITY>(
         icb0, false /*acc_to_dest*/)));
 }
 
@@ -68,8 +68,8 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void bcast_dest_reuse_tiles(
     std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t src_tile_index, std::uint32_t dst_tile_index) {
-    UNPACK((llk_unpack_A<bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(in_cb_id, in_tile_index)));
-    MATH((llk_math_bcast_dest_reuse<
+    UNPACK_WORK((llk_unpack_A<bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(in_cb_id, in_tile_index)));
+    MATH_WORK((llk_math_bcast_dest_reuse<
           eltwise_binary_type,
           bcast_type,
           num_tiles,
@@ -91,8 +91,8 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void bcast_dest_reuse_tiles(
     std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::uint32_t src_tile_index, std::uint32_t dst_tile_index) {
-    UNPACK((llk_unpack_A<bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(in_cb_id, in_tile_index)));
-    MATH((llk_math_bcast_dest_reuse<
+    UNPACK_WORK((llk_unpack_A<bcast_type, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(in_cb_id, in_tile_index)));
+    MATH_WORK((llk_math_bcast_dest_reuse<
           eltwise_binary_type,
           bcast_type,
           num_tiles,

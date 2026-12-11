@@ -121,7 +121,7 @@ void rescale_term(
     corr_cb.push_back(rows);
     // The products pack adjacent output columns: full Default packer init (earlier pack-width changes reprogram only
     // the MOP, and the untilize and single-tile packs change its geometry).
-    PACK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(out, pack_width)));
+    PACK_WORK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(out, pack_width)));
     pack_reconfig_l1_acc(accumulate);
     sparse_salad_correct<rows, cols, pack_width>(in, in_sum, corr, out, out_sum, group);
     pack_reconfig_l1_acc(0);
@@ -131,9 +131,9 @@ void rescale_term(
 // Make in-place PACK writes to a held CB visible to the next UNPACK read (after the in-place mask/sub_exp
 // writes to cb_qk_im and the V-matmul writes to out_cur, none of which do a cb_push_back).
 ALWI void pack_to_unpack_sync() {
-    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
 // Compute exp((score - row_max) * scale) in place and accumulate each row into reduce_cb.
@@ -152,24 +152,24 @@ void sub_exp_block_bcast_cols_math(
             }
             tile_regs_commit();
             tile_regs_wait();
-            PACK((llk_pack_relu_config(ReluConfig::zero())));
+            PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
             pack_contiguous_rows(inout_cb, row, 1, cols_in_row, col, sbw);
             configure_single_tile_pack(reduce_cb);
             if (col > 0) {
-                PACK((llk_pack_reconfig_l1_acc(1)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(1)));
             }
             for (uint32_t d = 0; d < sbw; ++d) {
                 pack_tile<true>(d, reduce_cb, row);
                 if (col == 0 && d == 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
             }
             // The next in-place probability pack must overwrite its logits.
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             tile_regs_release();
         }
     }
-    PACK((llk_pack_relu_config(ReluConfig::none())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
 }
 
 // blocked_matmul_and_pack (compute_streaming.hpp) at an explicit fidelity: one DEST batch of subblock_h x subblock_w

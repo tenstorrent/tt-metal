@@ -89,19 +89,19 @@ ALWI void init() {
     static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
 #ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
-        PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+        PACK_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
         return;
     }
     if constexpr (kind == Kind::ClampedSilu) {
-        PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
+        PACK_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
         return;
     }
 #endif
     if constexpr (kind == Kind::SwigluOai) {
-        PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::swiglu_init)));
+        PACK_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::swiglu_init)));
     } else {
         silu_tile_init_pack();
-        PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
+        PACK_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
     }
 }
 
@@ -111,7 +111,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
     static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
 #ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_situ_glu,
@@ -123,7 +123,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
         return;
     }
     if constexpr (kind == Kind::ClampedSilu) {
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_clamped_silu_glu,
@@ -136,7 +136,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
     }
 #endif
     if constexpr (kind == Kind::SwigluOai) {
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_swiglu,
@@ -147,7 +147,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
             VectorMode::RC)));
     } else {
         silu_tile_pack(gate_tile);
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_sfpu_binary_mul,

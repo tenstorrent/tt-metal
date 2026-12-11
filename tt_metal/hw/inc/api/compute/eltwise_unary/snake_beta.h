@@ -26,7 +26,7 @@ namespace ckernel {
 // clang-format on
 template <DataFormat data_format, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void snake_beta_tile(uint32_t idst_x, uint32_t idst_alpha, uint32_t idst_beta, uint32_t idst_out) {
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_snake_beta,
@@ -41,6 +41,6 @@ ALWI void snake_beta_tile(uint32_t idst_x, uint32_t idst_alpha, uint32_t idst_be
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void snake_beta_tile_init() { MATH((SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX)))); }
+ALWI void snake_beta_tile_init() { MATH_WORK((SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX)))); }
 
 }  // namespace ckernel

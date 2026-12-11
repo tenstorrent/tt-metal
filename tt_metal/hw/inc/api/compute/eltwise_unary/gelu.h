@@ -16,7 +16,7 @@ namespace ckernel {
  */
 template <bool fast_and_approx = true, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(gelu, sfpu::gelu_init, (fast_and_approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(gelu, sfpu::gelu_init, (fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 // clang-format off
@@ -36,7 +36,7 @@ ALWI void gelu_tile_init() {
 // clang-format on
 template <bool fast_and_approx = true, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_gelu, (fast_and_approx, is_fp32_dest_acc_en), idst, VectorMode::RC));
 }
 
@@ -46,9 +46,9 @@ ALWI void gelu_tile(uint32_t idst) {
 template <bool fast = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tanh_tile_init() {
     if constexpr (fast) {
-        MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_fast_init));
+        MATH_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_fast_init));
     } else {
-        MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_init<is_fp32_dest_acc_en>));
+        MATH_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_init<is_fp32_dest_acc_en>));
     }
 }
 
@@ -81,10 +81,10 @@ ALWI void gelu_tanh_tile_init() {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool fast = false>
 ALWI void gelu_tanh_tile(uint32_t idst) {
     if constexpr (fast) {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_gelu_tanh_fast, (is_fp32_dest_acc_en), idst, VectorMode::RC));
     } else {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_gelu_tanh, (is_fp32_dest_acc_en), idst, VectorMode::RC));
     }
 }
@@ -94,7 +94,7 @@ ALWI void gelu_tanh_tile(uint32_t idst) {
  */
 template <bool fast_and_approx = false>
 ALWI void gelu_derivative_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(gelu_derivative, sfpu::gelu_derivative_polynomial_init, (fast_and_approx)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(gelu_derivative, sfpu::gelu_derivative_polynomial_init, (fast_and_approx)));
 }
 
 // clang-format off
@@ -121,7 +121,7 @@ ALWI void gelu_derivative_tile_init() {
 // clang-format on
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_derivative_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_gelu_derivative_polynomial,
@@ -134,12 +134,12 @@ ALWI void gelu_derivative_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
 template <bool fast_and_approx = true, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tile_init_pack() {
-    PACK(SFPU_UNARY_INIT_FN(gelu, sfpu::gelu_init, (fast_and_approx, is_fp32_dest_acc_en)));
+    PACK_WORK(SFPU_UNARY_INIT_FN(gelu, sfpu::gelu_init, (fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 template <bool fast_and_approx = true, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_gelu,
@@ -151,19 +151,19 @@ ALWI void gelu_tile_pack(uint32_t idst) {
 template <bool fast = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void gelu_tanh_tile_init_pack() {
     if constexpr (fast) {
-        PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_fast_init));
+        PACK_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_fast_init));
     } else {
-        PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_init<is_fp32_dest_acc_en>));
+        PACK_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(sfpu::gelu_tanh_init<is_fp32_dest_acc_en>));
     }
 }
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool fast = false>
 ALWI void gelu_tanh_tile_pack(uint32_t idst) {
     if constexpr (fast) {
-        PACK(SFPU_UNARY_CALL(
+        PACK_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_gelu_tanh_fast, (is_fp32_dest_acc_en), idst, VectorMode::RC));
     } else {
-        PACK(SFPU_UNARY_CALL(
+        PACK_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_gelu_tanh, (is_fp32_dest_acc_en), idst, VectorMode::RC));
     }
 }

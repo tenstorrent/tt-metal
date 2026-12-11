@@ -118,7 +118,7 @@ FORCE_INLINE void phase_main() {
                     reconfig_data_format(CB_WGU, CB_XT);
                     pack_reconfig_data_format(CB_GUP);
                     FFN_MM_INIT(CB_XT, CB_WGU, false, SUBA, 1, KC);
-                    PACK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
                     for (uint32_t r = 0; r < mt; ++r) {
                         for (uint32_t c = 0; c < spl_cw; c += SUBA) {
                             tile_regs_acquire();
@@ -133,7 +133,7 @@ FORCE_INLINE void phase_main() {
                             tile_regs_release();
                         }
                     }
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                 }
                 cb_pop_front(CB_WGU, KC * GU_T);
                 cb_pop_front(CB_XT, XTT);
@@ -279,7 +279,7 @@ FORCE_INLINE void phase_main() {
             constexpr uint32_t GU_CT = PMK_GU_CT;
             static_assert(GU_T % GU_CT == 0 && MG * GU_CT <= PMK_DEST_TILES, "rows x columns of a subblock in dest");
             FFN_MM_INIT(CB_XT, CB_WGU, false, GU_CT, mt, KC);
-            PACK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
             for (uint32_t nb = 0; nb < GU_T / GU_CT; ++nb) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < KC; ++k) {
@@ -296,7 +296,7 @@ FORCE_INLINE void phase_main() {
             }
 #else
             FFN_MM_INIT(CB_XT, CB_WGU, false, SUBA, 1, KC);
-            PACK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
             for (uint32_t r = 0; r < mt; ++r) {
                 for (uint32_t nb = 0; nb < GU_T / SUBA; ++nb) {
                     tile_regs_acquire();
@@ -312,7 +312,7 @@ FORCE_INLINE void phase_main() {
                 }
             }
 #endif
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             cb_pop_front(CB_WGU, KC * GU_T);
             cb_pop_front(CB_XT, MG * KC);
         }

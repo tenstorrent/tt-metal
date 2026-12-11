@@ -27,7 +27,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void quant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_quant_int32, (APPROX), idst0, idst1, odst, VectorMode::RC)));
 }
 
@@ -46,7 +46,7 @@ ALWI void quant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void quant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_quant_int32_int8_pack, (APPROX), idst0, idst1, odst, VectorMode::RC)));
 }
 
@@ -65,7 +65,7 @@ ALWI void quant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void requant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_requant_int32, (APPROX), idst0, idst1, odst, VectorMode::RC)));
 }
 
@@ -84,7 +84,7 @@ ALWI void requant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void requant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_requant_int32_int8_pack,
@@ -110,7 +110,7 @@ ALWI void requant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void requant_int8_in_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_requant_int32,
@@ -137,7 +137,7 @@ ALWI void requant_int8_in_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void requant_int8_in_int8_out_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_requant_int32_int8_pack,
@@ -163,7 +163,7 @@ ALWI void requant_int8_in_int8_out_tile(uint32_t idst0, uint32_t idst1, uint32_t
  */
 // clang-format on
 ALWI void dequant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_dequant_int32, (APPROX), idst0, idst1, odst, VectorMode::RC)));
 }
 
@@ -182,7 +182,7 @@ ALWI void dequant_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 // clang-format on
 ALWI void dequant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_dequant_int32,
@@ -206,7 +206,7 @@ ALWI void dequant_int8_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  * */
 // clang-format on
 ALWI void quant_tile_init(const uint32_t zero_point) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX), zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX), zero_point)));
 }
 
 // clang-format off
@@ -222,7 +222,7 @@ ALWI void quant_tile_init(const uint32_t zero_point) {
  * */
 // clang-format on
 ALWI void quant_uint8_tile_init(const uint32_t zero_point) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX, false, DataFormat::UInt8), zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX, false, DataFormat::UInt8), zero_point)));
 }
 
 // clang-format off
@@ -237,7 +237,7 @@ ALWI void quant_uint8_tile_init(const uint32_t zero_point) {
  * */
 // clang-format on
 ALWI void quant_int8_tile_init(const uint32_t zero_point) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX, false, DataFormat::Int8), zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(quant_int32, sfpu::quant_init, (APPROX, false, DataFormat::Int8), zero_point)));
 }
 
 // clang-format off
@@ -257,7 +257,7 @@ ALWI void quant_int8_tile_init(const uint32_t zero_point) {
  * */
 // clang-format on
 ALWI void requant_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(requant_int32, sfpu::requant_init, (APPROX), zero_point, out_zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(requant_int32, sfpu::requant_init, (APPROX), zero_point, out_zero_point)));
 }
 
 // clang-format off
@@ -277,7 +277,7 @@ ALWI void requant_tile_init(const uint32_t zero_point, const uint32_t out_zero_p
  * */
 // clang-format on
 ALWI void requant_uint8_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(
         requant_int32, sfpu::requant_init, (APPROX, false, DataFormat::UInt8), zero_point, out_zero_point)));
 }
 
@@ -297,7 +297,7 @@ ALWI void requant_uint8_tile_init(const uint32_t zero_point, const uint32_t out_
  * */
 // clang-format on
 ALWI void requant_int8_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(
         requant_int32, sfpu::requant_init, (APPROX, false, DataFormat::Int8), zero_point, out_zero_point)));
 }
 
@@ -318,7 +318,7 @@ ALWI void requant_int8_tile_init(const uint32_t zero_point, const uint32_t out_z
  * */
 // clang-format on
 ALWI void requant_int8_in_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(
         requant_int32, sfpu::requant_init, (APPROX, false, DataFormat::Int32, true), zero_point, out_zero_point)));
 }
 
@@ -340,7 +340,7 @@ ALWI void requant_int8_in_tile_init(const uint32_t zero_point, const uint32_t ou
  * */
 // clang-format on
 ALWI void requant_int8_in_uint8_out_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(
         requant_int32, sfpu::requant_init, (APPROX, false, DataFormat::UInt8, true), zero_point, out_zero_point)));
 }
 
@@ -362,7 +362,7 @@ ALWI void requant_int8_in_uint8_out_tile_init(const uint32_t zero_point, const u
  * */
 // clang-format on
 ALWI void requant_int8_in_int8_out_tile_init(const uint32_t zero_point, const uint32_t out_zero_point = 0) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(
         requant_int32, sfpu::requant_init, (APPROX, false, DataFormat::Int8, true), zero_point, out_zero_point)));
 }
 
@@ -382,7 +382,7 @@ ALWI void requant_int8_in_int8_out_tile_init(const uint32_t zero_point, const ui
  * */
 // clang-format on
 ALWI void dequant_tile_init(const uint32_t zero_point) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROX), zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROX), zero_point)));
 }
 
 // clang-format off
@@ -401,7 +401,7 @@ ALWI void dequant_tile_init(const uint32_t zero_point) {
  * */
 // clang-format on
 ALWI void dequant_int8_tile_init(const uint32_t zero_point) {
-    MATH((SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROX, false, true), zero_point)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROX, false, true), zero_point)));
 }
 
 }  // namespace ckernel

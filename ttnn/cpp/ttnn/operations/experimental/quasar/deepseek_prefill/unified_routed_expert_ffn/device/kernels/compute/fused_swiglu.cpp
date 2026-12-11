@@ -194,7 +194,7 @@ FORCE_INLINE void matmul_phase(
     // does NOT reset L1_ACC — we do that explicitly below.
     pack_reconfig_data_format(partials_cb_id);
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));  // block 0 must overwrite, not accumulate
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // block 0 must overwrite, not accumulate
 #endif
 
     CircularBuffer in0_cb(in0_cb_id);
@@ -290,7 +290,7 @@ FORCE_INLINE void matmul_phase(
 #ifdef PACKER_L1_ACC
         // After block 0 finishes, flip L1_ACC on so blocks 1..N-1 accumulate.
         if (block == 0) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
         }
 #endif
         // This block's packs must land before the next one accumulates on top of
@@ -309,7 +309,7 @@ FORCE_INLINE void matmul_phase(
     // accumulated sum. Move them through dst into final_cb_id, applying silu on
     // the way if requested.
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));  // future packs (to final_cb) must overwrite
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // future packs (to final_cb) must overwrite
 #endif
     // Packer was configured for partials_cb format during matmul. The final
     // pack lands in final_cb (different format) — reconfigure both packer
@@ -470,7 +470,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     constexpr uint32_t EFF_OUT_MAX = out_block_num_tiles;
     pack_reconfig_data_format(partials_gu_cb_id);
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
     CircularBuffer x_cb(x_cb_id);
@@ -509,7 +509,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // K-block whose matmul runs next.
     auto tilize_owned_block = [&](uint32_t mm_block) {
 #ifdef PACKER_L1_ACC
-        PACK((llk_pack_reconfig_l1_acc(0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
         const uint32_t n_strips = x_block_tiles / in0_block_w;
         compute_kernel_lib::tilize<
@@ -536,7 +536,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
         matmul_block_init(x_cb_id, gate_cb_id, 0, out_subblock_w, out_subblock_h, in0_block_w);
         pack_reconfig_data_format(x_tilized_cb_id, partials_gu_cb_id);
 #ifdef PACKER_L1_ACC
-        PACK((llk_pack_reconfig_l1_acc(mm_block == 0 ? 0 : 1)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(mm_block == 0 ? 0 : 1)));
 #endif
     };
     constexpr uint32_t kAhead = adaptive_chunk::kXTilizeLookahead;
@@ -638,7 +638,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
 
 #ifdef PACKER_L1_ACC
         if (block == 0) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
         }
 #endif
         // Same reserve-once accumulator, same barrier. The interleaved up matmul
@@ -659,7 +659,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // partials_up holds up-matmul accumulator. Copy each to its intermed
     // CB, fusing silu on the gate copy's final pack.
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
 #ifdef FUSED_BINARY_ACT
@@ -733,8 +733,8 @@ FORCE_INLINE void matmul_phase_fused_gu(
 // left to an #else, so a new one fails the build instead of silently compiling as whichever
 // variant owned the fallback.
 #if defined(SWIGLU_OAI)
-#define BINARY_ACT_INIT() MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
-#define BINARY_ACT_TILE(fp32, g, u, o) MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu<fp32>(g, u, o)))
+#define BINARY_ACT_INIT() MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
+#define BINARY_ACT_TILE(fp32, g, u, o) MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu<fp32>(g, u, o)))
 #elif defined(SITU_GLU)
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()

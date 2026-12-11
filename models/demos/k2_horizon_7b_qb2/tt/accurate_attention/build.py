@@ -210,7 +210,7 @@ def prepare_kernel():
         "                    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);\n",
         "                    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();\n"
         "                    MATH((ckernel::sfpu::k2_exp_init()));\n"
-        "                    MATH((SFPU_UNARY_CALL(\n"
+        "                    MATH_WORK((SFPU_UNARY_CALL(\n"
         "                        DST_SYNC_MODE, DST_ACCUM_MODE, k2_exp_scaled, (iterations), j, vector_mode_exp,\n"
         "                        k2_log2e_scale_bits(scale_fp32))));\n",
         1,

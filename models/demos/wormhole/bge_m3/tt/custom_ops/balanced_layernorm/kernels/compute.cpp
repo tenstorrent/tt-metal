@@ -164,15 +164,15 @@ FORCE_INLINE void rstd() {
 // binary_reuse_dest_init/tiles (eltwise_binary.h) with BroadcastType::ROW.
 template <EltwiseBinaryType op>
 FORCE_INLINE void row_bcast_reuse_init(uint32_t cb) {
-    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
-    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
+    MATH_WORK((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
         cb, cb, false)));
 }
 
 template <EltwiseBinaryType op>
 FORCE_INLINE void row_bcast_reuse_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
-    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
+    MATH_WORK((llk_math_eltwise_binary<
           op,
           BroadcastType::ROW,
           DST_ACCUM_MODE,

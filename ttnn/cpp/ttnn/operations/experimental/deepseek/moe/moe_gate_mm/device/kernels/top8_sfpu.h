@@ -624,8 +624,8 @@ inline void _llk_math_top8_tile_(uint32_t tile_index, uint32_t dst_index) {
 /**
  * @brief Initializes the per-core top-8 selection SFPU operation.
  */
-inline void top8_tile_init() { MATH((_llk_math_top8_tile_init_())); }
+inline void top8_tile_init() { MATH_WORK((_llk_math_top8_tile_init_())); }
 
-ALWI void top8_tile(uint32_t tile_index, uint32_t dst_index) { MATH((_llk_math_top8_tile_(tile_index, dst_index))); }
+ALWI void top8_tile(uint32_t tile_index, uint32_t dst_index) { MATH_WORK((_llk_math_top8_tile_(tile_index, dst_index))); }
 
 }  // namespace ckernel

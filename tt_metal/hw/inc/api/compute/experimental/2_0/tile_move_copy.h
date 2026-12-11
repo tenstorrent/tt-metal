@@ -52,14 +52,14 @@ ALWI void copy_init(
         !(is_block_float_format(Format) && is_partial_height(Shape)),
         "copy: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath "
         "(they produce garbage even at tile 0); use a full 32-row tile.");
-    UNPACK((llk_unpack_A_init<
+    UNPACK_WORK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             false,
             EltwiseBinaryReuseDestType::NONE,
             UnpackToDestEn>(transpose, transpose_within_16x16_face)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
@@ -97,14 +97,14 @@ ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uin
         !(is_block_float_format(Format) && is_partial_height(Shape)),
         "copy: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath "
         "(they produce garbage even at tile 0); use a full 32-row tile.");
-    UNPACK((llk_unpack_A<
+    UNPACK_WORK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             false,
             EltwiseBinaryReuseDestType::NONE,
             UnpackToDestEn>(detail::tile_address(src, itile))));
-    MATH((llk_math_eltwise_unary_datacopy<
+    MATH_WORK((llk_math_eltwise_unary_datacopy<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
           is_fp32_dest_acc_en,

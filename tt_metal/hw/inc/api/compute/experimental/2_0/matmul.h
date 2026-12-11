@@ -42,12 +42,12 @@ template <DataFormat F0, TensorShape S0, DataFormat F1, TensorShape S1>
 ALWI void matmul_init(LLKOperand<F0, S0> /*in0*/, LLKOperand<F1, S1> /*in1*/, std::uint32_t transpose = 0) {
     static_assert(is_legal_tile_shape(S0), "matmul_init: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_init: illegal tile shape for in1.");
-    MATH((llk_math_matmul_init<
+    MATH_WORK((llk_math_matmul_init<
           LLKOperand<F0, S0>::descriptor,
           LLKOperand<F1, S1>::descriptor,
           MATH_FIDELITY,
           MM_THROTTLE>(transpose)));
-    UNPACK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(transpose)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(transpose)));
 }
 
 // clang-format off
@@ -69,10 +69,10 @@ ALWI void matmul_tiles(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(S0), "matmul_tiles: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_tiles: illegal tile shape for in1.");
-    UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
+    UNPACK_WORK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         in0.l1_address, in1.l1_address, in0_tile_index, in1_tile_index)));
     // Math execute takes no operand id; format-free.
-    MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst)));
+    MATH_WORK((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst)));
 }
 
 // clang-format off
@@ -99,12 +99,12 @@ ALWI void matmul_block_init(
     std::uint32_t kt_dim = 1) {
     static_assert(is_legal_tile_shape(S0), "matmul_block_init: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_block_init: illegal tile shape for in1.");
-    MATH((llk_math_matmul_init<
+    MATH_WORK((llk_math_matmul_init<
           LLKOperand<F0, S0>::descriptor,
           LLKOperand<F1, S1>::descriptor,
           MATH_FIDELITY,
           MM_THROTTLE>(transpose, ct_dim, rt_dim)));
-    UNPACK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
+    UNPACK_WORK((llk_unpack_AB_matmul_init<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         transpose, ct_dim, rt_dim, kt_dim)));
 }
 
@@ -137,10 +137,10 @@ ALWI void matmul_block(
     std::uint32_t kt_dim) {
     static_assert(is_legal_tile_shape(S0), "matmul_block: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_block: illegal tile shape for in1.");
-    UNPACK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
+    UNPACK_WORK((llk_unpack_AB_matmul<LLKOperand<F0, S0>::descriptor, LLKOperand<F1, S1>::descriptor>(
         in0.l1_address, in1.l1_address, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
     // Block execute takes no operand id; format-free, fixed MM_THROTTLE (no dynamic throttle).
-    MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
+    MATH_WORK((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
 }
 
 }  // namespace experimental

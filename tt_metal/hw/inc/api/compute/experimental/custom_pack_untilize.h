@@ -97,7 +97,7 @@ ALWI void custom_pack_untilize_dest_init(
     PACK((
         pack_untilize_detail::configure_explicit_geometry<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(
             ocb, face_r_dim, num_faces)));
-    PACK((llk_init_packer_dest_offset_registers<PackMode::Untilize, false>(ocb)));
+    PACK_SYNC((llk_init_packer_dest_offset_registers<PackMode::Untilize, false>(ocb)));
 }
 
 // Pair with custom_pack_untilize_dest_init using the same template parameters

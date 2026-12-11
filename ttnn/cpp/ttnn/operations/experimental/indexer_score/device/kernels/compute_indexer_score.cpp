@@ -135,7 +135,7 @@ inline void set_mul_mode() {
     mul_bcast_cols_init(qk_cb, w_cb);
     // acc_to_dest=1: each mul MACs onto the same DEST tile (head 0 seeds the acquire-zeroed reg), so the
     // chunk's head reduction needs one pack, not a per-head packer-L1-acc RMW.
-    MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::COL, MATH_FIDELITY>(
+    MATH_WORK((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::COL, MATH_FIDELITY>(
         qk_cb, w_cb, 1 /*acc_to_dest*/)));
 }
 
@@ -167,7 +167,7 @@ void matmul_relu_pass_headmajor(
     emit_qk_matmul_block<q_cb, k_cb>(q_head, r, c);
     tile_regs_wait();
     for (uint32_t d = 0; d < heads_per_dest_pass; ++d) {
-        PACK((llk_matmul_pack<DST_ACCUM_MODE, true /*out_of_order*/, PackMode::Default>(
+        PACK_WORK((llk_matmul_pack<DST_ACCUM_MODE, true /*out_of_order*/, PackMode::Default>(
             d,
             qk_cb,
             1 /*ntiles*/,

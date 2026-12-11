@@ -51,7 +51,7 @@ namespace ckernel {
 // clang-format on
 ALWI void clamped_silu_glu_tile(
     std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_clamped_silu_glu,
@@ -67,7 +67,7 @@ ALWI void clamped_silu_glu_tile(
  */
 ALWI void clamped_silu_glu_tile_init() {
     // The SfpuType tag selects no per-op init state, so `unused` is accurate.
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
 }
 
 }  // namespace ckernel

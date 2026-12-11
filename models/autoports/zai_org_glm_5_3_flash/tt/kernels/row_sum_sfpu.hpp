@@ -105,6 +105,6 @@ inline void glm53_row_sum_f32_tile() {
 // column 0 of every row of DST tile idst <- the fp32 sum of that row (the same add tree for every row; see above).
 // Replaces sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(idst) after the same init.
 ALWI void glm53_row_sum_f32(uint32_t idst) {
-    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+    MATH_WORK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
         DST_SYNC_MODE, DST_ACCUM_MODE, glm53_rs::glm53_row_sum_f32_tile, idst, VectorMode::RC_custom)));
 }

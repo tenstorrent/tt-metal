@@ -35,7 +35,7 @@ inline void qwen38_reciprocal_fused_control() {
 }  // namespace ckernel::sfpu
 #endif
 ALWI void reciprocal_fused_control(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         qwen38_reciprocal_fused_control,

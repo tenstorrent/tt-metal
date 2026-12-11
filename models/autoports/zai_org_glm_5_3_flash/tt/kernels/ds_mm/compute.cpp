@@ -42,7 +42,7 @@ void kernel_main() {
             tile_regs_commit();
             cb_reserve_back(CB_PART, SUBW);
             tile_regs_wait();
-            PACK((llk_pack_reconfig_l1_acc(blk > 0 ? 1 : 0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(blk > 0 ? 1 : 0)));
             for (uint32_t i = 0; i < SUBW; ++i) {
                 pack_tile(i, CB_PART);
             }
@@ -56,7 +56,7 @@ void kernel_main() {
             cb_pop_front(CB_PART, NR);
         }
     }
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
     cb_wait_front(CB_PART, NR);
     cb_reserve_back(CB_OUT, NR);
     reconfig_data_format_srca(CB_PART);

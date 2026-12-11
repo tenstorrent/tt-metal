@@ -187,7 +187,7 @@ void kernel_main() {
     matmul_init(cb_p, cb_rsum);
     matmul_tiles(cb_p, cb_rsum, 0, 0, 0);
     binop_with_scalar_tile_init();
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -195,7 +195,7 @@ void kernel_main() {
         0,
         VectorMode::RC,
         inv_n));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -204,7 +204,7 @@ void kernel_main() {
         VectorMode::RC,
         eps));
     rsqrt_tile_init();
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_rsqrt, (APPROX, 8, DST_ACCUM_MODE, false), 0, VectorMode::RC));
     tile_regs_commit();
     cb_reserve_back(cb_rs, 1);

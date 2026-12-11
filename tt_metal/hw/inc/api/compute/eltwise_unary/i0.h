@@ -25,7 +25,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void i0_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX), idst, VectorMode::RC));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX), idst, VectorMode::RC));
 }
 
 /**
@@ -36,5 +36,5 @@ ALWI void i0_tile(uint32_t idst) {
  * i0_tile_init again before i0_tile after them. The dest stride comes from the ADDR_MOD_6
  * invariant: calculate_i0 sets the slot at entry and restores the invariant at exit.
  */
-ALWI void i0_tile_init() { MATH(SFPU_UNARY_INIT(i0)); }
+ALWI void i0_tile_init() { MATH_WORK(SFPU_UNARY_INIT(i0)); }
 }  // namespace ckernel

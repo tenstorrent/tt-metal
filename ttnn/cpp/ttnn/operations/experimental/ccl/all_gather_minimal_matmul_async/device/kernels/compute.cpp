@@ -647,7 +647,7 @@ void kernel_main() {
                 const bool last_direct = direct_out && k_block == K_num_blocks - 1;
                 if (last_direct) {
                     intermediate_cb.push_back(out_block_num_tiles);
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     pack_reconfig_data_format(out_cb.get_cb_id());
 #ifdef FUSE_SWIGLU
                     expert_activation::init<glu_activation>();
@@ -695,14 +695,14 @@ void kernel_main() {
                 in1_cb.pop_front(in1_block_num_tiles);
                 reuse_in0_block = false;
                 if (k_block == 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
             }
 
             if constexpr (!direct_out) {  // direct output: pushed before the last K block
                 intermediate_cb.push_back(out_block_num_tiles);
             }
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #ifdef GATHER_IN1
             matmul_set_in1_column_stride(in0_cb_id, 1);
 #endif

@@ -38,7 +38,7 @@ template <
     uint32_t scale = 0x3F800000,
     InputClamping input_clamping = InputClamping::ClampToNegative, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(
+    MATH_WORK(SFPU_UNARY_INIT_FN(
         exponential,
         sfpu::exp_init,
         (approx, scale, (input_clamping == InputClamping::ClampToNegative), is_fp32_dest_acc_en)));
@@ -83,7 +83,7 @@ template <
     InputClamping input_clamping = InputClamping::ClampToNegative,
     int iterations = 8, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint16_t scale = p_sfpu::kCONST_1_FP16B) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,
@@ -105,7 +105,7 @@ template <
     uint32_t scale = 0x3F800000,
     InputClamping input_clamping = InputClamping::ClampToNegative, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp_packthread_tile_init() {
-    PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(
+    PACK_WORK(llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(
         sfpu::exp_init<approx, scale, (input_clamping == InputClamping::ClampToNegative), is_fp32_dest_acc_en>));
 }
 
@@ -120,7 +120,7 @@ template <
     int iterations = 8, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp_packthread_tile(
     uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint16_t scale = p_sfpu::kCONST_1_FP16B) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_exponential,

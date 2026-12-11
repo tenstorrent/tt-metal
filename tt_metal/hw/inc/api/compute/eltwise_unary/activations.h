@@ -30,7 +30,7 @@ namespace ckernel {
 */
 // clang-format on
 ALWI void hardsigmoid_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_activation,
@@ -42,12 +42,12 @@ ALWI void hardsigmoid_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void hardsigmoid_tile_init() { MATH(SFPU_UNARY_INIT_FN(hardsigmoid, sfpu::hardsigmoid_init, (APPROX))); }
+ALWI void hardsigmoid_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(hardsigmoid, sfpu::hardsigmoid_init, (APPROX))); }
 
 #ifndef ARCH_QUASAR
 // Pack-thread variants: Quasar has no pack-thread SFPU, so these are gated off there.
 ALWI void hardsigmoid_tile_pack(uint32_t idst) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_activation,
@@ -56,7 +56,7 @@ ALWI void hardsigmoid_tile_pack(uint32_t idst) {
         VectorMode::RC));
 }
 
-ALWI void hardsigmoid_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(hardsigmoid, sfpu::hardsigmoid_init, (APPROX))); }
+ALWI void hardsigmoid_tile_init_pack() { PACK_WORK(SFPU_UNARY_INIT_FN(hardsigmoid, sfpu::hardsigmoid_init, (APPROX))); }
 #endif  // !ARCH_QUASAR
 
 // clang-format off
@@ -73,14 +73,14 @@ ALWI void hardsigmoid_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(hardsigmoid, sf
 */
 // clang-format on
 ALWI void softsign_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softsign, (APPROX, 8 /* ITERATIONS */), idst, VectorMode::RC));
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void softsign_tile_init() { MATH(SFPU_UNARY_INIT_FN(softsign, sfpu::init_softsign, (APPROX))); }
+ALWI void softsign_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(softsign, sfpu::init_softsign, (APPROX))); }
 
 // clang-format off
 /**
@@ -99,7 +99,7 @@ ALWI void softsign_tile_init() { MATH(SFPU_UNARY_INIT_FN(softsign, sfpu::init_so
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void celu_tile(uint32_t idst, uint32_t alpha, uint32_t alpha_recip) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_celu,
@@ -113,7 +113,7 @@ ALWI void celu_tile(uint32_t idst, uint32_t alpha, uint32_t alpha_recip) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void celu_tile_init() { MATH(SFPU_UNARY_INIT(celu)); }
+ALWI void celu_tile_init() { MATH_WORK(SFPU_UNARY_INIT(celu)); }
 
 // clang-format off
  /**
@@ -130,7 +130,7 @@ ALWI void celu_tile_init() { MATH(SFPU_UNARY_INIT(celu)); }
  */
  // clang-format on
 ALWI void softshrink_tile(uint32_t idst, uint32_t param0) {
-     MATH(SFPU_UNARY_CALL(
+     MATH_WORK(SFPU_UNARY_CALL(
          DST_SYNC_MODE,
          DST_ACCUM_MODE,
          calculate_softshrink,
@@ -143,7 +143,7 @@ ALWI void softshrink_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void softshrink_tile_init() { MATH(SFPU_UNARY_INIT(softshrink)); }
+ALWI void softshrink_tile_init() { MATH_WORK(SFPU_UNARY_INIT(softshrink)); }
 
 // clang-format off
 /**
@@ -176,7 +176,7 @@ ALWI void hardshrink_tile(uint32_t idst, uint32_t param0) {
             return;
         }
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_hardshrink,
@@ -189,6 +189,6 @@ ALWI void hardshrink_tile(uint32_t idst, uint32_t param0) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void hardshrink_tile_init() { MATH(SFPU_UNARY_INIT(hardshrink)); }
+ALWI void hardshrink_tile_init() { MATH_WORK(SFPU_UNARY_INIT(hardshrink)); }
 
 }  // namespace ckernel

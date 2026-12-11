@@ -46,7 +46,7 @@ ALWI void silu_glu_tile(
     [[maybe_unused]] uint32_t odst,
     [[maybe_unused]] VectorMode vector_mode = VectorMode::RC) {
 #if defined(ARCH_BLACKHOLE)
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_silu_glu,
@@ -66,7 +66,7 @@ ALWI void silu_glu_tile(
 template <bool on_board = false>
 ALWI void silu_glu_tile_init() {
 #if defined(ARCH_BLACKHOLE)
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
+    MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init)));
 #else
     static_assert(on_board, "silu_glu_tile_init: Blackhole only");
 #endif

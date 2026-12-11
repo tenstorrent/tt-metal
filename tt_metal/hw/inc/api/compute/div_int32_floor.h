@@ -31,7 +31,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void div_int32_floor_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_div_int32_floor,
@@ -42,7 +42,7 @@ ALWI void div_int32_floor_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
         VectorMode::RC)));
 }
 ALWI void div_int32_trunc_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_div_int32_trunc,
@@ -56,7 +56,7 @@ ALWI void div_int32_trunc_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void div_int32_floor_tile_init() { MATH((SFPU_BINARY_INIT_FN(div_int32_floor, sfpu::div_floor_init, (APPROX)))); }
-ALWI void div_int32_trunc_tile_init() { MATH((SFPU_BINARY_INIT_FN(div_int32_trunc, sfpu::div_trunc_init, (APPROX)))); }
+ALWI void div_int32_floor_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN(div_int32_floor, sfpu::div_floor_init, (APPROX)))); }
+ALWI void div_int32_trunc_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN(div_int32_trunc, sfpu::div_trunc_init, (APPROX)))); }
 
 }  // namespace ckernel

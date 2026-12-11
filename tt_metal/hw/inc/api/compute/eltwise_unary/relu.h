@@ -12,7 +12,7 @@
 
 namespace ckernel {
 
-ALWI void relu_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
+ALWI void relu_tile_init() { MATH_WORK(SFPU_UNARY_INIT(relu_min)); }
 
 // clang-format off
 /**
@@ -29,7 +29,7 @@ ALWI void relu_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
  */
 // clang-format on
 ALWI void relu_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _relu_min_,
@@ -56,7 +56,7 @@ ALWI void relu_tile(uint32_t idst) {
  */
 // clang-format on
 ALWI void relu_min_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _relu_min_,
@@ -66,7 +66,7 @@ ALWI void relu_min_tile(uint32_t idst, uint32_t param0) {
         param0 /*threshold*/));
 }
 
-ALWI void relu_min_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
+ALWI void relu_min_tile_init() { MATH_WORK(SFPU_UNARY_INIT(relu_min)); }
 
 // clang-format off
 /**
@@ -85,7 +85,7 @@ ALWI void relu_min_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
  */
 // clang-format on
 ALWI void relu_max_tile(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _relu_max_,
@@ -95,10 +95,10 @@ ALWI void relu_max_tile(uint32_t idst, uint32_t param0) {
         param0 /*threshold*/));
 }
 
-ALWI void relu_max_tile_init() { MATH(SFPU_UNARY_INIT(relu_max)); }
+ALWI void relu_max_tile_init() { MATH_WORK(SFPU_UNARY_INIT(relu_max)); }
 
 ALWI void relu_max_tile_int32(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_int,
@@ -109,7 +109,7 @@ ALWI void relu_max_tile_int32(uint32_t idst, uint32_t param0) {
 }
 
 ALWI void relu_min_tile_int32(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_int,
@@ -120,7 +120,7 @@ ALWI void relu_min_tile_int32(uint32_t idst, uint32_t param0) {
 }
 
 ALWI void relu_tile_int32(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _relu_min_,
@@ -147,15 +147,15 @@ ALWI void relu_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void leaky_relu_tile(uint32_t idst, uint32_t slope = 0) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_lrelu, (APPROX), idst, VectorMode::RC, slope));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_lrelu, (APPROX), idst, VectorMode::RC, slope));
 }
 
-ALWI void leaky_relu_tile_init() { MATH(SFPU_UNARY_INIT(lrelu)); }
+ALWI void leaky_relu_tile_init() { MATH_WORK(SFPU_UNARY_INIT(lrelu)); }
 
 // Quasar has no pack-thread SFPU and no UInt32/UInt16 formats.
 #ifndef ARCH_QUASAR
 ALWI void relu_max_tile_pack(uint32_t idst, uint32_t param0) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _relu_max_,
@@ -166,7 +166,7 @@ ALWI void relu_max_tile_pack(uint32_t idst, uint32_t param0) {
 }
 
 ALWI void relu_max_tile_uint32(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_uint,
@@ -177,7 +177,7 @@ ALWI void relu_max_tile_uint32(uint32_t idst, uint32_t param0) {
 }
 
 ALWI void relu_max_tile_uint16(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_uint,
@@ -187,10 +187,10 @@ ALWI void relu_max_tile_uint16(uint32_t idst, uint32_t param0) {
         param0 /*threshold*/));
 }
 
-ALWI void relu_max_tile_init_pack() { PACK(SFPU_UNARY_INIT(relu_max)); }
+ALWI void relu_max_tile_init_pack() { PACK_WORK(SFPU_UNARY_INIT(relu_max)); }
 
 ALWI void relu_min_tile_uint32(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_uint,
@@ -201,7 +201,7 @@ ALWI void relu_min_tile_uint32(uint32_t idst, uint32_t param0) {
 }
 
 ALWI void relu_min_tile_uint16(uint32_t idst, uint32_t param0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         relu_clamp_uint,

@@ -203,7 +203,7 @@ ALWI void rms_norm_unit() {
     // the call goes through the same macro with `true` in place of APPROX. The 16-bit DEST stores the product by
     // truncation.
     binop_with_scalar_tile_init();
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         false /* is_fp32_dest_acc_en */,
         calculate_binop_with_scalar,
@@ -228,8 +228,8 @@ ALWI void rms_norm_unit() {
     add_tiles(cb_ex2, cb_eps, 0, 0, dst0);
     // layernorm's rsqrt_tile with the op's APPROX = true written out through the macros: the 10-bit approximate
     // reciprocal square root, not the accurate one APPROX = false would select.
-    MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (true /* APPROX */)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (true /* APPROX */)));
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         false /* is_fp32_dest_acc_en */,
         calculate_rsqrt,

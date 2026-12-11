@@ -17,24 +17,24 @@ namespace kda_gate {
 // limit), whose init the shared MOP state tracks.
 template <ckernel::MathFidelity fidelity>
 ALWI void matmul_step(uint32_t in0, uint32_t in1, uint32_t in0_tile, uint32_t in1_tile, uint32_t columns, uint32_t kb) {
-    UNPACK((llk_unpack_AB_matmul(in0, in1, in0_tile, in1_tile, columns, 1, kb)));
+    UNPACK_WORK((llk_unpack_AB_matmul(in0, in1, in0_tile, in1_tile, columns, 1, kb)));
 #ifdef ARCH_BLACKHOLE
     const uint32_t throttle = *ckernel::throttle_ptr % 2;
     if (ckernel::throttled_mop_status != throttle) {
         if (throttle) {
-            MATH((llk_math_matmul_init<fidelity, MM_THROTTLE_MAX>(in0, in1, 0, columns, 1)));
+            MATH_WORK((llk_math_matmul_init<fidelity, MM_THROTTLE_MAX>(in0, in1, 0, columns, 1)));
         } else {
-            MATH((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0, in1, 0, columns, 1)));
+            MATH_WORK((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0, in1, 0, columns, 1)));
         }
         ckernel::throttled_mop_status = throttle;
     }
     if (throttle) {
-        MATH((llk_math_matmul<fidelity, MM_THROTTLE_MAX>(0, columns, 1)));
+        MATH_WORK((llk_math_matmul<fidelity, MM_THROTTLE_MAX>(0, columns, 1)));
     } else {
-        MATH((llk_math_matmul<fidelity, MM_THROTTLE>(0, columns, 1)));
+        MATH_WORK((llk_math_matmul<fidelity, MM_THROTTLE>(0, columns, 1)));
     }
 #else
-    MATH((llk_math_matmul<fidelity, MM_THROTTLE>(0, columns, 1)));
+    MATH_WORK((llk_math_matmul<fidelity, MM_THROTTLE>(0, columns, 1)));
 #endif
 }
 
@@ -46,8 +46,8 @@ ALWI void matmul(
     uint32_t cb_in0, uint32_t cb_in1, uint32_t cb_out, uint32_t rows, uint32_t columns, uint32_t kb, uint32_t blocks) {
     reconfig_data_format<SrcOrder::Reverse>(cb_in0, cb_in1);
     pack_reconfig_data_format(cb_out);
-    UNPACK((llk_unpack_AB_matmul_init(cb_in0, cb_in1, 0, columns, 1, kb)));
-    MATH((llk_math_matmul_init<fidelity, MM_THROTTLE>(cb_in0, cb_in1, 0, columns, 1)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init(cb_in0, cb_in1, 0, columns, 1, kb)));
+    MATH_WORK((llk_math_matmul_init<fidelity, MM_THROTTLE>(cb_in0, cb_in1, 0, columns, 1)));
 #ifdef ARCH_BLACKHOLE
     MATH((ckernel::throttled_mop_status = 0));
 #endif

@@ -41,7 +41,7 @@ namespace ckernel {
 // clang-format on
 template <DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 ALWI void hardmish_tile(std::uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         hardmish,
@@ -53,6 +53,6 @@ ALWI void hardmish_tile(std::uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void hardmish_tile_init() { MATH(SFPU_UNARY_INIT(hardmish)); }
+ALWI void hardmish_tile_init() { MATH_WORK(SFPU_UNARY_INIT(hardmish)); }
 
 }  // namespace ckernel

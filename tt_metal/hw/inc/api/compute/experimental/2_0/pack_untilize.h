@@ -52,14 +52,14 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> /*in*/, LLKOperand<Ou
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_init: full_ct_dim must be a positive multiple of block_ct_dim.");
     // UNPACK + MATH: configure the CB -> DEST datacopy (input format drives the SrcA/Dest register format).
-    UNPACK((llk_unpack_A_init<
+    UNPACK_WORK((llk_unpack_A_init<
             LLKOperand<InFormat, InShape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE,
             UnpackToDestEn>(0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<InFormat, InShape>::descriptor,
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
@@ -69,14 +69,14 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> /*in*/, LLKOperand<Ou
 
     // PACK: (re)configure BH DEST remap, program the packer output formats, then the untilize MOP/strides
     // and the untilize dest-offset registers.
-    MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
-    PACK((llk_pack_untilize_init<
+    MATH_WORK((llk_math_reconfig_remap(true /*remap_enable*/)));
+    PACK_WORK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_WORK((llk_pack_untilize_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
           is_fp32_dest_acc_en,
           block_ct_dim,
           full_ct_dim>()));
-    PACK((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
+    PACK_SYNC((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
 }
 
 // clang-format off
@@ -123,30 +123,30 @@ ALWI void pack_untilize_block(
     constexpr std::uint32_t in_tile_stride = tile_stride_words(InFormat, InShape);
 
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
-        MATH((llk_math_wait_for_dest_available()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {
-            UNPACK((llk_unpack_A<
+            UNPACK_WORK((llk_unpack_A<
                     LLKOperand<InFormat, InShape>::descriptor,
                     is_fp32_dest_acc_en,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
                     EltwiseBinaryReuseDestType::NONE,
                     UnpackToDestEn>(in.l1_address + c * in_tile_stride)));
-            MATH((llk_math_eltwise_unary_datacopy<
+            MATH_WORK((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
                   is_fp32_dest_acc_en,
                   BroadcastType::NONE,
                   UnpackToDestEn>(c)));
         }
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_packer_wait_for_math_done()));
-        PACK((llk_pack_untilize<
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
+        PACK_WORK((llk_pack_untilize<
               LLKOperand<OutFormat, OutShape>::descriptor,
               is_fp32_dest_acc_en,
               block_ct_dim,
               full_ct_dim>(1 /*block_rt_dim*/, out.l1_address, block_c_index)));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 
@@ -185,9 +185,9 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> /*out*/) {
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_init: full_ct_dim must be a positive multiple of block_ct_dim.");
-    MATH((llk_math_reconfig_remap(true /*remap_enable*/)));
-    PACK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
-    PACK((llk_pack_untilize_init<
+    MATH_WORK((llk_math_reconfig_remap(true /*remap_enable*/)));
+    PACK_WORK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_WORK((llk_pack_untilize_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
           is_fp32_dest_acc_en,
           block_ct_dim,
@@ -195,7 +195,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> /*out*/) {
           narrow_row,
           row_num_datums,
           dense>()));
-    PACK((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
+    PACK_SYNC((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
 }
 
 // clang-format off
@@ -245,7 +245,7 @@ ALWI void pack_untilize_dest_block(
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_block: full_ct_dim must be a positive multiple of block_ct_dim.");
-    PACK((llk_pack_untilize<
+    PACK_WORK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,
           is_fp32_dest_acc_en,
           block_ct_dim,
@@ -266,10 +266,10 @@ ALWI void pack_untilize_dest_block(
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat OutFormat, TensorShape OutShape>
 ALWI void pack_untilize_uninit(LLKOperand<OutFormat, OutShape> /*out*/) {
-    PACK((llk_pack_untilize_uninit<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
-    PACK((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
-    PACK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
-    PACK((llk_pack_init<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en, PackMode::Default>()));
+    PACK_WORK((llk_pack_untilize_uninit<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_SYNC((_llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>()));
+    PACK_WORK((llk_pack_reconfig_data_format<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_WORK((llk_pack_init<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en, PackMode::Default>()));
 }
 
 }  // namespace experimental

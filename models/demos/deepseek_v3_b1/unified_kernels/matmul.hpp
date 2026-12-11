@@ -147,10 +147,10 @@ struct Matmul {
             if constexpr (fuse_activation) {
                 // Initialize activation on PACK thread
                 if constexpr (CTArgs::fuse_sigmoid) {
-                    PACK(SFPU_UNARY_INIT_FN(
+                    PACK_WORK(SFPU_UNARY_INIT_FN(
                         sigmoid, ckernel::sfpu::sigmoid_init, (CTArgs::fused_activation_approx_mode)));
                 } else {
-                    PACK(SFPU_UNARY_INIT_FN(silu, ckernel::sfpu::silu_init, (CTArgs::fused_activation_approx_mode)));
+                    PACK_WORK(SFPU_UNARY_INIT_FN(silu, ckernel::sfpu::silu_init, (CTArgs::fused_activation_approx_mode)));
                 }
 
                 // Per-tile: matmul -> activation on PACK -> pack
@@ -171,7 +171,7 @@ struct Matmul {
 
                     // Use 2 iterations for 1x32 tiny tiles
                     if constexpr (CTArgs::fuse_sigmoid) {
-                        PACK(SFPU_UNARY_CALL(
+                        PACK_WORK(SFPU_UNARY_CALL(
                             DST_SYNC_MODE,
                             DST_ACCUM_MODE,
                             calculate_sigmoid,
@@ -179,7 +179,7 @@ struct Matmul {
                             0 /*dst_index*/,
                             VectorMode::R));
                     } else {
-                        PACK(SFPU_UNARY_CALL(
+                        PACK_WORK(SFPU_UNARY_CALL(
                             DST_SYNC_MODE,
                             DST_ACCUM_MODE,
                             calculate_silu,

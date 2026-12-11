@@ -33,7 +33,7 @@ inline void calculate_split_fold() {
 }  // namespace ckernel::sfpu
 #endif
 ALWI void fold_rows(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_split_fold, (2), idst, VectorMode::R));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_split_fold, (2), idst, VectorMode::R));
 }
 #endif
 

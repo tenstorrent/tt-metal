@@ -31,16 +31,16 @@ ALWI void generalized_moe_gate_init(uint32_t icb0, uint32_t icb1) {
         transpose_init(icb0);
     } else {
         // Init copy add (FPU)
-        UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(
+        UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(
             icb0, icb1, transpose_of_faces ? Transpose::Both : Transpose::IntraFace)));
-        MATH((llk_math_generalized_moe_gate_eltwise_binary_init_with_operands<
+        MATH_WORK((llk_math_generalized_moe_gate_eltwise_binary_init_with_operands<
               EltwiseBinaryType::ELWADD,
               GeneralizedMoeGateEltwiseBinaryMode::COPY,
               MATH_FIDELITY>(icb0, icb1, false)));
         // Init transpose dest addrmods (does not conflict with copy add)
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
         // Init topk (SFPU)
-        MATH((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
+        MATH_WORK((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
     }
 }
 
@@ -51,7 +51,7 @@ ALWI void generalized_moe_gate_init(uint32_t icb0, uint32_t icb1) {
 // disturbing the run already placed at {0,2}.
 template <uint32_t field, uint32_t dst_lo, uint32_t dst_hi, uint32_t src_lo = 0, uint32_t src_hi = 2>
 ALWI void generalized_moe_gate_place_field_from_interm() {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         generalized_moe_gate_place_field_from_interm,
@@ -64,7 +64,7 @@ ALWI void generalized_moe_gate_place_field_from_interm() {
 // the 16 candidates -> global top-8 + normalize, then transpose-dest step2 to the output layout.
 template <bool is_32bit = false, uint32_t topk = 8, bool output_softmax = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void generalized_moe_gate_combine_finalize(uint32_t eps, uint32_t scale) {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         generalized_moe_gate_finalize_ungrouped,
@@ -73,8 +73,8 @@ ALWI void generalized_moe_gate_combine_finalize(uint32_t eps, uint32_t scale) {
         VectorMode::RC_custom,
         eps,
         scale)));
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
 }
 
 // Re-init for the combine tail: after the copy_tile unpacks (which reconfigure the unpacker/datacopy
@@ -82,8 +82,8 @@ ALWI void generalized_moe_gate_combine_finalize(uint32_t eps, uint32_t scale) {
 // normalize). Mirrors the init that generalized_moe_gate(_init) does before the single-256 pipeline.
 template <bool is_32bit = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void generalized_moe_gate_combine_init() {
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
-    MATH((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
+    MATH_WORK((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
 }
 
 // Transpose-dest step2 ONLY (no finalize/normalize): transpose the run from the SFPU "math" layout to the
@@ -93,14 +93,14 @@ ALWI void generalized_moe_gate_combine_init() {
 // block's produce_run/transpose_wh pipeline starts cleanly.)
 template <bool is_32bit = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void generalized_moe_gate_step2_only() {
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
 }
 
 // Relocate a run between column-pairs within the scores/idx/bias regions (proven copy_topk_run).
 template <uint32_t from_lo, uint32_t from_hi, uint32_t to_lo, uint32_t to_hi>
 ALWI void generalized_moe_gate_relocate_run() {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         generalized_moe_gate_copy_topk_run,
@@ -144,30 +144,30 @@ ALWI void generalized_moe_gate(
         // Sigmoid (SFPU)
         sigmoid_tile<VectorMode::RC_custom, false, is_fp32_dest_acc_en>(0);
         // Init add binary reuse (FPU)
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
             false, false, icb1)));
-        MATH((llk_math_generalized_moe_gate_eltwise_binary_init_with_operands<
+        MATH_WORK((llk_math_generalized_moe_gate_eltwise_binary_init_with_operands<
               EltwiseBinaryType::ELWADD,
               GeneralizedMoeGateEltwiseBinaryMode::RELOAD,
               MATH_FIDELITY>(icb1, icb1, false)));
         // Add binary reuse (FPU)
-        UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb1, 0)));
-        MATH((llk_math_generalized_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
+        UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb1, 0)));
+        MATH_WORK((llk_math_generalized_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
             icb1, icb1, 0)));
         // Init transpose dest addrmods (does not conflict with add binary reuse)
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
         // Init topk (SFPU)
-        MATH((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
+        MATH_WORK((SFPU_UNARY_INIT_FN(unused, sfpu::generalized_moe_gate_topk_init, (APPROX, is_fp32_dest_acc_en))));
     } else {
         // Copy add (FPU)
-        UNPACK((llk_unpack_AB(icb0, icb1, 0, 0)));
-        MATH((llk_math_generalized_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
+        UNPACK_WORK((llk_unpack_AB(icb0, icb1, 0, 0)));
+        MATH_WORK((llk_math_generalized_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, is_fp32_dest_acc_en, MATH_FIDELITY>(
             icb0, icb1, 0)));
     }
     // Set srcb dummy valid for transpose wh (FPU)
-    UNPACK((llk_unpack_set_srcb_dummy_valid()));
+    UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
     // Sum top2 (SFPU)
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         generalized_moe_gate_sum_top2,
@@ -175,8 +175,8 @@ ALWI void generalized_moe_gate(
         0,
         VectorMode::RC_custom)));
     // Transpose dest step 0 (FPU) — always runs; puts each group g at DEST row g.
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step0_init<is_32bit>()));
-    MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step0<is_fp32_dest_acc_en, is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step0_init<is_32bit>()));
+    MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step0<is_fp32_dest_acc_en, is_32bit>()));
     // Path select — the defaultless ungrouped_top8 template parameter (see the doc above the template).
     if constexpr (ungrouped_top8) {
         // TRUE GLOBAL TOP-8 over all 256 experts (ungrouped). post-step0: group g at DEST row g.
@@ -186,12 +186,12 @@ ALWI void generalized_moe_gate(
         // later MOVB2D can't read a previous (back-to-back) copy's SrcB leftover.
         //
         // save groups 4-7 source (rows 4-7) -> rows 8-11 (step1<0> below clobbers rows 0-7).
-        MATH((llk_math_generalized_moe_gate_copy4rows_init<4, 8, is_32bit, 16>()));
-        MATH((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows_init<4, 8, is_32bit, 16>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
         // topA = top8(groups 0-3): step1<d2b_dst=0> -> run at rows 0-7 -> merge -> topA at {0,2}.
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi_init<0, 0, is_32bit>()));
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi<is_fp32_dest_acc_en, is_32bit>()));
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi_init<0, 0, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             generalized_moe_gate_merge4_top8,
@@ -199,14 +199,14 @@ ALWI void generalized_moe_gate(
             0,
             VectorMode::RC_custom)));
         // park topA (rows 0-3) -> rows 12-15; restore groups 4-7 (rows 8-11) -> rows 4-7.
-        MATH((llk_math_generalized_moe_gate_copy4rows_init<0, 12, is_32bit, 20>()));
-        MATH((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
-        MATH((llk_math_generalized_moe_gate_copy4rows_init<8, 4, is_32bit, 24>()));
-        MATH((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows_init<0, 12, is_32bit, 20>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows_init<8, 4, is_32bit, 24>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
         // topB = top8(groups 4-7): step1_hi<d2b_dst=4> -> run at rows 0-7 -> merge -> topB at {4,6}.
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi_init<4, 0, is_32bit>()));
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi<is_fp32_dest_acc_en, is_32bit>()));
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi_init<4, 0, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             generalized_moe_gate_merge4_top8,
@@ -214,12 +214,12 @@ ALWI void generalized_moe_gate(
             0,
             VectorMode::RC_custom)));
         // restore topA (rows 12-15) -> rows 0-3; now topA@{0,2} (rows 0-3), topB@{4,6} (rows 4-7).
-        MATH((llk_math_generalized_moe_gate_copy4rows_init<12, 0, is_32bit, 28>()));
-        MATH((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows_init<12, 0, is_32bit, 28>()));
+        MATH_WORK((llk_math_generalized_moe_gate_copy4rows<is_fp32_dest_acc_en, is_32bit>()));
         if constexpr (produce_run) {
             // Multi-block: emit this block's top-8 as a re-mergeable RUN at {run_store_lo, run_store_hi}
             // (idx += idx_offset for global ids). No normalize/step2 here — the combine does that.
-            MATH((SFPU_UNARY_CALL(
+            MATH_WORK((SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 is_fp32_dest_acc_en,
                 generalized_moe_gate_merge16_to_run,
@@ -229,7 +229,7 @@ ALWI void generalized_moe_gate(
         } else {
             // Single ≤256 block: full bitonic sort of topA{0,2}+topB{4,6} -> global top-8, then keep top-`topk`
             // (zero ranks >= topk before normalize) + normalize over those (softmax over the kept if output_softmax).
-            MATH((SFPU_UNARY_CALL(
+            MATH_WORK((SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 is_fp32_dest_acc_en,
                 generalized_moe_gate_finalize_ungrouped,
@@ -241,17 +241,17 @@ ALWI void generalized_moe_gate(
         }
     } else {
         // Grouped DeepSeek gate: sort_top4 selects top-4 groups, step1 lays them out, top8 merges.
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             generalized_moe_gate_sort_top4_groups,
             (APPROX, is_fp32_dest_acc_en),
             0,
             VectorMode::RC_custom)));
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_init<is_32bit>()));
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step1<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1_init<is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step1<is_fp32_dest_acc_en, is_32bit>()));
         if constexpr (do_extra_scale) {
-            MATH((SFPU_UNARY_CALL(
+            MATH_WORK((SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 is_fp32_dest_acc_en,
                 generalized_moe_gate_top8_scaled,
@@ -262,7 +262,7 @@ ALWI void generalized_moe_gate(
                 scale,
                 extra_scale)));
         } else {
-            MATH((SFPU_UNARY_CALL(
+            MATH_WORK((SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 is_fp32_dest_acc_en,
                 generalized_moe_gate_top8,
@@ -276,8 +276,8 @@ ALWI void generalized_moe_gate(
     // Transpose dest step 2 (FPU) — final output layout. Skipped in produce_run mode (the run stays
     // in the SFPU run layout for the combine; step2 runs once after the combine instead).
     if constexpr (!produce_run) {
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit, output_tiles>()));
-        MATH((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2_init<is_32bit, output_tiles>()));
+        MATH_WORK((llk_math_generalized_moe_gate_transpose_dest_single_face_step2<is_fp32_dest_acc_en, is_32bit>()));
     }
 }
 

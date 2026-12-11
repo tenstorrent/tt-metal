@@ -18,7 +18,7 @@ namespace ckernel {
  */
 template <bool fast_and_approx = true>
 ALWI void erf_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(erf, sfpu::erf_init, (fast_and_approx)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(erf, sfpu::erf_init, (fast_and_approx)));
 }
 
 // clang-format off
@@ -47,7 +47,7 @@ ALWI void erf_tile(uint32_t idst) {
             VectorMode::None);
         return;
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (fast_and_approx, 8, DST_ACCUM_MODE), idst, VectorMode::RC));
 }
 
@@ -56,7 +56,7 @@ ALWI void erf_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void erfc_tile_init() { MATH(SFPU_UNARY_INIT_FN(erfc, sfpu::erfc_init, (true /*APPROXIMATION_MODE*/))); }
+ALWI void erfc_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(erfc, sfpu::erfc_init, (true /*APPROXIMATION_MODE*/))); }
 
 // clang-format off
 /**
@@ -78,7 +78,7 @@ ALWI void erfc_tile(uint32_t idst) {
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (32 /*ITERATIONS*/, DST_ACCUM_MODE), idst, VectorMode::None);
         return;
     });
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (8, DST_ACCUM_MODE), idst, VectorMode::RC));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (8, DST_ACCUM_MODE), idst, VectorMode::RC));
 }
 
 }  // namespace ckernel

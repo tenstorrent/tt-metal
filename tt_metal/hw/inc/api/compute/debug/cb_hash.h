@@ -77,7 +77,7 @@ namespace ckernel {
 // clang-format on
 #ifndef ARCH_QUASAR
 ALWI void hash_cb_trisc(uint32_t cb_id, uint32_t num_tiles, uint32_t label) {
-    UNPACK((llk_hash_cb_trisc(cb_id, num_tiles, label)));
+    UNPACK_WORK((llk_hash_cb_trisc(cb_id, num_tiles, label)));
 }
 #else
 ALWI void hash_cb_trisc(uint32_t cb_id, uint32_t num_tiles, uint32_t label) {
@@ -123,7 +123,7 @@ ALWI void hash_cb_trisc(uint32_t cb_id, uint32_t num_tiles, uint32_t label) {
 #ifndef ARCH_QUASAR
 ALWI void hash_cb_sfpu(uint32_t in_cb, uint32_t num_tiles) {
 #ifdef DEBUG_CB_HASH
-    MATH((llk_math_hash_cb_init()));
+    MATH_WORK((llk_math_hash_cb_init()));
     cb_wait_front(in_cb, num_tiles);
 
     // Per tile: copy_tile drives UNPACK (CB → SRC or DEST per UnpackToDestEn)
@@ -131,14 +131,14 @@ ALWI void hash_cb_sfpu(uint32_t in_cb, uint32_t num_tiles) {
     // holds the tile's INT32 values for the SFPU hash step to fold in.
     for (uint32_t t = 0; t < num_tiles; ++t) {
         copy_tile(in_cb, t, /*dst_tile_index=*/0);
-        MATH((llk_math_hash_cb_tile(/*dst_tile_idx=*/0)));
+        MATH_WORK((llk_math_hash_cb_tile(/*dst_tile_idx=*/0)));
     }
 
     cb_pop_front(in_cb, num_tiles);
 
     // Write the 32 per-lane accumulators back into DEST slot 0 (rest zeroed)
     // so the caller can pack the result tile to L1 and fold it host-side.
-    MATH((llk_math_hash_cb_store_to_dest()));
+    MATH_WORK((llk_math_hash_cb_store_to_dest()));
 #else
     (void)in_cb;
     (void)num_tiles;

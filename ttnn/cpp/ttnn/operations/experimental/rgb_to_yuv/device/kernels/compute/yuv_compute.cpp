@@ -99,7 +99,7 @@ FORCE_INLINE void offset_clamp_pack(uint32_t cb_in, uint32_t cb_off, uint32_t cb
 FORCE_INLINE void typecast_and_pack(uint32_t cb_bf16, uint32_t cb_u8) {
     CircularBuffer bf16(cb_bf16), u8(cb_u8);
 #ifdef ARCH_BLACKHOLE
-    MATH((llk_math_reconfig_remap(false)));
+    MATH_WORK((llk_math_reconfig_remap(false)));
 #endif
     // Mid-kernel re-init (startup already done in kernel_main): datacopy unpack+math via copy_init,
     // pack format via pack_reconfig -- the call-once init_sfpu was migrated off.

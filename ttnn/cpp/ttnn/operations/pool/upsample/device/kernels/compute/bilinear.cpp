@@ -56,7 +56,7 @@ inline void reduce_h_fused(InDFB in_dfb, ScalarDFB scalar_dfb, OutDFB out_dfb) {
     pack_untilize_dest<tiles_per_reduction>(out_cb_id); /* face geometry comes from out_cb metadata */
     tile_regs_release();
 
-    PACK(llk_push_pages_bilinear(out_cb_id, tiles_per_reduction));
+    PACK_WORK(llk_push_pages_bilinear(out_cb_id, tiles_per_reduction));
 }
 
 void kernel_main() {

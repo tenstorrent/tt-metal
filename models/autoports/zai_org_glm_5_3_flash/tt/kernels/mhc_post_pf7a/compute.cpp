@@ -78,7 +78,7 @@ void kernel_main() {
 #else
             sfpu_bcast_col_init();  // col-0 lane mask (LREG6) + the broadcast replay; the copies may reprogram addr
                                     // mods
-            MATH((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+            MATH_WORK((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, mpf7_mix_tile, D_Y, D_K, D_OUT, VectorMode::None)));
 #endif
             tile_regs_commit();

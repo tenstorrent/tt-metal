@@ -33,9 +33,9 @@ constexpr p_dim_stride_target dim_stride_of(bool is_tile_dim_reconfig_en) {
 
 template <bool is_tile_dim_reconfig_en, bool skip_int8, bool is_fp32_dest_acc_en>
 ALWI void reconfig_df_both(const uint32_t src_a_operand, const uint32_t src_b_operand) {
-    UNPACK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
+    UNPACK_WORK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
         src_a_operand, src_b_operand)));
-    MATH((llk_math_reconfig_data_format<is_fp32_dest_acc_en, skip_int8>(src_a_operand, src_b_operand)));
+    MATH_WORK((llk_math_reconfig_data_format<is_fp32_dest_acc_en, skip_int8>(src_a_operand, src_b_operand)));
 }
 
 template <bool is_tile_dim_reconfig_en, bool skip_int8, bool is_fp32_dest_acc_en>
@@ -44,9 +44,9 @@ ALWI void reconfig_df_both(
     const uint32_t src_a_new_operand,
     const uint32_t src_b_old_operand,
     const uint32_t src_b_new_operand) {
-    UNPACK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
+    UNPACK_WORK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
         src_a_old_operand, src_a_new_operand, src_b_old_operand, src_b_new_operand)));
-    MATH((llk_math_reconfig_data_format<is_fp32_dest_acc_en, skip_int8>(
+    MATH_WORK((llk_math_reconfig_data_format<is_fp32_dest_acc_en, skip_int8>(
         src_a_old_operand, src_a_new_operand, src_b_old_operand, src_b_new_operand)));
 }
 
@@ -55,7 +55,7 @@ ALWI void reconfig_df_srca(const uint32_t srca_new_operand) {
     UNPACK(
         (llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
             srca_new_operand)));
-    MATH((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en, skip_int8>(srca_new_operand)));
+    MATH_WORK((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en, skip_int8>(srca_new_operand)));
 }
 
 template <bool is_tile_dim_reconfig_en, bool skip_int8, bool is_fp32_dest_acc_en>
@@ -63,7 +63,7 @@ ALWI void reconfig_df_srca(const uint32_t srca_old_operand, const uint32_t srca_
     UNPACK(
         (llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
             srca_old_operand, srca_new_operand)));
-    MATH((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en, skip_int8>(srca_old_operand, srca_new_operand)));
+    MATH_WORK((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en, skip_int8>(srca_old_operand, srca_new_operand)));
 }
 
 template <bool is_tile_dim_reconfig_en, bool skip_int8, bool is_fp32_dest_acc_en>
@@ -71,7 +71,7 @@ ALWI void reconfig_df_srcb(const uint32_t srcb_new_operand) {
     UNPACK(
         (llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
             srcb_new_operand)));
-    MATH((llk_math_reconfig_data_format_srcb<is_fp32_dest_acc_en, skip_int8>(srcb_new_operand)));
+    MATH_WORK((llk_math_reconfig_data_format_srcb<is_fp32_dest_acc_en, skip_int8>(srcb_new_operand)));
 }
 
 template <bool is_tile_dim_reconfig_en, bool skip_int8, bool is_fp32_dest_acc_en>
@@ -79,7 +79,7 @@ ALWI void reconfig_df_srcb(const uint32_t srcb_old_operand, const uint32_t srcb_
     UNPACK(
         (llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, dim_stride_of(is_tile_dim_reconfig_en), skip_int8>(
             srcb_old_operand, srcb_new_operand)));
-    MATH((llk_math_reconfig_data_format_srcb<is_fp32_dest_acc_en, skip_int8>(srcb_old_operand, srcb_new_operand)));
+    MATH_WORK((llk_math_reconfig_data_format_srcb<is_fp32_dest_acc_en, skip_int8>(srcb_old_operand, srcb_new_operand)));
 }
 
 // Shape-only helpers (UNPACK-only; no MATH half -- the math-side reconfig has no tile/face geometry). Named
@@ -88,8 +88,8 @@ ALWI void reconfig_df_srcb(const uint32_t srcb_old_operand, const uint32_t srcb_
 // reconfig -- so the whole geometry surface (reconfig_full_operand / reconfig_tile_shape) is compiled out there.
 #ifndef ARCH_QUASAR
 ALWI void reconfig_ts_both(const uint32_t src_a_operand, const uint32_t src_b_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srca(src_a_operand)));
-    UNPACK((llk_unpack_reconfig_tile_shape_srcb(src_b_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srca(src_a_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srcb(src_b_operand)));
 }
 
 ALWI void reconfig_ts_both(
@@ -97,24 +97,24 @@ ALWI void reconfig_ts_both(
     const uint32_t src_a_new_operand,
     const uint32_t src_b_old_operand,
     const uint32_t src_b_new_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srca(src_a_old_operand, src_a_new_operand)));
-    UNPACK((llk_unpack_reconfig_tile_shape_srcb(src_b_old_operand, src_b_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srca(src_a_old_operand, src_a_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srcb(src_b_old_operand, src_b_new_operand)));
 }
 
 ALWI void reconfig_ts_srca(const uint32_t srca_new_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srca(srca_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srca(srca_new_operand)));
 }
 
 ALWI void reconfig_ts_srca(const uint32_t srca_old_operand, const uint32_t srca_new_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srca(srca_old_operand, srca_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srca(srca_old_operand, srca_new_operand)));
 }
 
 ALWI void reconfig_ts_srcb(const uint32_t srcb_new_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srcb(srcb_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srcb(srcb_new_operand)));
 }
 
 ALWI void reconfig_ts_srcb(const uint32_t srcb_old_operand, const uint32_t srcb_new_operand) {
-    UNPACK((llk_unpack_reconfig_tile_shape_srcb(srcb_old_operand, srcb_new_operand)));
+    UNPACK_WORK((llk_unpack_reconfig_tile_shape_srcb(srcb_old_operand, srcb_new_operand)));
 }
 #endif
 
@@ -475,11 +475,11 @@ ALWI void pack_reconfig_data_format(const uint32_t new_cb_id) {
     static_assert(
         !is_tile_dim_reconfig_en,
         "Quasar pack reconfig does not support tile-dimension changes; call pack_init instead");
-    PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_cb_id)));
+    PACK_WORK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_cb_id)));
 #else
-    PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_cb_id)));
+    PACK_WORK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_cb_id)));
     if constexpr (is_tile_dim_reconfig_en) {
-        PACK((llk_pack_init<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(new_cb_id)));
+        PACK_WORK((llk_pack_init<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(new_cb_id)));
     }
 #endif
 }
@@ -516,11 +516,11 @@ ALWI void pack_reconfig_data_format(const uint32_t old_cb_id, const uint32_t new
     static_assert(
         !is_tile_dim_reconfig_en,
         "Quasar pack reconfig does not support tile-dimension changes; call pack_init instead");
-    PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_cb_id, new_cb_id)));
+    PACK_WORK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_cb_id, new_cb_id)));
 #else
-    PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_cb_id, new_cb_id)));
+    PACK_WORK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_cb_id, new_cb_id)));
     if constexpr (is_tile_dim_reconfig_en) {
-        PACK((llk_pack_init<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(new_cb_id)));
+        PACK_WORK((llk_pack_init<PackMode::Default, false /* zero_output */, true /* skip_addrmod_config */>(new_cb_id)));
     }
 #endif
 }

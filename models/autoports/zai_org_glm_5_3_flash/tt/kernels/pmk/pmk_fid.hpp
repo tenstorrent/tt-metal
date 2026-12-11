@@ -20,8 +20,8 @@ namespace pmk {
 
 template <int F_>
 ALWI void mm_block_init_fid(uint32_t in0, uint32_t in1, uint32_t transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
-    UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
-    MATH((llk_math_matmul_init<static_cast<ckernel::MathFidelity>(F_), MM_THROTTLE>(in0, in1, transpose, ct, rt)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
+    MATH_WORK((llk_math_matmul_init<static_cast<ckernel::MathFidelity>(F_), MM_THROTTLE>(in0, in1, transpose, ct, rt)));
 #ifdef ARCH_BLACKHOLE
     MATH((ckernel::throttled_mop_status = 0));
 #endif
@@ -38,7 +38,7 @@ ALWI void mm_block_fid(
     uint32_t ct,
     uint32_t rt,
     uint32_t kt) {
-    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, rt, kt)));
+    UNPACK_WORK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, rt, kt)));
 #ifdef TRISC_MATH
 #ifdef ARCH_BLACKHOLE
     if (*(ckernel::throttle_ptr) % 2) {
@@ -66,20 +66,20 @@ ALWI void mm_block_fid(
 template <int F_, BroadcastType B_>
 ALWI void mul_bcast_init_fid(uint32_t icb0, uint32_t icb1) {
     state_configure(icb0, icb1, __builtin_LINE());
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, B_, static_cast<ckernel::MathFidelity>(F_)>(
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, B_, static_cast<ckernel::MathFidelity>(F_)>(
         icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<B_>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<B_>(icb0, icb1)));
 }
 
 template <int F_, BroadcastType B_>
 ALWI void mul_tiles_bcast_fid(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1, uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           B_,
           DST_ACCUM_MODE,
           static_cast<ckernel::MathFidelity>(F_),
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<B_>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<B_>(icb0, icb1, itile0, itile1)));
 }
 
 }  // namespace pmk

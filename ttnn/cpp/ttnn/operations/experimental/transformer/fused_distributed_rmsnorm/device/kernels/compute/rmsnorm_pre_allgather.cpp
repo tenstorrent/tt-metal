@@ -40,7 +40,7 @@ void kernel_main() {
         pack_reconfig_data_format(dfb::intermediate);
 
         // Disable L1 accumulation when starting a new row
-        PACK((llk_pack_reconfig_l1_acc(0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
         mul_init(dfb::input, dfb::input);
         dfb_intermediate.reserve_back(onetile);
@@ -60,7 +60,7 @@ void kernel_main() {
 
                 if (col_tile == 0 && i == 0) {
                     // After packing the first tile in this row, enable L1 accumulation
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
             }
             tile_regs_release();
@@ -70,7 +70,7 @@ void kernel_main() {
         dfb_intermediate.push_back(onetile);
 
         // Disable L1 accumulation
-        PACK((llk_pack_reconfig_l1_acc(0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
         /*
          * sum(x**2)

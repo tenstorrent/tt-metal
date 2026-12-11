@@ -230,7 +230,7 @@ void kernel_main() {
                 {  // single row per iteration (chunk size is 1)
                     reconfig_data_format(input_cb, input_cb);
                     pack_reconfig_data_format(pre_intermediate_cb);
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     mul_init(input_cb, input_cb);
 
                     cb_pre_intermediate.reserve_back(1);
@@ -247,14 +247,14 @@ void kernel_main() {
                         for (uint32_t i = 0; i < tiles_in_block; i++) {
                             pack_tile<true>(i, pre_intermediate_cb, 0);
                             if (col_tile == 0 && i == 0) {
-                                PACK((llk_pack_reconfig_l1_acc(1)));
+                                PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                             }
                         }
                         tile_regs_release();
                         cb_input.pop_front(tiles_in_block);
                     }
                     cb_pre_intermediate.push_back(1);
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
                     compute_kernel_lib::reduce<
                         PoolType::SUM,
@@ -273,7 +273,7 @@ void kernel_main() {
 
                         reconfig_data_format(input_cb, input_cb);
                         pack_reconfig_data_format(pre_intermediate_cb);
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                         mul_init(input_cb, input_cb);
 
                         cb_pre_intermediate.reserve_back(1);
@@ -304,13 +304,13 @@ void kernel_main() {
                             for (uint32_t i = 0; i < block_size && col_tile + i < pre_group_width; i++) {
                                 pack_tile<true>(i, pre_intermediate_cb, 0);
                                 if (col_tile == 0 && i == 0) {
-                                    PACK((llk_pack_reconfig_l1_acc(1)));
+                                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                                 }
                             }
                             tile_regs_release();
                         }
                         cb_pre_intermediate.push_back(1);
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 
                         // Row/head reduce → 1 stat tile. SUM (col 0 = sum). Post phase
                         // divides by H_full or head_dim via the AVG scalar.

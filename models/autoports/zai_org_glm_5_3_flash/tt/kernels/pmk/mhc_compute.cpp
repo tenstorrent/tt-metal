@@ -223,7 +223,7 @@ FORCE_INLINE void m_post() {
             copy_tile(CB_PCOEF, 2 * s + 1, D_L);
             sfpu_bcast_col_init();  // col-0 lane mask (LREG6) + the broadcast replay; the copies may reprogram addr
                                     // mods
-            MATH((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+            MATH_WORK((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, pmk_mix_tile, D_Y, D_K, D_OUT, VectorMode::None)));
             tile_regs_commit();
             tile_regs_wait();
@@ -333,8 +333,8 @@ FORCE_INLINE void root_coeffs(uint32_t r) {
     cb_coef.reserve_back(1);
     tile_regs_acquire();  // cycle 1
     load(CB_PLANE, 0, 0);
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, pmk_coeff_planes, (ITERS, HC_EPS_BITS), 0, VectorMode::RC_custom, marker)));
     tile_regs_commit();
     tile_regs_wait();
@@ -349,7 +349,7 @@ FORCE_INLINE void root_coeffs(uint32_t r) {
     tile_regs_release();
     tile_regs_acquire();  // cycle 3: the pass again (the probe's tap 1), verified pack
     load(CB_PLANE, 0, 0);
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, pmk_coeff_planes, (ITERS, HC_EPS_BITS), 0, VectorMode::RC_custom, marker_f)));
     tile_regs_commit();
     tile_regs_wait();
@@ -370,7 +370,7 @@ FORCE_INLINE void root_coeffs(uint32_t r) {
     tile_regs_release();
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, mhc_coeff_planes, (ITERS, HC_EPS_BITS), 0, VectorMode::RC_custom)));
     tile_regs_commit();
     tile_regs_wait();
@@ -378,7 +378,7 @@ FORCE_INLINE void root_coeffs(uint32_t r) {
     tile_regs_release();
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
-    MATH((
+    MATH_WORK((
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_coeff_planes, (1u, HC_EPS_BITS), 0, VectorMode::RC_custom)));
     tile_regs_commit();
     tile_regs_wait();
@@ -386,7 +386,7 @@ FORCE_INLINE void root_coeffs(uint32_t r) {
     tile_regs_release();
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
-    MATH((
+    MATH_WORK((
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_coeff_planes, (2u, HC_EPS_BITS), 0, VectorMode::RC_custom)));
     tile_regs_commit();
     tile_regs_wait();

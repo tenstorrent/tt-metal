@@ -56,19 +56,19 @@ ALWI void copy_init(
     LLK_ASSERT(transpose_within_16x16_face == false, "Transpose within face not supported on Quasar");
     LLK_ASSERT(transpose == 0, "Transpose not supported on Quasar");
 #endif
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, transpose_within_16x16_face, cbid)));
     // 4th template arg is arch-divergent (unpack_to_dest on Quasar, is_int_fpu_en on WH/BH); keep it
     // arch-specific so WH/BH don't wrongly enable the integer-FPU datacopy MOP.
 #ifndef ARCH_QUASAR
-    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
     // Src zero-substitution flag, chosen by source format: preserve (keep) bf16 -0.0 and 16b integer
     // datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
     // (e4m3/e5m2) whose zero widens to a nonzero SrcA residual and must read back as 0. MATH-only
     // config: records no format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
     MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
 #else
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
@@ -101,7 +101,7 @@ ALWI void copy_init(
  * | cb_id    | The identifier of the CB whose WAIT/POP this orders      | uint32_t  | 0 to 31     | True     |
  * */
 // clang-format on
-ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id))); }
+ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK_WORK((llk_unpack_dummy(cb_id))); }
 
 // clang-format off
 /**
@@ -131,9 +131,9 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
-    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, in_tile_index, dst_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
+    MATH_WORK((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
         dst_tile_index, in_cb_id)));
 }
 
@@ -172,9 +172,9 @@ ALWI void copy_block(
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
-    UNPACK((llk_unpack_A_block<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_block<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, start_in_tile_index, ntiles, start_dst_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy_block<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_block<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,

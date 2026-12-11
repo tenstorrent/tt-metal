@@ -55,11 +55,11 @@ inline void kda_rne_tf32_tile_math(uint32_t idst) {
 // arm after every reconfig to an fp32 CB, disarm at the body's end (the composite's next phase packs unrounded). The
 // stall keeps an in-flight pack of the previous format out of the switch.
 ALWI void kda_rne_pack_arm() {
-    PACK((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
+    PACK_SYNC((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
     PACK((ckernel::cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1)));
 }
 ALWI void kda_rne_pack_disarm() {
-    PACK((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
+    PACK_SYNC((TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::PACK)));
     PACK((ckernel::cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(0)));
 }
 

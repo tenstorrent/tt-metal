@@ -336,21 +336,21 @@ inline void point(const GeometryPipes& cb, const AxisConstants& kx, const AxisCo
 
     rounding_op_tile_init();
     // Every pass names its slots itself, so all of them start at slot 0.
-    MATH((_llk_math_eltwise_unary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(
         sfpu::pixel<FROM_OFFSETS, DST_X>, 0, VectorMode::C, kx.primary_scale, kx.secondary_scale, kx.bias)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(
         sfpu::pixel<FROM_OFFSETS, DST_Y>, 0, VectorMode::C, ky.primary_scale, ky.secondary_scale, ky.bias)));
     constexpr uint32_t X = DST_X * sfpu::TILE;
     constexpr uint32_t Y = DST_Y * sfpu::TILE;
     constexpr uint32_t F = sfpu::FACE;
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<X, X + F>, 0, VectorMode::C)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<Y, Y + F>, 0, VectorMode::C)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<X, X + F>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<Y, Y + F>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(
         sfpu::corner_weights<X, X + F, Y, Y + F, DST_ATTN * sfpu::TILE>, 0, VectorMode::C)));
     // After the weights: the word overwrites the x0 they read.
-    MATH((_llk_math_eltwise_unary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(
         sfpu::corner_word_level<X + F, Y + F, X + F>, 0, VectorMode::C, kx.extent, ky.extent)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::mask_corner_weights<X + F>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::mask_corner_weights<X + F>, 0, VectorMode::C)));
 
     tile_regs_commit();
     tile_regs_wait();
@@ -425,12 +425,12 @@ inline void solve_group() {
     constexpr uint32_t H = BLK_EXTENT * T;
     constexpr uint32_t ATTN = BLK_ATTN * T + ATTN_FACE * F;
     rounding_op_tile_init();
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<PX, X0>, 0, VectorMode::C)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<PY, Y0>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<PX, X0>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::floor_to<PY, Y0>, 0, VectorMode::C)));
     // Before the weights, which overwrite H.
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::corner_word_lanes<X0, Y0, W, H, W>, 0, VectorMode::C)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::corner_weights<PX, X0, PY, Y0, ATTN, true>, 0, VectorMode::C)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::mask_corner_weights<W>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::corner_word_lanes<X0, Y0, W, H, W>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::corner_weights<PX, X0, PY, Y0, ATTN, true>, 0, VectorMode::C)));
+    MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::mask_corner_weights<W>, 0, VectorMode::C)));
 }
 
 template <uint32_t POINTS, bool REF_FP32>
@@ -464,7 +464,7 @@ inline void block(const BlockPipes& cb, uint32_t& srca_cb) {
         tile_regs_acquire();
         copy_tile(cb.ref, 0, 0);
         rounding_op_tile_init();  // the generic SFPU init; the split rounds nothing
-        MATH((_llk_math_eltwise_unary_sfpu_params_(sfpu::split_bf16_parts, 0, VectorMode::RC)));
+        MATH_WORK((_llk_math_eltwise_unary_sfpu_params_(sfpu::split_bf16_parts, 0, VectorMode::RC)));
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t p = 0; p < REF_PARTS; ++p) {

@@ -50,7 +50,7 @@ ALWI void nextafter_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
         is_fp32_dest_acc_en,
         "nextafter_binary_tile steps one float32 ULP and requires a float32 DEST; use "
         "nextafter_bf16_binary_tile whenever the tile is bfloat16, regardless of DEST width");
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary,
@@ -65,7 +65,7 @@ ALWI void nextafter_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  * Please refer to documentation for any_init.
  */
 ALWI void nextafter_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER))));
 }
 
 // clang-format off
@@ -83,7 +83,7 @@ ALWI void nextafter_binary_tile_init() {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void nextafter_bf16_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary,
@@ -98,7 +98,7 @@ ALWI void nextafter_bf16_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t od
  * Please refer to documentation for any_init.
  */
 ALWI void nextafter_bf16_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER_BF16))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER_BF16))));
 }
 
 }  // namespace ckernel

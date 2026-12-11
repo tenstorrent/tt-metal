@@ -42,11 +42,11 @@ ALWI void elu_tile(uint32_t idst, uint32_t param0) {
             return;
         }
     });
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_elu, (APPROX, is_fp32_dest_acc_en), idst, VectorMode::RC, param0));
 }
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void elu_tile_init() { MATH(SFPU_UNARY_INIT(elu)); }
+ALWI void elu_tile_init() { MATH_WORK(SFPU_UNARY_INIT(elu)); }
 }  // namespace ckernel

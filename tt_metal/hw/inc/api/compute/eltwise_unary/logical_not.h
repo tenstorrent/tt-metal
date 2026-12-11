@@ -43,7 +43,7 @@ ALWI void logical_not_tile(uint32_t idst) {
         : (DATA_FORMAT == DataFormat::UInt16)                                 ? InstrModLoadStore::UINT16
         : (DATA_FORMAT == DataFormat::Int32 || is_uint32_format(DATA_FORMAT)) ? InstrModLoadStore::INT32
                                                                               : InstrModLoadStore::DEFAULT;
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_logical_not,
@@ -55,6 +55,6 @@ ALWI void logical_not_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void logical_not_tile_init() { MATH(SFPU_UNARY_INIT(logical_not_unary)); }
+ALWI void logical_not_tile_init() { MATH_WORK(SFPU_UNARY_INIT(logical_not_unary)); }
 
 }  // namespace ckernel

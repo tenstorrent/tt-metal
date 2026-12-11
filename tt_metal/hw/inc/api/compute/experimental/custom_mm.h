@@ -63,17 +63,17 @@ ALWI void custom_mm_block_init(
     const std::uint32_t out_cb_id,
     const std::uint32_t ct_dim = 1) {
     // Intentionally swap in0 and in1 as operation specific hw_configures are deprecated
-    UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en>(in1_cb_id, in0_cb_id)));
-    UNPACK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+    UNPACK_WORK((llk_unpack_hw_configure<fp32_dest_acc_en>(in1_cb_id, in0_cb_id)));
+    UNPACK_WORK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
-    MATH((llk_math_hw_configure<fp32_dest_acc_en>(in0_cb_id, in1_cb_id)));
-    MATH((llk_math_custom_mm_init<transpose, layout, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_WORK((llk_math_hw_configure<fp32_dest_acc_en>(in0_cb_id, in1_cb_id)));
+    MATH_WORK((llk_math_custom_mm_init<transpose, layout, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
 
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
-    PACK((llk_pack_init<PackMode::Default, false /* zero_output */>(out_cb_id)));
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, PackMode::Default>(out_cb_id)));
+    PACK_WORK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK_WORK((llk_pack_init<PackMode::Default, false /* zero_output */>(out_cb_id)));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 // clang-format off
@@ -109,11 +109,11 @@ ALWI void custom_mm_block_init_short(
     const std::uint32_t in1_cb_id,
     const std::uint32_t out_cb_id,
     const std::uint32_t ct_dim = 1) {
-    UNPACK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+    UNPACK_WORK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
 
-    MATH((llk_math_custom_mm_init<transpose, layout, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+    MATH_WORK((llk_math_custom_mm_init<transpose, layout, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
 
-    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_WORK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 // clang-format off
@@ -160,9 +160,9 @@ ALWI void custom_mm_block(
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1) {
-    UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
+    UNPACK_WORK((llk_unpack_AB_custom_mm<read_transposed>(
         in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim)));
-    MATH((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim)));
+    MATH_WORK((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim)));
 }
 
 // clang-format off
@@ -202,7 +202,7 @@ ALWI void custom_mm_block_unpack(
     const std::uint32_t in1_tile_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1) {
-    UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
+    UNPACK_WORK((llk_unpack_AB_custom_mm<read_transposed>(
         in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim)));
 }
 
@@ -242,7 +242,7 @@ ALWI void custom_mm_block_math(
     const std::uint32_t dst_index,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1) {
-    MATH((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim)));
+    MATH_WORK((llk_math_custom_mm<layout, finalize>(in0_cb_id, in1_cb_id, dst_index, kt_dim, ct_dim)));
 }
 
 // clang-format off
@@ -260,7 +260,7 @@ ALWI void custom_mm_block_math(
 // clang-format on
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
 ALWI void custom_mm_block_uninit(const std::uint32_t out_cb_id) {
-    PACK((_llk_pack_custom_mm_uninit_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+    PACK_WORK((_llk_pack_custom_mm_uninit_<layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 
 #endif  // ARCH_BLACKHOLE

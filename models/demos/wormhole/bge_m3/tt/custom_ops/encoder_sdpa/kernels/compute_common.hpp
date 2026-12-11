@@ -32,10 +32,10 @@
 #endif
 
 ALWI void sdpa_reduce_copy_tile_to_dst_init_short(uint32_t cbid, uint32_t transpose = 0) {
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, true /*transpose within 16x16 face*/, cbid)));
 
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           DST_ACCUM_MODE,
           BroadcastType::NONE,
@@ -258,7 +258,7 @@ void recip_block_inplace(uint32_t in_cb, uint32_t num_tiles) {
     // Postcondition: in_cb has num_tiles produced
     copy_init(in_cb);
     // The first-column helper uses SFPI, not full-tile LOADMACRO/replay state.
-    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
     reconfig_data_format_srca(in_cb);
     pack_reconfig_data_format(in_cb);
 
@@ -301,7 +301,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     // produces incorrect outputs for inputs <~ -88, but those outputs are guaranteed to be negative.
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
     exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
-    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
 
     cb_in0.wait_front(rows * cols);
     cb_in1.wait_front(rows);
@@ -348,19 +348,19 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                 // to reduce row x cols tiles to rows x 1 tiles.
                 if (u > 0) {
                     // If on the same row, keep accumulating
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
                 for (uint32_t j = 0; j < dst_tiles; ++j) {
                     pack_tile<true>(j, reduce_cb, i);
                     if (u == 0 && j == 0) {
                         // If this was the first tile of a row, start accumulating
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
             }
             tile_regs_release();
             if constexpr (do_reduce) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             }
         }
     }
@@ -368,7 +368,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
         cb_reduce.push_back(rows);
     }
 
-    PACK((llk_pack_relu_config(ReluConfig::none())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
 }
 
 /**
@@ -423,7 +423,7 @@ void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
         constexpr uint32_t dst_tiles = 1;
         constexpr uint32_t granularity = cols;
 #endif
-        PACK((llk_pack_reconfig_l1_acc(pack_accumulate)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(pack_accumulate)));
         if (!pack_accumulate) {
             cb_out.reserve_back(num_tiles);
         }
@@ -446,7 +446,7 @@ void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
         cb_in1.pop_front(rows);
         cb_in0.pop_front(num_tiles);
         if (pack_accumulate) {
-            PACK((llk_pack_reconfig_l1_acc(false)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(false)));
             cb_out.pop_front(num_tiles);
             cb_out.reserve_back(num_tiles);
             cb_out.push_back(num_tiles);
@@ -898,7 +898,7 @@ void sigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num
         // exp_tile<false, true /*SCALE_EN*/>(0, (int)VectorMode::C, (uint16_t)0xBF80 /*bf16(-1.0) scale*/);
         MATH((exp_tile_first_column<false /*APPROX_MODE*/, (uint16_t)0xBF80 /*bf16(-1.0) scale*/>(0)));
         // add_unary_tile(0 /*dst_index*/, 0x3F800000); // Call the macro directly to get access to VectorMode argument
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_binop_with_scalar,
@@ -950,7 +950,7 @@ void logsigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t 
         // Negate input to softplus by swapping inputs to sub
         sub_tiles(in1_cb, in0_cb, i, i, 0);
         // softplus_tile(0, 0x3F800000, 0x3F800000, 0x41A00000);  // beta, beta_reciprocal, threshold
-        // MATH((llk_math_eltwise_unary_sfpu_softplus<APPROX>(
+        // MATH_WORK((llk_math_eltwise_unary_sfpu_softplus<APPROX>(
         //     0,
         //     const_1_fp32 /*beta*/,
         //     const_1_fp32 /*beta_reciprocal*/,
@@ -1180,14 +1180,14 @@ void apply_padded_mask_lightweight_runtime(
     uint32_t start = num_cols - num_padded;
 
     copy_init(neginf_cb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         stamp_tile_range_l1_acc<dst_batch>(
             neginf_cb, neginf_tile_idx, out_cb, (row_base + row) * num_cols + start, num_padded);
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -1210,7 +1210,7 @@ void apply_partial_mask_lightweight(
     uint32_t num_rows,
     uint32_t row_base = 0) {  // first out_cb tile-row of this query band; nonzero when heads span >1 DEST band
     copy_init(mask_cb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         tile_regs_acquire();
@@ -1221,7 +1221,7 @@ void apply_partial_mask_lightweight(
         tile_regs_release();
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -1246,7 +1246,7 @@ void apply_causal_mask_lightweight(
     uint32_t straddle_col = 0,
     uint32_t straddle_jump = 0) {
     copy_init(mask_cb);
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
         uint32_t row_offset = row * num_cols;
@@ -1297,7 +1297,7 @@ void apply_causal_mask_lightweight(
         }
     }
 
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**

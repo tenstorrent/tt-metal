@@ -52,31 +52,31 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
 #ifndef ARCH_QUASAR
     state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
-    UNPACK((llk_unpack_tilize_init(icb, block)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    UNPACK_WORK((llk_unpack_tilize_init(icb, block)));
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
           false /*is_int_en*/,
           PackMode::Tilize>(icb)));
 #if defined(ARCH_BLACKHOLE)
-    PACK((llk_pack_init<PackMode::Tilize, false /* zero_output */>(ocb, 1 /* num_tiles */, icb)));
+    PACK_WORK((llk_pack_init<PackMode::Tilize, false /* zero_output */>(ocb, 1 /* num_tiles */, icb)));
 #elif defined(ARCH_WORMHOLE)
     // WH: reprogram packer for OCB tile geometry; PackMode::Default matches tilize_block's pack execute (#52175).
-    PACK((llk_pack_init<PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_init<PackMode::Default>(ocb)));
 #endif
 #else
     // Quasar tilizes the whole row of `block` tiles in one MOP run per tilize_block call (#42757); math and pack
     // below stay per tile, as on BH/WH.
-    UNPACK((llk_unpack_tilize_init(icb, block)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    UNPACK_WORK((llk_unpack_tilize_init(icb, block)));
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
           UnpackToDestEn>(icb)));
     // Quasar llk_pack packs through the buffer descriptor programmed by the last llk_pack_init, so
     // re-point the packer at ocb here; otherwise tilize_block writes into the previous output DFB.
-    PACK((llk_pack_init(ocb)));
+    PACK_WORK((llk_pack_init(ocb)));
 #endif
 }
 
@@ -101,9 +101,9 @@ template <bool neginf_srcA = true, bool zero_srcA_reduce = false, bool is_fp32_d
 ALWI void tilizeA_B_reduce_init(
     uint32_t icb0, uint32_t icb1_scaler, uint32_t block, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1_scaler, call_line);
-    UNPACK((llk_unpack_tilizeA_B_init<neginf_srcA, true /*reload_srcB*/, false /*zero_srcA*/, zero_srcA_reduce>(
+    UNPACK_WORK((llk_unpack_tilizeA_B_init<neginf_srcA, true /*reload_srcB*/, false /*zero_srcA*/, zero_srcA_reduce>(
         icb0, icb1_scaler, block)));
-    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(icb0, icb1_scaler)));
+    MATH_WORK((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(icb0, icb1_scaler)));
 }
 #endif  // (REDUCE_OP && REDUCE_DIM) || __DOXYGEN__
 
@@ -124,7 +124,7 @@ ALWI void tilizeA_B_reduce_init(
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t block, uint32_t ocb) {
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
@@ -132,15 +132,15 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
           PackMode::Tilize>(new_icb)));
     // This reconfig call checks if old operand has different data format to
     // new operand idx, otherwise no reconfig call occurs
-    UNPACK((llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(old_icb, new_icb)));
-    MATH((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en>(old_icb, new_icb)));
-    UNPACK((llk_unpack_tilize_init(new_icb, block)));
+    UNPACK_WORK((llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(old_icb, new_icb)));
+    MATH_WORK((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en>(old_icb, new_icb)));
+    UNPACK_WORK((llk_unpack_tilize_init(new_icb, block)));
 
 #if defined(ARCH_BLACKHOLE)
-    PACK((llk_pack_init<PackMode::Tilize, false /* zero_output */>(ocb, 1 /* num_tiles */, new_icb)));
+    PACK_WORK((llk_pack_init<PackMode::Tilize, false /* zero_output */>(ocb, 1 /* num_tiles */, new_icb)));
 #elif defined(ARCH_WORMHOLE)
     // WH: reprogram packer for OCB tile geometry; PackMode::Default matches tilize_block's pack execute (#52175).
-    PACK((llk_pack_init<PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_init<PackMode::Default>(ocb)));
 #endif
 }
 #endif  // !ARCH_QUASAR
@@ -163,29 +163,29 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_block(
     uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index = 0, uint32_t output_tile_index = 0) {
-    UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
+    UNPACK_WORK((llk_unpack_tilize_block(icb, block, input_tile_index)));
 
     for (uint32_t t = 0; t < block; t++) {
         // Acquire dst
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
         MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
         MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
 
-        MATH((llk_math_eltwise_unary_datacopy<
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(0 /*dst index*/, icb)));
 #ifndef ARCH_QUASAR
-        PACK((llk_pack<is_fp32_dest_acc_en, true, PackMode::Default>(0 /*tile index*/, ocb, t + output_tile_index)));
+        PACK_WORK((llk_pack<is_fp32_dest_acc_en, true, PackMode::Default>(0 /*tile index*/, ocb, t + output_tile_index)));
 #else
-        PACK((llk_pack<true /*out_of_order*/>(0 /*tile index*/, ocb, t + output_tile_index)));
+        PACK_WORK((llk_pack<true /*out_of_order*/>(0 /*tile index*/, ocb, t + output_tile_index)));
 #endif
         // Release dest
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 
@@ -215,7 +215,7 @@ template <
     bool zero_srcA = false,
     bool zero_srcA_reduce = false>
 ALWI void unpack_tilizeA_B_block(uint32_t icb0, uint32_t icb1, uint32_t block, uint32_t tile_idx_b) {
-    UNPACK((llk_unpack_tilizeA_B_block<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
+    UNPACK_WORK((llk_unpack_tilizeA_B_block<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
         icb0, icb1, block, tile_idx_b)));
 }
 
@@ -237,10 +237,10 @@ ALWI void unpack_tilizeA_B_block(uint32_t icb0, uint32_t icb1, uint32_t block, u
 // clang-format on
 
 ALWI void tilize_uninit(uint32_t icb, uint32_t ocb) {
-    UNPACK((llk_unpack_tilize_uninit(icb)));
+    UNPACK_WORK((llk_unpack_tilize_uninit(icb)));
 #ifdef ARCH_BLACKHOLE
     // BH-only: restore packer from PackMode::Tilize (armed by tilize_init) to Default (#52175).
-    PACK((llk_pack_init<PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_init<PackMode::Default>(ocb)));
 #endif
 }
 
@@ -261,17 +261,17 @@ ALWI void fast_tilize_init_impl(uint32_t icb, uint32_t full_dim, uint32_t ocb, u
 #ifdef ARCH_BLACKHOLE
     // first_chunk = decompose_row(full_dim)[0]: avoids first reinit_xdim in block loop.
     uint32_t first_chunk = (full_dim > 5) ? 4 : (full_dim == 5) ? 2 : full_dim;
-    UNPACK((llk_unpack_fast_tilize_init(icb, full_dim, first_chunk)));
+    UNPACK_WORK((llk_unpack_fast_tilize_init(icb, full_dim, first_chunk)));
     if constexpr (configure_remap) {
-        MATH((llk_math_fast_tilize_init<is_fp32_dest_acc_en>(icb)));
+        MATH_WORK((llk_math_fast_tilize_init<is_fp32_dest_acc_en>(icb)));
     } else {
-        MATH((llk_math_fast_tilize_init_skip_remap<is_fp32_dest_acc_en>(icb)));
+        MATH_WORK((llk_math_fast_tilize_init_skip_remap<is_fp32_dest_acc_en>(icb)));
     }
-    PACK((llk_pack_fast_tilize_init<is_fp32_dest_acc_en>(icb, ocb, first_chunk)));
+    PACK_WORK((llk_pack_fast_tilize_init<is_fp32_dest_acc_en>(icb, ocb, first_chunk)));
 #else
-    UNPACK((llk_unpack_fast_tilize_init(icb, full_dim)));
-    MATH((llk_math_fast_tilize_init(icb, full_dim == 1 ? 1 : 2)));
-    PACK((llk_pack_fast_tilize_init(icb, ocb, full_dim == 1 ? 1 : 2)));
+    UNPACK_WORK((llk_unpack_fast_tilize_init(icb, full_dim)));
+    MATH_WORK((llk_math_fast_tilize_init(icb, full_dim == 1 ? 1 : 2)));
+    PACK_WORK((llk_pack_fast_tilize_init(icb, ocb, full_dim == 1 ? 1 : 2)));
 #endif
 }
 
@@ -295,8 +295,8 @@ ALWI void fast_tilize_init_with_dt_impl(uint32_t icb, uint32_t full_dim, uint32_
     // Reconfig both SrcA and SrcB to match WH: some activation-reuse call sites
     // leave SrcB in a prior matmul-weights config that's incompatible with the
     // fast-tilize path, producing garbage output.
-    UNPACK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(icb, icb)));
-    MATH((llk_math_reconfig_data_format<is_fp32_dest_acc_en, false /*skip_int8: derive int8 state*/>(icb, icb)));
+    UNPACK_WORK((llk_unpack_reconfig_data_format<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(icb, icb)));
+    MATH_WORK((llk_math_reconfig_data_format<is_fp32_dest_acc_en, false /*skip_int8: derive int8 state*/>(icb, icb)));
 
     fast_tilize_init_impl<configure_remap, is_fp32_dest_acc_en>(icb, full_dim, ocb);
 }
@@ -322,9 +322,9 @@ ALWI void fast_tilize_uninit(uint32_t icb, uint32_t ocb, uint32_t full_dim) {
     }
 #endif
 
-    UNPACK((llk_unpack_fast_tilize_uninit<is_fp32_dest_acc_en>()));
-    MATH((llk_math_fast_tilize_uninit<is_fp32_dest_acc_en>(icb)));
-    PACK((llk_pack_fast_tilize_uninit<is_fp32_dest_acc_en>(ocb)));
+    UNPACK_WORK((llk_unpack_fast_tilize_uninit<is_fp32_dest_acc_en>()));
+    MATH_WORK((llk_math_fast_tilize_uninit<is_fp32_dest_acc_en>(icb)));
+    PACK_WORK((llk_pack_fast_tilize_uninit<is_fp32_dest_acc_en>(ocb)));
 }
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
@@ -346,7 +346,7 @@ ALWI void fast_tilize_block(
         // Always program the current unit dim at block entry.
         uint32_t prev_chunk = 0;
 
-        PACK((llk_pack_fast_tilize_row_begin(ocb, output_tile_index)));
+        PACK_WORK((llk_pack_fast_tilize_row_begin(ocb, output_tile_index)));
 
         while (tiles_done < block) {
             // BH fast-tilize MOP supports unit_dim 2, 3, 4 (not 1).
@@ -355,25 +355,25 @@ ALWI void fast_tilize_block(
             uint32_t remaining = block - tiles_done;
             uint32_t chunk = (remaining > 5) ? 4 : (remaining == 5) ? 2 : remaining;
 
-            MATH((llk_math_wait_for_dest_available()));
-            PACK((llk_packer_wait_for_math_done()));
+            MATH_SYNC((llk_math_wait_for_dest_available()));
+            PACK_SYNC((llk_packer_wait_for_math_done()));
 
             if (chunk != prev_chunk) {
-                UNPACK((llk_unpack_fast_tilize_reinit_xdim(chunk)));
-                PACK((llk_pack_fast_tilize_reinit_unit_dim(ocb, chunk)));
+                UNPACK_WORK((llk_unpack_fast_tilize_reinit_xdim(chunk)));
+                PACK_WORK((llk_pack_fast_tilize_reinit_unit_dim(ocb, chunk)));
                 prev_chunk = chunk;
             }
-            UNPACK((llk_unpack_fast_tilize_block(icb, input_tile_index, chunk, tiles_done)));
-            MATH((llk_math_fast_tilize_block_<is_fp32_dest_acc_en>(0, icb, 4)));
-            PACK((llk_pack_fast_tilize_row_chunk(0, ocb, chunk)));
+            UNPACK_WORK((llk_unpack_fast_tilize_block(icb, input_tile_index, chunk, tiles_done)));
+            MATH_WORK((llk_math_fast_tilize_block_<is_fp32_dest_acc_en>(0, icb, 4)));
+            PACK_WORK((llk_pack_fast_tilize_row_chunk(0, ocb, chunk)));
 
-            MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-            PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+            MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+            PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
 
             tiles_done += chunk;
         }
 
-        PACK((llk_pack_fast_tilize_row_end()));
+        PACK_WORK((llk_pack_fast_tilize_row_end()));
     }
 #else
     uint32_t full_dim = block;
@@ -392,23 +392,23 @@ ALWI void fast_tilize_block(
         UNPACK(uint32_t read_tile_index = input_tile_index + packed_tiles);
         PACK(uint32_t write_tile_index = output_tile_index + packed_tiles);
 
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
         if (remaining_tiles > 2 * dest_size) {
             // Three or more dests
-            UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
-            MATH((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
-            PACK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
+            UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
+            MATH_WORK((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
+            PACK_WORK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
             packed_tiles += dest_size;
             remaining_tiles -= dest_size;
         } else if (remaining_tiles > dest_size) {
             // Two dests
             uint32_t even_remainder = remaining_tiles / 2 + ((remaining_tiles / 2) % 2);
             num_units = even_remainder / unit_dim;
-            UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
-            MATH((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
-            PACK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
+            UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
+            MATH_WORK((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
+            PACK_WORK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
             packed_tiles += even_remainder;
             remaining_tiles -= even_remainder;
         } else {
@@ -416,32 +416,32 @@ ALWI void fast_tilize_block(
             if (remaining_tiles % 2 == 0 || unit_dim == 1) {
                 // Single sequence
                 num_units = remaining_tiles / unit_dim;
-                UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
-                MATH((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
-                PACK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
+                UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
+                MATH_WORK((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
+                PACK_WORK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
             } else if (remaining_tiles == 3) {
                 // only odd pack
-                UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index, 3, 1, full_dim)));
-                MATH((llk_math_fast_tilize_block_(0, icb, 3, 1)));
-                PACK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, 3, 1)));
+                UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index, 3, 1, full_dim)));
+                MATH_WORK((llk_math_fast_tilize_block_(0, icb, 3, 1)));
+                PACK_WORK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, 3, 1)));
             } else {
                 // even packs plus odd pack
                 num_units = (remaining_tiles - 3) / unit_dim;
-                UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
-                MATH((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
-                PACK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
+                UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index, unit_dim, num_units, full_dim)));
+                MATH_WORK((llk_math_fast_tilize_block_(0, icb, unit_dim, num_units)));
+                PACK_WORK((llk_pack_fast_tilize_block(0, ocb, write_tile_index, unit_dim, num_units)));
 
-                UNPACK((llk_unpack_fast_tilize_block(icb, read_tile_index + remaining_tiles - 3, 3, 1, full_dim)));
-                MATH((llk_math_fast_tilize_block_(remaining_tiles - 3, icb, 3, 1)));
-                PACK((llk_pack_fast_tilize_block(
+                UNPACK_WORK((llk_unpack_fast_tilize_block(icb, read_tile_index + remaining_tiles - 3, 3, 1, full_dim)));
+                MATH_WORK((llk_math_fast_tilize_block_(remaining_tiles - 3, icb, 3, 1)));
+                PACK_WORK((llk_pack_fast_tilize_block(
                     remaining_tiles - 3, ocb, write_tile_index + remaining_tiles - 3, 3, 1)));
             }
             packed_tiles += remaining_tiles;
             remaining_tiles = 0;
         }
 
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 #endif
 }
@@ -510,5 +510,5 @@ ALWI void fast_tilize_block(
  * operation's init reprograms them.
  */
 // clang-format on
-ALWI void unpack_tilizeA_B_uninit(uint32_t icb) { UNPACK((llk_unpack_tilizeA_B_uninit(icb))); }
+ALWI void unpack_tilizeA_B_uninit(uint32_t icb) { UNPACK_WORK((llk_unpack_tilizeA_B_uninit(icb))); }
 }  // namespace ckernel

@@ -31,12 +31,12 @@
 // (VectorMode::R, 2 iterations, as the DeepSeek DRAM-streaming matmul does for tile heights <= 4).
 constexpr uint32_t kRowIters = 2;
 ALWI void clamp_rows(uint32_t idst, uint32_t lo, uint32_t hi) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_clamp, (APPROX, kRowIters), idst, VectorMode::R, lo, hi));
 }
 template <int OP>
 ALWI void scalar_rows(uint32_t idst, uint32_t s) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -46,7 +46,7 @@ ALWI void scalar_rows(uint32_t idst, uint32_t s) {
         s));
 }
 ALWI void silu_rows(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, kRowIters), idst, VectorMode::R));
 }
 #ifdef W_FP32_FOLD
@@ -70,12 +70,12 @@ inline void calculate_split_fold() {
 }  // namespace ckernel::sfpu
 #endif
 ALWI void fold_rows(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_split_fold, (2), idst, VectorMode::R));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_split_fold, (2), idst, VectorMode::R));
 }
 #endif
 
 ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_mul,

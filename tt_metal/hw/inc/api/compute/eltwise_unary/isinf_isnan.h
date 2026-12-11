@@ -26,7 +26,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void isinf_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_isinf_isnan_,
@@ -38,7 +38,7 @@ ALWI void isinf_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isinf_tile_init() { MATH(SFPU_UNARY_INIT(isinf)); }
+ALWI void isinf_tile_init() { MATH_WORK(SFPU_UNARY_INIT(isinf)); }
 
 // clang-format off
 /**
@@ -55,7 +55,7 @@ ALWI void isinf_tile_init() { MATH(SFPU_UNARY_INIT(isinf)); }
  */
 // clang-format on
 ALWI void isposinf_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_isinf_isnan_,
@@ -67,7 +67,7 @@ ALWI void isposinf_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isposinf_tile_init() { MATH(SFPU_UNARY_INIT(isposinf)); }
+ALWI void isposinf_tile_init() { MATH_WORK(SFPU_UNARY_INIT(isposinf)); }
 
 // clang-format off
 /**
@@ -84,7 +84,7 @@ ALWI void isposinf_tile_init() { MATH(SFPU_UNARY_INIT(isposinf)); }
  */
 // clang-format on
 ALWI void isneginf_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_isinf_isnan_,
@@ -96,7 +96,7 @@ ALWI void isneginf_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isneginf_tile_init() { MATH(SFPU_UNARY_INIT(isneginf)); }
+ALWI void isneginf_tile_init() { MATH_WORK(SFPU_UNARY_INIT(isneginf)); }
 
 // clang-format off
 /**
@@ -113,7 +113,7 @@ ALWI void isneginf_tile_init() { MATH(SFPU_UNARY_INIT(isneginf)); }
  */
 // clang-format on
 ALWI void isnan_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_isinf_isnan_,
@@ -125,7 +125,7 @@ ALWI void isnan_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isnan_tile_init() { MATH(SFPU_UNARY_INIT(isnan)); }
+ALWI void isnan_tile_init() { MATH_WORK(SFPU_UNARY_INIT(isnan)); }
 
 // clang-format off
 /**
@@ -142,7 +142,7 @@ ALWI void isnan_tile_init() { MATH(SFPU_UNARY_INIT(isnan)); }
  */
 // clang-format on
 ALWI void isfinite_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_isinf_isnan_,
@@ -154,5 +154,5 @@ ALWI void isfinite_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isfinite_tile_init() { MATH(SFPU_UNARY_INIT(isfinite)); }
+ALWI void isfinite_tile_init() { MATH_WORK(SFPU_UNARY_INIT(isfinite)); }
 }  // namespace ckernel

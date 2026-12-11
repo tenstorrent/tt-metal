@@ -294,8 +294,8 @@ FORCE_INLINE void root_coeffs() {
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
 #if !(PF_SKIP & 2)
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, mhc_coeff_planes, (ITERS, HC_EPS_BITS), 0, VectorMode::RC_custom)));
 #endif
     tile_regs_commit();

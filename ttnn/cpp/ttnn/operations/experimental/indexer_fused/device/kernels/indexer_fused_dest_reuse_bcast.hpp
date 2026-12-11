@@ -21,16 +21,16 @@ namespace indexer_fused {
 // Configures unpack (SrcB = row icb broadcast) and math for dest_reuse_bcast_row_tile<op>.
 template <EltwiseBinaryType op>
 ALWI void dest_reuse_bcast_row_init(uint32_t icb) {
-    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, icb)));
-    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, icb)));
+    MATH_WORK((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
         icb, icb, 0)));
 }
 
 // DEST[idst] = DEST[idst] op row-broadcast(icb[itile]). ELWMUL at the kernel's fidelity, ELWADD at LoFi.
 template <EltwiseBinaryType op>
 ALWI void dest_reuse_bcast_row_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
-    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb, itile)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb, itile)));
+    MATH_WORK((llk_math_eltwise_binary<
           op,
           BroadcastType::ROW,
           DST_ACCUM_MODE,

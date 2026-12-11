@@ -32,8 +32,8 @@ ALWI void custom_mm_reuse_dest_srcb_block_init_short(
     static_assert(
         S.face_r_dim == 16 && S.face_c_dim == 16 && S.num_faces_r_dim == 2 && S.num_faces_c_dim == 2,
         "custom_mm_reuse_dest_srcb: weight tile shape must be [32, 32]");
-    UNPACK((_llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init_(nt_dim, S.face_r_dim, S.total_num_faces())));
-    MATH((llk_math_custom_mm_reuse_dest_srcb_init<load_replay>()));
+    UNPACK_WORK((_llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init_(nt_dim, S.face_r_dim, S.total_num_faces())));
+    MATH_WORK((llk_math_custom_mm_reuse_dest_srcb_init<load_replay>()));
 }
 
 template <uint32_t in0_tile_r_dim, DataFormat F, TensorShape S>
@@ -48,10 +48,10 @@ ALWI void custom_mm_reuse_dest_srcb_block(
     const std::uint32_t src_tile_stride = CUSTOM_MM_DEST_TILE_ROWS) {
     SAN_HOOK(unsupported());
     constexpr std::uint32_t in1_tile_size = experimental::tile_stride_words(F, S);
-    UNPACK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
-    UNPACK((_llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
+    UNPACK_WORK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
+    UNPACK_WORK((_llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
         in1.l1_address, in1_tile_index, in1_tile_size, kt_dim, nt_dim, in1_k_stride)));
-    MATH((llk_math_custom_mm_reuse_dest_srcb<in0_tile_r_dim>(isrc, idst, kt_dim, nt_dim, src_tile_stride)));
+    MATH_WORK((llk_math_custom_mm_reuse_dest_srcb<in0_tile_r_dim>(isrc, idst, kt_dim, nt_dim, src_tile_stride)));
 }
 
 }  // namespace ckernel

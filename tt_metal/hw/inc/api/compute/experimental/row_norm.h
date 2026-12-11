@@ -37,7 +37,7 @@ ALWI void check_row_norm_dest_range(const std::uint32_t first_tile) {
 #endif  // TRISC_MATH
 
 /** @brief Initialize SFPU address modes and rsqrt constants for `row_*` norm ops. */
-ALWI void row_norm_init() { MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::_row_norm_init_, (APPROX))); }
+ALWI void row_norm_init() { MATH_WORK(SFPU_UNARY_INIT_FN(rsqrt, sfpu::_row_norm_init_, (APPROX))); }
 
 /**
  * @brief In-place per-row RMSNorm across `[first_tile, first_tile + num_tiles)`.
@@ -61,7 +61,7 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void row_rmsnorm(std::uint32_t first_tile, std::uint32_t inv_width_bits, std::uint32_t epsilon_bits) {
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, num_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_rmsnorm_,
@@ -95,7 +95,7 @@ template <
 ALWI void row_reduce_scale_add_rsqrt(
     std::uint32_t first_tile, std::uint32_t inv_width_bits, std::uint32_t epsilon_bits) {
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, num_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_reduce_scale_add_rsqrt_,
@@ -123,7 +123,7 @@ template <
 ALWI void row_layernorm(std::uint32_t first_tile, std::uint32_t inv_width_bits, std::uint32_t epsilon_bits) {
     constexpr std::uint32_t needed_tiles = num_tiles + ((num_rows <= 2 && tile_h > num_rows) ? 1u : 0u);
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, needed_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_layernorm_,
@@ -151,7 +151,7 @@ template <
 ALWI void row_reduce_mean(std::uint32_t first_tile, std::uint32_t inv_width_bits) {
     constexpr std::uint32_t needed_tiles = (stats_tile >= num_tiles) ? (stats_tile + 1u) : num_tiles;
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, needed_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_reduce_mean_,
@@ -182,7 +182,7 @@ template <
 ALWI void row_sum_centered_squares(std::uint32_t first_tile) {
     constexpr std::uint32_t needed_tiles = (stats_tile >= num_tiles) ? (stats_tile + 1u) : num_tiles;
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, needed_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_sum_centered_squares_,
@@ -204,7 +204,7 @@ template <
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void row_finalize_inv_std(std::uint32_t first_tile, std::uint32_t inv_width_bits, std::uint32_t epsilon_bits) {
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, stats_tile + 1u>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_finalize_inv_std_,
@@ -232,7 +232,7 @@ template <
 ALWI void row_center_scale(std::uint32_t first_tile) {
     constexpr std::uint32_t needed_tiles = (stats_tile >= num_tiles) ? (stats_tile + 1u) : num_tiles;
     MATH((detail::check_row_norm_dest_range<is_fp32_dest_acc_en, needed_tiles>(first_tile)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         _calculate_row_center_scale_,

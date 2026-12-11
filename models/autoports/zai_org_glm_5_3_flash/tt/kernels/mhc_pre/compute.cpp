@@ -125,8 +125,8 @@ FORCE_INLINE void k_phase1() {
 #if defined(MHC_MS1)
     // the combined round-1 tile: S's rows 0..15 -> rows 16..31 of M's tile (faces 0 / 1 of dst 2 -> faces 2 / 3 of
     // dst 0), one page per partial
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_ms1_merge, (2), 0, VectorMode::RC_custom)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_ms1_merge, (2), 0, VectorMode::RC_custom)));
 #endif
     tile_regs_commit();
     tile_regs_wait();
@@ -322,8 +322,8 @@ FORCE_INLINE void root_round1() {
     cb_red.reserve_back(1);
     tile_regs_acquire();
     sum_tiles(CB_GATHER, 0, 1, N_GROUPS, 0, 2);
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_ms1_split, (1), 0, VectorMode::RC_custom)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_ms1_split, (1), 0, VectorMode::RC_custom)));
 #else
     cb_g.wait_front(2 * N_GROUPS);
     cb_sb.wait_front(2);
@@ -374,8 +374,8 @@ FORCE_INLINE void root_coeffs() {
     cb_coef.reserve_back(1);
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_pre_planes, (HC_EPS_BITS), 0, VectorMode::RC_custom)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_pre_planes, (HC_EPS_BITS), 0, VectorMode::RC_custom)));
     tile_regs_commit();
     tile_regs_wait();
     pack_to(0, CB_COEF);
@@ -389,11 +389,11 @@ FORCE_INLINE void root_coeffs() {
     cb_coef.reserve_back(1);
     tile_regs_acquire();
     load(CB_PLANE, 0, 0);
-    MATH((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
 #if defined(MHC_PLANE_PROBE)
-    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_plane_probe, 0, VectorMode::RC_custom)));
+    MATH_WORK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_plane_probe, 0, VectorMode::RC_custom)));
 #else
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, mhc_coeff_planes, (ITERS, HC_EPS_BITS), 0, VectorMode::RC_custom)));
 #endif
     tile_regs_commit();

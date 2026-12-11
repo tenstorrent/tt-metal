@@ -46,15 +46,15 @@ ALWI void tilize_init(
     LLKOperand<InFormat, InShape> /*in*/, std::uint32_t block, LLKOperand<OutFormat, OutShape> /*out*/) {
     static_assert(is_legal_tile_shape(InShape), "tilize_init: illegal input tile shape.");
     static_assert(is_legal_tile_shape(OutShape), "tilize_init: illegal output tile shape.");
-    UNPACK((llk_unpack_tilize_init<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>(block)));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    UNPACK_WORK((llk_unpack_tilize_init<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>(block)));
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<InFormat, InShape>::descriptor,
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
           false /*is_int_en*/,
           PackMode::Tilize>()));
-    PACK((llk_pack_init<
+    PACK_WORK((llk_pack_init<
           LLKOperand<OutFormat, OutShape>::descriptor,
           LLKOperand<InFormat, InShape>::descriptor,
           is_fp32_dest_acc_en,
@@ -96,15 +96,15 @@ ALWI void tilize_block(
     static_assert(is_legal_tile_shape(OutShape), "tilize_block: illegal output tile shape.");
     // Unpack the whole block into srcA first (mirrors llk_unpack_tilize_block), then drain via math+pack.
     for (std::uint32_t t = 0; t < block; t++) {
-        UNPACK((llk_unpack_tilize<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>(
+        UNPACK_WORK((llk_unpack_tilize<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>(
             in.l1_address, input_tile_index + t)));
     }
 
     for (std::uint32_t t = 0; t < block; t++) {
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
 
-        MATH((llk_math_eltwise_unary_datacopy<
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               LLKOperand<InFormat, InShape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
@@ -112,14 +112,14 @@ ALWI void tilize_block(
               UnpackToDestEn>(0 /*dst index*/)));
         // Per-tile output slot: out.l1_address + (output_tile_index + t) * one-tile L1 size (via the shared
         // tile_address helper; the stride folds to a compile-time constant).
-        PACK((llk_pack<
+        PACK_WORK((llk_pack<
               LLKOperand<OutFormat, OutShape>::descriptor,
               is_fp32_dest_acc_en,
               true /*out_of_order*/,
               PackMode::Default>(0 /*tile index*/, detail::tile_address(out, output_tile_index + t))));
 
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 
@@ -138,8 +138,8 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void tilize_uninit(LLKOperand<InFormat, InShape> /*in*/, LLKOperand<OutFormat, OutShape> /*out*/) {
-    UNPACK((llk_unpack_tilize_uninit<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>()));
-    PACK((llk_pack_init<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en, PackMode::Default>()));
+    UNPACK_WORK((llk_unpack_tilize_uninit<LLKOperand<InFormat, InShape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_WORK((llk_pack_init<LLKOperand<OutFormat, OutShape>::descriptor, is_fp32_dest_acc_en, PackMode::Default>()));
 }
 
 }  // namespace experimental

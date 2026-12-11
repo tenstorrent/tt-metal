@@ -26,7 +26,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void cumprod_tile(uint32_t idst, bool first = true) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_cumprod,
@@ -39,6 +39,6 @@ ALWI void cumprod_tile(uint32_t idst, bool first = true) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void cumprod_tile_init() { MATH(SFPU_UNARY_INIT_FN(cumprod, sfpu::cumprod_init, (false /* APPROXIMATE */))); }
+ALWI void cumprod_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(cumprod, sfpu::cumprod_init, (false /* APPROXIMATE */))); }
 
 }  // namespace ckernel

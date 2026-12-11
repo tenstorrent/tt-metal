@@ -106,7 +106,7 @@ FORCE_INLINE void matmul_phase(
     const uint32_t EFF_OUT = m_subblocks * N_PER_ROW * out_subblock_h;
     pack_reconfig_data_format(partials_cb_id);
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));  // block 0 must overwrite, not accumulate
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // block 0 must overwrite, not accumulate
 #endif
 
     CircularBuffer in0_cb(in0_cb_id);
@@ -181,7 +181,7 @@ FORCE_INLINE void matmul_phase(
 
 #ifdef PACKER_L1_ACC
         if (block == 0) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
         }
 #endif
         drain_packer_before_reaccumulate();
@@ -193,7 +193,7 @@ FORCE_INLINE void matmul_phase(
 
     // After the K-loop: move the accumulated partials through dst into final_cb.
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));  // future packs (to final_cb) must overwrite
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));  // future packs (to final_cb) must overwrite
 #endif
     pack_reconfig_data_format(final_cb_id);
     // matmul puts in1 -> SrcA, in0 -> SrcB. Reconfigure SrcA from in1 to partials so copy_tile
@@ -289,7 +289,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     constexpr uint32_t EFF_OUT_MAX = out_block_num_tiles;
     pack_reconfig_data_format(partials_gu_cb_id);
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
     CircularBuffer x_cb(x_cb_id);
@@ -311,7 +311,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
             // over the runtime rows, and restores init on exit. Then restore SrcA to the gate weight
             // format and the partials packer + L1_ACC state for this block.
 #ifdef PACKER_L1_ACC
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
             const uint32_t n_strips = x_block_tiles / in0_block_w;
             compute_kernel_lib::tilize<
@@ -338,7 +338,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
             matmul_block_init(x_cb_id, gate_cb_id, 0, out_subblock_w, out_subblock_h, in0_block_w);
             pack_reconfig_data_format(x_cb_id, partials_gu_cb_id);
 #ifdef PACKER_L1_ACC
-            PACK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(block == 0 ? 0 : 1)));
 #endif
         }
         x_cb.wait_front(X_BLOCK_TILES_MAX);
@@ -416,7 +416,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
 
 #ifdef PACKER_L1_ACC
         if (block == 0) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
         }
 #endif
         drain_packer_before_reaccumulate();
@@ -429,7 +429,7 @@ FORCE_INLINE void matmul_phase_fused_gu(
     partials_up_cb.push_back(EFF_OUT_MAX);
 
 #ifdef PACKER_L1_ACC
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
     // Gate partials -> gate_intermed with gelu_tanh applied on the MATH-thread SFPU on dst (NOT

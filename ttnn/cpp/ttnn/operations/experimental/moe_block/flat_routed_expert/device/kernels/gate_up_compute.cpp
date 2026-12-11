@@ -167,7 +167,7 @@ FORCE_INLINE void activate(uint32_t tiles) {
         for (uint32_t tile = 0; tile < tiles; ++tile) {
             const uint32_t unit = tile % row_width + first_unit_offset;  // this core's units, counted from an h tile
             const uint32_t h_dest = tile - tile % row_width + h_tile_dest(unit / 2);
-            PACK((SFPU_BINARY_CALL(
+            PACK_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_glu_faces,
@@ -263,7 +263,7 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
         for (uint32_t tile = 0; tile < width; ++tile) {
             const uint32_t unit = u0 + tile + first_unit_offset;
-            PACK((SFPU_BINARY_CALL(
+            PACK_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_glu_faces,
@@ -350,7 +350,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
     matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
-        PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+        PACK_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {
         expert_activation::init<activation>();
     }

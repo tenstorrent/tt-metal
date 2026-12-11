@@ -72,17 +72,17 @@ void kernel_main() {
     // fill / LLK broadcast per term); tile 1 = x_0 * C_0, then tile 0 = y * post + tile 1, then tile 0 += x_i * C_i
     load(CB_X, 0, 1);
     load(CB_COEF, 1, 2);
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_bcast_mad, (1, 1, 2, 0, false), 0, VectorMode::RC_custom)));
     load(CB_COEF, 0, 2);
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_bcast_mad, (0, 0, 2, 1, true), 0, VectorMode::RC_custom)));
     for (uint32_t i = 1; i < N_STREAMS; ++i) {
         load(CB_X, i, 1);
         load(CB_COEF, 1 + i, 2);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((SFPU_UNARY_INIT(unused)));
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_bcast_mad, (0, 1, 2, 0, true), 0, VectorMode::RC_custom)));
     }
 #elif defined(MPOST_P_FMA)
@@ -95,14 +95,14 @@ void kernel_main() {
     sfpu_mul_bcast_col(1, 3);
     load(CB_COEF, 0, 3);
     bcast_row_coef(2, 3);
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_mad, (0, 0, 2, 1), 0, VectorMode::RC_custom)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_mad, (0, 0, 2, 1), 0, VectorMode::RC_custom)));
     for (uint32_t i = 1; i < N_STREAMS; ++i) {
         load(CB_X, i, 1);
         load(CB_COEF, 1 + i, 3);
         bcast_row_coef(2, 3);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_mad, (0, 1, 2, 0), 0, VectorMode::RC_custom)));
+        MATH_WORK((SFPU_UNARY_INIT(unused)));
+        MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_p_mad, (0, 1, 2, 0), 0, VectorMode::RC_custom)));
     }
 #else
     load(CB_COEF, 0, 3);

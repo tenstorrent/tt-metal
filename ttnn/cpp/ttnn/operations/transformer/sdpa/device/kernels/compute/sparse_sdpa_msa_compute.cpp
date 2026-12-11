@@ -23,9 +23,9 @@ namespace ctrl = sparse_sdpa_msa::ctrl;
 
 // Make in-place packer writes to a held CB visible to the next unpacker read.
 ALWI void pack_to_unpack_sync() {
-    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
@@ -279,7 +279,7 @@ void kernel_main() {
                         max_prev.get_cb_id(), max_cur.get_cb_id(), cb_corr, /*q_subblock=*/qg, qsb);
                     corr_cb.push_back(qsb);
                     // Restore default packer geometry before the fused flash correction.
-                    PACK((
+                    PACK_WORK((
                         llk_pack_init<ckernel::PackMode::Default, false, false, false>(out_cur.get_cb_id(), dst_size)));
                     pack_reconfig_l1_acc(1);
                     // out_prev and corr are consumed per group; sum_prev is indexed by group.

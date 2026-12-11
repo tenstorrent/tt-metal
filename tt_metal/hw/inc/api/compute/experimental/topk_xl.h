@@ -58,8 +58,8 @@ namespace ckernel {
  */
 template <std::uint32_t K>
 ALWI void topk_xl_local_sort(std::uint32_t idst, bool ascending) {
-    UNPACK((llk_unpack_set_srcb_dummy_valid()));
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_local_sort<K>(idst, ascending)));
+    UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_local_sort<K>(idst, ascending)));
 }
 
 /**
@@ -83,10 +83,10 @@ template <std::uint32_t K, bool early_exit_K64 = false>
 ALWI void topk_xl_local_sort_generic(std::uint32_t idst, bool ascending) {
 #ifndef TOPK_XL_BLAZE_COMPAT
     if constexpr (!early_exit_K64) {
-        UNPACK((llk_unpack_set_srcb_dummy_valid()));
+        UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
     }
 #endif
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<K, early_exit_K64>(idst, ascending)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic<K, early_exit_K64>(idst, ascending)));
 }
 
 /**
@@ -115,7 +115,7 @@ ALWI void topk_xl_local_sort_generic(std::uint32_t idst, bool ascending) {
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_merge(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_merge<K, fused>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_merge<K, fused>(idst)));
 }
 
 /**
@@ -144,8 +144,8 @@ ALWI void topk_xl_merge(std::uint32_t idst) {
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_rebuild(std::uint32_t idst, bool ascending) {
-    UNPACK((llk_unpack_set_srcb_dummy_valid()));
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, fused>(idst, ascending)));
+    UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_rebuild<K, fused>(idst, ascending)));
 }
 
 // clang-format off
@@ -167,7 +167,7 @@ ALWI void topk_xl_rebuild(std::uint32_t idst, bool ascending) {
 // clang-format on
 template <std::uint32_t K>
 ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns<K>(idst, ascending)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns<K>(idst, ascending)));
 }
 
 /**
@@ -190,7 +190,7 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
 }
 
 /**
@@ -202,16 +202,16 @@ ALWI void topk_xl_copy_tile_init(std::uint32_t cbid, std::uint32_t call_line = _
     // the TopK XL copy LLKs. This TTNN op enters through the standard compute
     // API, so it must also configure SRCA unpack/math state for the input CB.
     state_configure<Operand::SRCA>(cbid, call_line);
-    UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
-    MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
-    UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
-    MATH((llk_math_topk_xl_copy_init(cbid)));
+    UNPACK_WORK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
+    MATH_WORK((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
+    UNPACK_WORK((llk_unpack_topk_xl_copy_init(cbid)));
+    MATH_WORK((llk_math_topk_xl_copy_init(cbid)));
 }
 
 /** Initialize only the TopK copy MOP; the caller has already configured CB formats. */
 ALWI void topk_xl_copy_tile_init_short(std::uint32_t cbid) {
-    UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
-    MATH((llk_math_topk_xl_copy_init(cbid)));
+    UNPACK_WORK((llk_unpack_topk_xl_copy_init(cbid)));
+    MATH_WORK((llk_math_topk_xl_copy_init(cbid)));
 }
 
 /**
@@ -248,16 +248,16 @@ ALWI void topk_xl_copy_tile(
     std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
     if constexpr (K <= elements_per_tile) {
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
     } else {
         const std::uint32_t n1 = num_elements < elements_per_tile ? num_elements : elements_per_tile;
         const std::uint32_t n2 = num_elements > elements_per_tile ? (num_elements - elements_per_tile) : 0;
 
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, n1)));
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, n1)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
 }
@@ -270,15 +270,15 @@ ALWI void topk_xl_copy_tile(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init_unpack(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::SRCA>(cbid, call_line);
-    UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
-    UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
+    UNPACK_WORK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
+    UNPACK_WORK((llk_unpack_topk_xl_copy_init(cbid)));
 }
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init_math(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::SRCA>(cbid, call_line);
-    MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
-    MATH((llk_math_topk_xl_copy_init(cbid)));
+    MATH_WORK((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
+    MATH_WORK((llk_math_topk_xl_copy_init(cbid)));
 }
 
 template <std::uint32_t K>
@@ -286,12 +286,12 @@ ALWI void topk_xl_copy_tile_unpack(
     std::uint32_t in_cb_id, std::uint32_t in_tile_index_base, std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
     if constexpr (K <= elements_per_tile) {
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
     } else {
         const std::uint32_t n1 = num_elements < elements_per_tile ? num_elements : elements_per_tile;
         const std::uint32_t n2 = num_elements > elements_per_tile ? (num_elements - elements_per_tile) : 0;
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
-        UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
+        UNPACK_WORK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
     }
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
 }
@@ -301,21 +301,21 @@ ALWI void topk_xl_copy_tile_math(
     std::uint32_t in_cb_id, std::uint32_t dst_start_tile_index, std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
     if constexpr (K <= elements_per_tile) {
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
     } else {
         const std::uint32_t n1 = num_elements < elements_per_tile ? num_elements : elements_per_tile;
         const std::uint32_t n2 = num_elements > elements_per_tile ? (num_elements - elements_per_tile) : 0;
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, n1)));
-        MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, n1)));
+        MATH_WORK((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
 }
 
-ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
+ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK_WORK((llk_unpack_set_srcb_dummy_valid())); }
 
 /**
  * Initializes the state for adding LSB indices to the topk_xl_copy_tile output.
  */
-ALWI void topk_xl_add_lsb_indices_init() { MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init())); }
+ALWI void topk_xl_add_lsb_indices_init() { MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init())); }
 
 /**
  * Adds LSB indices to the topk_xl_copy_tile output.
@@ -332,7 +332,7 @@ ALWI void topk_xl_add_lsb_indices_init() { MATH((llk_math_eltwise_unary_sfpu_top
  */
 template <std::uint32_t K, std::uint32_t core_id, bool row_major = false>
 ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, core_id, row_major>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, core_id, row_major>(idst)));
 }
 
 // clang-format off
@@ -344,7 +344,7 @@ ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
  * Return value: None
  */
 // clang-format on
-ALWI void topk_xl_pack_supplied_indices_init() { MATH((llk_math_topk_xl_pack_supplied_indices_init())); }
+ALWI void topk_xl_pack_supplied_indices_init() { MATH_WORK((llk_math_topk_xl_pack_supplied_indices_init())); }
 
 // clang-format off
 /**
@@ -382,7 +382,7 @@ template <std::uint32_t K, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DstSync Ds
 ALWI void topk_xl_pack_supplied_indices(
     std::uint32_t scores, std::uint32_t indices, std::uint32_t output, std::uint32_t score_half = 0) {
     static_assert(is_fp32_dest_acc_en, "supplied-index packing requires FP32 DEST accumulation");
-    MATH((llk_math_topk_xl_pack_supplied_indices<K, is_fp32_dest_acc_en, Dst>(scores, indices, output, score_half)));
+    MATH_WORK((llk_math_topk_xl_pack_supplied_indices<K, is_fp32_dest_acc_en, Dst>(scores, indices, output, score_half)));
 }
 
 /**
@@ -396,7 +396,7 @@ ALWI void topk_xl_pack_supplied_indices(
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
 }
 
 /**
@@ -419,7 +419,7 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * sequence does not arise there.)
  */
 ALWI void topk_xl_reinit_unfused_rebuild_after_copy() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy()));
 }
 
 /**
@@ -429,7 +429,7 @@ ALWI void topk_xl_reinit_unfused_rebuild_after_copy() {
  */
 template <std::uint32_t K>
 ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt<K>(idst, chunk_id)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt<K>(idst, chunk_id)));
 }
 
 /**
@@ -445,7 +445,7 @@ ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id)
  * init before removing values. The default path relies on pack hw_configure having set ADDR_MOD_7 to zero
  * advance.
  */
-ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init())); }
+ALWI void topk_xl_remove_msb_values_init() { PACK_WORK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init())); }
 
 /**
  * Removes MSB values from the topk_xl data, leaving only the indices.
@@ -470,7 +470,7 @@ ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_t
  */
 template <std::uint32_t K>
 ALWI void topk_xl_remove_msb_values(std::uint32_t idst) {
-    PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K, DST_SYNC_MODE>(idst)));
+    PACK_WORK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K, DST_SYNC_MODE>(idst)));
 }
 
 /**
@@ -489,7 +489,7 @@ ALWI void topk_xl_remove_msb_values(std::uint32_t idst) {
  * 31                                               | True     |
  */
 ALWI void topk_xl_separate_indices_init(std::uint32_t group_id_bit_shift) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(group_id_bit_shift)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_init(group_id_bit_shift)));
 }
 
 // TOPK_LARGE_INDICES ADDITION: row-major UINT32 index split compute API.
@@ -502,24 +502,24 @@ ALWI void topk_xl_separate_indices_init(std::uint32_t group_id_bit_shift) {
  * must be aligned to K.
  */
 ALWI void topk_xl_separate_indices_row_major_init(std::uint32_t chunk_base) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(chunk_base)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init(chunk_base)));
 }
 
 template <std::uint32_t chunk_base_upper16>
 ALWI void topk_xl_separate_indices_row_major_init_upper(std::uint32_t chunk_base_low16) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_upper<chunk_base_upper16>(
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_upper<chunk_base_upper16>(
         chunk_base_low16)));
 }
 
 template <std::uint32_t chunk_base_upper16, std::uint32_t chunk_base_lower16>
 ALWI void topk_xl_separate_indices_row_major_init_static() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_static<
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_init_static<
           chunk_base_upper16,
           chunk_base_lower16>()));
 }
 
 ALWI void topk_xl_separate_indices_row_major_reinit() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_reinit()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_reinit()));
 }
 
 /**
@@ -542,7 +542,7 @@ ALWI void topk_xl_separate_indices_row_major_reinit() {
  */
 template <std::uint32_t K, std::uint32_t group_id>
 ALWI void topk_xl_separate_indices(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, group_id>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices<K, group_id>(idst)));
 }
 
 /**
@@ -553,13 +553,13 @@ ALWI void topk_xl_separate_indices(std::uint32_t idst) {
  */
 template <std::uint32_t K>
 ALWI void topk_xl_separate_indices_row_major(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major<K>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major<K>(idst)));
 }
 
 // Loads the chunk-field mask constants for the global splits below; call
 // once before topk_xl_separate_indices_row_major_global / _global_base.
 ALWI void topk_xl_separate_indices_row_major_global_init() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_init()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_init()));
 }
 
 /**
@@ -572,7 +572,7 @@ ALWI void topk_xl_separate_indices_row_major_global_init() {
  */
 template <std::uint32_t K>
 ALWI void topk_xl_separate_indices_row_major_global(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global<K>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global<K>(idst)));
 }
 
 // Segmented fusion: split one fused segment survivor in place, adding
@@ -580,27 +580,27 @@ ALWI void topk_xl_separate_indices_row_major_global(std::uint32_t idst) {
 // index. Same init as the plain global split.
 template <std::uint32_t K>
 ALWI void topk_xl_separate_indices_row_major_global_base(std::uint32_t idst, std::uint32_t seg_base) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_base<K>(idst, seg_base)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_global_base<K>(idst, seg_base)));
 }
 
 template <std::uint32_t K>
 ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advance_chunk_base<K>()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advance_chunk_base<K>()));
 }
 
 // topk_large_indices survivor epilogue, dispatched to MATH, the conventional thread for SFPU work. A row split
 // across MATH and PACK runs the same routines on PACK instead, through the *_at_split entries below.
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init() {
-    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init()));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init()));
 }
 
 template <std::uint32_t K>
 ALWI void topk_large_indices_mark_neginf_indices(std::uint32_t idst) {
-    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
 }
 
 // Thread-agnostic prefetch eligibility query; callable from code compiled for all three threads.
@@ -610,7 +610,7 @@ ALWI bool topk_xl_split_can_prefetch(std::uint32_t num_chunks) {
 }
 
 // One thread's share of a split row. The body loops inside the scheduler, so off-thread these cost nothing.
-ALWI void topk_xl_split_sfpu_init_once() { MATH((llk_math_sfpu_init_once())); }
+ALWI void topk_xl_split_sfpu_init_once() { MATH_WORK((llk_math_sfpu_init_once())); }
 
 template <std::uint32_t K, typename CopyChunk>
 ALWI void topk_xl_split_math_row(
@@ -637,21 +637,21 @@ ALWI void topk_xl_split_indices(std::uint32_t seg_base) {
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init_at_split() {
-    PACK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init()));
+    PACK_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_init()));
 }
 
 template <std::uint32_t K>
 ALWI void topk_large_indices_mark_neginf_indices_at_split() {
-    PACK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_at_split<K>()));
+    PACK_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_at_split<K>()));
 }
 
 template <std::uint32_t K>
 ALWI void topk_large_indices_move_segment_result_at_split() {
-    PACK((llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result_at_split<K>()));
+    PACK_WORK((llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result_at_split<K>()));
 }
 
 // Accumulator handover between segments. Each is one thread's half, so a caller needs no thread guard.
-ALWI void topk_xl_split_release_accumulator() { MATH((topk_xl_split::release_accumulator())); }
+ALWI void topk_xl_split_release_accumulator() { MATH_SYNC((topk_xl_split::release_accumulator())); }
 
 template <typename MoveAcc>
 ALWI void topk_xl_split_hold_accumulator(MoveAcc&& move_acc) {
@@ -665,13 +665,13 @@ ALWI void topk_xl_split_hold_accumulator(MoveAcc&& move_acc) {
 // 1. Every begin needs an end on every exit path, or the next op on this core inherits max-15 semaphores.
 ALWI void topk_xl_split_begin() { MATH((topk_xl_split::start())); }
 
-ALWI void topk_xl_split_wait_start() { PACK((topk_xl_split::wait_start())); }
+ALWI void topk_xl_split_wait_start() { PACK_SYNC((topk_xl_split::wait_start())); }
 
 ALWI void topk_xl_split_end() { MATH((topk_xl_split::finish())); }
 
 template <bool fp32_dest_acc>
 ALWI void topk_xl_split_release_dest_bank0() {
-    PACK((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
+    PACK_SYNC((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
 }
 
 // END TOPK_LARGE_INDICES ADDITION: row-major UINT32 index split compute API.

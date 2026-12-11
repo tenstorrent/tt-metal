@@ -164,7 +164,7 @@ void kernel_main() {
     matmul_block_init(cb_s2c_in_id, cb_r2c_w0_w1_id, /*transpose=*/false, /*ct_dim=*/4, /*rt_dim=*/1, /*kt_dim=*/1);
 
     // Initialize SFPU for GPT-OSS SwiGLU activation
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+    PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu_init()));
 
     //-------------------------------------------------------------------------
     // Expert loop
@@ -268,8 +268,8 @@ void kernel_main() {
 
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<false>(0, 1, 0)));
-                PACK((llk_math_eltwise_binary_sfpu_swiglu<false>(2, 3, 2)));
+                PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false>(0, 1, 0)));
+                PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false>(2, 3, 2)));
 
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 
@@ -432,8 +432,8 @@ void kernel_main() {
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 
             // SwiGLU activation
-            PACK((llk_math_eltwise_binary_sfpu_swiglu<false>(0, 1, 0)));
-            PACK((llk_math_eltwise_binary_sfpu_swiglu<false>(2, 3, 2)));
+            PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false>(0, 1, 0)));
+            PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false>(2, 3, 2)));
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 
             pack_tile</*out_of_order_output=*/true>(0, cb_s2c_in2_id, /*output_tile_index=*/tile_id);

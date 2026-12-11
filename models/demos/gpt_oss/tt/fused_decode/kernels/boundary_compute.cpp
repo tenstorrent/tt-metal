@@ -34,7 +34,7 @@
 constexpr uint32_t kScalarIters = 1;
 template <int OP>
 ALWI void scalar_op(uint32_t idst, uint32_t s) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -44,7 +44,7 @@ ALWI void scalar_op(uint32_t idst, uint32_t s) {
         s));
 }
 ALWI void rsqrt_scalar(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_rsqrt,

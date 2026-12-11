@@ -65,8 +65,8 @@
 // clang-format on
 #if defined(ARCH_BLACKHOLE)
 ALWI void compute_kernel_hw_cleanup() {
-    UNPACK((_llk_unpack_hw_cleanup_canonical_<DST_ACCUM_MODE>()));
-    MATH((_llk_math_hw_cleanup_canonical_<DST_SYNC_MODE, DST_ACCUM_MODE>()));
-    PACK((_llk_pack_hw_cleanup_canonical_<DST_SYNC_MODE, DST_ACCUM_MODE>()));
+    UNPACK_WORK((_llk_unpack_hw_cleanup_canonical_<DST_ACCUM_MODE>()));
+    MATH_WORK((_llk_math_hw_cleanup_canonical_<DST_SYNC_MODE, DST_ACCUM_MODE>()));
+    PACK_WORK((_llk_pack_hw_cleanup_canonical_<DST_SYNC_MODE, DST_ACCUM_MODE>()));
 }
 #endif

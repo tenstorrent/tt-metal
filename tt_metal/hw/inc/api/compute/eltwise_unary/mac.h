@@ -37,7 +37,7 @@ namespace ckernel {
 template <DataFormat data_format>
 ALWI void mac_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst) {
 #ifdef ARCH_BLACKHOLE
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_mac,
@@ -48,7 +48,7 @@ ALWI void mac_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst
         odst,
         VectorMode::None)));
 #else
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_mac,
@@ -66,7 +66,7 @@ ALWI void mac_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst
  */
 template <DataFormat data_format>
 ALWI void mac_tile_init() {
-    MATH((SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX, DST_ACCUM_MODE, data_format))));
+    MATH_WORK((SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX, DST_ACCUM_MODE, data_format))));
 }
 
 }  // namespace ckernel

@@ -33,7 +33,7 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void logaddexp2_binary_tile(std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_logaddexp2,
@@ -50,7 +50,7 @@ ALWI void logaddexp2_binary_tile(std::uint32_t idst0, std::uint32_t idst1, std::
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void logaddexp2_binary_tile_init() {
     // No SfpuType::logaddexp2 exists; `unused` selects no per-op init state.
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::calculate_sfpu_logaddexp2_init, (is_fp32_dest_acc_en))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::calculate_sfpu_logaddexp2_init, (is_fp32_dest_acc_en))));
 }
 
 }  // namespace ckernel

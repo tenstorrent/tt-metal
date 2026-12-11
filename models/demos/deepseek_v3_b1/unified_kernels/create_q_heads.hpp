@@ -317,7 +317,7 @@ struct CreateQHeads {
             pack_reconfig_data_format<true>(args.out_cb);
             tilize_init(args.receiver_in_cb, args.nope_tiles, args.out_cb);
             // For safety
-            MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
+            MATH_SYNC((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
 
             // Phase 1: Tilize first NOPE block [8, 256] → 8 tiles
             cb_wait_front(args.receiver_in_cb, args.nope_tiles);

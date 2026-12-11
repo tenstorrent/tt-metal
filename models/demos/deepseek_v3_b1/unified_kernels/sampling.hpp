@@ -221,24 +221,24 @@ ALWI void sampling_reduce_init(uint32_t icb, uint32_t icb_scaler, uint32_t ocb, 
     state_configure(icb, icb_scaler, ocb, call_line);
 #endif
 #ifndef ARCH_QUASAR
-    UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, math_fidelity>(icb, icb_scaler)));
+    UNPACK_WORK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
+    MATH_WORK((llk_math_reduce_init<reduce_type, reduce_dim, DST_ACCUM_MODE, math_fidelity>(icb, icb_scaler)));
 #else
-    UNPACK((llk_unpack_AB_reduce_init<reduce_dim>(icb, icb_scaler)));
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, math_fidelity>(icb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_init<reduce_dim>(icb, icb_scaler)));
+    MATH_WORK((llk_math_reduce_init<reduce_type, reduce_dim, math_fidelity>(icb)));
 #endif
-    PACK((llk_pack_reduce_mask_config<reduce_dim, ckernel::PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_reduce_mask_config<reduce_dim, ckernel::PackMode::Default>(ocb)));
 }
 
 template <PoolType reduce_type, ReduceDim reduce_dim, MathFidelity math_fidelity>
 ALWI void sampling_reduce_tile(
     uint32_t icb, uint32_t icb_scaler, uint32_t itile, uint32_t itile_scaler, uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH((llk_math_reduce<reduce_type, reduce_dim, DST_ACCUM_MODE, math_fidelity>(icb, icb_scaler, idst)));
-    UNPACK((llk_unpack_AB_reduce<reduce_type, reduce_dim>(icb, icb_scaler, itile, itile_scaler)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, DST_ACCUM_MODE, math_fidelity>(icb, icb_scaler, idst)));
+    UNPACK_WORK((llk_unpack_AB_reduce<reduce_type, reduce_dim>(icb, icb_scaler, itile, itile_scaler)));
 #else
-    MATH((llk_math_reduce(idst)));
-    UNPACK((llk_unpack_AB_reduce(icb, icb_scaler, itile, itile_scaler)));
+    MATH_WORK((llk_math_reduce(idst)));
+    UNPACK_WORK((llk_unpack_AB_reduce(icb, icb_scaler, itile, itile_scaler)));
 #endif
 }
 
@@ -561,20 +561,20 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
     uint32_t num_faces = 4;
     PACK((void)num_faces);
     reconfig_data_format_srca(in_scores_cb);
-    UNPACK((llk_unpack_A_top32_rm_init(in_scores_cb)));
-    UNPACK((llk_unpack_A_top32_rm(in_scores_cb, 0, num_faces)));
-    MATH((llk_math_top32_rm_init(in_scores_cb)));
-    MATH((llk_math_top32_rm(in_scores_cb, value_offset_tiles, num_faces)));
+    UNPACK_WORK((llk_unpack_A_top32_rm_init(in_scores_cb)));
+    UNPACK_WORK((llk_unpack_A_top32_rm(in_scores_cb, 0, num_faces)));
+    MATH_WORK((llk_math_top32_rm_init(in_scores_cb)));
+    MATH_WORK((llk_math_top32_rm(in_scores_cb, value_offset_tiles, num_faces)));
 
     reconfig_data_format_srca(in_indices_cb);
-    UNPACK((llk_unpack_A_top32_rm_init(in_indices_cb)));
-    UNPACK((llk_unpack_A_top32_rm(in_indices_cb, 0, num_faces)));
-    MATH((llk_math_top32_rm_init(in_indices_cb)));
-    MATH((llk_math_top32_rm(in_indices_cb, index_offset_tiles, num_faces)));
+    UNPACK_WORK((llk_unpack_A_top32_rm_init(in_indices_cb)));
+    UNPACK_WORK((llk_unpack_A_top32_rm(in_indices_cb, 0, num_faces)));
+    MATH_WORK((llk_math_top32_rm_init(in_indices_cb)));
+    MATH_WORK((llk_math_top32_rm(in_indices_cb, index_offset_tiles, num_faces)));
 
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_top32_rm_init_)));
+    MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_top32_rm_init_)));
     if constexpr (presorted) {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -584,7 +584,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
             decreasing,
             false /*skip_second*/));
     } else {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_phases_steps_,
@@ -593,7 +593,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
             VectorMode::RC_custom,
             decreasing));
     }
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _bitonic_top32_merge_,
@@ -601,7 +601,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
         value_offset_tiles,
         VectorMode::RC_custom,
         false /*across_tiles*/));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _bitonic_top32_rebuild_,
@@ -620,19 +620,19 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
 
         PACK((void)num_faces);
         reconfig_data_format_srca(in_scores_cb);
-        UNPACK((llk_unpack_A_top32_rm_init(in_scores_cb)));
-        UNPACK((llk_unpack_A_top32_rm(in_scores_cb, i / 64, num_faces)));
-        MATH((llk_math_top32_rm_init(in_scores_cb)));
-        MATH((llk_math_top32_rm(in_scores_cb, value_offset_tiles + 1, num_faces)));
+        UNPACK_WORK((llk_unpack_A_top32_rm_init(in_scores_cb)));
+        UNPACK_WORK((llk_unpack_A_top32_rm(in_scores_cb, i / 64, num_faces)));
+        MATH_WORK((llk_math_top32_rm_init(in_scores_cb)));
+        MATH_WORK((llk_math_top32_rm(in_scores_cb, value_offset_tiles + 1, num_faces)));
 
         reconfig_data_format_srca(in_indices_cb);
-        UNPACK((llk_unpack_A_top32_rm_init(in_indices_cb)));
-        UNPACK((llk_unpack_A_top32_rm(in_indices_cb, i / 64, num_faces)));
-        MATH((llk_math_top32_rm_init(in_indices_cb)));
-        MATH((llk_math_top32_rm(in_indices_cb, index_offset_tiles + 1, num_faces)));
+        UNPACK_WORK((llk_unpack_A_top32_rm_init(in_indices_cb)));
+        UNPACK_WORK((llk_unpack_A_top32_rm(in_indices_cb, i / 64, num_faces)));
+        MATH_WORK((llk_math_top32_rm_init(in_indices_cb)));
+        MATH_WORK((llk_math_top32_rm(in_indices_cb, index_offset_tiles + 1, num_faces)));
 
         if constexpr (presorted) {
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 _bitonic_top32_rebuild_,
@@ -642,7 +642,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
                 decreasing,
                 false /*skip_second*/));
         } else {
-            MATH(SFPU_UNARY_CALL(
+            MATH_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 _bitonic_top32_phases_steps_,
@@ -651,7 +651,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
                 VectorMode::RC_custom,
                 decreasing));
         }
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_merge_,
@@ -659,7 +659,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
             value_offset_tiles + 1,
             VectorMode::RC_custom,
             false /*across_tiles*/));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -669,7 +669,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
             increasing,
             true /*skip_second*/));
 
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_merge_,
@@ -677,7 +677,7 @@ void run_top32_llk(uint32_t row_elements, uint32_t num_input_tiles, uint32_t pha
             value_offset_tiles,
             VectorMode::RC_custom,
             true /*across_tiles*/));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -761,8 +761,8 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
     transpose_tile(in_indices_cb, 0, index_offset_tiles);
 
     // Step 2: prepare first chunk for pre-sorted combine pipeline.
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_top32_rm_init_)));
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_top32_rm_init_)));
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _bitonic_top32_of_1024_rm_pre_sorted_prep_,
@@ -781,7 +781,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
         transpose_init(in_indices_cb);
         transpose_tile(in_indices_cb, i, index_offset_tiles + 1);
 
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_of_1024_rm_pre_sorted_prep_,
@@ -789,7 +789,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
             value_offset_tiles + 1,
             VectorMode::RC_custom,
             value_offset_tiles + 1));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_of_1024_rm_pre_sorted_combine_,
@@ -800,7 +800,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
     }
 
     // Step 6: collapse per-face top-32 to a single top-32.
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _bitonic_top32_of_1024_rm_pre_sorted_final_,
@@ -816,18 +816,18 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
         num_faces = (i + 64 > row_elements) ? 2 : 4;
 
         reconfig_data_format_srca(in_scores_cb);
-        UNPACK((llk_unpack_A_top32_rm_init(in_scores_cb)));
-        UNPACK((llk_unpack_A_top32_rm(in_scores_cb, i / 64, num_faces)));
-        MATH((llk_math_top32_rm_init(in_scores_cb)));
-        MATH((llk_math_top32_rm(in_scores_cb, value_offset_tiles + 1, num_faces)));
+        UNPACK_WORK((llk_unpack_A_top32_rm_init(in_scores_cb)));
+        UNPACK_WORK((llk_unpack_A_top32_rm(in_scores_cb, i / 64, num_faces)));
+        MATH_WORK((llk_math_top32_rm_init(in_scores_cb)));
+        MATH_WORK((llk_math_top32_rm(in_scores_cb, value_offset_tiles + 1, num_faces)));
 
         reconfig_data_format_srca(in_indices_cb);
-        UNPACK((llk_unpack_A_top32_rm_init(in_indices_cb)));
-        UNPACK((llk_unpack_A_top32_rm(in_indices_cb, i / 64, num_faces)));
-        MATH((llk_math_top32_rm_init(in_indices_cb)));
-        MATH((llk_math_top32_rm(in_indices_cb, index_offset_tiles + 1, num_faces)));
+        UNPACK_WORK((llk_unpack_A_top32_rm_init(in_indices_cb)));
+        UNPACK_WORK((llk_unpack_A_top32_rm(in_indices_cb, i / 64, num_faces)));
+        MATH_WORK((llk_math_top32_rm_init(in_indices_cb)));
+        MATH_WORK((llk_math_top32_rm(in_indices_cb, index_offset_tiles + 1, num_faces)));
 
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -836,7 +836,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
             VectorMode::RC_custom,
             decreasing,
             false /*skip_second*/));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_merge_,
@@ -844,7 +844,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
             value_offset_tiles + 1,
             VectorMode::RC_custom,
             false /*across_tiles*/));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -854,7 +854,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
             increasing,
             true /*skip_second*/));
 
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_merge_,
@@ -862,7 +862,7 @@ void run_top32_llk_presorted_1024_opt(uint32_t row_elements, uint32_t num_input_
             value_offset_tiles,
             VectorMode::RC_custom,
             true /*across_tiles*/));
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             _bitonic_top32_rebuild_,
@@ -1967,7 +1967,7 @@ struct TopKSampling {
             // Matmul leaves the PACK MOP in block-contiguous mode; re-init to standard tile-by-tile
             // so that subsequent pack_tile() calls in run_top32_llk produce correct results.
             ckernel::pack_reconfig_data_format(CTArgs::topk_out_scores_cb);
-            PACK((llk_pack_init(CTArgs::topk_out_scores_cb)));
+            PACK_WORK((llk_pack_init(CTArgs::topk_out_scores_cb)));
 
             // Phase 1: LLK top-32 sort (all active cores, k==32 only)
             if constexpr (IsActiveCore && CTArgs::topk_k <= 32) {

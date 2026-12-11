@@ -117,16 +117,16 @@ template <
 ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     static_assert(tiles_per_scale_block <= 4, "one scale block per FP32 half-DEST");
     reconfig_data_format_srca(cb_packed);
-    UNPACK((_llk_unpack_reconfig_data_format_srcb_impl_<DST_ACCUM_MODE, p_dim_stride_target::FACE_ROW_MAJOR>(
+    UNPACK_WORK((_llk_unpack_reconfig_data_format_srcb_impl_<DST_ACCUM_MODE, p_dim_stride_target::FACE_ROW_MAJOR>(
         static_cast<uint32_t>(DataFormat::Float16),
         static_cast<uint32_t>(DataFormat::Float16),
         get_local_cb_interface(cb_scale).fifo_page_size,
         FACE_R_DIM,
         4)));
-    MATH((_llk_math_reconfig_data_format_srcb_<DST_ACCUM_MODE>(static_cast<uint32_t>(DataFormat::Float16))));
+    MATH_WORK((_llk_math_reconfig_data_format_srcb_<DST_ACCUM_MODE>(static_cast<uint32_t>(DataFormat::Float16))));
     pack_reconfig_data_format(cb_out);
-    PACK((llk_pack_init<PackMode::Default>(cb_out)));
-    UNPACK((llk_unpack_tilize_init(cb_packed, latent_physical_ct)));
+    PACK_WORK((llk_pack_init<PackMode::Default>(cb_out)));
+    UNPACK_WORK((llk_unpack_tilize_init(cb_packed, latent_physical_ct)));
     UNPACK((TTI_SETADCXX(p_setadc::UNP_B, FACE_R_DIM * FACE_C_DIM - 1, 0x0)));
     MATH((math_init()));
 
@@ -155,7 +155,7 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
             tile_regs_release();
         }
     }
-    UNPACK((llk_unpack_tilize_uninit(cb_packed)));
+    UNPACK_WORK((llk_unpack_tilize_uninit(cb_packed)));
 }
 
 namespace ckl = compute_kernel_lib;

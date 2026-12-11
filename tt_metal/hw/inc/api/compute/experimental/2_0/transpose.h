@@ -57,29 +57,29 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
         (static_cast<std::uint8_t>(Format) & 0xf) == static_cast<std::uint8_t>(DataFormat::Int8);
 
     if constexpr (enable_unpack_to_dest) {
-        UNPACK((llk_unpack_A_init<
+        UNPACK_WORK((llk_unpack_A_init<
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
                 false /*acc_to_dest*/,
                 EltwiseBinaryReuseDestType::NONE,
                 UnpackToDestEn>(true /*transpose_of_faces*/, false /*within_face_16x16_transpose*/)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<
               LLKOperand<Format, Shape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE>()));
-        MATH((llk_math_transpose_dest_init<false, true>()));
+        MATH_SYNC((llk_math_transpose_dest_init<false, true>()));
     } else {
         // Non-unpack-to-dest path (default + 8-bit integer). Unpack init is identical for both; only the
         // datacopy init's is_int_fpu_en NTTP differs (true for 8-bit integer, false for default).
-        UNPACK((llk_unpack_A_init<
+        UNPACK_WORK((llk_unpack_A_init<
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
                 false /*acc_to_dest*/,
                 EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<
               LLKOperand<Format, Shape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
@@ -114,28 +114,28 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
     const std::uint32_t addr = detail::tile_address(src, itile);
 
     if constexpr (enable_unpack_to_dest) {
-        UNPACK((llk_unpack_A<
+        UNPACK_WORK((llk_unpack_A<
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
                 false /*acc_to_dest*/,
                 EltwiseBinaryReuseDestType::NONE,
                 UnpackToDestEn>(addr)));
-        UNPACK((llk_unpack_set_srcb_dummy_valid()));
-        MATH((llk_math_eltwise_unary_datacopy<
+        UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               LLKOperand<Format, Shape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(idst)));
-        MATH((llk_math_transpose_dest<false, true>(idst)));
+        MATH_WORK((llk_math_transpose_dest<false, true>(idst)));
     } else {
-        UNPACK((llk_unpack_A<
+        UNPACK_WORK((llk_unpack_A<
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
                 false /*acc_to_dest*/>(addr)));
-        MATH((llk_math_eltwise_unary_datacopy<
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               LLKOperand<Format, Shape>::descriptor,
               DataCopyType::A2D,
               is_fp32_dest_acc_en,

@@ -33,7 +33,7 @@ ALWI void add_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "add_unary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_binop_with_scalar,
@@ -48,7 +48,7 @@ ALWI void sub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "sub_unary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_binop_with_scalar,
@@ -63,7 +63,7 @@ ALWI void mul_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "mul_unary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_binop_with_scalar,
@@ -78,7 +78,7 @@ ALWI void div_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "div_unary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_binop_with_scalar,
@@ -93,7 +93,7 @@ ALWI void rsub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "rsub_unary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_binop_with_scalar,
@@ -119,7 +119,7 @@ ALWI void rsub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode
 // clang-format on
 
 ALWI void add_unary_tile_int32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_add_int32,
@@ -145,7 +145,7 @@ ALWI void add_unary_tile_int32(uint32_t idst, uint32_t param1) {
 // clang-format on
 
 ALWI void sub_unary_tile_int32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sub_int32,
@@ -173,7 +173,7 @@ ALWI void sub_unary_tile_int32(uint32_t idst, uint32_t param1) {
 // clang-format on
 
 ALWI void add_unary_tile_uint32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_add_uint32,
@@ -199,7 +199,7 @@ ALWI void add_unary_tile_uint32(uint32_t idst, uint32_t param1) {
 // clang-format on
 
 ALWI void sub_unary_tile_uint32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sub_uint32,
@@ -225,7 +225,7 @@ ALWI void sub_unary_tile_uint32(uint32_t idst, uint32_t param1) {
 // clang-format on
 
 ALWI void mul_unary_tile_int32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_mul_int32,
@@ -251,7 +251,7 @@ ALWI void mul_unary_tile_int32(uint32_t idst, uint32_t param1) {
 // clang-format on
 
 ALWI void mul_unary_tile_uint32(uint32_t idst, uint32_t param1) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_mul_uint32,
@@ -264,12 +264,12 @@ ALWI void mul_unary_tile_uint32(uint32_t idst, uint32_t param1) {
 /**
  * Please refer to documentation for mul_unary_tile_int32 and mul_unary_tile_uint32.
  */
-ALWI void mul_unary_int32_tile_init() { MATH(SFPU_UNARY_INIT_FN(unused, sfpu::mul_int32_unary_init, (APPROX))); }
+ALWI void mul_unary_int32_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(unused, sfpu::mul_int32_unary_init, (APPROX))); }
 #endif  // !ARCH_QUASAR
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void binop_with_scalar_tile_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void binop_with_scalar_tile_init() { MATH_WORK(SFPU_UNARY_INIT(unused)); }
 
 }  // namespace ckernel

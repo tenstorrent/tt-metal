@@ -91,12 +91,12 @@ static_assert(OB >= 1 && OB <= 4 && DT % OB == 0, "O groups: at most 4 fp32 tile
 constexpr ckernel::MathFidelity QK_FID = static_cast<ckernel::MathFidelity>(MLA_ATT_FID_QK);
 FORCE_INLINE void mm_init_qk(uint32_t in0, uint32_t in1, uint32_t transpose) {
     state_configure(in1, in0, __builtin_LINE());
-    MATH((llk_math_matmul_init<QK_FID, MM_THROTTLE>(in0, in1, transpose)));
-    UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
+    MATH_WORK((llk_math_matmul_init<QK_FID, MM_THROTTLE>(in0, in1, transpose)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
 }
 FORCE_INLINE void mm_tile_qk(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t idst) {
-    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
-    MATH((llk_math_matmul<QK_FID, MM_THROTTLE>(idst)));
+    UNPACK_WORK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
+    MATH_WORK((llk_math_matmul<QK_FID, MM_THROTTLE>(idst)));
 }
 #else
 FORCE_INLINE void mm_init_qk(uint32_t in0, uint32_t in1, uint32_t transpose) { matmul_init(in0, in1, transpose); }

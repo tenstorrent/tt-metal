@@ -42,7 +42,7 @@ template <CumsumMode mode = CumsumMode::Default>
 ALWI void cumsum_tile(uint32_t idst, bool first = true) {
     // There is only non APPROXIMATE implementation; cumsum can only work in RC_custom mode.
     if constexpr (mode == CumsumMode::Compensated) {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_cumsum_compensated,
@@ -51,7 +51,7 @@ ALWI void cumsum_tile(uint32_t idst, bool first = true) {
             VectorMode::RC_custom,
             first));
     } else {
-        MATH(SFPU_UNARY_CALL(
+        MATH_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_cumsum,
@@ -69,9 +69,9 @@ template <CumsumMode mode = CumsumMode::Default>
 ALWI void cumsum_tile_init() {
     // There is only non APPROXIMATE implementation
     if constexpr (mode == CumsumMode::Compensated) {
-        MATH(SFPU_UNARY_INIT_FN(cumsum, sfpu::cumsum_compensated_init, (false /* APPROXIMATE */)));
+        MATH_WORK(SFPU_UNARY_INIT_FN(cumsum, sfpu::cumsum_compensated_init, (false /* APPROXIMATE */)));
     } else {
-        MATH(SFPU_UNARY_INIT_FN(cumsum, sfpu::cumsum_init, (false /* APPROXIMATE */)));
+        MATH_WORK(SFPU_UNARY_INIT_FN(cumsum, sfpu::cumsum_init, (false /* APPROXIMATE */)));
     }
 }
 

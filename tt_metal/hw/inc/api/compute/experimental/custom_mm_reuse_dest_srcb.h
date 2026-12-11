@@ -64,7 +64,7 @@ ALWI void custom_mm_reuse_dest_srcb_pack_uninit() {
  * disjoint slice of the FPU replay window from custom_mm's, so issue it alongside
  * custom_mm_block_init_short rather than between the two matmuls.
  */
-ALWI void custom_mm_reuse_dest_srcb_replay_init() { MATH((llk_math_custom_mm_reuse_dest_srcb_replay_init())); }
+ALWI void custom_mm_reuse_dest_srcb_replay_init() { MATH_WORK((llk_math_custom_mm_reuse_dest_srcb_replay_init())); }
 
 // clang-format off
 /**
@@ -87,8 +87,8 @@ ALWI void custom_mm_reuse_dest_srcb_replay_init() { MATH((llk_math_custom_mm_reu
 template <bool load_replay = true>
 ALWI void custom_mm_reuse_dest_srcb_block_init_short(
     const std::uint32_t in0_cb_id, const std::uint32_t in1_cb_id, const std::uint32_t nt_dim) {
-    UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, /*transpose=*/0, nt_dim)));
-    MATH((llk_math_custom_mm_reuse_dest_srcb_init<load_replay>()));
+    UNPACK_WORK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, /*transpose=*/0, nt_dim)));
+    MATH_WORK((llk_math_custom_mm_reuse_dest_srcb_init<load_replay>()));
 }
 
 // clang-format off
@@ -128,10 +128,10 @@ ALWI void custom_mm_reuse_dest_srcb_block(
     const std::uint32_t nt_dim,
     const std::uint32_t in1_k_stride,
     const std::uint32_t src_tile_stride = CUSTOM_MM_DEST_TILE_ROWS) {
-    UNPACK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
-    UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb(
+    UNPACK_WORK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
+    UNPACK_WORK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb(
         in0_cb_id, in1_cb_id, /*tile_index_0=*/0, in1_tile_index, kt_dim, nt_dim, in1_k_stride)));
-    MATH((llk_math_custom_mm_reuse_dest_srcb<in0_tile_r_dim>(isrc, idst, kt_dim, nt_dim, src_tile_stride)));
+    MATH_WORK((llk_math_custom_mm_reuse_dest_srcb<in0_tile_r_dim>(isrc, idst, kt_dim, nt_dim, src_tile_stride)));
 }
 
 #endif  // ARCH_BLACKHOLE

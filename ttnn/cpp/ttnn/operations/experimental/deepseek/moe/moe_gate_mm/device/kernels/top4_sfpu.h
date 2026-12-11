@@ -166,8 +166,8 @@ inline void _llk_math_top4_tile_(uint32_t dst_index) {
 /**
  * @brief Initializes the top-4 selection SFPU operation.
  */
-inline void top4_tile_init() { MATH((_llk_math_top4_tile_init_())); }
+inline void top4_tile_init() { MATH_WORK((_llk_math_top4_tile_init_())); }
 
-ALWI void top4_tile(uint32_t dst_index) { MATH((_llk_math_top4_tile_(dst_index))); }
+ALWI void top4_tile(uint32_t dst_index) { MATH_WORK((_llk_math_top4_tile_(dst_index))); }
 
 }  // namespace ckernel

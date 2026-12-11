@@ -36,7 +36,7 @@
 #endif
 constexpr uint32_t kRowIters = ROWS <= 4 ? 2 : ROWS / 2;
 ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_mul,
@@ -47,7 +47,7 @@ ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
         VectorMode::R)));
 }
 ALWI void add_rows(uint32_t a, uint32_t b, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,

@@ -38,7 +38,7 @@ namespace ckernel {
 ALWI void copy_dest_rows(uint32_t idst_out, uint32_t out_band, uint32_t idst_in, uint32_t in_band) {
     MATH(SAN_HOOK(unsupported()));
     MATH(LLK_ASSERT(out_band < 8 && in_band < 8, "copy_dest_rows: a band index is 0..7"));
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_band,
@@ -76,7 +76,7 @@ ALWI void copy_dest_rows(uint32_t idst_out, uint32_t out_band, uint32_t idst_in,
 ALWI void copy_dest_row(uint32_t idst_out, uint32_t to_row, uint32_t idst_in, uint32_t from_row) {
     MATH(SAN_HOOK(unsupported()));
     MATH(LLK_ASSERT(to_row < 32 && from_row < 32, "copy_dest_row: a row index is 0..31"));
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_row,

@@ -48,7 +48,7 @@ constexpr InstrModLoadStore bitwise_instr_mode() {
 template <DataFormat data_format>
 ALWI void bitwise_and_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     constexpr InstrModLoadStore INSTRUCTION_MODE = detail::bitwise_instr_mode<data_format>();
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_bitwise,
@@ -62,7 +62,7 @@ ALWI void bitwise_and_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
 template <DataFormat data_format>
 ALWI void bitwise_or_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     constexpr InstrModLoadStore INSTRUCTION_MODE = detail::bitwise_instr_mode<data_format>();
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_bitwise,
@@ -76,7 +76,7 @@ ALWI void bitwise_or_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) 
 template <DataFormat data_format>
 ALWI void bitwise_xor_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     constexpr InstrModLoadStore INSTRUCTION_MODE = detail::bitwise_instr_mode<data_format>();
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_bitwise,
@@ -93,9 +93,9 @@ ALWI void bitwise_xor_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
 #ifdef ARCH_QUASAR
 // One init serves and / or / xor: the Quasar kernel's store walks Dest through the ADDR_MOD_6 that
 // binary_bitwise_init programs.
-ALWI void binary_bitwise_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(bitwise_and, sfpu::binary_bitwise_init))); }
+ALWI void binary_bitwise_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN_NO_ARGS(bitwise_and, sfpu::binary_bitwise_init))); }
 #else
-ALWI void binary_bitwise_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
+ALWI void binary_bitwise_tile_init() { MATH_WORK((SFPU_BINARY_INIT(unused))); }
 #endif
 
 }  // namespace ckernel

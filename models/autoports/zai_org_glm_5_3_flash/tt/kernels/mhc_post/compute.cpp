@@ -70,8 +70,8 @@ void kernel_main() {
             load(CB_X, s * COLS_PER_CORE + j, 1 + s);
         }
         load(CB_COEF, 0, 5);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+        MATH_WORK((SFPU_UNARY_INIT(unused)));
+        MATH_WORK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
             DST_SYNC_MODE, DST_ACCUM_MODE, mhc_post_v2_mix, 0, VectorMode::RC_custom, nb)));
         tile_regs_commit();
         tile_regs_wait();

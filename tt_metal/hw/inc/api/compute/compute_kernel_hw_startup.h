@@ -72,32 +72,32 @@ ALWI void compute_kernel_hw_startup(uint32_t icb0, uint32_t icb1, uint32_t ocb) 
     const uint32_t src_a_cb = reverse ? icb1 : icb0;
     const uint32_t src_b_cb = reverse ? icb0 : icb1;
 #ifndef ARCH_QUASAR
-    UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
+    UNPACK_WORK((llk_unpack_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
 
-    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
-    MATH((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
+    MATH_SYNC((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH_WORK((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
 
-    PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
-    PACK((llk_pack_init<PackMode::Default>(ocb)));
-    PACK((llk_pack_dest_init<DST_ACCUM_MODE, PackMode::Default>(ocb)));
+    PACK_WORK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
+    PACK_WORK((llk_pack_init<PackMode::Default>(ocb)));
+    PACK_SYNC((llk_pack_dest_init<DST_ACCUM_MODE, PackMode::Default>(ocb)));
 
     ComputeKernelSentinel::instance().set_srca(src_a_cb).set_srcb(src_b_cb).set_pack(ocb);
 #else
-    UNPACK((llk_unpack_hw_configure(src_a_cb, src_b_cb)));
+    UNPACK_WORK((llk_unpack_hw_configure(src_a_cb, src_b_cb)));
 
-    MATH((llk_math_pack_sync_init()));
-    MATH((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
-    MATH((llk_sfpu_hw_configure<DST_ACCUM_MODE>()));
+    MATH_SYNC((llk_math_pack_sync_init()));
+    MATH_WORK((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
+    MATH_WORK((llk_sfpu_hw_configure<DST_ACCUM_MODE>()));
 
-    PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
-    PACK((llk_pack_init(ocb)));
-    PACK((llk_pack_dest_init()));
+    PACK_WORK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
+    PACK_WORK((llk_pack_init(ocb)));
+    PACK_SYNC((llk_pack_dest_init()));
 #ifdef COMPUTE_SEMAPHORE_MAX
     // Seed the compute semaphore (host-baked only when the kernel binds one): Value 0, Max = its capacity.
     // TODO: once the Quasar compute API is ported to 2.0, move this into compute_semaphore_hw_startup()
     // (semaphore_compute_impl.h) as an ARCH_QUASAR branch, called from the 2.0 hw_startup, and drop it here.
     // https://github.com/tenstorrent/tt-metal/issues/60164
-    PACK((ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK_L1, 0, COMPUTE_SEMAPHORE_MAX)));
+    PACK_SYNC((ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK_L1, 0, COMPUTE_SEMAPHORE_MAX)));
 #endif
 #endif
 }
@@ -145,9 +145,9 @@ ALWI void compute_kernel_hw_startup(uint32_t icb0, uint32_t ocb) {
 // clang-format on
 #ifndef ARCH_QUASAR
 ALWI void enable_fp32_dest_acc() {
-    UNPACK((llk_unpack_wait_fp32_dest_acc(true)));
-    MATH((llk_math_set_fp32_dest_acc(true)));
-    PACK((llk_pack_wait_fp32_dest_acc(true)));
+    UNPACK_SYNC((llk_unpack_wait_fp32_dest_acc(true)));
+    MATH_WORK((llk_math_set_fp32_dest_acc(true)));
+    PACK_SYNC((llk_pack_wait_fp32_dest_acc(true)));
 }
 #endif
 
@@ -174,9 +174,9 @@ ALWI void enable_fp32_dest_acc() {
 // clang-format on
 #ifndef ARCH_QUASAR
 ALWI void disable_fp32_dest_acc() {
-    UNPACK((llk_unpack_wait_fp32_dest_acc(false)));
-    MATH((llk_math_set_fp32_dest_acc(false)));
-    PACK((llk_pack_wait_fp32_dest_acc(false)));
+    UNPACK_SYNC((llk_unpack_wait_fp32_dest_acc(false)));
+    MATH_WORK((llk_math_set_fp32_dest_acc(false)));
+    PACK_SYNC((llk_pack_wait_fp32_dest_acc(false)));
 }
 #endif
 

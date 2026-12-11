@@ -60,7 +60,7 @@ constexpr uint32_t EXTRA_BASE = 2;  // runtime args: [start, count, n_extra, p0,
 static_assert(MAX_EXTRA == 0 || (!COLLAPSE && !HMODE), "extras split the n output streams of a position");
 
 // the packer frees the dest for the math thread without zeroing it: the operand slots survive the pack
-FORCE_INLINE void release_keep_dest() { PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>())); }
+FORCE_INLINE void release_keep_dest() { PACK_SYNC((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>())); }
 
 // raw comb + post tiles of the current token-tile (CB_RAW) -> the N + 1 lane-layout tiles of CB_COEF
 // (HMODE: the raw pre tile -> one lane-layout tile)
@@ -76,13 +76,13 @@ FORCE_INLINE void expand_coefficients() {
     }
     sfpu_bcast_col_init();  // SFPU config + zero-stride ADDR_MOD_7 for the hand-written routines
     if constexpr (HMODE) {
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 0, 2, 2, VectorMode::None, N)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 0, 2, 2, VectorMode::None, N)));
     } else {
         for (uint32_t j = 0; j < N; ++j) {
-            MATH((
+            MATH_WORK((
                 _llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_comb, 0, 2 + j, 2 + j, VectorMode::None, N, j)));
         }
-        MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 1, 2 + N, 2 + N, VectorMode::None, N)));
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::expand_post, 1, 2 + N, 2 + N, VectorMode::None, N)));
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -107,7 +107,7 @@ FORCE_INLINE void h_position() {
     copy_init(CB_COEF);
     copy_tile(CB_COEF, 0, D_COMB);
     sfpu_bcast_col_init();
-    MATH((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::pre_mix, D_OUT, D_COMB, D_OUT, VectorMode::None, N)));
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(mhc_sfpu::pre_mix, D_OUT, D_COMB, D_OUT, VectorMode::None, N)));
     tile_regs_commit();
     tile_regs_wait();
     cbo.reserve_back(1);
@@ -163,7 +163,7 @@ FORCE_INLINE void full_position() {
         copy_tile(CB_COEF, j, D_COMB);
         const bool accumulate = COLLAPSE && j != 0;
         const bool scale = COLLAPSE && j == N - 1;
-        MATH((_llk_math_eltwise_binary_sfpu_params_(
+        MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
             mhc_sfpu::stream_mix,
             D_OUT,
             D_COMB,
@@ -199,7 +199,7 @@ FORCE_INLINE void extra_position(uint32_t j) {
     CircularBuffer cbx(CB_X), cby(CB_Y), cbo(CB_OUT);
     load_position_operands();
     copy_tile(CB_COEF, j, D_COMB);
-    MATH((_llk_math_eltwise_binary_sfpu_params_(
+    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(
         mhc_sfpu::stream_mix, D_OUT, D_COMB, D_OUT, VectorMode::None, D_POST, D_Y, N, j, false, false, INV_N_BITS)));
     tile_regs_commit();
     tile_regs_wait();

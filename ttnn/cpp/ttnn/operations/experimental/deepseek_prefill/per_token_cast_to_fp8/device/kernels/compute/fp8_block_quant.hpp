@@ -206,7 +206,7 @@ inline void quantize_block() {
     }
     // Round to nearest even at e4m3 precision before the truncating pack: truncation would shrink every
     // magnitude by ~4% on average, a one-sided bias.
-    MATH((SFPU_UNARY_INIT(unused)));
+    MATH_WORK((SFPU_UNARY_INIT(unused)));
     for (uint32_t i = 0; i < block_wt; ++i) {
         MATH((round_to_e4m3_rne_tile(i)));
     }

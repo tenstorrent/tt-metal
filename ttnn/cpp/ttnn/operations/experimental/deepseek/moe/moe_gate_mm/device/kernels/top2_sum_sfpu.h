@@ -154,8 +154,8 @@ inline void _llk_math_sum_top2_tile_(uint32_t dst_index) {
 /**
  * @brief Initializes the sum-of-top-2 SFPU operation.
  */
-inline void sum_top2_tile_init() { MATH((_llk_math_sum_top2_tile_init_())); }
+inline void sum_top2_tile_init() { MATH_WORK((_llk_math_sum_top2_tile_init_())); }
 
-ALWI void sum_top2_tile(uint32_t dst_index) { MATH((_llk_math_sum_top2_tile_(dst_index))); }
+ALWI void sum_top2_tile(uint32_t dst_index) { MATH_WORK((_llk_math_sum_top2_tile_(dst_index))); }
 
 }  // namespace ckernel

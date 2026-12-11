@@ -48,17 +48,17 @@ inline void pack_init_activation() {};
 
 template <>
 inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU>() {
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+    PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu_init()));
 };
 
 template <>
 inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU>() {
-    PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+    PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu_init()));
 };
 
 template <>
 inline void pack_init_activation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU>() {
-    PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
+    PACK_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
 };
 
 // Activation on the packer's SFPU over DEST: dst 0 = act(W0 x) * (W1 x) for the first (W0, W1) pair, dst 2 for the
@@ -72,7 +72,7 @@ struct PackActivation {
 template <uint32_t kPairs>
 struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SILU, kPairs> {
     static inline void compute() {
-        PACK(SFPU_UNARY_CALL(
+        PACK_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_silu,
@@ -80,7 +80,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
             0 /*DST_IDX*/,
             ::ckernel::VectorMode::RC));
         if constexpr (kPairs == 2) {
-            PACK(SFPU_UNARY_CALL(
+            PACK_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_silu,
@@ -89,7 +89,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
                 ::ckernel::VectorMode::RC));
         }
 
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_sfpu_binary,
@@ -99,7 +99,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
             0 /*DST_OUT*/,
             ::ckernel::VectorMode::RC)));
         if constexpr (kPairs == 2) {
-            PACK((SFPU_BINARY_CALL(
+            PACK_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_sfpu_binary,
@@ -115,9 +115,9 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::S
 template <uint32_t kPairs>
 struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::SWIGLU, kPairs> {
     static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(0, 1, 0)));
+        PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(0, 1, 0)));
         if constexpr (kPairs == 2) {
-            PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(2, 3, 2)));
+            PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(2, 3, 2)));
         }
     }
 };
@@ -132,7 +132,7 @@ struct ClampedSiluConfig {
 template <uint32_t kPairs>
 struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::CLAMPED_SILU, kPairs> {
     static inline void compute() {
-        PACK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(0, 1, 0)));
+        PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(0, 1, 0)));
         if constexpr (kPairs == 2) {
             PACK(
                 (llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE, ClampedSiluConfig, /*AddUpBias=*/false>(2, 3, 2)));
@@ -148,8 +148,8 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
         // for ring sizes where ceil(Nt/ring) is odd — e.g. gemma at ring=8) the next iteration's
         // gelu reads a stale LUT and produces garbage. Re-init the LUT here so every gelu is valid.
         // SILU/SWIGLU don't use this LUT, so they keep their cheaper once-per-chunk init.
-        PACK((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu>(ckernel::sfpu::gelu_init<true, DST_ACCUM_MODE>)));
-        PACK(SFPU_UNARY_CALL(
+        PACK_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu>(ckernel::sfpu::gelu_init<true, DST_ACCUM_MODE>)));
+        PACK_WORK(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_gelu,
@@ -157,7 +157,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
             0 /*DST_IDX*/,
             ::ckernel::VectorMode::RC));
         if constexpr (kPairs == 2) {
-            PACK(SFPU_UNARY_CALL(
+            PACK_WORK(SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_gelu,
@@ -166,7 +166,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
                 ::ckernel::VectorMode::RC));
         }
 
-        PACK((SFPU_BINARY_CALL(
+        PACK_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_sfpu_binary,
@@ -176,7 +176,7 @@ struct PackActivation<ttnn::experimental::prim::detail::MoEActivationFunction::G
             0 /*DST_OUT*/,
             ::ckernel::VectorMode::RC)));
         if constexpr (kPairs == 2) {
-            PACK((SFPU_BINARY_CALL(
+            PACK_WORK((SFPU_BINARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
                 calculate_sfpu_binary,

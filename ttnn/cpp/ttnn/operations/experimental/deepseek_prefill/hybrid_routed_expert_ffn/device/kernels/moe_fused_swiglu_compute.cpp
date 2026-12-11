@@ -87,8 +87,8 @@ using namespace moe_fused_swiglu::compute;
 // Named rather than spelled `FP32_DEST_ACC_EN != 0` inside the template argument list, which
 // clang-format reads as a comparison and respaces into something unreadable.
 constexpr bool kFp32DestAccEn = FP32_DEST_ACC_EN != 0;
-#define BINARY_ACT_INIT() MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
-#define BINARY_ACT_TILE(g, u, o) MATH((ckernel::llk_math_eltwise_binary_sfpu_swiglu<kFp32DestAccEn>(g, u, o)))
+#define BINARY_ACT_INIT() MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()))
+#define BINARY_ACT_TILE(g, u, o) MATH_WORK((ckernel::llk_math_eltwise_binary_sfpu_swiglu<kFp32DestAccEn>(g, u, o)))
 #elif defined(SITU_GLU)
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()

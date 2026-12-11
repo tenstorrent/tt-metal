@@ -229,7 +229,7 @@ void kernel_main() {
 #endif
             if constexpr (tilize_reconfig) {
                 if (first_c_block || last_c_block) {
-                    UNPACK((llk_unpack_tilizeA_B_init<neginf_srca_maxpool, true, false, zero_srca_avgpool>(
+                    UNPACK_WORK((llk_unpack_tilizeA_B_init<neginf_srca_maxpool, true, false, zero_srca_avgpool>(
                         dfb::in_0, dfb::scalar_0, tiles_to_reduce)));
                 }
             }

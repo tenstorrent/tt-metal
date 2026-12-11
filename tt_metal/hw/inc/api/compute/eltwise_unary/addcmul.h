@@ -40,7 +40,7 @@ namespace ckernel {
 template <DataFormat data_format, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void addcmul_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst, uint32_t value) {
 #ifdef ARCH_BLACKHOLE
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_addcmul,
@@ -52,7 +52,7 @@ ALWI void addcmul_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t 
         VectorMode::None,
         value)));
 #else
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_addcmul,
@@ -85,7 +85,7 @@ ALWI void addcmul_tile(
     static_assert(ITERATIONS == 8, "addcmul_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
     static_assert(ITERATIONS > 0 && ITERATIONS <= 8 && ITERATIONS % 2 == 0, "addcmul_tile: ITERATIONS is 2, 4, 6 or 8");
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_addcmul,
@@ -101,6 +101,6 @@ ALWI void addcmul_tile(
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void addcmul_tile_init() { MATH((SFPU_TERNARY_INIT(addcmul))); }
+ALWI void addcmul_tile_init() { MATH_WORK((SFPU_TERNARY_INIT(addcmul))); }
 
 }  // namespace ckernel

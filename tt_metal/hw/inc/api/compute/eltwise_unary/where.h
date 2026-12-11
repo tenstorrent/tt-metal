@@ -40,9 +40,9 @@ namespace ckernel {
 template <DataFormat data_format>
 ALWI void where_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst) {
 #ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_ternary_sfpu_where<APPROX, data_format>(idst0, idst1, idst2, odst)));
+    MATH_WORK((llk_math_eltwise_ternary_sfpu_where<APPROX, data_format>(idst0, idst1, idst2, odst)));
 #elif defined(ARCH_BLACKHOLE)
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_where_,
@@ -53,7 +53,7 @@ ALWI void where_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t od
         odst,
         VectorMode::None)));
 #else
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_where_,
@@ -71,9 +71,9 @@ ALWI void where_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t od
  */
 ALWI void where_tile_init() {
 #ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_ternary_sfpu_where_init<APPROX>()));
+    MATH_WORK((llk_math_eltwise_ternary_sfpu_where_init<APPROX>()));
 #else
-    MATH((SFPU_TERNARY_INIT_FN(where, sfpu::_init_where_, (APPROX))));
+    MATH_WORK((SFPU_TERNARY_INIT_FN(where, sfpu::_init_where_, (APPROX))));
 #endif
 }
 

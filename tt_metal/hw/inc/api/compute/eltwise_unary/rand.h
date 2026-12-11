@@ -44,7 +44,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void rand_tile(uint32_t idst, uint32_t from, uint32_t scale) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, rand, (APPROX), idst, VectorMode::RC, from, scale));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, rand, (APPROX), idst, VectorMode::RC, from, scale));
 }
 
 /**
@@ -54,7 +54,7 @@ ALWI void rand_tile(uint32_t idst, uint32_t from, uint32_t scale) {
  */
 ALWI void rand_tile_init(uint32_t seed = 0, uint32_t stream_id = 0) {
     constexpr uint32_t stream_seed_multiplier = 0x9E3779B9U;
-    MATH(SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::rand_init, (APPROX), seed + stream_id * stream_seed_multiplier));
+    MATH_WORK(SFPU_UNARY_INIT_FN_ARGS(unused, sfpu::rand_init, (APPROX), seed + stream_id * stream_seed_multiplier));
 }
 
 }  // namespace ckernel

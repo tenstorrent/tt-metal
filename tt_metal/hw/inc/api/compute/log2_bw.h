@@ -39,7 +39,7 @@ ALWI void log2_bw_tile([[maybe_unused]] uint32_t idst) {
     MATH(LLK_ASSERT(
         (idst + 2 <= get_dest_max_tiles_rt<DST_SYNC_MODE, DstTileShape::Tile32x32>()),
         "log2_bw_tile needs DEST tiles idst to idst + 1"));
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_log2_bw_bf16, (32), idst, VectorMode::None));
+    MATH_WORK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_log2_bw_bf16, (32), idst, VectorMode::None));
 #else
     static_assert(on_board, "log2_bw_tile: Blackhole and Wormhole only");
 #endif
@@ -51,7 +51,7 @@ ALWI void log2_bw_tile([[maybe_unused]] uint32_t idst) {
 template <bool on_board = false>
 ALWI void log2_bw_tile_init() {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
-    MATH(SFPU_UNARY_INIT(unused));
+    MATH_WORK(SFPU_UNARY_INIT(unused));
 #else
     static_assert(on_board, "log2_bw_tile: Blackhole and Wormhole only");
 #endif

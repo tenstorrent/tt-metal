@@ -312,7 +312,7 @@ void kernel_main() {
 #ifdef PACK_RELU
         // for each batch we start we relu disabled so that intermediate results are not relu'd
         if constexpr (batch > 1) {
-            PACK((llk_pack_relu_config(ReluConfig::none())));
+            PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
         }
 #endif
 
@@ -343,7 +343,7 @@ void kernel_main() {
 #if not defined FUSE_BIAS and defined PACK_RELU
             if (last_out) {
                 // if last block we pack the final result with relu enabled
-                PACK((llk_pack_relu_config(ReluConfig::zero())));
+                PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
             }
 #endif
 
@@ -441,7 +441,7 @@ void kernel_main() {
 
 #ifdef PACKER_L1_ACC
 
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
                         const uint32_t start_dst_index = 0;
@@ -465,9 +465,9 @@ void kernel_main() {
 
 #ifdef PACKER_L1_ACC
                         if (block == 0) {  // no accumulation for first iteration
-                            PACK((llk_pack_reconfig_l1_acc(0)));
+                            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                         } else if (block == 1) {
-                            PACK((llk_pack_reconfig_l1_acc(1)));
+                            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                         }
 #endif
 

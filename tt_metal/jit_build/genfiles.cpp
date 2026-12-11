@@ -22,6 +22,8 @@
 #include <fstream>
 #include <sstream>
 #include <ranges>
+#include <regex>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -964,6 +966,15 @@ void jit_build_genfiles_triscs_src(
     }
     // trisck.cc includes this ahead of the firmware headers, and chlkc_*.cpp include it again.
     gen_defines_file << "#pragma once\n";
+    // Trial only: drop the LLK work of compute kernels whose name matches TT_LLK_NULL and not TT_LLK_NULL_SKIP.
+    const std::string& kernel_name = settings.get_full_kernel_name();
+    const char* null_re = std::getenv("TT_LLK_NULL");
+    const char* skip_re = std::getenv("TT_LLK_NULL_SKIP");
+    if (null_re && std::regex_search(kernel_name, std::regex(null_re)) &&
+        !(skip_re && std::regex_search(kernel_name, std::regex(skip_re)))) {
+        gen_defines_file << "#define LLK_NULL_WORK 1\n";
+        std::cerr << "TT_LLK_NULL: " << kernel_name << std::endl;
+    }
     settings.process_defines([&gen_defines_file](const string& define, const string& value) {
         gen_defines_file << "#define " << define << " " << value << endl;
     });

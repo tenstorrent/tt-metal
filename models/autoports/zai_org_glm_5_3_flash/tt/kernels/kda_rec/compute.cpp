@@ -55,7 +55,7 @@ static_assert(Vt >= 1 && Vt <= 4, "the o row must fit DST slots 0..3 (norm epilo
 
 // DST[out] = DST[data] * DST[col][r][0] (column broadcast, out of place).
 ALWI void mul_bcast_col_to(uint32_t data, uint32_t col, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         _calculate_sfpu_binary_bcast_full_tile_,
@@ -71,7 +71,7 @@ ALWI void mul_bcast_col_to(uint32_t data, uint32_t col, uint32_t out) {
 template <ckernel::BinaryOp OP>
 ALWI void binary_faces(uint32_t a, uint32_t b, uint32_t out, VectorMode mode) {
     if constexpr (OP == ckernel::BinaryOp::MUL) {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_sfpu_binary_mul,
@@ -81,7 +81,7 @@ ALWI void binary_faces(uint32_t a, uint32_t b, uint32_t out, VectorMode mode) {
             out,
             mode)));
     } else {
-        MATH((SFPU_BINARY_CALL(
+        MATH_WORK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_sfpu_binary,
@@ -95,12 +95,12 @@ ALWI void binary_faces(uint32_t a, uint32_t b, uint32_t out, VectorMode mode) {
 
 template <int OP>
 ALWI void scalar_faces(uint32_t idst, uint32_t bits, VectorMode mode) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binop_with_scalar, (APPROX, OP, 8, DST_ACCUM_MODE), idst, mode, bits));
 }
 
 ALWI void sqrt_faces(uint32_t idst, VectorMode mode) {
-    MATH(
+    MATH_WORK(
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sqrt, (APPROX, 8, DST_ACCUM_MODE, false), idst, mode));
 }
 
@@ -429,19 +429,19 @@ template <int A, int B>
 ALWI void v2_bcast(uint32_t mi) {
     switch (mi) {
         case 0:
-            MATH((
+            MATH_WORK((
                 SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_bcast, (0, A, B), 0, VectorMode::RC_custom)));
             break;
         case 1:
-            MATH((
+            MATH_WORK((
                 SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_bcast, (1, A, B), 0, VectorMode::RC_custom)));
             break;
         case 2:
-            MATH((
+            MATH_WORK((
                 SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_bcast, (2, A, B), 0, VectorMode::RC_custom)));
             break;
         default:
-            MATH((
+            MATH_WORK((
                 SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_bcast, (3, A, B), 0, VectorMode::RC_custom)));
             break;
     }
@@ -471,24 +471,24 @@ void kernel_main() {
         tile_regs_acquire();
         copy_init(CB_Q);
         copy_tile(CB_Q, 0, 4);
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_prep, (SCALE_BITS), 0, VectorMode::RC_custom)));
+        MATH_WORK((SFPU_UNARY_INIT(unused)));
+        MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_prep, (SCALE_BITS), 0, VectorMode::RC_custom)));
         for (uint32_t mi = 0; mi < Kt; mi++) {
             copy_init(CB_S0);
             for (uint32_t ni = 0; ni < VTC; ni++) {
                 copy_tile(CB_S0, mi * VTC + ni, ni);
             }
-            MATH((SFPU_UNARY_INIT(unused)));
+            MATH_WORK((SFPU_UNARY_INIT(unused)));
             v2_bcast<v2::VK, v2::VQ>(mi);
             if (mi == 0) {
-                MATH((SFPU_UNARY_CALL(
+                MATH_WORK((SFPU_UNARY_CALL(
                     DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_pass1, (true, VTC), 0, VectorMode::RC_custom)));
             } else {
-                MATH((SFPU_UNARY_CALL(
+                MATH_WORK((SFPU_UNARY_CALL(
                     DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_pass1, (false, VTC), 0, VectorMode::RC_custom)));
             }
         }
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_mid, (VTC), 0, VectorMode::RC_custom)));
+        MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_mid, (VTC), 0, VectorMode::RC_custom)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(4, CB_VEC2);
@@ -518,14 +518,14 @@ void kernel_main() {
             copy_tile(CB_VEC2, 0, 4);
             copy_init(CB_DELTA);
             copy_tile(CB_DELTA, 0, 7);
-            MATH((SFPU_UNARY_INIT(unused)));
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+            MATH_WORK((SFPU_UNARY_INIT(unused)));
+            MATH_WORK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_masks, 0, VectorMode::RC_custom)));
             v2_bcast<v2::VG, v2::VKN>(mi);
-            MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_pass2, (VTC), 0, VectorMode::RC_custom)));
+            MATH_WORK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_pass2, (VTC), 0, VectorMode::RC_custom)));
 #if defined(REC_V2_PROBE)
             if (mi == 0) {
-                MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+                MATH_WORK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
                     DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_probe, 0, VectorMode::RC_custom)));
             }
 #endif
@@ -558,10 +558,10 @@ void kernel_main() {
         copy_init(CB_PIN);
         copy_tile(CB_PIN, 0, 3 - blk);  // the peer's o planes at the other block's slot
 #endif
-        MATH((SFPU_UNARY_INIT(unused)));
+        MATH_WORK((SFPU_UNARY_INIT(unused)));
 #if REC_SPREAD > 1
         // the head's four o planes in global value-tile order: block 0's (slot 2 planes 0..1), block 1's (slot 3)
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             kda_rec_v2_norm,
@@ -569,7 +569,7 @@ void kernel_main() {
             0,
             VectorMode::RC_custom)));
 #else
-        MATH((SFPU_UNARY_CALL(
+        MATH_WORK((SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, kda_rec_v2_norm, (NORM_EPS_BITS, INV_V_BITS), 0, VectorMode::RC_custom)));
 #endif
         tile_regs_commit();

@@ -166,8 +166,8 @@ void kernel_main() {
                         if (enable_reload) {
                             // Reconfigure input
                             copy_init(matmul_partials_cb);
-                            UNPACK((llk_unpack_reconfig_data_format(1, matmul_partials_cb, 0, 0)));
-                            MATH((llk_math_reconfig_data_format(1, matmul_partials_cb, 0, 0)));
+                            UNPACK_WORK((llk_unpack_reconfig_data_format(1, matmul_partials_cb, 0, 0)));
+                            MATH_WORK((llk_math_reconfig_data_format(1, matmul_partials_cb, 0, 0)));
                             cb_wait_front(matmul_partials_cb, out_subblock_num_tiles);
                             for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
                                 copy_tile(matmul_partials_cb, i, i);

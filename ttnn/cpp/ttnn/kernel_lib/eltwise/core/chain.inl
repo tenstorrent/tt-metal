@@ -1427,13 +1427,13 @@ struct detail::BinaryFpuImpl : BinaryFpuTag {
                                 : (Op == BinaryFpuOp::Sub) ? ckernel::EltwiseBinaryType::ELWSUB
                                                            : ckernel::EltwiseBinaryType::ELWMUL;
             if constexpr (Op == BinaryFpuOp::Mul) {
-                MATH((llk_math_eltwise_binary_init<et, bt, MATH_FIDELITY>(
+                MATH_WORK((llk_math_eltwise_binary_init<et, bt, MATH_FIDELITY>(
                     CbA, CbB, Accumulation != DestAccumulation::Disabled)));
             } else {
-                MATH((llk_math_eltwise_binary_init<et, bt, MathFidelity::LoFi>(
+                MATH_WORK((llk_math_eltwise_binary_init<et, bt, MathFidelity::LoFi>(
                     CbA, CbB, Accumulation != DestAccumulation::Disabled)));
             }
-            UNPACK((llk_unpack_AB_init<bt>(CbA, CbB)));
+            UNPACK_WORK((llk_unpack_AB_init<bt>(CbA, CbB)));
         }
     }
 

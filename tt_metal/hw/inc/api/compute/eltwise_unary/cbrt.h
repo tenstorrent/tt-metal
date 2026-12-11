@@ -28,7 +28,7 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void cbrt_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_cube_root,
@@ -40,6 +40,6 @@ ALWI void cbrt_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void cbrt_tile_init() { MATH(SFPU_UNARY_INIT_FN(cbrt, sfpu::cube_root_init, (APPROX))); }
+ALWI void cbrt_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(cbrt, sfpu::cube_root_init, (APPROX))); }
 
 }  // namespace ckernel

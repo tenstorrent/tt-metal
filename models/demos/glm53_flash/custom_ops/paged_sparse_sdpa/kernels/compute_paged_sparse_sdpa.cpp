@@ -49,9 +49,9 @@ ALWI void add_bcast_row_mask_tile(uint32_t scores_cb, uint32_t mask_cb, uint32_t
 // Make in-place PACK writes to a held CB visible to the next UNPACK read (after the in-place mask/sub_exp
 // writes to cb_qk_im and the V-matmul writes to out_cur, none of which do a cb_push_back).
 ALWI void pack_to_unpack_sync() {
-    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 }
 
 ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
@@ -467,7 +467,7 @@ void kernel_main() {
                     corr_cb.push_back(qsb);
                     // cur.out += prev.out*corr ; cur.sum += prev.sum*corr (L1-acc). salad packs width=dst_size,
                     // so restore Default packer geometry first (the per-chunk tilize left it in Tilize layout).
-                    PACK((
+                    PACK_WORK((
                         llk_pack_init<ckernel::PackMode::Default, false, false, false>(out_cur.get_cb_id(), dst_size)));
                     pack_reconfig_l1_acc(1);
                     // out_prev & cb_corr consumed front-first per group (popped below); sum_prev cumulative (qg).

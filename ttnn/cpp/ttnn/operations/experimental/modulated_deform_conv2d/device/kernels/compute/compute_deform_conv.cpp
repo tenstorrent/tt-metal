@@ -102,7 +102,7 @@ constexpr VectorMode GEOM_FACES = kernel_positions <= 16 ? VectorMode::C : Vecto
 
 template <ckernel::BinaryOp OP>
 inline void geom_binary(uint32_t a, uint32_t b, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary,
@@ -115,7 +115,7 @@ inline void geom_binary(uint32_t a, uint32_t b, uint32_t out) {
 inline void geom_add(uint32_t a, uint32_t b, uint32_t out) { geom_binary<ckernel::BinaryOp::ADD>(a, b, out); }
 inline void geom_sub(uint32_t a, uint32_t b, uint32_t out) { geom_binary<ckernel::BinaryOp::SUB>(a, b, out); }
 inline void geom_mul(uint32_t a, uint32_t b, uint32_t out) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_sfpu_binary_mul,
@@ -126,19 +126,19 @@ inline void geom_mul(uint32_t a, uint32_t b, uint32_t out) {
         GEOM_FACES)));
 }
 inline void geom_ge(uint32_t dst, uint32_t scalar) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_unary_ge, (APPROX, 8 /* ITERATIONS */), dst, GEOM_FACES, scalar));
 }
 inline void geom_lt(uint32_t dst, uint32_t scalar) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_unary_lt, (APPROX, 8 /* ITERATIONS */), dst, GEOM_FACES, scalar));
 }
 inline void geom_floor(uint32_t dst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_floor_, (APPROX, 8 /* ITERATIONS */), dst, GEOM_FACES));
 }
 inline void geom_mul_scalar(uint32_t dst, uint32_t scalar) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -148,7 +148,7 @@ inline void geom_mul_scalar(uint32_t dst, uint32_t scalar) {
         scalar));
 }
 inline void geom_rsub_scalar(uint32_t dst, uint32_t scalar) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binop_with_scalar,
@@ -160,7 +160,7 @@ inline void geom_rsub_scalar(uint32_t dst, uint32_t scalar) {
 
 inline void copy_values(uint32_t from, uint32_t to) {
     copy_dest_values_init();
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         copy_dest_value,
@@ -264,7 +264,7 @@ void compute_geometry(uint32_t in_cb_index, uint32_t index_cb_index, uint32_t we
     add_binary_tile_init();
     geom_add(2, 1, 2);
     typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Int32>();
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_typecast_fp32_to_int32, (APPROX, 8 /* ITERATIONS */), 2, GEOM_FACES));
     tile_regs_commit();
     geom_in_cb.pop_front(GEOM_IN_TILES);

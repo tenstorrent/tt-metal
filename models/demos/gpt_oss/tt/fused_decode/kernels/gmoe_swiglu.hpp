@@ -16,13 +16,13 @@
 //
 // Usage:
 //   // With default GPT-OSS config (alpha=1.702, clamp_limit=7.0):
-//   PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
-//   PACK((llk_math_eltwise_binary_sfpu_swiglu<false>(gate, up, out)));
+//   PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+//   PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false>(gate, up, out)));
 //
 //   // With custom config:
 //   struct MyConfig { static constexpr float alpha = 1.0f; static constexpr float clamp_limit = 5.0f; };
-//   PACK((llk_math_eltwise_binary_sfpu_swiglu_init()));
-//   PACK((llk_math_eltwise_binary_sfpu_swiglu<false, MyConfig>(gate, up, out)));
+//   PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu_init()));
+//   PACK_WORK((llk_math_eltwise_binary_sfpu_swiglu<false, MyConfig>(gate, up, out)));
 //
 // This header is designed to be reusable across different models.
 // Include it from a compute kernel that runs SFPU on the PACK or MATH thread.

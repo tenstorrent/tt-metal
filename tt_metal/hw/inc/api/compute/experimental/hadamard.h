@@ -71,9 +71,9 @@ namespace detail {
 // init) and the dest layout.
 template <bool fp32_dest_acc_en>
 ALWI void hadamard_h128_pack_init(const uint32_t out_cb_id) {
-    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
-    PACK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_WORK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK_WORK((llk_pack_init<ckernel::PackMode::Default>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
 }
 }  // namespace detail
 
@@ -104,12 +104,12 @@ ALWI void hadamard_h128_init(const uint32_t in_cb_id, const uint32_t h16_cb_id, 
     // the input data with h16's [16,16] config (a 4x[1,32] feed is read as 8
     // rows of 16), srcB reads h16. Both operands are bf16. in_cb_id is passed
     // to the init only to check that its format matches h16's.
-    UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
-    UNPACK((llk_unpack_hadamard_h128_init(h16_cb_id, in_cb_id, /*h16_tile_index=*/0)));
+    UNPACK_WORK((llk_unpack_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
+    UNPACK_WORK((llk_unpack_hadamard_h128_init(h16_cb_id, in_cb_id, /*h16_tile_index=*/0)));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
-    MATH((llk_math_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
-    MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_WORK((llk_math_hw_configure<fp32_dest_acc_en>(h16_cb_id, h16_cb_id)));
+    MATH_WORK((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
 
     detail::hadamard_h128_pack_init<fp32_dest_acc_en>(out_cb_id);
 }
@@ -120,8 +120,8 @@ template <bool normalize = true, bool fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void hadamard_h128_init_short(const uint32_t in_cb_id, const uint32_t h16_cb_id, const uint32_t out_cb_id) {
     static_assert(!(normalize && fp32_dest_acc_en), "hadamard_h128 normalize=true is not supported with fp32 dest");
     reconfig_full_operand<SrcOrder::Regular, fp32_dest_acc_en>(h16_cb_id, h16_cb_id);
-    UNPACK((llk_unpack_hadamard_h128_init(h16_cb_id, in_cb_id, 0)));
-    MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
+    UNPACK_WORK((llk_unpack_hadamard_h128_init(h16_cb_id, in_cb_id, 0)));
+    MATH_WORK((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
     pack_reconfig_data_format<true, fp32_dest_acc_en>(out_cb_id);
 }
 
@@ -151,12 +151,12 @@ ALWI void hadamard_h128_tile(
     // input -> srcA bank 0 (zeroed + narrowed to 8 rows); phase 2 streams
     // H_16 into srcA bank 1 (overlaps MM1) so MM2 needs no MOVB2A. See
     // llk_unpack_hadamard.h.
-    UNPACK((llk_unpack_hadamard_h128(h16_cb_id, in_cb_id, h16_tile_index, in_tile_index)));
+    UNPACK_WORK((llk_unpack_hadamard_h128(h16_cb_id, in_cb_id, h16_tile_index, in_tile_index)));
 
-    MATH((llk_math_hadamard_h128<MATH_FIDELITY, normalize>(dst_index)));
+    MATH_WORK((llk_math_hadamard_h128<MATH_FIDELITY, normalize>(dst_index)));
 }
 
-inline void hadamard_h128_uninit() { MATH((llk_math_hadamard_h128_uninit())); }
+inline void hadamard_h128_uninit() { MATH_WORK((llk_math_hadamard_h128_uninit())); }
 
 #endif
 

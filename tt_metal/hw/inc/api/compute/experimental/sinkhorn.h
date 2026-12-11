@@ -23,11 +23,11 @@ namespace ckernel {
 
 // Public API (visible to all TRISCs; only TRISC_MATH does work).
 // Relies on the ADDR_MOD_7 zero-advance invariant that hw_configure sets and every op leaves in place.
-inline void sinkhorn_4x4_init() { MATH((_llk_math_sinkhorn_4x4_init_())); }
+inline void sinkhorn_4x4_init() { MATH_WORK((_llk_math_sinkhorn_4x4_init_())); }
 
 // Comb 4x4 per-row max-sub. Runs after exp_tile_init and before
 // exp_tile; must not clobber LREG12..14.
-ALWI void sinkhorn_row_max_sub(std::uint32_t input_index) { MATH((_llk_math_sinkhorn_row_max_sub_(input_index))); }
+ALWI void sinkhorn_row_max_sub(std::uint32_t input_index) { MATH_WORK((_llk_math_sinkhorn_row_max_sub_(input_index))); }
 
 // EPS_BITS is the fp32 bit pattern of the eps constant guarding 0/0 in the
 // row/col reciprocals. The default preserves the pre-EPS_BITS-plumbing
@@ -52,7 +52,7 @@ template <
     std::uint32_t VALID_H = 32,
     std::uint32_t VALID_W = 32>
 ALWI void sinkhorn_4x4(std::uint32_t input_index) {
-    MATH((_llk_math_sinkhorn_4x4_<NUM_FACES_USED, ITERS, EPS_BITS, SINGLE_SUBMAT, VALID_H, VALID_W>(input_index)));
+    MATH_WORK((_llk_math_sinkhorn_4x4_<NUM_FACES_USED, ITERS, EPS_BITS, SINGLE_SUBMAT, VALID_H, VALID_W>(input_index)));
 }
 
 #endif  // ARCH_BLACKHOLE

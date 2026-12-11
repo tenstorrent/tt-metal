@@ -120,7 +120,7 @@ FORCE_INLINE void exp_e_init_() {
 }
 FORCE_INLINE void exp_e_(uint32_t d) {
     if constexpr (EXP_21F) {
-        MATH((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, pmk_exp21f, d, d, d, VectorMode::RC)));
+        MATH_WORK((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, pmk_exp21f, d, d, d, VectorMode::RC)));
     } else {
         exp_(d);
     }
@@ -152,12 +152,12 @@ FORCE_INLINE uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV
 constexpr ckernel::MathFidelity QK_FID = static_cast<ckernel::MathFidelity>(PMK_ATT_FID_QK);
 FORCE_INLINE void mm_init_qk(uint32_t in0, uint32_t in1, uint32_t transpose) {
     state_configure(in1, in0, __builtin_LINE());
-    MATH((llk_math_matmul_init<QK_FID, MM_THROTTLE>(in0, in1, transpose)));
-    UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
+    MATH_WORK((llk_math_matmul_init<QK_FID, MM_THROTTLE>(in0, in1, transpose)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
 }
 FORCE_INLINE void mm_tile_qk(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t idst) {
-    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
-    MATH((llk_math_matmul<QK_FID, MM_THROTTLE>(idst)));
+    UNPACK_WORK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
+    MATH_WORK((llk_math_matmul<QK_FID, MM_THROTTLE>(idst)));
 }
 #else
 FORCE_INLINE void mm_init_qk(uint32_t in0, uint32_t in1, uint32_t transpose) { matmul_init(in0, in1, transpose); }
@@ -245,7 +245,7 @@ FORCE_INLINE void update(
             matmul_init(CB_AMASK, CB_AID, 0);
             matmul_tiles(CB_AMASK, CB_AID, __builtin_popcount(mbits & ((1u << bit) - 1u)), 2, 1);
             add_binary_tile_init();
-            MATH((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+            MATH_WORK((SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
                 DST_SYNC_MODE, DST_ACCUM_MODE, pmk_mask_apply, 0, 1, 0, VectorMode::RC, SCALE_BITS)));
         } else {
             binop_with_scalar_tile_init();

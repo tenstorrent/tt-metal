@@ -401,7 +401,7 @@ private:
         uint32_t num_batches = (num_tiles + MAX_DST_TILES - 1) / MAX_DST_TILES;
 
         // For safety
-        MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
+        MATH_SYNC((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU)));
 
         cb_reserve_back(cb_out, num_tiles);
 
@@ -435,7 +435,7 @@ private:
                 tile_regs_commit();
             } else {
                 PACK(t6_semaphore_get<p_stall::PACK>(semaphore::FPU_SFPU));
-                MATH((t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU)));
+                MATH_SYNC((t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU)));
             }
         }
 

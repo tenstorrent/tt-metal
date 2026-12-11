@@ -61,7 +61,7 @@ ALWI void rope_sfpu_inplace() {
 
 // Generic unary SFPU init (config reg + counters). Same entry
 // sinkhorn uses; RoPE has no extra LUT/constants.
-ALWI void rope_sfpu_fused_init() { MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>())); }
+ALWI void rope_sfpu_fused_init() { MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>())); }
 
 /**
  * Rotate in place, x tiles laid out at an arbitrary DEST stride.

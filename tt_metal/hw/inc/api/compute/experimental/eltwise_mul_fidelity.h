@@ -27,8 +27,8 @@ ALWI void mul_reuse_dest_init_fidelity(std::uint32_t icb, std::uint32_t call_lin
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb)));
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, math_fidelity, reuse_dest>(
+    UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, math_fidelity, reuse_dest>(
         icb, icb, false /* acc_to_dest */)));
 }
 
@@ -41,8 +41,8 @@ ALWI void mul_reuse_dest_tiles_fidelity(
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
-    UNPACK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
-    MATH((llk_math_eltwise_binary<
+    UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, acc_to_dest, reuse_dest>(in_cb_id, in_tile_index)));
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
           is_fp32_dest_acc_en,
@@ -55,21 +55,21 @@ template <MathFidelity math_fidelity>
 ALWI void mul_bcast_scalar_init_fidelity(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, math_fidelity>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, math_fidelity>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
 }
 
 /** Explicit-fidelity form of mul_tiles_bcast_scalar. Pair with mul_bcast_scalar_init_fidelity. */
 template <MathFidelity math_fidelity, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void mul_tiles_bcast_scalar_fidelity(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::SCALAR,
           is_fp32_dest_acc_en,
           math_fidelity,
           EltwiseBinaryReuseDestType::NONE>(icb0, icb1, idst, true /* clear_fp32_dst_acc */)));
-    UNPACK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
+    UNPACK_WORK((llk_unpack_AB<BroadcastType::SCALAR>(icb0, icb1, itile0, itile1)));
 }
 
 }  // namespace ckernel

@@ -188,7 +188,7 @@ static __attribute__((noinline, noclone)) void configure_pack_width(uint32_t cb,
     // the initial pack init, and changing pack_width only requires re-issuing
     // the MOP. Skipping the packer-strides reconfig saves a THCON stall per
     // call on the SDPA streaming hot path.
-    PACK((llk_pack_init<
+    PACK_WORK((llk_pack_init<
           ckernel::PackMode::Default,
           false /* zero_output */,
           true /* skip_addrmod_config */,
@@ -213,11 +213,11 @@ ALWI void init_sdpa_streaming_semaphores() {
     // (and run()#1 on the non-overlap path). UNPACK_MATH_DONE (the first-half token) is borrowed (unused elsewhere
     // in SDPA): PACK posts it early, once the first half is committed, to gate run()#1 on the overlap
     // path so it overlaps the second-half pack.
-    PACK((t6_semaphore_init(semaphore::FPU_SFPU, 0, 1)));
-    PACK((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 1)));
+    PACK_SYNC((t6_semaphore_init(semaphore::FPU_SFPU, 0, 1)));
+    PACK_SYNC((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 1)));
     // PACK_DONE carries pack->unpack "in-place row committed" tokens. The pipelined in-place V drain
     // keeps up to two outstanding (column blocks kt and kt+1); every other streaming user posts and takes one.
-    PACK((t6_semaphore_init(semaphore::PACK_DONE, 0, kPackDoneMax)));
+    PACK_SYNC((t6_semaphore_init(semaphore::PACK_DONE, 0, kPackDoneMax)));
 }
 
 #if defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
@@ -407,10 +407,10 @@ static inline void begin_mask_l1_accumulate(uint32_t cb_qkt_im, uint32_t cb_mask
     } else {
         copy_init(cb_mask_in);
     }
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 }
 
-static inline void end_mask_l1_accumulate() { PACK((llk_pack_reconfig_l1_acc(0))); }
+static inline void end_mask_l1_accumulate() { PACK_WORK((llk_pack_reconfig_l1_acc(0))); }
 
 /**
  * Per-row streaming normalization: matmul_reduce + recip-in-DST + mul_bcast_cols.
@@ -477,7 +477,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 sdpa_maybe_reconfig_data_format<scratch_cb, col_identity_cb, cb_attention_sink, scratch_cb>();
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
-                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
+                MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
                 MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));

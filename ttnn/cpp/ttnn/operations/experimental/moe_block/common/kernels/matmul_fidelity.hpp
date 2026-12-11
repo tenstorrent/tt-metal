@@ -37,8 +37,8 @@ ALWI void matmul_block_init_at(
         ckernel::matmul_block_init(in0_cb, in1_cb, transpose, column_tiles, row_tiles, inner_tiles, call_line);
     } else {
         state_configure(in1_cb, in0_cb, call_line);
-        UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, column_tiles, row_tiles, inner_tiles)));
-        MATH((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0_cb, in1_cb, transpose, column_tiles, row_tiles)));
+        UNPACK_WORK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, column_tiles, row_tiles, inner_tiles)));
+        MATH_WORK((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0_cb, in1_cb, transpose, column_tiles, row_tiles)));
     }
 }
 template <MathFidelity fidelity>
@@ -58,7 +58,7 @@ ALWI void matmul_block_at(
             in0_cb, in1_cb, in0_tile, in1_tile, dest_tile, transpose, column_tiles, row_tiles, inner_tiles, call_line);
     } else {
         state_configure(in1_cb, in0_cb, call_line);
-        UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_tile, in1_tile, column_tiles, row_tiles, inner_tiles)));
-        MATH((llk_math_matmul<fidelity, MM_THROTTLE>(dest_tile, column_tiles, row_tiles)));
+        UNPACK_WORK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_tile, in1_tile, column_tiles, row_tiles, inner_tiles)));
+        MATH_WORK((llk_math_matmul<fidelity, MM_THROTTLE>(dest_tile, column_tiles, row_tiles)));
     }
 }

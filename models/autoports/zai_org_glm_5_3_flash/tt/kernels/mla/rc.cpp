@@ -50,13 +50,13 @@ constexpr uint32_t PH0 = 12, PHN = 13;
 // matmul_block_init / matmul_block with the phase's math fidelity F (kernels/mk/reader_c.cpp)
 template <MathFidelity F>
 ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t ct, uint32_t rt, uint32_t kt) {
-    UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, ct, rt, kt)));
-    MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, 0, ct, rt)));
+    UNPACK_WORK((llk_unpack_AB_matmul_init(in0, in1, 0, ct, rt, kt)));
+    MATH_WORK((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, 0, ct, rt)));
     MATH((throttled_mop_status = 0));
 }
 template <MathFidelity F>
 ALWI void mm_block(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t ct, uint32_t rt, uint32_t kt) {
-    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, rt, kt)));
+    UNPACK_WORK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, rt, kt)));
 #ifdef TRISC_MATH
     if (*(throttle_ptr) % 2) {
         if (throttled_mop_status != 1) {
@@ -109,7 +109,7 @@ FORCE_INLINE void mm_phase() {
                 // in0 block b: x[b KB + k] * inv * w  (bf16, packed without L1 accumulation)
                 cb_wait_front(CB_NW, KB);
                 cb_reserve_back(CB_QN, KB);
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                 for (uint32_t k = 0; k < KB; ++k) {
                     tile_regs_acquire();
                     mlan::norm_tile(CB_X, b * KB + k, CB_INV, CB_NW, k);
@@ -135,7 +135,7 @@ FORCE_INLINE void mm_phase() {
                 tile_regs_commit();
                 cb_reserve_back(CB_PART, SUBW);
                 tile_regs_wait();
-                PACK((llk_pack_reconfig_l1_acc(b > 0 ? 1 : 0)));
+                PACK_WORK((llk_pack_reconfig_l1_acc(b > 0 ? 1 : 0)));
                 for (uint32_t i = 0; i < SUBW; ++i) {
                     pack_tile(i, CB_PART);
                 }
@@ -156,7 +156,7 @@ FORCE_INLINE void mm_phase() {
                 cb_pop_front(CB_INV, 1);
             }
         }
-        PACK((llk_pack_reconfig_l1_acc(0)));
+        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
         cb_wait_front(CB_PART, NR);
         // the output CB empty (the mover wrote and popped the previous sub-matmul's tiles), then from its base
         cb_reserve_back(OUT_CB, OUT_CB == CB_OUT32 ? OUT32_CAP : OUT_CAP);

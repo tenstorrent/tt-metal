@@ -241,7 +241,7 @@ static __attribute__((noinline, noclone)) void configure_pack_width(uint32_t dfb
     // the initial pack init, and changing pack_width only requires re-issuing
     // the MOP. Skipping the packer-strides reconfig saves a THCON stall per
     // call on the SDPA streaming hot path.
-    PACK((llk_pack_init<
+    PACK_WORK((llk_pack_init<
           ckernel::PackMode::Default,
           false /* zero_output */,
           true /* skip_addrmod_config */,
@@ -262,8 +262,8 @@ ALWI void init_sdpa_streaming_semaphores() {
     // (and run()#1 on the non-overlap path). UNPACK_MATH_DONE (the first-half token) is borrowed (unused elsewhere
     // in SDPA): PACK posts it early, once the first half is committed, to gate run()#1 on the overlap
     // path so it overlaps the second-half pack.
-    PACK((t6_semaphore_init(semaphore::FPU_SFPU, 0, 1)));
-    PACK((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 1)));
+    PACK_SYNC((t6_semaphore_init(semaphore::FPU_SFPU, 0, 1)));
+    PACK_SYNC((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 1)));
 }
 
 #if defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
@@ -526,7 +526,7 @@ void sub_exp_block_bcast_cols(
     tile_regs_commit();
 
     tile_regs_wait();
-    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::zero())));
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "EXP");
         uint32_t dst_index = 0;
@@ -559,15 +559,15 @@ void sub_exp_block_bcast_cols(
 #pragma GCC unroll 1
             for (uint32_t i = 0; i < tiles_per_row; i++) {
                 if (global_col_base > 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 } else {
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                 }
 #pragma GCC unroll 1
                 for (uint32_t j = 0; j < tiles_per_column; ++j) {
                     pack_tile<true>(dst_index++, reduce_dfb, max_row_base + i);  // HOT: softmax exp, keep inline
                     if (global_col_base == 0 && j == 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
             }
@@ -577,8 +577,8 @@ void sub_exp_block_bcast_cols(
     tile_regs_release();
 
     // Restore packer ReLU config after all exp operations complete
-    PACK((llk_pack_relu_config(ReluConfig::none())));
-    PACK((llk_pack_reconfig_l1_acc(0)));
+    PACK_WORK((llk_pack_relu_config(ReluConfig::none())));
+    PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 }
 
 /**
@@ -759,7 +759,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 sub_tiles_bcast_scalar(cur_max_dfb_rt, dfb_attention_sink, sink_row_offset + s, 0, 1);
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
-                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
+                MATH_WORK((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
                 MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));
@@ -1160,10 +1160,10 @@ static inline void begin_mask_l1_accumulate(uint32_t dfb_qkt_im, uint32_t dfb_ma
     } else {
         copy_init(dfb_mask_in);
     }
-    PACK((llk_pack_reconfig_l1_acc(1)));
+    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
 }
 
-static inline void end_mask_l1_accumulate() { PACK((llk_pack_reconfig_l1_acc(0))); }
+static inline void end_mask_l1_accumulate() { PACK_WORK((llk_pack_reconfig_l1_acc(0))); }
 
 /**
  * Largest factor of n that is <= max_val.  Picks a QKT subblock width that
@@ -1416,7 +1416,7 @@ static void sdpa_inner_loop_step(
                 // Signal the first half is committed so run()#1 overlaps the second-half
                 // pack. STALL_PACK drains the L1 writes before the token retires.
                 if (overlap_first_half && kt_subblock == first_half_last_sb) {
-                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::UNPACK_MATH_DONE)));
+                    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::UNPACK_MATH_DONE)));
                 }
                 kt_index_offset += actual_sbw;
             }
@@ -1494,7 +1494,7 @@ static void sdpa_inner_loop_step(
         // dfb_qkt_im writer; gates run()#2 (and run()#1 on the non-overlap path). STALL_PACK drains
         // the writes; one post / one uninit get stays balanced (wait_on_zero is non-consuming).
         if (reduce_trigger) {
-            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::FPU_SFPU)));
+            PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::FPU_SFPU)));
         }
 
         // Max reduce: reads from dfb_qkt_im at q_subblock position
@@ -1594,16 +1594,16 @@ static void sdpa_inner_loop_step(
                         qkt_subblock_h,
                         actual_sbw);
                     if constexpr (q_num_subblocks == 1) {
-                        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-                        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                        UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                        UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
                     }
                     if (kt_sub == 0) {
                         DataflowBuffer(dfb_qkt_im).wait_front(qktv_in0_wait_tiles);
                         DataflowBuffer(dfb_v_in).wait_front(Sk_chunk_t * v_dfb_physical_width_t);
                     }
                     if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                     }
 
                     {
@@ -1637,7 +1637,7 @@ static void sdpa_inner_loop_step(
                     }
 
                     if (kt_sub > 0) {
-                        PACK((llk_pack_reconfig_l1_acc(0)));
+                        PACK_WORK((llk_pack_reconfig_l1_acc(0)));
                     }
                 }
             } else {
@@ -1657,9 +1657,9 @@ static void sdpa_inner_loop_step(
                         actual_sbw);
                 }
                 if constexpr (q_num_subblocks == 1) {
-                    PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-                    UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-                    UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+                    PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                    UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                    UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
                 }
                 DataflowBuffer(dfb_qkt_im).wait_front(qktv_in0_wait_tiles);
                 {
@@ -1686,9 +1686,9 @@ static void sdpa_inner_loop_step(
         // (PACK writes); the upcoming V matmul (UNPACK reads) targets those same positions.
         // Without an explicit handshake, UNPACK can see stale L1 bytes — observed as wildly
         // wrong V matmul output (rmse > 1) on small-DHt + small-chunk causal shapes.
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
-        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        PACK_SYNC((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK_SYNC((t6_semaphore_get<>(semaphore::PACK_DONE)));
 
         // Per-row normalization lambda — fires on last K chunk (standard or deferred norm).
         // Takes sbh so it works for both full subblocks (qktv_h) and remainder (qktv_remainder_h).
@@ -1717,7 +1717,7 @@ static void sdpa_inner_loop_step(
         // remainder (sbh=qktv_remainder_h). Normalization is independently guarded at call sites.
         // prev.out is consumed row-by-row: always read from DFB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(1)));
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and dfb_exp_max_diff are popped row-by-row (read from front).
@@ -1737,7 +1737,7 @@ static void sdpa_inner_loop_step(
             }
             DataflowBuffer(dfb_exp_max_diff).pop_front(sbh);
             DataflowBuffer(prev.out).pop_front(sbh * vDHt);
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
         };
 
         // q_subblock 1..N-1 (+ optional remainder): SALAD(prev) overlapped with matmul(cur)

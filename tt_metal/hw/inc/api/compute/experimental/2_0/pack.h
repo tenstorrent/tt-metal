@@ -34,7 +34,7 @@ ALWI void pack_init(LLKOperand<Format, Shape> /*out*/) {
         !(is_block_float_format(Format) && is_partial_height(Shape)),
         "pack: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath; "
         "use a full 32-row tile.");
-    PACK((llk_pack_init<LLKOperand<Format, Shape>::descriptor, is_fp32_dest_acc_en>()));
+    PACK_WORK((llk_pack_init<LLKOperand<Format, Shape>::descriptor, is_fp32_dest_acc_en>()));
 }
 
 // clang-format off
@@ -61,7 +61,7 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
         "pack: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath; "
         "use a full 32-row tile.");
     // out_of_order_output=true: pack to the absolute address (no fifo_wr_tile_ptr bump).
-    PACK((llk_pack<
+    PACK_WORK((llk_pack<
           LLKOperand<Format, Shape>::descriptor,
           is_fp32_dest_acc_en,
           /*out_of_order_output=*/true,

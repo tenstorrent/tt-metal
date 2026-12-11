@@ -38,8 +38,8 @@ namespace ckernel {
 ALWI void sub_bcast_cols_compensated_init(
     std::uint32_t input_cb, std::uint32_t split_mean_cb, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(input_cb, split_mean_cb, call_line);
-    MATH((llk_math_sub_bcast_cols_compensated_init()));
-    UNPACK((llk_unpack_AB_sub_bcast_col_init_custom(input_cb, split_mean_cb)));
+    MATH_WORK((llk_math_sub_bcast_cols_compensated_init()));
+    UNPACK_WORK((llk_unpack_AB_sub_bcast_col_init_custom(input_cb, split_mean_cb)));
 }
 
 // clang-format off
@@ -73,14 +73,14 @@ ALWI void sub_bcast_cols_compensated(
         // calls so the CB page size determines every input address. The input
         // CB is compile-time constant, leaving the BF16/FP32 fast path intact.
         for (std::uint32_t tile = 0; tile < tile_count; ++tile) {
-            MATH((llk_math_sub_bcast_cols_compensated(input_cb, dst_tile + tile, 1 /*ct_dim*/)));
-            UNPACK((llk_unpack_AB_sub_bcast_col_custom(
+            MATH_WORK((llk_math_sub_bcast_cols_compensated(input_cb, dst_tile + tile, 1 /*ct_dim*/)));
+            UNPACK_WORK((llk_unpack_AB_sub_bcast_col_custom(
                 input_cb, split_mean_cb, input_tile + tile, 0 /*tile_index_b*/, 1 /*ct_dim*/)));
         }
         return;
     }
-    MATH((llk_math_sub_bcast_cols_compensated(input_cb, dst_tile, tile_count)));
-    UNPACK((llk_unpack_AB_sub_bcast_col_custom(input_cb, split_mean_cb, input_tile, 0 /*tile_index_b*/, tile_count)));
+    MATH_WORK((llk_math_sub_bcast_cols_compensated(input_cb, dst_tile, tile_count)));
+    UNPACK_WORK((llk_unpack_AB_sub_bcast_col_custom(input_cb, split_mean_cb, input_tile, 0 /*tile_index_b*/, tile_count)));
 #endif
 }
 

@@ -31,15 +31,15 @@ ALWI void deepseek_moe_gate_init(uint32_t icb0, uint32_t icb1) {
         transpose_init(icb0);
     } else {
         // Init copy add (FPU)
-        UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1, Transpose::Both)));
-        MATH((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
+        UNPACK_WORK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1, Transpose::Both)));
+        MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
               EltwiseBinaryType::ELWADD,
               DeepseekMoeGateEltwiseBinaryMode::COPY,
               MATH_FIDELITY>(icb0, icb1, false)));
         // Init transpose dest addrmods (does not conflict with copy add)
-        MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
+        MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
         // Init topk (SFPU)
-        MATH(SFPU_UNARY_INIT_FN(unused, sfpu::deepseek_moe_gate_topk_init, (APPROX, DST_ACCUM_MODE)));
+        MATH_WORK(SFPU_UNARY_INIT_FN(unused, sfpu::deepseek_moe_gate_topk_init, (APPROX, DST_ACCUM_MODE)));
     }
 }
 
@@ -51,30 +51,30 @@ ALWI void deepseek_moe_gate(uint32_t icb0, uint32_t icb1, uint32_t eps, uint32_t
         // Sigmoid (SFPU)
         sigmoid_tile<VectorMode::RC_custom, false>(0);
         // Init add binary reuse (FPU)
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
             false, false, icb1)));
-        MATH((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
+        MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary_init_with_operands<
               EltwiseBinaryType::ELWADD,
               DeepseekMoeGateEltwiseBinaryMode::RELOAD,
               MATH_FIDELITY>(icb1, icb1, false)));
         // Add binary reuse (FPU)
-        UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb1, 0)));
-        MATH((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, DST_ACCUM_MODE, MATH_FIDELITY>(
+        UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb1, 0)));
+        MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, DST_ACCUM_MODE, MATH_FIDELITY>(
             icb1, icb1, 0, true)));
         // Init transpose dest addrmods (does not conflict with add binary reuse)
-        MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
+        MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_common_init<is_32bit>()));
         // Init topk (SFPU)
-        MATH(SFPU_UNARY_INIT_FN(unused, sfpu::deepseek_moe_gate_topk_init, (APPROX, DST_ACCUM_MODE)));
+        MATH_WORK(SFPU_UNARY_INIT_FN(unused, sfpu::deepseek_moe_gate_topk_init, (APPROX, DST_ACCUM_MODE)));
     } else {
         // Copy add (FPU)
-        UNPACK((llk_unpack_AB(icb0, icb1, 0, 0)));
-        MATH((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, DST_ACCUM_MODE, MATH_FIDELITY>(
+        UNPACK_WORK((llk_unpack_AB(icb0, icb1, 0, 0)));
+        MATH_WORK((llk_math_deepseek_moe_gate_eltwise_binary<EltwiseBinaryType::ELWADD, DST_ACCUM_MODE, MATH_FIDELITY>(
             icb0, icb1, 0, true)));
     }
     // Set srcb dummy valid for transpose wh (FPU)
-    UNPACK((llk_unpack_set_srcb_dummy_valid()));
+    UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
     // Sum top2 (SFPU)
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         deepseek_moe_gate_sum_top2,
@@ -82,10 +82,10 @@ ALWI void deepseek_moe_gate(uint32_t icb0, uint32_t icb1, uint32_t eps, uint32_t
         0 /*dst_index*/,
         VectorMode::RC_custom));
     // Transpose dest step 0 (FPU)
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step0_init<is_32bit>()));
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step0<DST_ACCUM_MODE, is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step0_init<is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step0<DST_ACCUM_MODE, is_32bit>()));
     // Sort top4 groups (SFPU)
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         deepseek_moe_gate_sort_top4_groups,
@@ -93,10 +93,10 @@ ALWI void deepseek_moe_gate(uint32_t icb0, uint32_t icb1, uint32_t eps, uint32_t
         0 /*dst_index*/,
         VectorMode::RC_custom));
     // Transpose dest step 1 (FPU)
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step1_init<is_32bit>()));
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step1<DST_ACCUM_MODE, is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step1_init<is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step1<DST_ACCUM_MODE, is_32bit>()));
     // Top8 (SFPU)
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         deepseek_moe_gate_top8,
@@ -106,8 +106,8 @@ ALWI void deepseek_moe_gate(uint32_t icb0, uint32_t icb1, uint32_t eps, uint32_t
         eps,
         scale));
     // Transpose dest step 2 (FPU)
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
-    MATH((llk_math_deepseek_moe_gate_transpose_dest_single_face_step2<DST_ACCUM_MODE, is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step2_init<is_32bit>()));
+    MATH_WORK((llk_math_deepseek_moe_gate_transpose_dest_single_face_step2<DST_ACCUM_MODE, is_32bit>()));
 }
 
 }  // namespace ckernel

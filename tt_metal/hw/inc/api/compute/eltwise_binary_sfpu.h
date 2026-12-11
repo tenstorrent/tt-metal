@@ -48,7 +48,7 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void div_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary_div,
@@ -68,7 +68,7 @@ ALWI void mul_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "mul_binary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary_mul,
@@ -102,7 +102,7 @@ ALWI void add_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "add_binary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary,
@@ -122,7 +122,7 @@ ALWI void sub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
 #ifdef ARCH_QUASAR
     static_assert(ITERATIONS == 8, "sub_binary_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary,
@@ -138,7 +138,7 @@ template <
     ckernel::DstRoundingMode dst_rounding_mode = ckernel::DstRoundingMode::Default,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void rsub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary,
@@ -151,7 +151,7 @@ ALWI void rsub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void power_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_binary_pow,
@@ -163,7 +163,7 @@ ALWI void power_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void eq_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -175,7 +175,7 @@ ALWI void eq_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void ne_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -187,7 +187,7 @@ ALWI void ne_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void lt_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -199,7 +199,7 @@ ALWI void lt_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void gt_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -211,7 +211,7 @@ ALWI void gt_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void le_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -223,7 +223,7 @@ ALWI void le_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 }
 
 ALWI void ge_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
-    MATH((SFPU_BINARY_CALL(
+    MATH_WORK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_binary_comp_fp32,
@@ -238,37 +238,37 @@ ALWI void ge_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  * Please refer to documentation for any_init.
  */
 ALWI void div_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::DIV))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::DIV))));
 }
 
 ALWI void mul_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
 }
 
 ALWI void add_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::ADD))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::ADD))));
 }
 
 ALWI void sub_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::SUB))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::SUB))));
 }
 
 ALWI void rsub_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::RSUB))));
+    MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::RSUB))));
 }
 
-ALWI void power_binary_tile_init() { MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_pow_init, (APPROX)))); }
+ALWI void power_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_pow_init, (APPROX)))); }
 
-ALWI void eq_binary_tile_init() { MATH((SFPU_BINARY_INIT(eq))); }
+ALWI void eq_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(eq))); }
 
-ALWI void ne_binary_tile_init() { MATH((SFPU_BINARY_INIT(ne))); }
+ALWI void ne_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(ne))); }
 
-ALWI void lt_binary_tile_init() { MATH((SFPU_BINARY_INIT(lt))); }
+ALWI void lt_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(lt))); }
 
-ALWI void gt_binary_tile_init() { MATH((SFPU_BINARY_INIT(gt))); }
+ALWI void gt_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(gt))); }
 
-ALWI void le_binary_tile_init() { MATH((SFPU_BINARY_INIT(le))); }
+ALWI void le_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(le))); }
 
-ALWI void ge_binary_tile_init() { MATH((SFPU_BINARY_INIT(ge))); }
+ALWI void ge_binary_tile_init() { MATH_WORK((SFPU_BINARY_INIT(ge))); }
 
 }  // namespace ckernel

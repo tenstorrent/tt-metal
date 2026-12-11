@@ -53,8 +53,8 @@ constexpr uint32_t ln_level_tiles(uint32_t n) {
 template <bool kLastDim>
 ALWI void ln_sub_bcast_init(uint32_t cb_a, uint32_t cb_b) {
     constexpr auto bt = kLastDim ? ckernel::BroadcastType::COL : ckernel::BroadcastType::SCALAR;
-    MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWSUB, bt, MathFidelity::LoFi>(cb_a, cb_b, false)));
-    UNPACK((llk_unpack_AB_init<bt>(cb_a, cb_b)));
+    MATH_WORK((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWSUB, bt, MathFidelity::LoFi>(cb_a, cb_b, false)));
+    UNPACK_WORK((llk_unpack_AB_init<bt>(cb_a, cb_b)));
 }
 
 template <bool kLastDim>
@@ -102,12 +102,12 @@ constexpr uint32_t kSumSlot = kFp32Dest ? kA1 : kOuterBf16;
 template <bool kLastDim>
 ALWI void ln_sub_init_math(uint32_t cb_a, uint32_t cb_b, bool acc) {
     constexpr auto bt = kLastDim ? ckernel::BroadcastType::COL : ckernel::BroadcastType::SCALAR;
-    MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWSUB, bt, MathFidelity::LoFi>(cb_a, cb_b, acc)));
+    MATH_WORK((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWSUB, bt, MathFidelity::LoFi>(cb_a, cb_b, acc)));
 }
 template <bool kLastDim>
 ALWI void ln_sub_init_unpack(uint32_t cb_a, uint32_t cb_b) {
     constexpr auto bt = kLastDim ? ckernel::BroadcastType::COL : ckernel::BroadcastType::SCALAR;
-    UNPACK((llk_unpack_AB_init<bt>(cb_a, cb_b)));
+    UNPACK_WORK((llk_unpack_AB_init<bt>(cb_a, cb_b)));
 }
 ALWI void ln_zero_slot(uint32_t s) {
     fill_tile_init();

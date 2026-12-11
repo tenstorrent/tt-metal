@@ -103,15 +103,15 @@ inline void sign_magnitude_count_to_float() {
 }  // namespace ckernel::sfpu
 #endif
 
-ALWI void snap_sfpu_init() { MATH((SFPU_UNARY_INIT(unused))); }
+ALWI void snap_sfpu_init() { MATH_WORK((SFPU_UNARY_INIT(unused))); }
 template <uint32_t inverse_step_bits>
 ALWI void snap_to_sign_magnitude_count_tile(uint32_t dst_index) {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, snap_to_sign_magnitude_count, (inverse_step_bits), dst_index, VectorMode::RC)));
 }
 template <uint32_t step_bits>
 ALWI void sign_magnitude_count_to_float_tile(uint32_t dst_index) {
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, sign_magnitude_count_to_float, (step_bits), dst_index, VectorMode::RC)));
 }
 

@@ -51,24 +51,24 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
                                        (dst_format == (std::uint32_t)DataFormat::UInt32) ||
                                        (dst_format == (std::uint32_t)DataFormat::Int32);
     if (enable_unpack_to_dest) {
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             true, false, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
-        MATH((llk_math_transpose_dest_init<false, true>()));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
+        MATH_SYNC((llk_math_transpose_dest_init<false, true>()));
     } else if (is_8bit_int) {
         // 8-bit integer (Int8/UInt8) transpose needs the int-FPU (ELWADD) A2D reconstruct path,
         // selected here via is_int_fpu_en. Ideally the LLK layer would infer this path from the
         // data format instead of selecting it here in the Compute API layer.
         // TODO: #46832.
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(true, true, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(true, true, icb)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<
               DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               true /*is_int_fpu_en*/>(icb)));
     } else {
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(true, true, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE>(true, true, icb)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(icb)));
     }
 #else
     const bool enable_unpack_to_dest =
@@ -76,21 +76,21 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
     if (enable_unpack_to_dest) {
         // UNP_DEST cannot transpose. transpose_tile returns the unpack loan before math transposes the tile in place.
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        UNPACK_WORK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<
               ckernel::DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(icb)));
-        MATH((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
+        MATH_SYNC((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
     } else {
-        UNPACK((llk_unpack_A_init<
+        UNPACK_WORK((llk_unpack_A_init<
                 BroadcastType::NONE,
                 false /*acc_to_dest*/,
                 EltwiseBinaryReuseDestType::NONE,
                 false /*unpack_to_dest*/>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::A2D, is_fp32_dest_acc_en>(icb)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::A2D, is_fp32_dest_acc_en>(icb)));
     }
 #endif
 
@@ -128,12 +128,12 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
     if (enable_unpack_to_dest) {
         UNPACK(
             (llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(icb, itile)));
-        UNPACK((llk_unpack_set_srcb_dummy_valid()));
-        MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(idst, icb)));
-        MATH((llk_math_transpose_dest<false, true>(idst)));
+        UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
+        MATH_WORK((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(idst, icb)));
+        MATH_WORK((llk_math_transpose_dest<false, true>(idst)));
     } else {
-        UNPACK((llk_unpack_A<BroadcastType::NONE, false>(icb, itile)));
-        MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(idst, icb)));
+        UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false>(icb, itile)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(idst, icb)));
     }
 #else
     const bool enable_unpack_to_dest =
@@ -142,19 +142,19 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
         // MOVD2B needs the dummy SrcB valid flag and must wait for the unpacker to finish writing to Dest.
         LLK_ASSERT(UnpackToDestEn, "32-bit transpose on Quasar requires unpack-to-dest to be enabled");
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
             icb, itile, idst)));
-        UNPACK((llk_unpack_set_srcb_dummy_valid()));
+        UNPACK_WORK((llk_unpack_set_srcb_dummy_valid()));
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        MATH((llk_math_eltwise_unary_datacopy<
+        MATH_WORK((llk_math_eltwise_unary_datacopy<
               ckernel::DataCopyType::A2D,
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(idst, icb)));
-        MATH((llk_math_transpose_dest(idst)));
+        MATH_WORK((llk_math_transpose_dest(idst)));
     } else {
-        UNPACK((llk_unpack_A<BroadcastType::NONE, false /*acc_to_dest*/>(icb, itile)));
-        MATH((llk_math_eltwise_unary_datacopy(idst, icb)));
+        UNPACK_WORK((llk_unpack_A<BroadcastType::NONE, false /*acc_to_dest*/>(icb, itile)));
+        MATH_WORK((llk_math_eltwise_unary_datacopy(idst, icb)));
     }
 #endif
 #endif

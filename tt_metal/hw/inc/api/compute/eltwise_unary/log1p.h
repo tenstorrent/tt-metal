@@ -18,7 +18,7 @@ namespace ckernel {
 
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log1p_tile_init() {
-    MATH(SFPU_UNARY_INIT_FN(log1p, sfpu::log1p_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(log1p, sfpu::log1p_init, (APPROX, fast_and_approx, is_fp32_dest_acc_en)));
 }
 
 // clang-format off
@@ -37,7 +37,7 @@ ALWI void log1p_tile_init() {
 // clang-format on
 template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void log1p_tile(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_log1p,

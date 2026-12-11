@@ -73,9 +73,9 @@ ALWI void reduce_init(
     } else {
         state_configure(icb, icb_scaler, ocb, call_line);
     }
-    UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
-    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
-    PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
+    MATH_WORK((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
+    PACK_WORK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
 }
 
 // clang-format off
@@ -96,17 +96,17 @@ ALWI void reduce_init(
 ALWI void reduce_uninit(std::uint32_t icb = 0) {
 #ifdef ARCH_QUASAR
     // (Quasar) Restore the formats a 2x MxFp4 column reduce set in reduce_init; no-op unless icb is MxFp4.
-    UNPACK((llk_unpack_AB_reduce_uninit(icb)));
-    MATH((llk_math_reduce_uninit(icb)));
+    UNPACK_WORK((llk_unpack_AB_reduce_uninit(icb)));
+    MATH_WORK((llk_math_reduce_uninit(icb)));
 #elif defined(ARCH_BLACKHOLE)
-    MATH((llk_math_reduce_uninit()));
+    MATH_WORK((llk_math_reduce_uninit()));
 #else
     // Required because MOVB2D/D2B depends on SrcA ALU Format - Hi/Lo16 does not work with Tf32 (only on WH)
     // This is needed because FP32 data from L1 that is unpacked to Src registers is reduced to Tf32
     // See _llk_math_reduce_init_ for more details
-    MATH((llk_math_reduce_uninit(icb)));
+    MATH_WORK((llk_math_reduce_uninit(icb)));
 #endif
-    PACK((llk_pack_reduce_mask_clear()));
+    PACK_WORK((llk_pack_reduce_mask_clear()));
 }
 
 // clang-format off
@@ -147,11 +147,11 @@ template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en =
 ALWI void reduce_tile(
     std::uint32_t icb, std::uint32_t icb_scaler, std::uint32_t itile, std::uint32_t itile_scaler, std::uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler, idst)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler, idst)));
 #else
-    MATH((llk_math_reduce<reduce_type, reduce_dim>(icb, icb_scaler, idst)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim>(icb, icb_scaler, idst)));
 #endif
-    UNPACK((llk_unpack_AB_reduce<reduce_type, reduce_dim>(icb, icb_scaler, itile, itile_scaler)));
+    UNPACK_WORK((llk_unpack_AB_reduce<reduce_type, reduce_dim>(icb, icb_scaler, itile, itile_scaler)));
 }
 
 // clang-format off
@@ -233,9 +233,9 @@ ALWI void reduce_tile_math(std::uint32_t idst, std::uint32_t num_faces = 4) {
         (num_faces <= MAX_NUM_FACES_C_DIM) ? static_cast<std::uint8_t>(1) : MAX_NUM_FACES_R_DIM,
         (num_faces <= MAX_NUM_FACES_C_DIM) ? static_cast<std::uint8_t>(num_faces) : MAX_NUM_FACES_C_DIM};
 #ifndef ARCH_QUASAR
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
 #else
-    MATH((llk_math_reduce<reduce_type, reduce_dim>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim>(idst, tensor_shape)));
 #endif
 }
 
@@ -254,9 +254,9 @@ ALWI void reduce_tile_math(std::uint32_t idst, std::uint32_t num_faces = 4) {
 template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_tile_math(std::uint32_t idst, const ckernel::TensorShape& tensor_shape) {
 #ifndef ARCH_QUASAR
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
 #else
-    MATH((llk_math_reduce<reduce_type, reduce_dim>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim>(idst, tensor_shape)));
 #endif
 }
 

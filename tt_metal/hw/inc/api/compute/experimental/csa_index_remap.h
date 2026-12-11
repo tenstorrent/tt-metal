@@ -14,12 +14,12 @@ namespace ckernel {
 #if defined(ARCH_BLACKHOLE)
 // Call before csa_index_remap, including when switching from another operation.
 // Re-establish the common SFPU configuration, address modifiers and counters.
-ALWI void csa_index_remap_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void csa_index_remap_init() { MATH_WORK(SFPU_UNARY_INIT(unused)); }
 
 template <std::uint32_t ROW_OFFSET>
 ALWI void csa_index_remap(std::uint32_t idst) {
     // RC_custom advances over the 32 destination rows that make up one tile.
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, _csa_index_remap_, (32, ROW_OFFSET), idst, VectorMode::RC_custom));
 }
 #endif

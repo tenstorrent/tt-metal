@@ -103,7 +103,7 @@ ALWI void eq_int_tile_dispatch(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void eq_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_eq_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_eq_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -116,7 +116,7 @@ ALWI void eq_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void ne_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_ne_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_ne_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -129,7 +129,7 @@ ALWI void ne_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void lt_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_lt_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_lt_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -142,7 +142,7 @@ ALWI void lt_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void gt_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_gt_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_gt_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -155,7 +155,7 @@ ALWI void gt_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void le_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_le_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_le_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -168,7 +168,7 @@ ALWI void le_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void ge_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_ge_int<
+    MATH_WORK((llk_math_eltwise_binary_sfpu_ge_int<
           APPROX,
           data_format,
           8 /*ITERATIONS*/,
@@ -185,72 +185,72 @@ ALWI void ge_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 template <DataFormat data_format>
 ALWI void eq_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_eq_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_eq_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for eq_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(eq_int)));
+    MATH_WORK((SFPU_BINARY_INIT(eq_int)));
 #endif
 }
 
 template <DataFormat data_format>
 ALWI void ne_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_ne_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_ne_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for ne_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(ne_int)));
+    MATH_WORK((SFPU_BINARY_INIT(ne_int)));
 #endif
 }
 
 template <DataFormat data_format>
 ALWI void lt_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_lt_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_lt_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for lt_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(lt_int)));
+    MATH_WORK((SFPU_BINARY_INIT(lt_int)));
 #endif
 }
 
 template <DataFormat data_format>
 ALWI void gt_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_gt_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_gt_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for gt_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(gt_int)));
+    MATH_WORK((SFPU_BINARY_INIT(gt_int)));
 #endif
 }
 
 template <DataFormat data_format>
 ALWI void le_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_le_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_le_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for le_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(le_int)));
+    MATH_WORK((SFPU_BINARY_INIT(le_int)));
 #endif
 }
 
 template <DataFormat data_format>
 ALWI void ge_int_tile_init() {
 #if defined(ARCH_QUASAR)
-    MATH((llk_math_eltwise_binary_sfpu_ge_int_init<APPROX, data_format>()));
+    MATH_WORK((llk_math_eltwise_binary_sfpu_ge_int_init<APPROX, data_format>()));
 #else
     static_assert(
         data_format == DataFormat::Int32 || data_format == DataFormat::UInt32 || data_format == DataFormat::UInt16,
         "Unsupported data format for ge_int. Supported data formats are: Int32, UInt32, UInt16");
-    MATH((SFPU_BINARY_INIT(ge_int)));
+    MATH_WORK((SFPU_BINARY_INIT(ge_int)));
 #endif
 }
 

@@ -80,7 +80,7 @@ void kernel_main() {
                     copy_tile(CB_IN_S, i, d++);
                 }
                 for (uint32_t k = 1; k < d; ++k) {
-                    MATH((_llk_math_eltwise_binary_sfpu_params_(sdpa_max_sfpi, 0, k, 0, VectorMode::RC)));
+                    MATH_WORK((_llk_math_eltwise_binary_sfpu_params_(sdpa_max_sfpi, 0, k, 0, VectorMode::RC)));
                 }
                 tile_regs_commit();
                 if (!first) {

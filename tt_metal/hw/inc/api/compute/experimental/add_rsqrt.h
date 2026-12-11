@@ -20,7 +20,7 @@ namespace ckernel {
  * Initialize for add + rsqrt operation: result = rsqrt(x + addend)
  * Useful for operations like RMSNorm: rsqrt(variance + epsilon)
  */
-ALWI void add_rsqrt_tile_init() { MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::init_add_rsqrt, (APPROX))); }
+ALWI void add_rsqrt_tile_init() { MATH_WORK(SFPU_UNARY_INIT_FN(rsqrt, sfpu::init_add_rsqrt, (APPROX))); }
 
 /**
  * Perform scale + add + rsqrt operation: result = rsqrt(x * input_scale + addend)
@@ -41,7 +41,7 @@ template <
     bool typed_bf16_store = false,
     uint32_t input_scale = 0x3f800000u>
 ALWI void add_rsqrt_tile(uint32_t idst, uint32_t addend) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_add_rsqrt,

@@ -282,7 +282,7 @@ struct DRAMStreamingExpertsMatmul {
             }
 
             if constexpr (CTArgs::fuse_silu) {
-                PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (false /*APPROXIMATE*/)));
+                PACK_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (false /*APPROXIMATE*/)));
             }
 
             cb_wait_front(CTArgs::cb_in0, num_tiles_k);
@@ -324,7 +324,7 @@ struct DRAMStreamingExpertsMatmul {
                             DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 
                         if constexpr (CTArgs::tile_r_dim <= 4) {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,
@@ -332,7 +332,7 @@ struct DRAMStreamingExpertsMatmul {
                                 0 /*dst_index*/,
                                 VectorMode::R));
                         } else if constexpr (CTArgs::tile_r_dim == 8) {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,
@@ -340,7 +340,7 @@ struct DRAMStreamingExpertsMatmul {
                                 0 /*dst_index*/,
                                 VectorMode::R));
                         } else {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,

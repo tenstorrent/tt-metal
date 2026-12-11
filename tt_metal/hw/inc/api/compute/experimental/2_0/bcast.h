@@ -69,14 +69,14 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> /*src*/) {
     // 32-bit register formats use the unpack-to-dest A2D path (SrcB is only 19 bits wide); folds to a constant.
     constexpr bool enable_unpack_to_dest = is_unpack_to_dest<Format, is_fp32_dest_acc_en>();
     constexpr DataCopyType dcopy = detail::unary_bcast_dcopy<bcast_type, Format, is_fp32_dest_acc_en>();
-    UNPACK((llk_unpack_A_init<
+    UNPACK_WORK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             bcast_type,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE,
             enable_unpack_to_dest>()));
-    MATH((llk_math_eltwise_unary_datacopy_init<
+    MATH_WORK((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           dcopy,
           is_fp32_dest_acc_en,
@@ -111,14 +111,14 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
         "unary_bcast_tile: illegal tile shape (face_r_dim must be 1/2/4/8/16, total faces 1/2/4).");
     constexpr bool enable_unpack_to_dest = is_unpack_to_dest<Format, is_fp32_dest_acc_en>();
     constexpr DataCopyType dcopy = detail::unary_bcast_dcopy<bcast_type, Format, is_fp32_dest_acc_en>();
-    UNPACK((llk_unpack_A<
+    UNPACK_WORK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             bcast_type,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE,
             enable_unpack_to_dest>(src.l1_address)));
-    MATH((llk_math_eltwise_unary_datacopy<
+    MATH_WORK((llk_math_eltwise_unary_datacopy<
           LLKOperand<Format, Shape>::descriptor,
           dcopy,
           is_fp32_dest_acc_en,
@@ -158,12 +158,12 @@ ALWI void bcast_init(LLKOperand<AFormat, AShape> /*a*/) {
     static_assert(tBcastDim != BroadcastType::NONE, "bcast_init: use add/sub/mul_init for BroadcastType::NONE.");
     // ADD/SUB use LoFi (no fidelity multiplier), MUL uses MATH_FIDELITY; the ternary must stay inside MATH()
     // since MATH_FIDELITY is a MATH-thread-only macro.
-    MATH((llk_math_eltwise_binary_init<
+    MATH_WORK((llk_math_eltwise_binary_init<
           LLKOperand<AFormat, AShape>::descriptor,
           tBcastOp,
           tBcastDim,
           (tBcastOp == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi>()));
-    UNPACK((llk_unpack_AB_init<LLKOperand<AFormat, AShape>::descriptor, tBcastDim>(ckernel::Transpose::None)));
+    UNPACK_WORK((llk_unpack_AB_init<LLKOperand<AFormat, AShape>::descriptor, tBcastDim>(ckernel::Transpose::None)));
 }
 
 // clang-format off
@@ -207,14 +207,14 @@ ALWI void any_tiles_bcast(
     // bcast_row_idx selects which row of B's tile the ROW broadcast reads; ignored by COL / SCALAR.
     // ADD/SUB use LoFi (no fidelity multiplier), MUL uses MATH_FIDELITY; the ternary must stay inside MATH()
     // since MATH_FIDELITY is a MATH-thread-only macro.
-    MATH((llk_math_eltwise_binary<
+    MATH_WORK((llk_math_eltwise_binary<
           LLKOperand<AFormat, AShape>::descriptor,
           tBcastOp,
           tBcastDim,
           is_fp32_dest_acc_en,
           (tBcastOp == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi,
           EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, tBcastDim, static_cast<std::uint8_t>(BFormat)>(
+    UNPACK_WORK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, tBcastDim, static_cast<std::uint8_t>(BFormat)>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1), bcast_row_idx)));
 }
 

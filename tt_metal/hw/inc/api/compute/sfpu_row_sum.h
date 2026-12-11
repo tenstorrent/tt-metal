@@ -61,7 +61,7 @@ template <uint32_t BAND>
 ALWI void sfpu_row_sum_band(uint32_t idst) {
     static_assert(BAND < 8, "sfpu_row_sum_band: a band index is 0..7");
     MATH(SAN_HOOK(unsupported()));
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_row_sum_band,
@@ -97,7 +97,7 @@ ALWI void sfpu_row_sum_band_pair(uint32_t idst) {
     static_assert(BAND_A < 8 && BAND_B < 8, "sfpu_row_sum_band_pair: a band index is 0..7");
     static_assert(BAND_A != BAND_B, "sfpu_row_sum_band_pair: the two bands must differ");
     MATH(SAN_HOOK(unsupported()));
-    MATH((SFPU_UNARY_CALL(
+    MATH_WORK((SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_row_sum_band_pair,
@@ -109,7 +109,7 @@ ALWI void sfpu_row_sum_band_pair(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void sfpu_row_sum_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void sfpu_row_sum_init() { MATH_WORK(SFPU_UNARY_INIT(unused)); }
 #endif  // ARCH_QUASAR
 
 }  // namespace ckernel

@@ -277,7 +277,7 @@ ALWI void topk_local_sort_lanes(
     int i_start_phase = 0,
     int i_end_step = 0,
     int i_start_step = 0) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_bitonic_topk_phases_steps_lanes,

@@ -104,7 +104,7 @@ void kernel_main() {
             reconfig_data_format(CB_WGU, CB_XT);
             pack_reconfig_data_format(CB_GUP);
             matmul_block_init(CB_XT, CB_WGU, false, SUBA, 1, KC);
-            PACK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(kc > 0 ? 1 : 0)));
             for (uint32_t r = 0; r < mt; ++r) {
                 for (uint32_t nb = 0; nb < GU_T / SUBA; ++nb) {
                     tile_regs_acquire();
@@ -119,7 +119,7 @@ void kernel_main() {
                     tile_regs_release();
                 }
             }
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
             cb_pop_front(CB_WGU, KC * GU_T);
             cb_pop_front(CB_XT, MG * KC);
         }

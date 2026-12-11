@@ -31,7 +31,7 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void softplus_tile(uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold) {
-    MATH(SFPU_UNARY_CALL(
+    MATH_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_softplus,
@@ -58,9 +58,9 @@ ALWI void softplus_tile_init() {
     // programmable constants once per init rather than on every face. Wormhole and
     // Blackhole dispatch softplus_init from the one-arg op switch.
 #ifdef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT_FN(softplus, sfpu::softplus_init, (is_fp32_dest_acc_en)));
+    MATH_WORK(SFPU_UNARY_INIT_FN(softplus, sfpu::softplus_init, (is_fp32_dest_acc_en)));
 #else
-    MATH(SFPU_UNARY_INIT(softplus));
+    MATH_WORK(SFPU_UNARY_INIT(softplus));
 #endif
 }
 
@@ -68,7 +68,7 @@ ALWI void softplus_tile_init() {
 // Pack-thread variants: Quasar has no pack-thread SFPU, so these are gated off there.
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void softplus_tile_pack(uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold) {
-    PACK(SFPU_UNARY_CALL(
+    PACK_WORK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_softplus,
@@ -80,7 +80,7 @@ ALWI void softplus_tile_pack(uint32_t idst, uint32_t beta, uint32_t beta_recipro
         threshold));
 }
 
-ALWI void softplus_tile_init_pack() { PACK(SFPU_UNARY_INIT(softplus)); }
+ALWI void softplus_tile_init_pack() { PACK_WORK(SFPU_UNARY_INIT(softplus)); }
 #endif  // !ARCH_QUASAR
 
 }  // namespace ckernel

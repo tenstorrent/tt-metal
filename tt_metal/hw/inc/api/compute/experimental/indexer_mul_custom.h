@@ -29,8 +29,8 @@ namespace ckernel {
 ALWI void mul_bcast_cols_init_short_custom(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);
-    MATH((llk_math_eltwise_binary_mul_bcast_cols_init_custom<MATH_FIDELITY>(icb0, icb1)));
-    UNPACK((llk_unpack_AB_sub_bcast_col_init_custom(icb0, icb1)));
+    MATH_WORK((llk_math_eltwise_binary_mul_bcast_cols_init_custom<MATH_FIDELITY>(icb0, icb1)));
+    UNPACK_WORK((llk_unpack_AB_sub_bcast_col_init_custom(icb0, icb1)));
 }
 
 // itile0 = base SrcA (qk) tile of head h's column run (ct_dim consecutive tiles); itile1 = w[h].
@@ -41,8 +41,8 @@ ALWI void mul_tiles_bcast_cols_custom(
     std::uint32_t itile1,
     std::uint32_t idst,
     std::uint32_t ct_dim) {
-    MATH((llk_math_eltwise_binary_mul_bcast_cols_custom<MATH_FIDELITY>(idst, ct_dim)));
-    UNPACK((llk_unpack_AB_sub_bcast_col_custom(icb0, icb1, itile0, itile1, ct_dim)));
+    MATH_WORK((llk_math_eltwise_binary_mul_bcast_cols_custom<MATH_FIDELITY>(idst, ct_dim)));
+    UNPACK_WORK((llk_unpack_AB_sub_bcast_col_custom(icb0, icb1, itile0, itile1, ct_dim)));
 }
 
 #endif

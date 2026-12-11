@@ -36,7 +36,7 @@ namespace ckernel {
 template <DataFormat data_format, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, bool fast_interpolate = false>
 ALWI void lerp_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst) {
 #ifdef ARCH_BLACKHOLE
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_lerp,
@@ -47,7 +47,7 @@ ALWI void lerp_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t ods
         odst,
         VectorMode::None)));
 #else
-    MATH((SFPU_TERNARY_CALL(
+    MATH_WORK((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_lerp,
@@ -65,7 +65,7 @@ ALWI void lerp_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t ods
  */
 template <bool fast_interpolate = false>
 ALWI void lerp_tile_init() {
-    MATH((SFPU_TERNARY_INIT_FN(lerp, sfpu::lerp_init, (APPROX, fast_interpolate))));
+    MATH_WORK((SFPU_TERNARY_INIT_FN(lerp, sfpu::lerp_init, (APPROX, fast_interpolate))));
 }
 
 }  // namespace ckernel

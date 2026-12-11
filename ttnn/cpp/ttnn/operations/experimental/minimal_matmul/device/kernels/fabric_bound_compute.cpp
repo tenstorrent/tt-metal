@@ -690,12 +690,12 @@ void kernel_main() {
                     cb_in1.pop_front(in1_block_num_tiles);
                 }
                 if (k_block == 0) {
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    PACK_WORK((llk_pack_reconfig_l1_acc(1)));
                 }
             }
 
             cb_intermediate.push_back(out_block_num_tiles);
-            PACK((llk_pack_reconfig_l1_acc(0)));
+            PACK_WORK((llk_pack_reconfig_l1_acc(0)));
 #ifdef GATHER_IN1
             matmul_set_in1_column_stride(in0_cb, 1);
 #endif

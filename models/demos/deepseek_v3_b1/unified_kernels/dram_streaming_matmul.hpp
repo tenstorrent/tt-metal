@@ -279,7 +279,7 @@ struct DRAMStreamingMatmul {
             }
 
             if constexpr (CTArgs::fuse_silu) {
-                PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
+                PACK_WORK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true /*APPROXIMATE*/)));
             } else {
                 pack_block_contiguous_init(CTArgs::cb_out);
             }
@@ -323,7 +323,7 @@ struct DRAMStreamingMatmul {
                             DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 
                         if constexpr (CTArgs::tile_r_dim <= 4) {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,
@@ -331,7 +331,7 @@ struct DRAMStreamingMatmul {
                                 0 /*dst_index*/,
                                 VectorMode::R));
                         } else if constexpr (CTArgs::tile_r_dim == 8) {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,
@@ -339,7 +339,7 @@ struct DRAMStreamingMatmul {
                                 0 /*dst_index*/,
                                 VectorMode::R));
                         } else {
-                            PACK(SFPU_UNARY_CALL(
+                            PACK_WORK(SFPU_UNARY_CALL(
                                 DST_SYNC_MODE,
                                 DST_ACCUM_MODE,
                                 calculate_silu,

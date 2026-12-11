@@ -64,9 +64,9 @@ ALWI void reduce_init(LLKOperand<DF, DS> /*data*/, LLKOperand<SF, SS> /*scaler*/
         !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || same_tile_shape(DS, SS),
         "reduce_init: REDUCE_ROW (non-MAX) unpacks the scaler with the data's face geometry, so they need the same "
         "tile shape.");
-    UNPACK((llk_unpack_AB_reduce_init_impl<reduce_type, reduce_dim>(DS, SS)));
-    MATH((llk_math_reduce_init_impl<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(DS)));
-    PACK((llk_pack_reduce_mask_config_impl<reduce_dim, PackMode::Default>(OS)));
+    UNPACK_WORK((llk_unpack_AB_reduce_init_impl<reduce_type, reduce_dim>(DS, SS)));
+    MATH_WORK((llk_math_reduce_init_impl<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(DS)));
+    PACK_WORK((llk_pack_reduce_mask_config_impl<reduce_dim, PackMode::Default>(OS)));
 }
 
 // clang-format off
@@ -127,8 +127,8 @@ ALWI void reduce_tile(
     static_assert(
         !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DF == SF,
         "reduce_tile: REDUCE_ROW (non-MAX) swaps SrcA/SrcB, so data and scaler must have the same data format.");
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, DS)));
-    UNPACK((llk_unpack_AB_reduce_impl<reduce_type, reduce_dim>(
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, DS)));
+    UNPACK_WORK((llk_unpack_AB_reduce_impl<reduce_type, reduce_dim>(
         detail::tile_address(data, itile), detail::tile_address(scaler, itile_scaler))));
 }
 
@@ -190,7 +190,7 @@ ALWI void reduce_block(
 template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_tile_math(std::uint32_t idst, std::uint32_t num_faces = MAX_NUM_FACES) {
     SAN_HOOK(unsupported());
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(
         idst, tensor_shape_from_num_faces(MAX_FACE_R_DIM, num_faces))));
 }
 
@@ -209,7 +209,7 @@ ALWI void reduce_tile_math(std::uint32_t idst, std::uint32_t num_faces = MAX_NUM
 template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void reduce_tile_math(std::uint32_t idst, const ckernel::TensorShape& tensor_shape) {
     SAN_HOOK(unsupported());
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
+    MATH_WORK((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
 }
 
 // clang-format off
@@ -219,8 +219,8 @@ ALWI void reduce_tile_math(std::uint32_t idst, const ckernel::TensorShape& tenso
 // clang-format on
 ALWI void reduce_uninit() {
     SAN_HOOK(unsupported());
-    MATH((llk_math_reduce_uninit()));
-    PACK((llk_pack_reduce_mask_clear()));
+    MATH_WORK((llk_math_reduce_uninit()));
+    PACK_WORK((llk_pack_reduce_mask_clear()));
 }
 
 }  // namespace experimental

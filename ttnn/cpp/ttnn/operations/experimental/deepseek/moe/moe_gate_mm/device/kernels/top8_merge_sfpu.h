@@ -445,11 +445,11 @@ inline void _llk_math_top8_merge_() {
 /**
  * @brief Initializes the cross-core top-8 merge SFPU operation.
  */
-inline void top8_merge_init() { MATH((_llk_math_top8_merge_init_())); }
+inline void top8_merge_init() { MATH_WORK((_llk_math_top8_merge_init_())); }
 
 template <std::uint32_t column_idx>
 ALWI void top8_merge() {
-    MATH((_llk_math_top8_merge_<column_idx>()));
+    MATH_WORK((_llk_math_top8_merge_<column_idx>()));
 }
 
 }  // namespace ckernel

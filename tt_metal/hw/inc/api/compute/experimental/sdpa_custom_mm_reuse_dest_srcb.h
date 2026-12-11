@@ -49,16 +49,16 @@ ALWI void sdpa_custom_mm_reuse_dest_srcb_block_init(
     std::uint32_t kt_dim = 1,
     std::uint32_t nt_dim = 1) {
     // Intentionally swap in0 and in1 as operation specific hw_configures are deprecated
-    UNPACK((llk_unpack_hw_configure<DST_ACCUM_MODE>(in1_cb_id, in0_cb_id)));
-    UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, transpose, nt_dim)));
+    UNPACK_WORK((llk_unpack_hw_configure<DST_ACCUM_MODE>(in1_cb_id, in0_cb_id)));
+    UNPACK_WORK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, transpose, nt_dim)));
 
-    MATH((llk_math_sdpa_custom_mm_reuse_dest_srcb_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, kt_dim)));
-    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
-    MATH((llk_math_hw_configure<DST_ACCUM_MODE>(in0_cb_id, in1_cb_id)));
+    MATH_WORK((llk_math_sdpa_custom_mm_reuse_dest_srcb_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, kt_dim)));
+    MATH_SYNC((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH_WORK((llk_math_hw_configure<DST_ACCUM_MODE>(in0_cb_id, in1_cb_id)));
 
-    PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(out_cb_id)));
-    PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
-    PACK((llk_pack_dest_init<DST_ACCUM_MODE, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_WORK((llk_pack_hw_configure<DST_ACCUM_MODE>(out_cb_id)));
+    PACK_WORK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<DST_ACCUM_MODE, ckernel::PackMode::Default>(out_cb_id)));
 }
 
 ALWI void sdpa_custom_mm_reuse_dest_srcb_block_init_short(
@@ -68,8 +68,8 @@ ALWI void sdpa_custom_mm_reuse_dest_srcb_block_init_short(
     const std::uint32_t transpose = 0,
     std::uint32_t kt_dim = 1,
     std::uint32_t nt_dim = 1) {
-    UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, transpose, nt_dim)));
-    MATH((llk_math_sdpa_custom_mm_reuse_dest_srcb_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, kt_dim)));
+    UNPACK_WORK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, transpose, nt_dim)));
+    MATH_WORK((llk_math_sdpa_custom_mm_reuse_dest_srcb_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, kt_dim)));
 }
 
 // clang-format off
@@ -121,10 +121,10 @@ ALWI void sdpa_custom_mm_reuse_dest_srcb_block(
     std::uint32_t nt_dim,
     std::uint32_t in1_k_stride = 1,
     bool signal_output = false) {
-    UNPACK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
-    UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb(
+    UNPACK_WORK((llk_unpack_A_sdpa_set_srcb_dummy_valid()));
+    UNPACK_WORK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb(
         in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, nt_dim, in1_k_stride)));
-    MATH((llk_math_sdpa_custom_mm_reuse_dest_srcb<MATH_FIDELITY, output_granularity, input_granularity>(
+    MATH_WORK((llk_math_sdpa_custom_mm_reuse_dest_srcb<MATH_FIDELITY, output_granularity, input_granularity>(
         isrc, idst, transpose, kt_dim, nt_dim, signal_output)));
 }
 

@@ -108,7 +108,7 @@ void kernel_main() {
     // long bf16-DEST accumulations 2-5% high, which compounds across layers into lower end-to-end KV
     // PCC. The PRNG is reseeded on every launch so the rounding, and so the output, is bitwise
     // reproducible.
-    UNPACK((_llk_unpack_configure_stoch_rnd_<ckernel::StochRndType::Fpu>()));
+    UNPACK_WORK((_llk_unpack_configure_stoch_rnd_<ckernel::StochRndType::Fpu>()));
     MATH((ckernel::init_prng_seed(0x5EED1234u)));
     // First pass: every expert above the threshold, on the whole grid.
     hyb_unified::kernel_main();

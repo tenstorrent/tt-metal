@@ -35,9 +35,9 @@ namespace ckernel {
  */
 [[deprecated("Use tile_regs_acquire() instead")]]
 ALWI void acquire_dst() {
-    MATH((llk_math_wait_for_dest_available()));
+    MATH_SYNC((llk_math_wait_for_dest_available()));
 
-    PACK((llk_packer_wait_for_math_done()));
+    PACK_SYNC((llk_packer_wait_for_math_done()));
 }
 
 // new APIs, TODO: migrate all kernels to these
@@ -50,7 +50,7 @@ ALWI void acquire_dst() {
  * NOTE: On Quasar, unpack-to-dest copies need a loan from MATH: wrap them in tile_regs_borrow and
  * tile_regs_return.
  */
-ALWI void tile_regs_acquire() { MATH((llk_math_wait_for_dest_available())); }
+ALWI void tile_regs_acquire() { MATH_SYNC((llk_math_wait_for_dest_available())); }
 
 /**
  * Acquire an exclusive lock on the DST register for the PACK thread.
@@ -58,7 +58,7 @@ ALWI void tile_regs_acquire() { MATH((llk_math_wait_for_dest_available())); }
  * This is a blocking function, i.e. this function will wait until the lock is acquired.
  */
 ALWI void tile_regs_wait() {
-    PACK((llk_packer_wait_for_math_done()));
+    PACK_SYNC((llk_packer_wait_for_math_done()));
 }
 
 /**
@@ -77,8 +77,8 @@ ALWI void tile_regs_wait() {
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 [[deprecated("Use tile_regs_release() instead")]]
 ALWI void release_dst() {
-    MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-    PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+    PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
 }
 
 // new APIs, TODO: migrate all kernels to these
@@ -90,7 +90,7 @@ ALWI void release_dst() {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tile_regs_commit() {
-    MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
 }
 
 /**
@@ -100,7 +100,7 @@ ALWI void tile_regs_commit() {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tile_regs_release() {
-    PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+    PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
 }
 
 #ifndef ARCH_QUASAR
