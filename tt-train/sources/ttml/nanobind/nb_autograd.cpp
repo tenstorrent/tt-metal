@@ -241,6 +241,14 @@ void py_module(nb::module_& m) {
         py_auto_context.def("set_seed", &AutoContext::set_seed, nb::arg("seed"), "Set seed");
         py_auto_context.def("get_seed", &AutoContext::get_seed, "Get seed");
         py_auto_context.def(
+            "set_fp32_gradient_accumulation",
+            &AutoContext::set_fp32_gradient_accumulation,
+            nb::arg("enabled"),
+            "Keep and sum the gradients of fp32 parameters in fp32 (accumulation and the DP sum); the optimizer gets "
+            "them rounded to bf16 once");
+        py_auto_context.def(
+            "fp32_gradient_accumulation", &AutoContext::fp32_gradient_accumulation, "Whether fp32 accumulation is on");
+        py_auto_context.def(
             "get_generator_state", &AutoContext::get_generator_state, "Serialize the RNG generator state");
         py_auto_context.def(
             "set_generator_state",

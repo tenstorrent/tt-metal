@@ -90,6 +90,9 @@ void AdamW::step() {
             }
 
             auto gradients = theta_ptr->get_grad();
+            if (gradients.dtype() == ttnn::DataType::FLOAT32) {  // fp32 gradient accumulation: the kernel takes bf16
+                gradients = ttnn::typecast(gradients, ttnn::DataType::BFLOAT16);
+            }
             // The kernel updates the parameter and its state in place: write through the native tensors.
             auto param = theta_ptr->get_value_for_update();
             auto exp_avg = m_exp_avg.at(name)->get_value_for_update();

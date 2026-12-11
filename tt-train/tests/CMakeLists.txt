@@ -57,6 +57,7 @@ set(SOURCES
     ops/cross_entropy_fw_op_test.cpp
     ops/select_target_logit_op_test.cpp
     ops/subtract_at_target_op_test.cpp
+    ops/grouped_dynamic_causal_conv_op_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp

@@ -53,12 +53,11 @@
 // into a second CB that the writer kernel stores to DRAM for the KV kernel. u is computed
 // directly from dY and Y using the identity above.
 //
-// Processing order (each step only when one of the requested outputs needs it):
+// Processing order:
 //   for each query row q:
-//     compute u_scalar = rowsum(dY[q] ⊙ Y[q])            // grad_Q, u_scaler output
-//     [HAS_GATE] compute dO[q] = dY[q] ⊙ σ(G[q])         // grad_Q, gated dO output
-//     [HAS_GATE] compute dG[q] = dY[q] ⊙ Y[q] ⊙ (1 − σ(G[q]))  // grad_gate output
-//     for each K/V row k:                                // grad_Q only
+//     compute u_scalar = rowsum(dY[q] ⊙ Y[q])
+//     [HAS_GATE] compute dO[q] = dY[q] ⊙ σ(G[q]), dG[q] = dY[q] ⊙ Y[q] ⊙ (1 − σ(G[q]))
+//     for each K/V row k:
 //       P[q,k] = softmax(Q[q] @ K[k]^T / sqrt(d) + mask[q,k])  // recomputed
 //       dP[q,k] = dO[q] @ V[k]^T
 //       dS[q,k] = P[q,k] * (dP[q,k] - u_scalar) * scale
@@ -75,42 +74,7 @@ constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);      // sqrt(Et) -
 constexpr uint32_t minus_one_bits = get_compile_time_arg_val(5);   // used to transform mask from 1/0 to 0/-1
 constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(6);  // used to transform mask from 0/-1 to 0/-inf
 constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size for update_grad_query (divides qWt)
-
-// Which outputs to produce. Without grad_Q there is no K/V loop and Q, K, V, the mask, the intermediates and the
-// dP/dS/dQ CBs do not exist; u_scaler and the gate outputs only need dY, Y and G.
-#ifdef COMPUTE_GRAD_QUERY
-constexpr bool compute_grad_query = true;
-#else
-constexpr bool compute_grad_query = false;
-#endif
-
-#ifdef COMPUTE_U_SCALER
-constexpr bool compute_u_scaler = true;
-#else
-constexpr bool compute_u_scaler = false;
-#endif
-
-#ifdef COMPUTE_GRAD_GATE
-constexpr bool compute_grad_gate = true;
-#else
-constexpr bool compute_grad_gate = false;
-#endif
-
-#ifdef COMPUTE_GATED_GRAD_OUTPUT
-constexpr bool compute_gated_grad_output = true;
-#else
-constexpr bool compute_gated_grad_output = false;
-#endif
-
-// The program factory derives from the flags above whether this kernel computes u = rowsum(dY * Y) (COMPUTE_U) and
-// reads Y (READ_ATTN_OUTPUT) and G (READ_GATE). u and the gate helper are preprocessor conditions rather than
-// `if constexpr`: outside a template a discarded branch is still instantiated, and the helpers static_assert that
-// they have something to produce.
-#ifdef READ_ATTN_OUTPUT
-constexpr bool read_attn_output = true;
-#else
-constexpr bool read_attn_output = false;
-#endif
+constexpr uint32_t Kt = get_compile_time_arg_val(8);               // key/value seq len in tiles; equals Ht for causal
 
 constexpr uint32_t cb_grad_output = tt::CBIndex::c_0;  // Gradient w.r.t. output
 constexpr uint32_t cb_attn_output = tt::CBIndex::c_1;  // (Gated) attention output from forward pass
@@ -129,6 +93,14 @@ constexpr uint32_t cb_grad_scores = tt::CBIndex::c_11;        // Gradient w.r.t.
 constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_12;       // u_scalar per row
 constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;         // Output: grad_Q
 constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;    // Output: u_scaler to DRAM for KV kernel
+constexpr uint32_t cb_u_exact = tt::CBIndex::c_19;            // FP32 partial sums of u (UnpackToDestFp32)
+constexpr uint32_t cb_u_lo = tt::CBIndex::c_20;               // their TF32 remainder
+constexpr uint32_t cb_p_mm = tt::CBIndex::c_21;               // P, default unpack mode, for P @ K
+constexpr uint32_t cb_pk_accum = tt::CBIndex::c_22;           // sum_j P_j K_j (UnpackToDestFp32)
+constexpr uint32_t cb_ds_default = tt::CBIndex::c_23;         // scratch for the dS row sums
+constexpr uint32_t cb_ds_sum = tt::CBIndex::c_24;             // running dS sum (UnpackToDestFp32)
+constexpr uint32_t cb_r = tt::CBIndex::c_25;                  // dS row sums in every column (UnpackToDestFp32)
+constexpr uint32_t inv_scaler_bits = INV_SCALER_BITS;         // 1 / scaler
 #ifdef HAS_GATE
 constexpr uint32_t cb_gate = tt::CBIndex::c_15;                     // Input: gate G
 constexpr uint32_t cb_grad_gate = tt::CBIndex::c_16;                // Output: grad_gate
@@ -145,19 +117,40 @@ const uint32_t v_tiles = vWt;             // V/dO/O inner dim tiles
 const uint32_t num_of_interm_tiles = 1U;  // single FP32 logsumexp tile per Q row
 
 /**
- * The grad_Q part of one query row, the K/V loop:
+ * Process a single row of the SDPA backward Q computation.
+ * This function handles the full backward attention computation for one query row:
  * - Recompute P = softmax(Q @ K^T / sqrt(d) + mask) using stored intermediates
  * - Compute dP = dO @ V^T
  * - Compute dS = P * (dP - u) * scale (softmax backward)
- * - Accumulate dQ += dS @ K, then pack dQ
- * Expects u_scalar in cb_u_scalar_row and, with a gate, the gated dO in cb_gated_grad_output_local; pops both.
+ * - Accumulate dQ += dS @ K
  *
  * @param global_row_idx The global row index (across all batches/heads/sequences)
  */
-FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
+FORCE_INLINE void process_single_row(uint32_t global_row_idx, [[maybe_unused]] uint32_t local_row = 0U) {
+    cb_wait_front(cb_attn_output, v_tiles);
+    cb_wait_front(cb_grad_output, v_tiles);
     cb_wait_front(cb_query, qk_tiles);
 
+    compute_u_scalar_row(
+        cb_grad_output,
+        cb_attn_output,
+        cb_u_scalar_row,
+        cb_mat_mul_reduction,
+        v_tiles,
+        scaler_bits,
+        cb_u_scaler_output,
+        cb_u_exact,
+        cb_u_lo);
+
 #ifdef HAS_GATE
+    compute_gated_grad_output_and_grad_gate(
+        cb_grad_output,
+        cb_attn_output,
+        cb_gate,
+        cb_gated_grad_output_local,
+        cb_gated_grad_output,
+        cb_grad_gate,
+        v_tiles);
     cb_wait_front(cb_gated_grad_output_local, v_tiles);
     // The gate helper leaves PACK in BF16; the loop below only reconfigures conditionally
     // from FP32, so restore FP32 here.
@@ -168,8 +161,11 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
 
 #ifdef CAUSAL_MASK
     const uint32_t num_kv_tiles_to_process = q_row_tile + 1;
+#elif defined(KV_RANGES)
+    // The reader sends only this row's key tile ranges; their length is a runtime argument after the start row.
+    const uint32_t num_kv_tiles_to_process = get_arg_val<uint32_t>(1U + local_row);
 #else
-    const uint32_t num_kv_tiles_to_process = Ht;
+    const uint32_t num_kv_tiles_to_process = Kt;
 #endif
 
     cb_wait_front(cb_intermediates, num_of_interm_tiles);
@@ -213,16 +209,21 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_attention_weights, onetile);
+        cb_reserve_back(cb_p_mm, onetile);
         // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
         pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
         pack_tile(matmul_accum_reg, cb_attention_weights);
+        pack_reconfig_data_format(cb_attention_weights, cb_p_mm);
+        pack_tile(matmul_accum_reg, cb_p_mm);
         tile_regs_release();
         cb_push_back(cb_attention_weights, onetile);
+        cb_push_back(cb_p_mm, onetile);
 
         compute_grad_attn_weights(
             cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
 
-        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_scalar_row, scaler_bits, cb_grad_scores);
+        compute_grad_scores(
+            cb_grad_attn_weights, cb_attention_weights, cb_u_exact, scaler_bits, cb_grad_scores, cb_ds_sum, h == 0);
 
         update_grad_query(
             cb_grad_scores,
@@ -232,6 +233,9 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
             block_size,
             /* do_accumulate */ (h > 0));
         cb_wait_front(cb_grad_query_accum, qk_tiles);
+        // sum_j P_j K_j, for finalize_grad_query_row's row-sum correction.
+        update_grad_query(cb_p_mm, cb_key, cb_pk_accum, qk_tiles, block_size, /* do_accumulate */ (h > 0));
+        cb_wait_front(cb_pk_accum, qk_tiles);
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
@@ -239,63 +243,28 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
         cb_pop_front(cb_grad_attn_weights, onetile);
     }
 
-    pack_tiles_to_output(cb_grad_query_accum, cb_grad_query, qk_tiles);
+    finalize_grad_query_row<inv_scaler_bits>(
+        cb_ds_sum,
+        cb_ds_default,
+        cb_u_lo,
+        cb_mat_mul_reduction,
+        cb_r,
+        cb_u_exact,
+        cb_u_scaler_output,
+        cb_grad_query_accum,
+        cb_pk_accum,
+        cb_grad_query,
+        qk_tiles);
 
 #ifdef HAS_GATE
     cb_pop_front(cb_gated_grad_output_local, v_tiles);
-#endif
-    cb_pop_front(cb_u_scalar_row, onetile);
-    cb_pop_front(cb_intermediates, num_of_interm_tiles);
-    cb_pop_front(cb_query, qk_tiles);
-}
-
-/**
- * Process a single row of the SDPA backward Q computation: u_scalar = rowsum(dY * Y), the gate outputs, and the
- * K/V loop for grad_Q, each only when requested.
- *
- * @param global_row_idx The global row index (across all batches/heads/sequences)
- */
-FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
-    if constexpr (read_attn_output) {
-        cb_wait_front(cb_attn_output, v_tiles);
-    }
-    cb_wait_front(cb_grad_output, v_tiles);
-
-#ifdef COMPUTE_U
-    compute_u_scalar_row</* PackLocal */ compute_grad_query, /* PackOutput */ compute_u_scaler>(
-        cb_grad_output,
-        cb_attn_output,
-        cb_u_scalar_row,
-        cb_mat_mul_reduction,
-        v_tiles,
-        scaler_bits,
-        cb_u_scaler_output);
-#endif
-
-#ifdef READ_GATE
-    compute_gated_grad_output_and_grad_gate<
-        /* PackLocal */ compute_grad_query,
-        /* PackOutput */ compute_gated_grad_output,
-        /* PackGradGate */ compute_grad_gate>(
-        cb_grad_output,
-        cb_attn_output,
-        cb_gate,
-        cb_gated_grad_output_local,
-        cb_gated_grad_output,
-        cb_grad_gate,
-        v_tiles);
-#endif
-
-    if constexpr (compute_grad_query) {
-        process_kv_loop(global_row_idx);
-    }
-
-#ifdef READ_GATE
     cb_pop_front(cb_gate, v_tiles);
 #endif
-    if constexpr (read_attn_output) {
-        cb_pop_front(cb_attn_output, v_tiles);
-    }
+    cb_pop_front(cb_u_scalar_row, onetile);
+    cb_pop_front(cb_u_exact, onetile);
+    cb_pop_front(cb_intermediates, num_of_interm_tiles);
+    cb_pop_front(cb_query, qk_tiles);
+    cb_pop_front(cb_attn_output, v_tiles);
     cb_pop_front(cb_grad_output, v_tiles);
 }
 
@@ -309,23 +278,13 @@ void kernel_main() {
     const uint32_t num_pairs = get_arg_val<uint32_t>(1);
 #endif
 
-    if constexpr (compute_grad_query) {
-        compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
-        copy_init(cb_query);
-    } else {
-        // cb_query and cb_key only exist for grad_Q, and Y not for the gated dO alone; dY always does. Every helper
-        // reconfigures its own unpack/pack formats.
-        compute_kernel_hw_startup(cb_grad_output, cb_grad_output, cb_grad_output);
-    }
+    compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
+    copy_init(cb_query);
 
-#ifdef COMPUTE_U
     cb_wait_front(cb_mat_mul_reduction, onetile);
-#endif
-    if constexpr (compute_grad_query) {
-        // compute_kernel_hw_startup above does the one-time HW config; each matmul site below
-        // re-establishes its state with reconfig_data_format + matmul_init.
-        matmul_init(cb_query, cb_key);
-    }
+    // compute_kernel_hw_startup above does the one-time HW config; each matmul site below
+    // re-establishes its state with reconfig_data_format + matmul_init.
+    matmul_init(cb_query, cb_key);
 
 #ifdef CAUSAL_MASK
     // Wait for causal mask tile ONCE - it's generated by writer and will be reused for every diagonal
@@ -333,7 +292,6 @@ void kernel_main() {
 #endif
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     for (uint32_t p = 0; p < num_pairs; ++p) {
@@ -354,7 +312,7 @@ void kernel_main() {
 #else
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_single_row(global_row_idx);
+        process_single_row(global_row_idx, row);
     }
 #endif
 

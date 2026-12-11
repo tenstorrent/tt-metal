@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <numeric>
 #include <optional>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/program_utils.hpp"
 #include "sdpa_fw_device_operation.hpp"
 
@@ -32,6 +34,10 @@ constexpr uint32_t kKeyBufferIdx = 1U;
 constexpr uint32_t kValueBufferIdx = 2U;
 constexpr uint32_t kMaskBufferIdx = 3U;
 constexpr uint32_t kGateBufferIdx = 4U;
+// With KV_RANGES the reader's per-row ranges follow its 7 fixed arguments, and the compute kernel's per-row chunk
+// counts follow its start row.
+constexpr uint32_t kReaderRangeArgsBase = 7U;
+constexpr uint32_t kComputeRangeArgsBase = 1U;
 
 // writer runtime args
 constexpr uint32_t kOutputBufferIdx = 0;
@@ -63,6 +69,10 @@ constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;     // used for holding cur
 
 constexpr auto kOutputCbIndex = tt::CBIndex::c_15;
 constexpr auto kGateCbIndex = tt::CBIndex::c_16;
+// A second FP32 copy of the masked QK^T scores, UnpackToDestFp32: apply_exp_inplace_and_find_exp_sum copies it into
+// DST at full FP32 for the score - max subtraction. cb_attention_weights itself must stay in the default unpack mode,
+// since the FPU row-max reduce and the P @ V matmul read it.
+constexpr auto kExactScoresCbIndex = tt::CBIndex::c_17;
 
 constexpr uint32_t kNumScalerTiles = 1U;
 constexpr uint32_t kNumCausalMaskTiles = 2U;  // [0] = causal-diag pattern (0 kept / -1e9 masked),
@@ -86,15 +96,16 @@ const std::string kHasGateDefKey = "HAS_GATE";
 //   1. Must divide Ht (so the diagonal of the causal mask falls cleanly within a chunk,
 //      and so the reader never reads past the end of the sequence).
 //   2. Must fit DST under fp32_dest_acc_en=true (DST has 4 tiles): the chunked softmax
-//      holds Sk_chunk_t exp tiles live across one tile_regs cycle, so we cap at 4.
+//      holds Sk_chunk_t score tiles plus the broadcast row max live across one tile_regs cycle
+//      (apply_exp_inplace_and_find_exp_sum), so at most 3; as a power of two, 2.
 //   3. Larger chunks amortize softmax / correction overhead more, but consume L1
 //      proportionally for cb_key, cb_value, and cb_attention_weights.
 //
-// We pick the largest power-of-2 in {1, 2, 4} that divides Ht. Bumping past 4 would require
+// We pick the largest power-of-2 in {1, 2} that divides Ht. Bumping past that would require
 // either fp32_dest_acc_en=false (loses precision) or splitting the exp pass into multiple
 // DST cycles.
 uint32_t pick_sk_chunk_t(uint32_t Ht) {
-    constexpr uint32_t kMaxSkChunkT = 4U;
+    constexpr uint32_t kMaxSkChunkT = 2U;
     for (uint32_t c = kMaxSkChunkT; c > 1U; c /= 2U) {
         if (Ht % c == 0U) {
             return c;
@@ -248,6 +259,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         value.physical_volume());
 
     const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
+    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in the key/value seq len dim
     const uint32_t NC = qB * qNH;
     const uint32_t total_rows_to_process =
         NC * St;  // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
@@ -339,8 +351,13 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
 
     // Multi-tile K/V chunking factor. Compute kernel processes Sk_chunk_t K and V tiles per
     // inner-loop iteration; reader pre-stages chunk-sized K/V blocks in L1.
-    const uint32_t Sk_chunk_t = pick_sk_chunk_t(St);
-    TT_FATAL(Sk_chunk_t > 0U && (St % Sk_chunk_t == 0U), "Sk_chunk_t={} must be > 0 and divide St={}", Sk_chunk_t, St);
+    const uint32_t Sk_chunk_t = pick_sk_chunk_t(std::gcd(St, Kt));
+    TT_FATAL(
+        Sk_chunk_t > 0U && (St % Sk_chunk_t == 0U) && (Kt % Sk_chunk_t == 0U),
+        "Sk_chunk_t={} must be > 0 and divide St={} and Kt={}",
+        Sk_chunk_t,
+        St,
+        Kt);
 
     const auto data_format = input_data_format;
     const auto precise_data_format = tt::DataFormat::Float32;
@@ -405,6 +422,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // through this CB for the softmax critical path (~20 ms regression).
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kAttentionWeightsCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
+    desc.cbs.push_back(make_cb_descriptor(
+        all_cores, kExactScoresCbIndex, precise_data_format, float32_single_tile_size_bytes, Sk_chunk_t));
 
     desc.cbs.push_back(make_cb_descriptor(
         all_cores, kPrevMaxValueCbIndex, data_format, bfloat16_single_tile_size_bytes, kMaxValueHolderTiles));
@@ -428,8 +447,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     desc.cbs.push_back(
         make_cb_descriptor(all_cores, kCurMmOutCbIndex, precise_data_format, float32_single_tile_size_bytes, vWt));
 
+    // The output CB takes the output tensor's format: bf16 normally, FP32 with fp32_output.
+    const auto output_data_format = datatype_to_dataformat_converter(output.front().dtype());
     desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, vWt));
+        make_cb_descriptor(all_cores, kOutputCbIndex, output_data_format, tt::tile_size(output_data_format), vWt));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -512,6 +533,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     if (use_balanced_parallelism) {
         defines[kBalancedParallelismDefKey] = "1";
     }
+    const bool has_ranges = !args.kv_tile_ranges.empty();
+    if (has_ranges) {
+        defines["KV_RANGES"] = "1";
+    }
 
     // Per-arch math fidelity. Wormhole has HW bug TT #38306: HiFi4 + fp32_dest_acc + matmul_block
     // corrupts FP32 dest accumulation, so we use HiFi3 there. Blackhole is unaffected and uses HiFi4.
@@ -526,6 +551,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         qNH,              // number of heads in query
         heads_per_group,  // number of heads per group
         Sk_chunk_t,       // multi-tile K/V chunking factor
+        Kt,               // num tile in key/value seq len dim
     };
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(key_buffer).append_to(reader_compile_args);
@@ -558,6 +584,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // The scores' FP32 copy: apply_exp_inplace_and_find_exp_sum subtracts the row max from them in FP32.
+        mode[kExactScoresCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 
@@ -578,6 +606,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
             Sk_chunk_t,          // multi-tile K/V chunking factor
             pv_block_size,       // PV matmul_block ct_dim (cap = dst_size, no scratch)
             scaler_bf16,         // BF16 (RNE) scale for the WH fused scale+exp path
+            Kt,                  // num tile in key/value seq len dim
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -605,6 +634,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
             Sk_chunk_t,                 // multi-tile K/V chunking factor
             pv_block_size,              // PV matmul_block ct_dim (cap = dst_size, no scratch)
             scaler_bf16,                // BF16 (RNE) scale for the WH fused scale+exp path
+            Kt,                         // num tile in key/value seq len dim
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -631,6 +661,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 Sk_chunk_t,                 // multi-tile K/V chunking factor
                 pv_block_size,              // PV matmul_block ct_dim (cap = dst_size, no scratch)
                 scaler_bf16,                // BF16 (RNE) scale for the WH fused scale+exp path
+                Kt,                         // num tile in key/value seq len dim
             };
 
             desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -680,6 +711,20 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 reader_args.push_back(gate_buffer);
                 reader_args.push_back(num_rows);
                 reader_args.push_back(start_row);
+                tt::tt_metal::KernelDescriptor::RTArgList compute_args;
+                compute_args.push_back(start_row);
+                if (has_ranges) {
+                    std::vector<uint32_t> reader_ranges;
+                    std::vector<uint32_t> compute_ranges;
+                    ttml::metal::append_range_args(
+                        args.kv_tile_ranges, Sk_chunk_t, start_row, num_rows, St, reader_ranges, compute_ranges);
+                    for (const uint32_t v : reader_ranges) {
+                        reader_args.push_back(v);
+                    }
+                    for (const uint32_t v : compute_ranges) {
+                        compute_args.push_back(v);
+                    }
+                }
                 desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
                 tt::tt_metal::KernelDescriptor::RTArgList writer_args;
                 writer_args.push_back(output_buffer);
@@ -688,7 +733,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
                 writer_args.push_back(start_row);
                 desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
                 desc.kernels[in_group_1 ? kComputeGroup1Kernel : kComputeGroup2Kernel].emplace_runtime_args(
-                    core, {start_row});
+                    core, compute_args);
             });
     }
 
@@ -748,6 +793,41 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
                 intermediates_buffer != nullptr ? intermediates_buffer->address() : 0;
         }
     });
+
+    // Key ranges change per call (they are not in the program hash): rewrite each core's. Ranges are only used with the
+    // plain row split, which create_descriptor recomputes the same way here.
+    if (!operation_attributes.kv_tile_ranges.empty()) {
+        TT_FATAL(!row_split.balanced, "SDPA key ranges: not supported with the balanced causal split");
+        const uint32_t St = qS / tt::constants::TILE_HEIGHT;
+        const uint32_t Kt = tensor_args.key.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
+        const uint32_t Sk_chunk_t = pick_sk_chunk_t(std::gcd(St, Kt));
+        const auto [num_cores, all_cores, core_group_1, core_group_2, rows_g1, rows_g2] =
+            tt::tt_metal::split_work_to_cores(grid, qB * qNH * St);
+        auto& group_1_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);
+        for_each_core_with_work(
+            num_cores,
+            static_cast<uint32_t>(grid.y),
+            core_group_1,
+            core_group_2,
+            rows_g1,
+            rows_g2,
+            [&](const CoreWork& work) {
+                const auto& [core, core_index, num_rows, start_row, in_group_1] = work;
+                auto& compute_args = in_group_1
+                                         ? group_1_args[core.x][core.y]
+                                         : tt::tt_metal::GetRuntimeArgs(program, kComputeGroup2Kernel)[core.x][core.y];
+                ttml::metal::write_range_args(
+                    operation_attributes.kv_tile_ranges,
+                    Sk_chunk_t,
+                    start_row,
+                    num_rows,
+                    St,
+                    reader_runtime_args[core.x][core.y],
+                    kReaderRangeArgsBase,
+                    compute_args,
+                    kComputeRangeArgsBase);
+            });
+    }
 }
 
 }  // namespace ttml::metal::ops::sdpa_fw::device

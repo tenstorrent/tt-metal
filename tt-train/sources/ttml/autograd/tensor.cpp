@@ -33,11 +33,17 @@ namespace ttml::autograd {
 Tensor::Tensor(const ttnn::Tensor& value, bool requires_grad) : m_value(value), m_requires_grad(requires_grad) {
 }
 
-void Tensor::add_grad(const ttnn::Tensor& grad) {
+void Tensor::add_grad(const ttnn::Tensor& incoming) {
     // Skip gradient addition if not required. Part of branch pruning autograd optimization.
     if (!m_requires_grad) {
         return;
     }
+    // fp32 gradient accumulation (AutoContext): a leaf tensor (a parameter: no node of its own in the graph) stored in
+    // fp32 keeps, and sums, its gradient in fp32. Intermediates keep the dtype their backward produced.
+    const bool to_fp32 = ctx().fp32_gradient_accumulation() && !m_node_id.has_value() &&
+                         incoming.dtype() != ttnn::DataType::FLOAT32 &&
+                         m_value.get_tensor(PreferredPrecision::NATIVE).dtype() == ttnn::DataType::FLOAT32;
+    const ttnn::Tensor grad = to_fp32 ? ttnn::typecast(incoming, ttnn::DataType::FLOAT32) : incoming;
 
     if (!is_grad_initialized()) {
         auto value_shape = m_value.get_tensor(PreferredPrecision::NATIVE).logical_shape();

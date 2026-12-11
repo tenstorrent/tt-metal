@@ -23,6 +23,8 @@ struct SDPABackwardQDeviceOperation {
 
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 
 }  // namespace ttml::metal::ops::sdpa_bw::device
@@ -39,11 +41,10 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& attn_mask,
     const ttnn::Tensor& intermediates,
     const float dropout_probability = 0.0F,
-    // Unset: grad_query and u_scaler, plus grad_gate and the gated dO when a gate is given.
-    const std::optional<ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs>& outputs = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_grad_query = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler = std::nullopt,
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate = std::nullopt);
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate = std::nullopt,
+    const std::vector<uint32_t>& tile_ranges = {});
 
 }  // namespace ttnn::prim

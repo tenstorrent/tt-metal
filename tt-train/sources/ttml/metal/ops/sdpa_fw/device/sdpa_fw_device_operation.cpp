@@ -73,13 +73,19 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         kHt);
 
     TT_FATAL(
-        qBt == kBt && qBt == vBt && qSt == kSt && qSt == vSt && qEt == kEt,
-        "Query and Key must have the same batch size, sequence length, and inner dimension. "
-        "Value must have the same batch size and sequence length (inner dimension can differ). Got "
+        qBt == kBt && qBt == vBt && qEt == kEt,
+        "Query, Key and Value must have the same batch size, and Query and Key the same inner dimension. Got "
         "shapes: Query={}, Key={}, Value={}",
         query_shape,
         key_shape,
         value_shape);
+    // Queries may attend a key sequence of another length (for example a context plus the queries' own rows), unless
+    // the mask is causal: the causal diagonal assumes row i of Q and row i of K sit at the same position.
+    TT_FATAL(
+        qSt == kSt || args.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got Query={}, Key={}. Pass an arbitrary mask instead.",
+        query_shape,
+        key_shape);
 
     TT_FATAL(
         kBt == vBt && kHt == vHt && kSt == vSt,
@@ -98,7 +104,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
             "Full (B, H, S, S) masks will be supported in a future PR.",
             mB,
@@ -107,15 +113,41 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             mS2);
 
         TT_FATAL(
-            mS1 == qSt && mS2 == qSt,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qSt && mS2 == kSt,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qSt,
-            qSt);
+            kSt);
+    }
+
+    if (!args.kv_tile_ranges.empty()) {
+        const uint32_t q_tiles = qSt / tt::constants::TILE_HEIGHT;
+        const uint32_t k_tiles = kSt / tt::constants::TILE_HEIGHT;
+        TT_FATAL(
+            args.mask_type == AttentionMaskType::Arbitrary,
+            "kv_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        TT_FATAL(
+            args.kv_tile_ranges.size() == 4U * q_tiles,
+            "kv_tile_ranges must hold 4 values per query tile ({} tiles), got {}",
+            q_tiles,
+            args.kv_tile_ranges.size());
+        for (uint32_t t = 0; t < q_tiles; ++t) {
+            const uint32_t* r = &args.kv_tile_ranges[4U * t];
+            TT_FATAL(
+                r[0] <= r[1] && r[1] <= r[2] && r[2] <= r[3] && r[3] <= k_tiles && r[1] - r[0] + r[3] - r[2] > 0U,
+                "query tile {}: kv_tile_ranges [{}, {}) [{}, {}) must be ordered, disjoint, within {} key tiles and "
+                "not both empty",
+                t,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                k_tiles);
+        }
     }
 
     // Validate mask type and mask tensor consistency
@@ -221,7 +253,9 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
         output_specs.emplace_back(
             shape,
             tt::tt_metal::TensorLayout(
-                tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+                args.fp32_output ? tt::tt_metal::DataType::FLOAT32 : tensor_args.query.dtype(),
+                tt::tt_metal::Layout::TILE,
+                tensor_args.query.memory_config()));
     }
 
     if (args.return_intermediates) {
@@ -239,6 +273,15 @@ spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
     }
 
     return output_specs;
+}
+
+// Every attribute and tensor spec except the range values: they change per call and are runtime arguments of the
+// cached program (the program factory rewrites them), so only whether ranges are given selects a program.
+ttsl::hash::hash_t SDPAForwardDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.kv_tile_ranges.assign(args.kv_tile_ranges.empty() ? 0U : 1U, 0U);
+    return tt::tt_metal::operation::hash_operation<SDPAForwardDeviceOperation>(keyed, tensor_args);
 }
 
 tensor_return_value_t SDPAForwardDeviceOperation::create_output_tensors(
@@ -279,14 +322,18 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
-    const std::optional<ttnn::Tensor>& gate) {
+    const std::optional<ttnn::Tensor>& gate,
+    const std::vector<uint32_t>& kv_tile_ranges,
+    const bool fp32_output) {
     using OperationType = ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .return_intermediates = return_intermediates,
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
-        .has_gate = gate.has_value()};
+        .has_gate = gate.has_value(),
+        .fp32_output = fp32_output,
+        .kv_tile_ranges = kv_tile_ranges};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,
         .key = key_tensor,

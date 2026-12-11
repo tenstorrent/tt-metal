@@ -227,6 +227,32 @@ inline void generate_matmul_row_reduce_tile(uint32_t cb_id) {
     cb_push_back(cb_id, onetile);
 }
 
+// A tile of ones in every column: matmul(x, it) puts each row's sum of x in every column, so the result can be read
+// back at full FP32 with copy_tile instead of column-broadcasting a single column (which passes through SrcB at TF32).
+template <typename T, T one_value>
+inline void fill_matmul_row_sum_all_columns_tile(uint32_t cb_id) {
+    T* tile_ptr = reinterpret_cast<T*>(get_write_ptr(cb_id));
+    for (uint32_t face = 0; face < 4; ++face) {
+        for (uint32_t h = 0; h < 16; ++h) {
+            for (uint32_t w = 0; w < 16; ++w) {
+                *tile_ptr++ = one_value;
+            }
+        }
+    }
+}
+
+// Like generate_matmul_row_reduce_tile, but the row sums land in every column (fill_matmul_row_sum_all_columns_tile).
+inline void generate_matmul_row_sum_all_columns_tile(uint32_t cb_id) {
+    const DataFormat data_format = get_dataformat(cb_id);
+    cb_reserve_back(cb_id, onetile);
+    if (data_format == DataFormat::Float32) {
+        fill_matmul_row_sum_all_columns_tile<uint32_t, FP32_ONE_BITS>(cb_id);
+    } else {
+        fill_matmul_row_sum_all_columns_tile<uint16_t, BF16_ONE_BITS>(cb_id);
+    }
+    cb_push_back(cb_id, onetile);
+}
+
 // Helper template for generating causal (lower triangular) mask tile.
 // mask[row, col] = one_value if col <= row, else zero_value
 // This creates a triangular pattern within the 32x32 tile for causal attention.

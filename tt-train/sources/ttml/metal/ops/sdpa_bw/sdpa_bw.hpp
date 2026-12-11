@@ -9,7 +9,9 @@
 
 namespace ttml::metal {
 
-// Which grads sdpa_bw computes. A field set to false drops that grad's kernel work; grad_gate also needs a gate.
+// Which grads sdpa_bw returns. The kernels compute grad_Q with u_scaler and grad_K with grad_V together, so a field
+// set to false drops that grad from the result, and the KV op is skipped when neither grad_K nor grad_V is requested.
+// grad_gate also needs a gate.
 struct SDPABackwardGrads {
     bool query = true;
     bool key = true;
@@ -38,6 +40,8 @@ sdpa_bw(
         std::nullopt,  // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, H, S, Dv)
     const std::optional<ttnn::Tensor>& preallocated_grad_gate =
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
-    const SDPABackwardGrads& grads = {});
+    const SDPABackwardGrads& grads = {},
+    // Key-tile ranges per query tile, as given to sdpa_fw (4 values per query tile); empty visits every tile.
+    const std::vector<uint32_t>& kv_tile_ranges = {});
 
 }  // namespace ttml::metal

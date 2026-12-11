@@ -9,7 +9,8 @@
 namespace ttml::ops {
 
 // Fused implementation using custom sdpa_fw and sdpa_bw kernels (default)
-// When no mask is provided, uses on-device causal mask generation
+// When no mask is provided, uses on-device causal mask generation. With a (1, 1, Sq, Sk) mask, the key/value
+// sequence may be longer or shorter than the query's (for example a shared context plus the queries' own rows).
 // When a gate is provided, the output is sdpa(Q, K, V) * sigmoid(gate); gate has the output's
 // shape (B, H, S, Dv) and receives its own gradient in backward. To save memory, when the gate requires grad
 // backward overwrites the output's value with grad_gate: don't read it after backward, and don't run backward
@@ -20,7 +21,11 @@ autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask = std::nullopt,
     float dropout_probability = 0.0F,
-    const std::optional<autograd::TensorPtr>& gate = std::nullopt);
+    const std::optional<autograd::TensorPtr>& gate = std::nullopt,
+    // With a mask, the key tiles each query tile visits: 4 values per query tile, [start0, end0, start1, end1) in
+    // key tiles. They must cover every key tile the mask leaves visible to that query tile; visited tiles are still
+    // masked, so the result equals the dense masked attention. Empty visits every key tile.
+    const std::vector<uint32_t>& kv_tile_ranges = {});
 
 // Composite implementation using individual TTNN ops (fallback)
 // Requires a mask: unlike the fused op it does not generate a causal one, and attending to every key would

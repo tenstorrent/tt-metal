@@ -23,6 +23,8 @@ struct SDPABackwardKVDeviceOperation {
 
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 
 }  // namespace ttml::metal::ops::sdpa_bw::device
@@ -37,10 +39,10 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     ttml::metal::AttentionMaskType mask_type,
     const std::optional<ttnn::Tensor>& attn_mask,
     const ttnn::Tensor& intermediates,
-    const std::optional<ttnn::Tensor>& u_scaler,
+    const ttnn::Tensor& u_scaler,
     const float dropout_probability = 0.0F,
-    const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs = {},
     const std::optional<ttnn::Tensor>& preallocated_grad_key = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt);
+    const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt,
+    const std::vector<uint32_t>& tile_ranges = {});
 
 }  // namespace ttnn::prim

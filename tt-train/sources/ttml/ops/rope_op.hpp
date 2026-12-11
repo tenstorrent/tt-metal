@@ -5,6 +5,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "autograd/tensor.hpp"
 
@@ -84,6 +86,19 @@ RotaryEmbeddingParams build_rope_params(
     uint32_t head_dim,
     float theta = 10000.0F,
     RopeScalingParams rope_scaling_params = RopeScalingParams{});
+
+// RoPE parameters for an input whose sequence rows sit at arbitrary positions: row i of the input is rotated by the
+// angles of `positions[i]`, so one table serves rows from different sequences or blocks. The input's sequence
+// dimension must equal `positions.size()`, a multiple of 32. The tables are replicated over the mesh.
+// `inv_freq`, when given, holds the head_dim / 2 pair frequencies to use instead of the ones derived from `theta` and
+// `rope_scaling_params` (for scalings computed by the caller, such as YaRN).
+RotaryEmbeddingParams build_rope_params_at_positions(
+    const std::vector<uint32_t>& positions,
+    uint32_t head_dim,
+    float theta = 10000.0F,
+    RopeScalingParams rope_scaling_params = RopeScalingParams{},
+    const std::optional<std::vector<float>>& inv_freq = std::nullopt);
+
 // Throws an exception if the input is bad, parameters are bad, or the two are
 // incompatible with one another.
 void validate_rope_input_and_params(const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params);
