@@ -12,7 +12,7 @@ import numpy as np
 import ttnn
 import ttml
 
-from ttml.parallel import mark_partial
+from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
     ColumnParallelLinear,
@@ -115,6 +115,11 @@ class LoraLinear(AbstractModuleBase):
         self.lora_A = Parameter(_create_lora_A(self.in_features, config.rank))
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
+        # A base layer copied across a mesh axis whose devices each see part of the data has partial gradients there
+        # (ttml.parallel.mark_partial); the adapters see the same part, so theirs are partial too.
+        for axis_name in partial_axes(self.weight.tensor):
+            mark_partial(self.lora_A, axis_name)
+            mark_partial(self.lora_B, axis_name)
 
     def forward(self, x):
         bias = self.bias.tensor if self.bias is not None else None
