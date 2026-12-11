@@ -35,7 +35,7 @@
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
 #include "hostdevcommon/common_values.hpp"

@@ -560,6 +560,8 @@ def test_sharded_typecast_on_borrowed_buffers(device):
                 unique_id="compute",
                 source="ttnn/cpp/ttnn/operations/copy/typecast/device/kernels/compute/eltwise_typecast.cpp",
                 # No writer drains the output buffer, so the compute kernel both produces and consumes it.
+                # OUT_SELF_LOOP makes it pop what it pushed, or Quasar hangs at kernel exit.
+                compiler_options=E.KernelSpec.CompilerOptions(defines={"OUT_SELF_LOOP": "1"}),
                 dfb_bindings=[
                     E.consumer_of("in", "in"),
                     E.producer_of("out", "out"),
