@@ -586,6 +586,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     const std::string EX2PE{"ex2pe"};
     const std::string EX2PE_FP32{"ex2pe_fp32"};
     const std::string ROW_STATS{"row_stats"};
+    const std::string ROW_AFFINE{"row_affine"};
 
     const bool has_group_2 = !all_cores_group_2_core_ranges.empty();
     const uint32_t num_core_groups = has_group_2 ? 2 : 1;
@@ -918,6 +919,11 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (row_stats_normalize) {
         eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
     }
+    const bool row_affine =
+        groupnorm_uses_row_affine_cb(device->arch(), row_stats_normalize, untilize_out, fp32_dest_acc_en, per_core_Nt);
+    if (row_affine) {
+        eltwise_binary_defines["ROW_AFFINE_FP32"] = "1";
+    }
 
     auto make_compute_compile_time_args = [&](uint32_t g) {
         return KernelSpec::CompileTimeArgs{
@@ -1235,6 +1241,17 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
             2 * per_core_Nt * single_tile_size,
             single_tile_size,
             dfb_data_format,
+            Kind::COMPUTE,
+            Kind::COMPUTE);
+    }
+    // row_affine: FP32 per-channel scale and beta tiles for each of the core's tile columns.
+    if (row_affine) {
+        const uint32_t fp32_tile_size = tt::tile_size(tt::DataFormat::Float32);
+        shared_dfb(
+            ROW_AFFINE,
+            (beta.has_value() ? 2 : 1) * per_core_Nt * fp32_tile_size,
+            fp32_tile_size,
+            tt::DataFormat::Float32,
             Kind::COMPUTE,
             Kind::COMPUTE);
     }

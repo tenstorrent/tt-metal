@@ -471,6 +471,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     const DFBSpecName DFB_EX2PE{"ex2pe"};
     const DFBSpecName DFB_EX2PE_FP32{"ex2pe_fp32"};
     const DFBSpecName DFB_ROW_STATS{"row_stats"};
+    const DFBSpecName DFB_ROW_AFFINE{"row_affine"};
 
     // The receiver reader and compute kernels exist only when a mcast group has receivers.
     const bool has_receiver_kernel = !mcast_receiver_cores_group_1.ranges().empty();
@@ -806,6 +807,11 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     if (row_stats_normalize) {
         eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
     }
+    const bool row_affine =
+        groupnorm_uses_row_affine_cb(device->arch(), row_stats_normalize, untilize_out, fp32_dest_acc_en, per_core_Nt);
+    if (row_affine) {
+        eltwise_binary_defines["ROW_AFFINE_FP32"] = "1";
+    }
 
     auto make_compute_compile_time_args = [&](bool is_mcast_sender) {
         KernelSpec::CompileTimeArgs args = {
@@ -1124,6 +1130,13 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
     if (row_stats_normalize) {
         add_dfb(DFB_ROW_STATS, 2 * per_core_Nt * single_tile_size, single_tile_size, dfb_data_format);
         self_loop_computes(DFB_ROW_STATS);
+    }
+    // row_affine: FP32 per-channel scale and beta tiles for each of the core's tile columns.
+    if (row_affine) {
+        const uint32_t fp32_tile_size = tt::tile_size(tt::DataFormat::Float32);
+        const uint32_t row_affine_tiles = (beta.has_value() ? 2 : 1) * per_core_Nt;
+        add_dfb(DFB_ROW_AFFINE, row_affine_tiles * fp32_tile_size, fp32_tile_size, tt::DataFormat::Float32);
+        self_loop_computes(DFB_ROW_AFFINE);
     }
 
     // UnpackToDest only helps for DFBs whose only consumer is an op that supports the

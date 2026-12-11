@@ -118,9 +118,15 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
     const bool fp32_dest_acc_en =
         std::get<2>(get_compute_kernel_config_args(input.device()->arch(), args.compute_kernel_config));
     const bool fp32_sfpu_normalizer = fp32_dest_acc_en && input_format == tt::DataFormat::Float32;
-    const std::uint32_t row_stats_size =
-        groupnorm_uses_row_stats_cb(args.use_welford, fp32_sfpu_normalizer, geometry.channels_per_group, tile_width)
-            ? 2 * geometry.per_core_width_tiles * intermediate_tile_size
+    const bool row_stats_cb =
+        groupnorm_uses_row_stats_cb(args.use_welford, fp32_sfpu_normalizer, geometry.channels_per_group, tile_width);
+    const std::uint32_t row_stats_size = row_stats_cb ? 2 * geometry.per_core_width_tiles * intermediate_tile_size : 0;
+    // FP32 scale tiles, plus beta tiles when there is a beta.
+    const std::uint32_t row_affine_tiles = (tensor_args.beta.has_value() ? 2 : 1) * geometry.per_core_width_tiles;
+    const std::uint32_t row_affine_size =
+        groupnorm_uses_row_affine_cb(
+            input.device()->arch(), row_stats_cb, untilize_output, fp32_dest_acc_en, geometry.per_core_width_tiles)
+            ? row_affine_tiles * tt::tile_size(tt::DataFormat::Float32)
             : 0;
 
     const auto fits_group = [&](std::uint32_t block_height, std::uint32_t blocks) {
@@ -145,6 +151,7 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
             .global_stats = global_stats_size,
             .normalisation_stats = normalisation_stats_size,
             .row_stats = row_stats_size,
+            .row_affine = row_affine_size,
         };
         const std::uint64_t replay_size =
             static_cast<std::uint64_t>(block_height) * geometry.per_core_width_tiles * input_tile_size;

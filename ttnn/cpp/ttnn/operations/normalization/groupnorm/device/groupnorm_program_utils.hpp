@@ -65,6 +65,17 @@ inline bool groupnorm_uses_row_stats_cb(
     return use_welford && !fp32_sfpu_normalizer && channels_per_group < tile_width;
 }
 
+// Welford row_affine CB: FP32 per-channel scale and beta tiles that let the row_stats normalize pack each tile
+// once. It needs FP32 DEST and TILE output. A core with one tile column writes its output to one or two DRAM
+// banks, which bounds normalize, so faster compute only makes those writes burstier: keep its separate stages.
+// Blackhole only: the tiles are built with ROW broadcasts into FP32 DEST, which Wormhole does with MOVB2D, and
+// MOVB2D cannot write a 32-bit DEST.
+inline bool groupnorm_uses_row_affine_cb(
+    tt::ARCH arch, bool row_stats_cb, bool untilize_output, bool fp32_dest_acc_en, uint32_t per_core_width_tiles) {
+    return arch == tt::ARCH::BLACKHOLE && row_stats_cb && !untilize_output && fp32_dest_acc_en &&
+           per_core_width_tiles > 1;
+}
+
 // Geometry shared by the interleaved program factories and their replay selector. Keeping these
 // values together ensures the program hash prices the same per-core workload that the descriptor
 // eventually constructs.
@@ -129,9 +140,10 @@ struct GroupNormInterleavedCbFootprint {
     std::uint64_t global_stats = 0;
     std::uint64_t normalisation_stats = 0;
     std::uint64_t row_stats = 0;
+    std::uint64_t row_affine = 0;
     constexpr std::uint64_t total_with_input(std::uint64_t input) const {
         return input + output + input_staging + untilize_output + epsilon + gamma + beta + input_mask + repack + x +
-               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats;
+               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats + row_affine;
     }
 };
 
