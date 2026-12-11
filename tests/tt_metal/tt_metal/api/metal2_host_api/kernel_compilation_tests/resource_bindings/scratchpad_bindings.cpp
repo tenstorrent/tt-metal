@@ -10,8 +10,8 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
@@ -33,8 +33,7 @@ using test_helpers::ProgramSpecTestGen1;
 // Like the TensorAccessor smoke above, these JIT-compile a kernel that constructs a Scratchpad from
 // its binding token (scratch::<name>) and reads back the CRTA-injected base (via local_mem()) — exercising the
 // generated scratch:: namespace + ScratchpadBindingToken object and the device-side Scratchpad ctor. Compile-only on
-// the mock Wormhole device (Gen1: the Quasar TRISC firmware isn't built in this checkout, so a
-// Quasar JIT-compile would fail at link).
+// the mock Wormhole device.
 
 TEST_F(ProgramSpecTestGen1, CPU_ScratchpadAccessorBindingJITSmokeDMKernel) {
     // DM kernel constructs a Scratchpad from its binding token and reads the CRTA-injected base (via local_mem()).

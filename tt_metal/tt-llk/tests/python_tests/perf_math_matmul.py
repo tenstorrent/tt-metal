@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from itertools import chain, product
+from itertools import chain
 
 import pytest
-from conftest import skip_for_wormhole
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
@@ -16,14 +16,22 @@ from helpers.llk_params import (
 )
 from helpers.matmul_sweep import (
     DEST_RT_CT_BLOCKS,
+    MATMUL_CONFIG_AXES,
     MatmulConfig,
     generate_face_layout_config_sweep,
     generate_tile_dims,
+    matmul_config_columns,
+    matmul_config_from_axes,
     mid_fill_rt_ct_pairs,
     skip_matmul_combination,
     sweep_tiny_tiles_matmul,
 )
-from helpers.param_config import input_output_formats, max_dest_tiles
+from helpers.param_config import (
+    flat_axes,
+    input_output_formats,
+    max_dest_tiles,
+    parametrize,
+)
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -52,7 +60,12 @@ MATMUL_FORMATS = input_output_formats(
     ]
 )
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
+# matmul_test.cpp never configures stochastic rounding, so perf holds it at No and does
+# not sweep it.
 STOCHASTIC_ROUNDING_MODES = [StochasticRounding.No]
+PERF_MATMUL_CONFIG_AXES = tuple(
+    axis for axis in MATMUL_CONFIG_AXES if axis != "stochastic_rnd"
+)
 
 # Dest-fill RT x CT from dest capacity, dest occupancy blocks, and half-dest
 # mid-fill when they fit. KT 1 and 4 (long-K lives on perf_matmul).
@@ -160,41 +173,69 @@ TINY_TILES_MATMUL_COMBINATIONS = [
     if _fits_tiny_perf_tile_shape(cfg)
 ]
 
+
+def _perf_config_columns(config):
+    """The ``PERF_MATMUL_CONFIG_AXES`` values of ``config``."""
+    return tuple(
+        column
+        for axis, column in zip(MATMUL_CONFIG_AXES, matmul_config_columns(config))
+        if axis in PERF_MATMUL_CONFIG_AXES
+    )
+
+
+def _rows(fidelities, configs, throttle, num_blocks, row_mop):
+    """(math_fidelity, *PERF_MATMUL_CONFIG_AXES, throttle, num_blocks, row_mop) rows."""
+    return (
+        (fidelity, *_perf_config_columns(config), throttle, num_blocks, row_mop)
+        for config in configs
+        for fidelity in fidelities
+    )
+
+
 ALL_TEST_PARAMS = list(
     chain(
-        (
-            (fidelity, cfg, throttle, 1, False)
-            for fidelity, cfg, throttle in product(
-                ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, THROTTLE_LEVELS
-            )
+        chain.from_iterable(
+            _rows(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, throttle, 1, False)
+            for throttle in THROTTLE_LEVELS
         ),
-        (
-            (fidelity, cfg, 0, 1, False)
-            for fidelity, cfg in product(
-                ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS
-            )
-        ),
-        (
-            (fidelity, cfg, 0, DEST_HANDOFF_NUM_BLOCKS, False)
-            for fidelity, cfg in product(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS)
-            if cfg.tile_dimensions.kt_dim == 1
+        _rows(ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS, 0, 1, False),
+        _rows(
+            ALL_MATH_FIDELITIES,
+            [c for c in MATMUL_COMBINATIONS if c.tile_dimensions.kt_dim == 1],
+            0,
+            DEST_HANDOFF_NUM_BLOCKS,
+            False,
         ),
         # Blackhole row MOP at throttle 0: A/B against the first slice's throttle-0 per-tile rows.
-        (
-            pytest.param(fidelity, cfg, 0, 1, True, marks=skip_for_wormhole)
-            for fidelity, cfg in product(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS)
-        ),
+        _rows(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, 0, 1, True),
     )
 )
 
 
 @pytest.mark.perf
-@pytest.mark.parametrize(
-    "math_fidelity,matmul_config,throttle,num_blocks,row_mop", ALL_TEST_PARAMS
+@parametrize(
+    **flat_axes(
+        (
+            "math_fidelity",
+            *PERF_MATMUL_CONFIG_AXES,
+            "throttle",
+            "num_blocks",
+            "row_mop",
+        ),
+        ALL_TEST_PARAMS,
+    )
 )
 def test_perf_math_matmul(
     math_fidelity,
-    matmul_config,
+    formats,
+    dest_acc,
+    dest_sync,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
     throttle,
     num_blocks,
     row_mop,
@@ -210,7 +251,20 @@ def test_perf_math_matmul(
     dest-handoff slice repeats dest_index=0 grids (NUM_BLOCKS=4, KT=1,
     throttle=0).
     """
-    formats = matmul_config.formats
+    if row_mop and get_chip_architecture() == ChipArchitecture.WORMHOLE:
+        pytest.skip("The row MOP is Blackhole only")
+    matmul_config = matmul_config_from_axes(
+        formats,
+        dest_acc,
+        dest_sync,
+        StochasticRounding.No,
+        dst_index,
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_transpose_faces,
+    )
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
     in1_dimensions = matmul_config.tile_dimensions.in1_dimensions
     transpose = matmul_config.face_layout_config.unpack_transpose_faces
@@ -228,7 +282,7 @@ def test_perf_math_matmul(
     )
 
     configuration = PerfConfig(
-        "sources/math_matmul_test.cpp",
+        "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
@@ -236,17 +290,14 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
-        ],
-        runtimes=[
+            # 128 is 8× faster than the original 1024 and within 0.2% of its
+            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
+            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
+            # factoring path remains exercised.
+            LOOP_FACTOR(128),
             DEST_INDEX(matmul_config.dst_index),
             UNPACK_TRANS_FACES(transpose),
-            UNPACK_TRANS_WITHIN_FACE(transpose),
-            TILE_COUNT(variant_tile_count * num_blocks),
             NUM_BLOCKS(num_blocks),
-            NUM_TILES_IN_BLOCK(
-                matmul_config.tile_dimensions.rt_dim
-                * matmul_config.tile_dimensions.ct_dim
-            ),
             NUM_FACES(
                 num_faces, num_faces_in0, num_faces_in1
             ),  # In0 -> Input A, In1 -> Input B
@@ -256,22 +307,25 @@ def test_perf_math_matmul(
                 partial_b=matmul_config.face_layout_config.partial_face_in1,
                 partial_face_math=matmul_config.face_layout_config.partial_face_math,
             ),
-            CRK_TILE_DIMM(
-                matmul_config.tile_dimensions.ct_dim,
-                matmul_config.tile_dimensions.rt_dim,
-                matmul_config.tile_dimensions.kt_dim,
-            ),
             IN_TILE_DIMS(
                 matmul_config.tile_dimensions.in0_tile_r_dim,
                 matmul_config.tile_dimensions.in0_tile_c_dim,
                 matmul_config.tile_dimensions.in1_tile_r_dim,
                 matmul_config.tile_dimensions.in1_tile_c_dim,
             ),
-            # 128 is 8× faster than the original 1024 and within 0.2% of its
-            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
-            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
-            # factoring path remains exercised.
-            LOOP_FACTOR(128),
+        ],
+        runtimes=[
+            UNPACK_TRANS_WITHIN_FACE(transpose),
+            TILE_COUNT(variant_tile_count * num_blocks),
+            NUM_TILES_IN_BLOCK(
+                matmul_config.tile_dimensions.rt_dim
+                * matmul_config.tile_dimensions.ct_dim
+            ),
+            CRK_TILE_DIMM(
+                matmul_config.tile_dimensions.ct_dim,
+                matmul_config.tile_dimensions.rt_dim,
+                matmul_config.tile_dimensions.kt_dim,
+            ),
         ],
         variant_stimuli=StimuliConfig(
             None,

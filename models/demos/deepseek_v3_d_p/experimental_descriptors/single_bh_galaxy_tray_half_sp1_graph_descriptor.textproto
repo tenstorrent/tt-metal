@@ -1,7 +1,7 @@
 # One 4x4 prefill stage on its own: a single tray half of a BH Galaxy (pin it with TT_VISIBLE_DEVICES: the half's 16
 # chips, gen_pipeline_binding.py --layout 4x4), for single-process op and module tests at the 4x4-stage layout of
-# #61481. Inside a half only the 4-wide X axis (mesh axis 1) keeps its ring, so SP runs on axis 1 and TP on axis 0:
-# dim_types [LINE, RING]. Open it with FABRIC_2D_TORUS_X. (A copy of #61481's single_4x4_sp1_mgd.textproto.)
+# #61481. Inside a half only the 4-wide X axis (mesh axis 1) keeps its ring; the models' stages run SP on axis 0 and TP on
+# that ring: dim_types [LINE, RING]. Open it with FABRIC_2D_TORUS_X. (A copy of #61481's single_4x4_sp1_mgd.textproto.)
 
 mesh_descriptors {
   name: "M0"

@@ -117,6 +117,13 @@ def pytest_addoption(parser):
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
         )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+        )
     except ValueError:
         pass
 
@@ -303,6 +310,14 @@ def pytest_collection_modifyitems(config, items):
 
         if mesh_shape is None or topology is None:
             continue
+
+        # get_num_devices counts the chips this process can open. A mesh that several hosts share has the
+        # chips of all of them, and a job that launches both such meshes and single-host ones (every rank of
+        # one launch runs the same tests) says how many hosts the largest mesh spans, so a mesh of any whole
+        # number of hosts up to that is as large as this process can see.
+        host_counts = range(1, int(os.getenv("PREFILL_HOSTS_PER_MESH", "1")) + 1)
+        if mesh_shape[0] * mesh_shape[1] in {num_devices * hosts for hosts in host_counts}:
+            num_devices = mesh_shape[0] * mesh_shape[1]
 
         # Unsupported fabric rings on QB/LB meshes
         allowed_fabric_cfgs = DEFAULT_ALLOWED_FABRICS

@@ -12,15 +12,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_api.hpp>    // tt::tile_size
-#include <tt-metalium/work_split.hpp>  // corerange_to_cores
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>  // tt::tile_size
+#include <tt-metalium/utils/work_split.hpp>          // corerange_to_cores
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/small_vector.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
 
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
@@ -183,7 +185,7 @@ ProgramDescriptor build_ring_program_descriptor(
     // A zero-band core is harmless for a single group phase, and retaining the ring-wide basis preserves the
     // measured production and partial-readiness receiver grids. With multiple phases, however, its compute
     // kernel returns while its reader can block on the next single-buffered q/w multicast. Size that geometry
-    // from one shard so every participating lane has work in every arrival schedule.
+    // from one shard so every participating lane has at least one unit in every wave.
     const uint32_t lane_sizing_units = num_groups > 1 ? units_per_shard : work_unit_count;
     const uint32_t cols_used = cols_for_bands(lane_sizing_units, compute_cols_x);
     const uint32_t num_blocks =
@@ -202,13 +204,7 @@ ProgramDescriptor build_ring_program_descriptor(
     }
     // Only the largest lane count is needed on the host; kernels reconstruct physical starts.
     const indexer_ring_schedule::Geometry schedule_geometry{
-        ring_size,
-        units_per_shard,
-        sll_t,
-        KC,
-        num_blocks,
-        cols_used,
-        ring_schedule::rotation_enabled(fused.topology, ring_size)};
+        ring_size, units_per_shard, sll_t, KC, num_blocks, cols_used};
     uint32_t max_bands = 0;
     for (uint32_t lane = 0; lane < num_blocks * cols_used; ++lane) {
         max_bands = std::max(max_bands, indexer_ring_schedule::band_count(schedule_geometry, lane));
@@ -311,6 +307,31 @@ ProgramDescriptor build_ring_program_descriptor(
             make_meta_cb(cb_meta_slot);
         }
     }
+    // Block maxima output: the reader's 1.0 reduce scaler, the writer's row-assembly scratch, and the pooled tiles of
+    // one q-row of a unit (block_max_pooled_tiles(KC), each holding eight k-tiles' 32 row maxima).
+    const bool has_block_max = tensors.has_block_max_output();
+    // The writer stages 32 rows of KC maxima, each at its destination's offset in a NoC write-alignment word (16 B,
+    // the L1 alignment): a row pitch of KC entries plus up to one word of lead, rounded to a word. The writer checks
+    // the pitch against its NoC's alignment.
+    const uint32_t align = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t scratch_pitch = has_block_max ? tt::round_up(KC * sizeof(uint16_t) + align - 2, align) : 0u;
+    if (has_block_max) {
+        make_cb(cb_scaler_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
+        make_cb(
+            cb_pool_scratch_arg,
+            tt::div_up(tt::constants::TILE_HEIGHT * scratch_pitch, bf16_tile),
+            tt::DataFormat::Float16_b,
+            bf16_tile);
+        make_cb(
+            cb_block_max_arg, indexer_ring_schedule::block_max_pooled_tiles(KC), tt::DataFormat::Float16_b, bf16_tile);
+        // The core's maxima slice of the query rows its q-group row produces in up to two group phases.
+        const uint32_t slice_rows =
+            indexer_ring_schedule::block_max_slice_phases(num_groups) * QC * tt::constants::TILE_HEIGHT;
+        const uint32_t slice_bytes =
+            indexer_ring_schedule::block_max_slice_entries(Tt, num_blocks * cols_used) * sizeof(uint16_t);
+        make_cb(
+            cb_max_slice_arg, tt::div_up(slice_rows * slice_bytes, bf16_tile), tt::DataFormat::Float16_b, bf16_tile);
+    }
 
     // Fused-op signal semaphores + consumer signaler (inlined init_fused_op against desc; MULTI). ring_size / rw
     // are computed above (hoisted for the readiness-balanced band assignment).
@@ -339,6 +360,14 @@ ProgramDescriptor build_ring_program_descriptor(
     for (const auto& core : signal_cores) {
         sdpa_sig.fused_op_receiver_cores_noc.push_back(q.device()->worker_core_from_logical_core(core));
     }
+    // Block maxima, per slice slot (a group phase's rows): the lanes whose maxima have landed in the core's slice, and
+    // the slice cores that have written the slot out of theirs (freeing it for reuse). Unused slots get id 0.
+    const uint32_t slice_slots = has_block_max ? indexer_ring_schedule::block_max_slice_phases(num_groups) : 0;
+    std::array<uint32_t, 2> slice_landed_sems{}, slice_freed_sems{};
+    for (uint32_t slot = 0; slot < slice_slots; ++slot) {
+        slice_landed_sems[slot] = push_sem(0);
+        slice_freed_sems[slot] = push_sem(0);
+    }
     const uint32_t fused_sem0 = push_sem(0);
     const uint32_t fused_sem1 = push_sem(0);
     sdpa_sig.fused_op_receiver_signal_semaphores = {fused_sem0, fused_sem1};
@@ -346,7 +375,19 @@ ProgramDescriptor build_ring_program_descriptor(
     sdpa_sig.initialized_fused_op = true;
 
     // Compile-time args (common dims + CB indices).
-    std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, /*block_tiles=*/0u, args.key_compression_ratio};
+    std::vector<uint32_t> common_ct = {
+        Hi,
+        Sqt,
+        Tt,
+        Dt,
+        QC,
+        KC,
+        HB,
+        G,
+        /*block_tiles=*/0u,
+        args.key_compression_ratio,
+        has_block_max ? 1u : 0u,
+        scratch_pitch};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     std::vector<uint32_t> reader_ct = common_ct;
@@ -452,6 +493,9 @@ ProgramDescriptor build_ring_program_descriptor(
     // Metadata flag and reader-to-writer mailbox.
     writer_ct.push_back(has_meta ? 1u : 0u);
     writer_ct.push_back(has_meta ? cb_meta_writer : 0u);
+    // The block maxima tensor's accessor (the output's when absent, keeping the layout fixed).
+    tt::tt_metal::TensorAccessorArgs(has_block_max ? *tensors.block_max_output->buffer() : *out.buffer())
+        .append_to(writer_ct);
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -500,8 +544,7 @@ ProgramDescriptor build_ring_program_descriptor(
         {"schedule_max_bands", max_bands},
         {"schedule_ring_size", ring_size},
         {"schedule_units", units_per_shard},
-        {"schedule_cols", cols_used},
-        {"schedule_rotate", ring_schedule::rotation_enabled(fused.topology, ring_size) ? 1u : 0u}};
+        {"schedule_cols", cols_used}};
     reader_kernel.named_compile_time_args = schedule_args;
     writer_kernel.named_compile_time_args = schedule_args;
     compute_kernel.named_compile_time_args = schedule_args;
@@ -589,11 +632,26 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_kernel.emplace_common_runtime_args(reader_common);
     KernelDescriptor::RTArgList writer_common;
     writer_common.push_back(out.buffer());
-    append_scalars(writer_common, std::array{kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+    const uint32_t block_max_from_tiles = tt::div_up(args.block_max_from_length, tt::constants::TILE_WIDTH);
+    append_scalars(
+        writer_common,
+        std::array{kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles, block_max_from_tiles});
     writer_common.append(shard_order);
+    if (has_block_max) {
+        // After the shard order (one word per physical SP shard), where the kernel reads it.
+        TT_FATAL(
+            shard_order.size() == ring_size, "indexer_score fused: shard order has {} entries", shard_order.size());
+        writer_common.push_back(tensors.block_max_output->buffer());
+        // Then the slice semaphores and the physical axes, from which the writer finds each slice's core.
+        append_scalars(writer_common, slice_landed_sems);
+        append_scalars(writer_common, slice_freed_sems);
+        append_multicast_axes(writer_common, phys);
+    }
     writer_kernel.emplace_common_runtime_args(writer_common);
     KernelDescriptor::RTArgList compute_common;
-    append_scalars(compute_common, std::array{kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+    append_scalars(
+        compute_common,
+        std::array{kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles, block_max_from_tiles});
     compute_common.append(shard_order);
     compute_kernel.emplace_common_runtime_args(compute_common);
 
@@ -893,6 +951,7 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
         .cache_batch = args.cache_batch_idx.value_or(0),
         .num_layers = args.index_cache_num_layers,
         .layer_index = args.index_cache_layer_idx,
+        .block_max_from_tiles = tt::div_up(args.block_max_from_length, tt::constants::TILE_WIDTH),
         .backward_semaphore = static_cast<uint32_t>(semaphores[0].address()),
         .forward_semaphore = static_cast<uint32_t>(semaphores[1].address())};
     auto& previous_controls = cached.shared_variables.begin()->second.scalar_controls;
@@ -904,7 +963,8 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
     };
     const bool update_extent = changed(&ScalarControls::kv_len) || changed(&ScalarControls::cache_batch);
     const bool update_metadata = changed(&ScalarControls::num_layers) || changed(&ScalarControls::layer_index);
-    const bool update_consumer = update_extent || update_metadata || changed(&ScalarControls::chunk_start);
+    const bool update_consumer = update_extent || update_metadata || changed(&ScalarControls::chunk_start) ||
+                                 changed(&ScalarControls::block_max_from_tiles);
     const bool update_semaphores =
         changed(&ScalarControls::backward_semaphore) || changed(&ScalarControls::forward_semaphore);
 
@@ -1051,8 +1111,10 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
             reader_common.at(common::reader::LayerIndex) = args.index_cache_layer_idx;
             auto& compute_common = tt::tt_metal::GetCommonRuntimeArgs(program, kComputeKernelIndex);
             compute_common.at(common::compute::KvLength) = pcache.kv_len_tiles;
+            compute_common.at(common::compute::BlockMaxFrom) = scalar_controls.block_max_from_tiles;
             auto& writer_common = tt::tt_metal::GetCommonRuntimeArgs(program, kWriterKernelIndex);
             writer_common.at(common::writer::KvLength) = pcache.kv_len_tiles;
+            writer_common.at(common::writer::BlockMaxFrom) = scalar_controls.block_max_from_tiles;
         }
 
         // Semaphore rotation need not rewrite the unchanged extent or consumer geometry.

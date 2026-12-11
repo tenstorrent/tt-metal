@@ -10,15 +10,15 @@
 #include <tt_stl/assert.hpp>
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/math.hpp"
-#include "tt-metalium/shape.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/vocabulary/shape.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include <optional>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
@@ -29,9 +29,10 @@
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 namespace ttnn::operations::conv {
 using namespace tt;
@@ -1132,8 +1133,10 @@ static Conv2dBlockConfig get_opt_block_config(
     const MemoryConfig& input_memory_config,
     const bool has_bias) {
     auto compute_grid_size = device->compute_with_storage_grid_size();
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
 
     conv_config = determine_conv_config_for_auto_shard(
+        *device,
         conv_config,
         mm_conv,
         batch_size,
@@ -1165,7 +1168,8 @@ static Conv2dBlockConfig get_opt_block_config(
         input_layout,
         input_memory_config.buffer_type() == BufferType::DRAM,
         mm_conv,
-        input_memory_config);
+        input_memory_config,
+        device_props.node_local_mem_alignment());
 
     ParallelConfig parallel_config;
     if (input_memory_config.shard_spec().has_value() && !conv_config.reshard_if_not_optimal) {
@@ -1231,7 +1235,8 @@ static Conv2dBlockConfig get_opt_block_config(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_dtype);
+        input_dtype,
+        device_props.arch());
 
     return determine_per_core_conv_block_config(
         parallel_config,
@@ -1439,8 +1444,14 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         conv_config.shard_layout = input_memory_config.memory_layout();
     }
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     uint32_t input_channels_alignment = get_input_channels_alignment(
-        conv_config.shard_layout.value(), input_layout, is_dram_conv, mm_conv, input_memory_config);
+        conv_config.shard_layout.value(),
+        input_layout,
+        is_dram_conv,
+        mm_conv,
+        input_memory_config,
+        device_props.node_local_mem_alignment());
 
     ParallelConfig parallel_config;
     if (input_memory_config.shard_spec().has_value() && !conv_config.reshard_if_not_optimal) {
@@ -1477,6 +1488,7 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             device->compute_with_storage_grid_size(),
             input_layout,
             is_dram_conv ? BufferType::DRAM : BufferType::L1,
+            device_props.node_local_mem_alignment(),
             parallel_config,
             conv_config.act_block_h_override);
 
@@ -1504,7 +1516,12 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             has_bias);
 
         input_channels_alignment = get_input_channels_alignment(
-            conv_config.shard_layout.value(), input_layout, false, mm_conv, input_tensor_sharded_memory_config);
+            conv_config.shard_layout.value(),
+            input_layout,
+            false,
+            mm_conv,
+            input_tensor_sharded_memory_config,
+            device_props.node_local_mem_alignment());
     }
 
     auto output_compute_grid_size =
@@ -1522,7 +1539,8 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_dtype);
+        input_dtype,
+        device_props.arch());
 
     const bool auto_shard = !input_memory_config.is_sharded() && !conv_config.shard_layout.has_value();
     return Conv2dWeightsBiasPrepConfig(
@@ -1694,7 +1712,8 @@ std::optional<ttnn::Tensor> prepare_conv_bias_internal(
         validate_host_conv_bias(bias_tensor_);
         ttnn::Shape bias_channels_padded_shape(
             {1, 1, 32, round_up(out_channels_padded, params.weight_block_w_ntiles * 32)});
-        bias_tensor_ = ttnn::pad(bias_tensor_, bias_channels_padded_shape.to_array_4D(), ttnn::Array4D{0, 0, 0, 0}, 0);
+        // Physical padding only: the bias must keep logical height 1 so matmul broadcasts it across rows.
+        bias_tensor_ = bias_tensor_.pad(bias_channels_padded_shape, ttnn::Shape{0, 0, 0, 0}, 0);
         bias_tensor_ = ttnn::to_layout(bias_tensor_, Layout::TILE);
         if (bias_tensor_.dtype() != weight_dtype) {
             bias_tensor_ = ttnn::to_dtype(bias_tensor_, weight_dtype);

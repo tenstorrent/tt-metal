@@ -2,16 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <array>
 #include <bit>
-#include <vector>
+#include <filesystem>
 
 #include "moreh_sgd_device_operation.hpp"
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::moreh::moreh_sgd {
 
@@ -24,13 +23,29 @@ static constexpr const char* WRITER_KERNEL_PATH =
 static constexpr const char* COMPUTE_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/moreh/moreh_sgd/device/kernels/moreh_sgd.cpp";
 
-// create_descriptor pushes the reader first and the writer second. lr is reader runtime arg 5.
-// override_runtime_arguments() patches these slots on a program-cache hit.
-static constexpr uint32_t READER_KERNEL_IDX = 0;
-static constexpr uint32_t WRITER_KERNEL_IDX = 1;
-static constexpr uint32_t READER_LR_ARG_IDX = 5;
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE_G1{"compute_g1"};
+const KernelSpecName COMPUTE_G2{"compute_g2"};
 
-ProgramDescriptor MorehSgdOperation::MorehSgdProgramFactory::create_descriptor(
+const DFBSpecName PARAM_IN_DFB{"param_in"};          // c_0
+const DFBSpecName GRAD_DFB{"grad"};                  // c_1
+const DFBSpecName MOMENTUM_IN_DFB{"momentum_in"};    // c_2
+const DFBSpecName PARAM_OUT_DFB{"param_out"};        // c_16
+const DFBSpecName MOMENTUM_OUT_DFB{"momentum_out"};  // c_17
+const DFBSpecName SCALAR_ARGS_DFB{"scalar_args"};    // c_24
+const DFBSpecName TMP1_DFB{"tmp1"};                  // c_25
+const DFBSpecName TMP2_DFB{"tmp2"};                  // c_26
+const DFBSpecName TMP3_DFB{"tmp3"};                  // c_27
+const DFBSpecName TMP4_DFB{"tmp4"};                  // c_28
+
+const TensorParamName PARAM_IN_TENSOR{"param_in"};
+const TensorParamName GRAD_TENSOR{"grad"};
+const TensorParamName MOMENTUM_IN_TENSOR{"momentum_in"};
+const TensorParamName PARAM_OUT_TENSOR{"param_out"};
+const TensorParamName MOMENTUM_OUT_TENSOR{"momentum_out"};
+
+ttnn::device_operation::ProgramArtifacts MorehSgdOperation::MorehSgdProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output_tensor) {
@@ -76,173 +91,197 @@ ProgramDescriptor MorehSgdOperation::MorehSgdProgramFactory::create_descriptor(
         get_compute_kernel_config_args(arch, compute_kernel_config);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                         CircularBuffer Setup
+    //                         DataflowBuffer Setup
     ////////////////////////////////////////////////////////////////////////////
     auto data_format = datatype_to_dataformat_converter(param_in.dtype());
     auto intermed_cb_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : data_format;
     const uint32_t data_tile_size = tile_size(data_format);
     const uint32_t intermed_tile_size = tile_size(intermed_cb_format);
 
-    ProgramDescriptor desc;
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * data_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_0, .data_format = data_format, .page_size = data_tile_size}}},
-    });  // param_in
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * data_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_1, .data_format = data_format, .page_size = data_tile_size}}},
-    });  // grad
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * data_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_2, .data_format = data_format, .page_size = data_tile_size}}},
-    });  // momentum_in
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * data_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_16, .data_format = data_format, .page_size = data_tile_size}}},
-    });  // param_out
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * data_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_17, .data_format = data_format, .page_size = data_tile_size}}},
-    });  // momentum_out
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 5 * intermed_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_24, .data_format = intermed_cb_format, .page_size = intermed_tile_size}}},
-    });  // cb_scalar_args (lr, momentum, dampening, weight_decay, one)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * intermed_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_25, .data_format = intermed_cb_format, .page_size = intermed_tile_size}}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * intermed_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_26, .data_format = intermed_cb_format, .page_size = intermed_tile_size}}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * intermed_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_27, .data_format = intermed_cb_format, .page_size = intermed_tile_size}}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * intermed_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_28, .data_format = intermed_cb_format, .page_size = intermed_tile_size}}},
-    });
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        {.unique_id = PARAM_IN_DFB,
+         .entry_size = data_tile_size,
+         .num_entries = 2,
+         .data_format_metadata = data_format},
+        {.unique_id = GRAD_DFB, .entry_size = data_tile_size, .num_entries = 2, .data_format_metadata = data_format},
+        {.unique_id = MOMENTUM_IN_DFB,
+         .entry_size = data_tile_size,
+         .num_entries = 2,
+         .data_format_metadata = data_format},
+        {.unique_id = PARAM_OUT_DFB,
+         .entry_size = data_tile_size,
+         .num_entries = 2,
+         .data_format_metadata = data_format},
+        {.unique_id = MOMENTUM_OUT_DFB,
+         .entry_size = data_tile_size,
+         .num_entries = 2,
+         .data_format_metadata = data_format},
+        // lr, momentum, dampening, weight_decay, one
+        {.unique_id = SCALAR_ARGS_DFB,
+         .entry_size = intermed_tile_size,
+         .num_entries = 5,
+         .data_format_metadata = intermed_cb_format},
+        {.unique_id = TMP1_DFB,
+         .entry_size = intermed_tile_size,
+         .num_entries = 1,
+         .data_format_metadata = intermed_cb_format},
+        {.unique_id = TMP2_DFB,
+         .entry_size = intermed_tile_size,
+         .num_entries = 1,
+         .data_format_metadata = intermed_cb_format},
+        {.unique_id = TMP3_DFB,
+         .entry_size = intermed_tile_size,
+         .num_entries = 1,
+         .data_format_metadata = intermed_cb_format},
+        {.unique_id = TMP4_DFB,
+         .entry_size = intermed_tile_size,
+         .num_entries = 1,
+         .data_format_metadata = intermed_cb_format},
+    };
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Kernels defines
     ////////////////////////////////////////////////////////////////////////////
-    KernelDescriptor::Defines reader_defines;
-    KernelDescriptor::Defines writer_defines;
-    KernelDescriptor::Defines compute_defines;
+    KernelSpec::CompilerOptions::Defines reader_defines;
+    KernelSpec::CompilerOptions::Defines writer_defines;
+    KernelSpec::CompilerOptions::Defines compute_defines;
 
     if (weight_decay != 0) {
-        reader_defines.emplace_back("WEIGHT_DECAY", "1");
-        compute_defines.emplace_back("WEIGHT_DECAY", "1");
+        reader_defines.emplace("WEIGHT_DECAY", "1");
+        compute_defines.emplace("WEIGHT_DECAY", "1");
     }
 
     if (momentum != 0) {
-        reader_defines.emplace_back("MOMENTUM", "1");
-        compute_defines.emplace_back("MOMENTUM", "1");
-        writer_defines.emplace_back("MOMENTUM", "1");
+        reader_defines.emplace("MOMENTUM", "1");
+        compute_defines.emplace("MOMENTUM", "1");
+        writer_defines.emplace("MOMENTUM", "1");
     }
 
     if (momentum_initialized) {
-        reader_defines.emplace_back("MOMENTUM_INITIALIZED", "1");
-        compute_defines.emplace_back("MOMENTUM_INITIALIZED", "1");
+        reader_defines.emplace("MOMENTUM_INITIALIZED", "1");
+        compute_defines.emplace("MOMENTUM_INITIALIZED", "1");
     }
 
     if (nesterov) {
-        reader_defines.emplace_back("NESTEROV", "1");
-        compute_defines.emplace_back("NESTEROV", "1");
+        reader_defines.emplace("NESTEROV", "1");
+        compute_defines.emplace("NESTEROV", "1");
     }
 
     if (fp32_dest_acc_en) {
-        reader_defines.emplace_back("FP32_DEST_ACC_EN", "1");
-        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
+        reader_defines.emplace("FP32_DEST_ACC_EN", "1");
+        compute_defines.emplace("FP32_DEST_ACC_EN", "1");
     }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    KernelDescriptor::CompileTimeArgs reader_ct_args;
-    TensorAccessorArgs(*param_in.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*grad.buffer()).append_to(reader_ct_args);
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = std::filesystem::path(READER_KERNEL_PATH),
+        .compiler_options = {.defines = std::move(reader_defines)},
+        .dfb_bindings =
+            {
+                {.dfb_spec_name = PARAM_IN_DFB,
+                 .accessor_name = "param_in",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+                {.dfb_spec_name = GRAD_DFB, .accessor_name = "grad", .endpoint_type = DFBEndpointType::PRODUCER},
+                {.dfb_spec_name = MOMENTUM_IN_DFB,
+                 .accessor_name = "momentum_in",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+                {.dfb_spec_name = SCALAR_ARGS_DFB,
+                 .accessor_name = "scalar_args",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+            },
+        .tensor_bindings =
+            {
+                {.tensor_parameter_name = PARAM_IN_TENSOR, .accessor_name = "param_in"},
+                {.tensor_parameter_name = GRAD_TENSOR, .accessor_name = "grad"},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"num_tiles", "tile_offset"},
+             .common_runtime_arg_names = {"lr", "momentum", "dampening", "weight_decay", "one"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
     if (momentum_buffer_in.has_value()) {
-        TensorAccessorArgs(*momentum_buffer_in->buffer()).append_to(reader_ct_args);
+        reader.tensor_bindings.push_back({.tensor_parameter_name = MOMENTUM_IN_TENSOR, .accessor_name = "momentum_in"});
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = READER_KERNEL_PATH;
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct_args);
-    reader_desc.defines = std::move(reader_defines);
-    reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.runtime_args.reserve(num_cores);
-
-    KernelDescriptor::CompileTimeArgs writer_ct_args;
-    TensorAccessorArgs(*param_out.buffer()).append_to(writer_ct_args);
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(WRITER_KERNEL_PATH),
+        .compiler_options = {.defines = std::move(writer_defines)},
+        .dfb_bindings =
+            {
+                {.dfb_spec_name = PARAM_OUT_DFB,
+                 .accessor_name = "param_out",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+                {.dfb_spec_name = MOMENTUM_OUT_DFB,
+                 .accessor_name = "momentum_out",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        .tensor_bindings = {{.tensor_parameter_name = PARAM_OUT_TENSOR, .accessor_name = "param_out"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles", "tile_offset"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
     if (has_momentum_buffer_out) {
-        TensorAccessorArgs(*momentum_buffer_out->buffer()).append_to(writer_ct_args);
+        writer.tensor_bindings.push_back(
+            {.tensor_parameter_name = MOMENTUM_OUT_TENSOR, .accessor_name = "momentum_out"});
     }
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = WRITER_KERNEL_PATH;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.defines = std::move(writer_defines);
-    writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.reserve(num_cores);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    ComputeConfigDescriptor compute_config{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode,
+    ComputeHardwareConfig compute_config{
+        .fpu_math_fidelity = math_fidelity,
+        .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+        .double_buffer_dest = !dst_full_sync_en,
     };
-
-    // Compute kernel for core_group_1
-    KernelDescriptor compute_desc_1;
-    compute_desc_1.kernel_source = COMPUTE_KERNEL_PATH;
-    compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc_1.core_ranges = core_group_1;
-    compute_desc_1.compile_time_args = {num_tiles_per_core_group_1};
-    compute_desc_1.defines = compute_defines;
-    compute_desc_1.config = compute_config;
-
-    // Compute kernel for core_group_2 (may be empty)
-    KernelDescriptor compute_desc_2;
-    bool has_core_group_2 = !core_group_2.ranges().empty();
-    if (has_core_group_2) {
-        compute_desc_2.kernel_source = COMPUTE_KERNEL_PATH;
-        compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc_2.core_ranges = core_group_2;
-        compute_desc_2.compile_time_args = {num_tiles_per_core_group_2};
-        compute_desc_2.defines = compute_defines;
-        compute_desc_2.config = compute_config;
+    // A consumed Float32 DFB needs an explicit mode; UnpackToSrc is the legacy default.
+    if (fp32_dest_acc_en) {
+        for (const auto& dfb : {SCALAR_ARGS_DFB, TMP1_DFB, TMP2_DFB, TMP3_DFB, TMP4_DFB}) {
+            compute_config.unpack_modes[dfb] = UnpackMode::UnpackToSrc;
+        }
     }
+
+    // Compute kernel for core_group_1, and for core_group_2 (may be empty)
+    auto make_compute = [&](const KernelSpecName& unique_id, uint32_t num_tiles_per_core_group) {
+        return KernelSpec{
+            .unique_id = unique_id,
+            .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
+            .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    {.dfb_spec_name = PARAM_IN_DFB,
+                     .accessor_name = "param_in",
+                     .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = GRAD_DFB, .accessor_name = "grad", .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = MOMENTUM_IN_DFB,
+                     .accessor_name = "momentum_in",
+                     .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = PARAM_OUT_DFB,
+                     .accessor_name = "param_out",
+                     .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = MOMENTUM_OUT_DFB,
+                     .accessor_name = "momentum_out",
+                     .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = SCALAR_ARGS_DFB,
+                     .accessor_name = "scalar_args",
+                     .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = TMP1_DFB, .accessor_name = "tmp1", .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = TMP1_DFB, .accessor_name = "tmp1", .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = TMP2_DFB, .accessor_name = "tmp2", .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = TMP2_DFB, .accessor_name = "tmp2", .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = TMP3_DFB, .accessor_name = "tmp3", .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = TMP3_DFB, .accessor_name = "tmp3", .endpoint_type = DFBEndpointType::CONSUMER},
+                    {.dfb_spec_name = TMP4_DFB, .accessor_name = "tmp4", .endpoint_type = DFBEndpointType::PRODUCER},
+                    {.dfb_spec_name = TMP4_DFB, .accessor_name = "tmp4", .endpoint_type = DFBEndpointType::CONSUMER},
+                },
+            .compile_time_args = {{"num_tiles", num_tiles_per_core_group}},
+            .hw_config = compute_config,
+        };
+    };
+    bool has_core_group_2 = !core_group_2.ranges().empty();
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
@@ -253,11 +292,15 @@ ProgramDescriptor MorehSgdOperation::MorehSgdProgramFactory::create_descriptor(
     const uint32_t u_weight_decay = std::bit_cast<uint32_t>(weight_decay);
     const uint32_t u_one = std::bit_cast<uint32_t>(1.0f);
 
-    // Pass the optional tensor buffers as Buffer*. nullptr is fine when an optional is absent
-    // (the kernel is compiled without it). On a program-cache hit the framework does not re-patch
-    // these addresses. override_runtime_arguments() rewrites every buffer address and lr instead.
-    auto* const momentum_in_buf = momentum_buffer_in.has_value() ? momentum_buffer_in.value().buffer() : nullptr;
-    auto* const momentum_out_buf = momentum_buffer_out.has_value() ? momentum_buffer_out.value().buffer() : nullptr;
+    KernelRunArgs reader_run{
+        .kernel = READER,
+        .common_runtime_arg_values = {
+            {"lr", u_lr},
+            {"momentum", u_momentum},
+            {"dampening", u_dampening},
+            {"weight_decay", u_weight_decay},
+            {"one", u_one}}};
+    KernelRunArgs writer_run{.kernel = WRITER};
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
         CoreCoord core = {i / core_h, i % core_h};
@@ -270,76 +313,78 @@ ProgramDescriptor MorehSgdOperation::MorehSgdProgramFactory::create_descriptor(
             TT_FATAL(false, "Core not in specified core ranges");
         }
 
-        reader_desc.emplace_runtime_args(
-            core,
-            {param_in.buffer(),
-             grad.buffer(),
-             momentum_in_buf,
-             num_tiles_per_core,
-             tile_offset,
-             u_lr,  // READER_LR_ARG_IDX
-             u_momentum,
-             u_dampening,
-             u_weight_decay,
-             u_one});
-
-        writer_desc.emplace_runtime_args(core, {param_out.buffer(), momentum_out_buf, num_tiles_per_core, tile_offset});
+        AddRuntimeArgsForNode(
+            reader_run.runtime_arg_values, core, {{"num_tiles", num_tiles_per_core}, {"tile_offset", tile_offset}});
+        AddRuntimeArgsForNode(
+            writer_run.runtime_arg_values, core, {{"num_tiles", num_tiles_per_core}, {"tile_offset", tile_offset}});
 
         tile_offset += num_tiles_per_core;
     }
 
-    TT_FATAL(desc.kernels.size() == READER_KERNEL_IDX, "override_runtime_arguments() expects the reader here");
-    desc.kernels.push_back(std::move(reader_desc));
-    TT_FATAL(desc.kernels.size() == WRITER_KERNEL_IDX, "override_runtime_arguments() expects the writer here");
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc_1));
+    Group<KernelSpec> kernels = {
+        std::move(reader), std::move(writer), make_compute(COMPUTE_G1, num_tiles_per_core_group_1)};
+    Group<WorkUnitSpec> work_units = {
+        {.name = "core_group_1", .kernels = {READER, WRITER, COMPUTE_G1}, .target_nodes = core_group_1}};
     if (has_core_group_2) {
-        desc.kernels.push_back(std::move(compute_desc_2));
+        kernels.push_back(make_compute(COMPUTE_G2, num_tiles_per_core_group_2));
+        work_units.push_back(
+            {.name = "core_group_2", .kernels = {READER, WRITER, COMPUTE_G2}, .target_nodes = core_group_2});
     }
 
-    return desc;
+    ProgramSpec spec{
+        .name = "moreh_sgd",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                {.unique_id = PARAM_IN_TENSOR, .spec = param_in.tensor_spec()},
+                {.unique_id = GRAD_TENSOR, .spec = grad.tensor_spec()},
+                {.unique_id = PARAM_OUT_TENSOR, .spec = param_out.tensor_spec()},
+            },
+        .work_units = std::move(work_units),
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run), std::move(writer_run)};
+    run_args.tensor_args.emplace(PARAM_IN_TENSOR, param_in.mesh_tensor());
+    run_args.tensor_args.emplace(GRAD_TENSOR, grad.mesh_tensor());
+    run_args.tensor_args.emplace(PARAM_OUT_TENSOR, param_out.mesh_tensor());
+    if (momentum_buffer_in.has_value()) {
+        spec.tensor_parameters.push_back({.unique_id = MOMENTUM_IN_TENSOR, .spec = momentum_buffer_in->tensor_spec()});
+        run_args.tensor_args.emplace(MOMENTUM_IN_TENSOR, momentum_buffer_in->mesh_tensor());
+    }
+    if (has_momentum_buffer_out) {
+        spec.tensor_parameters.push_back(
+            {.unique_id = MOMENTUM_OUT_TENSOR, .spec = momentum_buffer_out->tensor_spec()});
+        run_args.tensor_args.emplace(MOMENTUM_OUT_TENSOR, momentum_buffer_out->mesh_tensor());
+    }
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-void MorehSgdOperation::MorehSgdProgramFactory::override_runtime_arguments(
-    Program& program,
+ProgramRunArgs MorehSgdOperation::MorehSgdProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output_tensor,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     // Since lr is not part of the program hash, a cache hit can come from a call with a different lr.
-    // This hook rewrites every buffer address and the current lr on every core.
+    // This hook re-supplies every tensor binding and the current lr.
     const auto& momentum_buffer_in = tensor_args.momentum_buffer_in;
     const auto& momentum_buffer_out = output_tensor.at(1);
-    const std::array<uint32_t, 3> reader_addrs{
-        tensor_args.param_in.mesh_buffer().address(),
-        tensor_args.grad.mesh_buffer().address(),
-        momentum_buffer_in.has_value() ? momentum_buffer_in->mesh_buffer().address() : 0u};
-    const std::array<uint32_t, 2> writer_addrs{
-        output_tensor.at(0)->mesh_buffer().address(),
-        momentum_buffer_out.has_value() ? momentum_buffer_out->mesh_buffer().address() : 0u};
-    const uint32_t u_lr = std::bit_cast<uint32_t>(operation_attributes.lr);
 
-    for (auto& column : GetRuntimeArgs(program, READER_KERNEL_IDX)) {
-        for (auto& args : column) {
-            if (args.size() <= READER_LR_ARG_IDX) {
-                continue;
-            }
-            for (uint32_t i = 0; i < reader_addrs.size(); ++i) {
-                args[i] = reader_addrs[i];
-            }
-            args[READER_LR_ARG_IDX] = u_lr;
-        }
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(PARAM_IN_TENSOR, tensor_args.param_in.mesh_tensor());
+    run_args.tensor_args.emplace(GRAD_TENSOR, tensor_args.grad.mesh_tensor());
+    run_args.tensor_args.emplace(PARAM_OUT_TENSOR, output_tensor.at(0)->mesh_tensor());
+    if (momentum_buffer_in.has_value()) {
+        run_args.tensor_args.emplace(MOMENTUM_IN_TENSOR, momentum_buffer_in->mesh_tensor());
     }
-    for (auto& column : GetRuntimeArgs(program, WRITER_KERNEL_IDX)) {
-        for (auto& args : column) {
-            if (args.size() < writer_addrs.size()) {
-                continue;
-            }
-            for (uint32_t i = 0; i < writer_addrs.size(); ++i) {
-                args[i] = writer_addrs[i];
-            }
-        }
+    if (momentum_buffer_out.has_value()) {
+        run_args.tensor_args.emplace(MOMENTUM_OUT_TENSOR, momentum_buffer_out->mesh_tensor());
     }
+    run_args.kernel_run_args = {KernelRunArgs{
+        .kernel = READER, .common_runtime_arg_values = {{"lr", std::bit_cast<uint32_t>(operation_attributes.lr)}}}};
+    return run_args;
 }
 
 }  // namespace ttnn::operations::moreh::moreh_sgd

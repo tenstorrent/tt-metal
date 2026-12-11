@@ -6,10 +6,11 @@
 #include <algorithm>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 
@@ -140,12 +141,11 @@ ShardSpec generate_transpose_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     TensorMemoryLayout memory_layout,
+    BufferType buffer_type,
     std::optional<ShardOrientation> orientation_hint,
-    OutputTiling output_tiling,
-    BufferType buffer_type) {
+    OutputTiling output_tiling) {
     auto* device = input_tensor.device();
-    const CoreCoord grid_size =
-        buffer_type == BufferType::DRAM ? device->dram_grid_size() : device->compute_with_storage_grid_size();
+    const CoreCoord grid_size = ttnn::operations::data_movement::common::shard_synthesis_grid(device, buffer_type);
     // Default preserves pre-existing tile-aligned synth; only RowMajor unlocks RM synth.
     const bool is_tile = output_tiling != OutputTiling::RowMajor;
     auto spec = ttnn::operations::data_movement::common::synthesize_output_shard_spec(
@@ -167,6 +167,7 @@ ShardSpec generate_transpose_shard_spec(
             static_cast<uint64_t>(padded_out_shape[-1]),
             grid_size,
             memory_layout,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             ttnn::operations::data_movement::common::RmPageAlignmentMode::Lenient);
     }
     log_debug(

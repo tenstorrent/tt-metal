@@ -137,10 +137,13 @@ COPY --from=dev --link /usr/local/bin/tt-smi /usr/local/bin/tt-smi
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="/opt/venv/bin:/opt/openmpi-v5.0.7-ulfm/bin:${PATH}"
 
-# torch, pytest and loguru are the deploy tier's didt pytest; versions follow
-# tt_metal/python_env/requirements-dev.txt. tools/triage/requirements.txt (tt-exalens,
-# tt-umd, pycapnp) is what tools/triage/triage.py needs, which the health check's ETH
-# status read runs. The wheel brings ttnn's own dependencies.
+# torch, pytest and loguru are the weekly tier's didt and gddr_act pytests; versions follow
+# tt_metal/python_env/requirements-dev.txt. The didt weekly's nd:mla-soak step
+# (models/demos/deepseek_v3_d_p/tests/test_mla.py) also imports torchvision and
+# transformers, pinned the same way, and psutil; transformers brings tokenizers, capped by
+# its own requirement. tools/triage/requirements.txt (tt-exalens, tt-umd, pycapnp) is what
+# tools/triage/triage.py needs, which the health check's ETH status read runs. The wheel
+# brings ttnn's own dependencies.
 # unsafe-best-match because the CPU torch index also serves numpy and friends.
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     --mount=type=bind,target=/ctx \
@@ -152,6 +155,9 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
         pytest==9.0.3 \
         pytest-timeout==2.4.0 \
         loguru==0.6.0 \
+        torchvision==0.26.0 \
+        transformers==5.12.1 \
+        psutil==7.2.2 \
         -r /ctx/tools/scaleout/exabox/health_check_test_suite/test_infrastructure/requirements.txt \
         -r /ctx/tools/triage/requirements.txt \
         /ctx/ttnn-*.whl
@@ -179,7 +185,8 @@ WORKDIR /home/user/tt-metal
 # every binary a script runs resolves its libraries, the SFPI compiler the JIT build runs
 # compiles, the tools the suites shell out to
 # are present, and the Python entry points import, including the deploy-tier pytest's
-# conftest and test base. What it writes is removed again: created here as the image user,
+# conftest and test base and what the MLA soak takes from torchvision, transformers and
+# psutil. What it writes is removed again: created here as the image user,
 # generated/ would not be writable by the host uids mpi-docker runs as.
 RUN for bin in \
         build/tools/scaleout/run_cluster_validation \
@@ -218,7 +225,8 @@ RUN for bin in \
     && python3 tools/scaleout/exabox/health_check_test_suite/diag_runner.py --help > /dev/null \
     && python3 tests/tt_metal/tt_fabric/utils/generate_rank_bindings.py --help > /dev/null \
     && TRACY_NO_INVARIANT_CHECK=1 PYTHONDONTWRITEBYTECODE=1 \
-        python3 -c 'import ttnn, pytest_timeout, conftest, tests.didt.op_test_base' \
+        python3 -c 'import ttnn, pytest_timeout, conftest, tests.didt.op_test_base, tests.dram.test_dram_act_patterns, tests.dram.test_dram_retention' \
+    && python3 -c 'import psutil, torchvision.transforms; from transformers import AutoConfig, AutoTokenizer; from transformers.cache_utils import DynamicCache' \
     && python3 -c 'import ttexalens, capnp, docopt, rich' \
     && python3 -m venv --system-site-packages /tmp/venv-smoke \
     && /tmp/venv-smoke/bin/python3 -m pip --version \
