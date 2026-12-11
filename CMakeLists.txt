@@ -163,6 +163,20 @@ endif()
 # Useful for eg: ensuring all files exist before linting
 add_custom_target(all_generated_files)
 
+# Build generated headers and symlink compile_commands.json to repo root for clangd
+file(RELATIVE_PATH _clangd_cdb_rel "${PROJECT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/compile_commands.json")
+if(_clangd_cdb_rel MATCHES "^\\.\\.")
+    set(_clangd_cdb_target "${CMAKE_BINARY_DIR}/compile_commands.json")
+else()
+    set(_clangd_cdb_target "${_clangd_cdb_rel}")
+endif()
+add_custom_target(
+    clangd_setup
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "${_clangd_cdb_target}" "${PROJECT_SOURCE_DIR}/compile_commands.json"
+    DEPENDS all_generated_files
+    COMMENT "Symlinking compile_commands.json -> ${_clangd_cdb_target}"
+)
+
 include(CPM)
 add_subdirectory(third_party SYSTEM)
 add_subdirectory(tt_metal/third_party SYSTEM)

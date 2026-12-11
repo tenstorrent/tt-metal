@@ -2,21 +2,27 @@
 
 Host code is built with the help of CMake, so it's easy to generate `compile_commands.json` that can be used by some code indexing plugins to provide things like "Go to definition", "Find references", and code highlighting.
 
-Add `-e` or `--export-compile-commands` to `./build_metal.sh` to generate `compile_commands.json` in the build directory for the host code.
+Add `-e` or `--export-compile-commands` to `./build_metal.sh` to generate `compile_commands.json` in the build directory for the host code (add `--disable-pch` if running `--configure-only` without a full build, and build `--target all_generated_files` so HAL/protobuf/FlatBuffers/Cap'n Proto headers exist).
 
-Kernels are compiled and linked in runtime with `runtime/sfpi/compiler/bin/riscv32-tt-elf-g++`, and they naturally aren't part of the CMake project, so code indexing doesn't work there.
+Alternatively, run the `clangd` CMake workflow to configure, generate build-time headers, and symlink `compile_commands.json` at the repo root (covering host C++, tests, examples, `tt-train`, device kernels, and all three `tt-llk` architectures: `wormhole`, `blackhole`, `quasar`) in a single command:
+
+```bash
+cmake --workflow --preset clangd
+```
+
+Kernels are compiled and linked in runtime with `riscv-tt-elf-g++` (SFPI), and they naturally aren't part of the CMake host build, so code indexing doesn't work there without one of the approaches below.
 
 > For **static analysis (clang-tidy)** on kernel code rather than IDE indexing, see [kernel-clang-tidy.md](./kernel-clang-tidy.md). It captures compiles much as approach 2 below does, but keeps the real wrapper TUs so TRISC roles stay distinct, and translates the flags so clang can parse the code.
 
-## 1. Create a fake CMake target to enable kernel code indexing
-Add `--enable-fake-kernels-target` to `build_metal.sh`
+## 1. Create fake CMake index targets for kernels and `tt-llk`
+Add `--enable-fake-kernels-target` to `build_metal.sh` (or use `cmake --preset clangd`).
 
-- This approach doesn't work very well:
-  - many kernels depend on different defines and compile-time arguments
-  - There is a compute kernel split into unpacker/packer/math
-  - jit build generates some files at runtime and includes many different files implicitly
-  - includes depend on the architecture
-- But still, many IDE features should work, especially inside a kernel file
+- This exports clang-compatible `riscv32-unknown-elf` compile commands (using the active SFPI sysroot and headers) for compute kernels, dataflow kernels, and all three `tt-llk` architectures (`tt_llk_wormhole_b0`, `tt_llk_blackhole`, `tt_llk_quasar`).
+- Limitations for device kernels:
+  - Many kernels depend on per-op runtime defines and compile-time arguments
+  - Compute kernels are split into unpacker/packer/math roles at JIT time (indexed as `TRISC_MATH` by default)
+  - JIT builds generate per-kernel descriptor headers at runtime
+- Still, go-to-definition, hover, and completion work cleanly across `tt-llk` headers and most kernel sources without running hardware tests.
 
 
 ## 2. Generate kernel `compile_commands.json` with `bear` utility

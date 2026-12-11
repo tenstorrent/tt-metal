@@ -193,31 +193,13 @@ If you prefer to set up pre-commit manually or need to reinstall it, follow thes
 
 ### `clangd` setup for IDE Integration
 
-This project uses `clangd` to provide language server features like code completion, navigation, and live error checking. Follow these steps to set it up correctly:
+`tt-llk` headers and tests are indexed directly alongside the rest of `tt-metal` (across Wormhole, Blackhole, and Quasar) via the root `clangd` CMake workflow. From the `tt-metal` repository root, run:
 
-1. **Install Clangd Extension**:
-    First, install the `clangd` extension for your code editor (e.g., VSCode, Cursor).
+```bash
+cmake --workflow --preset clangd
+```
 
-2. **Download Dependencies**:
-    `clangd` requires an external toolchain and several headers from the `tt-metal` project. You can download all the necessary dependencies by running the following script:
-
-    ```bash
-    cd tests
-    ./setup_testing_env.sh
-    cd ..
-    ```
-
-    This will download the SFPI toolchain. Headers will be downloaded automatically once you run the tests.
-
-3. **Generate Compilation Flags**:
-    With the dependencies in place, run the `setup_clangd.sh` script from the repository root. This creates the `compile_flags.txt` file that `clangd` needs. You must specify a target architecture:
-
-    ```bash
-    ./setup_clangd.sh blackhole
-    ```
-
-4. **Reload file**:
-    After completing the setup, you might have to reload the file in the editor. That is not always the case.
+This configures the project with `compile_commands.json` export enabled, generates build-time headers, and symlinks `compile_commands.json` to the repository root. After running it, reload/restart `clangd` in your editor if it was already open.
 
 ### Spell Checking with `codespell`
 
