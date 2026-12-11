@@ -129,17 +129,18 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 @ONE_CHIP
 @pytest.mark.parametrize(
     ("version", "mask", "shape"),
-    [("2", "2", "production"), ("2", "2", "small")],
+    [("2", "2", "production"), ("2", "2", "small"), ("2", "2", "small_wide")],
 )
 def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant. Shapes: the production frames
     (35 of 24 x 42 in 1024-row slots) and the mesh tests' small ones (37 of 6 x 14 in 96-row slots: three tile rows
-    a frame, the last one partly padding, tile rows spanning three image rows)."""
+    a frame, the last one partly padding, tile rows spanning three image rows). small_wide: the small shape with
+    inputs x 40, so the SiLU sees |x| up to ~200 (its exp range limits)."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
     monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
-    version = f"{version}m{mask}{shape[0]}"
+    version = f"{version}m{mask}{shape}"
     gen = torch.Generator().manual_seed(23)
     frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
     heads = 2
@@ -150,7 +151,7 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     weights = {}
     for name in ("k", "v"):
         # Garbage in the slots' pad rows and outside the frames: the kernel must not read it.
-        raw[name] = torch.randn(1, 1, rows, channels, generator=gen).bfloat16()
+        raw[name] = (torch.randn(1, 1, rows, channels, generator=gen) * (40 if shape == "small_wide" else 1)).bfloat16()
         sp = (torch.randn(channels, 1, 5, 5, generator=gen) / 5).bfloat16().double()
         tm = (torch.randn(channels, 1, 5, generator=gen) / 5**0.5).bfloat16().double()
         weights[name] = (sp, tm)
@@ -246,13 +247,10 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     ("mask", "debug", "noc", "frames"),
     [
         ("2", "0", "0", 35),
-        ("2", "1024", "0", 35),
-        ("2", "2048", "0", 35),
-        ("2", "3072", "0", 35),
+        ("2", "4096", "0", 35),
         ("2", "388", "0", 35),
-        ("2", "1412", "0", 35),
-        ("2", "2436", "0", 35),
-        ("2", "3460", "0", 35),
+        ("2", "4484", "0", 35),
+        ("2", "396", "0", 35),
     ],
 )
 def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
@@ -310,3 +308,25 @@ def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
     seconds = (time.perf_counter() - start) / (replays * per_trace)
     ttnn.release_trace(mesh_device, trace_id)
     logger.info(f"conv_kv traced mask={mask} debug={debug} noc={noc} frames={frames}: {seconds * 1e3:.3f} ms per call (device)")
+    _dump_disassembly("conv_kv2_compute", f"debug{debug}")
+
+
+def _dump_disassembly(kernel: str, tag: str) -> None:
+    """With OPENVDN_DISASM=<dir>: objdump of the kernel's compiled TRISC ELFs into <dir> (instruction counts)."""
+    out = os.environ.get("OPENVDN_DISASM")
+    cache = os.environ.get("TT_METAL_CACHE")
+    if not out or not cache:
+        return
+    import glob
+    import subprocess
+
+    objdump = "runtime/sfpi/compiler/bin/riscv-tt-elf-objdump"
+    os.makedirs(out, exist_ok=True)
+    for elf in sorted(glob.glob(f"{cache}/**/kernels/{kernel}/*/trisc*/*.elf", recursive=True)):
+        parts = elf.split("/")
+        name = f"{parts[-3]}_{parts[-2]}.txt"  # first dumped under the tag of the test that compiled it
+        if os.path.exists(f"{out}/{name}"):
+            continue
+        with open(f"{out}/{name}", "w") as fh:
+            subprocess.run([objdump, "-d", "-C", elf], stdout=fh, stderr=subprocess.STDOUT, check=False)
+        logger.info(f"disassembly ({tag}) {elf} -> {out}/{name}")

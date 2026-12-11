@@ -49,7 +49,8 @@ constexpr uint32_t TAPS = 25;
 constexpr uint32_t I_TILE = 0, Q_TILE = 1, N_TILE = 2, T_TILE = 4, S_TILE = 6;
 constexpr uint32_t SEM_S = 0, SEM_T = 2, SEM_N = 7;
 // Timing experiments (wrong results): bit 0 one ELWMUL per tap, bit 3 no SFPU work on TRISC2 (packs only),
-// bit 4 one 16-datum UNPACR per spatial tap, bit 6 no Dst zeroing.
+// bit 4 one 16-datum UNPACR per spatial tap, bit 6 no Dst zeroing. Bit 12 (4096): the library SiLU instead
+// (results right; A/B).
 constexpr uint32_t DEBUG = get_compile_time_arg_val(9);
 
 #ifdef TRISC_UNPACK
@@ -353,13 +354,85 @@ inline void inverse() {
     inverse_band<7>();
 }
 
+// SiLU(x) = x / (1 + 2^t), t = -x log2(e), rounded to bf16. 2^t = 2^n 2^f: s = t + (1.5 * 2^23 + 127) rounds t to
+// an integer n and leaves n + 127 in the low mantissa bits, so s << 23 is the float 2^n; f = t - n in [-0.5, 0.5],
+// 2^f = 1 + f (P1 + f (P2 + f (P3 + f P4))), relative-minimax (max rel error 2.9e-6). d = 2^f 2^n + 1 in one MAD;
+// 1 / d from SFPARECIP (0.56%) with one Newton step folded into the product with x: y = u + u (1 - d r), u = x r.
+// Max relative error 3.4e-5, < 1/50 of the bf16 rounding (fit_exp2.py, fit3.py in the a1 worker dir; P3, P4 are
+// bf16 values, one SFPLOADI each). x is clamped to [-86, 86] for the exponent only (n + 127 in [2, 252]); the
+// product uses x itself, so x > 86 gives x, and x < -86 a value below 1e-35 (exact: below 1e-35 too).
+// The result is stored as an fp32 vFloat (Dst is fp32) after rounding to bf16 values.
+constexpr float SILU_NEG_LOG2E = -1.4426950408889634f;
+constexpr float SILU_ROUND = 12583039.0f;  // 1.5 * 2^23 + 127
+constexpr float SILU_P1 = 0.693123996257782f, SILU_P2 = 0.240241140127182f, SILU_P3 = 0.055908203125f,
+                SILU_P4 = 0.00958251953125f;
+
+inline void silu_fast_init() {
+    sfpi::vConstFloatPrgm0 = SILU_NEG_LOG2E;
+    sfpi::vConstFloatPrgm1 = SILU_ROUND;
+    sfpi::vConstFloatPrgm2 = SILU_P2;
+}
+
+// Two rows per iteration, statement by statement, so one row's MAD fills the other's MAD latency (SFPMAD results
+// are ready after 2 cycles; a dependent instruction right behind stalls one; one row at a time measured 0.034 ms
+// slower over the kernel). x is loaded again from Dst for the product instead of being held, so the two chains fit
+// the 8 LRegs. 51 instructions a pair (the library SiLU: 26 a row, with more MAD stalls).
+template <int ITERATIONS>
+inline void silu_fast() {
+#pragma GCC unroll 2
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[1];
+        a = sfpi::clamp(a, -86.0f, 86.0f);
+        b = sfpi::clamp(b, -86.0f, 86.0f);
+        sfpi::vFloat sa = a * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat sb = b * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat ka = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(sa) << 23);  // 2^n
+        sfpi::vFloat kb = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(sb) << 23);
+        sa = sa - sfpi::vConstFloatPrgm1;  // n
+        sb = sb - sfpi::vConstFloatPrgm1;
+        a = a * sfpi::vConstFloatPrgm0 - sa;  // f
+        b = b * sfpi::vConstFloatPrgm0 - sb;
+        sa = a * SILU_P4 + SILU_P3;
+        sb = b * SILU_P4 + SILU_P3;
+        sa = sa * a + sfpi::vConstFloatPrgm2;
+        sb = sb * b + sfpi::vConstFloatPrgm2;
+        sa = sa * a + SILU_P1;
+        sb = sb * b + SILU_P1;
+        sa = sa * a + 1.0f;  // 2^f
+        sb = sb * b + 1.0f;
+        sa = sa * ka + 1.0f;  // d
+        sb = sb * kb + 1.0f;
+        ka = sfpi::approx_recip(sa);  // r
+        kb = sfpi::approx_recip(sb);
+        sa = 1.0f - sa * ka;
+        sb = 1.0f - sb * kb;
+        a = sfpi::dst_reg[0];
+        b = sfpi::dst_reg[1];
+        a = a * ka;  // u
+        b = b * kb;
+        a = a * sa + a;
+        b = b * sb + b;
+        a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
+        b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[1] = b;
+        sfpi::dst_reg += 2;
+    }
+}
+
 inline void silu(uint32_t tile) {
     if constexpr (DEBUG & 8) {
         return;
     }
     sfpu_base(tile);
-    // The bf16-accurate SiLU, rounded to bf16: the reference's SiLU in bf16.
-    ckernel::sfpu::calculate_silu<false, (DEBUG & 2048) ? 16 : 32>();  // 2048: half the tile (timing experiment)
+    constexpr int ROWS = (DEBUG & 2048) ? 16 : 32;  // 2048: half the tile (timing experiment)
+    if constexpr (DEBUG & 4096) {
+        // The library's bf16-accurate SiLU (exp_21f + Newton reciprocal), rounded to bf16 (A/B).
+        ckernel::sfpu::calculate_silu<false, ROWS>();
+    } else {
+        silu_fast<ROWS>();
+    }
 }
 #endif
 }  // namespace
@@ -389,7 +462,11 @@ void kernel_main() {
     // All of Dst reads as zero until written (the FPU's tiles start from zero; TRISC2 re-zeroes them after packing).
     MATH((TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0)));
     MATH((math_setup()));
-    PACK((ckernel::sfpu::silu_init<false>()));
+    if constexpr (DEBUG & 4096) {
+        PACK((ckernel::sfpu::silu_init<false>()));
+    } else {
+        PACK((silu_fast_init()));
+    }
 
     uint32_t sc = 0, tc = 0, nc = 0, cycle = 0;
     bool pending = false;  // k: the previous row's stage awaits normalization
