@@ -34,10 +34,7 @@ class CCLManager:
         self.mesh_device = mesh_device
         self.num_links = num_links
         self.topology = topology
-        # Each mesh axis runs `topology` if it can, else Linear: the same answer the CCL ops reach themselves.
-        probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device)
-        self._topologies = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(mesh_device.shape.dims())]
-        ttnn.deallocate(probe)
+        self._topologies = self._usable(topology)
         self._op_topologies = {}
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
@@ -898,14 +895,19 @@ class CCLManager:
             use_persistent_buffer=True,
         )
 
+    def _usable(self, topology):
+        # Per mesh axis, `topology` if it can run there, else its fallback (Ring -> Linear, Torus -> Mesh):
+        # what the ops pick.
+        probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
+        usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
+        ttnn.deallocate(probe)
+        return usable
+
     def set_topology(self, op, topology):
-        """Run `op` with `topology` on every axis, e.g. set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear)."""
-        if topology != ttnn.Topology.Linear:
-            raise ValueError(f"{op} can only be forced to Linear: every axis already runs Ring where it can")
-        self._op_topologies[op] = topology
+        self._op_topologies[op] = self._usable(topology)
 
     def get_topology(self, mesh_axis, op=None):
-        return self._op_topologies.get(op, self._topologies[mesh_axis])
+        return self._op_topologies.get(op, self._topologies)[mesh_axis]
 
     def all_gather(
         self,

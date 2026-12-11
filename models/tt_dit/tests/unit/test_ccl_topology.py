@@ -15,10 +15,11 @@ from ...utils.check import assert_quality
 Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
 
 
-def _manager(topologies: list) -> CCLManager:
-    """No device: the per-axis topologies stand for what the init probe resolved."""
+def _manager(ring: list) -> CCLManager:
+    """No device: `ring` is what the probe resolves Ring to per axis (Linear on a 2-chip axis); Linear stays Linear."""
     manager = CCLManager.__new__(CCLManager)
-    manager._topologies, manager._op_topologies = list(topologies), {}
+    manager._usable = lambda topology: list(ring) if topology == Ring else [topology] * len(ring)
+    manager._topologies, manager._op_topologies = manager._usable(Ring), {}
     return manager
 
 
@@ -30,21 +31,18 @@ def test_get_topology_takes_the_axis_unless_the_op_is_set() -> None:
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Ring, Linear]
 
 
-def test_set_topology_takes_only_linear(expect_error) -> None:
-    with expect_error(ValueError, "can only be forced to Linear"):
-        _manager([Ring, Ring]).set_topology(CCLOp.REDUCE_SCATTER, Ring)
-
-
 @pytest.mark.parametrize(
-    ("mesh_axis", "reduce_scatter_linear"), [(1, False), (0, True)], ids=["line_axis", "linear_reduce_scatter"]
+    ("mesh_axis", "reduce_scatter"),
+    [(1, None), (0, Linear), (1, Ring)],
+    ids=["line_axis", "linear_reduce_scatter", "ring_reduce_scatter_on_2_chips"],
 )
 def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
-    monkeypatch, mesh_axis, reduce_scatter_linear
+    monkeypatch, mesh_axis, reduce_scatter
 ) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the line-axis branch only routes the call
     linear.ccl_manager = _manager([Ring, Linear])
-    if reduce_scatter_linear:
-        linear.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, Linear)
+    if reduce_scatter is not None:
+        linear.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, reduce_scatter)
     linear.mesh_axis = mesh_axis
     calls = []
     linear.forward = lambda x, **kwargs: calls.append(("forward", x, kwargs["dtype"])) or "rs"
@@ -73,15 +71,18 @@ _CELLS = [
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
 @pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
 def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
-    """The manager's topology on `axis` is the one the CCL ops resolve (`ttnn.get_usable_topology`), and a
-    reduce-scatter through the persistent buffers it sizes sums correctly there."""
+    """The manager's topology on `axis`, at init and after set_topology, is the one the CCL ops resolve
+    (`ttnn.get_usable_topology`), and a reduce-scatter through the persistent buffers it sizes sums correctly there."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     manager = CCLManager(submesh, num_links=1, topology=Ring)
     n = submesh_shape[axis]
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
-    ours, ops = manager.get_topology(axis), ttnn.get_usable_topology(tt_x, Ring, axis)
-    assert ours == ops, f"{submesh_shape} axis {axis}: get_topology {ours}, the ops {ops}"
+    manager.set_topology(CCLOp.REDUCE_SCATTER, Ring)
+    ops = ttnn.get_usable_topology(tt_x, Ring, axis)
+    for op in (None, CCLOp.REDUCE_SCATTER):
+        ours = manager.get_topology(axis, op)
+        assert ours == ops, f"{submesh_shape} axis {axis} {op}: get_topology {ours}, the ops {ops}"
     out = manager.reduce_scatter(tt_x, dim=3, mesh_axis=axis, use_persistent_buffer=True)
     expected = n * x.bfloat16().float()
     for i, chip in enumerate(ttnn.get_device_tensors(out)):  # row-major over the submesh: slice k on coordinate k
