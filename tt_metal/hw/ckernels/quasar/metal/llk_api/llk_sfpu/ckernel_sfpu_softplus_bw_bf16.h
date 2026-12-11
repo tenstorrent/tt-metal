@@ -56,9 +56,8 @@ inline void calculate_softplus_bw_bf16() {
         v_endif;
         vFloat result = convert<vFloat16b>(product, RoundMode::Nearest);
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
-        vFloat x_class = dst_reg[d];
-        vInt x_exp = exexp(x_class, ExponentMode::Biased);
-        v_if(x_exp >= 255 && exman(x_class) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
+        vInt x_exp = exexp(x, ExponentMode::Biased);
+        v_if(x_exp >= 255 && exman(x) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
         dst_reg[d] = result;
     }

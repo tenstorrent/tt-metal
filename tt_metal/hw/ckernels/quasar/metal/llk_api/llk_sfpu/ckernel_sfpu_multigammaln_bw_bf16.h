@@ -124,13 +124,12 @@ inline void calculate_multigammaln_bw_bf16() {
         v_elseif(x <= 1.5f) { factor = vFloat(-std::numeric_limits<float>::infinity()); }
         v_endif;
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
-        vFloat x_class = dst_reg[d];
-        vInt x_exp = exexp(x_class, ExponentMode::Biased);
+        vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255) {
             factor = std::numeric_limits<float>::infinity();
-            v_if(is_neg(x_class)) { factor = std::numeric_limits<float>::quiet_NaN(); }
+            v_if(is_neg(x)) { factor = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
-            v_if(exman(x_class) != 0) { factor = std::numeric_limits<float>::quiet_NaN(); }
+            v_if(exman(x) != 0) { factor = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
         }
         v_endif;
