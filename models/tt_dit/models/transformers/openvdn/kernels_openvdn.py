@@ -46,14 +46,17 @@ def enabled(name: str) -> bool:
 #   sfpu_deg3       readout: SiLU / sigmoid with a degree-3 2^f (vdn_sfpu.h LITE 1, ~1/40 bf16 ulp)
 #   sfpu_no_newton  readout: SiLU / sigmoid with SFPARECIP alone (LITE 2)
 #   fid_readout     readout matmuls at HiFi2, the state-lo products at LoFi
-#   fid_stats, fid_alpha, fid_solve, fid_scan: those kernels' matmuls at HiFi2 (lofi_<group>: LoFi)
+#   fid_alpha, fid_solve, fid_scan: those kernels' matmuls at HiFi2 (lofi_<group>: LoFi). Not the statistics:
+#   frame_stats_compute.cpp sets its matmuls' fidelity itself (HiFi3 hi, LoFi lo).
 LOW_PRECISION_OPTIONS = (
     "pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout",
-    "fid_stats", "fid_alpha", "fid_solve", "fid_scan",
-    "lofi_readout", "lofi_stats", "lofi_alpha", "lofi_solve", "lofi_scan",
+    "fid_alpha", "fid_solve", "fid_scan",
+    "lofi_readout", "lofi_alpha", "lofi_solve", "lofi_scan",
     "conv_fid2",  # a1's two-phase FPU conv (conv_kv_*)
 )  # fmt: skip
-LOW_PRECISION_DEFAULT = ("pack_round", "sfpu_deg3")
+# Traced block A/B (job 273005, 3 rounds): only fid_solve gained (-0.095 ms); lofi_solve the same time at twice its
+# error; the others within noise or slower.
+LOW_PRECISION_DEFAULT = ("fid_solve",)
 
 
 def low_precision(option: str) -> bool:
@@ -737,7 +740,7 @@ def _frame_stats_program(
             core_ranges=cores,
             compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 0x3E3],
             runtime_args=compute_rt,
-            config=_compute_config([24, 26, 27], _fidelity("stats", ttnn.MathFidelity.HiFi4)),
+            config=_compute_config([24, 26, 27]),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
