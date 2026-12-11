@@ -66,6 +66,7 @@ from models.demos.gpt_oss.settings import flag, setting
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
+from .combine import post_combine_reduce as combine_reduce
 from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
 
@@ -1440,7 +1441,8 @@ class RoutedPrefillExperts:
         # Combine, one token block (ROUTED_COMBINE_BLOCK) at a time: post_combine_reduce reads slot j of token t straight
         # from out_rm row pos[t, j] (no [Cs, k, H] gather copy), weights it and skips the non-local slots (dispatch
         # table -1; the spare row they point at is never read). The reduced [Cs, H] block stays in L1, so only its bf8
-        # cast is written to DRAM.
+        # cast is written to DRAM. The op is the model's own generic_op port (combine/op.py, the same kernels), which
+        # batches a token's expert rows in c_0 two tokens deep (ttnn main streams row-indexed reads one row at a time).
         Cs = block_tokens or self._combine_block(C)
         # A bf16 output (tensor-parallel experts) is the combine's own dtype: write the block straight to DRAM and use it
         # as the output, instead of an L1 block that no longer fits plus a bf16 -> bf16 "cast" (a full copy).
@@ -1455,7 +1457,7 @@ class RoutedPrefillExperts:
                 # Zero-copy row views where the block starts on DRAM bank 0 (every block start at the default size).
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
-            part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            part = combine_reduce(
                 out_rm,
                 w_s,
                 idx_s,
