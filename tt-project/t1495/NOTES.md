@@ -762,3 +762,16 @@ seed+1000 in the refine (`pipeline_minimax_h3.py:248-254`), keyframe latent a se
 Arm W ran the card's side of each of these except attention, files, sizes and post (above).
 Sources: the card's workflow file as staged (`W/stage/.../fasth3-t1495/in/`), nodes as cited in the table of 12-08
 above (lines 135-146); our side read from origin/ltx-rt 9ef37adb150f.
+
+### State at 18:55 EST 12-11 (run 6645, saved before the end steps)
+
+Done: the rows above, notes 1/3 and 2/3, obligation progress. The full fetch `fetch1495wp` is stopped (the rest, about
+975 MB of saved forwards and inputs, would take about 11 h at the 25 KB/s the route gives; the read needs none of it).
+`bean/fetch1495k.sh` runs as detached job `fetch1495k` of run 6645: the small records, then `p1-latent-video.npy`,
+`p2-up-video.npy` and `p2-latent-video.npy` (progress: `/home/smarton/fasth3/data/t1495/W/fetch/keep.progress`).
+Next, in this order: stop `fetch1495k` (`ttp detach --stop fetch1495k --why ...`), check what arrived against
+`W/out/out.sha256`, delete partial files (`cond-p1.pt`, `p1-fwd-0.npy`, `p2-fwd-0.npy`, `out/frames-p1/` too), write
+`W/KEPT.txt`; on yyz2-d26u08 check that no process of ours runs in `/home/smarton/fasth3-d26u08/cpu1495`, remove that
+folder (the undo of ledger entry 8478), check it is gone, `ttp machines change close 8478`; end note to Quad; note
+3/3; `ttp obligation receipt o569`; hand-off `done` with the answer in `message` (outcome (1); arm N in
+`cells_unrunnable`). `bean/clean1495.sh` refuses yyz2-d26u08: do not use it for this.
