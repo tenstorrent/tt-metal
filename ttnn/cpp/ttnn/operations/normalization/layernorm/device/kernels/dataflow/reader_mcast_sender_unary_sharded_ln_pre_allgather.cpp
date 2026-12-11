@@ -37,8 +37,6 @@ void kernel_main() {
     const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
     const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
     const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
-    const uint32_t start_x = get_arg(args::start_x);
-    const uint32_t start_y = get_arg(args::start_y);
 
     // The multicast grid's NOC coordinates arrive as a positional block: num_x X coordinates followed
     // by num_y Y coordinates.
@@ -63,8 +61,9 @@ void kernel_main() {
     const uint32_t single_tile_size_bytes = dfb_ex_partial2_obj.get_tile_size();
 
     RemoteCoord remote_coords[num_blocks];
-    uint32_t x = start_x;
-    uint32_t y = start_y;
+    // The sender is the first core of the coordinate block it was given, so its walk starts at (0, 0).
+    uint32_t x = 0;
+    uint32_t y = 0;
     for (auto& coord : remote_coords) {
         coord = {.x = in0_remote_noc_x[x], .y = in0_remote_noc_y[y]};
         if constexpr (row_major) {

@@ -70,8 +70,6 @@ void kernel_main() {
     const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
     const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
     const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
-    const uint32_t start_x = get_arg(args::start_x);
-    const uint32_t start_y = get_arg(args::start_y);
 
     // The multicast grid's NOC coordinates arrive as a positional block: num_x X coordinates followed
     // by num_y Y coordinates. Copy them into locals so the coordinate-walk helpers below keep taking a
@@ -130,8 +128,9 @@ void kernel_main() {
 
     // Compute the NOC coordinates for remote cores that interact with this core
     df::RemoteNocCoords<num_blocks> remote_coords{};
+    // The sender is the first core of the coordinate block it was given, so its walk starts at (0, 0).
     df::compute_single_stage_noc_addrs<row_major, num_blocks>(
-        remote_coords, in0_remote_noc_x, in0_remote_noc_y, start_x, start_y, num_x, num_y);
+        remote_coords, in0_remote_noc_x, in0_remote_noc_y, 0, 0, num_x, num_y);
 
     // ============================================================================
     // Main kernel worker function

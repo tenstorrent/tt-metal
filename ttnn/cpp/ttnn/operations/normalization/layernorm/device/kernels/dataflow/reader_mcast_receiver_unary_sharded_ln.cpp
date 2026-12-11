@@ -44,7 +44,14 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
-    constexpr bool is_all_to_all_worker = get_arg(args::is_all_to_all_worker) == 1;
+    // The all-to-all group gathers the other cores' partials; the remaining workers only wait for the
+    // multicast. The gathering build reads runtime arguments the other is not given, so the distinction
+    // has to be visible to the preprocessor rather than to `if constexpr` alone.
+#ifdef IS_ALLGATHER_WORKER
+    constexpr bool is_all_to_all_worker = true;
+#else
+    constexpr bool is_all_to_all_worker = false;
+#endif
     constexpr auto num_all_to_all_workers = get_arg(args::num_all_to_all_workers);
     constexpr auto num_tiles_per_worker = get_arg(args::num_tiles_per_worker);
     constexpr auto num_tiles_per_worker_last = get_arg(args::num_tiles_per_worker_last);
@@ -63,11 +70,20 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     // Runtime arguments
     // ---------------------------------------------------------------------------
+#ifdef IS_ALLGATHER_WORKER
     const bool is_last_all_to_all_worker = get_arg(args::is_last_all_to_all_worker) == 1;
     const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
     const bool is_second_stage_reader = get_arg(args::is_second_stage_reader) == 1;
     const uint32_t start_x = get_arg(args::start_x);
     const uint32_t start_y = get_arg(args::start_y);
+#else
+    // Placeholders: every use sits in a gathering branch, which this build discards.
+    constexpr bool is_last_all_to_all_worker = false;
+    constexpr uint32_t all_to_all_tile_offset_bytes = 0;
+    constexpr bool is_second_stage_reader = false;
+    constexpr uint32_t start_x = 0;
+    constexpr uint32_t start_y = 0;
+#endif
 
     // The NOC coordinates of this core's remote peers arrive as a positional block: num_x X
     // coordinates followed by num_y Y coordinates. A core that only waits for the multicast is given
