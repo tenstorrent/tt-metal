@@ -6113,15 +6113,26 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     door: the packet's header / response turnaround, about 3 flit times). Byte scaling under-prices small pages: 1088 B
     25.2 by osc vs 27.8 measured (-9 %), 576 B 13.3 vs 17.4 (-24 %). All doors on NoC1 / NoC0 (the path-paced arms):
     76.4-78.8 / 136-138 cycles per bank-0 page at 2 KB, 43.9-45.5 / 78.4 at 1088 B, 28.1-28.3 / 46.4-46.7 at 576 B:
-    the same per-packet shape. The 2 KB value (47.7) is 4 % above N14's in-situ 45.8 on another die; the writers keep
-    WR_DOOR_CYC = 45.8 for 2 KB and scale a page of b bytes by wr_page_scale(b) = (4.22 + 1.315 fl(b)) / (4.22 +
-    1.315 x 33) (noc.hpp), the same in 2D's out_write (door and link pages), 1D's out_writer and the BANDS sim
-    (tcheda/automatmul-pwr). Pick changes against il0 (P8 harness, 830 cell x die runs at the suite's dtypes, plus the
-    real bf8 output of l70_ff1_p2k / l70_ff2_p4k / l70_wo_p1k): 5 picks move, prices up 0-2.5 % on bf8 / bf4 outputs:
-    glx dt_up_bf16_bf4_m32 BANDS cs 1 -> 2 (24.32 -> 24.34); qb2 d0 l70_ff2_p4k strips ibw 8 -> 14 (349.7 -> 350.9);
-    glx l70_ff2_p4k in place one chunk 13 / 6 ibw 8 -> two chunks (48 x 64 tr 4 / 7 ibw 16 + 80 x 64 8 / 6 ibw 8;
-    387.6 -> 389.7) and strips the reverse (392.8 -> 393.7); glx l70_wo_p1k strips 3 / 7 1 x 4 amm tr -> 11 x 8 4 / 6
-    1 x 3 (42.9 -> 43.8). Not measured on the device yet.
+    the same per-packet shape. Repeat on a healthy host (exabox 273557, QB2 p03t06 d0 / d1, the same probe): one door
+    2048 B 47.2-47.7, 1088 B 26.6-28.4, 576 B 15.8-18.4 cycles per page; fit 3.83 + 1.321 x flits (p02t05: 4.22 +
+    1.315); pooled over both hosts and four dies (32 points) 4.01 + 1.319 x flits, residual sd 0.7 cycles. The form is
+    the mechanism: `noc::wr_door_cyc(page bytes)` = WR_DOOR_PKT + WR_DOOR_FLIT x flits (flits = bytes / 64 + the
+    header), AICLK cycles, used by 2D's out_write (door pages at wr_door_cyc, link pass-through at the page's flits),
+    1D's out_writer and the BANDS sim (debug hook `WRDOOR=0`: N14's form, A / B only). The constants stay 4.22 / 1.315
+    (the first fit, within both hosts' spread): the pooled 4.01 / 1.319 moves one pick (Galaxy q27_down_p4k's chunk
+    split 60 / 68 -> 70 / 58, 671.7 -> 671.5 us), so the device-checked constants stand. WR_DOOR_PKT, the per-packet
+    door cost beyond the header flit (about 3 flit times), is measured; its mechanism (the NIU's write response, the
+    DRAM controller's per-request slot) is open. N14's 45.8 cycles per 2 KB page is superseded: both hosts measure
+    47.2-47.7 with the same kernel, geometry and flush protocol; N14's one-door point came from p01t01 (now an excluded
+    host), so it reads as that host's value, not a protocol difference. The GDDR-time form stays rejected (above).
+  - **Pick changes against il0** (P8 harness, 830 cell x die runs at the suite's dtypes plus the true bf8 output of
+    l70_ff1_p2k / l70_ff2_p4k / l70_wo_p1k; 4.22 / 1.315): 24 picks move, all within 0.9 % in price but Galaxy
+    l70_wo_p1k strips (+2.5 %); same-config prices +0.01..+2.8 %. QB2: notra_m128_k4096 in place BANDS -> 2D 1 / 3 ibw
+    16 (d0-d3), l70_wo_p1k in place ibw 8 tt -> ibw 16 amm (d1-d3), trb_n2k_m32 1D pcn 3 -> 5 (d1-d3), w32_m1024 ibw 8
+    1 x 2 -> ibw 16 1 x 3 (d0), l70_ff2_p4k strips ibw 8 -> 14 (d0). Galaxy: dt_up_bf16_bf4_m32 BANDS cs 1 -> 2, the
+    three dt_up m1024 strips 11 x 10 3 / 13 -> 12 x 8 4 / 11, l70_wo_p1k and l70_ff2_p4k both layouts, q27_down_p256,
+    q27_o_p512 and q27_gateup_p4k strips, trb_n2k_m32. Device check: 273557 (QB2) / 273558 (Galaxy), pwr vs WRDOOR=0
+    (il0's pricing) vs tt, AMM_CKC=1; the change lands only if no changed pick is slower than its il0 pick.
   - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
