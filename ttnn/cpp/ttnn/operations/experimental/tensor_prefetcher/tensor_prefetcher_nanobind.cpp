@@ -91,10 +91,8 @@ void bind_tensor_prefetcher(nb::module_& mod) {
 
             On Blackhole, the GDDR Memory Controller Multi-Port Front End (MPFE) uses
             weighted round-robin arbitration. Weights are in [0, 7], and higher relative
-            values receive more service. DRAM tiles D0/D1/D2 use the hardware slots P1/P2/P3
-            on GDDR channels 0-3 and P3/P2/P1 on channels 4-7; the arguments below name
-            traffic roles, which Metal maps to each bank's D tiles using its
-            worker_endpoint assignment.
+            values receive more service. The arguments below name traffic roles, which
+            Metal maps to each bank's D tiles using its worker_endpoint assignment.
 
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device to launch on.
