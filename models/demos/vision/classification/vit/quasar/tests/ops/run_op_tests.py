@@ -197,18 +197,20 @@ def _report(results):
         "- not run: no result, the run was killed or crashed before the case (ttsim aborts the process on",
         "  an unsupported feature).",
         "",
-        "Cases per op; device op is the ttnn op the cases called: the Quasar fork"
-        " (`ttnn.experimental.quasar.*`) where the build has one, else mainline ttnn. Two of them: the"
-        " cases ran on different builds.",
+        "Cases per op. The op is the ttnn op the cases called: the Quasar fork (`ttnn.experimental.quasar.*`)"
+        " where the build has one, else mainline ttnn; two of them: the cases ran on different builds.",
         "",
-        "| op | device op | " + " | ".join(outcomes) + " |",
-        "|---|---|" + "---|" * len(outcomes),
+        "| op | " + " | ".join(outcomes) + " |",
+        "|---|" + "---|" * len(outcomes),
     ]
     lines += [
-        f"| {op} | {', '.join(sorted(device_ops[op]))} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |"
+        f"| {', '.join(sorted(device_ops[op])) or op} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |"
         for op, c in sorted(by_op.items())
     ]
-    not_passed = sorted((_case(nodeid), outcome, why) for nodeid, (outcome, why, _) in cases.items())
+    not_passed = sorted(
+        ((device_op or _case(nodeid)[0], _case(nodeid)[1]), outcome, why)
+        for nodeid, (outcome, why, device_op) in cases.items()
+    )
     not_passed = [
         (case, outcome, why) for case, outcome, why in not_passed if outcome in ("failed", "xfail", "not run")
     ]

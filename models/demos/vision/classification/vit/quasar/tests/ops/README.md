@@ -104,6 +104,6 @@ same time: each save writes the run's own cases over the json as it is on disk t
 to start over without regenerating. The md lists the counts per op and every failed, xfail or not
 run case with why. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
 `ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
-moves its cases to it, and the md's device op column shows which one a result belongs to.
+moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.
 
 Blackhole, 2 cores: 31 cases, 30 passed, 1 xfail (softmax).
