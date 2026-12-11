@@ -69,7 +69,15 @@ void py_module_types(nb::module_& m) {
     // Expose SocketType enum (not exposed by ttnn)
     ttml::nanobind::util::export_enum<ttnn::distributed::SocketType>(py_distributed);
     // Expose multihost DistributedContext under core.distributed (ttnn binds free functions only, not the class)
-    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(py_distributed, "DistributedContext");
+    nb::class_<tt::tt_metal::distributed::multihost::DistributedContext>(
+        py_distributed,
+        "DistributedContext",
+        "A communicator: the ranks of an MPI job or of a sub-context of it (one rank outside MPI). barrier, "
+        "all_gather_int, create_sub_context, duplicate, send and recv block until the ranks they involve join, and "
+        "release the GIL while they wait, so other Python threads of this process keep running. A context is still "
+        "not safe to share between threads: two threads must not run collectives on one context at the same time (a "
+        "second thread needs a duplicate() of its own, made beforehand), nor make sub-contexts or duplicates at the "
+        "same time anywhere in the process, since every new context takes its id from one unsynchronized counter.");
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
@@ -377,11 +385,10 @@ void py_module(nb::module_& m) {
             "Raises when the distributed context is not initialized.");
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
         py_dist_ctx.def("rank", [](DistributedContext& self) { return *self.rank(); });
-        // The collectives below block until the ranks they involve join (every rank of the context; for
-        // create_sub_context, the listed ones), so they release the GIL like send and recv do: other Python threads of
-        // this process keep running meanwhile. Two threads must still not run collectives on one context at the same
-        // time (a second thread needs a duplicate() of its own, made beforehand), nor make sub-contexts or duplicates
-        // at the same time anywhere in the process: every new context takes its id from one unsynchronized counter.
+        // The collectives below release the GIL while they wait, like send and recv; the class docstring states what
+        // that does and does not allow.
+        // TODO(awliu-TT): #69343 - drop the process-wide rule from the class docstring once that PR lands: it makes
+        // DistributedContext::generate_unique_id's counter atomic.
         py_dist_ctx.def("barrier", [](DistributedContext& self) {
             nb::gil_scoped_release release;
             self.barrier();
