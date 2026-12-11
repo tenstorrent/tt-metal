@@ -286,8 +286,7 @@ TensorSpec TensorSpec::sharded(NdShardSpec nd_shard_spec, ShardShapeAlignment sh
             shard_shape[-dim] = round_up(shard_shape[-dim], alignment[-dim]);
         }
     }
-    TensorLayout new_layout(
-        data_type(), page_config(), MemoryConfig(memory_config().buffer_type(), std::move(nd_shard_spec)));
+    TensorLayout new_layout(data_type(), page_config(), memory_config().with_nd_shard_spec(std::move(nd_shard_spec)));
     return TensorSpec(logical_shape(), std::move(new_layout));
 }
 
@@ -411,6 +410,12 @@ std::optional<MemoryConfig> TensorSpec::populate_legacy_shard_spec_from_nd() con
             break;
         }
 
+        return std::nullopt;
+    }
+
+    // A ROW_MAJOR 2D shard must be as wide as a multiple of the width alignment, which can exceed an ND shard's width:
+    // a custom alignment of 32 with a 48-wide shard gives lcm 96. Keep such a tensor ND-sharded.
+    if (layout() == Layout::ROW_MAJOR && shard_shape[1] % tensor_layout_.get_alignment()[-1] != 0) {
         return std::nullopt;
     }
 

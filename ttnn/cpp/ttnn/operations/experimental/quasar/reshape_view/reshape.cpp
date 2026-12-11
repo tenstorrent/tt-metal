@@ -83,7 +83,7 @@ static float pad_value_as_float(const PadValue& pad_value, DataType dtype) {
 
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 

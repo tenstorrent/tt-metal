@@ -52,6 +52,18 @@ comparison.
   zones (`counters.h`: the profiler zone plus, in counter builds, the counter
   window);
   `KERNEL` is the zone `trisc.cpp` wraps around every profiler build.
+- `UNINIT` (e.g. `fast_tilize_bh_test.cpp`, `fast_untilize_test.cpp`) is a
+  bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
+  `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
+  overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
+  end, so a zone that only one thread fills is still opened, empty, on every
+  thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
+  the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+- A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
+  sits ahead of the out-of-line loop bodies and shifts them. This can slow
+  `TILE_LOOP` down significantly even when its instructions are unchanged.
+  Diff the `TILE_LOOP` disassembly and measure on the device before adding a
+  zone to a pinned kernel.
 - The raw `<module>.csv` holds per-marker means. The `<module>.post.csv`
   divides the `mean(...)` and `std(...)` columns of `TILE_LOOP` rows by
   `loop_factor * tile_cnt`: cycles per staged tile. `INIT` and `KERNEL` rows
@@ -73,6 +85,18 @@ comparison.
   versions are not comparable, except across a rename recorded in `aliases` or
   `test_name_aliases`, which the comparer maps (`perf-test`, "Renames";
   `perf-regression-check`, "Interpreting results").
+- Schema versions are independent per module: each counts that module's own
+  column changes, so `perf_sfpu_add_parallel_matmul_quasar` at v4 and
+  `perf_sfpu_exp_parallel_matmul_quasar` at v7 are not out of step. Compare
+  versions only for one module, never across modules.
+- Quasar `Sqrt` ignores `APPROXIMATION_MODE`: it always issues the hardware
+  `SFPNONLINEAR` `SQRT_MODE` (`ckernel_sfpu_sqrt.h`). Its `approx_mode=No` row
+  therefore measures the approximate path, not the WH/BH `approx_mode=No`
+  Sqrt kernel; do not pair the two on `approx_mode`.
+- `quasar_variant` is a run-level setting (chosen by the environment, the same
+  for every id in a run). It is recorded in the `quasar_variant` CSV column and
+  in the compile-artefact suffix (`TestConfig._quasar_variant_suffix`), and is
+  deliberately not part of the pytest ids, which stay stable across variants.
 - A `tile_cnt` accounting change makes rows incomparable without a version
   bump. When `tile_cnt` counts both operand tiles of a two-operand kernel,
   per-tile `MATH_ISOLATE` is about half a result tile; that halving is not a

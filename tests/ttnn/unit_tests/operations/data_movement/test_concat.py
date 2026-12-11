@@ -744,7 +744,7 @@ def test_concat_int32_2d_dim1_regression(device):
 
     TILE_H = 32
     elem_size = 4  # int32
-    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size(device)
     min_overflow_rows = (l1_unreserved // elem_size) + 1
     rows = ((min_overflow_rows + TILE_H - 1) // TILE_H) * TILE_H
 
@@ -1479,3 +1479,35 @@ def test_concat_docstring_supported_inputs(dtype, layout, buffer_type, device):
     assert output.layout == layout
     assert output.memory_config().buffer_type == buffer_type
     assert_exact(torch.concat([ttnn.to_torch(t) for t in inputs], dim=2), ttnn.to_torch(output))
+
+
+def _single_core_height_sharded(shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    spec = ttnn.ShardSpec(grid, list(shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+
+@pytest.mark.parametrize(
+    "out_shard, fits",
+    [((64, 64), True), ((32, 64), False)],
+    ids=["out_shard_holds_both_rows", "out_shard_one_row_short"],
+)
+def test_sharded_tiled_width_concat_output_shard_capacity(device, expect_error, out_shard, fits):
+    """The height-sharded tiled width concat writes every row of the input shards into the output
+    shard. Each (64, 32) input shard holds two tile rows, so a (32, 64) output shard (one tile row)
+    is too small and must be rejected rather than written past its end."""
+    torch.manual_seed(0)
+    shape = (1, 1, 32, 32)
+    a_t = torch.randn(shape).bfloat16()
+    b_t = torch.randn(shape).bfloat16()
+    in_mem = _single_core_height_sharded((64, 32))
+    a = ttnn.from_torch(a_t, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mem)
+    b = ttnn.from_torch(b_t, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mem)
+    out_mem = _single_core_height_sharded(out_shard)
+
+    if fits:
+        out = ttnn.concat([a, b], dim=3, memory_config=out_mem)
+        assert torch.equal(ttnn.to_torch(out), torch.cat([a_t, b_t], dim=3))
+    else:
+        with expect_error(RuntimeError, "Output shard is too small to hold the concatenated input shards"):
+            ttnn.concat([a, b], dim=3, memory_config=out_mem)

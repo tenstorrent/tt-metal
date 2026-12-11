@@ -7,7 +7,10 @@
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
+#include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -64,9 +67,12 @@ public:
         tt::tt_metal::CoreCoord downstream_noc_xy,
         bool is_2D_routing) = 0;
 
-    virtual void pack_inbound_channel_rt_args(uint32_t vc_idx, std::vector<uint32_t>& args_out) const = 0;
-    virtual void pack_adaptor_to_relay_rt_args(std::vector<uint32_t>& args_out) const = 0;
-    virtual void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const = 0;
+    // Fills one VC's downstream block of the router's runtime args.
+    virtual void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const = 0;
+    // Fills the relay block of the router's runtime args (UDM). Not present when no relay is connected.
+    virtual void fill_relay_block(RouterRelay& relay) const = 0;
+    // Each VC's downstream sender channel slot count, as VC{v}_DOWNSTREAM_SENDER_NUM_BUFFERS named CT args.
+    virtual void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const = 0;
 
     // Add connection to local tensix (relay in UDM mode)
     virtual void add_local_tensix_connection(const SenderWorkerAdapterSpec&, eth_chan_directions, tt::tt_metal::CoreCoord) = 0;
@@ -131,8 +137,8 @@ public:
         eth_chan_directions tensix_direction,
         tt::tt_metal::CoreCoord tensix_noc_xy) override;
 
-    void pack_inbound_channel_rt_args(uint32_t vc_idx, std::vector<uint32_t>& args_out) const override;
-    void pack_adaptor_to_relay_rt_args(std::vector<uint32_t>& args_out) const override;
+    void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const override;
+    void fill_relay_block(RouterRelay& relay) const override;
 
     uint32_t get_downstream_edms_connected() const;
 
@@ -155,11 +161,6 @@ public:
         return downstream_edms_connected_by_vc.at(vc_idx);
     }
 
-    // Get buffer index semaphore address for a specific VC and compact index
-    std::optional<size_t> get_buffer_index_semaphore_address(uint32_t vc_idx, size_t compact_idx) const {
-        return downstream_edm_buffer_index_semaphore_addresses.at(vc_idx).at(compact_idx);
-    }
-
 private:
     uint32_t pack_downstream_noc_y_rt_arg(uint32_t vc_idx) const;
     uint32_t pack_downstream_noc_x_rt_arg(uint32_t vc_idx) const;
@@ -170,7 +171,7 @@ private:
         uint32_t vc_idx,
         const std::function<uint32_t(tt::tt_metal::CoreCoord)>& get_noc_ord) const;
 
-    void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const override;
+    void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const override;
 
     std::unordered_set<uint32_t> downstream_edms_connected_by_vc_set;
 
@@ -214,10 +215,6 @@ private:
         std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
         builder_config::num_max_receiver_channels>
         downstream_edm_worker_location_info_addresses = {};
-    std::array<
-        std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
-        builder_config::num_max_receiver_channels>
-        downstream_edm_buffer_index_semaphore_addresses = {};
 
     const FabricBuilderContext& builder_context_;
     bool is_2D_routing = false;

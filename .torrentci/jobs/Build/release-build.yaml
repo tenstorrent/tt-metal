@@ -1,0 +1,101 @@
+---
+# The Release 22.04 build the Merge Gate's triage, ttnn, train and scaleout
+# tests run against (GitHub's `build` job); never required.
+jobs:
+  - id: release-build
+    name: Release build (Ubuntu 22.04)
+    description: Configure and compile tt-metal (Release, --build-all) in the Ubuntu 22.04 CI build image and publish the in-place wheel and build tree
+    # Leaves room for a build with a cold compiler cache.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image-2204
+          image: ci-build
+        resources:
+          # Measured: 16 jobs peak at 13.2 GiB; a CPU limit throttled 53% of periods.
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Keeps cache keys path-independent.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # A downloaded source without its own .git must not find tt-metal's repo above it.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
+    artifacts:
+      publish:
+        # The build tree GitHub's ttm_any tarball carries, for the test jobs.
+        - name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+          content-type: application/zstd
+          retention: dependents
+        # The in-place wheel, for the ttnn, triage and train tests.
+        - name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+          content-type: application/x-tar
+          retention: dependents
+    steps:
+      - id: ccache-zero
+        kind: shell
+        shell:
+          run:
+            - ccache -z
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Release
+              --toolchain-path cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --use-system-sfpi --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: ccache-stats
+        kind: shell
+        shell:
+          run:
+            - ccache -sv
+      - id: package
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target package
+            - ls -1sh build/*.deb build/*.ddeb || true
+      - id: stage-build-tree
+        kind: shell
+        shell:
+          run:
+            # The layout of GitHub's "Tar files" step; -h stores what symlinks point at.
+            - mkdir -p build/profiler/build_wasm/traces
+            - >-
+              tar -I 'zstd -T0 --long -1' -chf ttm_any.tar.zst
+              ttnn/ttnn/*.so build/lib build/programming_examples build/test build/tools
+              runtime tt_metal/pre-compiled build/profiler/build_wasm build/tt-train data
+      - id: wheel
+        kind: shell
+        shell:
+          run:
+            # Packaged from the compiled tree, no second compile.
+            - export TT_FROM_PRECOMPILED_DIR="$PWD"
+            - python3 -m build --wheel --outdir wheelhouse-raw
+            - >-
+              LD_LIBRARY_PATH="$PWD/build/lib" auditwheel repair -w wheelhouse wheelhouse-raw/*.whl
+            - ls -1sh wheelhouse/*.whl
+            - tar -cf wheelhouse.tar -C wheelhouse .

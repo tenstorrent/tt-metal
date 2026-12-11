@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Iterable, List, NamedTuple, Tuple
 
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
-from helpers.golden_generators import TILE_DIM
+from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -16,6 +16,7 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.param_config import get_max_dst_index, max_dest_tiles
+from helpers.stimuli_config import StimuliConfig
 
 
 # =========================
@@ -46,6 +47,7 @@ class FaceLayoutConfig:
     num_faces_in0: int
     num_faces_in1: int
     num_faces: int
+    # partial_face_in0/in1/math only feed the perf_math_matmul columns; no C++ source reads them.
     partial_face_in0: bool
     partial_face_in1: bool
     partial_face_math: bool
@@ -167,8 +169,26 @@ def matmul_config_from_axes(
     )
 
 
-# Keep in sync with tests/helpers/include/perf.h (PERF_ADDRESS wrap).
-PERF_RING_TILES = 16
+def matmul_fits_l1(
+    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int
+) -> bool:
+    """True when A, B and the result of a ``matmul_test.cpp`` variant fit in L1 below the perf counters."""
+    # test_config imports this module (via test_variant_parameters), so import it here
+    from helpers.test_config import TestConfig
+
+    layout = StimuliConfig(
+        None,
+        formats.input_format,
+        None,
+        formats.input_format,
+        formats.output_format,
+        tile_count_A=rt_dim * kt_dim,
+        tile_count_B=kt_dim * ct_dim,
+        tile_count_res=rt_dim * ct_dim,
+    )
+    res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
+    return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
 # Filtered by dest capacity. Dest-fill vectors/square and mid-fill stay separate.
@@ -203,20 +223,13 @@ def mid_fill_rt_ct_pairs(max_tiles: int) -> List[tuple]:
     ]
 
 
-def unpack_matmul_fits_perf_ring(
-    rt_dim: int, ct_dim: int, kt_dim: int, ring_tiles: int = PERF_RING_TILES
-) -> bool:
-    """True when one `_llk_unpack_AB_matmul_` from index 0 stays in the perf ring.
-
-    PERF_ADDRESS only wraps the caller-programmed base. The unpack MOP then
-    strides THCON: A by `kt_dim` for each extra output row, B by 1 for each
-    extra output column. Last A index is `(rt-1)*kt`; last B index is `ct-1`.
-    1×N keeps long-K (A does not stride); N×1 drops K that would walk A off
-    the ring (and through PERF_INPUT_B / past L1).
-    """
-    last_a = (rt_dim - 1) * kt_dim
-    last_b = ct_dim - 1
-    return last_a < ring_tiles and last_b < ring_tiles
+def dest_corner_mn(max_tiles: int) -> List[tuple]:
+    """(rt, ct): 1×1, dest-fill vectors/square, dest occupancy blocks, and half-dest mid-fill when they fit."""
+    square = int(max_tiles**0.5)
+    corners = [(1, 1), (1, max_tiles), (max_tiles, 1), (square, square)]
+    corners.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
+    corners.extend(mid_fill_rt_ct_pairs(max_tiles))
+    return list(dict.fromkeys(corners))
 
 
 # ======================================================================
@@ -485,7 +498,7 @@ def generate_face_layout_config(num_faces: int) -> List[FaceLayoutConfig]:
     }
 
     # Calculate output faces based on input layouts
-    # In _mask_tile: matrix A (is_matrix_B=False) uses f0,f1 (horizontal layout)
+    # In _mask_tile: a 32-wide tile (wide_tile=True) uses f0,f1 (horizontal layout)
     output_num_faces = calculate_matmul_output_faces(
         num_faces_in0=num_faces,
         num_faces_in1=num_faces,
@@ -520,6 +533,15 @@ def generate_face_layout_config_sweep(math_matmul: bool) -> List[FaceLayoutConfi
 # ===========================================================
 # Sweeping Functions: Generate All Matmul Test Configurations
 # ===========================================================
+
+
+def _is_invalid_fp16b_to_fp16(fmt: FormatConfig, dest_acc: DestAccumulation) -> bool:
+    """Float16_b in -> Float16 out without dest_acc: skip it."""
+    return (
+        dest_acc == DestAccumulation.No
+        and fmt.input_format == DataFormat.Float16_b
+        and fmt.output_format == DataFormat.Float16
+    )
 
 
 def sweep_matmul(
@@ -576,14 +598,7 @@ def sweep_matmul(
                             math_matmul
                         )
                         for face_layout_config in face_layout_config_sweep:
-                            # Don't add invalid variants. If these variants are added LLK_ASSERTs are hit in math_matmul and unpack_matmul tests.
-                            # In test_config.py, when compiling the test itself, dest_acc is changed to DestAccumulation.Yes, which causes the assert to be hit.
-                            # Furthermore, this combo is not valid because Float16_b has 8-bit exponent and Float16 has 5-bit exponent which, when doing calculations with these formats it needs to be expanded to Float32, which requires dest_acc to be true
-                            if (
-                                dest_acc == DestAccumulation.No
-                                and fmt.input_format == DataFormat.Float16_b
-                                and fmt.output_format == DataFormat.Float16
-                            ):
+                            if _is_invalid_fp16b_to_fp16(fmt, dest_acc):
                                 continue
 
                             base_matmul_dims = MatmulConfig(
@@ -687,14 +702,7 @@ def sweep_tiny_tiles_matmul(
                 max_dst_indices.append(max_dst_index)
 
             for max_dst_idx in max_dst_indices:
-                # Don't add invalid variants. If these variants are added LLK_ASSERTs are hit in math_matmul and unpack_matmul tests.
-                # In test_config.py, when compiling the test itself, dest_acc is changed to DestAccumulation.Yes, which causes the assert to be hit.
-                # Furthermore, this combo is not valid because Float16_b has 8-bit exponent and Float16 has 5-bit exponent which, when doing calculations with these formats it needs to be expanded to Float32, which requires dest_acc to be true
-                if (
-                    config["dest_acc"] == DestAccumulation.No
-                    and config["fmt"].input_format == DataFormat.Float16_b
-                    and config["fmt"].output_format == DataFormat.Float16
-                ):
+                if _is_invalid_fp16b_to_fp16(config["fmt"], config["dest_acc"]):
                     continue
 
                 combinations.append(
@@ -709,4 +717,82 @@ def sweep_tiny_tiles_matmul(
                     )
                 )
 
+    return combinations
+
+
+# (in0, in1) tile shapes as (rows, cols) the sweeps above miss: in1 32x16 (TTNN tiny-tile) and K = 16 (in1 16x32).
+# Pairs that _llk_math_matmul_init_ rejects are not listed.
+MATMUL_TILE_SHAPE_PAIRS = [((r, 32), (32, 16)) for r in (1, 2, 4, 8, 16, 32)] + [
+    ((32, 16), (16, 32)),
+    ((16, 16), (16, 32)),
+]
+
+# Tiny in0 by in1 32x32; the tiny-tile sweep above only runs kt_dim = 1, so use these with kt_dim > 1.
+MATMUL_TINY_IN0_PAIRS = [((r, 32), (32, 32)) for r in (1, 2, 4, 8, 16)]
+
+
+def _tile_num_faces(tile: Tuple[int, int]) -> int:
+    rows, cols = tile
+    return (2 if rows > FACE_DIM else 1) * (2 if cols > FACE_DIM else 1)
+
+
+def sweep_matmul_tile_shape_pairs(
+    formats_list: List[FormatConfig],
+    dest_acc_modes: List[DestAccumulation],
+    tile_pairs: List[Tuple[Tuple[int, int], Tuple[int, int]]],
+    ct_dims: Iterable[int] = (1, 2, 4),
+    kt_dims: Iterable[int] = (1, 2),
+    dest_sync: DestSync = DestSync.Half,
+) -> List[MatmulConfig]:
+    """Matmul configs for explicit (in0 tile, in1 tile) shape pairs, with rt_dim = 1.
+
+    Each tile sits at the top-left of its own 32x32 slot of the stimuli (the rest is zero),
+    the same way the tiny-tile sweep models in0 tiles shorter than 32 rows.
+    """
+    combinations = []
+    for fmt in formats_list:
+        for dest_acc in dest_acc_modes:
+            if is_dest_acc_needed(fmt) and dest_acc == DestAccumulation.No:
+                continue
+            if _is_invalid_fp16b_to_fp16(fmt, dest_acc):
+                continue
+            for in0_tile, in1_tile in tile_pairs:
+                assert (
+                    in0_tile[1] == in1_tile[0]
+                ), "in0 tile cols must match in1 tile rows"
+                out_tile = (in0_tile[0], in1_tile[1])
+                face = FaceLayoutConfig(
+                    num_faces_in0=_tile_num_faces(in0_tile),
+                    num_faces_in1=_tile_num_faces(in1_tile),
+                    num_faces=_tile_num_faces(out_tile),
+                    unpack_transpose_faces=Transpose.No,
+                    unpack_transpose_within_face=Transpose.No,
+                    partial_face_in0=in0_tile[0] < TILE_DIM,
+                    partial_face_in1=in1_tile[0] < TILE_DIM,
+                    partial_face_math=in0_tile[0] < FACE_DIM,
+                    partial_face_pack=out_tile[0] < TILE_DIM,
+                )
+                for ct_dim in ct_dims:
+                    for kt_dim in kt_dims:
+                        tile_dims = generate_tile_dims(
+                            (
+                                [TILE_DIM, kt_dim * TILE_DIM],
+                                [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+                            ),
+                            in0_tile_r_dim=in0_tile[0],
+                            in1_tile_c_dim=in1_tile[1],
+                        )
+                        tile_dims.in0_tile_c_dim = in0_tile[1]
+                        tile_dims.in1_tile_r_dim = in1_tile[0]
+                        combinations.append(
+                            MatmulConfig(
+                                tile_dimensions=tile_dims,
+                                face_layout_config=face,
+                                formats=fmt,
+                                stochastic_rnd=StochasticRounding.No,
+                                dst_index=0,
+                                dest_sync=dest_sync,
+                                dest_acc=dest_acc,
+                            )
+                        )
     return combinations

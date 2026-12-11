@@ -27,7 +27,7 @@
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_flat_address_routing_table_generator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tools/scaleout/factory_system_descriptor/utils.hpp"
@@ -42,7 +42,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -51,16 +51,16 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder_impl.hpp"
 #include "tt_metal/fabric/serialization/router_port_directions.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/fsd_host_filter.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include "tt_metal/fabric/serialization/port_descriptor_serialization.hpp"
 #include "tt_metal/fabric/serialization/intermesh_connections_serialization.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -366,33 +366,24 @@ void ControlPlane::initialize_distributed_contexts() {
     distributed_contexts_.emplace(local_mesh_id, global_context->create_sub_context(mpi_neighbors));
 }
 
-FabricNodeId ControlPlane::get_fabric_node_id_from_asic_id(uint64_t asic_id) const {
-    // Check cache first for faster lookup
-    auto cache_it = asic_id_to_fabric_node_cache_.find(asic_id);
-    if (cache_it != asic_id_to_fabric_node_cache_.end()) {
-        return cache_it->second;
+tt::tt_metal::AsicID ControlPlane::get_descriptor_asic_id(const FabricNodeId& fabric_node_id) const {
+    return this->physical_system_descriptor_->get_asic_id(
+        this->topology_mapper_->get_physical_node_id_from_fabric_node_id(fabric_node_id));
+}
+
+std::optional<FabricNodeId> ControlPlane::find_fabric_node_id_from_descriptor_asic_id(
+    tt::tt_metal::AsicID asic_id) const {
+    const auto address = this->physical_system_descriptor_->find_physical_node_id(asic_id);
+    if (!address.has_value()) {
+        return std::nullopt;
     }
+    return this->topology_mapper_->find_fabric_node_id_from_physical_node_id(*address);
+}
 
-    const auto& cluster = this->cluster_.get();
-    const auto& chip_unique_ids = cluster.get_unique_chip_ids();
-
-    for (const auto& [physical_chip_id, unique_id] : chip_unique_ids) {
-        if (unique_id == asic_id) {
-            FabricNodeId fabric_node_id = this->get_fabric_node_id_from_physical_chip_id(physical_chip_id);
-            // Cache the result for future lookups
-            asic_id_to_fabric_node_cache_.emplace(asic_id, fabric_node_id);
-            return fabric_node_id;
-        }
-    }
-
-    // Stub: For mock or emulated devices, synthesize a FabricNodeId for any unmapped ASIC ID
-    // Required for large mock clusters (32+ chips) where fabric config may not be fully populated
-    if (cluster.is_mock_or_emulated()) {
-        return FabricNodeId(MeshId{0}, static_cast<ChipId>(asic_id));
-    }
-
-    TT_FATAL(false, "FabricNodeId not found for ASIC ID {}", asic_id);
-    return FabricNodeId(MeshId{0}, 0);
+FabricNodeId ControlPlane::get_fabric_node_id_from_descriptor_asic_id(tt::tt_metal::AsicID asic_id) const {
+    const auto fabric_node_id = this->find_fabric_node_id_from_descriptor_asic_id(asic_id);
+    TT_FATAL(fabric_node_id.has_value(), "No fabric node is placed on descriptor ASIC {}", asic_id);
+    return *fabric_node_id;
 }
 
 void ControlPlane::init_control_plane(
@@ -1508,7 +1499,7 @@ void ControlPlane::convert_fabric_routing_table_to_chip_routing_table() {
 void ControlPlane::order_ethernet_channels() {
     for (auto& [fabric_node_id, eth_chans_by_dir] : this->router_port_directions_to_physical_eth_chan_map_) {
         auto phys_chip_id = this->get_physical_chip_id_from_fabric_node_id(fabric_node_id);
-        const auto src_asic_id = tt::tt_metal::AsicID{this->cluster_.get().get_unique_chip_ids().at(phys_chip_id)};
+        const auto src_asic_id = this->get_descriptor_asic_id(fabric_node_id);
         const auto& asic_neighbors = physical_system_descriptor_->get_asic_neighbors(src_asic_id);
         for (auto& [direction, eth_chans] : eth_chans_by_dir) {
             std::optional<tt::tt_metal::AsicID> neighbor_asic_id;
@@ -1527,7 +1518,11 @@ void ControlPlane::order_ethernet_channels() {
                 }
             }
             const auto& soc_desc = this->cluster_.get().get_soc_desc(phys_chip_id);
-            if (neighbor_asic_id.has_value() && src_asic_id > neighbor_asic_id.value()) {
+            // Both ends must pick the same side to sort by its own channels, so the tiebreak is the
+            // address, which every rank and descriptor agrees on.
+            if (neighbor_asic_id.has_value() &&
+                physical_system_descriptor_->get_physical_node_id(src_asic_id) >
+                    physical_system_descriptor_->get_physical_node_id(neighbor_asic_id.value())) {
                 std::sort(eth_chans.begin(), eth_chans.end(), [&soc_desc](const auto& a, const auto& b) {
                     auto translated_coords_a = soc_desc.get_eth_core_for_channel(a, CoordSystem::TRANSLATED);
                     auto translated_coords_b = soc_desc.get_eth_core_for_channel(b, CoordSystem::TRANSLATED);
@@ -1536,11 +1531,9 @@ void ControlPlane::order_ethernet_channels() {
             } else if (neighbor_asic_id.has_value()) {
                 // Find the physical chip ID for the neighbor AsicID
                 ChipId neighbor_phys_chip_id = 0;
-                const auto& chip_unique_ids = this->cluster_.get().get_unique_chip_ids();
-                for (const auto& [physical_chip_id, unique_id] : chip_unique_ids) {
-                    if (tt::tt_metal::AsicID{unique_id} == neighbor_asic_id.value()) {
-                        neighbor_phys_chip_id = physical_chip_id;
-                        break;
+                if (const auto neighbor_node = this->find_fabric_node_id_from_descriptor_asic_id(*neighbor_asic_id)) {
+                    if (const auto chip = this->try_get_physical_chip_id_from_fabric_node_id(*neighbor_node)) {
+                        neighbor_phys_chip_id = *chip;
                     }
                 }
                 // Get the soc_desc for the neighbor chip
@@ -1660,11 +1653,14 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
         auto routing_table = this->init_fabric_flat_address_routing_table_(src_node);
 
         for (const auto& [dst_node, dst_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
-            // Index by physical chip ID — the kernel receives dst_dev_id as the physical chip ID.
-            const auto& entry = flat_addr_table[0][src_phys][dst_phys];
+            // Routing table slot is indexed by logical chip_id — that is what the kernel
+            // receives as dst_dev_id from the host construction path.
+            const uint32_t dst_slot = dst_node.chip_id;
+            const uint32_t flat_table_idx = dst_phys;
+            const auto& entry = flat_addr_table[0][src_phys][flat_table_idx];
             for (uint32_t x = 0; x < tt::tt_fabric::MAX_HORIZON_NOC_X; x++) {
                 for (uint32_t y = 0; y < tt::tt_fabric::MAX_HORIZON_NOC_Y; y++) {
-                    routing_table.flat_addr[0][dst_phys][x][y] = entry.flat_addr[x][y];
+                    routing_table.flat_addr[0][dst_slot][x][y] = entry.flat_addr[x][y];
                 }
             }
         }
@@ -1713,7 +1709,7 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
         for (const auto& [_, fabric_chip_id] : local_mesh_chip_id_container) {
             const auto fabric_node_id = FabricNodeId(mesh_id, fabric_chip_id);
             auto physical_chip_id = this->get_physical_chip_id_from_fabric_node_id(fabric_node_id);
-            auto asic_id = this->topology_mapper_->get_asic_id_from_fabric_node_id(fabric_node_id);
+            auto asic_id = this->get_descriptor_asic_id(fabric_node_id);
 
             for (const auto& [logical_connected_chip_id, edge] : intra_mesh_connectivity[*mesh_id][fabric_chip_id]) {
                 auto connected_mesh_coord = this->mesh_graph_->chip_to_coordinate(mesh_id, logical_connected_chip_id);
@@ -1902,7 +1898,7 @@ std::vector<ControlPlane::EthLink> ControlPlane::get_unused_eth_links(FabricNode
         used.insert(chan);
     }
     std::vector<EthLink> links;
-    const auto asic = this->get_asic_id_from_fabric_node_id(fabric_node_id);
+    const auto asic = this->get_descriptor_asic_id(fabric_node_id);
     for (const auto& [peer, c] : this->physical_system_descriptor_->get_eth_links(asic, /*outside_job=*/true)) {
         if (!used.contains(c.src_chan)) {
             links.push_back(EthLink{.chan = c.src_chan, .peer_asic = peer, .peer_chan = c.dst_chan});
@@ -3023,11 +3019,18 @@ void ControlPlane::write_fabric_telemetry_to_all_chips(const FabricNodeId& fabri
     auto telemetry = factory.create<::tt::tt_fabric::fabric_telemetry::FabricTelemetryStaticOnly>();
     auto telemetry_view = telemetry.view();
     auto static_view = telemetry_view.static_info();
+    // Channels without a router keep this block, so it must carry a valid version for readers to trust it.
+    static_view.version() = FABRIC_TELEMETRY_VERSION;
     static_view.mesh_id() = static_cast<std::uint16_t>(*fabric_node_id.mesh_id);
     static_view.device_id() = static_cast<std::uint8_t>(fabric_node_id.chip_id);
     static_view.direction() = 0;  // TODO: populate from routing direction when available.
-    static_view.fabric_config() = static_cast<std::uint32_t>(this->get_fabric_config());
+    static_view.fabric_config() = static_cast<std::uint16_t>(this->get_fabric_config());
     static_view.supported_stats() = ::tt::tt_fabric::fabric_telemetry::DynamicStatistics::NONE;
+
+    std::unordered_set<chan_id_t> fabric_eth_chans;
+    for (const auto& [chan_id, _] : this->get_active_fabric_eth_channels(fabric_node_id)) {
+        fabric_eth_chans.insert(chan_id);
+    }
 
     for (const auto& active_ethernet_core : active_ethernet_cores) {
         auto chan_id =
@@ -3035,6 +3038,7 @@ void ControlPlane::write_fabric_telemetry_to_all_chips(const FabricNodeId& fabri
 
         // auto routing_direction = get_eth_chan_direction(fabric_node_id, chan_id);
         // static_view.direction() = static_cast<std::uint8_t>(routing_direction);
+        static_view.channel_in_use() = fabric_eth_chans.contains(static_cast<chan_id_t>(chan_id)) ? 1 : 0;
 
         tt::tt_metal::CoreCoord virtual_eth_core =
             this->cluster_.get().get_virtual_eth_core_from_channel(physical_chip_id, chan_id);
@@ -3195,12 +3199,6 @@ std::map<std::string, std::string> ControlPlane::get_fabric_kernel_defines() con
 
 void ControlPlane::clear_fabric_context() {
     this->fabric_context_.reset(nullptr);
-    asic_id_to_fabric_node_cache_.clear();
-}
-
-bool ControlPlane::is_cross_host_eth_link(ChipId chip_id, chan_id_t chan_id) const {
-    auto asic_id = this->cluster_.get().get_unique_chip_ids().at(chip_id);
-    return this->physical_system_descriptor_->is_cross_host_eth_link(tt::tt_metal::AsicID{asic_id}, chan_id);
 }
 
 std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_active_ethernet_cores(
@@ -3747,18 +3745,16 @@ void ControlPlane::rebuild_intermesh_exit_maps_from_connections(
     intermesh_exit_fabric_node_ids_.clear();
 
     const auto& mesh_edge_ports_to_chip_id = this->mesh_graph_->get_mesh_edge_ports_to_chip_id();
-    auto to_fabric_node_id = [&](std::uint32_t mesh_raw, const auto& port_id) {
-        return FabricNodeId(MeshId{mesh_raw}, mesh_edge_ports_to_chip_id.at(mesh_raw).at(port_id));
+    auto to_fabric_node_id = [&](MeshId mesh_id, const auto& port_id) {
+        return FabricNodeId(mesh_id, mesh_edge_ports_to_chip_id.at(*mesh_id).at(port_id));
     };
 
     for (const auto& connection : intermesh_connections) {
-        const auto& [exit_mesh_raw, exit_port_id] = std::get<0>(connection);
-        const auto& [peer_mesh_raw, peer_port_id] = std::get<1>(connection);
-        const MeshId exit_mesh{exit_mesh_raw};
-        const MeshId peer_mesh{peer_mesh_raw};
-        const FabricNodeId exit_fn = to_fabric_node_id(exit_mesh_raw, exit_port_id);
+        const auto& [exit_mesh, exit_port_id] = std::get<0>(connection);
+        const auto& [peer_mesh, peer_port_id] = std::get<1>(connection);
+        const FabricNodeId exit_fn = to_fabric_node_id(exit_mesh, exit_port_id);
         intermesh_exit_peer_fabric_node_id_pairs_[exit_mesh][peer_mesh].emplace_back(
-            exit_fn, to_fabric_node_id(peer_mesh_raw, peer_port_id));
+            exit_fn, to_fabric_node_id(peer_mesh, peer_port_id));
         intermesh_exit_fabric_node_ids_[exit_mesh][peer_mesh].insert(exit_fn);
     }
     sort_intermesh_exit_peer_fabric_node_id_pairs(intermesh_exit_peer_fabric_node_id_pairs_);
@@ -3859,8 +3855,8 @@ std::vector<PortDescriptor> ControlPlane::gather_intermesh_cables_for_exit_nodes
     // from a hostname-keyed unordered_map and therefore varies by physical host).
     auto exit_nodes = exit_nodes_for_rank;
     std::sort(exit_nodes.begin(), exit_nodes.end(), [this](const auto& a, const auto& b) {
-        auto ca = this->get_fabric_node_id_from_asic_id(*a.src_exit_node).chip_id;
-        auto cb = this->get_fabric_node_id_from_asic_id(*b.src_exit_node).chip_id;
+        auto ca = this->get_fabric_node_id_from_descriptor_asic_id(a.src_exit_node).chip_id;
+        auto cb = this->get_fabric_node_id_from_descriptor_asic_id(b.src_exit_node).chip_id;
         if (ca != cb) {
             return ca < cb;
         }
@@ -3873,13 +3869,13 @@ std::vector<PortDescriptor> ControlPlane::gather_intermesh_cables_for_exit_nodes
     // A single src chip may cable to at most one dst chip on a given neighbor mesh. The routing table
     // is per (chip, direction): a direction's channel pool is one routing resource and cannot
     // disambiguate two different destination chips. Enforce this invariant at gather time.
-    std::unordered_map<uint64_t, std::unordered_map<ChipId, std::size_t>> cables_per_src_chip_per_dst_chip;
+    std::unordered_map<FabricNodeId, std::unordered_map<ChipId, std::size_t>> cables_per_src_chip_per_dst_chip;
     for (const auto& exit_node : exit_nodes) {
-        FabricNodeId dst_fn = this->topology_mapper_->get_fabric_node_id_from_asic_id(exit_node.dst_exit_node);
-        cables_per_src_chip_per_dst_chip[*exit_node.src_exit_node][dst_fn.chip_id]++;
+        FabricNodeId src_fn = this->get_fabric_node_id_from_descriptor_asic_id(exit_node.src_exit_node);
+        FabricNodeId dst_fn = this->get_fabric_node_id_from_descriptor_asic_id(exit_node.dst_exit_node);
+        cables_per_src_chip_per_dst_chip[src_fn][dst_fn.chip_id]++;
     }
-    for (const auto& [src_asic, dst_chip_counts] : cables_per_src_chip_per_dst_chip) {
-        FabricNodeId src_fn = this->get_fabric_node_id_from_asic_id(src_asic);
+    for (const auto& [src_fn, dst_chip_counts] : cables_per_src_chip_per_dst_chip) {
         TT_FATAL(
             dst_chip_counts.size() <= 1,
             "Inter-mesh: one src to multiple dst chips on the same neighbor mesh is not supported yet (src {}, "
@@ -3895,7 +3891,8 @@ std::vector<PortDescriptor> ControlPlane::gather_intermesh_cables_for_exit_nodes
     std::vector<PortDescriptor> gathered_cables;
     gathered_cables.reserve(exit_nodes.size());
     for (const auto& exit_node : exit_nodes) {
-        FabricNodeId exit_node_fabric_node_id = this->get_fabric_node_id_from_asic_id(*exit_node.src_exit_node);
+        FabricNodeId exit_node_fabric_node_id =
+            this->get_fabric_node_id_from_descriptor_asic_id(exit_node.src_exit_node);
 
         TT_FATAL(exit_node_fabric_node_id.mesh_id == my_mesh_id, "Exit node is not on my mesh");
         if (strict_binding) {
@@ -3914,7 +3911,7 @@ std::vector<PortDescriptor> ControlPlane::gather_intermesh_cables_for_exit_nodes
         }
 
         auto assoc_connection_hash = std::hash<tt::tt_metal::ExitNodeConnection>{}(exit_node);
-        FabricNodeId dst_fn = this->topology_mapper_->get_fabric_node_id_from_asic_id(exit_node.dst_exit_node);
+        FabricNodeId dst_fn = this->get_fabric_node_id_from_descriptor_asic_id(exit_node.dst_exit_node);
         gathered_cables.push_back(
             PortDescriptor{assoc_connection_hash, static_cast<ChipId>(exit_node_fabric_node_id.chip_id), dst_fn});
     }
@@ -3977,16 +3974,16 @@ PortDescriptorTable ControlPlane::generate_port_descriptor_table() {
             continue;
         }
         const auto exit_nodes = physical_system_descriptor_->get_connecting_exit_nodes(my_host, neighbor_host);
-        std::vector<uint64_t> src_exit_node_chips;
+        std::vector<FabricNodeId> src_exit_nodes;
         for (const auto& exit_node : exit_nodes) {
             if (physical_system_descriptor_->get_mpi_rank_for_asic(exit_node.src_exit_node) != my_rank ||
                 physical_system_descriptor_->get_mpi_rank_for_asic(exit_node.dst_exit_node) != neighbor_mpi_rank) {
                 continue;
             }
-            src_exit_node_chips.push_back(*exit_node.src_exit_node);
+            src_exit_nodes.push_back(this->get_fabric_node_id_from_descriptor_asic_id(exit_node.src_exit_node));
         }
-        std::unordered_set<FabricNodeId> requested_exit_nodes = this->get_requested_exit_nodes(
-            my_mesh_id, neighbor_mesh_id, requested_intermesh_ports, src_exit_node_chips);
+        std::unordered_set<FabricNodeId> requested_exit_nodes =
+            this->get_requested_exit_nodes(my_mesh_id, neighbor_mesh_id, requested_intermesh_ports, src_exit_nodes);
         auto neighbor_ports = this->gather_intermesh_cables_for_exit_nodes(
             my_host, neighbor_host, strict_binding, requested_exit_nodes, neighbor_mpi_rank);
         // A host may connect to multiple neighbor hosts on the same logical mesh (e.g. pod
@@ -4015,18 +4012,20 @@ void ControlPlane::validate_requested_intermesh_connections(
     const auto& mesh_edge_ports_to_chip_id = this->mesh_graph_->get_mesh_edge_ports_to_chip_id();
     auto is_z = [](RoutingDirection d) { return d == RoutingDirection::Z; };
     using Boundary = std::pair<uint32_t, uint32_t>;
-    auto node_of = [&](uint32_t mesh_raw, const port_id_t& port) {
-        return FabricNodeId(MeshId{mesh_raw}, mesh_edge_ports_to_chip_id.at(mesh_raw).at(port));
+    auto node_of = [&](MeshId mesh_id, const port_id_t& port) {
+        return FabricNodeId(mesh_id, mesh_edge_ports_to_chip_id.at(*mesh_id).at(port));
     };
     std::map<std::pair<FabricNodeId, RoutingDirection>, FabricNodeId> dir_peer;  // R2: (node, dir) -> peer node
     std::map<Boundary, std::size_t> resolved_between;  // Part 2: directed (src_mesh, dst_mesh) -> #channels placed
     for (const auto& connection : intermesh_connections) {
-        const auto& [src_mesh_raw, src_port] = std::get<0>(connection);
-        const auto& [dst_mesh_raw, dst_port] = std::get<1>(connection);
+        const auto& [src_mesh, src_port] = std::get<0>(connection);
+        const auto& [dst_mesh, dst_port] = std::get<1>(connection);
+        const uint32_t src_mesh_raw = *src_mesh;
+        const uint32_t dst_mesh_raw = *dst_mesh;
         const RoutingDirection src_dir = src_port.first;
         const RoutingDirection dst_dir = dst_port.first;
-        const FabricNodeId src_node = node_of(src_mesh_raw, src_port);
-        const FabricNodeId dst_node = node_of(dst_mesh_raw, dst_port);
+        const FabricNodeId src_node = node_of(src_mesh, src_port);
+        const FabricNodeId dst_node = node_of(dst_mesh, dst_port);
         resolved_between[{src_mesh_raw, dst_mesh_raw}]++;
 
         // R3/R4: endpoints must agree on Z-ness.
@@ -4169,7 +4168,7 @@ std::unordered_set<FabricNodeId> ControlPlane::get_requested_exit_nodes(
     MeshId my_mesh_id,
     MeshId neighbor_mesh_id,
     const RequestedIntermeshPorts& requested_intermesh_ports,
-    const std::vector<uint64_t>& src_exit_node_chips) const {
+    const std::vector<FabricNodeId>& src_exit_nodes) const {
     std::unordered_set<FabricNodeId> requested_exit_nodes;
     const auto& local_coord_range = this->get_coord_range(my_mesh_id, MeshScope::LOCAL);
     if (!requested_intermesh_ports.empty()) {
@@ -4181,8 +4180,8 @@ std::unordered_set<FabricNodeId> ControlPlane::get_requested_exit_nodes(
             }
             uint32_t num_physical_channels_found = 0;
             uint32_t num_channels_requested = std::get<2>(port);
-            for (const auto& src_exit_node_chip : src_exit_node_chips) {
-                if (this->get_fabric_node_id_from_asic_id(src_exit_node_chip) == FabricNodeId(my_mesh_id, src_device)) {
+            for (const auto& src_exit_node : src_exit_nodes) {
+                if (src_exit_node == FabricNodeId(my_mesh_id, src_device)) {
                     requested_exit_nodes.insert(FabricNodeId(my_mesh_id, src_device));
                     num_physical_channels_found++;
                 }
@@ -4417,13 +4416,9 @@ AnnotatedIntermeshConnections ControlPlane::pair_logical_intermesh_ports(const P
             const port_id_t sp = (*src_ports)[k];
             const port_id_t dp = (*dst_ports)[k];
             annotated_intermesh.emplace_back(
-                std::pair<uint32_t, port_id_t>{*link.src_node.mesh_id, sp},
-                std::pair<uint32_t, port_id_t>{*link.dst_node.mesh_id, dp},
-                link.connection_hashes[k]);
+                std::pair{link.src_node.mesh_id, sp}, std::pair{link.dst_node.mesh_id, dp}, link.connection_hashes[k]);
             annotated_intermesh.emplace_back(
-                std::pair<uint32_t, port_id_t>{*link.dst_node.mesh_id, dp},
-                std::pair<uint32_t, port_id_t>{*link.src_node.mesh_id, sp},
-                link.connection_hashes[k]);
+                std::pair{link.dst_node.mesh_id, dp}, std::pair{link.src_node.mesh_id, sp}, link.connection_hashes[k]);
         }
         link.placed = true;
         return true;
@@ -4693,11 +4688,11 @@ AnnotatedIntermeshConnections ControlPlane::convert_port_descriptors_to_intermes
             if (physical_system_descriptor_->get_mpi_rank_for_asic(exit_node.src_exit_node) != my_rank) {
                 continue;
             }
-            FabricNodeId src_fn = this->get_fabric_node_id_from_asic_id(*exit_node.src_exit_node);
+            FabricNodeId src_fn = this->get_fabric_node_id_from_descriptor_asic_id(exit_node.src_exit_node);
             if (src_fn.mesh_id != my_mesh_id) {
                 continue;
             }
-            FabricNodeId peer_fn = this->topology_mapper_->get_fabric_node_id_from_asic_id(exit_node.dst_exit_node);
+            FabricNodeId peer_fn = this->get_fabric_node_id_from_descriptor_asic_id(exit_node.dst_exit_node);
             auto hash = std::hash<tt::tt_metal::ExitNodeConnection>{}(exit_node);
             cable_lookup[src_fn].insert_or_assign(
                 hash, CableInfo{exit_node.eth_conn.src_chan, peer_fn, exit_node.eth_conn.dst_chan});
@@ -4707,13 +4702,13 @@ AnnotatedIntermeshConnections ControlPlane::convert_port_descriptors_to_intermes
     // Apply this rank's side of the broadcast: (mesh, port_id) + conn_hash -> update directions and peer maps.
     for (const auto& connection : intermesh_connections) {
         const auto& my_side = std::get<0>(connection);
-        if (my_side.first != *my_mesh_id) {
+        if (my_side.first != my_mesh_id) {
             continue;
         }
         const auto& peer_side = std::get<1>(connection);
         const auto new_port_id = my_side.second;
         const auto conn_hash = std::get<2>(connection);
-        MeshId peer_mesh_id{peer_side.first};
+        const MeshId peer_mesh_id = peer_side.first;
 
         // Final logical port is on my_chip; must match a PSD cable row for that fabric node + conn_hash.
         ChipId my_chip = mesh_edge_ports_to_chip_id.at(*my_mesh_id).at(new_port_id);
@@ -4815,25 +4810,23 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
         }
         // Pair the exit nodes from the current mesh with the exit nodes from the neighboring meshes
         for (const auto& node : exit_nodes) {
-            auto physical_chip_id = logical_mesh_chip_id_to_physical_chip_id_mapping_.at(node);
-            auto asic_id = this->cluster_.get().get_unique_chip_ids().at(physical_chip_id);
-            const auto& asic_neighbors = physical_system_descriptor->get_asic_neighbors(tt::tt_metal::AsicID{asic_id});
+            const auto asic_id = this->get_descriptor_asic_id(node);
+            const auto& asic_neighbors = physical_system_descriptor->get_asic_neighbors(asic_id);
 
             // Same rule as gather_intermesh_cables_for_exit_nodes: one dst chip per (src, neighbor mesh) on same-host
             // PSD.
             std::unordered_map<MeshId, std::unordered_map<ChipId, std::size_t>> cables_per_neighbor_mesh_per_chip;
             for (const auto& asic_neighbor : asic_neighbors) {
-                if (physical_system_descriptor->get_host_name_for_asic(tt::tt_metal::AsicID{asic_id}) !=
+                if (physical_system_descriptor->get_host_name_for_asic(asic_id) !=
                     physical_system_descriptor->get_host_name_for_asic(asic_neighbor)) {
                     continue;
                 }
-                auto candidate = this->get_fabric_node_id_from_asic_id(*asic_neighbor);
-                if (candidate.mesh_id == local_mesh_id) {
+                auto candidate = this->find_fabric_node_id_from_descriptor_asic_id(asic_neighbor);
+                if (!candidate.has_value() || candidate->mesh_id == local_mesh_id) {
                     continue;
                 }
-                auto cables =
-                    physical_system_descriptor_->get_eth_connections(tt::tt_metal::AsicID{asic_id}, asic_neighbor);
-                cables_per_neighbor_mesh_per_chip[candidate.mesh_id][candidate.chip_id] += cables.size();
+                auto cables = physical_system_descriptor_->get_eth_connections(asic_id, asic_neighbor);
+                cables_per_neighbor_mesh_per_chip[candidate->mesh_id][candidate->chip_id] += cables.size();
             }
             for (const auto& [neighbor_mesh, chip_counts] : cables_per_neighbor_mesh_per_chip) {
                 TT_FATAL(
@@ -4846,12 +4839,16 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
 
             for (const auto& asic_neighbor : asic_neighbors) {
                 // if the asic neighbor is not on the same host skip
-                if (physical_system_descriptor->get_host_name_for_asic(tt::tt_metal::AsicID{asic_id}) !=
+                if (physical_system_descriptor->get_host_name_for_asic(asic_id) !=
                     physical_system_descriptor->get_host_name_for_asic(asic_neighbor)) {
                     continue;
                 }
 
-                auto neighbor_node = this->get_fabric_node_id_from_asic_id(*asic_neighbor);
+                const auto placed_neighbor = this->find_fabric_node_id_from_descriptor_asic_id(asic_neighbor);
+                if (!placed_neighbor.has_value()) {
+                    continue;
+                }
+                const auto& neighbor_node = *placed_neighbor;
                 if (neighbor_node.mesh_id == local_mesh_id ||
                     processed_neighbors.contains({*neighbor_node.mesh_id, *local_mesh_id})) {
                     continue;
@@ -4869,8 +4866,7 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
                     continue;
                 }
 
-                auto connected_eth_chans =
-                    physical_system_descriptor_->get_eth_connections(tt::tt_metal::AsicID{asic_id}, asic_neighbor);
+                auto connected_eth_chans = physical_system_descriptor_->get_eth_connections(asic_id, asic_neighbor);
                 uint32_t num_connections_assigned = 0;
                 std::unordered_map<FabricNodeId, uint32_t> num_ports_requested_at_exit_node;
                 std::unordered_map<FabricNodeId, uint32_t> num_ports_assigned_at_exit_node;
@@ -4935,33 +4931,27 @@ AnnotatedIntermeshConnections ControlPlane::generate_intermesh_connections_on_lo
                         auto& current_eth_conn = connected_eth_chans[num_connections_assigned];
                         const auto cable_hash =
                             std::hash<tt::tt_metal::ExitNodeConnection>{}(tt::tt_metal::ExitNodeConnection{
-                                .src_exit_node = tt::tt_metal::AsicID{this->cluster_.get().get_unique_chip_ids().at(
-                                    logical_mesh_chip_id_to_physical_chip_id_mapping_.at(node))},
-                                .dst_exit_node = tt::tt_metal::AsicID{this->cluster_.get().get_unique_chip_ids().at(
-                                    logical_mesh_chip_id_to_physical_chip_id_mapping_.at(neighbor_node))},
+                                .src_exit_node = asic_id,
+                                .dst_exit_node = asic_neighbor,
                                 .eth_conn = current_eth_conn});
                         intermesh_connections.emplace_back(
-                            std::pair<uint32_t, port_id_t>{*local_mesh_id, local_port_id},
-                            std::pair<uint32_t, port_id_t>{*neighbor_node.mesh_id, neighbor_port_id},
+                            std::pair{local_mesh_id, local_port_id},
+                            std::pair{neighbor_node.mesh_id, neighbor_port_id},
                             cable_hash);
                         intermesh_connections.emplace_back(
-                            std::pair<uint32_t, port_id_t>{*neighbor_node.mesh_id, neighbor_port_id},
-                            std::pair<uint32_t, port_id_t>{*local_mesh_id, local_port_id},
+                            std::pair{neighbor_node.mesh_id, neighbor_port_id},
+                            std::pair{local_mesh_id, local_port_id},
                             cable_hash);
 
                         // Update exit node directions
                         exit_node_directions_[node][current_eth_conn.src_chan] = local_port_id.first;
                         exit_node_directions_[neighbor_node][current_eth_conn.dst_chan] = neighbor_port_id.first;
-                        const FabricNodeId peer_fabric_node_id =
-                            this->topology_mapper_->get_fabric_node_id_from_asic_id(
-                                this->topology_mapper_->get_asic_id_from_fabric_node_id(
-                                    FabricNodeId(neighbor_node.mesh_id, static_cast<std::uint32_t>(neighbor_chip_id))));
 
                         // Per-channel peer info, recorded for both directions of the cable.
                         // Used by get_connected_mesh_chip_chan_ids without going through the
                         // chip-level inter_mesh_connectivity_ edge.
                         intermesh_chan_to_peer_[node].insert_or_assign(
-                            current_eth_conn.src_chan, std::make_pair(peer_fabric_node_id, current_eth_conn.dst_chan));
+                            current_eth_conn.src_chan, std::make_pair(neighbor_node, current_eth_conn.dst_chan));
                         intermesh_chan_to_peer_[neighbor_node].insert_or_assign(
                             current_eth_conn.dst_chan, std::make_pair(node, current_eth_conn.src_chan));
 

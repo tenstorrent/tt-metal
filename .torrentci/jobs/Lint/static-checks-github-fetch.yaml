@@ -1,0 +1,142 @@
+---
+# Static checks that fetch from github.com at job time (hook repositories,
+# the SPDX tooling, a release binary), so each opts into direct egress until
+# the git mirror's github.com alias serves them.
+jobs:
+  - id: pre-commit
+    name: Pre-commit hooks
+    description: Run the repository's pre-commit hooks over the queue entry's changes against HEAD^
+    timeout: 20m
+    # Hook repositories clone from github.com (tenstorrent/torrentci#2990); their
+    # environments install from PyPI (tenstorrent/torrentci#2835).
+    temporary-direct-egress: "#2990"
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image: docker.io/library/python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
+        resources:
+          requests:
+            cpu: '2'
+            memory: 4Gi
+            ephemeral-storage: 10Gi
+          limits:
+            memory: 8Gi
+            ephemeral-storage: 20Gi
+    steps:
+      - id: hooks
+        kind: shell
+        shell:
+          run:
+            # The local hooks run `python3` with pre-commit's own dependencies (PyYAML) on the path.
+            - python3 -m venv /tmp/venv
+            - /tmp/venv/bin/pip install -q pre-commit
+            - export PATH=/tmp/venv/bin:$PATH
+            # HEAD^ is the queue base on a merge-queue entry.
+            - pre-commit run --show-diff-on-failure --color=always --from-ref HEAD^ --to-ref HEAD
+  - id: check-spdx-licenses
+    name: Check SPDX licenses
+    description: Check every source file carries an allowed SPDX license header
+    timeout: 15m
+    # The checker installs from github.com (tenstorrent/torrentci#2990).
+    temporary-direct-egress: "#2990"
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image: docker.io/library/python:3.10-bookworm@sha256:f72a86806f92fe13a49f49aeca1db0b19ea5cf4a0470b842a01b0e14314945b8
+        resources:
+          requests:
+            cpu: '2'
+            memory: 4Gi
+            ephemeral-storage: 4Gi
+          limits:
+            memory: 8Gi
+            ephemeral-storage: 8Gi
+    steps:
+      - id: check
+        kind: shell
+        shell:
+          run:
+            # The default licence policy and the checker are defined upstream, so both stay on their branch heads.
+            - git clone --depth 1 https://github.com/tenstorrent/tt-github-actions.git /tmp/tt-github-actions
+            - python3 -m venv /tmp/venv
+            - /tmp/venv/bin/pip install -q --upgrade pip pyyaml git+https://github.com/espressif/check-copyright.git@master
+            - >-
+              /tmp/venv/bin/python /tmp/tt-github-actions/.github/actions/spdx-checker/merge_config.py
+              .github/spdx_ignore.yaml spdx_check_config.yaml
+            - /tmp/venv/bin/python -m check_copyright --config spdx_check_config.yaml --verbose .
+  - id: codeowners-validator
+    name: Validate CODEOWNERS
+    description: Check CODEOWNERS paths exist, patterns are not duplicated or shadowed, and the syntax is valid
+    timeout: 10m
+    # The validator binary downloads from github.com (tenstorrent/torrentci#2990).
+    temporary-direct-egress: "#2990"
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image: docker.io/library/python:3.10-bookworm@sha256:f72a86806f92fe13a49f49aeca1db0b19ea5cf4a0470b842a01b0e14314945b8
+        resources:
+          requests:
+            cpu: '1'
+            memory: 1Gi
+            ephemeral-storage: 2Gi
+          limits:
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+    env:
+      # The owners check is left out: it needs a GitHub token.
+      CHECKS: files,duppatterns,syntax
+      EXPERIMENTAL_CHECKS: avoid-shadowing
+      REPOSITORY_PATH: .
+    steps:
+      - id: validate
+        kind: shell
+        shell:
+          run:
+            - >-
+              curl -fsSL -o /tmp/codeowners-validator.tar.gz
+              https://github.com/mszostok/codeowners-validator/releases/download/v0.7.4/codeowners-validator_0.7.4_Linux_x86_64.tar.gz
+            # The release's published checksum, so a replaced asset fails the step.
+            - echo "334a74bf2b21ba498d90fcb7b0dced8df33ebc2467b4eaa360db0ba8bfc76338  /tmp/codeowners-validator.tar.gz" | sha256sum -c -
+            - tar -xzf /tmp/codeowners-validator.tar.gz -C /tmp codeowners-validator
+            - /tmp/codeowners-validator
+  - id: cmake-version
+    name: CMake minimum version
+    description: Configure with the oldest supported CMake (3.25.0) in the CI build image
+    timeout: 30m
+    # CMake downloads from github.com (tenstorrent/torrentci#2990).
+    temporary-direct-egress: "#2990"
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          requests:
+            cpu: '4'
+            memory: 8Gi
+            ephemeral-storage: 20Gi
+          limits:
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+    env:
+      ARCH_NAME: wormhole_b0
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              curl -fsSL -o /tmp/cmake.tar.gz
+              https://github.com/Kitware/CMake/releases/download/v3.25.0/cmake-3.25.0-linux-x86_64.tar.gz
+            # The release's published checksum, so a replaced asset fails the step.
+            - echo "ac634d6f0a81d7089adc7be5acff66a6bee3b08615f9a947858ce92a9ef59c8b  /tmp/cmake.tar.gz" | sha256sum -c -
+            - mkdir /tmp/cmake && tar -xzf /tmp/cmake.tar.gz -C /tmp/cmake --strip-components=1
+            - export PATH=/tmp/cmake/bin:$PATH
+            - echo "Checking compatibility with $(cmake --version)"
+            - cmake -D BUILD_PROGRAMMING_EXAMPLES=ON -D TT_METAL_BUILD_TESTS=ON -B build .

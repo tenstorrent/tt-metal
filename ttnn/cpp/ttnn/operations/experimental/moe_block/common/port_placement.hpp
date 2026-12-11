@@ -34,11 +34,14 @@ struct PortKey {
 using PortCores = std::map<PortKey, tt::tt_metal::CoreCoord>;  // logical worker core per port
 
 // One port core per (chip, direction, link), from `allowed` (logical cores, e.g. the ones another op leaves free;
-// nullopt: the whole grid): per chip the free core fewest NoC1 hops from the link's Ethernet core (the sender is on
-// NoC1), each core used at most once.
+// nullopt: the whole grid), each core used at most once: near its link's Ethernet core (in NoC1 hops - the sender is on
+// NoC1), with the ports spread over the core columns, since a port's rows go north up its column first
+// (port_placement.cpp). first_hops: the fabric's first hops for plan.topo when the caller has them
+// (MoEBlockResources::first_hops()); nullptr: queried here.
 PortCores place_ports(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const MeshPlan& plan,
-    const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed = std::nullopt);
+    const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed = std::nullopt,
+    const FirstHops* first_hops = nullptr);
 
 }  // namespace ttnn::operations::experimental::moe_block

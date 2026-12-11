@@ -228,13 +228,36 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    ckernel::sfpu::calculate_reduce<
-                        POOL_TYPE,
-                        REDUCE_DIM,
-                        static_cast<DataFormat>(formats.math),
-                        is_fp32_dest_acc_en,
-                        static_cast<DataFormat>(formats.pack_dst)>(BLOCK_CT_DIM, BLOCK_RT_DIM);
-                    TTI_CLEARDVALID(1, 0);
+                    if constexpr (REDUCE_DIM == ReduceDim::REDUCE_COL)
+                    {
+                        // The column kernel reduces one tile per call, as in L1_TO_L1.
+                        ckernel::sfpu::calculate_reduce<
+                            POOL_TYPE,
+                            REDUCE_DIM,
+                            static_cast<DataFormat>(formats.math),
+                            is_fp32_dest_acc_en,
+                            static_cast<DataFormat>(formats.pack_dst)>();
+                    }
+                    else if (tile == 0)
+                    {
+                        // The row kernel reduces the whole block in one call, as in L1_TO_L1 and on Quasar.
+                        ckernel::sfpu::calculate_reduce<
+                            POOL_TYPE,
+                            REDUCE_DIM,
+                            static_cast<DataFormat>(formats.math),
+                            is_fp32_dest_acc_en,
+                            static_cast<DataFormat>(formats.pack_dst)>(BLOCK_CT_DIM, BLOCK_RT_DIM);
+                    }
+                    if (REDUCE_DIM == ReduceDim::REDUCE_COL || tile == 0)
+                    {
+                        // A reduce just ran, which gives the unpack mock time to publish this valid.
+                        TTI_CLEARDVALID(1, 0);
+                    }
+                    else
+                    {
+                        // A row block's remaining tiles skip the reduce, so wait for each valid.
+                        _perf_math_loop_clear_valid<true, false>(1);
+                    }
                 }
             }
             _llk_math_eltwise_sfpu_done_();

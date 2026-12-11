@@ -43,19 +43,8 @@ def _max_pool2d_with_indices(device, x_nhwc, k, s, p):
     )
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize(
-    "n, h, w, c, k, s, p",
-    [
-        pytest.param(1, 8, 8, 64, 3, 2, 1, id="2-channel-blocks"),
-        pytest.param(2, 12, 10, 40, 3, 2, 1, id="partial-channel-block-batch2"),
-        pytest.param(1, 6, 6, 32, 5, 1, 2, id="5x5-full-tile"),
-        pytest.param(1, 257, 257, 1, 3, 2, 1, id="indices-above-65535"),
-    ],
-)
-def test_max_pool2d_indices(device, n, h, w, c, k, s, p):
-    torch.manual_seed(0)
-    x_nhwc = torch.randn((n, h, w, c), dtype=torch.bfloat16)
+def _check_max_pool2d_indices(device, x_nhwc, k, s, p):
+    n, h, w, c = x_nhwc.shape
     out, idx = _max_pool2d_with_indices(device, x_nhwc, k, s, p)
     assert idx.dtype == _expected_index_dtype(h, w)
 
@@ -84,6 +73,22 @@ def test_max_pool2d_indices(device, n, h, w, c, k, s, p):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize(
+    "n, h, w, c, k, s, p",
+    [
+        pytest.param(1, 8, 8, 64, 3, 2, 1, id="2-channel-blocks"),
+        pytest.param(2, 12, 10, 40, 3, 2, 1, id="partial-channel-block-batch2"),
+        pytest.param(1, 6, 6, 32, 5, 1, 2, id="5x5-full-tile"),
+        pytest.param(1, 257, 257, 1, 3, 2, 1, id="indices-above-65535"),
+    ],
+)
+def test_max_pool2d_indices(device, n, h, w, c, k, s, p):
+    torch.manual_seed(0)
+    x_nhwc = torch.randn((n, h, w, c), dtype=torch.bfloat16)
+    _check_max_pool2d_indices(device, x_nhwc, k, s, p)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_max_pool2d_indices_large_window_rejected(device, expect_error):
     if not _is_quasar():
         pytest.skip("INT32 indices are Quasar-only; other archs support large index-returning windows")
@@ -91,3 +96,31 @@ def test_max_pool2d_indices_large_window_rejected(device, expect_error):
     x_nhwc = torch.randn((1, 6, 6, 1), dtype=torch.bfloat16)
     with expect_error(RuntimeError, "does not yet support windows of 5x5"):
         _max_pool2d_with_indices(device, x_nhwc, 5, 1, 2)
+
+
+def _leave_values_in_dest(device, value):
+    """Run a bf16 add on every core so the next program starts with `value` left in Dest."""
+    grid = device.compute_with_storage_grid_size()
+    tiles = 32 * grid.x * grid.y  # with fewer tiles the add can miss some of the cores the pool runs on
+    a = ttnn.from_torch(
+        torch.full((1, 1, 32 * tiles, 32), value, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+    )
+    b = ttnn.zeros_like(a)
+    add = ttnn.experimental.quasar.add if _is_quasar() else ttnn.add
+    add(a, b).deallocate()
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("dest_value", [float("nan"), 5.0, -5.0], ids=["nan", "plus5", "minus5"])
+def test_max_pool2d_indices_after_dest_left_dirty(device, dest_value):
+    # On Quasar the bf16 data is unpacked into 32-bit Dest, which writes only the top 16 bits of each value. Without
+    # the kernel's Dest clear at start, the bottom 16 bits come from the previous op: -inf padding turns into NaN and
+    # wins the max, and other values round one bf16 step up. The second pass runs from the program cache.
+    torch.manual_seed(0)
+    x_nhwc = torch.rand((1, 64, 64, 1), dtype=torch.bfloat16)
+    for _ in range(2):
+        _leave_values_in_dest(device, dest_value)
+        _check_max_pool2d_indices(device, x_nhwc, 3, 1, 1)

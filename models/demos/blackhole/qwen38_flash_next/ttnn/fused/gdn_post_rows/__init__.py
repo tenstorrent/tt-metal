@@ -9,7 +9,7 @@ it into the persistent ``sig`` buffer and this program takes it as an input.
 
 Two programs, because a compute kernel has one destination width: ``post_cast`` runs ``ttnn.typecast(fp32 -> bf16)``
 in a 32-bit destination with the input unpacked straight to it; ``post_norm`` runs the weighted RMSNorm and the gate
-in a 16-bit destination, as the ops' default configs do. Both kernels are the ops' own LLK sequences in the ops'
+in a 16-bit destination, as the chain's configs do. Both kernels are the ops' own LLK sequences in the ops'
 operand order with one pack per op, so the class is bitwise; ``chain_on_device`` is the bitwise oracle and
 ``reference`` only a structural bound.
 
@@ -382,7 +382,20 @@ def chain_on_device(mesh, o, z, norm, projected, *, memory_config=ttnn.DRAM_MEMO
     tile_rows = o.shape[-2]
     head_rows = ttnn.reshape(o, (1, HEADS, tile_rows, HEAD_DIM))
     head_rows_bf16 = ttnn.typecast(head_rows, ttnn.bfloat16, memory_config=memory_config)
-    normalized_heads = ttnn.rms_norm(head_rows_bf16, weight=norm, epsilon=RMS_NORM_EPS, memory_config=memory_config)
+    norm_config = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=True,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    normalized_heads = ttnn.rms_norm(
+        head_rows_bf16,
+        weight=norm,
+        epsilon=RMS_NORM_EPS,
+        memory_config=memory_config,
+        compute_kernel_config=norm_config,
+    )
     z_fp32 = ttnn.typecast(z, ttnn.float32, memory_config=memory_config)
     sigmoid_fp32 = ttnn.sigmoid(z_fp32, memory_config=memory_config)
     sigmoid_bf16 = ttnn.typecast(sigmoid_fp32, ttnn.bfloat16, memory_config=memory_config)

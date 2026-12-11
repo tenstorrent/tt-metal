@@ -73,23 +73,31 @@ def transpose_dest_float_unpack_to_dest(formats, math_transpose_faces):
     return [True]
 
 
+def transpose_dest_unpack_transpose_faces(dest_acc, math_transpose_faces):
+    """Unpack may swap faces only when math transposes within faces alone.
+
+    Yes completes the full transpose, the path production transpose_tile takes with a
+    32-bit dest; No keeps the face order, so the result is the within-face transpose.
+    """
+    if dest_acc == DestAccumulation.Yes and math_transpose_faces == Transpose.No:
+        return [Transpose.Yes, Transpose.No]
+    return [Transpose.No]
+
+
 TRANSPOSE_DEST_FLOAT_SWEEP = dict(
     formats=TRANSPOSE_DEST_FLOAT_FORMATS,
     dest_acc=transpose_dest_float_dest_acc,
     math_transpose_faces=transpose_dest_float_math_transpose_faces,
     unpack_to_dest=transpose_dest_float_unpack_to_dest,
+    unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
 )
-
-TRANSPOSE_DEST_FLOAT_PERF_SWEEP = {
-    **TRANSPOSE_DEST_FLOAT_SWEEP,
-    "formats": input_output_formats([DataFormat.Float16_b]),
-}
 
 TRANSPOSE_DEST_INT_SWEEP = dict(
     formats=input_output_formats([DataFormat.Int32], same=True),
     dest_acc=[DestAccumulation.Yes],
     math_transpose_faces=[Transpose.Yes, Transpose.No],
     unpack_to_dest=[True],
+    unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
 )
 
 
@@ -99,8 +107,15 @@ def test_transpose_dest_float(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
 ):
-    _run_transpose_dest(formats, dest_acc, math_transpose_faces, unpack_to_dest)
+    _run_transpose_dest(
+        formats,
+        dest_acc,
+        math_transpose_faces,
+        unpack_to_dest,
+        unpack_transpose_faces,
+    )
 
 
 @parametrize(**TRANSPOSE_DEST_INT_SWEEP)
@@ -109,8 +124,15 @@ def test_transpose_dest_int(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
 ):
-    _run_transpose_dest(formats, dest_acc, math_transpose_faces, unpack_to_dest)
+    _run_transpose_dest(
+        formats,
+        dest_acc,
+        math_transpose_faces,
+        unpack_to_dest,
+        unpack_transpose_faces,
+    )
 
 
 @parametrize(
@@ -119,7 +141,7 @@ def test_transpose_dest_int(
     math_transpose_faces=[Transpose.Yes],
     unpack_to_dest=[False],
 )
-def test_transpose_dest_int8(
+def test_unpack_transpose_int8(
     formats,
     dest_acc,
     math_transpose_faces,
@@ -142,14 +164,14 @@ def test_transpose_dest_int8(
     math_transpose_faces=[Transpose.Yes],
     unpack_to_dest=[False],
 )
-def test_transpose_dest_int8_single_tile(
+def test_unpack_transpose_int8_single_tile(
     formats,
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
 ):
     """
-    Single-tile (32x32) variant of test_transpose_dest_int8.
+    Single-tile (32x32) variant of test_unpack_transpose_int8.
 
     Exercises the Int8 haloize unpack path on a single tile (tile_cnt == 1),
     covering the face / within-face 16x16 transpose edge case where the whole
@@ -239,6 +261,7 @@ def _run_transpose_dest(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
     *,
     is_perf=False,
     perf_report=None,
@@ -286,13 +309,19 @@ def _run_transpose_dest(
 
         if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
             t_matrix = get_golden_generator(TransposeGolden)
-            golden_tensor = t_matrix.transpose_faces_multi_tile(
-                datacopy_tensor,
-                formats.output_format,
-                num_tiles=tile_cnt_A,
-                tilize=False,
-                input_dimensions=input_dimensions,
-            )
+            golden_tensor = datacopy_tensor
+            # Unpack or math swaps the faces; with neither, each face only transposes in place.
+            if (
+                math_transpose_faces == Transpose.Yes
+                or unpack_transpose_faces == Transpose.Yes
+            ):
+                golden_tensor = t_matrix.transpose_faces_multi_tile(
+                    golden_tensor,
+                    formats.output_format,
+                    num_tiles=tile_cnt_A,
+                    tilize=False,
+                    input_dimensions=input_dimensions,
+                )
             golden_tensor = t_matrix.transpose_within_faces_multi_tile(
                 golden_tensor,
                 formats.output_format,
@@ -312,12 +341,6 @@ def _run_transpose_dest(
         formats,
         input_dimensions,
         TILE_DIMENSIONS,
-    )
-
-    unpack_transpose_faces = (
-        Transpose.Yes
-        if dest_acc == DestAccumulation.Yes and math_transpose_faces == Transpose.No
-        else Transpose.No
     )
 
     configuration = create_test_or_perf_config(

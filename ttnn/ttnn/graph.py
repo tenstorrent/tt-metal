@@ -4,6 +4,7 @@
 
 import contextlib
 import json
+import os
 import threading
 import traceback
 from typing import Callable, Union
@@ -650,53 +651,78 @@ def _write_comparison_records_sidecar(report_path):
         json.dump(_comparison_records_data, f)
 
 
-def flush_comparison_records_to_db(report_dir):
-    """Write accumulated comparison-mode records into report_dir/db.sqlite.
+def _distributed_rank_and_size():
+    """(rank, world_size) of this process in the distributed context, or (0, 1) without one."""
+    try:
+        from ttnn._ttnn.multi_device import get_rank, get_size, is_initialized
+
+        if is_initialized():
+            return int(get_rank()), int(get_size())
+    except (ImportError, OSError):
+        pass
+    return 0, 1
+
+
+def flush_comparison_records_to_db(report_dir, *, rank=None, world_size=None):
+    """Write accumulated comparison-mode records into report_dir/db.sqlite, or on a multi-rank run into this rank's own
+    ``comparison_records_<r>_of_<N>.json`` for rank 0 to merge.
 
     Used when enable_comparison_mode is on without a full graph report import
     (enable_graph_report=false). PCC still runs during the model; this persists
     local/global_tensor_comparison_records for the visualizer.
+
+    On a multi-rank run every rank would write comparison_records.json and open the same db.sqlite at once, so each
+    rank writes only its own file and no database: a caller must then have rank 0 merge the files into db.sqlite with
+    ``graph_report.import_rank_comparison_records`` once every rank has written, as the pytest graph report fixture
+    does. ``rank`` and ``world_size`` are given together, or neither, for this process's place in the distributed
+    context.
+
+    Returns the file written (the database, or this rank's file), or None when there were no records to write.
     """
-    global _comparison_records_data
-
+    if (rank is None) != (world_size is None):
+        raise TypeError("flush_comparison_records_to_db takes rank and world_size together, or neither")
     if not has_comparison_records():
-        return
-
-    import sqlite3
+        return None
 
     from ttnn.graph_report import (
         COMPARISON_RECORDS_FALLBACK_NAME,
-        create_database_schema,
-        import_tensor_comparison_records,
-        save_database_schema_version,
+        rank_comparison_records_name,
+        write_comparison_records,
     )
 
     report_dir = pathlib.Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
+    if rank is None:
+        rank, world_size = _distributed_rank_and_size()
+    if world_size > 1:
+        path = report_dir / rank_comparison_records_name(rank, world_size)
+        # Moved into place once complete, so a rank killed or out of space mid-write leaves no truncated file under the
+        # name rank 0 reads. (A process killed outright can leave this hidden partial file, which nothing reads.)
+        partial_path = path.with_name(f".{path.name}.partial.{os.getpid()}")
+        try:
+            with open(partial_path, "w") as f:
+                json.dump(_comparison_records_data, f)
+            os.replace(partial_path, path)
+        finally:
+            partial_path.unlink(missing_ok=True)
+            reset_comparison_records_data()
+        logger.info(
+            f"Comparison records of rank {rank} written to {path}; rank 0 merges them into db.sqlite "
+            "(graph_report.import_rank_comparison_records)"
+        )
+        return path
+
     sidecar_path = report_dir / COMPARISON_RECORDS_FALLBACK_NAME
     with open(sidecar_path, "w") as f:
         json.dump(_comparison_records_data, f)
 
-    rank = 0
+    db_path = report_dir / "db.sqlite"
     try:
-        from ttnn._ttnn.multi_device import get_rank, is_initialized
-
-        if is_initialized():
-            rank = int(get_rank())
-    except (ImportError, OSError):
-        pass
-
-    conn = sqlite3.connect(report_dir / "db.sqlite")
-    cursor = conn.cursor()
-    try:
-        create_database_schema(cursor)
-        save_database_schema_version(cursor)
-        import_tensor_comparison_records(cursor, _comparison_records_data, rank=rank)
-        conn.commit()
+        write_comparison_records(db_path, [(rank, _comparison_records_data)])
     finally:
-        conn.close()
         reset_comparison_records_data()
+    return db_path
 
 
 @contextlib.contextmanager

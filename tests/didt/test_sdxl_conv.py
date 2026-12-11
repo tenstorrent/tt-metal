@@ -7,10 +7,14 @@ from loguru import logger
 import pytest
 import torch
 
+from tests.didt.didt_chip import pick_submesh
 from tests.didt.op_test_base import OpTestBase, OpParameter, get_mesh_grid_size
 import ttnn
 from models.common.utility_functions import skip_for_blackhole, is_blackhole
-from models.demos.stable_diffusion_xl_base.tests.test_common import SDXL_L1_SMALL_SIZE
+
+# SDXL_L1_SMALL_SIZE of models/demos/stable_diffusion_xl_base/tests/test_common.py. Not imported: that module pulls in
+# transformers, which the exabox-tools image the health check runs in does not have.
+SDXL_L1_SMALL_SIZE = 32000
 
 NUM_DEVICES = ttnn.distributed.get_num_devices()
 MESH_X = NUM_DEVICES if NUM_DEVICES <= 8 else 8
@@ -18,6 +22,10 @@ MESH_Y = 1 if NUM_DEVICES <= 8 else int(NUM_DEVICES / MESH_X)
 
 
 class SdxlConvTest(OpTestBase):
+    # The weight and bias stay host tensors that conv2d copies to every device, and the activations are
+    # replicated: every device computes the same conv, so a VF sweep may take the cross-device majority reference.
+    outputs_identical_across_devices = True
+
     def __init__(
         self,
         *args,
@@ -81,7 +89,7 @@ class SdxlConvTest(OpTestBase):
         pass
 
     def run_device_operation(self):
-        [tt_output_tensor_on_device, [_, _], [self.inputs[0], self.inputs[1]]] = ttnn.conv2d(
+        [tt_output_tensor_on_device, [out_h, out_w], [self.inputs[0], self.inputs[1]]] = ttnn.conv2d(
             input_tensor=self.activations,
             weight_tensor=self.inputs[0],
             in_channels=self.input_channels,
@@ -102,6 +110,7 @@ class SdxlConvTest(OpTestBase):
             return_weights_and_bias=True,
             slice_config=self.slice_config,
         )
+        self.nd_conv_out_hw = (out_h, out_w)  # ND attribution reads the conv's own output size
         return tt_output_tensor_on_device
 
 
@@ -272,17 +281,24 @@ conv_test_cases = [
 ]
 
 
-@skip_for_blackhole("Blackhole has not been tested, see #25544")
 @pytest.mark.parametrize("test_config", conv_test_cases, ids=[c["id"] for c in conv_test_cases])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": SDXL_L1_SMALL_SIZE}], indirect=True)
 @pytest.mark.parametrize(
     "mesh_device",
     [
-        pytest.param(1, id="1chips"),
-        pytest.param(2, id="2chips"),
-        pytest.param(8, id="8chips"),
+        # Blackhole runs only the 32-chip galaxy case (the didt runner's weekly SDXL conv steps); smaller meshes stay
+        # untested there (#25544). They, and "all" on a smaller machine, skip at collection, opening no device.
+        pytest.param(1, id="1chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
+        pytest.param(2, id="2chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
+        pytest.param(8, id="8chips", marks=skip_for_blackhole("Blackhole: only the 32-chip galaxy case runs, #25544")),
         pytest.param((8, 4), id="galaxy"),
-        pytest.param((MESH_X, MESH_Y), id="all"),  # run on all available devices
+        pytest.param(  # run on all available devices
+            (MESH_X, MESH_Y),
+            id="all",
+            marks=pytest.mark.skipif(
+                is_blackhole() and NUM_DEVICES != 32, reason="Blackhole: only the 32-chip galaxy case runs, #25544"
+            ),
+        ),
     ],
     indirect=["mesh_device"],
 )
@@ -382,6 +398,10 @@ def test_sdxl_conv(mesh_device, didt_workload_iterations, determinism_check_inte
         slice_config=slice_config,
     )
 
+    # ND core attribution: conv2d picks its DRAM slicing and shard layout at run time, so the reference run is observed
+    # (graph capture) and its slices map the output to cores; check iterations reuse that map, uncaptured. The output
+    # size comes from conv2d itself (run_device_operation).
+    sdxlConvTest.nd_core_capture = "conv2d"
     sdxlConvTest.run_op_test()
 
 
@@ -403,8 +423,9 @@ def test_specific_chip_sdxl_conv(
 ):
     assert len(mesh_device.get_device_ids()) > logical_chip_id, "Not enough devices!"
 
+    chip = pick_submesh(mesh_device.create_submeshes(ttnn.MeshShape((1, 1))), logical_chip_id)
     test_sdxl_conv(
-        mesh_device.get_device(logical_chip_id),
+        chip,
         didt_workload_iterations,
         determinism_check_interval,
         test_config,

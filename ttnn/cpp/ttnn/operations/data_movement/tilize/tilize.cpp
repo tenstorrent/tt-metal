@@ -9,7 +9,7 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 using namespace tt::tt_metal;
@@ -50,6 +50,13 @@ ttnn::Tensor tilize(
     bool use_low_perf,
     tt::tt_metal::Tile tile,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
+    // input_tensor.device() is null for a host or deallocated tensor, and both the zero-volume branch below and the
+    // buffer sizing after it read it before the device op validates its inputs. Check first, with the
+    // device op's message.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE && input_tensor.is_allocated(),
+        "Operands to tilize need to be allocated in buffers on device!");
     // A zero-volume input has nothing to tilize. Legacy tolerated the resulting empty program, but the
     // Metal 2.0 spec validator rejects it (no work cores -> the output DFB has no producer), so
     // short-circuit to a correctly-shaped empty output the way the sibling tilize_with_val_padding does.
@@ -75,7 +82,8 @@ ttnn::Tensor tilize(
     uint32_t num_tiles_per_row = input_tensor.padded_shape()[-1] / input_tile_width;
 
     // Fold in the block factory's c_1 staging CB so routing does not pick "fits" when only c_0+c_16 fit.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).dram_alignment();
     const uint32_t staging_bytes_per_tile = input_single_tile_size / input_tile_height;
     const uint32_t fixed_staging_bytes = 2 * dram_alignment;
 

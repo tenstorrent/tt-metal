@@ -63,6 +63,7 @@ inline void calculate_i0() {
     // Not unrolled: sfpi rolls an unrolled body into the replay buffer from slot 0, and this
     // body (38 instructions per trip) would fill all 32 slots, including the FPU's [16, 32) that
     // the matmul MOP replays (math::replay_buf_offset).
+    // See tenstorrent/tt-metal#67156.
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d += 2) {
         vFloat in0 = dst_reg[0];

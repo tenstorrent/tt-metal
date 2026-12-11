@@ -12,6 +12,31 @@ dashboards:
     member-conditions:
       evaluate-on: [pull-request, merge-queue]
     members:
+      # llk-unit-tests: the paths GitHub's per-architecture SKU allowlist selects on.
+      - job: llk-unit-tests-wh-fd-0
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-1
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-2
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-3
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-sd
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-0
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-1
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-sd
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
       # runtime-basic-tests, one card per SKU.
       - job: runtime-basic-n150-asan
         when:
@@ -19,10 +44,135 @@ dashboards:
       - job: runtime-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # train-merge-gate-tests, four GTEST shards on one p150b each.
+      - job: train-merge-gate-p150b-0
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-1
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-2
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-3
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
       # ttnn-basic-tests, one card per SKU.
       - job: ttnn-basic-n150-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: ttnn-basic-p150b-asan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttnn-merge-gate-tests, simulator legs (CPU only).
+      - job: ttnn-sim-example-wh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-example-bh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-quasar-llama32-1b
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-quasar-qwen3-vl
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-quasar-resnet50
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-quasar-yolo
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttsim-quasar-merge-gate-tests (CPU only).
+      - job: ttsim-quasar-cpp-unit-tests
+        when:
+          changed: [cmake, tt-metalium, llk-quasar, tt-metalium-tests, tt-nn-tests, ttsim-ci, image]
+      - job: check-doc
+      # ttnn-merge-gate-tests, the n300 hardware legs.
+      - job: ttnn-merge-gate-example-tests-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-codegen-ops-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-eltwise-infra-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: check-metal-kernel-count
+      - job: check-forbidden-imports
+      - job: check-symlinks-valid
+      - job: check-sweeps-workflow
+      # triage-tests, one card per SKU; GitHub runs it with the build.
+      - job: triage-merge-gate-n150
+        when:
+          changed: [cmake, any-code, docs, ttsim-ci, image]
+      - job: triage-merge-gate-p150b
+        when:
+          changed: [cmake, any-code, docs, ttsim-ci, image]
+      # ttnn-merge-gate-tests, hardware legs.
+      - job: ttnn-merge-gate-matmul-fused-reduction-ops-n150
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-matmul-fused-reduction-ops-p150b
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-moreh-ops-n150
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-merge-gate-moreh-ops-p150b
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: check-interleaved-addr-gen-usage
+      - job: check-docker-bake-ci
+      - job: pre-commit
+      - job: check-spdx-licenses
+      - job: codeowners-validator
+      - job: cmake-version
+        when:
+          changed: [cmake]
+      # build (Release, Ubuntu 22.04).
+      - job: release-build
+        when:
+          changed: [cmake, any-code, docs, ttsim-ci, image]
+      # The TSan build the TSan smoke legs install from.
+      - job: tsan-build
+        when:
+          changed: [any-code, image]
+      # Quasar perf tests compile, no card.
+      - job: llk-build-quasar-perf
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-perf, llk-ci, image]
+      # Full build across OS, compiler and stdlib combinations.
+      - job: build-sweep-2204-clang20-libstdcpp-debug
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-clang20-libcpp-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-gcc12-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-clang20-libstdcpp-release-lto
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-gcc14-release
+        when:
+          changed: [cmake, any-code, image]
+      # runtime-smoke-tests (cpu-only leg).
+      - job: smoke-cpu-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # runtime-smoke-tests and ttnn-smoke-tests on the p150b and n300 SKUs
+      # (the llmbox and cpu-only legs are separate slices).
+      - job: runtime-smoke-p150b-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      - job: runtime-smoke-n300-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-smoke-p150b-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-smoke-n300-tsan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]

@@ -17,7 +17,6 @@ from enum import Enum
 
 # --- C++ enums and classes from _ttml.models ---
 from _ttml.models import (
-    BaseTransformer,
     KvCache,
     KvCacheConfig,
     RunnerType,
@@ -79,15 +78,9 @@ class EmbeddingPlacement(Enum):
 
 # --- C++ submodules without Python package counterparts ---
 # Alias _ttml.models.* nanobind submodules so attribute access like
-# ttml.models.gpt2.create_gpt2_model(...) works.
-gpt2 = _ttml.models.gpt2
-sys.modules[f"{__name__}.gpt2"] = gpt2
-
+# ttml.models.mlp.create_mlp_model(...) works.
 mlp = _ttml.models.mlp
 sys.modules[f"{__name__}.mlp"] = mlp
-
-distributed = _ttml.models.distributed
-sys.modules[f"{__name__}.distributed"] = distributed
 
 # --- Python implementations ---
 from .linear_regression import LinearRegression, create_linear_regression_model
@@ -98,15 +91,12 @@ from .qwen3 import Qwen3, Qwen3Config
 
 __all__ = [
     # C++ enums / classes
-    "BaseTransformer",
     "KvCache",
     "KvCacheConfig",
     "RunnerType",
     "WeightTyingType",
     "memory_efficient_runner",
     # C++ submodules
-    "distributed",
-    "gpt2",
     "mlp",
     # Python implementations
     "DeepSeek",

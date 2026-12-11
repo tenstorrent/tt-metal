@@ -222,7 +222,7 @@ const PortCores& MoEBlockResources::ports(const std::optional<std::vector<tt::tt
     }
     auto it = ports_.find(allowed_key);
     if (it == ports_.end()) {
-        it = ports_.emplace(std::move(allowed_key), place_ports(*mesh_device_, plan_, allowed)).first;
+        it = ports_.emplace(std::move(allowed_key), place_ports(*mesh_device_, plan_, allowed, &first_hops_)).first;
     }
     return it->second;
 }

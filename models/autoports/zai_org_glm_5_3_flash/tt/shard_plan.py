@@ -203,15 +203,20 @@ class Geometry:
         """pages per x_rs2 / y_rs2 chunk: 8-row slices (2x4) RS2_PPC; 2-row slices (8x4) RS2B_PPC"""
         return RS2_PPC if self.rs2_rows == 8 else RS2B_PPC
 
-    def streams(self, t: int, agk: bool = False, agb: bool = False, rsb: bool = False, rs1s: bool = False) -> dict:
+    def streams(self, t: int, agk: bool = False, agb: bool = False, rsb: bool = False, rs1s: bool = False,
+                ag2s: bool = False) -> dict:  # fmt: skip
         """name -> dict(axis, kind, chunks (per block), width, link, blocks_in_y, src_blocks_in_x); the 8x4's AG under
         GLM53_DSA_SHARD_AGK / _AGB (agk / agb): the chunks / width of ag_stream_args (AGB: ONE y chunk per block, so
         AG1's dst = blk, AG2's bundle = P chunks -- the fabric streams' row_base accounting); the 8x4's scatters: the
         chunks / width of rs_stream_args (GLM53_DSA_SHARD_RSB, rsb: ONE chunk per destination block, so RS1's / RS2's
         dst = p and destination q's source base = q); rev 76 rs1s (GLM53_DSA_SHARD_RS1_SPLIT, the 8x4): + "rs1a", RS1's
-        link-0 half (rs1_split_dsts) on its own lane, released_by = the stream whose waiter hands it link 0 (AG1)"""
+        link-0 half (rs1_split_dsts) on its own lane, released_by = the stream whose waiter hands it link 0 (AG1); rev 83
+        ag2s (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4's engaged builds: ag2_split_engaged): AG2 on lanes = 2 (lane k on row
+        link k: its link-1 lane AG2S_NAME), and rs2 released_by AG2 (its waiter hands row link 1 on after both lanes
+        closed) instead of AR lane 1"""
         assert not rsb or self.P > 2, ("RSB: the 8x4 scatters", self.P)
         assert not rs1s or self.P > 2, ("RS1 split: the 8x4 column scatter", self.P)
+        assert not ag2s or self.P > 2, ("AG2 split: the 8x4 row all-gather", self.P)
         ag1c, ag2c, agw = self.ag_chunks(t), self.P * self.ag_chunks(t), self.ag_width()
         rsa = rs_stream_args(t, rsb=rsb, P=self.P) if self.P > 2 else None
         if agk or agb:
@@ -241,6 +246,9 @@ class Geometry:
                               y_blocks=self.L, x_blocks=self.L)  # fmt: skip
         if rs1s:  # rev 76: RS1's link-0 half (same x / y / chunks; the destinations of rs1_split_dsts(p, P, 0))
             out[RS1S_NAME] = dict(out["rs1"], link=0, released_by=RS1S_RELEASED_BY)
+        if ag2s:  # rev 83: AG2's bundle chunks over row links 0 + 1 (ag2_split_lanes), rs2 chained behind AG2's waiter
+            out["ag2"] = dict(out["ag2"], lanes=AG2S_LANES)
+            out["rs2"] = dict(out["rs2"], released_by=AG2S_RS2_RELEASED_BY)
         return out
 
     def block(self, name: str, t: int, r: int, c: int, rs1_early: bool = False, agk: bool = False,
@@ -288,39 +296,46 @@ class Geometry:
         """tt/fabric_ar.py FabricPhase lane h: link h towards every neighbour (axis-0 up / down, axis-1 up / down)"""
         return [d for a in (0, 1) if self.axis_len(a) > 1 for d in self.directions(r, c, a)]
 
-    def holders(self, r: int, c: int, t: int, rs1s: bool = False) -> list:
+    def holders(self, r: int, c: int, t: int, rs1s: bool = False, ag2s: bool = False) -> list:
         """(name, link, direction, mode, released_by) per worker connection of chip (r, c)'s program, in the order of
         the design's link table: AG round 1, AG round 2, RS round 1, RS round 2 (gated: open after the AR lane of
         their link released it, closed before their consumers' signal), the o_proj AR lanes (late: hold the link only
         at launch start for the deferred credit and again for their own round); rev 76 rs1s: + RS1's link-0 half
-        (chained: opens after AG1's waiter -- AG1 closed link 0 -- signalled it, closes before its consumers' signal)"""
+        (chained: opens after AG1's waiter -- AG1 closed link 0 -- signalled it, closes before its consumers' signal);
+        rev 83 ag2s: AG2's lane k holds row link k (lane 1 gated by AR lane 1), rs2 chained behind AG2's waiter"""
         out = []
-        for name, sp in self.streams(t, rs1s=rs1s).items():
-            for d in self.directions(r, c, sp["axis"]):
-                if sp.get("released_by"):
-                    out.append((name, sp["link"], d, "chained", sp["released_by"]))
-                else:
-                    out.append((name, sp["link"], d, "gated", f"ar_lane{sp['link']}"))
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
+            for k in range(sp.get("lanes", 1)):  # (lane k of a stream rides link link + k: fabric_stream.py)
+                link = sp["link"] + k
+                for d in self.directions(r, c, sp["axis"]):
+                    if sp.get("released_by"):
+                        out.append((name, link, d, "chained", sp["released_by"]))
+                    else:
+                        out.append((name, link, d, "gated", f"ar_lane{link}"))
         for h in (0, 1):
             for d in self.ar_directions(r, c):
                 out.append((f"ar_lane{h}", h, d, "late", None))
         return out
 
-    def release_lists(self, t: int, rs1s: bool = False) -> dict:
-        """AR lane h -> the stream lanes it releases at launch start (FAR_LATE_OPEN: SEM_FSA += 1 on each); a chained
-        stream (rev 76 rs1a) is released by its released_by stream's waiter instead, never by an AR lane"""
+    def release_lists(self, t: int, rs1s: bool = False, ag2s: bool = False) -> dict:
+        """AR lane h -> the stream lanes it releases at launch start (FAR_LATE_OPEN: SEM_FSA += 1 on each; lane k of a
+        stream on link link + k, named lane_name); a chained stream (rev 76 rs1a, rev 83 rs2 under the AG2 split) is
+        released by its released_by stream's waiter instead, never by an AR lane"""
         rel = {0: [], 1: []}
-        for name, sp in self.streams(t, rs1s=rs1s).items():
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
             if not sp.get("released_by"):
-                rel[sp["link"]].append(name)
+                for k in range(sp.get("lanes", 1)):
+                    rel[sp["link"] + k].append(lane_name(name, k))
         return rel
 
-    def header_budget(self, r: int, c: int, t: int, rs1s: bool = False) -> dict:
-        """fabric packet headers allocated per (lane core, RISC) of chip (r, c): fs_send (BRISC) 4 per direction,
-        lane_send (BRISC) 2 + 1 flag per direction; every other RISC of the program allocates none"""
+    def header_budget(self, r: int, c: int, t: int, rs1s: bool = False, ag2s: bool = False) -> dict:
+        """fabric packet headers allocated per (lane core, RISC) of chip (r, c): fs_send (BRISC) 4 per direction (on
+        every lane core of a stream: lane_name), lane_send (BRISC) 2 + 1 flag per direction; every other RISC of the
+        program allocates none"""
         out = {}
-        for name, sp in self.streams(t, rs1s=rs1s).items():
-            out[(name, "brisc")] = FS_NHDR * len(self.directions(r, c, sp["axis"]))
+        for name, sp in self.streams(t, rs1s=rs1s, ag2s=ag2s).items():
+            for k in range(sp.get("lanes", 1)):
+                out[(lane_name(name, k), "brisc")] = FS_NHDR * len(self.directions(r, c, sp["axis"]))
         for h in (0, 1):
             out[(f"ar_lane{h}", "brisc")] = FAR_NHDR * len(self.ar_directions(r, c))
         return out
@@ -999,6 +1014,25 @@ def shard_sel2(pair: int, r8: bool = True) -> bool:
     return on
 
 
+REXIT_REV = 86  # tt/mk_mla.py MLA_REV_REXIT (the engaged builds' MLA_REV)
+
+
+def shard_rexit(pair: int, sel2: bool = True) -> bool:
+    """rev 86 GLM53_DSA_SHARD_REXIT (default 0): the shard local select's radix rounds end after a round whose picked
+    bucket holds exactly the k_rem keys still needed (not the last round, prefix != 0): every key >= the bucket base
+    is selected, so the coordinator flags its round message and stops, and the owners report their bucket keys as
+    above T = the base - 1 and none as equal (ix_dm0.cpp / att_dsa_shard_dm1.cpp MLA_DSA_SHARD_REXIT; emulated by
+    local_select_sel2(rexit=True)). The same kept pairs, records, record offsets and header count with 1-3 fewer
+    report / broadcast handshakes. Needs SEL2 (the owners' above counts in the tie report); the pair / the 2x4 never
+    take it"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_REXIT")
+    if on and not sel2:
+        raise ValueError(
+            "GLM53_DSA_SHARD_REXIT=1 needs GLM53_DSA_SHARD_SEL2=1 (the owners report their above-T counts)"
+        )
+    return on
+
+
 # rev 73 SEL2: dsa_shard.hpp r8_hist_packed / sel2_sum carry two counts per 32-bit word (16-bit halves), summed over a
 # lane's cores in registers -- exact while every count's total stays <= 65,535
 SEL2_MAX_COUNT = 0xFFFF
@@ -1413,6 +1447,202 @@ def rs1_tsplit_header_check() -> None:
         assert 'sd += [("FS_SPAN0", str(self.sub[3])), ("FS_SPANN", str(self.sub[4]))]' in f.read()
 
 
+# ------------------------------------------------------------------ rev 82: the split RS1 by token halves (GLM53_DSA_SHARD_RS1_PIPE)
+RS1_PIPE_REV = 82  # tt/mk_mla.py MLA_REV_RS1_PIPE (the engaged builds' MLA_REV)
+# the increments each waiter adds to a root's SEM_RSC (rs1's consumer list names every root twice; tt/tp_dsa_shard.py)
+# and the roots' three waits on it (dsa_shard.hpp RS1_PIPE_HALF0 / _BOTH / _ROUND2): half 0 landed, both halves
+# landed, round 2 landed
+RS1_PIPE_W = {"rs1": 2, RS1S_NAME: 1, "rs2": 1}
+RS1_PIPE_WAITS = (HDR["RS1_PIPE_HALF0"], HDR["RS1_PIPE_BOTH"], HDR["RS1_PIPE_ROUND2"])
+assert RS1_PIPE_WAITS == (2, 3, 4) and RS1_PIPE_WAITS[2] == sum(RS1_PIPE_W.values()), RS1_PIPE_WAITS
+
+
+def shard_rs1_pipe(pair: int, early: bool = True, rs1s: bool = True, rs1t: bool = True) -> bool:
+    """rev 82 GLM53_DSA_SHARD_RS1_PIPE (default 0; on in tt/galaxy_defaults.py; the 8x4): the lane tokens pipelined
+    through the split RS1. Under RS1_TSPLIT the two RS1 lanes carry the halves of every destination block -- whole token
+    halves (rs1_pipe_halves: rs1 the tokens [0, t / 2), every lane's first token at 8 lanes x 2) -- but both counted
+    every token's root signals, so both opened behind the last pass-0 slice and landed together, and a root combined
+    round 1 of its lane tokens only after both. With the knob each lane counts its own half's signals (rs1_pipe_waits:
+    rs1 opens a token pass earlier) and rs1's waiter signals the roots with weight 2 (RS1_PIPE_W), so a root lands /
+    combines / scatters its half-0 tokens while rs1a is still in flight (dsa_shard.hpp RS1 PIPE, the kernels'
+    MLA_DSA_SHARD_RS1_PIPE; rs1_pipe_gates / rs1_pipe_root emulate it). The same pages, landing order and compute
+    messages: bit-exact. Which builds take it: rs1_pipe_engaged. Needs RS1_EARLY (the per-pass fields), RS1_SPLIT and
+    RS1_TSPLIT; the pair / the 2x4 never take it"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_RS1_PIPE")
+    if on and not (early and rs1s and rs1t):
+        raise ValueError(
+            "GLM53_DSA_SHARD_RS1_PIPE=1 needs GLM53_DSA_SHARD_RS1_EARLY=1, GLM53_DSA_SHARD_RS1_SPLIT=1 and "
+            "GLM53_DSA_SHARD_RS1_TSPLIT=1 (the split RS1's two halves)"
+        )
+    return on
+
+
+def rs1_pipe_halves(t: int) -> dict | None:
+    """{link: the launch tokens whose RS1 slices that lane carries} when the RS1_TSPLIT spans (rs1_tsplit_spans) are
+    whole tokens: link 1 (rs1) [0, t / 2), link 0 (rs1a) [t / 2, t) -- att_dsa_shard_dm1.cpp's rs1_pipe_half0; None
+    when the span boundary splits a token's RS1_DATA_PAGES pages (t % 4 != 0: t 1 / 2 / 6 ..)"""
+    h = rs1_tsplit_spans(t)[1][1]
+    if t % 2 or h != (t // 2) * RS1_DATA_PAGES:
+        return None
+    return {1: list(range(t // 2)), 0: list(range(t // 2, t))}
+
+
+# the (t, lanes) builds RS1_PIPE engages on: t 16 at 8 lanes, the one shape with a device identity run (the served B 16
+# steps at the default lanes of mk_mla att_lanes)
+RS1_PIPE_SHAPES = ((16, 8),)
+
+
+def rs1_pipe_engaged(t: int, lanes: int, on: bool) -> bool:
+    """whether a t-row build (token t on lane t % lanes) takes MLA_DSA_SHARD_RS1_PIPE: the knob on and (t, lanes) in
+    RS1_PIPE_SHAPES. The protocol needs whole-token halves and >= 2 tokens per lane (t >= 2 lanes: every lane then
+    holds tokens of both halves -- its first < lanes <= t / 2, its last >= t - lanes >= t / 2), asserted for every
+    listed shape. Every other build keeps the knob-off kernels and streams: one token per lane (t 8 at 8 lanes, t 4 at
+    4: the CI pins, the lone 1 x 3 verify, the MTP drafter; no half-0 work to run behind half 1), t 1 and every shape
+    without a device identity run -- t 32 at 8 lanes, GLM53_MLA_DSA_LANES=4 (t 8 / 16 on 4), GLM53_MLA_DSA_LANES_AT
+    (e.g. 16:2), GLM53_MLA_DSA_LANES_T4=1 / 2 (t 4 on 1 / 2 lanes)"""
+    if not on or (int(t), int(lanes)) not in RS1_PIPE_SHAPES:
+        return False
+    assert t >= 2 * lanes and rs1_pipe_halves(t) is not None, ("RS1_PIPE_SHAPES: whole-token halves, >= 2 per lane", t)
+    return True
+
+
+def rs1_pipe_waits(t: int, groups: int = 1) -> dict:
+    """{link: (wait, wait2)} -- the RS1 lanes' FS_WAIT / FS_WAIT2 counts under RS1_PIPE: each lane counts the root
+    signals of its half's tokens (one per token, pass and head group); knob off both lanes count all t x groups"""
+    hv = rs1_pipe_halves(t)
+    assert hv is not None, ("RS1 pipe: whole-token halves", t)
+    return {link: (len(toks) * groups, len(toks) * groups) for link, toks in hv.items()}
+
+
+def rs1_pipe_gates(done0: list, done1: list, t: int, *, mutate: str | None = None) -> dict:
+    """fs_read.cpp FS_WAIT2's two gates on each RS1 lane under RS1_PIPE as the roots' signals land in time order (a
+    pass-0 signal before a pass-1 one at the same time): done0[l] / done1[l] = lane l's root's pass-0 / pass-1 ship
+    times of its tokens l, l + lanes, .. (rs1_lane_ships); a root signals only the lane of the token's half (pass 0
+    into bits [0, 16), pass 1 RS1_PASS1_INC) and each lane's gates open at rs1_pipe_waits. -> {link: (gate 1, gate 2,
+    the last pass-0 ship of its half's tokens, their last pass-1 ship)}: sound iff gate 1 >= that pass-0 ship and gate
+    2 >= that pass-1 ship (the lane stages only its half's pages; None: it never opens -- a hang). mutate (the
+    regression this must expose): "both" -- every signal to both lanes (the knob-off increments) with the halved
+    waits: a lane opens on the other half's signals"""
+    lanes = len(done0)
+    hv, waits = rs1_pipe_halves(t), rs1_pipe_waits(t)
+    assert sum(len(d) for d in done0) == t == sum(len(d) for d in done1), (t, [len(d) for d in done0])
+    half = {tok: link for link, toks in hv.items() for tok in toks}
+    out = {}
+    for link in hv:
+        ev, need0, need1 = [], None, None
+        for l_ in range(lanes):
+            for j, (a, b) in enumerate(zip(done0[l_], done1[l_])):
+                mine = half[l_ + j * lanes] == link
+                if mine:
+                    need0, need1 = max(a, need0 or a), max(b, need1 or b)
+                if mine or mutate == "both":
+                    ev += [(a, 0), (b, 1)]
+        cnt, g1, g2 = 0, None, None
+        for time, pas in sorted(ev):
+            cnt += RS1_PASS1_INC if pas else 1
+            if g1 is None and cnt % RS1_PASS1_INC >= waits[link][0]:
+                g1 = time
+            if g2 is None and cnt // RS1_PASS1_INC >= waits[link][1]:
+                g2 = time
+        out[link] = (g1, g2, need0, need1)
+    return out
+
+
+def rs1_pipe_root(order: list, *, weights: dict | None = None, waits: tuple | None = None) -> list:
+    """one lane root's landing waits (att_dsa_shard_dm1.cpp E under RS1_PIPE) against one arrival order of the round-1
+    increments on its SEM_RSC: order = the waiter of each increment in arrival order -- rs1 weights["rs1"] times (its
+    consumer list names the root twice: every one of them follows rs1's landing), rs1a weights[RS1S_NAME] times; rs2's
+    increments arrive only once the root has passed its second wait (rs2's sends wait for every root's half-1 scatter,
+    which a root ships only past that wait). weights / waits: RS1_PIPE_W / RS1_PIPE_WAITS by default (the regressions:
+    the knob-off unit weights with the ordinal waits (1, 2, 3), a stale round-2 wait). -> [(step, the waiters landed
+    when the root passed that wait)] for "half0" (it lands / combines its tokens < t / 2), "half1" (the rest),
+    "round2" -- sound iff half0 saw rs1, half1 rs1 and rs1a, round2 all three; ("hang", landed) when the root waits for
+    an increment that never comes"""
+    weights = dict(RS1_PIPE_W if weights is None else weights)
+    waits = tuple(RS1_PIPE_WAITS if waits is None else waits)
+    assert sorted(order) == sorted(["rs1"] * weights["rs1"] + [RS1S_NAME] * weights[RS1S_NAME]), (order, weights)
+    pend, landed, steps = list(order), [], []
+    for k, name in enumerate(("half0", "half1", "round2")):
+        while len(landed) < waits[k] and pend:
+            landed.append(pend.pop(0))
+        if len(landed) < waits[k]:
+            steps.append(("hang", tuple(sorted(set(landed)))))
+            break
+        steps.append((name, tuple(sorted(set(landed)))))
+        if name == "half1":  # every root's half-1 scatter shipped: rs2 may send, its waiter signals later
+            pend += ["rs2"] * weights["rs2"]
+    return steps
+
+
+# att_dsa_shard_dm1.cpp's round-1 loop of a lane root (t0 = its lane, right after the RS1_PIPE_HALF0 wait) and its
+# first statement under RS1_PIPE, the second wait's condition: rs1_pipe_root_waits evaluates the same loop and
+# condition, rs1_pipe_header_check asserts both strings and their place in the kernel
+RS1_PIPE_ROOT_LOOP = "for (uint32_t t = t0; t < t_rows; t += mlaatt::LANES) {"
+RS1_PIPE_HALF1_IF = "if (t >= t_rows / 2 && t < t_rows / 2 + mlaatt::LANES) {"
+
+
+def rs1_pipe_root_waits(t_rows: int, lanes: int, *, mutate: str | None = None) -> dict:
+    """the roots' RS1_PIPE second wait as att_dsa_shard_dm1.cpp runs it (RS1_PIPE_ROOT_LOOP / RS1_PIPE_HALF1_IF,
+    unsigned division): root l walks its tokens l, l + lanes, .. < t_rows and waits SEM_RSC >= RS1_PIPE_BOTH before a
+    token t with t_rows / 2 <= t < t_rows / 2 + lanes. -> {l: [the launch tokens before which root l waits]}: sound iff
+    every lane waits exactly once, before its first half-1 token (rs1_pipe_halves[0]; tokens ascend, so every earlier
+    one is in half 0). mutate (the off-by-ones this must expose): "le" -- <= for the upper bound (a second wait at
+    t_rows / 2 + lanes when a lane holds > 2 tokens), "minus1" -- the boundary at t_rows / 2 - 1 (lane (t_rows / 2 - 1)
+    % lanes waits before a half-0 token and lands its first half-1 token without the wait)"""
+    assert mutate in (None, "le", "minus1"), mutate
+    lo = t_rows // 2 - int(mutate == "minus1")
+    hi = lo + lanes + int(mutate == "le")  # (t < hi: the kernel's t < t_rows / 2 + mlaatt::LANES)
+    return {l_: [t for t in range(l_, t_rows, lanes) if lo <= t < hi] for l_ in range(lanes)}
+
+
+def rs1_pipe_round1_end(land: dict, work: float, tokens: int, on: bool) -> float:
+    """when a lane root has shipped its round-1 row scatters (att_dsa_shard_dm1.cpp E): land[link] = when that RS1 lane
+    landed here, work = the root's round-1 work per token (land_fold1 + the fold combine + the 2-row scatter ship),
+    `tokens` its lane tokens, the first half of them in half 0 (rs1). Knob off one wait for both halves; RS1_PIPE the
+    half-0 tokens behind rs1 alone: the gain is min(land[0] - land[1], the half-0 work) when rs1 lands first"""
+    n0 = tokens // 2
+    if not on:
+        return max(land[0], land[1]) + work * tokens
+    return max(land[1] + work * n0, land[0]) + work * (tokens - n0)
+
+
+def rs1_pipe_header_check() -> None:
+    """GLM53_DSA_SHARD_RS1_PIPE's host plan vs the kernels' / builders' text: the roots' half rule, lane signals and
+    three waits (dsa_shard.hpp, att_dsa_shard_dm1.cpp), rs1's doubled consumer list and the halves' gate counts
+    (tt/tp_dsa_shard.py), the define (tt/mk_mla.py)"""
+    with open(os.path.join(KDIR, "mla", "dsa_shard.hpp")) as f:
+        assert "inline bool rs1_pipe_half0(uint32_t t, uint32_t t_rows) { return t < t_rows / 2; }" in f.read()
+    with open(os.path.join(KDIR, "mla", "att_dsa_shard_dm1.cpp")) as f:
+        dm1 = f.read()
+    for line_ in ("if (mlashard::rs1_pipe_half0(t, t_rows)) {",
+                  "noc_semaphore_wait_min(rsc, mlashard::RS1_PIPE_HALF0);",
+                  RS1_PIPE_HALF1_IF,
+                  "noc_semaphore_wait_min(rsc, mlashard::RS1_PIPE_BOTH);",
+                  "noc_semaphore_wait_min(rsc, mlashard::RS1_PIPE_ROUND2);"):  # fmt: skip
+        assert line_ in dm1, ("att_dsa_shard_dm1.cpp", line_)
+    # rs1_pipe_root_waits' loop and condition: the root's round-1 loop right after the half-0 wait, the second wait's
+    # test its first statement (only the define's #if between them), the only such test in the kernel
+    i0 = dm1.index("noc_semaphore_wait_min(rsc, mlashard::RS1_PIPE_HALF0);")
+    i1 = dm1.index(RS1_PIPE_ROOT_LOOP, i0)
+    i2 = dm1.index(RS1_PIPE_HALF1_IF, i1)
+    gap = [ln.strip() for ln in dm1[i1 + len(RS1_PIPE_ROOT_LOOP) : i2].splitlines() if ln.strip()]
+    assert len(gap) == 1 and gap[0].startswith("#if defined(MLA_DSA_SHARD_RS1_PIPE)"), gap
+    assert dm1.count(RS1_PIPE_HALF1_IF) == 1 and "for (" not in dm1[i0:i1], "att_dsa_shard_dm1.cpp RS1 pipe loop"
+    with open(os.path.join(os.path.dirname(KDIR), "tp_dsa_shard.py")) as f:
+        tds = f.read()
+    for line_ in ('rs1_cons = (MK.SEM_RSC, roots * SP.RS1_PIPE_W["rs1"])',
+                  "assert rs1a.cons == rs2.cons == (MK.SEM_RSC, roots), (rs1a.cons, rs2.cons)",
+                  "assert rs2.wait == (MK.SEM_FSW, n_all) and len(rs2.lanes) == 1, (rs2.wait, rs2.lanes)",
+                  "pw = SP.rs1_pipe_waits(t, self.mk.groups)",
+                  "rs1_wait, rs1a_n = (rs_wait[0], pw[1][0]), pw[0][0]",
+                  "split1, split0 = dict(split, wait2=pw[1][1]), dict(split, wait2=pw[0][1])",
+                  "pipe = SP.rs1_pipe_engaged(t, nl, SP.shard_rs1_pipe(self.P, early, rs1s, rs1t))"):  # fmt: skip
+        assert line_ in tds, ("tp_dsa_shard.py", line_)
+    assert RS1_PIPE_W[RS1S_NAME] == RS1_PIPE_W["rs2"] == 1  # (rs1a / rs2 keep cons=(MK.SEM_RSC, roots))
+    with open(os.path.join(os.path.dirname(KDIR), "mk_mla.py")) as f:
+        assert '[("MLA_DSA_SHARD_RS1_PIPE", "1")] if rs1p else []' in f.read()
+
+
 def rs1_split_window_check(rs1_split: bool, dense_window: bool | None = None) -> None:
     """rev 76 x GLM53_DSA_DENSE_WINDOW: refused at build (tt/tp_dsa_shard.py, tt/mk_mla.py). In an ALL-DENSE launch
     (every row's context inside the dense window) the roots skip the split-K exchange and only signal the RS lanes
@@ -1445,19 +1675,33 @@ def dsa_lane_count(n_free: int, helpers: int, chunks: int, env=os.environ) -> tu
     return p, want
 
 
-def rs1_split_lane_check(n_free_on: int, helpers: int, chunks: int, env=os.environ) -> int:
-    """rev 76: the rs1a lane takes one free core ahead of the DSA token lanes' index cores (tt/tp_dsa_shard.py), so the
-    knob-off build has n_free_on + 1 free cores for them. Raises ValueError when that core lowers the token-lane count:
-    the knob-on build would no longer run the knob-off's lanes (knob-on == knob-off exactness). -> the lane count"""
+def lane_cores_check(n_free_on: int, helpers: int, chunks: int, rs1s: bool, ag2s: bool, env=os.environ) -> int:
+    """the stream lanes' own cores -- rev 76's rs1a (rs1s), rev 83's ag2a (ag2s) -- come out of the free cores ahead of
+    the DSA token lanes' index cores (tt/tp_dsa_shard.py), so the build with those knobs off has n_free_on + rs1s + ag2s
+    free cores for them. Raises ValueError when the taken cores lower the token-lane count: the knob-on build would no
+    longer run the knob-off's lanes (knob-on == knob-off exactness). One check over every taken core: each core alone
+    against n_free_on + 1 misses two taken together (6 free cores: 4 lanes with both taken, 8 with both off).
+    -> the lane count"""
+    taken = [(k, c) for k, c, on_ in (("GLM53_DSA_SHARD_RS1_SPLIT", RS1S_NAME, rs1s),
+                                      ("GLM53_DSA_SHARD_AG2_SPLIT", AG2S_NAME, ag2s)) if on_]  # fmt: skip
     on, _ = dsa_lane_count(n_free_on, helpers, chunks, env)
-    off, _ = dsa_lane_count(int(n_free_on) + 1, helpers, chunks, env)
+    off, _ = dsa_lane_count(int(n_free_on) + len(taken), helpers, chunks, env)
     if on < off:
+        one = len(taken) == 1
         raise ValueError(
-            f"GLM53_DSA_SHARD_RS1_SPLIT=1: the rs1a lane core leaves {n_free_on} free cores for the DSA token lanes -> "
-            f"{on} lanes vs {off} with the split off (GLM53_MLA_DSA_LANES, {helpers} merge helpers per lane): the build "
-            "would not equal the knob-off one -- free a core or set GLM53_DSA_SHARD_RS1_SPLIT=0"
+            f"{' + '.join(k + '=1' for k, _ in taken)}: the {' + '.join(c for _, c in taken)} lane "
+            f"{'core leaves' if one else 'cores leave'} {n_free_on} free cores for the DSA token lanes -> {on} lanes vs "
+            f"{off} with {'the split' if one else 'both splits'} off (GLM53_MLA_DSA_LANES, {helpers} merge helpers per "
+            f"lane): the build would not equal the knob-off one -- free {'a core' if one else str(len(taken)) + ' cores'} "
+            f"or set {' or '.join(k + '=0' for k, _ in taken)}"
         )
     return on
+
+
+def rs1_split_lane_check(n_free_on: int, helpers: int, chunks: int, env=os.environ) -> int:
+    """rev 76: lane_cores_check with the rs1a lane core alone (the knob-off build has n_free_on + 1 free cores for the
+    DSA token lanes). -> the lane count"""
+    return lane_cores_check(n_free_on, helpers, chunks, True, False, env)
 
 
 def rs1_split_header_check() -> None:
@@ -1471,8 +1715,9 @@ def rs1_split_header_check() -> None:
                   "noc_semaphore_wait_min(rsc, 2);  // rev 76: both column-scatter waiters",
                   "noc_semaphore_wait_min(rsc, 3);  // rev 76: the two column-scatter waiters, then the row scatter's"):  # fmt: skip
         assert line_ in dm1, ("att_dsa_shard_dm1.cpp RS1 split", line_)
-    # every RS1 signal of the 8x4 roots (the dense launch's two fields, RS1 early's per-pass one, the late form's)
-    assert dm1.count("get_noc_addr(rs1a_x, rs1a_y, get_semaphore(rs1a_sem))") == 4, "att_dsa_shard_dm1.cpp rs1a signals"
+    # every RS1 signal of the 8x4 roots (the dense launch's two fields, RS1 early's per-pass one, the late form's; rev
+    # 82 RS1 PIPE's per-half one)
+    assert dm1.count("get_noc_addr(rs1a_x, rs1a_y, get_semaphore(rs1a_sem))") == 5, "att_dsa_shard_dm1.cpp rs1a signals"
     with open(os.path.join(os.path.dirname(KDIR), "mk_mla.py")) as f:
         mk = f.read()
     for line_ in ('dm1_rt[xy] += [*shard["rs1a_lane"], int(shard["rs1a_sem"])]',
@@ -1499,6 +1744,752 @@ def rs1_split_link_load(n: int = 8, split: bool = True) -> dict:
                 k = (i, "up" if q > p else "dn", link)
                 out[k] = out.get(k, 0) + 1
     return out
+
+
+# ------------------------------------------------------------------ rev 83: AG2 over both row links (GLM53_DSA_SHARD_AG2_SPLIT)
+AG2S_NAME = "ag2a"  # AG2's link-1 lane = lane 1 of the ag2 stream (tt/tp_dsa_shard.py: its own lane core)
+AG2S_LANES = 2  # the split ag2 stream's lanes: lane k sends on row link k (fabric_stream.py: link_base + h)
+AG2S_RS2_RELEASED_BY = "ag2"  # under the split, rs2's row link-1 connections open on AG2's waiter's consumer signal
+AG2S_REV = 83  # tt/mk_mla.py MLA_REV_AG2_SPLIT (the engaged builds' MLA_REV)
+# the (t, lanes) builds the AG2 split engages on (ag2_split_engaged): t 8 and t 16 at 8 lanes, the shapes with device
+# identity runs (the served B 16 steps and the 8-row builds at the default lanes of mk_mla att_lanes)
+AG2S_SHAPES = ((8, 8), (16, 8))
+
+
+def lane_name(name: str, k: int) -> str:
+    """the plan's name of lane k of stream `name` (release lists, header budgets): the stream's own for lane 0,
+    AG2S_NAME for AG2's lane 1 (rev 83), name.k otherwise"""
+    if k == 0:
+        return name
+    return AG2S_NAME if (name, k) == ("ag2", 1) else f"{name}.{k}"
+
+
+def ar_release(streams: list) -> dict:
+    """the AR lanes' release lists (kernels/fabric_ar/lane_send.cpp FAR_LATE_OPEN; tt/tp_dsa_shard.py late_open):
+    streams = [(name, link_base, lane NoCs, released_by)] in kernel order -> {h: [(lane_name, NoC)]}: AR lane h
+    releases lane k of every stream with link_base + k == h; a chained stream (released_by set) never"""
+    out = {0: [], 1: []}
+    for name, base, nocs, rel in streams:
+        if rel is not None:
+            continue
+        for k, xy in enumerate(nocs):
+            assert int(base) + k in out, (name, base, k)
+            out[int(base) + k].append((lane_name(name, k), tuple(int(v) for v in xy)))
+    return out
+
+
+def shard_ag2_split(pair: int, agk: bool = True, agb: bool = True, row_barrier: bool | None = None,
+                    dense_window: bool | None = None) -> bool:  # fmt: skip
+    """rev 83 GLM53_DSA_SHARD_AG2_SPLIT (default 0; the 8x4): the second candidate all-gather round AG2 (the
+    column's P-block bundle multicast along the row of 4) over BOTH row links. AG2 rides link 0 alone (one lane core:
+    32 batches / 128 packets per direction at t 16) while row link 1 is idle until RS2. With
+    the knob the ag2 stream runs two lanes (fabric_stream.py's multi-lane form): lane 0 (link 0) the bundle chunks
+    [0, P / 2) = the column's rows 0-3 blocks, lane 1 (AG2S_NAME, its own core, link 1) [P / 2, P) -- the same x = y
+    pages, every page to its knob-off address. Both count on lane 0's ARR words (ARR + q 2 + k: per = P / 2 chunks
+    per source and lane); lane 1 closes link 1 before its DONE, the waiter (lane 0) waits DONE >= 2 and every source's
+    two counters, sweeps the row barrier, closes link 0 and only then signals the index cores AND rs2's lane: rs2's
+    FS_AFTER_SEM becomes SEM_AGC (chained behind AG2, as rs1a behind AG1) and AR lane 1 releases lane 1 instead of rs2
+    (ag2_split_gates / ag2_split_emulate). The merge waits for the same SEM_AGC count on the same complete y_ag:
+    bit-exact. Which builds take it: ag2_split_engaged. Needs AGK + AGB (the bundle's block chunks, P / 2 per link)
+    and the row barrier (GLM53_FS_ROW_BARRIER: it certifies lane 1's multi-hop packets
+    landed on every chip before the close / the consumers' signal); refused with GLM53_DSA_DENSE_WINDOW
+    (ag2_split_window_check); the pair / the 2x4 never take it. On in tt/galaxy_defaults.py"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_AG2_SPLIT")
+    if not on:
+        return False
+    if not (agk and agb):
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1 (AG2's block chunks: "
+            "half of the bundle per row link)"
+        )
+    if row_barrier is None:  # (fabric_stream.py row_barrier_defines: on unless GLM53_FS_ROW_BARRIER != "1")
+        row_barrier = os.environ.get("GLM53_FS_ROW_BARRIER", "1") == "1"
+    if not row_barrier:
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 needs the row barrier (GLM53_FS_ROW_BARRIER unset or 1): AG2's waiter certifies "
+            "the link-1 lane's multi-hop packets landed on every chip of the row before it closes and hands row link 1 "
+            "to rs2"
+        )
+    ag2_split_window_check(True, dense_window)
+    return True
+
+
+def ag2_split_window_check(ag2_split: bool, dense_window: bool | None = None) -> None:
+    """rev 83 x GLM53_DSA_DENSE_WINDOW: refused at build (tt/tp_dsa_shard.py, tt/mk_mla.py), as rs1_split_window_check:
+    in an all-dense launch the merge and the o_proj producers do not wait for AG2's waiter, so nothing orders AG2's
+    link-1 lane closing row link 1 before the o_proj AR lane 1 reopens it (ag2_split_emulate dense=True)"""
+    if dense_window is None:
+        dense_window = os.environ.get("GLM53_DSA_DENSE_WINDOW", "0") == "1"
+    if ag2_split and dense_window:
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG2_SPLIT=1 with GLM53_DSA_DENSE_WINDOW=1 (opt-in): in an all-dense launch nothing "
+            "orders AG2's link-1 lane closing row link 1 before the o_proj all-reduce lane 1 reopens it (two workers on "
+            "one EDM sender channel: a hang class) -- set GLM53_DSA_SHARD_AG2_SPLIT=0 to use the dense window"
+        )
+
+
+def ag2_split_engaged(t: int, lanes: int, on: bool) -> bool:
+    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) runs AG2 over both row links: the knob on and
+    (t, lanes) in AG2S_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
+    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), where row link 1 is held only by AR lane 1 (released at launch
+    start, reopened on the o_proj producers) and rs2 (opened past the roots' round 1, i.e. past the merge) across the
+    AG2 window (Geometry.holders). Every other build keeps the knob-off streams, arguments and MLA_REV: t 1 / 4, t 32,
+    and t 8 / 16 on other lane counts (GLM53_MLA_DSA_LANES, GLM53_MLA_DSA_LANES_AT)"""
+    return bool(on) and (int(t), int(lanes)) in AG2S_SHAPES
+
+
+def ag2_split_reachable(ts, n_free: int, helpers: int, chunks: int, lanes_at, shared=None, env=os.environ) -> tuple:
+    """whether tt/tp_dsa_shard.py reserves the ag2a lane core for a layer whose streams build the row counts ts ->
+    (ok, why). ok: a build of the layer engages the AG2 split (ag2_split_engaged) -- a (t, lanes) of AG2S_SHAPES with
+    t in ts and `lanes` the most mk_mla att_lanes gives t > 4: a power of two <= the DSA token lanes
+    MkMla.reserve_lane_cores takes once ag2a is taken (dsa_lane_count(n_free), n_free = the free cores left for them:
+    GLM53_MLA_DSA_LANES as a power of two <= chunks / helpers, capped by n_free), t and lanes_at(t) (mk_mla
+    _dsa_lanes_at: GLM53_MLA_DSA_LANES_AT) -- and ag2a leaves the token lanes of the build without it
+    (dsa_lane_count(n_free + 1); lane_cores_check refuses fewer). shared: None, or whether the layer whose stream sync
+    words this one shares (GLM53_DSA_SHARD_SHARE_SYNC: the same lane cores; the MTP layer shares the first sparse_dsa
+    layer's) reserved its ag2a core. A sharee follows it -- ok = shared and ag2a leaves its token lanes, without the
+    AG2S_SHAPES test: the split engages per t (ag2_split_engaged), so the layers agree at every shared row count
+    wherever their token lanes agree, and a sharee whose own row counts never engage (the B 8 single-user spec build's
+    MTP layer: t 1 / 4 beside the main layers' 1 / 4 / 8) keeps the shared lane cores. Only the lane cap refuses it
+    (tp_dsa_shard.py then raises on the lane-core mismatch). Not ok (GLM53_MLA_DSA_LANES=4, GLM53_DSA_SHARD_STREAM_TS
+    with neither 8 nor 16, token lanes capped by the free cores, a sharer without ag2a): no ag2a core, so every core
+    and program is the knob-off one; why names the reason (tp_dsa_shard.py logs it)"""
+    on, want = dsa_lane_count(n_free, helpers, chunks, env)
+    off, _ = dsa_lane_count(int(n_free) + 1, helpers, chunks, env)
+    if on < off:
+        return False, (
+            f"the ag2a lane core would leave {n_free} free cores for the DSA token lanes: {on} lanes vs {off} without it"
+        )
+    if shared is not None:  # a sharee: the sharer's reservation (the same lane cores), engaged or not at its own ts
+        why = "" if shared else "the layer whose stream sync words this one shares reserved no ag2a lane core"
+        return bool(shared), why
+    for t, lanes in AG2S_SHAPES:
+        p = 1
+        while p * 2 <= min(on, t, lanes_at(t)):
+            p *= 2
+        if t in ts and p == lanes:
+            return True, ""
+    cap = f" (capped by {n_free} free cores from {want})" if on < want else ""
+    return False, (
+        f"no stream row count of {sorted(ts)} runs a (t, lanes) of AG2S_SHAPES {list(AG2S_SHAPES)} at {on} DSA "
+        f"token lanes{cap} (GLM53_MLA_DSA_LANES, GLM53_MLA_DSA_LANES_AT)"
+    )
+
+
+# the split protocols whose per-launch counts on the stream sync words depend on (t, token lanes): (knob, the stream
+# dict's key) -- AG2_SPLIT's two-lane ag2 stream (ag2_split_engaged), RS1_PIPE's rs1 / rs1a lane gates (rs1_pipe_engaged)
+SHARE_SYNC_SPLITS = (("GLM53_DSA_SHARD_AG2_SPLIT", "ag2_split"), ("GLM53_DSA_SHARD_RS1_PIPE", "rs1_pipe"))
+
+
+def share_sync_lanes_check(t: int, lanes: int, share_lanes: int, engaged: dict) -> None:
+    """GLM53_DSA_SHARD_SHARE_SYNC (tt/tp_dsa_shard.py): a layer's t-row streams count on the sync words of the layer it
+    shares with, and the counters are monotonic across both layers' launches (fs_common.hpp: launch g waits >= g x the
+    per-launch count). The split protocols of SHARE_SYNC_SPLITS change those counts per (t, token lanes), so where
+    either layer engages one at a shared t both must run the same token lanes and engage alike there; otherwise the
+    shared counters advance by different per-launch counts -- a hang class. engaged: {knob: (this layer's, the
+    sharer's)} at t. Raises ValueError naming GLM53_DSA_SHARD_SHARE_SYNC and the engaged knob(s)"""
+    on = sorted(k for k, (a, b) in engaged.items() if a or b)
+    if on and (int(lanes) != int(share_lanes) or any(bool(a) != bool(b) for a, b in engaged.values())):
+        eng = ", ".join(f"{k} {'on' if a else 'off'} / {'on' if b else 'off'}" for k, (a, b) in sorted(engaged.items()))
+        raise ValueError(
+            f"GLM53_DSA_SHARD_SHARE_SYNC=1 with {' + '.join(k + '=1' for k in on)}: at t {t} this layer runs {lanes} DSA "
+            f"token lanes, the layer whose stream sync words it shares {share_lanes} (engaged here / there: {eng}) -- "
+            f"the shared counters would advance by different per-launch counts (a hang); give both layers the same "
+            f"token lanes, or set GLM53_DSA_SHARD_SHARE_SYNC=0 or {' / '.join(k + '=0' for k in on)}"
+        )
+
+
+def ag2_split_lanes(chunks: int, lanes: int = AG2S_LANES) -> list:
+    """fabric_stream.py parts(): lane h of a `chunks`-chunk stream streams chunks [h per, (h + 1) per), per = chunks /
+    lanes, on link link_base + h -> [(c_lo, c_n)] (AGB at t 8 / 16: 8 bundle chunks -> (0, 4), (4, 4))"""
+    assert chunks % lanes == 0, (chunks, lanes)
+    per = chunks // lanes
+    return [(h * per, per) for h in range(lanes)]
+
+
+def fs_ag_lane_sends(ppc: int, nb: int, c_lo: int, c_n: int, row_base: int, src_base: int) -> list:
+    """fs_read.cpp + fs_send.cpp of one plain all-gather lane (no keypack / scatter / sub-chunks; the AG2 bundle: x = y,
+    src_base = row_base): per page pair in send order (the staged x pages, the y pages it lands on, the chunk-end
+    signal) -- the loops ag2_split_header_check ties to the kernels' text"""
+    assert ppc % nb == 0 and nb % 2 == 0, (ppc, nb)
+    out = []
+    for b in range(c_n * ppc // nb):
+        for i in range(0, nb, 2):
+            idx = b * nb + i
+            chunk, col = c_lo + idx // ppc, idx % ppc
+            g0 = (row_base + chunk) * ppc + col
+            x0 = (src_base + c_lo) * ppc + idx
+            out.append(((x0, x0 + 1), (g0, g0 + 1), col + 2 == ppc))
+    return out
+
+
+def ag2_split_gates(chunks: int, n: int = 4, split: bool = True) -> dict:
+    """the per-launch gate counts of one chip's AG2 (the row of n, `chunks` bundle chunks per source) and of the row
+    link-1 chain: lane k's NCRISC opens at SEM_FSW >= 1 (AG1's waiter names every AG2 lane core once in its consumer
+    list) and its BRISC at SEM_FSA >= 1 (AR lane k releases lane k at launch start); the waiter (lane 0) waits ARR + q
+    lanes + k >= g x arr for each of the n - 1 sources q and every lane k, then DONE >= g x done (one increment per lane,
+    a non-waiter's after its close); its consumer signal (+1 SEM_AGC) reaches the index cores and, under the split, rs2's
+    lane, whose link opens on it (rs2_after); knob off rs2 opens on AR lane 1's release (SEM_FSA)"""
+    lanes = AG2S_LANES if split else 1
+    assert chunks % lanes == 0, (chunks, lanes)
+    return dict(lanes=lanes, lane_wait=1, lane_after=[f"ar_lane{k}" for k in range(lanes)], arr=chunks // lanes,
+                arr_words=(n - 1) * lanes, done=lanes, ag1_cons=["ag2"] + ([AG2S_NAME] if split else []),
+                rs2_after="SEM_AGC" if split else "SEM_FSA", rs2_released_by=AG2S_RS2_RELEASED_BY if split else "ar_lane1",
+                late={0: ["ag2"], 1: [AG2S_NAME] if split else ["rs2"]})  # fmt: skip
+
+
+def ag2_split_emulate(seed: int, *, n: int = 4, chunks: int = 8, split: bool = True, dense: bool = False,
+                      mutate: str | None = None, max_steps: int = 100000) -> dict:  # fmt: skip
+    """One launch of one row line (n chips) of AG2 -> merge -> RS2 -> the o_proj AR lanes' own round under a random
+    interleaving (seed; random per-RISC and per-path speeds) of every RISC and in-flight packet: fs_read.cpp / fs_send.cpp (FS_WAIT, FS_LATE_OPEN +
+    FS_AFTER_SEM, the chunk-end counters per (source, lane), a non-waiter's close before its DONE, the waiter's ARR /
+    DONE waits, the row barrier's 1-hop sweep on link 0, drain_close (hop-1 landed), FS_CONS) and lane_send.cpp FAR_LATE_OPEN (held at
+    launch start, closed + release list, reopened on its producers) with ag2_split_gates' counts; packets in FIFO order
+    per (source, link, destination). Checks: never two worker connections open on one (chip, row link, direction); every
+    chunk of every source landed on a chip before its AG2 waiter signals (the merge reads y_ag then); no hang. mutate
+    (negative controls): "done_minus1" / "arr_minus1" (the waiter's DONE / ARR count one short), "no_ag2a_cons" (AG1's
+    waiter does not name lane 1), "ag2a_ar0" (AR lane 0 releases lane 1). dense: the all-dense launch (the merge and the
+    o_proj producers do not wait for AG2 / RS2: GLM53_DSA_DENSE_WINDOW, refused) -> dict(violations, hang, steps)"""
+    import collections
+    import random
+
+    rng, gt = random.Random(seed), ag2_split_gates(chunks, n, split)
+    lanes, per = gt["lanes"], gt["arr"]
+    need_arr, need_done = per - (mutate == "arr_minus1"), gt["done"] - (mutate == "done_minus1")
+    cons1 = [v for v in gt["ag1_cons"] if not (mutate == "no_ag2a_cons" and v == AG2S_NAME)]
+    late = {h: list(v) for h, v in gt["late"].items()}
+    if mutate == "ag2a_ar0":
+        late = {0: late[0] + [AG2S_NAME], 1: []}
+    after2 = "agc" if gt["rs2_after"] == "SEM_AGC" else "fsa"
+    core = ["ag2", AG2S_NAME]
+    sem, arr, done, bar, rs2_in = (collections.Counter() for _ in range(5))
+    landed, ready, holder, viol = set(), set(), collections.defaultdict(set), []
+    chans = collections.defaultdict(collections.deque)  # (source, link, destination) -> deliveries in order
+
+    def dirs(p):
+        return [d for d, ok in (("+", p < n - 1), ("-", p > 0)) if ok]
+
+    def open_(p, link, who):
+        for d in dirs(p):
+            if holder[(p, link, d)]:
+                viol.append(f"chip {p} link {link}{d}: {who} opens while {sorted(holder[(p, link, d)])} hold it")
+            holder[(p, link, d)].add(who)
+
+    def close(p, link, who):
+        for d in dirs(p):
+            holder[(p, link, d)].discard(who)
+
+    def drained(p, link):  # fs::drain_close: every slot freed = the packets to the neighbours landed (hop 1)
+        return not any(chans[(p, link, q)] for q in (p - 1, p + 1) if 0 <= q < n)
+
+    def ar(p, h):  # lane_send.cpp FAR_LATE_OPEN
+        open_(p, h, f"ar_lane{h}")  # held at launch start (the deferred credit)
+        yield lambda: True
+        close(p, h, f"ar_lane{h}")
+        for nm in late[h]:
+            sem[(p, nm, "fsa")] += 1
+        yield lambda: p in ready  # its own round: the o_proj producers
+        open_(p, h, f"ar_lane{h}")
+        yield lambda: True
+        close(p, h, f"ar_lane{h}")
+
+    def ag1(p):  # AG1's waiter, past its close: its consumers' signal
+        yield lambda: True
+        for nm in cons1:
+            sem[(p, nm, "fsw")] += 1
+
+    def lane(p, k):  # AG2 lane k: fs_read FS_WAIT, fs_send
+        me = core[k]
+        yield lambda: sem[(p, me, "fsw")] >= gt["lane_wait"]
+        yield lambda: sem[(p, me, "fsa")] >= 1
+        open_(p, k, me)
+        for i in range(k * per, (k + 1) * per):
+            for q in range(n):
+                if q != p:  # the chunk's pages, then its fused write + inc of q's ARR + p lanes + k
+                    chans[(p, k, q)].append(lambda q=q, i=i: (landed.add((q, p, i)), arr.update([(q, p, k)])))
+            yield lambda: True
+        if k:  # not the waiter: drain_close, then DONE
+            yield lambda: drained(p, k)
+            close(p, k, me)
+        done[p] += 1
+        if k:
+            return
+        yield lambda: done[p] >= need_done and all(
+            arr[(p, q, j)] >= need_arr for q in range(n) if q != p for j in range(lanes)
+        )
+        if p > 0:  # the row barrier: 1-hop tokens on the waiter's link-0 connections, low -> high -> low
+            yield lambda: bar[(p, "L")] >= 1
+        if p < n - 1:
+            chans[(p, 0, p + 1)].append(lambda: bar.update([(p + 1, "L")]))
+            yield lambda: bar[(p, "R")] >= 1
+        if p > 0:
+            chans[(p, 0, p - 1)].append(lambda: bar.update([(p - 1, "R")]))
+        yield lambda: drained(p, 0)
+        close(p, 0, me)
+        miss = [(q, i) for q in range(n) if q != p for i in range(chunks) if (p, q, i) not in landed]
+        if miss:
+            viol.append(f"chip {p}: AG2's consumers signalled with {len(miss)} chunks in flight")
+        sem[(p, "ix", "agc")] += 1
+        if after2 == "agc":
+            sem[(p, "rs2", "agc")] += 1
+
+    def att(p):  # the merge, attention, the roots' round 1 -> rs2's producers
+        yield (lambda: True) if dense else (lambda: sem[(p, "ix", "agc")] >= 1)
+        sem[(p, "rs2", "fsw")] += 1
+        if dense:  # the all-dense launch: the o_proj producers do not wait for the RS rounds
+            ready.add(p)
+
+    def rs2(p):  # the row scatter on link 1
+        yield lambda: sem[(p, "rs2", "fsw")] >= 1
+        yield lambda: sem[(p, "rs2", after2)] >= 1
+        open_(p, 1, "rs2")
+        for q in range(n):
+            if q != p:
+                chans[(p, 1, q)].append(lambda q=q: rs2_in.update([q]))
+        yield lambda: rs2_in[p] >= n - 1
+        close(p, 1, "rs2")
+        ready.add(p)
+
+    pend, speed = {}, {}
+    for p in range(n):
+        for gen in [ar(p, 0), ar(p, 1), ag1(p), att(p), rs2(p)] + [lane(p, k) for k in range(lanes)]:
+            pend[gen] = next(gen)
+            speed[gen] = 10 ** rng.uniform(-2, 0)  # a per-RISC speed: slow cores / links stretch the windows
+    rate = collections.defaultdict(lambda: 10 ** rng.uniform(-2, 0))  # per (source, link, destination) path
+    steps = 0
+    while pend or any(chans.values()):
+        go = [gen for gen, cond in pend.items() if cond()]
+        pk = [key for key, q in chans.items() if q]
+        if not go and not pk:
+            return dict(violations=viol, hang=True, steps=steps)
+        (i,) = rng.choices(range(len(go) + len(pk)), weights=[speed[gen] for gen in go] + [rate[key] for key in pk])
+        if i < len(go):
+            try:
+                pend[go[i]] = next(go[i])
+            except StopIteration:
+                del pend[go[i]]
+        else:
+            chans[pk[i - len(go)]].popleft()()
+        steps += 1
+        assert steps < max_steps, steps
+    return dict(violations=viol, hang=False, steps=steps)
+
+
+def ag2_split_header_check() -> None:
+    """the AG2 split's protocol vs the kernels' / builder's text (ag2_split_gates / fs_ag_lane_sends / the emulation
+    above): fs_send.cpp's per-lane counters on the lane-0 core, the waiter's ARR / DONE counts, a non-waiter's close
+    before its DONE, the waiter's DONE wait, row barrier, close and consumers' signal in that order, the late open on
+    FS_AFTER_SEM, the lane's page loop; fs_read.cpp's gate and reads; fabric_stream.py's lane chunk ranges, per-lane
+    counts and lane links"""
+    with open(os.path.join(KDIR, "fabric_stream", "fs_send.cpp")) as f:
+        fs = f.read()
+    seq = ("const uint64_t cnt_noc = safe_get_noc_addr(l0_x, l0_y, sync + (fs::ARR + p * lanes + lane_h) * fs::WORD, 0);",
+           "const uint32_t chunk = c_lo + idx / PPC, col = idx % PPC;",
+           "const uint32_t g0 = (row_base + chunk) * PPC + col;",
+           "const bool last = col + 2 == PPC;",
+           "const bool keep_open = waiter != 0;",
+           "if (opened && !keep_open) {",
+           "noc_semaphore_inc(safe_get_noc_addr(l0_x, l0_y, sync + fs::DONE * fs::WORD, 0), 1);",
+           "if (waiter) {",
+           "fs::wait_ge(fs::word(sync, fs::ARR + q * lanes + k), g * (k == 0 ? n_lane_ch0 : n_lane_ch1));",
+           "fs::wait_ge(fs::word(sync, fs::DONE), g * lanes);",
+           "token(dirs[0], fs::BAR_L);",
+           "fs::drain_close(dirs[d].conn);",
+           "noc_semaphore_inc(safe_get_noc_addr(x, yy, get_semaphore(cons_sem), 0), 1);")  # fmt: skip
+    at = 0
+    for line_ in seq:  # each present, in this order
+        i = fs.find(line_, at)
+        assert i >= 0, ("fs_send.cpp AG2 split", line_)
+        at = i + len(line_)
+    assert (
+        "noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FS_AFTER_SEM)), 1);" in fs
+    )
+    with open(os.path.join(KDIR, "fabric_stream", "fs_read.cpp")) as f:
+        fr = f.read()
+    for line_ in ("noc_semaphore_wait_min(wsem, wait_count);",
+                  "noc_async_read_page((base + c_lo) * PPC + b * NB + i, x, wp + i * TB);"):  # fmt: skip
+        assert line_ in fr, ("fs_read.cpp AG2 split", line_)
+    with open(os.path.join(os.path.dirname(KDIR), "fabric_stream.py")) as f:
+        py = f.read()
+    for line_ in ("h * per * xper, per * xper, row_base, int(h == 0), self.n, len(self.lanes), h, int(local), src_base,",
+                  "*src_rt, per, per] + cons_rt + sc_send",
+                  "fab = fabric_connect(self.mesh, me, peer, self.link_base + h, prog, core)",
+                  'assert len(self.lanes) * self.n <= 16, "ARR counters: 16 words"'):  # fmt: skip
+        assert line_ in py, ("fabric_stream.py AG2 split", line_)
+
+
+# ------------------------------------------------------------------ rev 84: the owners write AG1's key pages (GLM53_DSA_SHARD_AG1_OWNERPACK)
+AG1P_REV = 84  # tt/mk_mla.py MLA_REV_AG1_OWNERPACK (the engaged builds' MLA_REV)
+# the (t, lanes) builds the owners' key pages engage on (ag1_ownerpack_engaged): the AG2 split's, t 8 and t 16 at 8
+# lanes -- the shapes with device identity runs
+AG1P_SHAPES = ((8, 8), (16, 8))
+
+
+def shard_ag1_ownerpack(pair: int, agk: bool = True, agb: bool = True) -> bool:
+    """rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (default 0; the 8x4): the owners write AG1's key pages. Under AGK the
+    AG1 lane's NCRISC stages every token's 6-page AG32 chunk of x_ag (q page, header, <= 512 16-B records) and packs its
+    record keys in place (fs_read.cpp FS_KEYPACK), token after token behind one gate. With the knob each group-0 owner
+    core writes its kept keys into words [off, off + n) of the token's key page in THIS chip's
+    own y_ag block (agk_key_page(T, ag_blk(rank), t)) in phase A beside its records, the lane's last chunk core through
+    CAND_MAX with zeros past its keys (ag1_ownerpack_writes: the runs tile [0, n_rec) because ix_dm0.cpp's record
+    offsets are the prefix sums of the kept counts in core order), each landed before the core's existing increment of
+    AG1's gate; the lane stages the q page + that key page and packs nothing (fs_read.cpp FS_KP_OWNER). The same key
+    page bytes (ag1_ownerpack_page == keypack_chunk's), the same sends to the same y_ag pages, the same gate count
+    (ag1_ownerpack_gates): bit-exact. Which builds take it: ag1_ownerpack_engaged. Needs AGK + AGB (the key pages of
+    AGK's y_ag; the lane's AGB block chunk); rides on GLM53_DSA_SHARD_AG2_SPLIT per layer (ag1_ownerpack_engaged: only
+    the builds where the layer engages the split; AG2 reads y_ag after AG1's waiter either way); the pair / the 2x4
+    never take it. On in tt/galaxy_defaults.py (with the AG2 split)"""
+    on = pair > 2 and _flag("GLM53_DSA_SHARD_AG1_OWNERPACK")
+    if not on:
+        return False
+    if not (agk and agb):
+        raise ValueError(
+            "GLM53_DSA_SHARD_AG1_OWNERPACK=1 needs GLM53_DSA_SHARD_AGK=1 and GLM53_DSA_SHARD_AGB=1 (the owners write the "
+            "key pages of AGK's y_ag; AG1's lane stages AGB's block chunk)"
+        )
+    return True
+
+
+def ag1_ownerpack_engaged(t: int, lanes: int, on: bool, ag2s: bool) -> bool:
+    """whether a t-row build (`lanes` token lanes: mk_mla att_lanes) of a layer takes the owners' key pages: the knob
+    on, (t, lanes) in AG1P_SHAPES -- the t 16 launches (the 8 x 1 / 4 x 3 verify, plain > 8 live) and the 8-row builds
+    (GLM53_SPEC_W8_VERIFY's halves, the MTP drafter), host-verified here (ag1_ownerpack_page / _emulate) -- and the
+    layer's AG2 split engaged on that build (ag2s: ag2_split_engaged with the layer's ag2a reservation; the owner pack
+    rides on the split, the combination device-validated). Every other build keeps the knob-off kernels, streams,
+    arguments and MLA_REV: t 1 / 4, t 32, t 8 / 16 on other lane counts, and a layer without the split on that build
+    (the AG2 knob off; no ag2a lane core: capped free cores, a sharer whose layer reserved none; ag1_ownerpack_skip)"""
+    return bool(on) and bool(ag2s) and (int(t), int(lanes)) in AG1P_SHAPES
+
+
+def ag1_ownerpack_skip(t: int, lanes: int, on: bool, ag2s: bool, ag2_why: str = "") -> str:
+    """why a build of an owner-pack layer (the knob on) at a (t, lanes) of AG1P_SHAPES is the knob-off one ("" when it
+    takes the owner pack, or the knob is off, or (t, lanes) is not in AG1P_SHAPES: the knob-off build by shape, as the
+    AG2 split's): the layer's AG2 split not engaged there -- ag2_why = ag2_split_reachable's reason for reserving no
+    ag2a lane core, "" for the AG2 knob off. tt/tp_dsa_shard.py logs it once per reason"""
+    if not on or ag2s or (int(t), int(lanes)) not in AG1P_SHAPES:
+        return ""
+    return "the layer does not engage the AG2 split (" + (
+        f"no ag2a lane core: {ag2_why})" if ag2_why else "GLM53_DSA_SHARD_AG2_SPLIT off)"
+    )
+
+
+def ag1_ownerpack_writes(counts: list, offsets: list, *, mutate: str | None = None) -> list:
+    """att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK for one token on one chip's lane of C = len(counts) chunk cores
+    (core c: counts[c] kept keys at record offset offsets[c]): [(c, lo, hi, keys)] -- core c writes words [lo, hi) of
+    the key page, its keys first: hi = off + n, the lane's last core (C - 1) CAND_MAX (zeros past its keys, the
+    kernel's kend); an empty range writes nothing. mutate (negative controls): "no_tail" (the last core stops at
+    off + n), "tail_short" (it stops one word short of CAND_MAX), "tail_core0" (core 0 writes the tail instead of the
+    last core)"""
+    C = len(counts)
+    out = []
+    for c, (n, off) in enumerate(zip(counts, offsets)):
+        last = c + 1 == C if mutate != "tail_core0" else c == 0
+        hi = (CAND_MAX - (1 if mutate == "tail_short" else 0)) if last and mutate != "no_tail" else off + n
+        if hi > off:
+            out.append((c, off, hi, n))
+    return out
+
+
+def ag1_ownerpack_page(kept: list, offsets: list, stale: list | None = None, order=None, *,
+                       mutate: str | None = None) -> list:  # fmt: skip
+    """the key page (WORDS uint32) one token leaves in this chip's y_ag after the owners' writes in `order` (a
+    permutation of the cores; default core order) on top of `stale` (an earlier launch's page; default zeros): kept[c]
+    = core c's kept keys in its local order (= its record order), offsets[c] its record offset; core c's write (one NoC
+    write from its staging: ag1_ownerpack_writes) puts its keys at [off, off + n) and zeros after them up to its hi.
+    mutate: ag1_ownerpack_writes' controls, or "off_plus1" (every run one word late)"""
+    page = [0] * WORDS if stale is None else list(stale)
+    assert len(page) == WORDS and len(kept) == len(offsets)
+    counts = [len(v) for v in kept]
+    wr = {c: (lo, hi, n) for c, lo, hi, n in ag1_ownerpack_writes(counts, offsets,
+                                                                   mutate=None if mutate == "off_plus1" else mutate)}  # fmt: skip
+    for c in list(range(len(kept))) if order is None else list(order):
+        if c not in wr:
+            continue
+        lo, hi, n = wr[c]
+        sh = 1 if mutate == "off_plus1" else 0
+        words = [int(k) for k in kept[c]] + [0] * (hi - lo - n)
+        for i, w in enumerate(words):
+            if lo + sh + i < WORDS:
+                page[lo + sh + i] = w
+    return page
+
+
+def ag1_ownerpack_gates(t: int, chunks: int = 64, lanes: int = 8) -> dict:
+    """AG1's gate under the knob (rev 84 changes no count): the lane NCRISC opens at SEM_FSW >= wait = ag_producers(t,
+    chunks, lanes) = t (cl + 1) + 1 -- per token its lane's cl chunk cores (each: its key run [+ the tail], its records,
+    a write barrier, then +1) and its coordinator (the header, +1), + the latent core's one q copy (+1). Every word of a
+    key page and every q page is written by a producer counted in the gate, and lands before that producer's +1
+    (ag1_ownerpack_emulate)"""
+    cl = chunks // lanes
+    return dict(wait=ag_producers(t, chunks, lanes), per_token=cl + 1, key_writers=cl, tail_core=cl - 1, q_copy=1)
+
+
+def ag1_ownerpack_emulate(seed: int, t: int = 16, chunks: int = 64, lanes: int = 8, *, mutate: str | None = None,
+                          max_steps: int = 200000) -> dict:  # fmt: skip
+    """One launch of one chip's AG1 producers and lane under the knob, under a random interleaving (seed) of every RISC
+    and in-flight write: token tt's cl chunk cores (lane tt % lanes; random kept counts summing to <= CAND_MAX, offsets
+    their prefix sums) each write their key run (ag1_ownerpack_writes) -- the write lands, then (the kernel's write
+    barrier) +1 on SEM_FSW; the coordinator writes the header (+1), the latent core every token's q page (+1). The lane
+    opens at SEM_FSW >= the gate (ag1_ownerpack_gates' wait) and stages token 0 .. t - 1 in order, each = its q page +
+    its key page (fs_read.cpp FS_KP_OWNER). Checks: every staged page complete (no word of an earlier launch); no hang.
+    mutate: "minus1" (the gate one short: the lane can stage before the last producer's write), "plus1" (one more: it
+    never opens = a hang), "no_barrier" (an owner's +1 may precede its write landing), "no_tail" (the last core writes
+    its keys only: stale tail words). -> dict(violations, hang, gate, wait)"""
+    import random
+
+    rnd = random.Random(seed)
+    gt = ag1_ownerpack_gates(t, chunks, lanes)
+    cl = gt["key_writers"]
+    gate = gt["wait"] + {"minus1": -1, "plus1": 1}.get(mutate, 0)
+    written = {tt: [False] * WORDS for tt in range(t)}  # the key page words written in this launch
+    q_landed = [False] * t
+    actors = {}  # name -> list of steps (callables), run in order; a step may be "pending" until its write lands
+    for tt in range(t):
+        n = [0] * cl
+        tot = rnd.choice((0, rnd.randrange(1, CAND_MAX + 1), CAND_MAX))
+        for _ in range(tot):
+            n[rnd.randrange(cl)] += 1
+        offs = [sum(n[:c]) for c in range(cl)]
+        for c, lo, hi, _ in ag1_ownerpack_writes(n, offs, mutate="no_tail" if mutate == "no_tail" else None):
+            actors[("own", tt, c)] = [("write", tt, lo, hi), ("inc",)]
+        for c in range(cl):
+            actors.setdefault(("own", tt, c), [("inc",)])
+        actors[("coord", tt)] = [("inc",)]  # (its header lands in x_ag: the lane never stages it under the knob)
+    actors[("lat",)] = [("q",), ("inc",)]
+    actors[("lane",)] = [("gate",)] + [("stage", tt) for tt in range(t)]
+    inflight, sem, viol, steps = [], 0, [], 0
+    while steps < max_steps:
+        steps += 1
+        ready = [a for a, st in actors.items() if st and not (st[0][0] == "gate" and sem < gate)]
+        ready = [a for a in ready if not (actors[a][0][0] == "inc" and mutate != "no_barrier"
+                                          and any(f[0] == a for f in inflight))]  # fmt: skip
+        choices = [("act", a) for a in ready] + [("land", i) for i in range(len(inflight))]
+        if not choices:
+            break
+        kind, x = rnd.choice(choices)
+        if kind == "land":
+            _, tt, lo, hi = inflight.pop(x)
+            for w in range(lo, hi):
+                written[tt][w] = True
+            continue
+        step = actors[x].pop(0)
+        if step[0] == "write":
+            inflight.append((x,) + step[1:])
+        elif step[0] == "inc":
+            sem += 1
+        elif step[0] == "q":
+            q_landed[:] = [True] * t
+        elif step[0] == "stage":
+            tt = step[1]
+            if not q_landed[tt]:
+                viol.append(f"token {tt}: q page staged before the latent core's copy landed")
+            miss = [w for w in range(WORDS) if not written[tt][w]]
+            if miss:
+                viol.append(
+                    f"token {tt}: key page staged with {len(miss)} words of an earlier launch (first {miss[0]})"
+                )
+    hang = any(st for st in actors.values()) or bool(inflight)
+    return dict(violations=viol, hang=hang, gate=gate, wait=gt["wait"])
+
+
+AG1P_DM1_SEQ = (  # att_dsa_shard_dm1.cpp phase A, in this order (ag1_ownerpack_header_check)
+    "#if defined(MLA_DSA_SHARD_AG1_OWNERPACK)",
+    "const uint32_t kend = c + 1 == C ? mlashard::CAND_MAX : off + n;",
+    "if (kend > off) {",
+    "const uint32_t ksrc = stg + (kb & 63);",
+    "kw[i] = kp[2 * i];",
+    "xyag.get_noc_addr(mlashard::agk_key_page(t_rows, mlashard::ag_blk(rank), t), kb),",
+    "(kend - off) * 4);",
+    "noc_async_writes_flushed();",
+    "uint32_t byte = mlashard::REC_HDR + off * mlashard::REC_BYTES;",
+    "noc_async_write_barrier();  // the key write landed",
+    "noc_semaphore_inc(get_noc_addr(ag_x, ag_y, get_semaphore(ag_sem)), 1);",
+)
+AG1P_FSR_SEQ = (  # fs_read.cpp FS_KP_OWNER, in this order
+    "const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(5));",
+    "const uint32_t ky0 = get_arg_val<uint32_t>(6);",
+    "noc_semaphore_wait_min(wsem, wait_count);",
+    "#elif defined(FS_KP_OWNER)",
+    "for (uint32_t i = 0; i < FS_KP_QPAGES; i++) {",
+    "noc_async_read_page(ky0 + b * FS_KEYPACK, y, wp + FS_KP_QPAGES * TB);",
+    "noc_async_read_barrier();",
+    "#if defined(FS_KEYPACK) && !defined(FS_KP_OWNER)",
+    "cb_push_back(CB_STAGE, NB);",
+)
+
+
+def ix_nobaton_emulate(seed: int, rows: int = 4, group_rows: int = 0, lanes: int = 4, *, mutate: str | None = None,
+                       launches: int = 2, max_steps: int = 200000) -> dict:  # fmt: skip
+    """Back-to-back launches of one chip's verify index lanes (kernels/mla/ix_dm1.cpp MLA_DSA_ONE_SLOT, rev 85
+    MLA_DSA_ONE_SLOT_NOBATON) against the baton order (rev 62). Row t is lane t % lanes's; its user slot holds rows of
+    rising positions (group_rows rows per slot, 0 = one slot for every row), each slot idle with probability 1 / 4
+    (every row inactive, p < 0) and random inactive rows at a slot's end; pool q's ring rows are its slot's group q - q0 (q0 = the slot's
+    first active row's pool), row p % 4 of it; a random previous-launch ring per group, a distinct LayerNorm row per
+    row, and a random "this chip owns pool q" (the pooled-key writes and the owners' dependency).
+    Baton (reference): rows in order; each reads its group's ring, puts its row in, writes the 4 rows back and (owner)
+    writes the pool's key = its ring view. No baton, under a random interleaving (seed) of the lanes' steps: READ the
+    group's ring as it stands (other lanes' own-row writes may have landed), OVERLAY this launch's earlier rows of the
+    same pool, WRITE back only its own row, ISSUE the pooled-key write only as the pool's last row in the launch, LAND
+    it (the write barrier), then INC every other lane for a closing row (p % 4 == 3, an owned pool); WAIT for nb_need
+    (the other lanes' closing rows), take the count back, SIGNAL its owners: they read the whole 32-pool tiles and use
+    the closed pools only. A launch starts when every lane signalled the previous one (its CB_ROW needs every lane's
+    owners: ix_dm1's next-layer rows wait on all T tokens); the semaphore carries over. Returns {"violations", ...}: a
+    pool's last row whose view differs from the baton's, a final ring row or pooled key that differs, an owner reading
+    a closed pool before its key landed, a semaphore not back at 0 at a launch boundary. mutate (negative controls):
+    "no_overlay", "full_writeback", "every_row_writes_pool", "no_wait", "inc_before_land", "no_takeback"."""
+    import random
+
+    rng = random.Random(seed)
+    slot_of = (lambda t: t // group_rows) if group_rows else (lambda t: 0)
+    nslots = (rows + group_rows - 1) // group_rows if group_rows else 1
+    sem, viol, steps = [0] * lanes, [], 0
+    for launch in range(launches):
+        idle = {sl: nslots > 1 and rng.random() < 0.25 for sl in range(nslots)}
+        base = {sl: rng.randrange(0, 4000) for sl in range(nslots)}
+        pos = {}
+        for sl in range(nslots):
+            srows = [t for t in range(rows) if slot_of(t) == sl]
+            act = 0 if idle[sl] else len(srows) - (rng.randrange(0, len(srows)) if rng.random() < 0.3 else 0)
+            for k, t in enumerate(srows):
+                pos[t] = base[sl] + k if k < act else -1
+        live = [t for t in range(rows) if pos[t] >= 0]
+        q0 = {sl: min((pos[t] for t in live if slot_of(t) == sl), default=0) // 4 for sl in range(nslots)}
+        grp = {t: pos[t] // 4 - q0[slot_of(t)] for t in live}
+        owns = {}
+
+        def own(q):
+            return owns.setdefault(q, rng.random() < 0.5)
+
+        ring0 = {}
+        for t in live:
+            key = (slot_of(t), grp[t])
+            if key not in ring0:
+                ring0[key] = [("prev", launch, key, r, rng.randrange(1 << 30)) for r in range(4)]
+        krow = {t: ("k", launch, t, pos[t]) for t in live}
+        same_pool = lambda u, t: pos[u] >= 0 and slot_of(u) == slot_of(t) and pos[u] // 4 == pos[t] // 4  # noqa: E731
+        last = {t: not any(same_pool(u, t) for u in range(t + 1, rows)) for t in live}
+        ring_b = {k: list(v) for k, v in ring0.items()}
+        pool_b, view_b = {}, {}
+        for t in live:  # the baton order (the reference)
+            k = (slot_of(t), grp[t])
+            v = list(ring_b[k])
+            v[pos[t] % 4] = krow[t]
+            ring_b[k] = list(v)
+            view_b[t] = tuple(v)
+            if own(pos[t] // 4):
+                pool_b[(slot_of(t), pos[t] // 4)] = tuple(v)
+        ring_n = {k: list(v) for k, v in ring0.items()}
+        pool_n, view_n, local = {}, {}, {}
+        nb_need = [sum(1 for u in live if u % lanes != ln and pos[u] % 4 == 3 and own(pos[u] // 4))
+                   for ln in range(lanes)]  # fmt: skip
+        progs = []
+        for ln in range(lanes):
+            prog = []
+            for t in range(ln, rows, lanes):
+                if pos[t] >= 0:
+                    issue = own(pos[t] // 4) and (last[t] or mutate == "every_row_writes_pool")
+                    inc = own(pos[t] // 4) and pos[t] % 4 == 3
+                    prog += [("read", t), ("write", t)] + ([("issue", t)] if issue else [])
+                    tail = ([("land", t)] if issue else []) + ([("inc", t)] if inc else [])
+                    prog += tail[::-1] if mutate == "inc_before_land" else tail
+            prog += [("wait", None), ("signal", None)]
+            progs.append(prog)
+        pc, inflight = [0] * lanes, {}
+        while any(pc[ln] < len(progs[ln]) for ln in range(lanes)) and steps < max_steps:
+            ready = [ln for ln in range(lanes) if pc[ln] < len(progs[ln]) and (
+                progs[ln][pc[ln]][0] != "wait" or mutate == "no_wait" or sem[ln] >= nb_need[ln])]  # fmt: skip
+            if not ready:
+                return dict(violations=viol + [f"launch {launch}: hang"], steps=steps)
+            ln = rng.choice(ready)
+            op, t = progs[ln][pc[ln]]
+            pc[ln] += 1
+            steps += 1
+            if op == "read":
+                k = (slot_of(t), grp[t])
+                v = list(ring_n[k])
+                if mutate != "no_overlay":
+                    for u in range(t):
+                        if same_pool(u, t):
+                            v[pos[u] % 4] = krow[u]
+                v[pos[t] % 4] = krow[t]
+                local[t] = v
+                view_n[t] = tuple(v)
+            elif op == "write":
+                k = (slot_of(t), grp[t])
+                if mutate == "full_writeback":
+                    ring_n[k] = list(local[t])
+                else:
+                    ring_n[k][pos[t] % 4] = krow[t]
+            elif op == "issue":
+                inflight[t] = tuple(local[t])
+            elif op == "land":
+                pool_n[(slot_of(t), pos[t] // 4)] = inflight.pop(t)
+            elif op == "inc":
+                for l2 in range(lanes):
+                    if l2 != ln:
+                        sem[l2] += 1
+            elif op == "wait":
+                if mutate != "no_takeback":
+                    sem[ln] -= nb_need[ln]
+            elif op == "signal":  # this lane's owners read whole tiles; they use the closed pools of their rows only
+                for t2 in range(ln, rows, lanes):
+                    if pos[t2] < 0:
+                        continue
+                    for u in live:
+                        if slot_of(u) == slot_of(t2) and pos[u] % 4 == 3 and pos[u] <= pos[t2] and own(pos[u] // 4):
+                            kq = (slot_of(u), pos[u] // 4)
+                            if pool_n.get(kq) != pool_b[kq]:
+                                viol.append(f"launch {launch}: lane {ln}'s owners (row {t2}) read pool {kq} before "
+                                            f"it landed")  # fmt: skip
+        for t in live:
+            if last[t] and view_n.get(t) != view_b[t]:
+                viol.append(f"launch {launch}: row {t} (its pool's last row): ring view differs from the baton's")
+        viol += [f"launch {launch}: final ring {k} differs" for k in ring_b if ring_n[k] != ring_b[k]]
+        viol += [f"launch {launch}: final pooled key {k} differs" for k in pool_b if pool_n.get(k) != pool_b[k]]
+        if any(sem):
+            viol.append(f"launch {launch}: semaphores not back at 0 ({sem})")
+    return dict(violations=viol, steps=steps, rows=rows)
+
+
+def ag1_ownerpack_header_check() -> None:
+    """rev 84's protocol vs the kernels' / builder's text: att_dsa_shard_dm1.cpp's key write (the range of
+    ag1_ownerpack_writes, the page agk_key_page(T, ag_blk(rank), t) of this chip's y_ag, the flush before the record
+    staging reuses stg, the write barrier before the AG lane's +1 -- in that order); ix_dm0.cpp's record offsets = the
+    prefix sums of the cores' kept counts and the header = their total (LOCAL_ALL: dsa_shard.hpp local_all_offset);
+    fs_read.cpp FS_KP_OWNER's gate, reads and no pack; fs_send.cpp's pair = (q page, key page) of the y chunk, written
+    locally too; fabric_stream.py's key page base / reader args; dsa_shard.hpp's AGK prerequisite"""
+
+    def in_order(src: str, seq, what: str) -> None:
+        at = 0
+        for line_ in seq:
+            i = src.find(line_, at)
+            assert i >= 0, (what, line_)
+            at = i + len(line_)
+
+    with open(os.path.join(KDIR, "mla", "att_dsa_shard_dm1.cpp")) as f:
+        in_order(f.read(), AG1P_DM1_SEQ, "att_dsa_shard_dm1.cpp AG1 OWNERPACK")
+    with open(os.path.join(KDIR, "mla", "ix_dm0.cpp")) as f:
+        in_order(f.read(), ("qpair[2 * c + 1] = off;", "off += hist[c * (mladsa::HIST_SLOT_BYTES / 4) + 1] + q;",
+                            "off += above[c] + q;", "n_rec = off;", "hdr[0] = n_rec;"), "ix_dm0.cpp offsets")  # fmt: skip
+    with open(os.path.join(KDIR, "mla", "dsa_shard.hpp")) as f:
+        hp = f.read()
+    for line_ in ("off += local_all_pools(n_closed, k, C);",
+                  '#error "MLA_DSA_SHARD_AG1_OWNERPACK: on MLA_DSA_SHARD_AGK (the owners write y_ag\'s key pages)"',
+                  "{ return (blk * T + t) * AGK_PPC + AG_QPAGES; }"):  # fmt: skip
+        assert line_ in hp, ("dsa_shard.hpp AG1 OWNERPACK", line_)
+    with open(os.path.join(KDIR, "fabric_stream", "fs_read.cpp")) as f:
+        in_order(f.read(), AG1P_FSR_SEQ, "fs_read.cpp FS_KP_OWNER")
+    with open(os.path.join(KDIR, "fabric_stream", "fs_send.cpp")) as f:
+        in_order(f.read(), ("const uint32_t g0 = (row_base * FS_KP_XPER + chunk) * FS_KEYPACK + col;",
+                            "noc_async_write_page(g0 + 1, y, src + TB);", "send(dirs[d], src, d0, d1, last, shops);"),
+                 "fs_send.cpp FS_KEYPACK")  # fmt: skip
+    with open(os.path.join(os.path.dirname(KDIR), "fabric_stream.py")) as f:
+        py = f.read()
+    for line_ in ("return (row_base * xper + c_lo) * (qp + 1) + qp",
+                  "+ ([self.y.buffer_address(), self.kp_owner_page(row_base, h * per * xper)] if self.kp_owner else [])",
+                  'rdefs.append(("FS_KP_OWNER", "1"))',
+                  "ct_read = [xp, xnb, cb_stage] + acc(x) + (acc(self.y) if self.kp_owner else [])"):  # fmt: skip
+        assert line_ in py, ("fabric_stream.py kp_owner", line_)
 
 
 def shard_tl(t: int, lanes: int = 1, kph: int = 1) -> int:
@@ -1668,6 +2659,18 @@ def emulate_lane_merge(keys_global, C: int, chunks: int, lanes: int, k: int = 51
 PROBE_LANE_ROW = {"ag1": 236, "ag2": 237, "rs1": 238, "rs2": 239}  # fs_send.cpp rows (mk_mla.py SHARD_PROBE_LANE0)
 # the RS1 split's link-0 lane (rev 76 RS1S_NAME, probe builds only): row 240, past the four streams' (mk_mla.py PROBE_ROWS)
 PROBE_LANE_ROW[RS1S_NAME] = 240
+# rev 83: the AG2 split's link-1 lane (AG2S_NAME, probe builds with GLM53_DSA_SHARD_AG2_SPLIT=1 only): row 241, inside
+# the knob-on probe tensor (mk_mla.py probe_rows) -- the knob-off one keeps PROBE_ROWS = 241 rows
+PROBE_AG2S_ROW = 241
+
+
+def probe_lane_rows(name: str, lanes: int) -> tuple:
+    """the probe rows of stream `name`'s lanes (fabric_stream.py parts probe=(address, row per lane)): its
+    PROBE_LANE_ROW, + PROBE_AG2S_ROW for AG2's lane 1 under the split"""
+    assert lanes in (1, 2) and (lanes == 1 or name == "ag2"), (name, lanes)
+    return (PROBE_LANE_ROW[name],) + ((PROBE_AG2S_ROW,) if lanes == 2 else ())
+
+
 PROBE_ROOT_NC, PROBE_ROOT_BR, PROBE_IX0, PROBE_IX1, PROBE_LAT1 = 132, 0, 220, 221, 131  # the root = owner k = 0
 ATT_NC_MARKS = ("att_start", "local_select", "merge", "pass0", "rs1_landed", "pass1", "rs2_landed", "finalize", "end")
 ATT_BR_MARKS = ("att_start", "presweep", "pass0_pushed", "end")
@@ -1719,8 +2722,8 @@ def decode_probe(p, *, line: int, mhz: float = 1350.0, ar=None) -> dict:
     if line > 1 and len(ix1) >= 2:
         out["qasm"] = dict(ag_landed=us(ix1[-2]), assembled=us(ix1[-1]))
     lanes = {}
-    for name, r in PROBE_LANE_ROW.items():
-        m = _marks(rows[r]) if r < len(rows) else []  # (a probe tensor without row 240: no rs1a marks)
+    for name, r in list(PROBE_LANE_ROW.items()) + [(AG2S_NAME, PROBE_AG2S_ROW)]:
+        m = _marks(rows[r]) if r < len(rows) else []  # (a probe tensor without row 240 / 241: no rs1a / ag2a marks)
         if len(m) >= len(LANE_MARKS):
             lanes[name] = {k: us(v) for k, v in zip(LANE_MARKS, m[-len(LANE_MARKS) :])}
     out["lanes"] = lanes
@@ -1899,19 +2902,25 @@ def sel2_quota_chunks(qpair: list) -> list:
     return out
 
 
-def local_select_sel2(core_keys: list, k: int = 512) -> dict:
+def local_select_sel2(core_keys: list, k: int = 512, rexit: bool = False, mut: str | None = None) -> dict:
     """rev 73 SEL2 (ix_dm0.cpp + att_dsa_shard_dm1.cpp phase A, GLM53_DSA_SHARD_SEL2 on R8) step by step: per round the
     cores' r8_hist with the coarse counts packed (sel2_pack), the coordinator's packed sum (sel2_sum) and coarse pick,
     the pulled bucket's packed fine sum and the fine pick -- no above counts; the cores compact and count the keys their
     compaction drops upward (gt); the tie round reports (eq, gt) per core -> (quota, record offset) in core order with
     off += gt + quota; each owner reads its pair from its 16-B chunk (sel2_quota_chunks). -> local_select's dict with
-    gt in place of above"""
+    gt in place of above. rexit (MLA_DSA_SHARD_REXIT): after a round whose picked bucket holds exactly the k_rem keys
+    still needed (not the last round, prefix != 0) the coordinator flags its message and stops; the owners count their
+    bucket keys as above T = the bucket base - 1 and report none equal, k_rem = 0 (every quota 0); "exit_round" = the
+    round (None: no exit). T wraps as the kernels' uint32. mut (negative controls): "no_bucket" (the owners leave the
+    bucket out of gt), "off_by_one" (the exit also when the bucket holds one key more than needed), "no_guard" (the
+    exit also on a base-0 bucket: T wraps to 0xFFFFFFFF)"""
     total = sum(len(v) for v in core_keys)
     if total > 0xFFFF:
         raise ValueError(f"local_select_sel2: {total} keys on the lane > 65535 (sel2_sum's halves)")
     C = len(core_keys)
     prefix, mask, k_rem, msgs, sums, gt = 0, 0, k, 0, [], [0] * C
     src = [list(v) for v in core_keys]
+    exit_round = None
     for r in range(4):
         shift = 32 - 8 * (r + 1)
         fine, coarse = zip(*(r8_hist(v, mask, prefix, shift) for v in src)) if src else ((), ())
@@ -1926,6 +2935,9 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
         prefix |= ((d << 4) | e) << shift
         mask |= 0xFF << shift
         msgs += 1
+        need = hf[e] - 1 if mut == "off_by_one" else hf[e]
+        base_ok = prefix != 0 or mut == "no_guard"
+        rx = rexit and r + 1 < 4 and k_rem in ((need, hf[e]) if mut == "off_by_one" else (need,)) and base_ok
         for c, v in enumerate(src):  # the compaction (cand) + the upward drops
             keep = []
             for kk in v:
@@ -1934,6 +2946,14 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
                 elif (kk & mask) > prefix:
                     gt[c] += 1
             src[c] = keep
+        if rx:  # REXIT: the bucket taken whole
+            exit_round = r
+            prefix = (prefix - 1) & 0xFFFFFFFF  # (the kernels' uint32 T = base - 1)
+            for c, v in enumerate(src):
+                gt[c] += 0 if mut == "no_bucket" else len(v)
+                src[c] = []
+            k_rem = 0
+            break
     rem, off, qpair = k_rem, 0, []
     for c, v in enumerate(src):  # the tie round: (eq, gt) per core -> (quota, record offset)
         q = min(sum(1 for kk in v if kk == prefix), rem)
@@ -1953,11 +2973,12 @@ def local_select_sel2(core_keys: list, k: int = 512) -> dict:
                 take = True
             if take:
                 kc.append((kk, i))
-        assert len(kc) == gt[c] + seen[c][0] and len(records) == seen[c][1], c
+        if mut is None:
+            assert len(kc) == gt[c] + seen[c][0] and len(records) == seen[c][1], c
         kept[c] = kc
         records += [(kk, c) for kk, _ in kc]
     return dict(T=prefix, k_rem=k_rem, gt=gt, qpair=qpair, n_rec=off, kept=kept, records=records, hists=sums,
-                messages=msgs)  # fmt: skip
+                messages=msgs, exit_round=exit_round)  # fmt: skip
 
 
 # ------------------------------------------------------------------ the rev-59 global merge on helpers (emulation)
@@ -2642,6 +3663,357 @@ def audit_rs_blocks(geo, t: int, rsb: bool = False, rs1_early: bool = False, pla
                 want = geo.block(name, t, r, c, **pk)
                 if got != {k: want[k] for k in got}:
                     raise ValueError(f"chip {(r, c)} stream {name}: blocks {got} differ from the plan {want}")
+
+
+SPEC_CTL_BATCH_TOK = 1024  # spec_ctl.cpp SPEC_ACCEPT_BATCH: one user's token rows (64 B each; 2 K + 1 <= 16)
+SPEC_CTL_RING_PIECES = 2048  # ... and per ring tensor the 4-row pieces of a slot's 8 tiles (8 x 256 B)
+SPEC_RING_SAVE_ROW = 8  # spec_ctl.cpp RING_SAVE_ROW: RING's copy of the canonical rows across the MTP chain
+
+
+def accept_batch() -> bool:
+    """GLM53_ACCEPT_BATCH (default 0; on in tt/galaxy_defaults.py): kernels/spec/spec_ctl.cpp SPEC_ACCEPT_BATCH on
+    ACCEPT and RING (tt/spec_mtp.py SpecCtl) -- a user's token reads behind one barrier, its DSA ring move in one round
+    trip, RING's row moves in one. Not a GLM53_SPEC_* name: apply_spec takes any GLM53_SPEC_* variable as an explicit
+    speculation config"""
+    return _flag("GLM53_ACCEPT_BATCH")
+
+
+def kda_verify_flat() -> bool:
+    """GLM53_KDA_VERIFY_FLAT (default 0; on in tt/galaxy_defaults.py; on GLM53_KDA_VERIFY_PIPE):
+    kernels/kda_pre/reader.cpp KDA_VERIFY_FLAT in the speculative verify's kda_pre (KDA_VERIFY_GROUPS) -- every group's
+    pre-conv and slot-history reads behind one barrier, then the same windows, pushes and write-backs group by group"""
+    return _flag("GLM53_KDA_VERIFY_FLAT")
+
+
+def kda_verify_rsplit() -> bool:
+    """GLM53_KDA_VERIFY_RSPLIT (default 0; on in tt/galaxy_defaults.py; on GLM53_KDA_VERIFY_FLAT):
+    kernels/kda_pre/reader.cpp KDA_VERIFY_RSPLIT in the speculative verify's kda_pre (KDA_VERIFY_GROUPS = G) -- the G
+    groups over G row groups of the column cores, one group per core, the history write-backs after P6
+    (kernels/mk/owner_dm0.cpp); see kda_verify_rsplit_rows"""
+    return _flag("GLM53_KDA_VERIFY_RSPLIT")
+
+
+def kda_verify_rsplit_rows(G: int, n_cols: int, n_cores: int, *, rsplit: int = 1, pipe: bool = False,
+                           flat: bool = False, prefetch: bool = False) -> int:  # fmt: skip
+    """tt/kda_pre.py KdaPre's row groups for a verify-groups width under GLM53_KDA_VERIFY_RSPLIT: G (the verify's user
+    groups, one per row group: row group g = user group g's row pairs, so no group straddles two cores) when the knob is
+    on and G > 1, else 1 (knob off, a lone verify, a plain width). n_cols = the kda_pre column cores (heads x spread),
+    n_cores = the owner cores the program places it on. ValueError: the knob without the FLAT reader (it is a FLAT
+    variant), with GLM53_KDA_RSPLIT (the plain row split), with GLM53_KDA_PREFETCH, or more row-group cores than owners
+    """
+    on = kda_verify_rsplit()
+    if not on or G <= 1:
+        return 1
+    if not (pipe and flat):
+        raise ValueError("GLM53_KDA_VERIFY_RSPLIT=1 needs GLM53_KDA_VERIFY_PIPE=1 and GLM53_KDA_VERIFY_FLAT=1 (it splits "
+                         "the FLAT verify reader)")  # fmt: skip
+    if rsplit != 1:
+        raise ValueError(f"GLM53_KDA_VERIFY_RSPLIT=1 with GLM53_KDA_RSPLIT={rsplit}: one row split at a time")
+    if prefetch:
+        raise ValueError("GLM53_KDA_VERIFY_RSPLIT=1 with GLM53_KDA_PREFETCH=1: not supported (kda_pre reader.cpp)")
+    if G * n_cols > n_cores:
+        raise ValueError(f"GLM53_KDA_VERIFY_RSPLIT=1: {G} row groups x {n_cols} column cores > {n_cores} owner cores")
+    return G
+
+
+KDA_O_PHASE = 2  # the readers' o_proj phase index (MkLayer / MkSparseLayer / MkStepB) and its MK_FAB_MASK bit
+
+
+def kda_verify_rsplit_order_check(cons: dict, n_pre: int, n_rec: int, o_wait: tuple, o_signal: int, post_wait: tuple,
+                                  readers: int, sem_on: int, sem_a: int) -> None:  # fmt: skip
+    """GLM53_KDA_VERIFY_RSPLIT's hand-off chain on a megakernel build (MkLayer / MkSparseLayer / MkStepB, asserted at
+    build when the knob engages): an owner runs its deferred kda_pre history write-backs after P6's hand-off wait
+    (kernels/mk/owner_dm0.cpp), so that wait must imply every kda_pre core's slot reads on the chip landed. The chain:
+    every active kda_pre core kk < n_pre signals kda_rec cores after its last write (cons = KdaPre.consumers():
+    cons[kk] non-empty, each < n_rec, the kda_rec cores that raise SEM_ON); every o_proj reader waits for all n_rec
+    of them (its MMPhase wait o_wait = (sem_on, n_rec): heads x spread x user groups) before it signals sem_a
+    (o_signal); P6 waits for every reader (post_wait = (sem_a, readers): MK_POST_WAIT_SEM / _COUNT) -- on the TP builds
+    the lanes take that last link (kda_verify_rsplit_lanes_check). Host asserts only; AssertionError names the break"""
+    quiet = [kk for kk in range(n_pre) if not cons.get(kk)]
+    assert not quiet, ("KDA_VERIFY_RSPLIT: active kda_pre cores that signal no kda_rec core", quiet)
+    far = sorted({h for kk in range(n_pre) for h in cons[kk] if not 0 <= h < n_rec})
+    assert not far, ("KDA_VERIFY_RSPLIT: kda_pre consumers outside the kda_rec cores", far, n_rec)
+    assert tuple(o_wait) == (sem_on, n_rec) and o_signal == sem_a, ("KDA_VERIFY_RSPLIT: o_proj", o_wait, o_signal)
+    assert tuple(post_wait) == (sem_a, readers), ("KDA_VERIFY_RSPLIT: P6 waits", post_wait, readers)
+
+
+def kda_verify_rsplit_lanes_check(post_wait: tuple, lane_sem: int, lanes: int, lane_prod: int, readers: int,
+                                  fab_mask: int) -> None:  # fmt: skip
+    """kda_verify_rsplit_order_check's last link on the TP builds (the o_proj all-reduce; tt/tp8_layer.py
+    _hooked_rsplit_check in every owner rewrite: the per-layer launches of tt/tp8_layer.py / tt/tp8_sparse.py and the
+    stacks of tt/tp_stack.py): P6 waits for the all-reduce lanes (post_wait = the owner's (MK_POST_WAIT_SEM,
+    MK_POST_WAIT_COUNT) = (lane_sem, lanes): every lane signals lane_sem on every owner), and every lane waits for every
+    o_proj reader of its chip (the o_proj phase in the readers' fab_mask: they hand their partial rows to the lanes;
+    lane_prod = the lanes' producer count = readers). Host asserts only"""
+    assert fab_mask >> KDA_O_PHASE & 1, ("KDA_VERIFY_RSPLIT: o_proj is not on the all-reduce", fab_mask)
+    assert tuple(post_wait) == (lane_sem, lanes), ("KDA_VERIFY_RSPLIT: P6 waits", post_wait, lane_sem, lanes)
+    assert lane_prod == readers, ("KDA_VERIFY_RSPLIT: the lanes' producers", lane_prod, readers)
+
+
+def kda_verify_rsplit_pages(G: int, gp: int, R: int, rg: int) -> dict:
+    """reader.cpp KDA_VERIFY_RSPLIT's addressing on row group rg of R (G groups of gp row pairs; kda_pre_common.hpp
+    rsplit_range over the G gp pairs): pairs [p0, p1), groups g0 .. g0 + ng - 1, local page lp = gi gp + lu holds global
+    pair p0 + lp of local group gi, its slot pair lands on page gi gp + gp - 1 (selector word g0 + gi). -> dict(p0, p1,
+    g0, ng, pages [(lp, global pair, global group, landing page)])"""
+    pairs = G * gp
+    per = -(-pairs // R)
+    p0 = min(rg * per, pairs)
+    p1 = min(p0 + per, pairs)
+    units = p1 - p0
+    gp_k = pairs // G  # the kernel's gp = ((B + 1) / 2) / G
+    g0, ng = p0 // gp_k, units // gp_k
+    pages = [
+        (gi * gp_k + lu, p0 + gi * gp_k + lu, g0 + gi, gi * gp_k + gp_k - 1) for gi in range(ng) for lu in range(gp_k)
+    ]
+    return dict(p0=p0, p1=p1, g0=g0, ng=ng, pages=pages)
+
+
+def kda_verify_schedule(G: int, gp: int, selw: list, variant: str, active=None, R: int = 1, order=None) -> tuple:
+    """kernels/kda_pre/reader.cpp's verify readers as an event schedule over the DRAM history, row by row: G groups of gp
+    row pairs (rows 2 gp g .. of group g, one user's consecutive tokens), selw[g] = the absolute row whose 3 history rows
+    are group g's window rows i < 0. A slot read takes hist[sl][sel] at the time it is issued; the window of group-local
+    row j is H_sl[j] = src(j - 3 + sl) (i < 0: the slot's history row 3 + i, i >= 0: this launch's pre-conv row
+    2 gp g + i); a group's write-back sets hist[0..2][row] = (H1, H2, Q) of its active rows. variant: "groups" (the
+    knob-off GROUPS reader: per group slot read + build, every write-back after the last group), "pipe" (PIPE: group it's
+    slot read, then group it - 1's build + write-back, a write-back deferred to the end when a later group's slot lies in
+    its rows), "flat" (KDA_VERIFY_FLAT: every slot read, then per group build + write-back), "pipe_no_late" (PIPE
+    without the deferral: the negative control), "rsplit" (KDA_VERIFY_RSPLIT on R row groups, one core each, run in
+    `order` (default 0 .. R - 1): each core's reads into its local pages (kda_verify_rsplit_pages), its builds there,
+    every core's write-back of its local pages to their global rows after every core's reads -- the owner's P6), and
+    "rsplit_eager" (the same cores writing back right after their own builds, in `order`: the negative control without
+    the deferral). -> (windows {row: (H0, H1, H2)}, final hist)"""
+    assert variant in ("groups", "pipe", "flat", "pipe_no_late", "rsplit", "rsplit_eager"), variant
+    rows = 2 * G * gp
+    hist = [[("h", sl, r) for r in range(rows)] for sl in range(3)]
+    q = [("q", r) for r in range(rows)]
+    act = [True] * rows if active is None else list(active)
+    slot, win = {}, {}
+    if variant in ("rsplit", "rsplit_eager"):
+        # every core's pages: per local page lp the H0..H2 window rows and the qkv rows (2 per pair), its slot rows on the
+        # landing page -- the kernel's data flow (reads -> landing / qkv pages; builds from them; write-back from H1 /
+        # H2 / the qkv page of lp to the rows of global pair p0 + lp)
+        cores = [kda_verify_rsplit_pages(G, gp, R, rg) for rg in range(R)]
+        assert sorted(u for c in cores for _, u, _, _ in c["pages"]) == list(
+            range(G * gp)
+        ), "row groups cover the pairs"
+        pg = [{} for _ in range(R)]
+
+        def c_read(rg):
+            c, p = cores[rg], pg[rg]
+            for lp, u, g, land in c["pages"]:
+                p[("q", lp)] = (q[2 * u], q[2 * u + 1])
+                if lp == land:  # the landing page: the slot's 3 history rows (pair selw / 2, row selw & 1 below)
+                    p[("slot", lp)] = [hist[sl][selw[g]] for sl in range(3)]
+
+        def c_build(rg):
+            c, p = cores[rg], pg[rg]
+            for lp, u, g, land in c["pages"]:
+                lu = u - (u // gp) * gp
+                for j in (2 * lu, 2 * lu + 1):
+                    src = []
+                    for i in (j - 3, j - 2, j - 1):
+                        if i < 0:
+                            src.append(p[("slot", land)][3 + i])
+                        else:
+                            src.append(p[("q", lp - lu + i // 2)][i % 2])
+                    p[("w", lp, j % 2)] = tuple(src)
+                    win[2 * u + j % 2] = tuple(src)
+
+        def c_write_back(rg):  # reader.cpp kda_verify_write_back: a pair with an active row, both rows
+            c, p = cores[rg], pg[rg]
+            for lp, u, g, land in c["pages"]:
+                r0 = 2 * (c["p0"] + lp)  # global rows of local page lp (pair p0 + lp)
+                if not (act[r0] or act[r0 + 1]):
+                    continue
+                for jj in range(2):
+                    w = p[("w", lp, jj)]
+                    hist[0][r0 + jj], hist[1][r0 + jj], hist[2][r0 + jj] = w[1], w[2], p[("q", lp)][jj]
+
+        seq = list(range(R)) if order is None else list(order)
+        assert sorted(seq) == list(range(R)), order
+        if variant == "rsplit":
+            for rg in seq:
+                c_read(rg)
+                c_build(rg)
+            for rg in seq:
+                c_write_back(rg)
+        else:
+            for rg in seq:
+                c_read(rg)
+                c_build(rg)
+                c_write_back(rg)
+        return win, hist
+
+    def read(g):
+        slot[g] = [hist[sl][selw[g]] for sl in range(3)]
+
+    def build(g):
+        for j in range(2 * gp):
+            win[2 * gp * g + j] = tuple(slot[g][3 + i] if i < 0 else q[2 * gp * g + i] for i in (j - 3, j - 2, j - 1))
+
+    def write_back(g):
+        for j in range(2 * gp):
+            r = 2 * gp * g + j
+            if act[r]:
+                hist[0][r], hist[1][r], hist[2][r] = win[r][1], win[r][2], q[r]
+
+    if variant == "groups":
+        for g in range(G):
+            read(g)
+            build(g)
+        for g in range(G):
+            write_back(g)
+    elif variant == "flat":
+        for g in range(G):
+            read(g)
+        for g in range(G):
+            build(g)
+            write_back(g)
+    else:
+        late = 0
+        for gj in range(1, G):
+            gs = selw[gj] // 2 // gp
+            if gs < gj:
+                late |= 1 << gs
+        if variant == "pipe_no_late":
+            late = 0
+        for it in range(G + 1):
+            if it < G:
+                read(it)
+            if it > 0:
+                build(it - 1)
+                due = ((1 << (it - 1)) & ~late) | (late if it == G else 0)
+                for g in range(G):
+                    if (due >> g) & 1:
+                        write_back(g)
+    return win, hist
+
+
+def head_select_fast() -> bool:
+    """GLM53_HEAD_SELECT_FAST (default 0; on in tt/galaxy_defaults.py): kernels/head/topk_select.cpp TOPK_SEL_FAST on
+    every MkHead select core (the plain head, the verify head, the MTP heads) -- a staging page per row with one write
+    barrier for all rows, and TOPK_FAB's cross-chip merge as a heap with each candidate's id decoded on a key tie or a
+    take; the same rows"""
+    return _flag("GLM53_HEAD_SELECT_FAST")
+
+
+def topk_chip_merge(lists: list, k: int, heap: bool, stale_id: bool = False) -> list:
+    """topk_select.cpp TOPK_FAB's cross-chip merge of one row, line for line: lists[q] = chip q's candidates [(key, id)]
+    in descending order (a chip's slots past its list are invalid) -> the first k of the union by (larger key, then the
+    lower id). heap=False: the knob-off linear scan over the chips' heads. heap=True: TOPK_SEL_FAST -- an array heap of
+    the m live chips, sift(i), better_q comparing ids through id_of, which decodes a head's id on demand into hid (NO_ID
+    until then), load setting the next head's key and resetting hid. stale_id=True keeps the previous head's id in load
+    (a broken kernel, the test's negative control)"""
+    nq = len(lists)
+    head = [0] * nq
+    hkey = [0] * nq
+    hid = [None] * nq
+    out = []
+    if not heap:
+
+        def load_lin(q):
+            if head[q] >= k or head[q] >= len(lists[q]):
+                hkey[q], hid[q] = 0, None
+                return
+            hkey[q], hid[q] = lists[q][head[q]]
+
+        for q in range(nq):
+            load_lin(q)
+        for _ in range(k):
+            best = None
+            for q in range(nq):
+                if hid[q] is None:
+                    continue
+                if best is None or hkey[q] > hkey[best] or (hkey[q] == hkey[best] and hid[q] < hid[best]):
+                    best = q
+            if best is None:
+                break
+            out.append((hkey[best], hid[best]))
+            head[best] += 1
+            load_lin(best)
+        return out
+    NO_ID = -1
+
+    def load(q):
+        if head[q] >= k or head[q] >= len(lists[q]):
+            return False
+        hkey[q] = lists[q][head[q]][0]
+        if not stale_id:
+            hid[q] = NO_ID
+        return True
+
+    def id_of(q):
+        if hid[q] is None or hid[q] == NO_ID:
+            hid[q] = lists[q][head[q]][1]
+        return hid[q]
+
+    def better_q(a, b):
+        return hkey[a] > hkey[b] or (hkey[a] == hkey[b] and id_of(a) < id_of(b))
+
+    heap_ = [0] * nq
+    m = 0
+
+    def sift(i):
+        x = heap_[i]
+        while True:
+            c = 2 * i + 1
+            if c >= m:
+                break
+            if c + 1 < m and better_q(heap_[c + 1], heap_[c]):
+                c = c + 1
+            if not better_q(heap_[c], x):
+                break
+            heap_[i] = heap_[c]
+            i = c
+        heap_[i] = x
+
+    for q in range(nq):
+        head[q] = 0
+        if load(q):
+            heap_[m] = q
+            m += 1
+    for i in range(m // 2 - 1, -1, -1):
+        sift(i)
+    while len(out) < k and m > 0:
+        q = heap_[0]
+        out.append((hkey[q], id_of(q)))
+        head[q] += 1
+        if not load(q):
+            m -= 1
+            heap_[0] = heap_[m]
+        sift(0)
+    return out
+
+
+def spec_ctl_scratch(mode: str, groups: int, rings: int, batch: bool) -> tuple:
+    """SpecCtl's CB 0 scratch bytes (before its 64-B alignment slack) and the SPEC_ACCEPT_BATCH value (None: no define):
+    1 KB of single-user slots (2 KB with SPEC_GROUPS); with the batch, ACCEPT + 1 KB of token rows + 2 KB of ring pieces
+    per ring tensor (all R in one round trip: B = R), RING + the 2 KB of one tensor's pieces (it moves one tensor at a
+    time: B 1)"""
+    scr = 2048 if groups else 1024
+    if not (batch and mode in ("accept", "ring")):
+        return scr, None
+    if mode == "ring":
+        return scr + SPEC_CTL_RING_PIECES, 1
+    nb = max(1, int(rings))
+    assert nb <= 16, ("at most 16 ring tensors", nb)
+    return scr + SPEC_CTL_BATCH_TOK + SPEC_CTL_RING_PIECES * nb, nb
+
+
+def ring_row_pieces(src: int, dst: int) -> list:
+    """one ring tile's 4-row move rows src .. src + 3 -> rows dst .. dst + 3 (spec_ctl.cpp ring_rows / ACCEPT's move):
+    [(src byte, dst byte, bytes)] for faces 0 / 1 (kernels/mla/mla_common.hpp row_off; 4-row groups stay in one face
+    row band)"""
+    off = lambda r: (r >> 4) * 1024 + (r & 15) * 32  # noqa: E731
+    return [(off(src), off(dst), 128), (off(src) + 512, off(dst) + 512, 128)]
+
+
+def accept_ring_pieces(c: int, n: int) -> list:
+    """ACCEPT's ring move in one ring tile: rows 4 grp .. 4 grp + 3 -> rows 0..3, grp = (c + n + 1) / 4 - c / 4; [] = no
+    move. A batch reads every piece before its first write: the per-tile order's result iff no source overlaps a
+    destination"""
+    grp = 0 if c < 0 else (c + n + 1) // 4 - c // 4
+    return ring_row_pieces(4 * grp, 0) if grp > 0 else []
 
 
 def spec_ring_emulate(K: int, G: int, steps: int, *, seed: int = 0, variant: str = "ours", plain_p: float = 0.0,

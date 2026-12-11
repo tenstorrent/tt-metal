@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
+#include <fmt/format.h>
 #include <map>
 #include <mutex>
 #include <set>
@@ -21,7 +22,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -31,6 +32,7 @@
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -189,6 +191,73 @@ std::map<PortKey, CoreCoord> mrs_place_ports(
     return cores;
 }
 
+// A port's core on its own chip, and the address another chip uses for it.
+struct PlacedPort {
+    CoreCoord logical;
+    CoreCoord translated;
+};
+
+// The ports of every chip of the mesh, indexed by linear chip index. A rank can only read the layout of its own
+// chips, so each places the ports of its own chips and the ranks swap the results. Words per port: logical core (2),
+// translated core (2), for the 2 * num_links ports of a chip.
+std::vector<std::map<PortKey, PlacedPort>> mrs_place_mesh_ports(
+    distributed::MeshDevice* mesh,
+    detail::Strip strip,
+    uint32_t gx,
+    uint32_t gy,
+    uint32_t num_links,
+    uint32_t axis,
+    bool ring) {
+    const uint32_t G = mesh->shape()[axis];
+    const uint32_t num_ports = 2 * num_links;
+    const auto records = ttnn::operations::ccl::common::exchange_chip_records(
+        *mesh,
+        ttnn::operations::ccl::common::mesh_distributed_context(*mesh),
+        num_ports * 4,
+        [mesh, strip, gx, gy, num_links, axis, ring, G, num_ports](const MeshCoordinate& coord) {
+            const uint32_t pos = coord[axis];
+            auto coord_at = [&coord, axis](uint32_t at) {
+                MeshCoordinate peer = coord;
+                peer[axis] = at;
+                return peer;
+            };
+            std::array<std::optional<MeshCoordinate>, 2> peers;
+            if (ring || pos + 1 < G) {
+                peers[kFwd] = coord_at((pos + 1) % G);
+            }
+            if (ring || pos > 0) {
+                peers[kBwd] = coord_at((pos + G - 1) % G);
+            }
+            const auto logical = mrs_place_ports(mesh, coord, strip, gx, gy, num_links, peers);
+            auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
+            ttnn::operations::ccl::common::RecordWriter writer(num_ports * 4);
+            for (uint32_t i = 0; i < num_ports; ++i) {
+                const CoreCoord& core = logical.at({i % 2, i / 2});
+                writer.put_core(core);
+                writer.put_core(device->worker_core_from_logical_core(core));
+            }
+            return writer.finish();
+        },
+        fmt::format(
+            "matmul_reduce_scatter_prefill ports strip={} gx={} gy={} links={} axis={} ring={}",
+            static_cast<int>(strip),
+            gx,
+            gy,
+            num_links,
+            axis,
+            ring));
+    std::vector<std::map<PortKey, PlacedPort>> ports(records.size());
+    for (std::size_t chip = 0; chip < records.size(); ++chip) {
+        ttnn::operations::ccl::common::RecordReader reader(records[chip]);
+        for (uint32_t i = 0; i < num_ports; ++i) {
+            const CoreCoord logical = reader.get_core();
+            const CoreCoord translated = reader.get_core();
+            ports[chip][{i % 2, i / 2}] = PlacedPort{logical, translated};
+        }
+    }
+    return ports;
+}
+
 // plan_mcast_senders: families a, a2, b, b2; absent when the window is not split. Both regimes place the senders
 // diagonally; the resident regime ("diagonal_disjoint") shifts each W family's start to overlap the senders already
 // placed the least.
@@ -340,14 +409,16 @@ std::optional<MatmulReduceScatterPrefillParams>& mrs_last_plan_slot() {
 ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const MatmulReduceScatterPrefillParams& attrs,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output,
+    std::vector<Tensor>& outputs,
     const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "matmul_reduce_scatter_prefill: one program per mesh coordinate");
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input_tensor.device()).num_dataflow_buffers();
     TT_FATAL(
-        args::cb::ZERO < hal::get_num_dataflow_buffers(),
+        args::cb::ZERO < num_dataflow_buffers,
         "matmul_reduce_scatter_prefill: circular-buffer id {} exceeds the {} circular buffers of this architecture",
         args::cb::ZERO,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
     TT_FATAL(detail::kPortGroup + 1 <= 8, "port sender headers: PORT_GROUP data headers + 1 credit header (pool of 8)");
 
     const MeshCoordinate& coord = *mesh_dispatch_coordinate;
@@ -447,19 +518,15 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     auto link_of = [&](uint32_t k) { return k % L; };
     const CoreRangeSet mm_crs(CoreRange(mm_core(0, 0), mm_core(gd.grid_m - 1, gd.grid_n - 1)));
 
-    std::map<uint32_t, std::map<PortKey, CoreCoord>> ports_by_pos;
-    auto ports_at = [&](uint32_t pos) -> const std::map<PortKey, CoreCoord>& {
-        auto it = ports_by_pos.find(pos);
-        if (it == ports_by_pos.end()) {
-            it = ports_by_pos.emplace(pos, mrs_place_ports(mesh, coord_at(pos), gd.strip, gx, gy, L, peers_of(pos)))
-                     .first;
-        }
-        return it->second;
+    const auto mesh_ports = mrs_place_mesh_ports(mesh, gd.strip, gx, gy, L, axis, ring);
+    auto ports_at = [&mesh_ports, &coord_at, mesh](uint32_t pos) -> const std::map<PortKey, PlacedPort>& {
+        return mesh_ports.at(coord_at(pos).to_linear_index(mesh->shape()));
     };
-    const std::map<PortKey, CoreCoord> ports = ports_at(p);
-    auto port_vcore = [&](uint32_t pos, uint32_t d, uint32_t l) {
-        return mesh->worker_core_from_logical_core(ports_at(pos).at({d, l}));
-    };
+    std::map<PortKey, CoreCoord> ports;
+    for (const auto& [key, port] : ports_at(p)) {
+        ports[key] = port.logical;
+    }
+    auto port_vcore = [&ports_at](uint32_t pos, uint32_t d, uint32_t l) { return ports_at(pos).at({d, l}).translated; };
     std::vector<std::array<bool, 2>> link_halves(L, {false, false});
     for (uint32_t k = 0; k < n_cores; ++k) {
         link_halves[link_of(k)][half(k)] = true;
@@ -587,7 +654,13 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     writer_ct[args::writer_ct::CHUNK_N] = plan.chunk_n;
     writer_ct[args::writer_ct::BLOCK_M] = block_m;
     writer_ct[args::writer_ct::BLOCK_N] = block_n;
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
+    // a split output: the first output's width, then the second output's accessor (one output: the full width, and the
+    // output's accessor again: the kernel declares both accessors but reads the second only when split)
+    const Tensor& out_lo = outputs.front();
+    const Tensor& out_hi = outputs.back();
+    writer_ct[args::writer_ct::SPLIT_N_TILES] = out_lo.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    TensorAccessorArgs(*out_lo.buffer()).append_to(writer_ct);
+    TensorAccessorArgs(*out_hi.buffer()).append_to(writer_ct);
 
     std::vector<uint32_t> port_ct(args::port_ct::COUNT);
     port_ct[args::port_ct::CB_PORT_CHUNKS] = args::cb::PORT_CHUNKS;
@@ -762,7 +835,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     compute.emplace_common_runtime_args(mrs_rt_list(compute_common));
 
     std::vector<SlotValue> writer_common(args::writer_common::COUNT, 0u);
-    writer_common[args::writer_common::OUT_ADDR] = output.buffer();
+    writer_common[args::writer_common::OUT_ADDR] = out_lo.buffer();
+    writer_common[args::writer_common::OUT_HI_ADDR] = out_hi.buffer();
     writer_common[args::writer_common::MAILBOX_ADDR] = res.mailbox.buffer();
     mrs_append(writer_common, wave_words);
     mrs_append(writer_common, kind_words[0]);
@@ -947,7 +1021,7 @@ MatmulReduceScatterPrefillMeshWorkloadFactory::create_mesh_workload(
     const MatmulReduceScatterPrefillParams& attrs,
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output) {
+    std::vector<Tensor>& outputs) {
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     auto& mesh_device = *tensor_args.input_tensor.device();
@@ -983,7 +1057,7 @@ MatmulReduceScatterPrefillMeshWorkloadFactory::create_mesh_workload(
         descriptors.reserve(range.shape().mesh_size());
         for (const auto& coord : range) {
             descriptors.push_back(
-                MatmulReduceScatterPrefillProgramFactory::create_descriptor(attrs, tensor_args, output, coord));
+                MatmulReduceScatterPrefillProgramFactory::create_descriptor(attrs, tensor_args, outputs, coord));
         }
         auto merged = descriptors.size() > 1 && tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(
                                                     *tensor_args.input_tensor.device(), range)
@@ -1006,20 +1080,22 @@ void MatmulReduceScatterPrefillMeshWorkloadFactory::override_runtime_arguments(
     cached_mesh_workload_t& cached,
     const MatmulReduceScatterPrefillParams& /*attrs*/,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output) {
+    std::vector<Tensor>& outputs) {
     // The key (attributes, plan inputs included, and the tensor specs) pins every compile-time arg and every per-core
     // slot, so a hit computes the call's values once and writes only what can move between calls into each program:
-    // - A, W and the output: every call;
+    // - A, W and the outputs: every call;
     // - the global semaphores and the mailbox: never. They are created once per mesh (ensure_mesh_resources) and live
     //   as long as the mesh and its program cache, so create_descriptor's values stay right.
     //   port_sender_rt::ARRIVAL_ADDR (per core) is the same kind of address.
     const auto a_addr = static_cast<uint32_t>(tensor_args.input_tensor.mesh_buffer().address());
     const auto w_addr = static_cast<uint32_t>(tensor_args.weight.mesh_buffer().address());
-    const auto out_addr = static_cast<uint32_t>(output.mesh_buffer().address());
+    const auto out_addr = static_cast<uint32_t>(outputs.front().mesh_buffer().address());
+    const auto out_hi_addr = static_cast<uint32_t>(outputs.back().mesh_buffer().address());
     for (const auto& [range, sv] : cached.shared_variables) {  // a walk, no lookup per program
         sv.reader.get()[args::reader_common::A_ADDR] = a_addr;
         sv.reader.get()[args::reader_common::W_ADDR] = w_addr;
         sv.writer.get()[args::writer_common::OUT_ADDR] = out_addr;
+        sv.writer.get()[args::writer_common::OUT_HI_ADDR] = out_hi_addr;
     }
 }
 

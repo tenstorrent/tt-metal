@@ -164,6 +164,7 @@ inline void _calculate_tangent_rows_(RB rb, C... c) {
         // j = round(v / (PI/2))
         // j = v * (2/PI) + 1.5*2**23 shifts the mantissa bits to give round-to-nearest.
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = rb;
         sfpi::vFloat j =
             __builtin_rvtt_sfpmad(v.get(), inv_pio2.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
@@ -199,7 +200,7 @@ inline void calculate_tangent() {
     // Loop-invariant constants loaded once per call instead of per row (see TanPoly): the row leaves
     // three LRegs free on an fp32 dest (three fp32 coefficients, an SFPLOADI pair each) and four on a
     // 16-bit dest (all three coefficients and the rounding bias). One more hoisted value fails to compile
-    // ("too few lregs"); sfpi never spills.
+    // ("there are too few lregs to hold live values").
     const auto rounding_bias = sfpi::sFloat16b(0x1.8p23f);
     if constexpr (is_fp32_dest_acc_en) {
         const sfpi::vFloat c6 = TanPoly::FP32_C6;
@@ -244,6 +245,7 @@ inline void calculate_sine() {
         sfpi::vFloat v = sfpi::dst_reg[0];
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
+        // See tenstorrent/tt-metal#67160.
         sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
@@ -1050,6 +1052,7 @@ inline void calculate_asinh() {
         // hoisting them into vFloats pushes the SFPU register allocator past its
         // reload budget and the kernel fails to compile (internal compiler error:
         // maximum number of generated reload insns), so the recompute is deliberate.
+        // See tenstorrent/tt-metal#67161.
         // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
         // safe value, run the shared log1p, then overwrite the |x| < 0.75 lanes with
         // the direct polynomial. Sign is restored from inp.

@@ -5,6 +5,7 @@ set(TT_METAL_PUBLIC_API
     api/internal/disaggregation/layer_completion_queue.hpp
     api/internal/disaggregation/layer_completion_router.hpp
     api/internal/reload_table.hpp
+    api/internal/drisc_service/client.hpp
     api/tt-metalium/mesh/allocator.hpp
     api/tt-metalium/workload/specification/compute_modes.hpp
     api/tt-metalium/data_formats/bfloat16.hpp
@@ -20,6 +21,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
+    api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
     api/tt-metalium/mesh/legacy/device.hpp
@@ -33,6 +35,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/allocation_context.hpp
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
+    api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
@@ -43,27 +46,12 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/device.hpp
     api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
     api/tt-metalium/experimental/dispatch_context.hpp
-    api/tt-metalium/experimental/fabric/control_plane.hpp
-    api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
-    api/tt-metalium/experimental/fabric/fabric_switch_manager.hpp
-    api/tt-metalium/experimental/fabric/fabric_telemetry.hpp
-    api/tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
-    api/tt-metalium/experimental/fabric/link_health.hpp
     api/tt-metalium/experimental/fabric/mesh_graph.hpp
     api/tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp
-    api/tt-metalium/experimental/fabric/physical_descriptor_builder.hpp
-    api/tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp
-    api/tt-metalium/experimental/fabric/physical_node_id.hpp
-    api/tt-metalium/experimental/fabric/physical_system_descriptor.hpp
     api/tt-metalium/experimental/fabric/pipeline_builder.hpp
-    api/tt-metalium/experimental/fabric/routing_table_generator.hpp
-    api/tt-metalium/experimental/fabric/topology_mapper.hpp
-    api/tt-metalium/experimental/fabric/topology_mapper_utils.hpp
-    api/tt-metalium/experimental/fabric/topology_solver.hpp
-    api/tt-metalium/experimental/fabric/topology_solver.tpp
     api/tt-metalium/experimental/cb_descriptor_options.hpp
     api/tt-metalium/experimental/forge_backdoor/global_semaphore.hpp
     api/tt-metalium/experimental/global_circular_buffer.hpp
@@ -79,7 +67,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/lightmetal/lightmetal_replay.hpp
     api/tt-metalium/experimental/mesh_program_descriptor.hpp
     api/tt-metalium/experimental/blaze/named_kernel_args.hpp
-    api/tt-metalium/experimental/command_list.hpp
     api/tt-metalium/experimental/metal2_host_api/advanced_options.hpp
     api/tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp
     api/tt-metalium/workload/utils/arg_value.hpp
@@ -116,6 +103,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp
     api/tt-metalium/experimental/realtime_profiler.hpp
     api/tt-metalium/experimental/pinned_memory.hpp
+    api/tt-metalium/experimental/shard_data_transfer.hpp
     api/tt-metalium/experimental/prefetcher_pipe.hpp
     api/tt-metalium/experimental/sender_core_type.hpp
     api/tt-metalium/experimental/op_profiler_support.hpp
@@ -327,7 +315,6 @@ set(TT_METAL_SOURCES
 
 set(JITAPI_FILES
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
-    api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     core_descriptors/blackhole_140_arch.yaml
     core_descriptors/blackhole_140_arch_eth_dispatch.yaml
     core_descriptors/blackhole_140_arch_fabric_mux.yaml

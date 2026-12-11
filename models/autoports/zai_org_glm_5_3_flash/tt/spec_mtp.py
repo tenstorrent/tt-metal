@@ -52,6 +52,7 @@ TILE = 32
 HIDDEN = 4096
 KDIR = os.path.join("models", "autoports", "zai_org_glm_5_3_flash", "tt", "kernels")
 _LAZY_CAPTURE_LOGGED: list = []  # SpecMTP._replay's lazy-capture warning, once per process
+_ACCEPT_BATCH_LOGGED: list = []  # GLM53_ACCEPT_BATCH: its "active" line once per process
 SPEC_REV = 6  # 6: SPEC_MODE 4 RING (GLM53_SPEC_MTP_SPARSE: the MTP layer's own DSA ring around the catch-up / chain); 5: SPEC_PARTIAL (an inactive group: rows -1, record c -1); 4: SPEC_GROUPS ACCEPT addresses user u's ring at slot u (K + 1) of each layer's tensor (R bases, not R x G); 3: ACCEPT moves the DSA rings (mk_mla rev 56); a define on every Stage 17 kernel (a long-lived process caches FILE_PATH binaries by path + args + defines)
 SEM_HEAD, SEM_HN = 0, 4  # kernels/head/head_common.hpp roles (owners: partial-sum all-gather; readers: hcat landed)
 
@@ -448,6 +449,16 @@ class SpecCtl:
         self.partial = bool(partial) and self.groups > 0
         assert self.groups == 0 or 1 <= self.groups * (K + 1) <= 32, (self.groups, K)
         self.core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+        # GLM53_ACCEPT_BATCH (default 0; on in tt/galaxy_defaults.py; shard_plan.accept_batch, spec_ctl.cpp
+        # SPEC_ACCEPT_BATCH): ACCEPT / RING issue a user's reads behind one barrier and move the DSA ring rows of all
+        # its layers in one round trip -- the same bytes, fewer waits
+        from models.autoports.zai_org_glm_5_3_flash.tt.shard_plan import accept_batch
+
+        self.batch = accept_batch()
+        if self.batch and not _ACCEPT_BATCH_LOGGED:
+            _ACCEPT_BATCH_LOGGED.append(True)
+            print("GLM53_ACCEPT_BATCH active (spec_ctl.cpp SPEC_ACCEPT_BATCH: ACCEPT's token reads behind one barrier, "
+                  "the DSA ring move one round trip per user, RING's row moves one round trip)", flush=True)  # fmt: skip
 
     NARGS = 27  # 10 + the DSA ring count + 16 ring bases (ACCEPT; kernels/spec/spec_ctl.cpp; SPEC_GROUPS alike)
 
@@ -471,7 +482,12 @@ class SpecCtl:
             defs.append(("SPEC_GROUPS", str(self.groups)))
         if self.partial:
             defs.append(("SPEC_PARTIAL", "1"))
-        scr = 2048 if self.groups else 1024  # (SPEC_GROUPS: the assembled pages past the single-user slots)
+        from models.autoports.zai_org_glm_5_3_flash.tt.shard_plan import spec_ctl_scratch
+
+        # (SPEC_GROUPS: the assembled pages past the single-user slots; GLM53_ACCEPT_BATCH: token rows + ring pieces)
+        scr, nb = spec_ctl_scratch(mode, self.groups, per, self.batch)
+        if nb is not None:
+            defs.append(("SPEC_ACCEPT_BATCH", str(nb)))
         kd = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "spec", "spec_ctl.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=self.core,
@@ -484,14 +500,18 @@ class SpecCtl:
         ttnn.generic_op(io, checked(ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[cb])))
 
 
-def head_clone(base, t: int, *, norm_w=None, view=None, sample: bool = False):
+def head_clone(base, t: int, *, norm_w=None, view=None, sample: bool = False, mask: bool = False):
     """an MkHead on the base head's weights / readers / select core / fabric phase (as MkHead.width_view): rows 0..t-1,
     top-1 (greedy, lowest-id tie break), no sampling, NO position advance (call with pos=None), its OWN token / sampled /
     landing pages (DRAM), h / outs = row views of the base's buffers (no new L1); norm_w: another final-norm weight
     (the MTP head: shared_head.norm). sample (GLM53_SPEC_SAMPLED, the verify head): the base head's device sampler
     (kernels/head/topk_select.cpp TOPK_SAMPLE over its top-K candidates) with the clone's OWN params / RNG pages (DRAM,
-    every row greedy until SpecMTP.set_sampling writes them); pos=None: every row draws once per call"""
-    from models.autoports.zai_org_glm_5_3_flash.tt.mk_head import MkHead
+    every row greedy until SpecMTP.set_sampling writes them); pos=None: every row draws once per call. mask
+    (GLM53_SPEC_DEVICE_MASK, the sampled verify head on a masked decode head): the clone's OWN zeroed vocab-mask pages in
+    the decode head's layout (mk_head.mask_buffers, DRAM; allocated here, in SpecMTP.prepare, before any capture), so its
+    program compiles kernels/mk/topk.hpp MK_TOPK_MASK (every row unconstrained until SpecMTP.set_token_mask); without
+    it the clone carries no mask (the MTP heads)"""
+    from models.autoports.zai_org_glm_5_3_flash.tt.mk_head import MkHead, mask_buffers
 
     assert base.h is not None, "the base head runs (eagerly) before its clones"
     o = MkHead.__new__(MkHead)
@@ -511,6 +531,10 @@ def head_clone(base, t: int, *, norm_w=None, view=None, sample: bool = False):
     o.topk_out = dram_rows(mesh, torch.zeros(32, 64))
     o.sampled = dram_rows(mesh, torch.zeros(32, 64))
     o.topk_land = None  # allocated by the first (eager) call
+    o.mask_flags = o.mask_pages = None  # the decode head's vocab mask (GLM53_DEVICE_GRAMMAR) is not the clone's
+    if mask:
+        assert sample and getattr(base, "mask_flags", None) is not None, "the masked verify: sampled, on a masked head"
+        o.mask_flags, o.mask_pages = mask_buffers(mesh, int(base.tp), int(base.w))
     if norm_w is not None:
         o.norm_w = norm_w
     return o
@@ -563,8 +587,13 @@ class SpecMTP:
         # sampler params (head_clone(sample=True), set_sampling); the MTP drafts stay greedy -- exact rejection sampling.
         # GLM53_SPEC_PARTIAL (generator.spec_partial): any non-empty subset of the G groups (set_active before enter).
         # Both from generator.spec_step_caps = StackBackend.spec_build_caps (what the served adapter's init declares)
-        caps = spec_step_caps(K, drafter, getattr(be.head, "sample", False), int(be.head.topk))
+        caps = spec_step_caps(K, drafter, getattr(be.head, "sample", False), int(be.head.topk),
+                              head_mask=getattr(be.head, "mask_flags", None) is not None)  # fmt: skip
         self.samples, self.partial = bool(caps["samples"]), bool(caps["partial"])
+        # GLM53_SPEC_DEVICE_MASK (generator.spec_device_mask): the verify head's own vocab mask (head_clone(mask=True)),
+        # written per step by set_token_mask / cleared by clear_token_mask; the MTP heads carry none
+        self.token_masks = bool(caps.get("token_masks", False))
+        self._token_mask_set = False
         self.active = tuple(range(max(1, G)))  # the groups the running speculation serves (indices into slots)
         self.slots = tuple(u * (K + 1) for u in range(max(1, G)))  # the speculating users' generator slots
         self.drafter = drafter
@@ -922,7 +951,8 @@ class SpecMTP:
         em.__dict__.update(be.embed.__dict__)
         em.t = self.wv
         self.embed_v = em
-        self.heads = dict(verify=head_clone(be.head, self.wv, view=_rows_view, sample=self.samples))
+        self.heads = dict(verify=head_clone(be.head, self.wv, view=_rows_view, sample=self.samples,
+                                            mask=self.token_masks))  # fmt: skip
         if self.drafter != "mtp":
             return
         self.heads.update(
@@ -1546,6 +1576,34 @@ class SpecMTP:
         be._write_page(h.samp_par, par)
         be._write_page(h.samp_rng, rng)
         self.counters["sampler_writes"] = self.counters.get("sampler_writes", 0) + 1
+
+    def set_token_mask(self, rows: dict) -> None:
+        """GLM53_SPEC_DEVICE_MASK (head_clone(mask=True), kernels/mk/topk.hpp MK_TOPK_MASK): the next step's verify
+        draws row r only from the tokens rows[r] allows (vLLM's packed bitmask words; rows = verify rows u (K + 1) + j,
+        generator.spec_verify_mask_rows; words past the given ones -- the vocabulary's TP padding -- disallowed); every
+        other row unconstrained. The mask pages and the flags page are written on the command queue ahead of the
+        replay; clear_token_mask() behind it. The MTP heads (the drafts) carry no mask."""
+        h = (self.heads or {}).get("verify")
+        if h is None or getattr(h, "mask_flags", None) is None:
+            raise RuntimeError(
+                "set_token_mask: the verify head was built without the vocab mask (GLM53_SPEC_DEVICE_MASK)"
+            )
+        bad = sorted(int(r) for r in rows if not 0 <= int(r) < self.wv)
+        if bad:
+            raise ValueError(f"verify mask rows {bad} outside the verify's {self.wv} rows")
+        from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+        words, flags = mask_pages_host(rows, h.tp, h.w)
+        self.be._write_u32(h.mask_pages, words, shard=True)
+        self.be._write_u32(h.mask_flags, flags, shard=False)
+        self._token_mask_set = True
+        self.counters["token_mask_steps"] = self.counters.get("token_mask_steps", 0) + 1
+
+    def clear_token_mask(self) -> None:
+        """every verify row unconstrained again (the flags page only; ordered after the masked step's replay)"""
+        if self._token_mask_set:
+            self.be._write_u32(self.heads["verify"].mask_flags, torch.zeros(1, 32, dtype=torch.int64), shard=False)
+            self._token_mask_set = False
 
     def enter(self, page_row):
         """start speculating for the user in slot 0 after a plain step / prefill (its committed state in row 0, the next

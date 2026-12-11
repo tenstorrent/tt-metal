@@ -29,6 +29,7 @@
 #include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include "tt-metalium/execution/mesh_command_queue.hpp"
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
@@ -322,10 +323,9 @@ std::string to_string_impl(const ttnn::Tensor& tensor) {
     }
 
     const auto& mesh_device = storage.get_mesh_tensor().device();
-    // TODO: Uncomment after the distributed tensors migration to tt-metal is complete.
-    // if (mesh_device->num_devices() == 1) {
-    //     return to_string<T>(ttnn::distributed::get_device_tensors(cpu_tensor).at(0));
-    // }
+    if (mesh_device.num_devices() == 1) {
+        return to_string_impl<T>(cpu_tensor);
+    }
 
     const ttnn::Tensor row_major_tensor = get_row_major_tensor(cpu_tensor);
     const auto strides = row_major_tensor.tensor_spec().compute_strides();
@@ -421,8 +421,8 @@ tt::tt_metal::HostTensor view(
             ttsl::SmallVector<uint32_t> new_shard_shape =
                 old_rank == 0 ? ttsl::SmallVector<uint32_t>{1, 1}
                               : ttsl::SmallVector<uint32_t>{1, old_nd_spec.shard_shape[-1]};
-            output_memory_config = MemoryConfig(
-                input_memory_config.buffer_type(), old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
+            output_memory_config = input_memory_config.with_nd_shard_spec(
+                old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
         }
     } else {
         bool is_row_major = tensor.layout() == tt::tt_metal::Layout::ROW_MAJOR;
@@ -446,8 +446,7 @@ tt::tt_metal::HostTensor view(
                 new_padded_shape);
             shard_spec.shape[1] = new_padded_shape[-1];
             shard_spec.shape[0] = shard_volume / shard_spec.shape[1];
-            output_memory_config =
-                MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
+            output_memory_config = input_memory_config.with_shard_spec(shard_spec);
         }
     }
 
