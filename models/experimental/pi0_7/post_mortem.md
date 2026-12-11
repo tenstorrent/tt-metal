@@ -1964,3 +1964,20 @@ chip's queue run one after another (C -> B and D -> B together = their sum).
 
 Per layer on a 2-frame chip (one chip, traced): QKV 128 µs, heads 30 + 12, SDPA ~230, O 37, 2 layer norms 34 each,
 fc1 + GELU 189, fc2 104; the matmuls run at 170-210 TFLOPS (head dim padded 72 -> 96, fc1 4304 -> 4608).
+
+### 2026-12-11: MEM 2-frame chunks on the whole 12 x 10 grid (full policy 76.3 -> 74.9 ms, throughput 53.4)
+
+The SigLIP block-sharded path pins its grid to 12 x 8 (96 cores): a frame is 32 tile rows, 8 core rows divide it.
+At 2 frames (64 tile rows) 10 core rows with 7 tile rows each (the last row gets 1) also work: ttnn takes uneven
+block shards when the ShardSpec is built by hand (`create_sharded_memory_config` refuses them), and the matmuls,
+the sharded layer norm and the adds run on them unchanged. One chip, traced, outputs identical to 12 x 8: QKV
+108 -> 97 us, fc1 + GELU 192 -> 172, fc2 112 -> 100, O 40 -> 36, layer norm 37 -> 29. `TtMemVision` now builds the
+2-frame block itself on that grid (`PI07_MEM_GRID10`, default on); 1-frame chunks keep the tower's path (32 rows
+over 10 core rows would still be 4 per core). One camera, 6 frames, one chip: 70.0 -> 65.4 ms.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| exchange order + drop-layer plan | 76.3 ms | 51.8 | 24.6 | 55.0 | 0.99912 (0.99924) | 0.99949 |
+| **+ 12 x 10 grid for 2-frame chunks** | **74.9** | **50.3** | 24.5 | **53.4** | 0.99913 (0.99928) | 0.99953 |
+
+`test_tt_mem_vision.py`: end to end 0.94182 vs the MEM reference (was 0.94057), per-layer PCC unchanged.

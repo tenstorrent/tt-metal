@@ -30,6 +30,10 @@ CONST_DIM, MARKER_DIM = 95, 82
 # pipeline the encoder went 46.4 -> 44.3 ms. Frames not listed keep the tower's / previous chunks.
 _PLAIN_CHUNKS = {2: (128, 256)}
 _TEMPORAL_CHUNKS = {2: (128, 352), 1: (64, 352)}
+# PI07_MEM_GRID10=1: 2-frame chunks (64 tile rows) on the whole 12 x 10 grid, 7 tile rows per core (the last core row
+# gets 1; uneven block shards), instead of the tower's 12 x 8 (8 rows). One chip, traced: QKV 108 -> 97 us, fc1 + GELU
+# 192 -> 172, fc2 112 -> 100, O 40 -> 36, layer norm 37 -> 29; outputs identical.
+GRID10 = os.environ.get("PI07_MEM_GRID10", "1") == "1"
 
 
 def _chunks_env(name, default):
@@ -94,6 +98,7 @@ class TtMemVision:
         if layout is None:
             layout = MemLayout.pairs(K, pairs, batch) if pairs else MemLayout(K, [0])
         self.tower, self.cfg, self.K, self.device, self.lay = tower, cfg, num_frames, device, layout
+        self._mc_own = {}  # _mcs for chunk sizes off the tower's grid
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -180,19 +185,153 @@ class TtMemVision:
         b, p, w = h.shape
         return ttnn.reshape(h, (1, 1, int(b) * int(p), int(w)))
 
+    def _grid(self, b):
+        return (12, 10) if b == 2 and GRID10 else sg._SIGLIP_BS_GRID
+
     def _mcs(self, b):
-        return self.tower._get_bs_memcfgs(b, self.P)
+        """(hidden, qkv, attn, intermediate) block-sharded memory configs for b frames"""
+        gx, gy = self._grid(b)
+        if (gx, gy) == sg._SIGLIP_BS_GRID:
+            return self.tower._get_bs_memcfgs(b, self.P)
+        if b not in self._mc_own:
+            grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
+            h = -(-b * self.P // (32 * gy)) * 32  # the last core row holds the remainder
+            mk = lambda n: ttnn.MemoryConfig(  # noqa: E731
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(grid, [h, n // gx], ttnn.ShardOrientation.ROW_MAJOR),
+            )
+            self._mc_own[b] = (mk(self.W), mk(144 * 32), mk(48 * 32), mk(sg._SIGLIP_INTERMEDIATE_PADDED))
+        return self._mc_own[b]
+
+    def _pc(self, b, kt, nt, act=None):
+        """block-sharded matmul config, b frames x kt -> nt tiles, on _grid(b)"""
+        gx, gy = self._grid(b)
+        mt = b * self.P // 32
+        if (gx, gy) == sg._SIGLIP_BS_GRID:
+            return sg._build_bs_matmul_pcfg(mt, kt, nt, gx, gy, activation=act, dst_budget=4)
+        pm, pn, pk = -(-mt // gy), nt // gx, kt // gx
+        ibw = min(pk, 4)
+        while pk % ibw:
+            ibw -= 1
+        sw = min(pn, 4)
+        while pn % sw:
+            sw -= 1
+        sh = max(1, 4 // sw)
+        while pm % sh:
+            sh -= 1
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(gx, gy),
+            in0_block_w=ibw,
+            out_subblock_h=sh,
+            out_subblock_w=sw,
+            per_core_M=pm,
+            per_core_N=pn,
+            transpose_mcast=False,
+            fused_activation=act,
+        )
+
+    def _ln(self, blk, z, w, bias, b):
+        gx, gy = self._grid(b)
+        if (gx, gy) == sg._SIGLIP_BS_GRID:
+            return blk._sharded_layer_norm_bs(z, w, bias, self._mcs(b)[0])
+        bw = self.W // 32 // gx
+        pc = ttnn.LayerNormShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(gx, gy),
+            subblock_w=bw,
+            block_h=-(-b * self.P // 32 // gy),
+            block_w=bw,
+            inplace=False,
+        )
+        return ttnn.layer_norm(
+            z,
+            weight=w,
+            bias=bias,
+            epsilon=blk.config.layer_norm_eps,
+            program_config=pc,
+            memory_config=self._mcs(b)[0],
+            compute_kernel_config=sg._SIGLIP_LN_CFG,
+        )
+
+    def _mlp(self, blk, h, b):
+        mh, _, _, mi = self._mcs(b)
+        if self._grid(b) == sg._SIGLIP_BS_GRID:
+            return blk.mlp.forward_bs(h, mh, mi)
+        m, n = blk.mlp, sg._SIGLIP_INTERMEDIATE_PADDED_TILES
+        x = ttnn.linear(
+            h,
+            m.fc1_weight,
+            bias=m.fc1_bias,
+            dtype=sg._SIGLIP_ACT_DTYPE,
+            memory_config=mi,
+            compute_kernel_config=m.compute_kernel_config,
+            program_config=self._pc(b, self.W // 32, n, act=sg._SIGLIP_GELU_ACT),
+        )
+        y = ttnn.linear(
+            x,
+            m.fc2_weight,
+            bias=m.fc2_bias,
+            dtype=sg._SIGLIP_ACT_DTYPE,
+            memory_config=mh,
+            compute_kernel_config=m.compute_kernel_config,
+            program_config=self._pc(b, n, self.W // 32),
+        )
+        ttnn.deallocate(x)
+        return y
 
     def _block(self, blk, z, b):
         mh, mq, ma, mi = self._mcs(b)
-        return blk.forward_bs(z, mh, mq, ma, mi, n_batch=b, n_seq=self.P, sdpa_chunks=_PLAIN_CHUNKS.get(b))
+        if self._grid(b) == sg._SIGLIP_BS_GRID or not sg._SIGLIP_QKV_IL:
+            return blk.forward_bs(z, mh, mq, ma, mi, n_batch=b, n_seq=self.P, sdpa_chunks=_PLAIN_CHUNKS.get(b))
+        # the tower's forward_bs (QKV to L1 interleaved) on _grid(b)
+        at = blk.attention
+        h = self._ln(blk, z, blk.ln1_weight, blk.ln1_bias, b)
+        x = ttnn.linear(
+            h,
+            at.wqkv,
+            bias=at.bqkv,
+            dtype=sg._SIGLIP_ACT_DTYPE,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=at.compute_kernel_config_hifi4,
+            program_config=self._pc(b, self.W // 32, at._qkv_n_tiles),
+        )
+        ttnn.deallocate(h)
+        x = ttnn.reshape(x, (b, 1, self.P, int(x.shape[-1])))
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            x, num_heads=self.H, num_kv_heads=self.H, transpose_k_heads=False, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        ttnn.deallocate(x)
+        qc, kc = _PLAIN_CHUNKS.get(b) or sg.sdpa_prefill_chunk_sizes(self.P, self.P)
+        o = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=False,
+            scale=self.scale,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=at.grid_size,
+                q_chunk_size=qc,
+                k_chunk_size=kc,
+                exp_approx_mode=sg.get_sdpa_exp_approx_mode(self.P),
+            ),
+            compute_kernel_config=at.compute_kernel_config_sdpa,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        for t in (q, k, v):
+            ttnn.deallocate(t)
+        z = ttnn.add(z, self._oproj(blk, o, b), memory_config=mh)
+        ttnn.deallocate(o)
+        h = self._ln(blk, z, blk.ln2_weight, blk.ln2_bias, b)
+        y = self._mlp(blk, h, b)
+        ttnn.deallocate(h)
+        out = ttnn.add(z, y, memory_config=mh)
+        ttnn.deallocate(y)
+        return out
 
     def _qkv(self, blk, z, b, i):
         at = blk.attention
-        mh = self._mcs(b)[0]
-        gx, gy = sg._SIGLIP_BS_GRID
-        h = blk._sharded_layer_norm_bs(z, blk.ln1_weight, blk.ln1_bias, mh)
-        pc = sg._build_bs_matmul_pcfg(b * self.P // 32, self.W // 32, at._qkv_n_tiles, gx, gy, dst_budget=4)
+        h = self._ln(blk, z, blk.ln1_weight, blk.ln1_bias, b)
+        pc = self._pc(b, self.W // 32, at._qkv_n_tiles)
         x = ttnn.linear(
             h,
             at.wqkv,
@@ -246,10 +385,9 @@ class TtMemVision:
     def _oproj(self, blk, o, b):
         at = blk.attention
         mh = self._mcs(b)[0]
-        gx, gy = sg._SIGLIP_BS_GRID
         x = ttnn.experimental.nlp_concat_heads(o, memory_config=ttnn.L1_MEMORY_CONFIG)
         x = ttnn.reshape(x, (1, 1, b * self.P, int(x.shape[-1])))
-        pc = sg._build_bs_matmul_pcfg(b * self.P // 32, at._oproj_k_tiles, at._oproj_n_tiles, gx, gy, dst_budget=4)
+        pc = self._pc(b, at._oproj_k_tiles, at._oproj_n_tiles)
         return ttnn.linear(
             x,
             at.wo,
@@ -305,8 +443,8 @@ class TtMemVision:
             mh, _, _, mi = self._mcs(b - a)
             z = ttnn.add(zs[c], self._oproj(blk, os_[c], b - a), memory_config=mh)
             ttnn.deallocate(os_[c])
-            h = blk._sharded_layer_norm_bs(z, blk.ln2_weight, blk.ln2_bias, mh)
-            zs[c] = ttnn.add(z, blk.mlp.forward_bs(h, mh, mi), memory_config=mh)
+            h = self._ln(blk, z, blk.ln2_weight, blk.ln2_bias, b - a)
+            zs[c] = ttnn.add(z, self._mlp(blk, h, b - a), memory_config=mh)
         return zs
 
     # ------------------------------------------------------------------ forward
