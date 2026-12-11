@@ -6849,6 +6849,15 @@ misses are shared by both models, so they are not from this change:
 Next: the bounds from a per-grid prep, as blk_pre does for the estimate. The device A/B of IN0_PFWAIT is still to run;
 if the kernel fix is not taken, the closed form must model the skip orbit.
 
+**Device A/B and default (INT4, 2026-12-11).** Exabox 272268, QB2 p03t06 d0, `fp_model/pf/pf_ab.py` (each variant its
+own process: in one process a forced hook reran the unforced program until native_launch_hash carried the hook table;
+job 272221 measured A twice), 3 interleaved rounds, sustained us medians, PCC equal (0.999966-0.999968):
+bad_dn_fp32_ibw8 133.46 -> 129.21 (-3.19 %, predicted -2.24 / -2.61), bad_up_fp32_ibw8 86.69 -> 84.20 (-2.87 %,
+predicted -3.78 / -3.55), ctl_dn_bf16_ibw8 119.61 -> 119.51 (-0.08 %, predicted 0), ctl_dn_fp32_ibw4 140.11 -> 136.35
+(-2.68 %, predicted 0: a model miss, §4 PF-1). B faster in every round of all four; never slower. The fix is the
+default since INT4 (the factory adds the define for nslot0 > 2 unless `IN0_PFWAIT=0`, kept as the A / B hook), so the
+kernel now does what the 2D and 1D closed forms assume.
+
 ### 2.38 Planning in about 10 ms: the bounds, BANDS and the 1D strip as closed forms (P7, 2026-12-11)
 
 Goal (coordinator, from the user's direction of 2026-12-11): every non-il shape of the release suite planned in about
@@ -7164,6 +7173,16 @@ is skipped when h(thr) > thr (strict). The 2D bound of c1 decides the same way (
 Checks: bit-identical on all 310 non-il and 22 il runs; a check build pricing every skipped configuration anyway
 (1827 skips over the 332 runs): none at or below its threshold (the closest 2.3 % above). glx q27_down_p256 prep
 (instrumented, one run) 130 -> 49 ms; 1D-picked runs' max 74 -> 42 ms.
+INT4 (P8 merged with ILCF2): lb_above counted the il candidates' activity with the non-il power_ratio form, while
+simulate weights an il candidate's busy cycles by its FPU duty (NTP, `clk::duty_k(..., il)`): a larger busy, a lower
+clock, a bound above the estimate. With the il closed form priced in the walk (ILCF2) this skipped il configurations
+priced below the threshold (a check build: 262 of 2834 il skips, e.g. il_head pcn 53 1x1 estimate 682.19 at thr
+682.43) and moved 5 il picks against ILCF2 (qb2 il_head 18/1 1x2 -> 21/1 1x3, il_q27 m128, t5120 m128 qb2 / glx,
+glx il_q27 m32; +0.003-0.34 % priced). lb_above now counts busy exactly as simulate does. The check build: 0 skips at
+or below the threshold (2768 il with 1D_ILNOC1=1; 3654 non-il and 2246 il default). Picks: int4 = pf (1c685436a12) on
+all 310 non-il runs and = ILCF2 (b14e748ab11) on all 22 il runs, 1D_ILNOC1 on and off; bit-identical prices.
+lb_at's il branch (the closed form at f) is a valid bound at every clock <= f: each term is a + b / f with b >= 0
+(the door channel's time per read is fixed in us; the link, slot, chain and compute terms count cycles).
 
 **Where planning time stands after P8, and the next step.** One run at a time (the suite sequentially, each the first
 plan in its process; the parallel runs of the table above agree within the Mac's noise):
@@ -7305,6 +7324,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
+  unaffected).** ctl_dn_fp32_ibw4 (M 1024 as two Mt 16 chunks, K 4096, N 2048, fp32 in, bf8 HiFi2, pcm 2 pcn 6 sub
+  1x2): the model prices today's kernel at 184.9 us, measured 140.1 (-24 %; the ibw 8 cases are within 2 %), and
+  predicts no late-prefetch loss at ibw 4, while IN0_PFWAIT=1 measured -2.7 % (§2.37 "Device A/B"). Two missing
+  mechanisms at fp32 ibw 4: one in the base price, one in where the one-instant slot check fails. Data:
+  `fp_model/ibw/results/out_272268/pf_ab.jsonl` (and out_272221: the same A), cases `fp_model/pf/pf_cases.json`.
 - **IO-1: native bf8 / bf4 output.** CLOSED (NAT, §2.24): packed from Dst in 32x32 tiles; tiny tiles / with a bias still
   converted (NAT-5). Original note: 31 surveyed rows ask a bf8 output; matmul_io packs bf16 and typecasts (one more
   op; cost in SUPPORT_MATRIX.md "Costs"). Native: the output CB in Bfp8_b and the writers' page size from

@@ -2628,8 +2628,15 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16);
     const double cblk = blk_fixed_cycles(dt, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16);
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
-    double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc);
-    busy *= power_ratio(dt, fid, sh, sw);
+    // the activity exactly as simulate counts it (its il branch weights the busy cycles by the FPU duty, NTP): a larger
+    // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
+    const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
+    double busy;
+    if (il_applies(cfg)) {
+        busy = double(n) * per_core * clk::duty_k(dt, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
+    } else {
+        busy = double(n) * per_core * power_ratio(dt, fid, sh, sw);
+    }
     const int64_t atb = cfg.atbv();
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();
