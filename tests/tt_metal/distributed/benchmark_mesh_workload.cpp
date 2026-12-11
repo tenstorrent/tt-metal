@@ -2,17 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Host cost of EnqueueMeshWorkload on the whole mesh, for workload shapes taken from models. While dispatch is
-// host-bound, the time per call is the gap between ops.
+// Host cost of EnqueueMeshWorkload on the whole mesh, for workload shapes taken from models.
 //
-// Glm52 follows GLM-5.2 chunked prefill on an 8x4 Blackhole Galaxy, measured with TT_METAL_DISPATCH_STATS
-// (#57586). Every enqueue covers the whole mesh: 63% of enqueues are one program over all devices, 35% one program
-// per device, with 6.1 KB of command stream per device at the median and 14 KB at p90. The host spends 63 us
-// between enqueues at the median. Kimi K2.7 looks the same. Command bytes depend on the device's core grid, so shapes
-// name a target size per device, and the runtime-arg count that reaches it is found on the device at hand.
+// Glm52 follows GLM-5.2 chunked prefill on an 8x4 Galaxy (#57586): 63% of enqueues are one program over the mesh,
+// 35% one program per device, ~6 KB of commands per device at the median and 14 KB at p90, 63 us between enqueues.
+// Command bytes depend on the core grid, so shapes name a target size per device.
 //
-// The kernels do no work, so the device keeps up with the host. Several distinct workloads are cycled so that each
-// call dispatches a program the host has not just dispatched, and like TTNN, every dispatch gets a fresh runtime id.
+// The kernels do no work. Workloads are cycled, and every dispatch gets a fresh runtime id, as in TTNN.
 
 #include <benchmark/benchmark.h>
 
@@ -48,8 +44,8 @@ using namespace tt::tt_metal::distributed;
 
 MeshDevice& mesh_device() { return distributed::test::benchmark_mesh_device(); }
 
-// Workloads with the same program layout. target_bytes_per_device sets the runtime args so that one enqueue writes
-// about that many command bytes to each device; 0 uses the shape's runtime_args.
+// Workloads with the same program layout. target_bytes_per_device: command bytes per device per enqueue; 0 uses
+// runtime_args.
 struct WorkloadPart {
     // Programs cover the mesh in ranges of at most this many devices along its longer axis; 0 for one program
     // over the whole mesh.
@@ -64,7 +60,7 @@ struct WorkloadShape {
     uint32_t num_cbs;
     // Unique runtime args per kernel per core, for parts without a target size.
     uint32_t runtime_args;
-    // Host time spent between calls, standing in for the model's work between enqueues.
+    // Host time between calls.
     uint32_t gap_us;
     int64_t iterations;
 };
@@ -292,7 +288,7 @@ void BM_EnqueueMeshWorkload(benchmark::State& state, const WorkloadShape& shape)
     const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_before).count();
     Finish(cq);
 
-    // Host CPU the whole process used while the calls ran, including any thread pool workers polling for work.
+    // Process CPU while the calls ran, including thread pool workers polling for work.
     state.counters["process_cpu_cores"] = cpu_s / wall_s;
     state.counters["p50_us"] = percentile(call_us, 0.5);
     state.counters["p99_us"] = percentile(call_us, 0.99);
@@ -313,7 +309,7 @@ const bool registered = [] {
     };
     static const WorkloadShape shapes[] = {
         {.name = "Glm52", .parts = glm52, .num_cbs = 4, .runtime_args = 0, .gap_us = 0, .iterations = 5000},
-        // With the median host time between GLM's enqueues, so thread pool workers idle as they do in the model.
+        // GLM's median host time between enqueues.
         {.name = "Glm52Gap63us", .parts = glm52, .num_cbs = 4, .runtime_args = 0, .gap_us = 63, .iterations = 5000},
         {.name = "OneProgram",
          .parts = {{.max_devices_per_program = 0, .target_bytes_per_device = 6144, .count = 8}},
