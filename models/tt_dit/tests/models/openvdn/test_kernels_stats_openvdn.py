@@ -182,3 +182,94 @@ def test_frame_stats_kernel_rows(mesh_device, frames, head0):
         kernels.frame_statistics(k_tt, v_tt, rows_tt, beta_rows=(row0, slot), head0=head0)
     ttnn.synchronize_device(mesh_device)
     logger.info(f"frame_stats kernel_rows [{tag}]: {(time.perf_counter() - start) * 1e3 / reps:.3f} ms per launch")
+
+
+def _alpha_inputs(gen: torch.Generator, frames_all: int = 37, hidden: int = 5376, channels: int = 1792):
+    """Per-frame means (fp32, like the block's mean hidden state) and FrameKDAAlpha weights (bf16 projections, fp32
+    bias and exp(A_log) scale), sized as the production block (one TP device's channels)."""
+    mean = 0.5 * torch.randn(1, 1, frames_all, hidden, generator=gen)
+    down = (torch.randn(hidden, HEAD_DIM, generator=gen) / hidden**0.5).bfloat16()
+    up = (torch.randn(HEAD_DIM, channels, generator=gen) / HEAD_DIM**0.5).bfloat16()
+    bias = -2.0 + 0.5 * torch.randn(1, 1, 1, channels, generator=gen)
+    scale = torch.exp(0.3 * torch.randn(channels // HEAD_DIM, generator=gen)).repeat_interleave(HEAD_DIM)
+    return mean, down, up, bias, scale.reshape(1, 1, 1, -1)
+
+
+def _alpha_expected(mean, down, up, bias, scale):
+    delta = mean.double() @ down.double() @ up.double() + bias.double()
+    la = (-torch.nn.functional.softplus(delta) * scale.double()).clamp_min(math.log(1e-12))
+    return la[0, 0]  # [Fm, C]
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_frame_alpha_kernel(mesh_device):
+    """`kernels.frame_alpha` (alpha_from_mean, the channel partition and rows_to_heads fused) vs float64 at the
+    production shape: 37 frame means, frames 1..35 read out, this device's 2 heads; la's three parts summed."""
+    gen = torch.Generator().manual_seed(21)
+    first, frames, heads = 1, 35, 2
+    mean, down, up, bias, scale = _alpha_inputs(gen)
+    la_ref = _alpha_expected(mean, down, up, bias, scale)[:, : heads * HEAD_DIM]  # [Fm, 256]
+    alpha_ref = la_ref.exp()[first : first + frames].reshape(frames, heads, 1, HEAD_DIM)
+
+    args = [
+        tensor.from_torch(mean, device=mesh_device, dtype=ttnn.float32),
+        tensor.from_torch(down, device=mesh_device, dtype=ttnn.bfloat16),
+        tensor.from_torch(up, device=mesh_device, dtype=ttnn.bfloat16),
+        tensor.from_torch(bias, device=mesh_device, dtype=ttnn.float32),
+        tensor.from_torch(scale, device=mesh_device, dtype=ttnn.float32),
+    ]
+    alpha, la = kernels.frame_alpha(*args, first=first, frames=frames, heads=heads)
+    alpha_out = ttnn.to_torch(alpha).double()
+    la_out = ttnn.to_torch(la).double()[0].sum(0)[: first + frames]  # [rows, 256]
+    _check("frame_alpha_kernel_alpha", alpha_out, alpha_ref, shape="F35 H2")
+    _check("frame_alpha_kernel_log", la_out[first:], la_ref[first : first + frames], shape="F35 H2")
+
+    reps = 20
+    ttnn.synchronize_device(mesh_device)
+    start = time.perf_counter()
+    for _ in range(reps):
+        kernels.frame_alpha(*args, first=first, frames=frames, heads=heads)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"frame_alpha kernel: {(time.perf_counter() - start) * 1e3 / reps:.3f} ms per launch")
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("text_state", [False, True], ids=["zero_start", "text_start"])
+def test_state_gather_kernel(mesh_device, text_state):
+    """`kernels.state_gather` vs the reference's `gather_linear_state` (float64) at the production shape: 37 frames
+    with the ends skipped (35, rebased c1 bounds), 2 heads, la given as frame_alpha's three bf16 parts."""
+    gen = torch.Generator().manual_seed(22)
+    total, h, first, chunk, radius = 37, 2, 1, 5, 1
+    f = total - 2
+    bounds = [(lo - 1, hi - 1) for lo, hi in ref.window_bounds(total, radius, chunk)[1:-1]]
+    prefix = torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen)
+    suffix = torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen)
+    alpha = 0.8 + 0.2 * torch.rand(f, h, HEAD_DIM, generator=gen)
+    start = torch.randn(h, HEAD_DIM, HEAD_DIM, generator=gen) if text_state else None
+    expected = ref.gather_linear_state(prefix.double(), suffix.double(), alpha.double(), bounds, start)
+
+    la = torch.zeros(2 * 32, h * HEAD_DIM)
+    la[first : first + f] = torch.log(alpha).reshape(f, h * HEAD_DIM)
+    parts, rest = [], la
+    for _ in range(3):
+        part = rest.bfloat16()
+        parts.append(part)
+        rest = rest - part.float()
+    la_tt = tensor.from_torch(torch.stack(parts).unsqueeze(0), device=mesh_device, dtype=ttnn.bfloat16)
+
+    def to_dev(x):
+        return tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+
+    args = (to_dev(prefix), to_dev(suffix), la_tt, bounds)
+    text = None if start is None else to_dev(start.unsqueeze(0))
+    out = kernels.state_gather(*args, first=first, text_state=text)
+    tag = "text_start" if text_state else "zero_start"
+    _check(f"state_gather_kernel[{tag}]", ttnn.to_torch(out).double(), expected, shape="F35 H2")
+
+    reps = 20
+    ttnn.synchronize_device(mesh_device)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        kernels.state_gather(*args, first=first, text_state=text)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"state_gather kernel [{tag}]: {(time.perf_counter() - t0) * 1e3 / reps:.3f} ms per launch")

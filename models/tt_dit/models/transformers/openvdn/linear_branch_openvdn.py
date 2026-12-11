@@ -784,17 +784,38 @@ class OpenVDNLinearBranch(Module):
         mark("q, k, v features (conv)")
 
         a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride)
-        mean = rows.frame_mean
-        if skip_ends:
-            mean = rows_slice(mean, 1, num_frames - 1)
-        alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
-        alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
+        # alpha and its logs for the state gather straight from all frames' means, in the delta solve's layout, as one
+        # kernel unless OPENVDN_KERNELS leaves out "alpha" (which also covers the state gather).
+        fused_alpha = kernels.enabled("alpha")
+        if fused_alpha:
+            alpha, log_alpha = kernels.frame_alpha(
+                rows.frame_mean,
+                self.alpha_down.data,
+                self.alpha_up.data,
+                self.alpha_dt_bias.data,
+                self.alpha_scale.data,
+                first=first,
+                frames=frames,
+                heads=local_heads,
+                axis=self.frame_split[0],
+            )
+        else:
+            mean = rows.frame_mean
+            if skip_ends:
+                mean = rows_slice(mean, 1, num_frames - 1)
+            alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
+            alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
         transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         mark("inverse")
         prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
-        state = ops.gather_linear_state(prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config)
+        if fused_alpha:
+            state = kernels.state_gather(prefix, suffix, log_alpha, bounds, first=first, text_state=text_state)
+        else:
+            state = ops.gather_linear_state(
+                prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config
+            )
         mark("state gather")
 
         total = q_heads.shape[-2]
