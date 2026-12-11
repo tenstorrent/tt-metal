@@ -985,18 +985,36 @@ def _tree_io_counters(pgid) -> dict:
 
 
 def _py_spy_exe() -> str:
-    """py-spy on PATH, else the one installed beside the running interpreter, else "".
+    """py-spy beside the running interpreter or on PATH (pkgtools.venv_tool), installed into this
+    interpreter's env when it is missing; "" when it still cannot be had.
 
     A supervisor started as `python_env/bin/python -m ...` without activating the venv has the venv's
     bin off PATH, so a py-spy pip-installed into that venv was invisible and every stack read came
-    back empty -- the stack check silently never ran."""
-    import shutil as _shutil
+    back empty -- the stack check silently never ran.
 
-    exe = _shutil.which("py-spy")
-    if exe:
-        return exe
-    beside = Path(sys.executable).parent / "py-spy"
-    return str(beside) if beside.is_file() and os.access(beside, os.X_OK) else ""
+    INSTALLED, NOT MERELY USED IF PRESENT. Progress deliberately excludes CPU, so the stack is the
+    only signal that tells pure in-process work -- no log line, no syscall, no byte -- from a livelock.
+    No requirements file carries py-spy, so on a box without it that work was killed as a hang:
+    GLM-5.3-Flash on a 32-chip BH Galaxy, 2026-12-11, three profiles in a row each captured in ~16
+    min and were then killed ~11 min into tracy's own ops-report build, which emits nothing at the
+    tool's WARNING log level. So it is installed once per process (pkgtools.ensure_venv_tool), and a
+    box where that cannot work is told so once instead of silently losing the check."""
+    from .pkgtools import NO_SYSTEM_INSTALL_ENV, ensure_venv_tool
+
+    exe = ensure_venv_tool("py-spy")
+    if not exe and not _PY_SPY_MISSING_TOLD[0]:
+        _PY_SPY_MISSING_TOLD[0] = True
+        print(
+            "  [probes] WARNING: py-spy is not installed and could not be installed (or "
+            f"{NO_SYSTEM_INSTALL_ENV}=1), so the stall check cannot read stacks: a step that works "
+            "silently in-process for longer than the stall window will be killed as a hang",
+            file=sys.stderr,
+            flush=True,
+        )
+    return exe or ""
+
+
+_PY_SPY_MISSING_TOLD = [False]
 
 
 # How py-spy may read another process here, learned at the first refused read and kept: "plain",

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-# Set to 1 to forbid ensure_system_tool from installing anything (it then only reports presence).
+# Set to 1 to forbid ensure_system_tool / ensure_venv_tool from installing anything (it then only reports presence).
 NO_SYSTEM_INSTALL_ENV = "TT_HW_PLANNER_NO_SYSTEM_INSTALL"
 
 
@@ -92,15 +92,11 @@ def ensure_system_tool(binary: str, package: str | None = None, timeout_s: int =
     """
     if shutil.which(binary):
         return True
-    if os.environ.get(NO_SYSTEM_INSTALL_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
-        return False
-    if binary in _SYSTEM_TOOL_TRIED:
-        return _SYSTEM_TOOL_TRIED[binary]
-    _SYSTEM_TOOL_TRIED[binary] = False
-    cmd = _install_command(package or binary)
-    if cmd is None:
-        return False
-    try:
+
+    def _install() -> bool:
+        cmd = _install_command(package or binary)
+        if cmd is None:
+            return False
         subprocess.run(
             cmd,
             capture_output=True,
@@ -108,7 +104,37 @@ def ensure_system_tool(binary: str, package: str | None = None, timeout_s: int =
             timeout=timeout_s,
             env={**os.environ, **_NONINTERACTIVE_ENV},
         )
-    except Exception:  # noqa: BLE001 -- an install that cannot run is reported as absent, never raised
+        return shutil.which(binary) is not None
+
+    return _install_once(binary, _install)
+
+
+def ensure_venv_tool(name: str, package: str | None = None, timeout_s: int = 600) -> str | None:
+    """venv_tool(name), pip-installing `package` (default `name`) into this interpreter's env first when
+    it is missing. None when it is still absent.
+
+    The venv counterpart of ensure_system_tool, for a console script the run depends on that no
+    requirements file carries. Same rules: at most one attempt per process, never interactive, and
+    NO_SYSTEM_INSTALL_ENV=1 turns installing off (then this only reports presence)."""
+    found = venv_tool(name)
+    if found:
+        return found
+    _install_once(
+        ("venv", name), lambda: run_pip(["install", package or name, "--quiet"], timeout_s=timeout_s).returncode == 0
+    )
+    return venv_tool(name)
+
+
+def _install_once(key, install) -> bool:
+    """`install()` (True = it worked), run at most once per process per `key` and never when
+    NO_SYSTEM_INSTALL_ENV forbids installing. An install that raises is reported as failed, not raised."""
+    if os.environ.get(NO_SYSTEM_INSTALL_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
         return False
-    _SYSTEM_TOOL_TRIED[binary] = shutil.which(binary) is not None
-    return _SYSTEM_TOOL_TRIED[binary]
+    if key in _SYSTEM_TOOL_TRIED:
+        return _SYSTEM_TOOL_TRIED[key]
+    _SYSTEM_TOOL_TRIED[key] = False
+    try:
+        _SYSTEM_TOOL_TRIED[key] = bool(install())
+    except Exception:  # noqa: BLE001 -- an install that cannot run is reported as absent, never raised
+        pass
+    return _SYSTEM_TOOL_TRIED[key]

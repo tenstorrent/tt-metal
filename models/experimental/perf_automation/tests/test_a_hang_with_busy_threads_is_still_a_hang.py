@@ -186,21 +186,23 @@ def test_the_stack_read_carries_locals_does_not_pause_and_keeps_outer_frames(mon
     assert a and b and a != b, "a change in an outer frame past the old 2000-char cut is lost"
 
 
-def test_py_spy_beside_the_interpreter_is_found(monkeypatch, tmp_path):
-    import shutil
+def _bare_env(monkeypatch, tmp_path):
+    """An interpreter in tmp_path with nothing beside it and nothing on PATH."""
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
 
+
+def test_py_spy_beside_the_interpreter_is_found(monkeypatch, tmp_path):
+    _bare_env(monkeypatch, tmp_path)
     exe = tmp_path / "py-spy"
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
     assert P._py_spy_exe() == str(exe)
 
 
 def test_no_py_spy_anywhere_is_empty_not_an_error(monkeypatch, tmp_path):
-    import shutil
-
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    # conftest forbids installing, so this is the box where py-spy cannot be had at all.
+    _bare_env(monkeypatch, tmp_path)
     assert P._py_spy_exe() == ""
     assert P._stack_fingerprint(1) == ""
