@@ -64,7 +64,7 @@ class UnpackReduceTilize(Unpacker):
 
         return (
             f"_llk_unpack_tilizeA_B_init_{self._template_args()}("
-            f"{config.sentinel.unpack_a_src_format}, {config.sentinel.unpack_a_dst_format}, "
+            f"{compute_unit.unpack_A_src.cpp_underlying_value}, {compute_unit.unpack_A_dst.cpp_underlying_value}, "
             f"{block_ct_dim}, {num_faces}, {unpb_face_r_dim});\n"
         )
 
@@ -86,7 +86,7 @@ class UnpackReduceTilize(Unpacker):
             f"std::uint32_t row = ({block.tile_id_src_a}) / {block_ct_dim};\n"
             f"std::uint32_t col = ({block.tile_id_src_a}) % {block_ct_dim};\n"
             f"_llk_unpack_tilizeA_B_{self._template_args()}("
-            f"{config.sentinel.unpack_a_src_format}, {face_r_dim}, "
+            f"{compute_unit.unpack_A_src.cpp_underlying_value}, {face_r_dim}, "
             f"L1_ADDRESS({buffer_a}[row * {block_ct_dim}]), "
             f"L1_ADDRESS({buffer_b}[{block.tile_id_src_b}]), "
             f"col, {block_ct_dim}, {num_faces});\n"
@@ -100,6 +100,4 @@ class UnpackReduceTilize(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        return (
-            f"_llk_unpack_tilizeA_B_uninit_({config.sentinel.unpack_a_dst_format});\n"
-        )
+        return f"_llk_unpack_tilizeA_B_uninit_({compute_unit.unpack_A_dst.cpp_underlying_value});\n"

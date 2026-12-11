@@ -12,6 +12,8 @@ from tests.ttnn.unit_tests.operations.pool.test_rotate import get_rotate_toleran
 
 import ttnn
 
+pytestmark = pytest.mark.use_module_device
+
 
 # ============================================================================
 # Basic Functionality Tests

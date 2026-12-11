@@ -8,6 +8,9 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder.hpp"
 
+#include <fmt/format.h>
+#include <hostdevcommon/fabric_common.h>
+
 namespace tt::tt_fabric {
 
 StaticSizedChannelConnectionWriterAdapter::StaticSizedChannelConnectionWriterAdapter(
@@ -105,12 +108,12 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender
 
 uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender_fabric_positions(
     uint32_t vc_idx, uint32_t vc_fabric_position_start) const {
-    constexpr uint32_t position_width_bits = 4;
     constexpr size_t num_2d_entries = builder_config::num_downstream_edms_2d_vc1_wide;
     static_assert(
-        num_2d_entries * position_width_bits <= 32, "Packed downstream sender positions must fit in one word");
+        num_2d_entries * downstream_sender_position_bits <= 32,
+        "Packed downstream sender positions must fit in one word");
     static_assert(
-        builder_config::num_max_sender_channels <= (1u << position_width_bits),
+        builder_config::num_max_sender_channels <= (1u << downstream_sender_position_bits),
         "A fabric sender position must fit in a packed field");
 
     const size_t num_entries = this->is_2D_routing ? num_2d_entries : 1;
@@ -133,14 +136,14 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender
         }
         const uint32_t position = vc_fabric_position_start + vc_relative_channel;
         TT_FATAL(
-            position < (1u << position_width_bits),
+            position < (1u << downstream_sender_position_bits),
             "Downstream sender position {} (VC{} base {} + channel {}) does not fit in {} bits",
             position,
             vc_idx,
             vc_fabric_position_start,
             vc_relative_channel,
-            position_width_bits);
-        packed_positions |= position << (entry * position_width_bits);
+            downstream_sender_position_bits);
+        packed_positions |= position << (entry * downstream_sender_position_bits);
     }
     return packed_positions;
 }
@@ -328,12 +331,12 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::encode_noc_ord_for_2d(
 }
 
 void StaticSizedChannelConnectionWriterAdapter::emit_ct_args(
-    std::vector<uint32_t>& ct_args_out, size_t /*num_fwd_paths*/) const {
-    // Always emit MAX_NUM_RECEIVER_CHANNELS elements (one per VC) to match device side array size
-    ct_args_out.insert(
-        ct_args_out.end(),
-        this->downstream_sender_channels_num_buffers.begin(),
-        this->downstream_sender_channels_num_buffers.begin() + builder_config::num_max_receiver_channels);
+    std::unordered_map<std::string, uint32_t>& named_args) const {
+    // One per VC, up to MAX_NUM_RECEIVER_CHANNELS: the kernel reads them all (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY)
+    for (size_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
+        named_args[fmt::format("VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", vc_idx)] =
+            static_cast<uint32_t>(this->downstream_sender_channels_num_buffers[vc_idx]);
+    }
 
     // Validate that all connected VCs have non-zero buffer counts
     // downstream_sender_channels_num_buffers is indexed by VC (receiver channel), not by sender channel
