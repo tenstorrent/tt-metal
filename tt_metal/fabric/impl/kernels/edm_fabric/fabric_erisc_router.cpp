@@ -211,7 +211,8 @@ void kernel_main() {
     init_context_switch_state();
     finish_phase<Phase::STREAMS_SET>();
 
-    // Phase: local setup.
+    // Phase: local setup. set_keepalive() runs after STREAMS_SET so E1 has already enabled TXQ1 keepalive mode.
+    set_keepalive();
     RuntimeArgs args;
     read_runtime_args(args);
     if constexpr (is_sender_role) {
