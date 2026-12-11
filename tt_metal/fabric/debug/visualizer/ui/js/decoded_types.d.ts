@@ -336,6 +336,7 @@ export type ChannelStatus = "active" | "vc_not_serviced" | "mux" | "trimmed";
 export interface SenderChannelFields {
     first_level_ack: boolean;
     is_injection_channel: boolean;
+    injection_min_free_slots: number | null;
     free_slots: StreamReg | null;
     producer_credit_return_noc: number;
     producer_credit_return_cmd_buf: NocCmdBuf;
@@ -430,7 +431,6 @@ export interface RouterFields {
     txq_seq_update_timeout: number;
     risc_cpu_data_cache: boolean;
     vc0_bubble_flow_control: boolean;
-    injection_min_free_slots: number | null;
     speedy_vc0: boolean;
     forward_noc_vc: number;
     local_write_noc_vc: number;
