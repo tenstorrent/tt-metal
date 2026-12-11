@@ -350,7 +350,7 @@ static bool read_and_validate_binary_result(
     const BinaryStimulus& stimulus,
     std::vector<std::uint32_t>* packed_result = nullptr) {
     std::vector<std::uint32_t> dest_buffer_data;
-    distributed::ReadShard(cq, dest_buffer_data, output_dram_buffer, zero_coord, false);
+    distributed::ReadShard(cq, dest_buffer_data, output_dram_buffer, zero_coord, /*blocking=*/true);
     if (packed_result != nullptr) {
         *packed_result = dest_buffer_data;
     }
