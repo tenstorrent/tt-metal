@@ -48,13 +48,12 @@ void kernel_main() {
         blocks::scale(cb_normalized_scores, cb_route_scale_scalar, cb_out_weights);
     }
 
-#ifdef ARCH_QUASAR
-    // Quasar's kernel exit waits for every bound DFB to drain; the writer pushes each scalar once.
+    // The writer pushes each scalar once; pop them so every DFB is left balanced (Quasar's kernel exit waits
+    // for every bound DFB to drain).
     cb_reduce_ones_scalar.wait_front(1);
     cb_reduce_ones_scalar.pop_front(1);
     cb_epsilon_scalar.wait_front(1);
     cb_epsilon_scalar.pop_front(1);
     cb_route_scale_scalar.wait_front(1);
     cb_route_scale_scalar.pop_front(1);
-#endif
 }
