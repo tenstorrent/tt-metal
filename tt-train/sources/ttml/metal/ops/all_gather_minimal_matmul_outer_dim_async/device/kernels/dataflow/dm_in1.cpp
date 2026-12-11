@@ -67,13 +67,13 @@ void kernel_main() {
     }
     const uint32_t local_stripe = stripe_order[0];
 
-    constexpr auto in1_args = TensorAccessorArgs<26>();
+    constexpr auto in1_args = TensorAccessorArgs<27>();
     const auto in1_reader = TensorAccessor(in1_args, in1_addr);
     constexpr auto out_args = TensorAccessorArgs<in1_args.next_compile_time_args_offset()>();
     const auto out_writer = TensorAccessor(out_args, out_addr, out_tile_size);
     // Only the gathered operand has a persistent buffer and stripe semaphores. A local in1 is one stripe that holds it
     // all, so its buffer accessor is never read and stands in as the input's.
-    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 26>();
+    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 27>();
     const uint32_t pgb_addr = gathered ? get_arg_val<uint32_t>(argidx++) : in1_addr;
     const auto pgb_reader = TensorAccessor(pgb_args, pgb_addr);
     uint32_t stripe_sem_addrs[ring_size] = {};

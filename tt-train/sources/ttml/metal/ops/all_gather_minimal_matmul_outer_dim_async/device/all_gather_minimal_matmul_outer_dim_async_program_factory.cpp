@@ -352,6 +352,8 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
             other_sender_sem,
             other_receiver_sem,
             batch,
+            // The gathered operand's injectors write their rows of our own stripe to the buffer.
+            static_cast<uint32_t>(operation_attributes.copy_local_stripe && is_injector && gathered),
         };
         tt::tt_metal::TensorAccessorArgs(*own_input.buffer()).append_to(args);
         tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
@@ -695,7 +697,8 @@ AllGatherMinimalMatmulOuterDimAsyncProgramFactory::create_at(
                 static_cast<uint32_t>(gather_in0 || transpose_b),  // the gathered tensor is stored [outer, K]
                 grid_send_slots,
                 slot_header_bytes,
-                K_block_tiles};
+                K_block_tiles,
+                batch};
             TT_FATAL(
                 send_ct.size() == kSendFixedCtArgs,
                 "all_gather_minimal_matmul_outer_dim_async: {} sender compile-time args, send_on_grid.cpp expects {}",
