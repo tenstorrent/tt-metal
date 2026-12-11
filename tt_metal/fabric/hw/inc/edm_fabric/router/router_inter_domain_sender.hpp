@@ -80,8 +80,10 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
         }
     }
     if (progress.sent != progress.completed) {
-        const uint32_t completions =
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(c.completion_counter_addr) - progress.completed;
+        const uint32_t completions = credits_since(
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(c.completion_counter_addr),
+            progress.completed,
+            progress.sent);
         if (completions != 0) {
             remote.add_free_slots(completions);
             progress.completed += completions;
