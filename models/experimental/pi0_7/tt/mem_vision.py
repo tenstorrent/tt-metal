@@ -138,6 +138,9 @@ class TtMemVision:
         # PI07_MEM_LOFI_PAST=0 keeps the tower's fidelity
         mm_past = layout.stop_at_drop and os.environ.get("PI07_MEM_LOFI_PAST", "1") == "1"
         self._ck = (lambda d: _LOFI_PAST) if mm_past else (lambda d: d)  # noqa: E731  the 2-frame matmuls' config
+        # past-frame chips: wider K blocks and 8-tile subblocks (bf16 DST): fc2 55.5 -> 48.2 us, fc1 66.5 -> 64.3 alone;
+        # PI07_MEM_IBW sets the K block cap there (4 elsewhere)
+        self.mm_past, self.ibw_max = mm_past, int(os.environ.get("PI07_MEM_IBW", "12")) if mm_past else 4
         # past-frame chips: fc1 writes bf8 (fc2 reads half the bytes: 90 -> 61 us); PI07_MEM_FC1_BF8=0 keeps bf16
         self.fc1_dt = ttnn.bfloat8_b if mm_past and os.environ.get("PI07_MEM_FC1_BF8", "1") == "1" else None
         # past-frame chips, plain layers: bf8 q / k / v and the SDPA at HiFi2 with bf16 DST (2 frames: 238 -> 125 us
@@ -151,6 +154,15 @@ class TtMemVision:
             if sdpa_past and os.environ.get("PI07_MEM_TEMPORAL_BF8", "1") == "1"
             else sg._SIGLIP_ACT_DTYPE
         )
+        # chips holding the newest frame (row 0), plain layers: bf8 q / k / v and the SDPA at HiFi2 with bf16 DST,
+        # through _block / _mlp here instead of the tower's forward_bs (row 0 41.2 -> 39.9 ms, actions PCC 0.99918 ->
+        # 0.99931, one-chip MEM test 0.95383 -> 0.95339); PI07_MEM_NEW_BF8=0 keeps the tower's path.
+        # PI07_MEM_NEW_TBF8=1 (opt-in): the temporal layers too (row 0 -0.2 ms more, but the MEM test 0.94568)
+        self.own = not layout.stop_at_drop and os.environ.get("PI07_MEM_NEW_BF8", "1") == "1"
+        if self.own:
+            self.sdpa_ck, self.qkv_dt = _SDPA_PAST, ttnn.bfloat8_b
+            if os.environ.get("PI07_MEM_NEW_TBF8") == "1":
+                self.tq_dt = ttnn.bfloat8_b
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -266,13 +278,14 @@ class TtMemVision:
         if (gx, gy) == sg._SIGLIP_BS_GRID:
             return sg._build_bs_matmul_pcfg(mt, kt, nt, gx, gy, activation=act, dst_budget=4)
         pm, pn, pk = -(-mt // gy), nt // gx, kt // gx
-        ibw = min(pk, 4)
+        ibw = min(pk, self.ibw_max)
         while pk % ibw:
             ibw -= 1
-        sw = min(pn, 4)
+        dst = 8 if self.mm_past else 4  # bf16 DST holds 8 tiles
+        sw = min(pn, dst)
         while pn % sw:
             sw -= 1
-        sh = max(1, 4 // sw)
+        sh = max(1, dst // sw)
         while pm % sh:
             sh -= 1
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -310,7 +323,7 @@ class TtMemVision:
 
     def _mlp(self, blk, h, b):
         mh, _, _, mi = self._mcs(b)
-        if self._grid(b) == sg._SIGLIP_BS_GRID:
+        if self._grid(b) == sg._SIGLIP_BS_GRID and not self.own:
             return blk.mlp.forward_bs(h, mh, mi)
         m, n = blk.mlp, sg._SIGLIP_INTERMEDIATE_PADDED_TILES
         x = ttnn.linear(
@@ -336,7 +349,7 @@ class TtMemVision:
 
     def _block(self, blk, z, b):
         mh, mq, ma, mi = self._mcs(b)
-        if self._grid(b) == sg._SIGLIP_BS_GRID or not sg._SIGLIP_QKV_IL:
+        if (self._grid(b) == sg._SIGLIP_BS_GRID and not self.own) or not sg._SIGLIP_QKV_IL:
             return blk.forward_bs(z, mh, mq, ma, mi, n_batch=b, n_seq=self.P, sdpa_chunks=_PLAIN_CHUNKS.get(b))
         # the tower's forward_bs (QKV to L1 interleaved) on _grid(b)
         at = blk.attention

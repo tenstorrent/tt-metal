@@ -2170,3 +2170,31 @@ enough), the SDPA uses the past-chip config (HiFi2, bf16 DST) and the K / V need
 |---|---|---|---|---|---|---|
 | bf8 fc1, bf16-DST LoFi, h-only drop layer | 65.3 ms | 41.9 | 23.5 | 43.6 | 0.99925 (0.99934) | 0.99959 |
 | **+ bf8 temporal attention on C / D** | **64.7** (min 64.6) | **41.2** | 23.5 | **43.2** | 0.99923 (0.99932) | 0.99959 |
+
+### 2026-12-11: bf8 plain-layer attention on the newest frame's chips too (64.7 -> 63.5 ms)
+
+A fresh profile showed the row-0 chips (A / B, 1 frame each) no longer waiting on C / D: B's 1-frame plain layer
+(tower `forward_bs`: bf16 q / k / v, HiFi4 fp32-DST SDPA 128 us, tanh-GELU fc1 98 us, fp32-DST matmuls) took ~443 us,
+C's 2-frame one ~403 us. Both sides meet at every temporal layer, so they share the pace: C / D cuts alone
+(`in0_block_w` up to 12 and 8-tile subblocks with bf16 DST on the past-frame chips, fc2 55.5 -> 48.2 us alone, kept)
+and B's SDPA config alone (-0.2 ms) barely moved the total.
+
+Now the chips with the newest frame also write bf8 q / k / v from the plain layers' QKV matmul and run that SDPA at
+HiFi2 with bf16 DST, through `TtMemVision._block` / `_mlp` instead of the tower's `forward_bs`
+(`PI07_MEM_NEW_BF8=0` restores it). Their fc1 stays bf16 with the tanh GELU and the matmuls keep fp32 DST.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf8 temporal attention on C / D | 64.7 ms | 41.2 | 23.5 | 43.2 | 0.99923 (0.99932) | 0.99959 |
+| **+ bf8 plain attention on A / B** | **63.5** (min 63.3) | **39.9** | 23.5 | **42.3** | **0.99931 (0.99933)** | 0.99959 |
+
+`test_tt_mem_vision.py`: 0.95383 -> 0.95339 end to end, per-layer checks pass.
+
+Measured, not kept:
+- **The same for B's temporal layers** (`PI07_MEM_NEW_TBF8=1`, opt-in): 63.2 ms, actions 0.99932, but the
+  one-chip MEM test drops to 0.94568.
+- **B's fc1 output in bf8:** no change. **bf16 DST on B's matmuls:** the eager pass hung (L1 clash, likely).
+- **Row-0 K/V ring all-gather knobs at [1, 8, 256, 256] bf8:** 2 workers per link are best (92 us; 1: 138, 4: 111);
+  chunks_per_sync and buffers per channel change nothing. Already the defaults.
+- **2-frame SDPA chunks / LoFi on C / D:** 128/256 at HiFi2 is the best (125 us); LoFi 116 us at PCC 0.9988.
+- Exchange cost now: row 0 40.2 ms with no MEM transfers before the drop layer vs 41.1 with them.
