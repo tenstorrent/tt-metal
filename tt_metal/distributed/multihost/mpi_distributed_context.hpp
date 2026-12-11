@@ -60,9 +60,7 @@ private:
 // ---------------------------------------------------------------------
 class MPIContext : public DistributedContext {
 public:
-    // A main-thread wait can acknowledge STOP before the dispatcher takes its terminal fallback.
-    inline static std::atomic<unsigned> interruptible_waits{0};
-    inline static std::atomic<bool> owner_handles_stop{false};
+    static void install_stop_handler(bool owner_handles_stop);
     // factory (initialises MPI environment once per process)
     static void create(int argc, char** argv);
     bool is_runtime_initialized() const override;
