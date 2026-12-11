@@ -167,8 +167,10 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/indexer_mul_custom.h
     inc/api/compute/experimental/layernorm.h
     inc/api/compute/experimental/matmul_custom.h
+    inc/api/compute/experimental/matmul_tilize_in0.h
     inc/api/compute/experimental/mul_reduce_scalar.h
     inc/api/compute/experimental/pack_block.h
+    inc/api/compute/experimental/pack_relu_drained.h
     inc/api/compute/experimental/pack_rows_to_addr.h
     inc/api/compute/experimental/reg_api.h
     inc/api/compute/experimental/rope_sfpu.h
@@ -186,6 +188,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/sum_reduce_scalar.h
     inc/api/compute/experimental/tile_move_copy_custom.h
     inc/api/compute/experimental/topk_xl.h
+    inc/api/compute/experimental/unpack_wait_stream.h
     inc/api/compute/binary_fmod.h
     inc/api/compute/gcd.h
     inc/api/compute/isclose.h

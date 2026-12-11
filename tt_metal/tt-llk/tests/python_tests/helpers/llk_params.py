@@ -634,6 +634,17 @@ class CustomMmDestLayout(Enum):
         return 16 if self == CustomMmDestLayout.Compact else 64
 
 
+class MatmulTilizeIn0Walk(Enum):
+    """How matmul_tilize_in0_quasar_test.cpp issues its products; the values of its MATMUL_TILIZE_IN0_WALK."""
+
+    # One [1, ct_dim] block a K step, with the ordinary matmul math.
+    Block = 0
+    # One product at a time, serpentine; each input 0 tile loaded at its L1 row.
+    Snake = 1
+    # As Snake, input 0 loaded by stepping UNPACKER1's Z counter.
+    SnakeZ = 2
+
+
 class NarrowTile(Enum):
     Yes = True
     No = False
