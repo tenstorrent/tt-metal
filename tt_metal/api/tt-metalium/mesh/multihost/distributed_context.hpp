@@ -253,20 +253,25 @@ public:
     //--- Communicator management -------------------------------------------
     [[nodiscard]] virtual ContextPtr duplicate() const = 0;
     [[nodiscard]] virtual ContextPtr split(Color color, Key key) const = 0;
+    // A context of `ranks`, distinct ranks of this context that include this one, numbered in list order. Only the
+    // listed ranks call it, each with the same list; a bad list throws std::invalid_argument before any message. Under
+    // MPI the members agree on the new context with point-to-point messages under tag 0 on this context, so a tag-0
+    // message pending between them can be taken by the creation, which then fails, hangs or swallows it: use the
+    // tagged overload where one can be pending. Concurrent calls from several threads of one process must be on
+    // different contexts.
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks) const = 0;
-    // Like create_sub_context(ranks), but the listed ranks agree on the new context under `tag`, a string in a name
-    // space of its own, instead of with point-to-point messages under tag 0 on this context, so point-to-point
-    // messages outstanding between the members cannot be taken by the creation or corrupt it. A blocking send whose
-    // receive is posted only after the creation must still not be pending: as with any collective, the sender then
-    // waits for the receiver and the receiver for the creation. It costs more (milliseconds rather than microseconds:
-    // the MPI library goes through the process launcher), so it suits contexts made rarely. Every listed rank passes
-    // the same tag. Needs MPI_Comm_create_from_group (MPI 4, or Open MPI 5) and throws without it.
+    // Like create_sub_context(ranks), but under MPI the members agree through the launcher's runtime, under
+    // `string_tag`, so no message pending between them can be taken. Every listed rank passes the same tag (1 to
+    // kMaxSubContextTagLength characters, no NUL; std::invalid_argument otherwise), which can be reused for any group;
+    // concurrent calls from several threads of one process need distinct tags. A blocking send from one member to
+    // another must not be pending through the creation, as through any collective. It costs milliseconds (a list of
+    // this rank alone costs nothing), and a list of several ranks throws where supports_tagged_sub_context() is false.
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const = 0;
     // A literal 0 would otherwise convert to a null string tag.
     ContextPtr create_sub_context(ttsl::Span<int> ranks, int) const = delete;
     // The longest string tag create_sub_context takes, on every context.
     static constexpr std::size_t kMaxSubContextTagLength = 255;
-    // Whether create_sub_context(ranks, tag) can make a context of several ranks here: under MPI, it needs
+    // Whether create_sub_context(ranks, string_tag) can make a context of several ranks here: under MPI, it needs
     // MPI_Comm_create_from_group and a job launched by mpirun, prterun or tt-run.
     [[nodiscard]] virtual bool supports_tagged_sub_context() const = 0;
     virtual void translate_ranks_to_other_ctx(
@@ -286,7 +291,7 @@ public:
 protected:
     // This function is used to generate a unique ID for each DistributedContext instance.
     // It allows tracking which contexts are in use, and can be used for creating context specific resources.
-    // This function is not thread-safe.
+    // Thread-safe.
     static DistributedContextId generate_unique_id();
     DistributedContextId id_{0};  // Unique identifier for the context
 

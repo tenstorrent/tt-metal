@@ -655,8 +655,7 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
         rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
     } else {
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
-        // Agrees on the communicator through the runtime, under the string tag, not with point-to-point messages on
-        // comm_ as MPI_Comm_create_group does, so it cannot match a message sent between the members.
+        // Through the runtime, not comm_ (see create_sub_context(ranks, string_tag) in distributed_context.hpp).
         call = "MPI_Comm_create_from_group";
         const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
         rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
