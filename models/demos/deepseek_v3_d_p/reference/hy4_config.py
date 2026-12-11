@@ -211,6 +211,15 @@ def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config
     problems: list[str] = []
     if cfg.get("model_type") != HF_MODEL_TYPE:
         problems.append(f"model_type {cfg.get('model_type')!r} != {HF_MODEL_TYPE!r}")
+    # Hy4's (hy_v4_vl) text_config is also model_type hy_v4; what tells it apart is read here and refused: this stack
+    # has no qk_norm and builds one-axis RoPE tables. Hy4's config.json goes through hy4_vl_config.py (#68937).
+    if cfg.get("architectures", ["HYV4ForCausalLM"]) != ["HYV4ForCausalLM"]:
+        problems.append(f"architectures {cfg.get('architectures')!r} != ['HYV4ForCausalLM'] (Hy4: hy4_vl_config.py)")
+    if cfg.get("qk_norm", False) is not False:
+        problems.append(f"qk_norm={cfg.get('qk_norm')!r}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
+    mrope = sorted(k for k in (cfg.get("rope_parameters") or {}) if k.startswith("mrope"))
+    if mrope:
+        problems.append(f"rope_parameters has {mrope}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
     for key, const in _JSON_TO_CONSTANT.items():
         if key not in cfg:
             problems.append(f"config.json has no {key!r} (expected {const}={getattr(model_cfg, const)!r})")
