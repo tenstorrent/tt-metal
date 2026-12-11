@@ -58,7 +58,8 @@ inline void llk_unpack_AB_init(
         _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
         // Keep the broadcast pipeline full-tile until its tiny-tile paths have integration coverage
-        // (tt-metal #47597). The broadcast LLK still indexes L1 in whole tiles.
+        // (tt-metal #47597). This wrapper calls the shape-less broadcast init/run overloads, which use
+        // DEFAULT_TENSOR_SHAPE and so index L1 in whole tiles.
         LLK_ASSERT(
             tensor_shape_a.total_num_faces() == ckernel::MAX_NUM_FACES,
             "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
