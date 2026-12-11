@@ -95,6 +95,9 @@ constexpr uint32_t ACC_TILES = A_TILES + NT * NT;
 constexpr uint32_t a_index(uint32_t i, uint32_t j) { return j * (j + 1) / 2 + i; }
 constexpr uint32_t b_index(uint32_t i, uint32_t j) { return A_TILES + NT * j + i; }
 
+// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds).
+constexpr uint32_t SKIP = get_compile_time_arg_val(5);
+
 // SrcA = transpose(tile), SrcB = row 0 of beta^T broadcast; exact product (HiFi4).
 ALWI void prep_mul(uint32_t a, uint32_t b, uint32_t ta, uint32_t tb, uint32_t d) {
     if constexpr ((SKIP & 2) == 0) {
@@ -115,8 +118,6 @@ constexpr bool ROW_MOP = get_compile_time_arg_val(1) != 0;
 // SFPU_SPLIT: the hi / lo split of (beta K)^T in DST on the SFPU (hi rounded to nearest) instead of a second multiply
 // and a subtraction of the packed hi.
 constexpr bool SFPU_SPLIT = get_compile_time_arg_val(4) != 0;
-// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds).
-constexpr uint32_t SKIP = get_compile_time_arg_val(5);
 
 template <MathFidelity fidelity>
 ALWI void mm_rows(uint32_t in0, uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
