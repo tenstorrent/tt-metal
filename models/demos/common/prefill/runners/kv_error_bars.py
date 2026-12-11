@@ -11,10 +11,15 @@ of the device values x on the golden y. As in the long-context scorer's tiers, P
 the gain is a diagnostic (tier 2): it is recorded in the verdict, printed beside every breach and summarised on pass,
 and has no bar.
 
-A bar file holds one entry per layer the leg scores, keyed by the device layer (a KV-sharing consumer's entry scores
-its slot against its source's golden, as its PCC does)::
+A bar file holds the window of sequence positions its bars were derived on and one entry per layer the leg scores,
+keyed by the device layer (a KV-sharing consumer's entry scores its slot against its source's golden, as its PCC
+does)::
 
-    {"layers": {"0": {"nope": {"pcc_min": 0.999572, "nrmse_max": 0.0327}, "pe": {...}}, ...}}
+    {"window": [0, 7680], "layers": {"0": {"nope": {"pcc_min": 0.999572, "nrmse_max": 0.0327}, "pe": {...}}, ...}}
+
+The window is part of each bar's condition: the bars score positions ``[start, end)`` whatever the request length, so a
+longer request is gated on the rows its bars were measured on, and a slot whose scored span does not cover the window
+(a shorter request, another PCC window) is refused, never scored on other rows.
 
 A half whose golden is constant (a NoPE layer's all-zero pe half) has no PCC: its bar is ``"pcc_min": null`` with
 ``"nrmse_max": 0``, so the device half must stay exactly zero.
@@ -108,6 +113,17 @@ class KvErrorBars:
         layers = data.get("layers") if isinstance(data, dict) else None
         if not isinstance(layers, dict) or not layers:
             raise ValueError(f"{path}: no 'layers' map")
+        window = data.get("window")
+        if not (
+            isinstance(window, list)
+            and len(window) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in window)
+            and 0 <= window[0] < window[1]
+        ):
+            raise ValueError(
+                f"{path}: want 'window': [start, end) of the positions the bars were derived on, got {window!r}"
+            )
+        self.window = (window[0], window[1])
         self.bars = {
             int(layer): {half: _parse_bar(f"{path} layer {layer} {half}", (entry or {}).get(half)) for half in HALVES}
             for layer, entry in layers.items()
@@ -136,6 +152,18 @@ class KvErrorBars:
             ]
         return errors
 
+    def rows_of(self, start: int, length: int) -> slice:
+        """The rows of a scored span of positions ``[start, start + length)`` that hold the bars' window. Refuses a span
+        that does not cover the window: its bars were not derived on the rows it would score."""
+        lo, hi = self.window
+        if not (start <= lo and hi <= start + length):
+            raise ValueError(
+                f"{self.path}: the bars were derived on positions [{lo},{hi}) but this slot's KV check scores "
+                f"[{start},{start + length}), which does not cover them; run a request (and PCC window) that covers "
+                f"[{lo},{hi}), or derive bars for this window"
+            )
+        return slice(lo - start, hi - start)
+
     @property
     def layers_checked(self) -> list[int]:
         return sorted(self.measured)
@@ -149,10 +177,11 @@ class KvErrorBars:
         return ", ".join(parts)
 
     def verdict(self) -> dict:
-        """The verdict file's record: the bar file, the layers scored, every breach, and the measured values (from
-        which ``bars_from_verdicts`` re-derives a leg's bars)."""
+        """The verdict file's record: the bar file, the window scored, the layers scored, every breach, and the
+        measured values (from which ``bars_from_verdicts`` re-derives a leg's bars)."""
         return {
             "file": self.path,
+            "window": list(self.window),
             "layers": self.layers_checked,
             "failures": list(self.failures),
             "measured": {
@@ -203,6 +232,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     runs = [[json.loads(p.read_text()) for p in sorted(Path(d).glob("rank*.json"))] for d in args.verdict_dirs]
+    windows = {tuple(v["kv_error_bars"]["window"]) for verdicts in runs for v in verdicts}
+    if len(windows) != 1:
+        raise ValueError(f"the runs scored different windows: {sorted(windows)}")
+    (window,) = windows
     layers = bars_from_verdicts(runs, error_factor=args.error_factor)
     source = (
         f"{args.source}; nrmse_max = {args.error_factor} x max clean NRMSE, 1 - pcc_min = {args.error_factor} x max"
@@ -210,7 +243,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     # One line per layer, so a refresh reads as a per-layer diff.
     rows = ",\n".join(f"  {json.dumps(layer)}: {json.dumps(bars)}" for layer, bars in layers.items())
-    Path(args.out).write_text(f'{{\n "source": {json.dumps(source)},\n "layers": {{\n{rows}\n }}\n}}\n')
+    header = f' "source": {json.dumps(source)},\n "window": {json.dumps(list(window))},\n'
+    Path(args.out).write_text(f'{{\n{header} "layers": {{\n{rows}\n }}\n}}\n')
 
 
 if __name__ == "__main__":
