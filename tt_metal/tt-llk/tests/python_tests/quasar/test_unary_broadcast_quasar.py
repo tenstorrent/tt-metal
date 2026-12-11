@@ -59,8 +59,8 @@ UNARY_BROADCAST_INPUT_TILES = 16
 
 
 def unary_broadcast_tile_dimensions(formats, unpack_to_dest, broadcast_type):
-    """Tile shapes to sweep. COL and unpack-to-dest support only 32x32; the LLK asserts it."""
-    if broadcast_type == BroadcastType.Column or unpack_to_dest:
+    """Tile shapes to sweep. COL supports only 32x32; the LLK asserts it."""
+    if broadcast_type == BroadcastType.Column:
         return [[32, 32]]
     return [
         list(dims)

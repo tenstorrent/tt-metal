@@ -82,10 +82,6 @@ def test_integral_image_uint32_chain(ttnn_mesh_device, reset_seeds, shape):
     dim 1 -> cumsum dim 2 -> typecast bf16 -> mul 2^-20, on bf16 TILE DRAM features."""
     mesh = ttnn_mesh_device
     U.xfail_uint32_on_quasar()
-    U.xfail_on_quasar(
-        "the Quasar typecast copy still builds legacy DataMovementKernels (not on Metal 2.0 yet); "
-        "https://github.com/tenstorrent/tt-metal/issues/68472"
-    )
     u32 = U.uint32_dtype()
     _, h, w, _ = shape
     # Post-ReLU features, bounded so the full H x W sum of x * 2^20 stays below 2^31 (no uint32 wrap).
@@ -96,10 +92,10 @@ def test_integral_image_uint32_chain(ttnn_mesh_device, reset_seeds, shape):
     postscaler = ttnn.from_torch(torch.tensor(1.0 / PRESCALE), device=mesh, dtype=ttnn.bfloat16)
 
     q = U.op("multiply")(tt_x, prescaler, dtype=ttnn.bfloat16)
-    q = U.op("typecast")(q, u32)
+    q = ttnn.typecast(q, u32)
     q = ttnn.cumsum(q, dim=1, dtype=u32)
     q = ttnn.cumsum(q, dim=2, dtype=u32)
-    out = U.op("typecast")(q, ttnn.bfloat16)
+    out = ttnn.typecast(q, ttnn.bfloat16)
     out = U.op("multiply")(out, postscaler, dtype=ttnn.bfloat16)
 
     U.assert_shape_dtype(out, shape=shape, dtype=ttnn.bfloat16, finite=False)
