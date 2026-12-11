@@ -621,7 +621,9 @@ class TtDetectCv2:
         )
 
     def __call__(self, x):
-        if x.memory_config().buffer_type != ttnn.BufferType.DRAM:
+        # DRAM slicing (large resolutions) needs DRAM input; at 640 the head inputs are already
+        # L1-resident, and a DRAM round trip per branch only adds copy + reshard ops.
+        if _DETECT_MEM_CONFIG != ttnn.L1_MEMORY_CONFIG and x.memory_config().buffer_type != ttnn.BufferType.DRAM:
             if x.is_sharded():
                 x = ttnn.sharded_to_interleaved(x, ttnn.DRAM_MEMORY_CONFIG)
             else:
