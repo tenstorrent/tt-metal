@@ -429,8 +429,10 @@ BLOCK_US = {
     "kimi_k3-xy4-sp1-5120": (695.5, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
     "kimi_k3_1-xy4-sp1-2560": (394.5, 115.4, 2308.5, 126.4),
-    # (Mistral Large 4: local runs on a 4x4 tray half; 2560's moe_tail measured 63-70 us in six runs and 85.7 in one)
-    "mistral_large_4-4x4-sp0-2560": (284.0, 143.2, 1287.4, 63.5),
+    # (Mistral Large 4: moe_head, sparse_dispatch_2d, moe_tail centred on the midpoints of 5 runs on bh-glx-120-b09u08,
+    # 2026-12-11 (see BAND_MARGINS), was (284.0, 143.2, ·, 63.5); routed_experts_combine stays at its earlier local
+    # baseline until its ~8.5% slowdown is decided. Earlier hosts measured moe_tail 63-70 us in six runs and 85.7 in one)
+    "mistral_large_4-4x4-sp0-2560": (287.1, 146.7, 1287.4, 62.0),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -447,10 +449,11 @@ BLOCK_US = {
 # own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 # Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
 BAND_MARGINS = {
-    # (each op's half-range over 4 runs on bh-glx-120-b09u08 at 130 W, 2026-12-11, 3 on one tray half and 1 on the other:
-    # moe_head 286.0-288.7, sparse_dispatch_2d 145.0-148.4, routed_experts_combine 1389.6-1413.5 us, each within ±1.2%
-    # of its midpoint -> ±5%; moe_tail 57.4-66.6 us, ±7.4% -> ±10%. On that host routed_experts_combine reads ~8.5%
-    # above its BLOCK_US baseline, both tray halves, with no MoE block change since the baseline's commit.)
+    # (each op's half-range over 5 runs on bh-glx-120-b09u08 at 130 W, 2026-12-11, 4 on one tray half and 1 on the other:
+    # moe_head 285.4-288.7, sparse_dispatch_2d 145.0-148.4, routed_experts_combine 1389.6-1413.5 us, each within ±1.2%
+    # of its midpoint -> ±5%; moe_tail 57.4-66.6 us, ±7.4% -> ±10%. BLOCK_US is centred on these midpoints except
+    # routed_experts_combine, which reads ~8.5% above its baseline on both tray halves with no MoE block change since
+    # the baseline's commit, and fails the band until that is decided.)
     "mistral_large_4-4x4-sp0-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.

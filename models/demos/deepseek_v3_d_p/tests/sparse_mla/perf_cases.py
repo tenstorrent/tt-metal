@@ -83,14 +83,6 @@ def case_sp_axis(case_name: str) -> int:
     return ML4_SP_AXIS if GATE_CASES[case_name][0] == "mistral_large_4" else BOX.sp_axis
 
 
-def ml4_config_weights(layer: int):
-    """(config, device weights) of Mistral Large 4's attention at the model's width with synthetic weights: direct Q,
-    SSMax, LeRoPE and the hidden-state indexer (test_mistral_large_4_indexer's ML4 case; top-k 2048)."""
-    from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_indexer import ml4_layer_config_weights
-
-    return ml4_layer_config_weights(layer)
-
-
 # Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
 # [0, 517120); shorter caches read a prefix. GLM-5.3: from a Galaxy prefill's LayerOutputCapture
 # (test_prefill_transformer_chunked.py).
@@ -377,7 +369,11 @@ def build_sparse_perf_case(
 
     if variant.name == "mistral_large_4":
         assert not shared_layer and real_data is None and not fill_synthetic_prefix, "ML4: the full layer only"
-        ml4_config, weights = ml4_config_weights(mla_layer_idx)
+        # ML4's attention at the model's width with synthetic weights (test_mistral_large_4_indexer's ML4 case);
+        # imported here so that importing this module (the perf model does) does not import a test module.
+        from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_indexer import ml4_layer_config_weights
+
+        ml4_config, weights = ml4_layer_config_weights(mla_layer_idx)
         ml4_config.max_seq_len = total
         config = ml4_config
     else:
@@ -599,7 +595,6 @@ def real_data_params():
     return [
         pytest.param(*p.values, layer, data, id=f"{p.id}-{layer}-{data}")
         for p in gate_params()
-        if GATE_CASES[p.values[3]][0] in REAL_DATA
         for layer in REAL_DATA[GATE_CASES[p.values[3]][0]][1]
         for data in depths
     ]
