@@ -77,6 +77,10 @@ void kernel_main() {
     // padding to the same size out of one cached program; has_row_mask is what this branches on.
     constexpr uint32_t logical_hw [[maybe_unused]] = get_arg(args::logical_hw);
     constexpr uint32_t padded_hw [[maybe_unused]] = get_arg(args::padded_hw);
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
 #ifdef PAD_CORRECTION
     constexpr bool has_row_mask = true;
 #else
@@ -344,8 +348,23 @@ void kernel_main() {
     for (uint32_t b = 0; b < batch; ++b) {
         index_g_offset = 0;
         uint32_t group_start_offset = 0;
+#ifdef GN_SPLIT_GROUPS
+        // Output tiles of this batch already written (bit t = tile t). Segments are not processed left
+        // to right, so the first segment to reach a tile copies into it and later ones add.
+        static_assert(per_core_N <= 32, "split_written_tiles has one bit per tile; the host limits per_core_Nt to 32");
+        uint32_t split_written_tiles = 0;
+#endif
         for (uint32_t g = 0; g < group; ++g) {
+#ifdef GN_SPLIT_GROUPS
+            // Groups that span channel cores (#40280): segment g of this core = channels
+            // [seg_start, seg_start + seg_width), split_segments[2g] and [2g + 1], in the host's processing order.
+            const uint32_t seg_start = split_segments[2 * g];
+            const uint32_t seg_width = split_segments[(2 * g) + 1];
+            index_g_offset = seg_start / tile_width;
+            const uint32_t valid_block_w = ((seg_start % tile_width) + seg_width + tile_width - 1) / tile_width;
+#else
             const uint32_t valid_block_w = (group_start_offset + full_group_size + tile_width - 1) / tile_width;
+#endif
             const uint32_t synchronized_block_w = ((valid_block_w + subblock_w - 1) / subblock_w) * subblock_w;
             const uint32_t math_block_w = synchronized_block_w == block_w ? valid_block_w : block_w;
             const auto valid_group_shape =
@@ -687,6 +706,26 @@ void kernel_main() {
             // if we are using negative mask, we are overlapping tilized in and out, otherwise they are 2 separate
             // buffers.
 #ifndef FUSE_NEGATIVE_MASK
+#ifdef GN_SPLIT_GROUPS
+            for (uint32_t w = 0; w < valid_block_w && index_g_offset + w < per_core_N; ++w) {
+                const uint32_t t = index_g_offset + w;
+                const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
+                const ckl::StridedTileRange output_range{.base = index_b_offset + t, .row_stride = per_core_N};
+                if (((split_written_tiles >> t) & 1U) == 0) {
+                    ckl::eltwise_chain(
+                        ckl::IterationShape::col(block_h),
+                        ckl::CopyTile<x_strided_col_input>{dfb_x, input_range},
+                        ckl::PackTile<out_strided_output>{dfb_out, output_range});
+                    split_written_tiles |= (1U << t);
+                } else {
+                    ckl::eltwise_chain(
+                        ckl::IterationShape::col(block_h),
+                        ckl::BinaryFpu<ckl::BinaryFpuOp::Add, out_strided_col_input, x_strided_col_input>{
+                            dfb_out, dfb_x, output_range, input_range},
+                        ckl::PackTile<out_strided_output>{dfb_out, output_range});
+                }
+            }
+#else
             for (uint32_t w = 0; w < block_w_curr; ++w) {
                 const ckl::StridedTileRange input_range{.base = w, .row_stride = block_w};
                 const ckl::StridedTileRange output_range{
@@ -722,37 +761,46 @@ void kernel_main() {
                     index_block_w += 1;
                 }
             }
+#endif
 #else
             // in = in * negative_mask + x in one chain: the masked tile stays in DEST, so dfb_in is never
             // unpacked while a pack to it may still be in flight. x is valid only for the current group.
             dfb_in_negative_mask.wait_front(block_w);
             const ckl::StridedTileRange output_range{.base = index_b_offset + index_g_offset, .row_stride = per_core_N};
-            // srcB alternates between the mask and x, so both inputs reconfigure it and the op inits
-            // re-run per block; blocking the group's row runs them once per row instead of per tile.
-            ckl::eltwise_chain(
-                ckl::IterationShape::grid(block_h, block_w_curr).block_size(block_w_curr),
-                ckl::BinaryFpu<
-                    ckl::BinaryFpuOp::Mul,
-                    in_strided_block_input,
-                    ckl::input(
-                        dfb_in_negative_mask_id,
-                        ckl::BroadcastDim::Row,
-                        ckl::WaitPolicy::None,
-                        ckl::PopPolicy::None,
-                        ckl::InputTileMapping::Row,
-                        ckl::DataFormatReconfig::Enabled)>{dfb_in, dfb_in_negative_mask, output_range},
-                ckl::DestReuseBinary<
-                    ckl::BinaryFpuOp::Add,
-                    ckl::input(
-                        dfb_x_id,
-                        ckl::WaitPolicy::None,
-                        ckl::PopPolicy::None,
-                        ckl::InputTileMapping::Block,
-                        ckl::DataFormatReconfig::Enabled,
-                        ckl::TileAddressing::Strided),
-                    ckl::DestReuseType::DEST_TO_SRCA>{
-                    dfb_x, ckl::StridedTileRange{.base = 0u, .row_stride = block_w}},
-                ckl::PackTile<in_strided_output>{dfb_in, output_range});
+#ifdef GN_SPLIT_GROUPS
+            // The segment's own tiles; an empty padding segment has none and leaves dfb_in as it is.
+            const uint32_t out_block_w = std::min(valid_block_w, per_core_N - index_g_offset);
+#else
+            const uint32_t out_block_w = block_w_curr;
+#endif
+            if (out_block_w > 0) {
+                // srcB alternates between the mask and x, so both inputs reconfigure it and the op inits
+                // re-run per block; blocking the group's row runs them once per row instead of per tile.
+                ckl::eltwise_chain(
+                    ckl::IterationShape::grid(block_h, out_block_w).block_size(out_block_w),
+                    ckl::BinaryFpu<
+                        ckl::BinaryFpuOp::Mul,
+                        in_strided_block_input,
+                        ckl::input(
+                            dfb_in_negative_mask_id,
+                            ckl::BroadcastDim::Row,
+                            ckl::WaitPolicy::None,
+                            ckl::PopPolicy::None,
+                            ckl::InputTileMapping::Row,
+                            ckl::DataFormatReconfig::Enabled)>{dfb_in, dfb_in_negative_mask, output_range},
+                    ckl::DestReuseBinary<
+                        ckl::BinaryFpuOp::Add,
+                        ckl::input(
+                            dfb_x_id,
+                            ckl::WaitPolicy::None,
+                            ckl::PopPolicy::None,
+                            ckl::InputTileMapping::Block,
+                            ckl::DataFormatReconfig::Enabled,
+                            ckl::TileAddressing::Strided),
+                        ckl::DestReuseType::DEST_TO_SRCA>{
+                        dfb_x, ckl::StridedTileRange{.base = 0u, .row_stride = block_w}},
+                    ckl::PackTile<in_strided_output>{dfb_in, output_range});
+            }
             dfb_in_negative_mask.pop_front(block_w);
 #endif
 

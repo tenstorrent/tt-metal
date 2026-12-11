@@ -2870,3 +2870,303 @@ def test_group_norm_rejects_gamma_beta_row_count_mismatch(device, shard_strategy
 
     with expect_error(RuntimeError, f"{affine.capitalize()} tensor has {num_rows} rows"):
         ttnn.group_norm(tt_input, num_groups=4, weight=weight, bias=bias, memory_config=memory_config, inplace=False)
+
+
+# Block sharding whose channel cores do not split num_groups evenly, so some groups span two neighbouring
+# channel cores (#40280). (C, num_groups, grid_x, grid_y); grid_x is the number of channel cores.
+SPLIT_GROUPS_SHAPES = [
+    pytest.param(320, 32, 5, 8, marks=[pytest.mark.requires_grid_size((5, 8)), pytest.mark.merge_gate]),
+    pytest.param(640, 32, 5, 8, marks=pytest.mark.requires_grid_size((5, 8))),
+    pytest.param(1280, 32, 5, 8, marks=pytest.mark.requires_grid_size((5, 8))),
+    pytest.param(320, 32, 10, 8, marks=pytest.mark.requires_grid_size((10, 8))),  # SDXL widths on 10x8
+    pytest.param(640, 32, 10, 8, marks=pytest.mark.requires_grid_size((10, 8))),
+    pytest.param(1280, 32, 10, 8, marks=pytest.mark.requires_grid_size((10, 8))),
+    pytest.param(256, 4, 8, 8, marks=pytest.mark.requires_grid_size((8, 8))),  # each group spans exactly 2 cores
+    # Groups of 80 on 64-channel cores: the segments are narrower than a group laid out from the core's left edge, so
+    # the circular buffers must be sized from the segments, not from that wider span.
+    pytest.param(320, 4, 5, 8, marks=pytest.mark.requires_grid_size((5, 8))),
+    # 32 channels/core, groups of 48: core 2 holds only the tail of group 1 and core 3 only the head of group 2, so the
+    # same-step order needs an empty segment at step 0 there.
+    pytest.param(192, 4, 6, 8, marks=pytest.mark.requires_grid_size((6, 8))),
+    # 80 channels/core: not tile-aligned, so ROW_MAJOR goes through the reader repack (TILE variants are skipped).
+    pytest.param(480, 32, 6, 8, marks=pytest.mark.requires_grid_size((6, 8))),
+]
+# (N, affine, layout, inplace); in-place needs ROW_MAJOR input.
+SPLIT_GROUPS_VARIANTS = [
+    pytest.param(1, False, ttnn.ROW_MAJOR_LAYOUT, True, id="rm_inplace"),
+    pytest.param(2, True, ttnn.ROW_MAJOR_LAYOUT, False, id="rm_affine_n2"),
+    pytest.param(1, True, ttnn.TILE_LAYOUT, False, id="tile_affine"),
+    pytest.param(2, False, ttnn.TILE_LAYOUT, False, id="tile_n2"),
+]
+
+
+def _split_groups_torch_input(N, C, H, W, num_groups, seed=0):
+    """NCHW bf16 input where every group has its own mean and scale, so a channel normalized with a neighbour
+    group's statistics shows up in the output."""
+    torch.manual_seed(seed)
+    torch_input = torch.randn((N, C, H, W))
+    group_size = C // num_groups
+    for g in range(num_groups):
+        torch_input[:, g * group_size : (g + 1) * group_size] *= 1 + g / 8
+        torch_input[:, g * group_size : (g + 1) * group_size] += g / 4
+    return torch_input.to(torch.bfloat16)
+
+
+def _split_groups_sharded_mem_config(rows, C, grid_x, grid_y):
+    """BLOCK_SHARDED, ROW_MAJOR-orientation L1 config over a grid_x (channel cores) by grid_y (row cores) grid."""
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (rows // grid_y, C // grid_x), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.types.TensorMemoryLayout.BLOCK_SHARDED, ttnn.types.BufferType.L1, shard_spec)
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("C, num_groups, grid_x, grid_y", SPLIT_GROUPS_SHAPES)
+@pytest.mark.parametrize("N, affine, layout, inplace", SPLIT_GROUPS_VARIANTS)
+def test_group_norm_sharded_split_groups(device, C, num_groups, grid_x, grid_y, N, affine, layout, inplace):
+    """Block-sharded group_norm where the channel cores do not split num_groups evenly, so some groups span two
+    cores. Output must match torch for ROW_MAJOR and TILE input, with and without gamma/beta, in place or not."""
+    if layout == ttnn.TILE_LAYOUT and (C // grid_x) % 32 != 0:
+        pytest.skip("TILE block shards need a tile-aligned shard width")
+    H, W = 32, 32
+    torch_input = _split_groups_torch_input(N, C, H, W, num_groups)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16) if affine else None
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16) if affine else None
+    torch_output = torch.nn.functional.group_norm(
+        torch_input.float(),
+        num_groups,
+        weight=torch_weight.float() if affine else None,
+        bias=torch_bias.float() if affine else None,
+    )
+    torch_output = torch_output.permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+
+    sharded_mem_config = _split_groups_sharded_mem_config(N * H * W, C, grid_x, grid_y)
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=layout,
+        device=device,
+        memory_config=sharded_mem_config,
+    )
+
+    def to_device_rm(parameter):
+        return ttnn.from_torch(
+            ttnn.create_group_norm_weight_bias_rm(parameter, C, grid_x),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        weight=to_device_rm(torch_weight) if affine else None,
+        bias=to_device_rm(torch_bias) if affine else None,
+        memory_config=sharded_mem_config,
+        core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+        inplace=inplace,
+        use_welford=False,
+    )
+
+    assert_numeric_metrics(
+        torch_output,
+        ttnn.to_torch(tt_output).float(),
+        pcc_threshold=0.9999,
+        rtol=0.065,
+        atol=0.065,
+        frobenius_threshold=0.015,
+    )
+
+
+# Layouts with groups spanning channel cores that the kernels do not handle yet are rejected up front.
+@pytest.mark.merge_gate
+@pytest.mark.requires_grid_size((8, 8))
+@pytest.mark.parametrize(
+    "C, num_groups, grid_x, grid_y, orientation, use_welford, with_mask, message",
+    [
+        (320, 32, 5, 8, ttnn.ShardOrientation.ROW_MAJOR, True, False, "not supported with use_welford=True"),
+        (320, 32, 8, 5, ttnn.ShardOrientation.COL_MAJOR, False, False, "need a ROW_MAJOR shard orientation"),
+        (320, 32, 5, 8, ttnn.ShardOrientation.ROW_MAJOR, False, True, "need input_mask=None"),
+        # One row core per batch: no gather loop in the sender, so no neighbour swap.
+        (320, 32, 5, 1, ttnn.ShardOrientation.ROW_MAJOR, False, False, "at least 2 cores per batch"),
+        # Groups of 96 on 32-channel cores: group 0 covers cores 0, 1 and 2.
+        (192, 2, 6, 8, ttnn.ShardOrientation.ROW_MAJOR, False, False, "spans more than 2 channel cores"),
+    ],
+    ids=["welford", "col_major", "input_mask", "one_core_column", "group_on_3_cores"],
+)
+def test_group_norm_sharded_split_groups_rejects(
+    device, expect_error, C, num_groups, grid_x, grid_y, orientation, use_welford, with_mask, message
+):
+    HW = 1024
+    # The channel axis runs along grid_x for ROW_MAJOR shards and along grid_y for COL_MAJOR ones.
+    channel_cores, row_cores = (grid_x, grid_y) if orientation == ttnn.ShardOrientation.ROW_MAJOR else (grid_y, grid_x)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (HW // row_cores, C // channel_cores), orientation)
+    sharded_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.BLOCK_SHARDED, ttnn.types.BufferType.L1, shard_spec
+    )
+    tt_input = ttnn.from_torch(
+        torch.rand((1, 1, HW, C), dtype=torch.bfloat16),
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=sharded_mem_config,
+    )
+    input_mask = None
+    if with_mask:
+        # A single-channel-core mask passes the shape checks; the split layout still has to refuse it.
+        input_mask = ttnn.to_device(
+            ttnn.create_group_norm_input_mask(C, num_groups, 1, ttnn.DataType.BFLOAT8_B), device
+        )
+
+    with expect_error(RuntimeError, message):
+        ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            input_mask=input_mask,
+            memory_config=sharded_mem_config,
+            core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+            use_welford=use_welford,
+        )
+
+
+# H*W that is not a multiple of 32 needs the padding-row correction, which the split kernels do not have yet.
+@pytest.mark.requires_grid_size((5, 8))
+def test_group_norm_sharded_split_groups_rejects_unaligned_hw(device, expect_error):
+    C, num_groups, grid_x, grid_y = 320, 32, 5, 8
+    hw, padded_hw = 1000, 1024
+    tt_input = ttnn.from_torch(
+        torch.rand((1, 1, hw, C), dtype=torch.bfloat16),
+        dtype=ttnn.DataType.BFLOAT16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_input = ttnn.tilize_with_zero_padding(tt_input, use_multicore=True)
+    sharded_mem_config = _split_groups_sharded_mem_config(padded_hw, C, grid_x, grid_y)
+    tt_input = ttnn.to_memory_config(tt_input, sharded_mem_config)
+
+    with expect_error(RuntimeError, "span channel cores need H.W to be a multiple of the tile height"):
+        ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            memory_config=sharded_mem_config,
+            core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+            inplace=False,
+            use_welford=False,
+        )
+
+
+# The same split program twice with different data (#40280). The neighbour-swap semaphores only count up inside a run,
+# so a program-cache hit must start them from zero again; a stale count would let a sender read the old partials.
+@pytest.mark.requires_grid_size((5, 8))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+def test_group_norm_sharded_split_groups_program_cache(device):
+    N, C, H, W, num_groups, grid_x, grid_y = 1, 320, 32, 32, 32, 5, 8
+    sharded_mem_config = _split_groups_sharded_mem_config(N * H * W, C, grid_x, grid_y)
+    cache_entries = []
+    for seed in (0, 1):
+        torch_input = _split_groups_torch_input(N, C, H, W, num_groups, seed=seed)
+        torch_output = torch.nn.functional.group_norm(torch_input.float(), num_groups)
+        torch_output = torch_output.permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+        tt_input = ttnn.from_torch(
+            torch_input.permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=sharded_mem_config,
+        )
+        tt_output = ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            memory_config=sharded_mem_config,
+            core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+            inplace=False,
+            use_welford=False,
+        )
+        assert_numeric_metrics(
+            torch_output,
+            ttnn.to_torch(tt_output).float(),
+            pcc_threshold=0.9999,
+            rtol=0.065,
+            atol=0.065,
+            frobenius_threshold=0.015,
+        )
+        cache_entries.append(device.num_program_cache_entries())
+    assert cache_entries[1] == cache_entries[0], f"second call did not hit the program cache: {cache_entries}"
+
+
+# Groups that span channel cores with the op's own negative-mask overlap (#40280). As in
+# test_group_norm_auto_negative_mask_synthesis, the L1 ballast leaves the overlap as the only layout that fits, so the
+# first call completing proves the op enabled it. 448 KB/core sits inside the range that forces it on a 10x8 grid
+# (about 300-600 KB for this shape). The second call, without ballast, takes the normal path.
+@pytest.mark.requires_grid_size((10, 8))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE_SDXL_BG_N_MASK, indirect=True)
+def test_group_norm_sharded_split_groups_negative_mask(device):
+    torch.manual_seed(0)
+    N, C, H, W, num_groups, grid_x, grid_y = 1, 640, 128, 128, 32, 10, 8
+    torch_input = torch.rand((N, C, H, W), dtype=torch.bfloat16)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+    torch_output = torch.nn.functional.group_norm(torch_input, num_groups, weight=torch_weight, bias=torch_bias)
+    torch_output = torch_output.permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    sharded_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.types.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (N * H * W // grid_y, C // grid_x), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    gamma_t, beta_t = (
+        ttnn.from_torch(
+            ttnn.create_group_norm_weight_bias_rm(parameter, C, grid_x),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for parameter in (torch_weight, torch_bias)
+    )
+
+    def run(ballast_kb):
+        # A fresh input per call: the op writes its output over the input's L1 shard.
+        tt_input = ttnn.from_torch(
+            torch_input.permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+            dtype=ttnn.DataType.BFLOAT16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=sharded_mem_config,
+        )
+        ballast = None
+        if ballast_kb > 0:
+            ballast_cols = 512  # bf16, so ballast_kb rows of 1 KB per core
+            ballast = ttnn.from_torch(
+                torch.zeros((1, 1, ballast_kb * grid_y, ballast_cols * grid_x), dtype=torch.bfloat16),
+                dtype=ttnn.DataType.BFLOAT16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.types.TensorMemoryLayout.BLOCK_SHARDED,
+                    ttnn.types.BufferType.L1,
+                    ttnn.ShardSpec(shard_grid, (ballast_kb, ballast_cols), ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
+        tt_output = ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            weight=gamma_t,
+            bias=beta_t,
+            memory_config=sharded_mem_config,
+            core_grid=ttnn.CoreGrid(y=grid_y, x=grid_x),
+        )
+        ttnn.synchronize_device(device)
+        if ballast is not None:
+            ttnn.deallocate(ballast)
+        output = ttnn.to_torch(tt_output)
+        ttnn.deallocate(tt_output)
+        return output
+
+    overlap_output = run(ballast_kb=448)
+    assert_numeric_metrics(
+        torch_output, overlap_output, pcc_threshold=0.9999, rtol=0.065, atol=0.065, frobenius_threshold=0.016
+    )
+    assert torch.equal(overlap_output, run(ballast_kb=0)), "negative-mask and normal split paths differ"

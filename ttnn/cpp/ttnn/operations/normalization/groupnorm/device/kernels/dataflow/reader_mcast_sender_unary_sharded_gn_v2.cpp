@@ -154,6 +154,33 @@ void kernel_main() {
         zero_whole_dfb(dfb_ex_external, noc);
     }
 
+#ifdef GN_SPLIT_GROUPS
+    // Groups that span channel cores (#40280). A group cut by a channel-core edge is shared by two column senders. For
+    // it, each sender gathers its column's partials as usual, writes them into the other sender's neighbour-slot area,
+    // and copies the other's in, so both reduce the same 2 * num_mcast_cores slots: the left column's at [0, n), the
+    // right column's at [n, 2n). Same values, same positions, so both get the same bits. Writes come before waits, so
+    // there is no wait cycle.
+    constexpr uint32_t segs_per_batch = get_arg(args::split_segments_per_batch);
+    constexpr uint32_t half_slots_bytes = num_mcast_cores * dfb_ex_external_slot_pitch_bytes;
+    constexpr uint32_t region_bytes = 2 * half_slots_bytes;  // one round (mean or var) from one side
+    // Step (segment position in this core's processing order) shared with the left / right column, or
+    // 0xFFFFFFFF. The host orders segments so both columns of a pair reach it at the same step.
+    const uint32_t left_share_step = get_arg(args::split_left_share_step);
+    const uint32_t right_share_step = get_arg(args::split_right_share_step);
+    const uint32_t left_noc_x = get_arg(args::split_left_noc_x);
+    const uint32_t left_noc_y = get_arg(args::split_left_noc_y);
+    const uint32_t right_noc_x = get_arg(args::split_right_noc_x);
+    const uint32_t right_noc_y = get_arg(args::split_right_noc_y);
+    Semaphore<> from_left_sem(sem::split_from_left);
+    Semaphore<> from_right_sem(sem::split_from_right);
+    DataflowBuffer dfb_split_nbr(dfb::split_nbr);
+    const uint32_t nbr_from_left = dfb_split_nbr.get_write_ptr();        // [mean | var]
+    const uint32_t nbr_from_right = nbr_from_left + (2 * region_bytes);  // [mean | var]
+    uint32_t received_left = 0;   // monotonic, never reset: a fast neighbour's next round
+    uint32_t received_right = 0;  // only raises the count, it can't be lost
+    uint32_t split_seg = 0;
+#endif
+
 #ifdef COMPUTE_OWNS_EX_PARTIAL
     // One core per mcast group: compute reads its own partial statistics back as the global ones, so the
     // host binds ex_partial as a compute self-loop and this reader is not bound to it.
@@ -190,6 +217,25 @@ void kernel_main() {
                 // the downstream reduce_tile sum on dfb_ex_external is not
                 // polluted.
                 const UnicastEndpoint remote_ep;
+#ifdef GN_SPLIT_GROUPS
+                // Which neighbour (if any) shares this segment's group; the right column of a pair
+                // puts its own slots in the upper half.
+                const bool share_l = split_seg == left_share_step;
+                const bool share_r = split_seg == right_share_step;
+                const uint32_t ext_base = l1_write_addr_external;
+                const uint32_t own_off = share_l ? half_slots_bytes : 0;
+                // Slot positions move between rounds, so clear the reserved tile every round. reserve_back above
+                // has waited for compute to pop the previous one, so nothing reads this tile now.
+                noc.async_write_zeros(CoreLocalMem<uint32_t>(ext_base), dfb_ex_external.get_tile_size());
+                noc.write_zeros_l1_barrier();
+                l1_write_addr_external += own_off;
+                noc.async_read(
+                    remote_ep,
+                    CoreLocalMem<uint32_t>(l1_write_addr_external),
+                    num_bytes_read,
+                    {.noc_x = noc_coord_x[0], .noc_y = noc_coord_y[0], .addr = l1_read_addr_ex_par},
+                    {});
+#else
                 // fp32: read self at datum width (gaps zeroed up front); bf16: full-tile self-read zero-inits the
                 // reserved tile.
                 noc.async_read(
@@ -198,6 +244,7 @@ void kernel_main() {
                     stats_fp32_zero_fill ? num_bytes_read : single_tile_size_bytes,
                     {.noc_x = noc_coord_x[0], .noc_y = noc_coord_y[0], .addr = l1_read_addr_ex_par},
                     {});
+#endif
                 l1_write_addr_external += dfb_ex_external_slot_pitch_bytes;
                 noc.async_read_barrier();
 
@@ -214,6 +261,53 @@ void kernel_main() {
                     l1_write_addr_external += dfb_ex_external_slot_pitch_bytes;
                     noc.async_read_barrier();
                 }
+#ifdef GN_SPLIT_GROUPS
+                if (share_l || share_r) {
+                    // 1) Our column's slots -> the neighbour's area for data from our side, round n.
+                    //    We are the left neighbour's right side, and the right neighbour's left side.
+                    const uint32_t nx = share_l ? left_noc_x : right_noc_x;
+                    const uint32_t ny = share_l ? left_noc_y : right_noc_y;
+                    const uint32_t dst = (share_l ? nbr_from_right : nbr_from_left) + (n * region_bytes) + own_off;
+                    const UnicastEndpoint nbr_ep;
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(ext_base + own_off),
+                        nbr_ep,
+                        half_slots_bytes,
+                        {},
+                        {.noc_x = nx, .noc_y = ny, .addr = dst});
+                    // Data must land before the flag (barrier-before-flag).
+                    noc.async_write_barrier();
+                    if (share_l) {
+                        from_right_sem.up(noc, nx, ny, 1);
+                    } else {
+                        from_left_sem.up(noc, nx, ny, 1);
+                    }
+                    noc.async_atomic_barrier();
+                    // 2) Wait for the neighbour's slots of this round, copy them into the other half.
+                    const uint32_t nbr_off = share_l ? 0 : half_slots_bytes;
+                    uint32_t src;
+                    if (share_l) {
+                        received_left += 1;
+                        from_left_sem.wait_min(received_left);
+                        src = nbr_from_left + (n * region_bytes) + nbr_off;
+                    } else {
+                        received_right += 1;
+                        from_right_sem.wait_min(received_right);
+                        src = nbr_from_right + (n * region_bytes) + nbr_off;
+                    }
+                    const UnicastEndpoint self_copy_ep;
+                    noc.async_read(
+                        self_copy_ep,
+                        CoreLocalMem<uint32_t>(ext_base + nbr_off),
+                        half_slots_bytes,
+                        {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = src},
+                        {});
+                    noc.async_read_barrier();
+                }
+                if (n == 1) {
+                    split_seg = (split_seg + 1 == segs_per_batch) ? 0 : split_seg + 1;
+                }
+#endif
                 dfb_ex_external.push_back(1);
 
                 dfb_ex.wait_front(1);

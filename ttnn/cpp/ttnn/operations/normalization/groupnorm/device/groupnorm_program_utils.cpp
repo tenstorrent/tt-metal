@@ -10,7 +10,7 @@
 #include <algorithm>
 
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::DataFormat, tt::tile_size
-#include <ttnn/tensor/types.hpp>                 // tt::tt_metal::datatype_to_dataformat_converter
+#include <ttnn/tensor/types.hpp>                     // tt::tt_metal::datatype_to_dataformat_converter
 
 namespace ttnn::prim {
 
@@ -314,6 +314,87 @@ void split_and_form_rectangle_grids(
     std::reverse(mcast_group_last.begin(), mcast_group_last.end());
 }
 
+GroupNormSplitLayout make_groupnorm_split_layout(
+    uint32_t num_core_cols, uint32_t channels_per_core, uint32_t group_size, uint32_t num_groups, uint32_t tile_width) {
+    GroupNormSplitLayout layout;
+    layout.segments.resize(num_core_cols);
+    layout.left_share_step.assign(num_core_cols, kGroupNormNoShare);
+    layout.right_share_step.assign(num_core_cols, kGroupNormNoShare);
+    for (uint32_t c = 0; c < num_core_cols; ++c) {
+        const uint32_t lo = c * channels_per_core;
+        const uint32_t hi = lo + channels_per_core;
+        std::vector<GroupNormSplitSegment> segs;
+        for (uint32_t g = lo / group_size; g < num_groups && g * group_size < hi; ++g) {
+            const uint32_t a = std::max(lo, g * group_size);
+            const uint32_t b = std::min(hi, (g + 1) * group_size);
+            segs.push_back({a - lo, b - a});
+            const uint32_t span = (((a - lo) % tile_width) + (b - a) + tile_width - 1) / tile_width;
+            layout.block_width_tiles = std::max(layout.block_width_tiles, span);
+        }
+        TT_FATAL(!segs.empty(), "group_norm: channel core {} holds no group", c);
+        const bool has_l = (lo % group_size) != 0;  // column starts inside a group
+        const bool has_r = (hi % group_size) != 0;  // column ends inside a group
+        TT_FATAL(
+            !(segs.size() == 1 && has_l && has_r),
+            "group_norm: a group of {} channels spans more than 2 channel cores of {} channels; not supported",
+            group_size,
+            channels_per_core);
+        // Order: the segment shared with the neighbour is at the same step on both columns.
+        std::vector<GroupNormSplitSegment> interior(segs.begin() + (has_l ? 1 : 0), segs.end() - (has_r ? 1 : 0));
+        const std::optional<GroupNormSplitSegment> l = has_l ? std::optional(segs.front()) : std::nullopt;
+        const std::optional<GroupNormSplitSegment> r = has_r ? std::optional(segs.back()) : std::nullopt;
+        const auto& first = (c % 2 == 0) ? r : l;
+        const auto& second = (c % 2 == 0) ? l : r;
+        auto& ordered = layout.segments[c];
+        size_t next = 0;
+        if (first) {
+            ordered.push_back(*first);
+        } else if (second) {
+            // Keep `second` at step 1, where the neighbour has it: an interior segment, or an empty one if there is
+            // none (e.g. 192 channels, 4 groups on 6 cores: column 2 holds only the tail of group 1).
+            ordered.push_back(
+                next < interior.size() ? interior[next++] : GroupNormSplitSegment{.start = 0, .width = 0});
+        }
+        if (second) {
+            ordered.push_back(*second);
+        }
+        while (next < interior.size()) {
+            ordered.push_back(interior[next++]);
+        }
+        for (uint32_t s = 0; s < ordered.size(); ++s) {
+            if (ordered[s].width == 0) {
+                continue;  // an empty segment also has start == 0
+            }
+            if (has_l && ordered[s].start == 0) {
+                layout.left_share_step[c] = s;
+            }
+            if (has_r && ordered[s].start + ordered[s].width == channels_per_core) {
+                layout.right_share_step[c] = s;
+            }
+        }
+    }
+    for (uint32_t c = 0; c + 1 < num_core_cols; ++c) {
+        TT_FATAL(
+            layout.right_share_step[c] == layout.left_share_step[c + 1],
+            "group_norm: channel cores {} and {} reach their shared group at different steps ({} and {})",
+            c,
+            c + 1,
+            layout.right_share_step[c],
+            layout.left_share_step[c + 1]);
+    }
+    // Columns can hold different segment counts (320 channels, 32 groups on 5 cores: 7, 7, 8, 7, 7), but every core
+    // runs the same number of rounds. Pad the shorter columns with empty segments: an empty segment's mask is all
+    // zero, so it adds nothing to the statistics or the output.
+    size_t max_segments = 0;
+    for (const auto& segs : layout.segments) {
+        max_segments = std::max(max_segments, segs.size());
+    }
+    for (auto& segs : layout.segments) {
+        segs.resize(max_segments, GroupNormSplitSegment{.start = 0, .width = 0});
+    }
+    return layout;
+}
+
 std::pair<uint32_t, uint32_t> find_max_tile_span(uint32_t W, uint32_t group_size, uint32_t tile_width) {
     uint32_t current_position = 0;
     uint32_t max_tile_span = 0;
@@ -374,6 +455,7 @@ uint32_t GroupNormShardedStaticCbSizes::total(const GroupNormShardedCbFlags& fla
     }
     t += ex2pe_CB_size;      // c_17
     t += scalar_tile_size;   // c_26 ones
+    t += split_nbr_CB_size;  // c_24, 0 unless groups span channel cores
     if (flags.pad_correction_active) {
         // c_18 rowvalid + c_19 composed mask, created inline by the sharded factory (the
         // append_group_norm_pad_correction_cbs helper this once referred to no longer exists).
@@ -432,10 +514,16 @@ GroupNormShardedStaticCbSizes compute_sharded_gn_static_cb_sizes(
     const uint32_t H = padded_shape[2] * num_batches;
     const uint32_t W = padded_shape[3];
     const uint32_t group_size = W / num_groups;
-    const uint32_t block_wt = find_max_tile_span(per_core_N, group_size).first;
-
     const uint32_t num_shards_r = H / per_core_M;
     const uint32_t num_shards_c = W / per_core_N;
+    // Groups that span channel cores (#40280): the factory sizes the kernel blocks from the widest segment of the split
+    // layout alone, so the circular buffers must use exactly that width.
+    const bool split_groups = groupnorm_sharded_splits_groups(W, per_core_N, num_groups, per_core_N == W);
+    const uint32_t block_wt =
+        split_groups ? make_groupnorm_split_layout(num_shards_c, per_core_N, group_size, num_groups, tile_width)
+                           .block_width_tiles
+                     : find_max_tile_span(per_core_N, group_size).first;
+
     const uint32_t num_batches_per_core = num_batches > num_shards_r ? num_batches / num_shards_r : 1;
     const uint32_t num_groups_per_core = num_groups > num_shards_c ? num_groups / num_shards_c : 1;
     const uint32_t block_ht = per_core_Mt / num_batches_per_core;
@@ -473,6 +561,8 @@ GroupNormShardedStaticCbSizes compute_sharded_gn_static_cb_sizes(
     // unconditionally; total() only counts them when the correction is active.
     sizes.rowvalid_CB_size = scalar_tile_size;
     sizes.composed_mask_CB_size = block_wt * scalar_tile_size;
+    // Split groups: one tile of neighbour slots on every core (the sender's swap area).
+    sizes.split_nbr_CB_size = split_groups ? single_tile_size : 0;
     return sizes;
 }
 

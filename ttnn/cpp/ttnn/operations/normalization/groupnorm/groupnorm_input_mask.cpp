@@ -44,7 +44,8 @@ ttnn::Tensor create_group_norm_input_mask_impl(
         num_groups % num_cores_across_channel == 0,
         "create_group_norm_input_mask: num_groups ({}) must be divisible by num_cores_across_channel ({}). "
         "The num_virtual_cols / num_cores_across_channel value must evenly divide both "
-        "the channels into tiles and the number of groups.",
+        "the channels into tiles and the number of groups. For a block-sharded input whose groups span "
+        "channel cores, pass input_mask=None (and negative_mask=None) to ttnn.group_norm instead.",
         num_groups,
         num_cores_across_channel);
     int64_t block_wt = find_max_tile_span(num_channel, num_channel / num_groups, tile_width);

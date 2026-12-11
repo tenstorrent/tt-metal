@@ -148,6 +148,44 @@ void split_and_form_rectangle_grids(
 
 std::pair<uint32_t, uint32_t> find_max_tile_span(uint32_t W, uint32_t group_size, uint32_t tile_width = 32);
 
+// Groups that straddle channel cores (#40280). Each channel core takes its channels whatever the group
+// edges are, as segments: a whole group, or the part of one that lies on this core. A group cut by a
+// core edge is a segment on both cores; their senders swap partial sums for it.
+struct GroupNormSplitSegment {
+    uint32_t start;  // core-local channel
+    uint32_t width;  // channels
+};
+inline constexpr uint32_t kGroupNormNoShare = 0xFFFFFFFFu;
+struct GroupNormSplitLayout {
+    // [core column][step]: the segments in the order the kernels process them. Both columns of a shared
+    // group reach it at the same step (even columns: right-shared, left-shared, interior...; odd columns:
+    // left-shared, right-shared, interior...; an empty segment holds step 0 when a column has nothing else
+    // to put there), so no column waits for a neighbour's later work.
+    std::vector<std::vector<GroupNormSplitSegment>> segments;
+    std::vector<uint32_t> left_share_step;   // step of the segment shared with the left column, or kGroupNormNoShare
+    std::vector<uint32_t> right_share_step;  // same, right column
+    uint32_t block_width_tiles = 0;          // tiles spanned by the widest segment
+};
+// Pads every column to the same segment count with empty segments; TT_FATALs if a group touches more than 2 cores.
+GroupNormSplitLayout make_groupnorm_split_layout(
+    uint32_t num_core_cols, uint32_t channels_per_core, uint32_t group_size, uint32_t num_groups, uint32_t tile_width);
+
+// True when a block-sharded layout has a group that crosses a channel-core edge, i.e. exactly the layouts the
+// one-group-per-core checks reject: a core's channels are not whole groups, or the cores do not split num_groups.
+// Shared by the sharded factory and its static CB sizing so both pick the same layout.
+inline bool groupnorm_sharded_splits_groups(
+    uint32_t width, uint32_t per_core_width, uint32_t num_groups, bool is_height_sharding) {
+    if (is_height_sharding || num_groups == 0 || per_core_width == 0 || width < num_groups) {
+        return false;
+    }
+    const uint32_t group_size = width / num_groups;
+    const uint32_t num_cores_c = width / per_core_width;
+    const bool core_edge_cuts_a_group = per_core_width % group_size != 0;
+    const bool cores_do_not_split_groups_evenly =
+        num_groups >= num_cores_c ? num_groups % num_cores_c != 0 : num_cores_c % num_groups != 0;
+    return core_edge_cuts_a_group || cores_do_not_split_groups_evenly;
+}
+
 // Tiles the row-major path keeps resident in c_17 for one per-core group.
 uint32_t groupnorm_tilized_group_tiles(uint32_t block_ht, uint32_t num_out_blocks, uint32_t block_wt);
 
@@ -235,6 +273,7 @@ struct GroupNormShardedStaticCbSizes {
     uint32_t scalar_tile_size = 0;          // c_26 ones -- bf16 even on the legacy fp32 path
     uint32_t rowvalid_CB_size = 0;          // c_18, bf16, 1 tile, pad correction only
     uint32_t composed_mask_CB_size = 0;     // c_19, bf16, block_wt tiles, pad correction only
+    uint32_t split_nbr_CB_size = 0;         // c_24 neighbour slots, groups that span channel cores only
 
     // Total per-core L1 occupied by the static CB region.
     uint32_t total(const GroupNormShardedCbFlags& flags) const;

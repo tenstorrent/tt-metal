@@ -24,6 +24,14 @@ class RefinerModelOptimisations1024x1024BH(RefinerModelOptimisationsBase, ModelO
             force_full_grid=force_full_grid,
         )
 
+        # The base UNet runs sharded GroupNorm on 10 columns; these channel counts do not split into 10 columns.
+        for name in (
+            "SHARDED_GROUPNORM_INPLACE",
+            "SHARDED_GROUPNORM_INPLACE_NEGATIVE",
+            "SHARDED_GROUPNORM_NON_INPLACE",
+        ):
+            self.groupnorm_configs[name]["op_config"]["core_grid"] = ttnn.CoreGrid(y=8, x=8)
+
         self.conv_configs["ABH_128_ADB_WDB_HS"] = ttnn.Conv2dConfig(
             weights_dtype=self.conv_ws_dtype,
             shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
