@@ -247,18 +247,21 @@ private:
     }
 
 #if defined(ENABLE_LLK_ASSERT)
-    // Turns on the page check of a sharded tensor described by `Args`, given the binding token's page check word
-    // offset and this node's page check word (its bank index). Leaves it off for an interleaved tensor, or when the
-    // token has no page check word.
+    // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
+    // this node's page check word: its bank index for a sharded tensor, and the number of its local pages that hold
+    // data for an interleaved tensor. Leaves it off when the token has no page check word, or the page size is not
+    // known.
     template <typename Args>
-    void init_page_check(uint32_t page_check_rta_offset, uint32_t bank_index) noexcept {
-        if constexpr (Args::is_sharded) {
-            if (page_check_rta_offset == tensor_accessor::kNoPageCheckRtaOffset || aligned_page_size_ == 0) {
-                return;
-            }
-            page_layout_ = make_lta_layout<Args>(bank_index);
-            checks_pages_ = true;
+    void init_page_check(uint32_t page_check_rta_offset, uint32_t page_check_word) noexcept {
+        if (page_check_rta_offset == tensor_accessor::kNoPageCheckRtaOffset || aligned_page_size_ == 0) {
+            return;
         }
+        if constexpr (Args::is_sharded) {
+            page_layout_ = make_lta_layout<Args>(page_check_word);
+        } else {
+            page_layout_ = tensor_accessor::LtaLayout{.is_interleaved = true, .num_valid_pages = page_check_word};
+        }
+        checks_pages_ = true;
     }
 
     // Returns the page layout of the sharded tensor described by `Args` in the L1 region of the node with bank

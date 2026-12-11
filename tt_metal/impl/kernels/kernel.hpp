@@ -176,7 +176,8 @@ struct TensorBindingHandle {
     bool is_per_node = false;
     uint32_t addr_rta_offset = 0;  // byte offset of this binding's base-address slot within each node's RTA buffer
     // Byte offset of the node's page check word for the bound tensor within each node's RTA buffer: the word the
-    // device page check reads (the node's bank index).
+    // device page check reads (the node's bank index for a sharded tensor, and the number of the node's local pages
+    // that hold data for an interleaved tensor).
     // Set only for an L1 binding of a kernel compiled in LLK debug mode.
     std::optional<uint32_t> page_check_rta_offset;
 };

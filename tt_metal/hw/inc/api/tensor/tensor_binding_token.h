@@ -263,7 +263,8 @@ inline uint32_t read_page_check_word_at(uint32_t rta_offset) {
 }
 
 // Returns this node's page check word for the tensor bound to `token`, or kNoPageCheckWord when the kernel has none:
-// the node's bank index for the bound tensor.
+// the node's bank index for a sharded tensor, and the number of the node's local pages that hold data for an
+// interleaved tensor.
 // A kernel compiled in LLK debug mode has a page check word for each of its L1 tensor bindings.
 template <uint32_t Cta, uint32_t Addr>
 uint32_t read_page_check_word(const TensorBindingToken<Cta, Addr>& token) {

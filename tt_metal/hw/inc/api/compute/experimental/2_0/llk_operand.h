@@ -108,7 +108,8 @@ template <DataFormat Format, TensorShape Shape>
 ALWI std::uint32_t tile_address(const LLKOperand<Format, Shape>& op, std::uint32_t tile_index) {
     constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
 #if defined(ENABLE_LLK_ASSERT)
-    LLK_ASSERT(holds_data_at(op.page_check, tile_index * stride * 16), "LLK operand tile is in a page with no data");
+    constexpr std::uint32_t stride_bytes = stride * 16;
+    LLK_ASSERT(holds_data_at(op.page_check, tile_index * stride_bytes), "LLK operand tile is in a page with no data");
 #endif
     return op.l1_address + tile_index * stride;
 }

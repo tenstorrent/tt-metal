@@ -954,20 +954,30 @@ void PatchPerNodeAddressRta(
 // device.
 constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
 
+// Returns the number of the pages of an interleaved tensor of `num_pages` pages on `num_banks` banks that bank
+// `bank` holds. They are the bank's first local pages.
+uint32_t NumInterleavedPagesOnBank(uint32_t num_pages, uint32_t num_banks, uint32_t bank) {
+    return bank < num_pages ? (num_pages - bank + num_banks - 1) / num_banks : 0;
+}
+
 // Write each node's page check word for the tensor bound to `handle` into the RTA buffer of every node `kernel` runs
-// on, at the handle's page_check_rta_offset. The word is the node's bank index: its position in the shard grid for a
-// sharded tensor, and its L1 bank for an interleaved tensor.
+// on, at the handle's page_check_rta_offset. For a sharded tensor, the word is the node's bank index: its position
+// in the shard grid. For an interleaved tensor, the word is the number of the node's local pages that hold data.
 // Pre-condition: handle.page_check_rta_offset is set, and the tensor is stored in L1.
 void PatchPageCheckRta(
     Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
     // The shard grid of the bound tensor's TensorSpec is the one whose bank coordinates the device has.
     const BufferShardingArgs sharding_args = tensor.tensor_spec().compute_buffer_sharding_args();
     const std::optional<BufferDistributionSpec>& bds = sharding_args.buffer_distribution_spec();
-    const Allocator& allocator = *tensor.mesh_buffer().get_reference_buffer()->allocator();
+    const Buffer& buffer = *tensor.mesh_buffer().get_reference_buffer();
+    const Allocator& allocator = *buffer.allocator();
     WritePerNodeBindingRtaWord(
         kernel, handle, *handle.page_check_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
             if (!bds.has_value()) {
-                return allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0);
+                return NumInterleavedPagesOnBank(
+                    buffer.num_pages(),
+                    allocator.get_num_banks(BufferType::L1),
+                    allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0));
             }
             const std::vector<CoreCoord>& cores = bds->cores();
             const auto it = std::ranges::find(cores, node);
