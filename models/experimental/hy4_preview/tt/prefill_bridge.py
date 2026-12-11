@@ -511,6 +511,12 @@ class PrefillBridge:
     buffers (the sparse KV gather's output, the ring indexer's gathered keys: 704 + 136 B a cache position a chip)
     from the mesh's TT_CCL instead of allocating a second pair (tt_ccl.py ``scratch_from``). They are written and
     consumed inside one layer of one pass and passes never overlap; it is sharing all the same.
+    ``keep_final_hidden`` (off by default; needs ``kv_only_last_layer=False``): the stack keeps the final hidden state
+    of its last pass and ``final_hidden(row)`` reads one row of it: what DFly2's first draft step needs from the
+    prompt's last row at the hand-off (#68939).
+    ``trace_rows`` (off by default; needs ``use_trace``): the capture also records a pass whose layer-0 input is
+    uploaded rows (TtPrefillRuntimeConfig.trace_embedded_rows): an image prompt's chunks then replay the same capture
+    through ``runtime.prefill_chunk(make_chunk_input_embedded(rows), ..., input_is_embedded=True)`` (#68940).
     """
 
     mesh_device: object
@@ -531,6 +537,8 @@ class PrefillBridge:
     cache_chunk: int | None = None
     own_ccl: bool = False
     share_scratch: bool = False
+    keep_final_hidden: bool = False
+    trace_rows: bool = False
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -633,7 +641,9 @@ class PrefillBridge:
         os.environ.setdefault("PREFILL_TTNN_CACHE", self.weight_cache or DEFAULT_WEIGHT_CACHE)
         os.environ["PREFILL_MAX_SEQ_LEN"] = str(self.max_seq_len)
         adapter = get_adapter("hy4_preview")
-        hf_config = adapter.load_hf_config()
+        hf_config = adapter.load_hf_config()  # (tencent/Hy4 or Hy4-preview: the checkpoint's config.json decides)
+        if self.mtp_levels and not adapter.supports_mtp:
+            raise ValueError("mtp_levels=1: the checkpoint has no MTP layer (tencent/Hy4); build the stack without it")
         hf_config.max_seq_len = self.max_seq_len
         self.indexer_types = tuple(hf_config.indexer_types[: self.num_layers])
         # (the caches' slots: the trunk's layers, then the MTP level's: a full-indexer layer of its own)
@@ -706,6 +716,10 @@ class PrefillBridge:
                     adapter._runtime_cls = restore
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["build_runtime"] = time.perf_counter() - t0
+        if self.keep_final_hidden:
+            assert not params.kv_only_last_layer, "keep_final_hidden: build with kv_only_last_layer=False"
+            self.runtime.model.keep_final_hidden = True
+            self._final_norm = (adapter._checkpoint_dir(), float(hf_config.rms_norm_eps), None)
         t0 = time.perf_counter()
         if not self.decode_stripe:
             # (timing only: the adapter refuses a chunk that writes another stripe; this stack's caches are never
@@ -728,6 +742,9 @@ class PrefillBridge:
                 )
         finally:
             adapter.__dict__.pop("kv_stripe", None)
+        if self.trace_rows:
+            assert self.use_trace, "trace_rows: a traced stack (use_trace=True)"
+            self.runtime.config.trace_embedded_rows = True  # (read by compile's trace preparation)
         self.runtime.compile(self.kv_caches)
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["compile"] = time.perf_counter() - t0
@@ -805,6 +822,40 @@ class PrefillBridge:
         self.seconds.setdefault("prefill", []).append(time.perf_counter() - t0)
         self.lengths[user] = n
         return n
+
+    def final_hidden(self, row: int) -> dict:
+        """keep_final_hidden: row ``row`` (its position within the last pass's chunk; a prompt of N tokens prefilled
+        from 0: ``(N - 1) % chunk``) of the stack's final hidden state, read from the chips that hold it (the
+        sequence over mesh axis 0 in contiguous blocks of chunk / 8, the hidden over axis 1). Returns ``hc_head``
+        [H] (the iHC head's output as the device computed it, bf16 -> fp32) and ``hidden`` [H] fp32 =
+        model.norm(hc_head), the LM head's input and DFly2's ``h_tgt``: the stack has no tail for a checkpoint
+        without MTP (tencent/Hy4), so the final RMSNorm of the one row runs here, in fp32."""
+        import ttnn
+
+        h = self.runtime.model.final_hidden
+        assert h is not None, "no final hidden state: build with keep_final_hidden=True and run a pass"
+        ttnn.synchronize_device(self.mesh_device)
+        shards = ttnn.get_device_tensors(h)
+        cols = MESH[1]
+        first = ttnn.to_torch(shards[0])
+        per = first.reshape(-1, first.shape[-1]).shape[0]
+        r, local = divmod(int(row), per)
+        parts = []
+        for c in range(cols):
+            s = ttnn.to_torch(shards[r * cols + c])
+            parts.append(s.reshape(-1, s.shape[-1])[local].float())
+        pre = torch.cat(parts)
+        path, eps, weight = self._final_norm
+        if weight is None:
+            from pathlib import Path
+
+            from models.demos.deepseek_v3_d_p.tt.runners import hy4_checkpoint
+
+            weight = hy4_checkpoint.Hy4Checkpoint(Path(path)).bf16("model.norm.weight").float()
+            self._final_norm = (path, eps, weight)
+        assert pre.shape == weight.shape, (tuple(pre.shape), tuple(weight.shape))
+        hidden = pre * torch.rsqrt(pre.pow(2).mean() + eps) * weight
+        return {"hc_head": pre, "hidden": hidden}
 
     # ------------------------------------------------------------------------------------------
     # (c) through the host

@@ -244,6 +244,12 @@ class TtPrefillTransformer(LightweightModule):
         self.first_layer_idx = first_layer_idx
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
+        # keep_final_hidden (off by default; a caller sets it after the build): the last rank keeps the final hidden
+        # state of its last forward in ``final_hidden`` (the iHC head's output, then the final norm where the stack
+        # has one), for a caller that reads a row of it (Hy4's DFly2 hand-off, #68939). A kv-only last layer
+        # produces none.
+        self.keep_final_hidden = False
+        self.final_hidden = None
 
         # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP / SP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -404,15 +410,18 @@ class TtPrefillTransformer(LightweightModule):
         # tables whenever the model is sparse too, not only when chunked. Dense single-shot keeps None
         # (rotary_embedding_llama via get_rope_tensors).
         self._has_indexer = resolve_has_indexer(config)
+        self._indexed_rope_args = dict(
+            cache_seq_len_global=max_seq_len if max_seq_len is not None else seq_len,
+            chunk_size_global=seq_len,
+            tail_slack=is_chunked,
+        )
         self.indexed_rope = (
-            self.rope_setup.get_rope_tensors_indexed(
-                cache_seq_len_global=max_seq_len if max_seq_len is not None else seq_len,
-                chunk_size_global=seq_len,
-                tail_slack=is_chunked,
-            )
+            self.rope_setup.get_rope_tensors_indexed(**self._indexed_rope_args)
             if (is_chunked or self._has_indexer)
             else None
         )
+        self.rope_positions_set = False  # set_rope_positions: True while the table holds 3-axis positions
+        self._rope_dirty_windows = set()  # set_rope_positions(windows=): the windows holding 3-axis positions
 
         self.is_balanced = is_balanced
         self.chunk_order = create_balanced_chunk_order(mesh_device.shape[sp_axis]) if is_balanced else None
@@ -540,6 +549,51 @@ class TtPrefillTransformer(LightweightModule):
 
     def indexer_indices_shape(self) -> tuple:
         return self.layers[0].mla.indexer_indices_shape()
+
+    @property
+    def rope_table_rows(self) -> int:
+        """Rows of the whole-cache rope table (``indexed_rope``): the positions :meth:`set_rope_positions` takes."""
+        a = self._indexed_rope_args
+        return a["cache_seq_len_global"] + (a["chunk_size_global"] if a["tail_slack"] else 0)
+
+    def set_rope_positions(self, positions=None, windows=None, force: bool = False) -> None:
+        """Hy4 image prompts (#68940): give the next passes' RoPE (MLA q_pe / k_pe and the indexer's q / k, which all
+        read ``indexed_rope``) 3-axis M-RoPE ``positions`` ``[3, rope_table_rows]`` (``tt/hy4/image_input.py``
+        ``ImagePrompt.rope_positions``), or None to restore the one-axis table. Written in place. The table is the
+        model's, not a slot's: set it before each prompt's passes. A text-only prompt needs no call; after an image
+        prompt, None puts back the values the build wrote.
+
+        ``windows`` (chunk windows: window ``w`` = sequence rows ``[w * chunk, (w + 1) * chunk)``): write only those
+        (``ImagePrompt.rope_windows``: the ones the prompt's passes read whose angles differ), not the whole table
+        (a 4,096-row window is 1 MB of cos + sin against ~35 MB for a 128K table). With None, only the windows
+        written with positions are put back (all of them when ``windows`` is None); ``force`` writes the one-axis
+        values even to a window that holds them (a warm-up of the write)."""
+        assert self.indexed_rope is not None, "only the indexed (chunked / sparse) rope path takes 3-axis positions"
+        dirty = self._rope_dirty_windows
+        if windows is None:
+            if positions is None and not self.rope_positions_set:
+                windows = sorted(dirty)  # (only windows were written: put back those)
+                if not windows:
+                    return
+            else:
+                self.rope_setup.write_rope_tensors_indexed(
+                    self.indexed_rope, **self._indexed_rope_args, positions=positions
+                )
+                self.rope_positions_set = positions is not None
+                dirty.clear()
+                return
+        windows = sorted({int(w) for w in windows})
+        if positions is None and not force and not self.rope_positions_set:
+            windows = [w for w in windows if w in dirty]
+        if not windows:
+            return
+        self.rope_setup.write_rope_windows_indexed(
+            self.indexed_rope, **self._indexed_rope_args, windows=windows, positions=positions
+        )
+        if positions is None:
+            dirty.difference_update(windows)
+        else:
+            dirty.update(windows)
 
     def forward(
         self,
@@ -751,6 +805,9 @@ class TtPrefillTransformer(LightweightModule):
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
                 intermediates["norm"] = self._to_host(h)
+
+        if self.keep_final_hidden:
+            self.final_hidden = h
 
         if return_intermediates and self.is_balanced:
             # Balanced (zigzag) SP shards the sequence in a permuted chunk order; restore the natural

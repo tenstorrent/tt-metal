@@ -1001,7 +1001,7 @@ class AttnLayer:
         self.cache_layer = 0
         self.kv_norm = self.cs = self.positions = self.frames = None
         self.range_start = self.sel_counts = None  # (set_ranges / set_sel_counts)
-        self.kv_norm_eps = 1e-6
+        self.kv_norm_eps = L.low_rank_norm_eps()  # (the run's: 1e-6 Hy4-preview, 1e-5 Hy4; set_kv_norm sets it again)
         if append is not None:
             dram = lambda shape, dtype, layout: ttnn.from_torch(
                 torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32),
@@ -1326,11 +1326,9 @@ class AttnLayer:
         )
         self._programs = {}
         if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
-            from models.experimental.hy4_preview.reference.attention import AttentionConfig
-
             if free and self.kv_norm is not None:
                 ttnn.deallocate(self.kv_norm)
-            self.set_kv_norm(lw.kv_norm, AttentionConfig().norm_eps)
+            self.set_kv_norm(lw.kv_norm, L.low_rank_norm_eps())
             if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
                 from models.experimental.hy4_preview.reference.indexer import IndexerConfig
 
@@ -3257,8 +3255,10 @@ class AttnLayer:
             ttnn.copy_host_to_device_tensor(self._replicated(cs, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.cs)
 
     # ------------------------------------------------------------------------------------------ the latent append
-    def set_kv_norm(self, weight, eps=1e-6):
-        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps."""
+    def set_kv_norm(self, weight, eps=None):
+        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps (None:
+        the run's, fused/projections/layout.py low_rank_norm_eps)."""
+        eps = L.low_rank_norm_eps() if eps is None else eps
         assert self.append is not None and tuple(weight.shape) == (L.KV_LORA,)
         tiles = weight.float().reshape(1, 1, 1, L.KV_LORA).expand(1, 1, 32, L.KV_LORA).contiguous()
         self.kv_norm = ttnn.from_torch(

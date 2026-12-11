@@ -104,6 +104,11 @@ class Hy4Config(GLM53Config):
     # q_a_layernorm / kv_a_layernorm eps. HF hy_v4 builds them as HYV4RMSNorm(rank) without an eps, so its default
     # 1e-6 applies, not rms_norm_eps (1e-5, which the decoder norms use). GLM-5.3 keeps rms_norm_eps.
     LOW_RANK_NORM_EPS = 1e-6
+    # The indexer's k_norm (LayerNorm) eps on the prefill device: 1e-6, what tt/mla/indexer.py always used (vLLM hy_v4
+    # nvidia/attention.py:132 has the same). transformers hy_v4 / hy_v4_vl and our references use rms_norm_eps (1e-5).
+    INDEX_K_NORM_EPS = 1e-6
+    # Which checkpoint these constants describe (reference/hy4_identity.py): the stamp of every converted file names it.
+    MODEL_FAMILY = "hy4_preview"
 
     # --- iHC hyper-connections (#65891; tt/hy4/ihc.py, gated by ENABLE_IHC in the prefill block) ----
     ENABLE_IHC = True
@@ -211,6 +216,15 @@ def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config
     problems: list[str] = []
     if cfg.get("model_type") != HF_MODEL_TYPE:
         problems.append(f"model_type {cfg.get('model_type')!r} != {HF_MODEL_TYPE!r}")
+    # Hy4's (hy_v4_vl) text_config is also model_type hy_v4; what tells it apart is read here and refused: this stack
+    # has no qk_norm and builds one-axis RoPE tables. Hy4's config.json goes through hy4_vl_config.py (#68937).
+    if cfg.get("architectures", ["HYV4ForCausalLM"]) != ["HYV4ForCausalLM"]:
+        problems.append(f"architectures {cfg.get('architectures')!r} != ['HYV4ForCausalLM'] (Hy4: hy4_vl_config.py)")
+    if cfg.get("qk_norm", False) is not False:
+        problems.append(f"qk_norm={cfg.get('qk_norm')!r}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
+    mrope = sorted(k for k in (cfg.get("rope_parameters") or {}) if k.startswith("mrope"))
+    if mrope:
+        problems.append(f"rope_parameters has {mrope}: not part of Hy4-preview (Hy4: hy4_vl_config.py)")
     for key, const in _JSON_TO_CONSTANT.items():
         if key not in cfg:
             problems.append(f"config.json has no {key!r} (expected {const}={getattr(model_cfg, const)!r})")
@@ -243,6 +257,39 @@ def validate_hy4_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4Config
     if cfg.get("use_mla", True) is not True or cfg.get("use_dsa", True) is not True:
         problems.append("use_mla / use_dsa must both be true")
     return problems
+
+
+def _low_rank_norm_eps(model_cfg: type) -> float:
+    """``model_cfg.LOW_RANK_NORM_EPS``, or the value ``HY4_LOW_RANK_NORM_EPS`` forces (reference/hy4_identity.py)."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import eps_override, low_rank_norm_eps
+
+    return low_rank_norm_eps() if eps_override() is not None else float(model_cfg.LOW_RANK_NORM_EPS)
+
+
+def hy4_hf_config_from_json(
+    config_dict: Mapping[str, Any], max_seq: int = 8192, model_cfg: Optional[type] = None
+) -> types.SimpleNamespace:
+    """``hy4_hf_config`` from a parsed config.json of EITHER checkpoint: Hy4-preview's (``hy_v4``, read against
+    ``Hy4Config``) or Hy4's (``hy_v4_vl``: the whole file checked by ``hy4_vl_config.read_hy4_vl_config``, its
+    ``text_config`` read against ``Hy4VLTextConfig``: no MTP layer, low-rank norm eps 1e-5). ``model_cfg`` (optional)
+    must be of the same checkpoint: a preview class with a Hy4 config.json, or the reverse, raises."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import FAMILY_HY4, CheckpointMismatch, family_of_config
+    from models.demos.deepseek_v3_d_p.reference.hy4_vl_config import Hy4VLTextConfig, backbone_dict, read_hy4_vl_config
+
+    family = family_of_config(config_dict)
+    if family == FAMILY_HY4:
+        model_cfg = model_cfg or Hy4VLTextConfig
+        if not issubclass(model_cfg, Hy4VLTextConfig):
+            raise CheckpointMismatch(
+                f"a Hy4 (hy_v4_vl) config.json with the Hy4-preview constants {model_cfg.__name__}"
+            )
+        return hy4_hf_config(
+            max_seq=max_seq, config_dict=backbone_dict(read_hy4_vl_config(config_dict).text), model_cfg=model_cfg
+        )
+    model_cfg = model_cfg or Hy4Config
+    if issubclass(model_cfg, Hy4VLTextConfig):
+        raise CheckpointMismatch(f"a Hy4-preview (hy_v4) config.json with the Hy4 constants {model_cfg.__name__}")
+    return hy4_hf_config(max_seq=max_seq, config_dict=config_dict, model_cfg=model_cfg)
 
 
 def hy4_hf_config(
@@ -319,8 +366,13 @@ def hy4_hf_config(
         mla_use_output_gate=bool(model_cfg.USE_OUTPUT_GATE),
         # Read by ttMLA: the per-head sink goes to sparse_sdpa as attention_sink, cached as attn_sink (#65921).
         mla_learnable_sink=bool(model_cfg.USE_LEARNABLE_SINK),
-        # Read by ttMLA (ttMLA.low_rank_norm_eps): the q_a / kv_a layernorm eps (HYV4RMSNorm's default).
-        mla_low_rank_norm_eps=model_cfg.LOW_RANK_NORM_EPS,
+        # Read by ttMLA (ttMLA.low_rank_norm_eps): the q_a / kv_a layernorm eps: the preview's HYV4RMSNorm default 1e-6,
+        # Hy4's rms_norm_eps 1e-5 (Hy4VLTextConfig). HY4_LOW_RANK_NORM_EPS forces it (a control run only; logged).
+        mla_low_rank_norm_eps=_low_rank_norm_eps(model_cfg),
+        # Read by TtIndexer.write_k: the index key's LayerNorm eps (absent = 1e-6, the preview's device value).
+        index_k_norm_eps=model_cfg.INDEX_K_NORM_EPS,
+        # Which checkpoint (reference/hy4_identity.py FAMILY_*): the adapter keys the weight cache and MTP by it.
+        model_family=model_cfg.MODEL_FAMILY,
         # --- iHC (#65891); not read by the prefill stack yet ---
         enable_ihc=bool(model_cfg.ENABLE_IHC),
         hc_mult=model_cfg.HC_MULT,

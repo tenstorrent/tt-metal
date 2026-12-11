@@ -482,3 +482,126 @@ class RotarySetup:
         )
 
         return {"cos_matrix": cos_matrix, "sin_matrix": sin_matrix, "trans_matrix": trans_matrix}
+
+    def write_rope_tensors_indexed(
+        self,
+        rope_tensors: dict,
+        cache_seq_len_global: int,
+        chunk_size_global: int,
+        tail_slack: bool = False,
+        positions: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Rewrite, in place, the cos/sin of a table built by :meth:`get_rope_tensors_indexed` (same arguments):
+        for 3-axis (M-RoPE) ``positions`` ``[3, table rows]``, or back to the one-axis table with None (Hy4 image
+        prompts, #68940). The device buffers keep their addresses, so a captured trace still reads them; the trans
+        matrix does not change. A text-only prompt never calls this."""
+        if self.use_nope:
+            return
+        cos, sin = indexed_cos_sin_host(
+            self.hf_config, self.sp_factor, cache_seq_len_global, chunk_size_global, tail_slack, positions=positions
+        )
+        shard_dims = [None, None]
+        shard_dims[self.sp_axis] = 2
+        mapper = ttnn.ShardTensor2dMesh(self.mesh_device, dims=shard_dims, mesh_shape=self.mesh_device.shape)
+        for name, host in (("cos_matrix", cos), ("sin_matrix", sin)):
+            dst = rope_tensors[name]
+            src = ttnn.from_torch(host, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper)
+            assert tuple(src.shape) == tuple(dst.shape), (name, tuple(src.shape), tuple(dst.shape))
+            ttnn.copy_host_to_device_tensor(src, dst)
+
+    def write_rope_windows_indexed(
+        self,
+        rope_tensors: dict,
+        cache_seq_len_global: int,
+        chunk_size_global: int,
+        tail_slack: bool = False,
+        windows=(),
+        positions: Optional[torch.Tensor] = None,
+    ) -> None:
+        """:meth:`write_rope_tensors_indexed` for only the chunk windows ``windows`` of the table: window ``w`` is
+        sequence rows ``[w * chunk, (w + 1) * chunk)``, which the block-cyclic layout puts at local rows
+        ``[w * chunk / sp, (w + 1) * chunk / sp)`` of every SP chip. Each window's rows are uploaded (``chunk`` rows
+        of cos and of sin, SP-sharded) and written in place by ``ttnn.fill_cache`` at that local offset; the rest of
+        the table is untouched. Same values as the whole-table write for those rows. ``positions`` ``[3, table
+        rows]`` as there (only the windows' columns are read), or None for the one-axis values."""
+        if self.use_nope or not windows:
+            return
+        chunk_local = chunk_size_global // self.sp_factor
+        shard_dims = [None, None]
+        shard_dims[self.sp_axis] = 2
+        mapper = ttnn.ShardTensor2dMesh(self.mesh_device, dims=shard_dims, mesh_shape=self.mesh_device.shape)
+        blocks = indexed_cos_sin_windows_host(
+            self.hf_config, cache_seq_len_global, chunk_size_global, tail_slack, windows, positions=positions
+        )
+        for w, (cos, sin) in zip(windows, blocks):
+            for name, host in (("cos_matrix", cos), ("sin_matrix", sin)):
+                dst = rope_tensors[name]
+                src = ttnn.from_torch(
+                    host, device=self.mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=mapper
+                )
+                ttnn.fill_cache(dst, src, 0, update_idx=w * chunk_local)
+                ttnn.deallocate(src)
+
+
+def indexed_cos_sin_windows_host(
+    hf_config: PretrainedConfig,
+    cache_seq_len_global: int,
+    chunk_size_global: int,
+    tail_slack: bool,
+    windows,
+    positions: Optional[torch.Tensor] = None,
+) -> list:
+    """Per window ``w`` of ``windows``: the host cos/sin ``[1, 1, chunk, rope_dim]`` of sequence rows ``[w * chunk,
+    (w + 1) * chunk)`` in natural order, the values :func:`indexed_cos_sin_host` puts there (an SP shard of the
+    block hands chip ``c`` the rows its local window ``w`` holds)."""
+    table_seq_len = cache_seq_len_global + (chunk_size_global if tail_slack else 0)
+    cos, sin = get_cos_sin_matrix(hf_config, num_positions=table_seq_len)
+    cos, sin = cos[..., :table_seq_len, :], sin[..., :table_seq_len, :]
+    if positions is not None:
+        from models.demos.deepseek_v3_d_p.tt.hy4.image_input import MROPE_SECTION, mrope_gather
+
+        section = tuple(getattr(hf_config, "mrope_section", None) or MROPE_SECTION)
+        cos, sin = mrope_gather(cos, sin, positions, interleave=True, section=section)
+    out = []
+    for w in windows:
+        assert (
+            0 <= w and (w + 1) * chunk_size_global <= table_seq_len
+        ), f"window {w} outside a {table_seq_len}-row table"
+        rows = slice(w * chunk_size_global, (w + 1) * chunk_size_global)
+        out.append((cos[..., rows, :].contiguous(), sin[..., rows, :].contiguous()))
+    return out
+
+
+def indexed_cos_sin_host(
+    hf_config: PretrainedConfig,
+    sp: int,
+    cache_seq_len_global: int,
+    chunk_size_global: int,
+    tail_slack: bool = False,
+    positions: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The host cos/sin ``[1, 1, rows, rope_dim]`` that ``RotarySetup.get_rope_tensors_indexed`` uploads (the same
+    steps: interleaved one-axis table, block-cyclic reorder for the SP shard).
+
+    ``positions`` ``[3, rows]`` (rows = the cache plus the tail slack, natural sequence order) makes it the M-RoPE
+    table (Hy4 image prompts, #68940): row ``i`` takes, per frequency, the one-axis row of that frequency's axis
+    position (``tt/hy4/image_input.py`` ``mrope_gather``), before the reorder. None: the one-axis table.
+    """
+    chunk_local = chunk_size_global // sp
+    table_seq_len = cache_seq_len_global + (chunk_size_global if tail_slack else 0)
+
+    cos_matrix_torch, sin_matrix_torch = get_cos_sin_matrix(hf_config, num_positions=table_seq_len)
+    cos_matrix_torch = cos_matrix_torch[..., :table_seq_len, :]
+    sin_matrix_torch = sin_matrix_torch[..., :table_seq_len, :]
+
+    if positions is not None:
+        from models.demos.deepseek_v3_d_p.tt.hy4.image_input import MROPE_SECTION, mrope_gather
+
+        section = tuple(getattr(hf_config, "mrope_section", None) or MROPE_SECTION)
+        cos_matrix_torch, sin_matrix_torch = mrope_gather(
+            cos_matrix_torch, sin_matrix_torch, positions, interleave=True, section=section
+        )
+
+    cos_matrix_torch = block_cyclic_reorder(cos_matrix_torch, chunk_local, sp, seq_dim=2)
+    sin_matrix_torch = block_cyclic_reorder(sin_matrix_torch, chunk_local, sp, seq_dim=2)
+    return cos_matrix_torch, sin_matrix_torch

@@ -12,7 +12,9 @@ Env: HY4_DM_LAYERS (6 | 78), HY4_TTFT_CHUNK (4096; another value builds a stack 
 decode's), HY4_TTFT_MAX_SEQ (131072), HY4_TTFT_CTX (contexts, "0,8192,32768,94208"), HY4_TTFT_NEW (new tokens,
 "32,512,1024,1600,2048,4096" cut to the chunk), HY4_TTFT_REPS (5), HY4_PDM_SHARED (layers with one copy of the experts:
 the stack runs them sliced), HY4_TTFT_MARKS (1: the stage split), HY4_TTFT_OVERLAP (0: the stack built without its sub-device window around
-dispatch: a one-segment capture), HY4_PD_PREFILL (tp32).
+dispatch: a one-segment capture), HY4_PD_PREFILL (tp32), HY4_TTFT_IDS_JSON (a golden's metadata.json: its ``token_ids``
+are the prompt, repeated to the length needed; default the 3,000-token decode golden's prompt).
+The fill of [0, max context) is also reported in total: its passes' seconds summed and the tokens a second.
 Lines start with HY4_TTFT.
 """
 
@@ -209,7 +211,13 @@ def test_prefill_pass_time(mesh_device, case):
         f", trims {os.environ['HY4_SHARED_TRIMS'] or 'none'}"
         f"{', stage marks' if MARKS else ''}{'' if OVERLAP is None else f', overlap_dispatch {OVERLAP}'}]"
     )
-    ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
+    ids_json = os.environ.get("HY4_TTFT_IDS_JSON")
+    if ids_json:
+        import json
+
+        ids3000 = [int(t) for t in json.loads(open(ids_json).read())["token_ids"]]
+    else:
+        ids3000 = [int(t) for t in TD.golden_of(3000)["input_ids"]]
     top = max(CTXS)
     assert top % CHUNK == 0 and top + CHUNK <= MAX_SEQ, (top, CHUNK, MAX_SEQ)
     ids = (ids3000 * ((top + 2 * CHUNK) // len(ids3000) + 1))[: top + 2 * CHUNK]
@@ -292,6 +300,17 @@ def test_prefill_pass_time(mesh_device, case):
                 f"HY4_TTFT {label} FILL of [0, {top}) by {len(fill)} full passes, replay ms by start: "
                 + ", ".join(f"{fill[i][0]}: {1e3 * fill[i][1]['replay']:.1f}" for i in picks)
                 + f"; first pass {1e3 * fill[0][1]['pass']:.1f} ms"
+            )
+            total = sum(f[1]["pass"] for f in fill)
+            passes = sorted(f[1]["pass"] for f in fill)
+            logger.info(
+                f"HY4_TTFT {label} FILL TOTAL [0, {top}): {len(fill)} passes in {total:.3f} s (replays "
+                f"{sum(f[1]['replay'] for f in fill):.3f} s), {top / total:.0f} tokens/s; pass min / median / max ms "
+                f"{1e3 * passes[0]:.1f} / {1e3 * statistics.median(passes):.1f} / {1e3 * passes[-1]:.1f}"
+            )
+            logger.info(
+                f"HY4_TTFT {label} FILL EVERY PASS [0, {top}), pass ms in order of start: "
+                + " ".join(f"{1e3 * f[1]['pass']:.1f}" for f in fill)
             )
         # by new tokens and by context
         for ctx in CTXS:

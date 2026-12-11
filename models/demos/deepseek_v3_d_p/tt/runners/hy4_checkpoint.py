@@ -389,8 +389,10 @@ def load_hy4_mtp_state_dict(
     ``model.mtp_layers.0``. ``mtp_layer_idx`` is the index the block is built at (its cache keys; ``config``'s
     indexer map must already cover it, ``enable_mtp_indexer_slot``). The layer has no iHC tensors: it is a
     plain-residual MoE decoder layer with its own (full) indexer, the learnable sink and the output gate."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import require_mtp_layer
     from models.demos.deepseek_v3_d_p.tt.hy4.ihc import without_ihc
 
+    require_mtp_layer(checkpoint_path, "the prefill stack's MTP level")
     ckpt = _Hy4MtpCheckpoint(checkpoint_path, mtp_layer_idx)
     mtp = {}
     for src, name in HY4_MTP_KEYS.items():

@@ -25,6 +25,12 @@ from its explicit ``indexer_types`` by ``full_indexer_rank``. What it changes:
     half compares directly (``kv_pe_interleave = False``).
   * KV stripe: the caches are allocated as GLM-5.3's, but on a 32-chip mesh the prefill chunk must write
     128-token blocks (chunk 4096), the layout decode reads (``tt/hy4/kv_cache.py``, #65886).
+
+The same adapter runs tencent/Hy4 (``hy_v4_vl``, #68944): the checkpoint's config.json decides
+(``reference/hy4_identity.py``). For Hy4 the config is its ``text_config`` read against ``Hy4VLTextConfig`` (no MTP layer,
+low-rank norm eps 1e-5, index key norm eps 1e-5), the weight cache lives under ``hy4_{arch}_{N}dev`` instead of
+``hy4_preview_{arch}_{N}dev``, and the MTP level is refused. Every weight-cache directory carries the stamp of the
+checkpoint it was built from (``checkpoint.stamp.json``) and is refused for another checkpoint.
 """
 
 from __future__ import annotations
@@ -37,11 +43,13 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.reference import hy4_identity as hy4_id
 from models.demos.deepseek_v3_d_p.reference.hy4.paths import HY4_PREFILL_TRACE_DEFAULT
 from models.demos.deepseek_v3_d_p.reference.hy4_config import (
     Hy4Config,
     Hy4TP32Config,
     hy4_hf_config,
+    hy4_hf_config_from_json,
     load_hy4_config_json,
 )
 from models.demos.deepseek_v3_d_p.tt.hy4.layout import HY4_L1_SMALL_SIZE, resolve_layout
@@ -56,6 +64,31 @@ ALLOW_PENDING_DELTAS_ENV = "PREFILL_HY4_ALLOW_PENDING_DELTAS"
 # that implements one deletes its entry here.
 # (iHC, #65891, is implemented: tt/hy4/ihc.py, TtPrefillBlock / TtPrefillTransformer with ENABLE_IHC.)
 PENDING_DELTAS: dict = {}
+
+# The stamp file of a weight-cache directory: the checkpoint it was built from (reference/hy4_identity.py).
+CACHE_STAMP_FILE = "checkpoint.stamp.json"
+
+
+def model_classes(family: str) -> tuple:
+    """(constants on a test / dev layout, constants on tp32) of a checkpoint family."""
+    if family == hy4_id.FAMILY_HY4:
+        from models.demos.deepseek_v3_d_p.reference.hy4_vl_config import Hy4VLTextConfig, Hy4VLTP32Config
+
+        return Hy4VLTextConfig, Hy4VLTP32Config
+    return Hy4Config, Hy4TP32Config
+
+
+def check_cache_stamp(path: Path, want: Optional[dict]) -> None:
+    """The weight-cache directory ``path`` against the run's checkpoint stamp ``want``: stamped -> must match; no stamp
+    and files in it -> converted before the stamp, i.e. from the preview (refused for Hy4); empty -> stamped now."""
+    if want is None:
+        return  # (no readable checkpoint: the constants alone; nothing to compare)
+    stamp_file = path / CACHE_STAMP_FILE
+    have = hy4_id.read_stamp_file(stamp_file)
+    if have is None and not any(p.name != CACHE_STAMP_FILE for p in path.iterdir()):
+        hy4_id.write_stamp_file(stamp_file, want)
+        return
+    hy4_id.check_checkpoint_stamp(have, want, f"weight cache {path}")
 
 
 def pending_deltas(hf_config) -> list[str]:
@@ -73,9 +106,8 @@ class Hy4Adapter(GLM53Adapter):
     # Golden traces come from #65919 (HF hy_v4); PREFILL_TRACE_DIR points the producer at one. The default is the
     # golden generator's own (reference/hy4/paths.py: the 32K interleaved-RoPE trace under HY4_GOLDEN_ROOT).
     prefill_trace_default = HY4_PREFILL_TRACE_DEFAULT
-    # MTP: Hy4's layer is model.mtp_layers.0, read by hy4_checkpoint.load_hy4_mtp_state_dict (TtHy4Runtime); it has no
-    # iHC and is seeded by norm(hc_head(streams)).
-    supports_mtp = True
+    # MTP: Hy4-preview's layer is model.mtp_layers.0, read by hy4_checkpoint.load_hy4_mtp_state_dict (TtHy4Runtime); it
+    # has no iHC and is seeded by norm(hc_head(streams)). Hy4 has none: ``supports_mtp`` (below) is False for it.
     # More CCL programs than GLM-5.3 on the tp32 layout; see HY4_L1_SMALL_SIZE (tt/hy4/layout.py).
     l1_small_size = HY4_L1_SMALL_SIZE
     # iHC: the residual a pipeline stage hands the next is the 4 packed fp32 streams.
@@ -104,17 +136,39 @@ class Hy4Adapter(GLM53Adapter):
     golden_pe_rope = "interleaved"
 
     def _checkpoint_dir(self) -> str:
-        return os.environ.get("PREFILL_HF_MODEL") or os.environ.get(self.env_var, "") or self.hf_model_default
+        # (both variables set: they must name one checkpoint; hy4_identity.run_checkpoint_dir raises otherwise)
+        return hy4_id.run_checkpoint_dir(default=self.hf_model_default)
+
+    def checkpoint_family(self) -> str:
+        """``hy4`` (tencent/Hy4) or ``hy4_preview`` from the checkpoint's config.json, after checking that config
+        against the checkpoint's tensor names (a config of one checkpoint over the other's weights raises). No
+        readable config.json: the preview, as before."""
+        d = Path(self._checkpoint_dir())
+        if not (d / "config.json").is_file():
+            return hy4_id.FAMILY_PREVIEW
+        return hy4_id.check_config_matches_weights(d)
+
+    def checkpoint_stamp(self) -> Optional[dict]:
+        d = Path(self._checkpoint_dir())
+        return hy4_id.checkpoint_stamp(d) if (d / "config.json").is_file() else None
+
+    @property
+    def supports_mtp(self) -> bool:
+        """The preview has an MTP layer (model.mtp_layers.0); Hy4 has none (num_nextn_predict_layers 0)."""
+        return self.checkpoint_family() != hy4_id.FAMILY_HY4
 
     def load_hf_config(self):
-        """Hand-built ``hy_v4`` config. If the checkpoint's config.json is readable it is validated against
-        ``Hy4Config`` (a mismatch raises) and supplies ``indexer_types``; otherwise the constants do. The
-        runner overwrites ``max_seq_len`` afterwards; seed the builder with it so the rope config agrees."""
+        """Hand-built ``hy_v4`` config. If the checkpoint's config.json is readable it is validated against the
+        constants of its checkpoint (``Hy4Config`` for Hy4-preview's ``hy_v4``; ``Hy4VLTextConfig`` for Hy4's
+        ``hy_v4_vl``, whose ``text_config`` is the backbone) and supplies ``indexer_types``; otherwise the preview's
+        constants do. The runner overwrites ``max_seq_len`` afterwards; seed the builder with it so the rope config
+        agrees."""
         max_seq = int(os.environ.get("PREFILL_MAX_SEQ_LEN", 8192))
         cfg_json = Path(self._checkpoint_dir()) / "config.json"
         if cfg_json.is_file():
-            logger.info(f"Hy4: building the hy_v4 config from {cfg_json} (validated against Hy4Config)")
-            return hy4_hf_config(max_seq=max_seq, config_dict=load_hy4_config_json(cfg_json))
+            family = self.checkpoint_family()
+            logger.info(f"Hy4: building the hy_v4 config from {cfg_json} ({family}, validated against its constants)")
+            return hy4_hf_config_from_json(load_hy4_config_json(cfg_json), max_seq=max_seq)
         logger.warning(f"Hy4: no config.json at {cfg_json}; using the Hy4Config constants")
         return hy4_hf_config(max_seq=max_seq)
 
@@ -136,8 +190,11 @@ class Hy4Adapter(GLM53Adapter):
         key = mesh_cache_key(mesh_shape, sp_axis)
         if layout is not None:
             key = layout.cache_key(key)
-        path = Path(root) / f"{self.name}_{'bh' if is_blackhole() else 'wh'}_{ttnn.get_num_devices()}dev" / key
+        # (the checkpoint family names the directory: hy4_preview_* as before for the preview, hy4_* for Hy4)
+        family = self.checkpoint_family()
+        path = Path(root) / f"{family}_{'bh' if is_blackhole() else 'wh'}_{ttnn.get_num_devices()}dev" / key
         path.mkdir(parents=True, exist_ok=True)
+        check_cache_stamp(path, self.checkpoint_stamp())
         return path
 
     def _check_layout(self, params) -> None:
@@ -194,7 +251,8 @@ class Hy4Adapter(GLM53Adapter):
         """The model-constants class for this mesh: ``Hy4TP32Config`` (2D-TP shared expert and dense FFN, #65890) on a
         layout that asks for it (tp32), ``Hy4Config`` otherwise (the dev layout and test meshes)."""
         layout = self._resolve_layout(params.sp_factor, params.tp_factor, params.sp_axis)
-        return Hy4TP32Config if layout is not None and layout.ffn_2d_tp else Hy4Config
+        base, tp32 = model_classes(self.checkpoint_family())
+        return tp32 if layout is not None and layout.ffn_2d_tp else base
 
     def apply_layout_to_config(self, hf_config, params) -> None:
         """The layout's model-config switches: ``mla_2d_tp`` on tp32 (ttMLA2DTP + TtIndexer2D, #65885 / #65887). A
@@ -203,9 +261,22 @@ class Hy4Adapter(GLM53Adapter):
         if layout is not None:
             layout.apply_to_config(hf_config)
 
+    def _check_family(self, hf_config, params) -> None:
+        """The config the runtime is built from and the checkpoint it reads must be of one family, and Hy4 has no
+        MTP level."""
+        family = self.checkpoint_family()
+        cfg_family = getattr(hf_config, "model_family", hy4_id.FAMILY_PREVIEW)
+        if cfg_family != family:
+            raise hy4_id.CheckpointMismatch(
+                f"the config is {cfg_family}'s but the checkpoint at {self._checkpoint_dir()} is {family}'s"
+            )
+        if family == hy4_id.FAMILY_HY4 and getattr(params, "mtp_levels", 0):
+            raise ValueError("Hy4 (tencent/Hy4) has no MTP layer (num_nextn_predict_layers 0): mtp_levels must be 0")
+
     def build_runtime(self, *, mesh_device, hf_config, params):
         self._check_layout(params)
         self._check_pending_deltas(hf_config)
+        self._check_family(hf_config, params)
         self.apply_layout_to_config(hf_config, params)
         # Shadows the class attribute for this adapter instance only; the runtime config reads it.
         self.model_config = self.model_config_for(params)

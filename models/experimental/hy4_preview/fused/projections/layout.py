@@ -74,7 +74,23 @@ IDX_DIM = 128
 HEADS_PER_CHIP = HEADS // CHIPS
 ROW_TILE_BYTES = 2 * TILE * ROWS
 TILE_BYTES = {"bfp8": 1088, "bfp4": 576, "bf16": 2048}
-NORM_EPS = 1e-6
+NORM_EPS = 1e-6  # the preview's q_a_layernorm eps, and the kernel's when it is given no HY4_LOW_RANK_NORM_EPS
+
+
+def low_rank_norm_eps() -> float:
+    """The q_a / kv_a layernorm eps of the run's checkpoint: 1e-6 for Hy4-preview, 1e-5 for tencent/Hy4
+    (models/demos/deepseek_v3_d_p/reference/hy4_identity.py)."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import low_rank_norm_eps as run_eps
+
+    return run_eps()
+
+
+def norm_eps_defines(eps=None) -> list:
+    """The kernel define for the q_a norm's eps (kernels/proj_sfpu.hpp): none for the preview's 1e-6 (the kernel's
+    own default, so its programs are what they were), HY4_LOW_RANK_NORM_EPS otherwise."""
+    eps = low_rank_norm_eps() if eps is None else float(eps)
+    return [] if eps == NORM_EPS else [("HY4_LOW_RANK_NORM_EPS", f"{eps!r}f")]
+
 
 # finishing modes of a unit (kernels/proj_sfpu.hpp)
 FIN_NONE, FIN_SCALE, FIN_SIGMOID, FIN_STAT, FIN_NORM, FIN_NORM_ROPE, FIN_GATE, FIN_ROUND = range(8)
@@ -416,8 +432,10 @@ def pre_golden(y, scale, w, cos=None, sin=None):
     return out
 
 
-def norm_scalar(lanes, n=Q_LORA, eps=NORM_EPS):
-    """Lane sums [8, 8] of a row's squares, summed over the chips -> rsqrt(mean + eps) [8]."""
+def norm_scalar(lanes, n=Q_LORA, eps=None):
+    """Lane sums [8, 8] of a row's squares, summed over the chips -> rsqrt(mean + eps) [8]. eps: the run's
+    (low_rank_norm_eps()) unless given."""
+    eps = low_rank_norm_eps() if eps is None else eps
     return torch.rsqrt(lanes.double().sum(dim=1) / n + eps).float()
 
 

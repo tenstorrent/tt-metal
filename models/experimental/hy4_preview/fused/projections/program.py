@@ -284,7 +284,8 @@ class ProjProgram:
         assert rows in (L.ROWS, 2 * L.ROWS) and (rows == L.ROWS or fidelity != "custom_mm"), (rows, fidelity)
         self.rows = rows
         self.row_tile = 2 * L.TILE * rows
-        self.defines = [("ROWS", str(rows))] + list(defines)
+        # (the q_a norm's eps: no define for the preview's 1e-6, the kernel's default; layout.norm_eps_defines)
+        self.defines = [("ROWS", str(rows))] + list(defines) + L.norm_eps_defines()
         self.rect = (0, 0, pl.grid[0] - 1, pl.grid[1] - 1) if rect is None else tuple(rect)
         x0, y0, x1, y1 = self.rect
         assert 0 <= x0 <= x1 < pl.grid[0] and 0 <= y0 <= y1 < pl.grid[1], self.rect
@@ -713,7 +714,8 @@ def query_units(w, nope_ct=3, absorb_ct=4):
     in    input buffer: q_a [8, 2048] whole as 64 BF16 row tiles (the gather of every chip's pre tiles 0..1: Xa),
           then one cos and one sin tile of the rows' positions (layout.rope_tile of the interleaved tables);
           parameter page: lanes[8][8] = the lane sums of q_a's squares summed over the 32 chips (the statistic
-          tiles of Xa; the units take rsqrt(sum / 2048 + 1e-6) of them) and scale[8] = 1.
+          tiles of Xa; the units take rsqrt(sum / 2048 + eps) of them, eps the run's low-rank norm eps:
+          layout.low_rank_norm_eps) and scale[8] = 1.
     out   output buffer: head j of the chip at tiles 18 j .. 18 j + 17 = its absorbed query for the 8 rows,
           [8, 576] = (q_nope W_k | q_rope with RoPE), BF16, the cache's frame, not scaled by the softmax scale:
           row u of it is row (2 c + j) % 8 of page (u, c // 4) of the sparse attention's q

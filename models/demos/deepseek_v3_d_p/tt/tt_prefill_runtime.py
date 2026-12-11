@@ -114,6 +114,10 @@ class TtPrefillRuntimeConfig:
     tp_shard_kv: Optional[bool] = None
     # The chunk the KV caches are striped by when it is not chunk_size (0 = chunk_size): PrefillRunParams.cache_chunk.
     cache_chunk: int = 0
+    # use_trace, first rank, without MTP / DFlash: the capture also records a pass whose layer-0 input is rows the
+    # host uploaded instead of the embedding of the ids (Hy4 image prompts, #68940): prefill_chunk(input_is_embedded=
+    # True) then replays the same capture with that input. Off by default (the capture is the ids-only one).
+    trace_embedded_rows: bool = False
 
     @property
     def cache_chunk_size(self) -> int:
@@ -238,6 +242,7 @@ class TtPrefillRuntime:
         self._trace_mtp_tokens = None  # MTP: persistent home of the lookahead ids
         self._trace_mtp_chunk_ids = None  # MTP, non-first rank: persistent home of the chunk ids
         self._trace_mtp_geometry = None  # MTP, last rank: per-chunk level geometry the replay reads
+        self._trace_rows = None  # trace_embedded_rows: persistent home of a chunk's uploaded layer-0 rows
         self._send_warmup_activation = None
         self._trace_indices_in = None
         self._trace_indices_out = None
@@ -817,6 +822,33 @@ class TtPrefillRuntime:
             )
         return self.make_placeholder_activation()
 
+    def make_chunk_input_embedded(self, rows: torch.Tensor, chunk_start: int = 0) -> ttnn.Tensor:
+        """:meth:`make_chunk_input` for a chunk whose layer-0 input the host built (``[chunk_size, hidden]``, natural
+        order): Hy4 image prompts (#68940), whose visual rows replace the image pads' embedding rows. Pass the result
+        to ``prefill_chunk(..., input_is_embedded=True)``. First rank; on the traced path with ``trace_embedded_rows``.
+        """
+        from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_embedded_input
+
+        assert self.config.is_first_rank, "only the first rank takes the layer-0 input rows"
+        assert rows.shape == (
+            self.config.chunk_size,
+            self.hf_config.hidden_size,
+        ), f"rows {tuple(rows.shape)} != ({self.config.chunk_size}, {self.hf_config.hidden_size})"
+        return prepare_prefill_embedded_input(
+            rows,
+            self.mesh_device,
+            self.config.sp_factor,
+            self.config.mesh_shape,
+            self.config.sp_axis,
+            chunk_start=chunk_start,
+        )
+
+    def set_rope_positions(self, positions=None, windows=None) -> None:
+        """3-axis M-RoPE positions ``[3, model.rope_table_rows]`` for the next passes, or None for the one-axis table;
+        ``windows``: only those chunk windows of the table (``TtPrefillTransformer.set_rope_positions``; Hy4 image
+        prompts, #68940)."""
+        self.model.set_rope_positions(positions, windows=windows)
+
     def make_mtp_tokens_input(self, token_ids: list[int]) -> ttnn.Tensor:
         """Build the MTP lookahead companion to :meth:`make_chunk_input`, out of the SAME
         `chunk_size + num_mtp_tokens` list. First rank only.
@@ -931,7 +963,9 @@ class TtPrefillRuntime:
             self._forward_traced(kv_caches)
             ttnn.synchronize_device(self.mesh_device)
 
-        controller.begin_capture()
+        # trace_embedded_rows: the forward's first device work is the layer-0 input's variant region, which opens
+        # its own segments (an empty first segment could not be closed).
+        controller.begin_capture(open_segment=self._trace_rows is None)
         out = self._forward_traced(kv_caches)
         controller.end_capture()
         ttnn.synchronize_device(self.mesh_device)
@@ -1007,9 +1041,19 @@ class TtPrefillRuntime:
         metadata_msg: ttnn.Tensor,
         mtp_tokens: Optional[ttnn.Tensor] = None,
         mtp_id_segments: tuple = (),
+        embedded: bool = False,
     ) -> None:
         """Copy one chunk's inputs into the captured persistent buffers before the replay, freeing only
-        the operands this runtime owns."""
+        the operands this runtime owns. ``embedded``: ``input_tensor`` is the chunk's layer-0 rows
+        (trace_embedded_rows), copied into the rows buffer; the ids buffer is left as it is."""
+        if embedded:
+            ttnn.copy(input_tensor, self._trace_rows)
+            ttnn.deallocate(input_tensor)
+            if self._metadata_staged:
+                self._metadata_staged = False
+            else:
+                self._metadata_from_msg(metadata_msg)
+            return
         if self.config.mtp_levels:
             staged = []
             if not self.config.is_first_rank:
@@ -1107,6 +1151,9 @@ class TtPrefillRuntime:
             )
             if self.config.is_first_rank:
                 model_input = union.trunk
+        embedded = union is not None and self.config.is_first_rank
+        if self._trace_rows is not None:
+            model_input, embedded = self._traced_layer0_input(), True
         out = self.model.forward(
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
@@ -1128,7 +1175,7 @@ class TtPrefillRuntime:
             on_layer_hidden=self._on_layer_hidden,
             mtp_union=union if self.mtp_predictor is not None else None,
             mtp_geometry=self._trace_mtp_geometry,
-            input_is_embedded=union is not None and self.config.is_first_rank,
+            input_is_embedded=embedded,
         )
         if mtp:
             if union is not None:
@@ -1149,6 +1196,22 @@ class TtPrefillRuntime:
             )
             return None
         return self._pack_activation(out, self.drafter.export_partial())
+
+    def _traced_layer0_input(self) -> ttnn.Tensor:
+        """trace_embedded_rows: the layer-0 input as a two-variant region of the capture. ``input:ids`` is the
+        embedding of the persistent ids, the very ops the forward runs on its own; ``input:rows`` copies the
+        persistent uploaded rows into that embedding's output tensor instead. Everything after reads that one
+        tensor, so both variants share the rest of the capture. Idle (warm-up), the ids variant runs."""
+        held = {}
+
+        def ids():
+            held["h"] = ttnn.unsqueeze_to_4D(self.model.embed(self._trace_input))  # (TtPrefillTransformer.forward's)
+
+        def rows():
+            ttnn.copy(self._trace_rows, held["h"])
+
+        self._controller.capture_variants({"input:ids": ids, "input:rows": rows}, then_continue=True)
+        return held.pop("h")
 
     def _prepare_llama4_scale_offsets(self, chunk: int) -> None:
         """Pre-build one query-scale device buffer per chunk offset (#55126). Mistral only.
@@ -1219,6 +1282,11 @@ class TtPrefillRuntime:
                 num_levels=self.config.mtp_levels,
             )
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
+        if self.config.trace_embedded_rows:
+            assert self.config.is_first_rank and not (
+                self.config.mtp_levels or self.config.dflash_enabled
+            ), "trace_embedded_rows: the first rank's layer-0 rows, without MTP / DFlash (their inputs are ids)"
+            self._trace_rows = self.make_chunk_input_embedded(torch.zeros(chunk, self.hf_config.hidden_size))
         self._input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
@@ -1256,6 +1324,14 @@ class TtPrefillRuntime:
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
         warm_metadata_msg = self._meta_words_dev(words)
+        if self._trace_rows is not None:
+            # The rows' staging copy (the same program as the capture's input:rows copy) and the rope table's
+            # window write (set_rope_positions(windows=): a window rewritten with the values it holds).
+            warm_rows = self.make_chunk_input_embedded(torch.zeros(chunk, self.hf_config.hidden_size))
+            ttnn.copy(warm_rows, self._trace_rows)
+            ttnn.deallocate(warm_rows)
+            if getattr(self.model, "indexed_rope", None) is not None:
+                self.model.set_rope_positions(None, windows=[0], force=True)
         self._stage_trace_inputs(
             self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
         )
@@ -1290,8 +1366,14 @@ class TtPrefillRuntime:
         provided_levels: int = 0,
         indexer_indices: Optional[ttnn.Tensor] = None,
         mtp_id_segments: tuple = (),
+        input_is_embedded: bool = False,
     ) -> Union[None, ttnn.Tensor, list]:
         """Prefill ONE chunk into user `slot_id`'s slice of the engine-owned `kv_caches`.
+
+        ``input_is_embedded`` (default False, the ids path): on the first rank ``input_tensor`` is already the
+        layer-0 input (:meth:`make_chunk_input_embedded`), so the embedding is skipped. Without MTP / DFlash;
+        traced only with ``trace_embedded_rows`` (the rows are copied into the capture's rows buffer and the
+        capture's ``input:rows`` variant replays; the ids buffer is not read).
 
         On the last rank (and single-rank) this returns None — the populated cache is
         the output (read by the decode stage / migration consumer). On a non-last
@@ -1379,6 +1461,10 @@ class TtPrefillRuntime:
             f"(receives_indexer_indices={self.receives_indexer_indices})"
         )
         if self.config.use_trace:
+            assert not input_is_embedded or self._trace_rows is not None, (
+                "input_is_embedded on the traced path: build with trace_embedded_rows (the capture's input:rows "
+                "variant); without it the capture only embeds ids (#68940)"
+            )
             # Traced path: update the persistent input + per-element metadata IN PLACE, then replay the
             # captured segmented forward. The metadata (slot_id, actual_start, actual_end) drives every
             # per-chunk scalar on-device, so the single capture fills the correct KV for this chunk.
@@ -1466,7 +1552,9 @@ class TtPrefillRuntime:
                     actual_start is not None
                 ), "a short pass (cache_chunk) needs actual_start on host for its re-stripe index"
                 self.cache_restripe.write(actual_start)
-            self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
+            self._stage_trace_inputs(
+                input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, embedded=input_is_embedded
+            )
             if indexer_indices is not None:
                 if self._extras_are_caller_filled:
                     assert (
@@ -1475,7 +1563,10 @@ class TtPrefillRuntime:
                 else:
                     ttnn.copy(indexer_indices, self._trace_indices_in)
                     ttnn.deallocate(indexer_indices)
-            self._controller.replay(variant=mtp_variant)
+            if self._trace_rows is None:
+                self._controller.replay(variant=mtp_variant)
+            else:
+                self._controller.replay(variant=mtp_variant, regions={"input": "rows" if input_is_embedded else "ids"})
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.
@@ -1487,6 +1578,10 @@ class TtPrefillRuntime:
 
         on_layer_complete = self._layer_complete_cb(slot_id, actual_start, actual_end)
 
+        if input_is_embedded:
+            assert self.config.is_first_rank and not (
+                self.config.dflash_enabled or self.config.mtp_levels
+            ), "input_is_embedded: the first rank's layer-0 rows, without MTP / DFlash (their inputs are ids)"
         model_input = input_tensor
         mtp_union = mtp_ids_fwd = None
         mtp_owns_input = False
@@ -1518,7 +1613,7 @@ class TtPrefillRuntime:
             mtp_union=mtp_union if self.mtp_predictor is not None else None,
             provided_levels=provided_levels,
             on_mtp_complete=on_mtp_complete,
-            input_is_embedded=mtp_owns_input,
+            input_is_embedded=mtp_owns_input or input_is_embedded,
         )
         if not mtp_owns_input:
             ttnn.deallocate(model_input)

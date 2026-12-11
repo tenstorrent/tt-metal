@@ -42,6 +42,13 @@ compares it with what it is about to read (``check_stamp``) and refuses another 
             experts: fused/moe runs them as always-on plain slots (no clamp, weight 1). A reader that keeps its
             own shared expert reads the routed entries only and skips the entries from ``routed_entries`` on.
 
+Checkpoint stamp (#68944): both manifests also carry ``"checkpoint"``, the stamp of the checkpoint the values were
+converted from ($HY4_HF_MODEL: repo id, revision, model type, the index's total size, its low-rank norm eps;
+models/demos/deepseek_v3_d_p/reference/hy4_identity.py). Tencent/Hy4 and tencent/Hy4-preview have the same tensor names
+and shapes, so the container stamp cannot tell their files apart; ``check_stamp`` and ``load_shared`` refuse a layer
+converted from another checkpoint than the run's (HY4_HF_MODEL / PREFILL_HF_MODEL), and an unstamped one (converted
+before the field existed: from the preview) for Hy4.
+
 Container format 2 (``--order shared``; tp<N>g<G> with N = 8 only): the same entries and values in the SHARED order
 (layout.py order "shared"), the form a second reader takes per-expert views of (the prefill stack's routed-expert op,
 models/demos/deepseek_v3_d_p/tt/hy4/shared_experts.py). Files ``chip<cc>.gate_up.shared`` ([1, 1, entries * 12288,
@@ -51,6 +58,13 @@ device DRAM-INTERLEAVED (load_shared): for the 8 tile columns of gate_up those a
 with the tiles of every (bank, entry) block permuted (gate K-major, then up K-major), which fused/moe reads with the
 define HY4_GATE_UP_SHARED. A layer's format-1 files stay beside them (the down stream of a layer that shares only
 gate | up is the format-1 one).
+
+BFP8 (a diagnostic, off by default: ``--dtype bfloat8_b``, format 2 only). The same entries, order and shapes with the
+values rounded once to BFP8 (1,088 B tiles) instead of BFP4; the shared expert's two BFP4 terms are stored as BFP8
+(exact). The stamp's "dtype" is "bfloat8_b" (and its "rounding" and "entry_bytes_per_bank" follow), so a BFP4 reader
+(``load_shared`` with the default dtype) refuses these files and a BFP8 reader refuses BFP4 ones. Only the prefill
+stack's sliced routed experts on the stock op read them (fused/moe/shared.py HY4_SHARED_BFP8_LAYERS); the decode
+program and the prefill ``unit`` program read BFP4 only. Keep them in a directory of their own.
 """
 
 from __future__ import annotations
@@ -68,6 +82,26 @@ import ttnn
 from . import layout as L
 
 DEFAULT_OUT = os.environ.get("HY4_MOE_STREAMS", "generated/hy4_preview/moe_streams")
+
+
+def source_stamp() -> dict:
+    """The stamp of the checkpoint in $HY4_HF_MODEL, the one every file here is converted from."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import checkpoint_stamp
+
+    return checkpoint_stamp(os.environ["HY4_HF_MODEL"])
+
+
+def check_checkpoint(manifest: dict, where) -> None:
+    """Refuse a layer's files converted from another checkpoint than the run's (the module docstring)."""
+    from models.demos.deepseek_v3_d_p.reference import hy4_identity as hid
+
+    have = manifest.get(hid.STAMP_KEY)
+    want = hid.run_checkpoint_stamp()
+    if want is None:  # (the run names no checkpoint: the preview's files, as before; refuse Hy4's)
+        if hid.family_of_stamp(have) == hid.FAMILY_HY4:
+            raise hid.CheckpointMismatch(f"{where} holds Hy4's experts; set HY4_HF_MODEL to the Hy4 checkpoint")
+        return
+    hid.check_checkpoint_stamp(have, want, where)
 
 
 def checkpoint_tensors(names):
@@ -119,6 +153,9 @@ def dense_experts(layer=0, terms=2):
 GROUP_SHARED = 3  # tp<N>g<G>: the group whose chips hold the shared expert (not the root chip's column 0)
 FORMAT = 1  # the container's format number: any change of the files' bytes, or of what an entry is, is a new number
 SOURCE = "bf16"  # what the values are converted from: the BF16 checkpoint in $HY4_HF_MODEL (the only source here)
+DTYPE = "bfloat4_b"  # the values' block format (the default container); format 2 also has "bfloat8_b" (the docstring)
+SHARED_DTYPES = {"bfloat4_b": ttnn.bfloat4_b, "bfloat8_b": ttnn.bfloat8_b}
+TILE_BYTES = {"bfloat4_b": 576, "bfloat8_b": 1088}
 SHARED_TERMS = 2  # BFP4 terms of the shared expert and of a dense slice (layout.two_terms)
 ROUTED = 256
 
@@ -207,8 +244,10 @@ def chip_weights(gate_up, down, split, chip, experts=None, routed=256, shared_gr
 FORMAT_SHARED = 2  # the container in the shared order (the module docstring)
 
 
-def shared_stamp(split, kinds=("gate_up",), shared_group=GROUP_SHARED, source=SOURCE) -> dict:
-    """container_stamp of a layer's files in the shared order (format 2): the entries of format 1, another order."""
+def shared_stamp(split, kinds=("gate_up",), shared_group=GROUP_SHARED, source=SOURCE, dtype=DTYPE) -> dict:
+    """container_stamp of a layer's files in the shared order (format 2): the entries of format 1, another order.
+    dtype "bfloat8_b": the BFP8 container (the module docstring); the default stamp is unchanged."""
+    assert dtype in SHARED_DTYPES, dtype
     groups = split_groups(split)
     assert groups and groups[0] == L.BANKS, "the shared order is the 1/8 slice of a grouped split"
     stamp = container_stamp(split, shared_group=shared_group, source=source)
@@ -219,6 +258,11 @@ def shared_stamp(split, kinds=("gate_up",), shared_group=GROUP_SHARED, source=SO
         "gate_up": "entry > (gate, up) > K tile row > tile column (= bank)",
         "down": "entry > K tile row > output tile column (bank = column % 8)",
     }
+    if dtype != DTYPE:
+        stamp["dtype"] = dtype
+        stamp["rounding"] = "host, once: BFP8 of the source value"
+        scale = TILE_BYTES[dtype] // 64, TILE_BYTES[DTYPE] // 64  # (exact: 17 / 9 of a BFP4 tile's bytes)
+        stamp["entry_bytes_per_bank"] = {k: v * scale[0] // scale[1] for k, v in stamp["entry_bytes_per_bank"].items()}
     return stamp
 
 
@@ -231,10 +275,11 @@ def shared_manifest_path(out, layer, split) -> Path:
     return Path(out) / f"layer{layer}" / split / "manifest.shared.json"
 
 
-def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
-    """A MoE layer's files in the shared order (format 2), next to its format-1 files."""
+def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",), dtype=DTYPE):
+    """A MoE layer's files in the shared order (format 2), next to its format-1 files (dtype: the module docstring)."""
     share = split_share(split)
     t0 = time.time()
+    source = source_stamp()
     gate_up, down = layer_experts(layer, shared=True)
     nbytes = 0
     for chip in range(split_chips(split)):
@@ -246,7 +291,7 @@ def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
             "down": lambda: L.down_stream(dn, share, order="shared"),
         }
         for kind in kinds:
-            ttnn.dump_tensor(str(paths[kind]), host_stream(streams[kind]()))
+            ttnn.dump_tensor(str(paths[kind]), host_stream(streams[kind](), SHARED_DTYPES[dtype]))
             nbytes += paths[kind].stat().st_size
     info = {
         "layer": layer,
@@ -256,26 +301,31 @@ def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
         "seconds_total": round(time.time() - t0, 1),
         "bytes": nbytes,
         "bytes_per_chip": nbytes // split_chips(split),
-        "stamp": shared_stamp(split, kinds=kinds),
+        "stamp": shared_stamp(split, kinds=kinds, dtype=dtype),
+        "checkpoint": source,
     }
     shared_manifest_path(out, layer, split).write_text(json.dumps(info, indent=1))
     return info
 
 
-def load_shared(mesh_device, out, layer, split="tp8g4", kinds=("gate_up",), shared_group=GROUP_SHARED):
+def load_shared(mesh_device, out, layer, split="tp8g4", kinds=("gate_up",), shared_group=GROUP_SHARED, dtype=DTYPE):
     """{kind: mesh tensor} of a layer's shared-order files, one shard a chip, DRAM INTERLEAVED (the files' stamp
     checked first). The gate_up tensor is what both readers take: fused/moe as its gate | up stream (define
-    HY4_GATE_UP_SHARED), the prefill stack through per-expert views."""
+    HY4_GATE_UP_SHARED), the prefill stack through per-expert views. dtype: the container's block format (the
+    stamp must name it: a BFP8 layer is never read as BFP4, nor the reverse)."""
     path = shared_manifest_path(out, layer, split)
-    have = json.loads(path.read_text()).get("stamp") if path.is_file() else None
-    want = shared_stamp(split, kinds=kinds, shared_group=shared_group)
+    manifest = json.loads(path.read_text()) if path.is_file() else {}
+    have = manifest.get("stamp")
+    want = shared_stamp(split, kinds=kinds, shared_group=shared_group, dtype=dtype)
     diff = stamp_difference(have, {k: v for k, v in want.items() if k != "kinds"})
     assert not diff, f"{path.parent} holds another shared-order container than this run reads: {diff}"
+    check_checkpoint(manifest, path.parent)
     assert set(kinds) <= set(have["kinds"]), (kinds, have["kinds"])
     chips = mesh_device.get_num_devices()
     tensors = {}
     for kind in kinds:
         shards = [ttnn.load_tensor(str(shared_paths(out, layer, split, chip)[kind])) for chip in range(chips)]
+        assert all(s.dtype == SHARED_DTYPES[dtype] for s in shards), (path.parent, kind, shards[0].dtype, dtype)
         host = ttnn.from_host_shards(shards, mesh_device.shape)
         tensors[kind] = ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     return tensors
@@ -352,11 +402,12 @@ def check_stamp(out, layer, split, dense=False, shared_group=GROUP_SHARED, sourc
     )
     diff = stamp_difference(have, want)
     assert not diff, f"{where.parent} holds another expert container than this run reads, (on disk, wanted): {diff}"
+    check_checkpoint(json.loads(where.read_text()), where.parent)
     return have
 
 
-def host_stream(stream):
-    return ttnn.from_torch(stream[None, None], dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+def host_stream(stream, dtype=ttnn.bfloat4_b):
+    return ttnn.from_torch(stream[None, None], dtype=dtype, layout=ttnn.TILE_LAYOUT)
 
 
 def stream_paths(out, layer, split, chip):
@@ -380,6 +431,7 @@ def prepare_layer(out, layer, split, dense=False):
     share = split_share(split)
     assert not (dense and split_groups(split)), "the dense FFN of layer 0 is stored as tp32 (layer_mlp/PLAN.md 15.3)"
     t0 = time.time()
+    source = source_stamp()
     gate_up, down = dense_experts(layer) if dense else layer_experts(layer, shared=split != "ep")
     t_load = time.time() - t0
     nbytes = 0
@@ -404,6 +456,7 @@ def prepare_layer(out, layer, split, dense=False):
         info["shared_group"] = GROUP_SHARED
         info["entries"] = int(gate.shape[0])  # per chip: the group's experts and the shared expert's two terms
     info["stamp"] = container_stamp(split, dense=dense)
+    info["checkpoint"] = source
     assert info["stamp"]["entries"] == int(gate.shape[0]), (info["stamp"]["entries"], gate.shape)
     manifest_path(out, layer, split).write_text(json.dumps(info, indent=1))
     return info
@@ -416,11 +469,13 @@ if __name__ == "__main__":
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--order", default="paired", choices=L.ORDERS)
     ap.add_argument("--kinds", nargs="+", default=["gate_up"], choices=["gate_up", "down"])
+    ap.add_argument("--dtype", default=DTYPE, choices=sorted(SHARED_DTYPES), help="--order shared only (docstring)")
     args = ap.parse_args()
+    assert args.dtype == DTYPE or args.order == "shared", "--dtype bfloat8_b: the shared order (format 2) only"
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     for layer in args.layers:
         if args.order == "shared":
-            info = prepare_shared_layer(args.out, layer, args.split, kinds=tuple(args.kinds))
+            info = prepare_shared_layer(args.out, layer, args.split, kinds=tuple(args.kinds), dtype=args.dtype)
         else:
             info = prepare_layer(args.out, layer, args.split, dense=layer == 0)
         print("HY4_MK5 prepared", json.dumps(info), flush=True)

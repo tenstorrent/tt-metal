@@ -155,7 +155,8 @@ def _column_blocks(tiles_per_row: int, tile_rows: int, n_cores: int, batch: int)
 
 @dataclass
 class SharedExpertTensors:
-    """One layer's routed experts in the shared order, as mesh tensors (one shard a chip; DRAM interleaved BFP4).
+    """One layer's routed experts in the shared order, as mesh tensors (one shard a chip; DRAM interleaved BFP4, or
+    BFP8 for a diagnostic: fused/moe/shared.py HY4_SHARED_BFP8_LAYERS; the stock routed op only).
 
     gate_up: [1, 1, entries * 2 * emb, slice]; down: [1, 1, entries * slice, emb]; ``routed``: the leading entries
     that are the chip's routed experts (mesh column g: experts [routed * g, routed * (g + 1)))."""
@@ -266,6 +267,10 @@ class TtSlicedRoutedExperts:
         # data-movement processors a core gives the row gather (1 or 2)
         self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "2"))
         self.trims = _trims()
+        assert shared.gate_up.dtype == ttnn.bfloat4_b or not self.trims & {"unit", "fused"}, (
+            f"HY4_SHARED_TRIMS {sorted(self.trims)}: the unit / fused programs read BFP4 weights only, these are "
+            f"{shared.gate_up.dtype} (HY4_SHARED_BFP8_LAYERS: the stock routed op)"
+        )
         if self.trims:
             logger.info(f"HY4_G50P sliced routed experts: trims {sorted(self.trims)}")
 

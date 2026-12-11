@@ -17,7 +17,13 @@ What a layer of the list holds on a chip: ONE gate | up tensor [1, 1, 66 * 12288
 HY4_GATE_UP_SHARED and, with HY4_DOWN_SHARED, the down tensor too; without that define decode loads its own format-1
 down stream and the down tensor here is the stack's alone. The defines are the program's: with one layer shared,
 EVERY MoE layer's stream of that kind has to be in the shared order: ``own_stream(mesh_device, layer, kind)`` loads
-a layer that is not shared from the same files (the decode side's own copy)."""
+a layer that is not shared from the same files (the decode side's own copy).
+
+Diagnostic, off by default: HY4_SHARED_BFP8_LAYERS (layers and ranges, e.g. "16-51" or "16-33,40") loads those
+layers of the list from the BFP8 container (prepare.py --dtype bfloat8_b) under HY4_SHARED_BFP8_STREAMS instead of
+the BFP4 files: the prefill stack's sliced routed experts of those layers then run on BFP8 weights (the stock routed
+op; the ``unit`` trim refuses them). The decode program reads BFP4 only, so ``gate_up`` / ``down`` of such a layer
+raise: a model with a decode side cannot be built with it. Unset: everything as before."""
 
 from __future__ import annotations
 
@@ -31,6 +37,29 @@ SPLIT = "tp8g4"
 ROOT = os.environ.get("HY4_SHARED_STREAMS", "generated/hy4_preview/weights/moe_shared")
 KINDS = ("gate_up", "down")
 DEFINES = {"gate_up": ("HY4_GATE_UP_SHARED", "1"), "down": ("HY4_DOWN_SHARED", "1")}
+BFP8_LAYERS_ENV, BFP8_ROOT_ENV = "HY4_SHARED_BFP8_LAYERS", "HY4_SHARED_BFP8_STREAMS"
+
+
+def layer_set(value: str) -> set:
+    """ "16-51,60" -> {16, ..., 51, 60}."""
+    out = set()
+    for part in (v.strip() for v in value.split(",")):
+        if part:
+            lo, _, hi = part.partition("-")
+            out |= set(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def bfp8_layers(layers) -> tuple:
+    """(layers of ``layers`` read from the BFP8 container, its root): HY4_SHARED_BFP8_LAYERS / _STREAMS (the module
+    docstring); ((), None) when unset. Every named layer must be in ``layers`` (no silent no-op)."""
+    value = os.environ.get(BFP8_LAYERS_ENV, "").strip()
+    if not value:
+        return (), None
+    named, root = layer_set(value), os.environ.get(BFP8_ROOT_ENV, "")
+    assert root, f"{BFP8_LAYERS_ENV}={value} needs {BFP8_ROOT_ENV} (the BFP8 container's directory)"
+    assert named <= set(layers), f"{BFP8_LAYERS_ENV}: layers {sorted(named - set(layers))} are not shared layers"
+    return tuple(sorted(named)), root
 
 
 def own_stream(mesh_device, layer, kind="gate_up", root=None, split=SPLIT):
@@ -46,25 +75,40 @@ class SharedLayers:
         self.mesh_device, self.split, self.root = mesh_device, split, root or ROOT
         self.layers = sorted({int(layer) for layer in layers})
         self.routed = prepare.container_stamp(split)["routed_entries"]
+        self.bfp8, self.root_bfp8 = bfp8_layers(self.layers)
         self.tensors = {
-            layer: prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds))
+            layer: (
+                prepare.load_shared(mesh_device, self.root_bfp8, layer, split, kinds=tuple(kinds), dtype="bfloat8_b")
+                if layer in self.bfp8
+                else prepare.load_shared(mesh_device, self.root, layer, split, kinds=tuple(kinds))
+            )
             for layer in self.layers
         }
+        if self.bfp8:
+            from loguru import logger
+
+            logger.warning(f"HY4_BFP8 routed experts of layers {list(self.bfp8)} in BFP8 from {self.root_bfp8}")
         self._registered = False
 
     def __contains__(self, layer) -> bool:
         return int(layer) in self.tensors
 
+    def _decode_side(self, layer):
+        assert int(layer) not in self.bfp8, f"layer {layer} holds BFP8 experts ({BFP8_LAYERS_ENV}): decode reads BFP4"
+        return self.tensors[int(layer)]
+
     def gate_up(self, layer):
-        return self.tensors[int(layer)]["gate_up"]
+        return self._decode_side(layer)["gate_up"]
 
     def down(self, layer):
-        return self.tensors[int(layer)]["down"]
+        return self._decode_side(layer)["down"]
 
     def bytes_per_chip(self) -> int:
         """DRAM a chip the tensors take."""
         return sum(
-            int(t.shape[-2]) * int(t.shape[-1]) // 1024 * 576 for ts in self.tensors.values() for t in ts.values()
+            int(t.shape[-2]) * int(t.shape[-1]) // 1024 * (1088 if t.dtype == ttnn.bfloat8_b else 576)
+            for ts in self.tensors.values()
+            for t in ts.values()
         )
 
     def register(self) -> None:

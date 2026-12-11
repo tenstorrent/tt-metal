@@ -48,11 +48,19 @@ class Hy4RefConfig:
     rms_norm_eps: float = 1e-5
     # HF builds q_a_layernorm / kv_a_layernorm as HYV4RMSNorm(dim) with its default eps=1e-6, NOT
     # rms_norm_eps (modeling_hy_v4.py). Not a config.json field: HF never reads it from there.
+    # Hy4 (hy_v4_vl) differs: transformers 5.24.0 modeling_hy_v4_vl.py:299-300 builds them with eps=rms_norm_eps
+    # (from_hy4_vl below sets it); the preview's value stays 1e-6.
     low_rank_norm_eps: float = 1e-6
     rope_theta: float = 1e7
     bos_token_id: int = 120000
     eos_token_id: int = 120025
     num_nextn_predict_layers: int = 1
+    # "hy4_preview" (HYV4ForCausalLM) or "hy4" (the text backbone of HYV4VLForConditionalGeneration, from_hy4_vl).
+    model_family: str = "hy4_preview"
+    # Hy4's M-RoPE sections (time, height, width). Empty for the preview. A text-only prompt has equal positions on
+    # the three axes, so the angles are the one-axis ones (modeling_hy_v4_vl.py:1180-1183, 1124-1133); the
+    # reference runs text-only prompts and uses one-axis positions.
+    mrope_section: tuple = field(default_factory=tuple)
 
     def __post_init__(self):
         n = self.num_hidden_layers
@@ -109,6 +117,12 @@ class Hy4RefConfig:
         rope = raw.get("rope_parameters") or {}
         if rope.get("rope_type", "default") != "default":
             raise NotImplementedError(f"only default RoPE is implemented (Hy4-preview); got {rope}")
+        # Hy4's (hy_v4_vl) text_config is also model_type hy_v4. Its qk_norm and M-RoPE fields are not implemented
+        # here, so it is refused rather than read as Hy4-preview (#68937; reference/hy4_vl_config.py reads it).
+        if raw.get("architectures", ["HYV4ForCausalLM"]) != ["HYV4ForCausalLM"]:
+            raise NotImplementedError(f"architectures {raw.get('architectures')} is not Hy4-preview's HYV4ForCausalLM")
+        if raw.get("qk_norm", False) is not False or any(k.startswith("mrope") for k in rope):
+            raise NotImplementedError("qk_norm / mrope (Hy4's text_config) are not implemented in this reference")
         names = set(cls.__dataclass_fields__)
         kw = {k: v for k, v in raw.items() if k in names}
         if "rope_theta" in rope:
@@ -118,16 +132,58 @@ class Hy4RefConfig:
                 raise NotImplementedError(f"{flag}={raw.get(flag)} is not the Hy4-preview architecture")
         if raw.get("gating_type", "elementwise") != "elementwise":
             raise NotImplementedError(f"gating_type={raw.get('gating_type')}")
+        for own in ("model_family", "mrope_section"):  # not config.json keys
+            kw.pop(own, None)
         return cls(**kw)
 
     @classmethod
+    def from_hy4_vl(cls, raw: dict) -> "Hy4RefConfig":
+        """Hy4's text backbone from its ``hy_v4_vl`` config.json, checked by ``reference/hy4_vl_config.py``.
+
+        What differs from the preview, and the official line each choice follows (transformers 5.24.0
+        ``models/hy_v4_vl/modeling_hy_v4_vl.py``; vLLM ``vllm/models/hy_v4/nvidia/attention.py`` as second witness):
+          * ``low_rank_norm_eps`` = ``rms_norm_eps`` (1e-5): ``HYV4VLRMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)``
+            and the same for ``kv_a_layernorm`` (:299-300, :308); vLLM :386, :402.
+          * no MTP layer: ``num_nextn_predict_layers`` 0 (the reference never ran it; ``model.mtp_layers`` is absent).
+          * RoPE pairing interleaved: ``rotate_half`` on ``x[..., 0::2]`` / ``x[..., 1::2]`` with ``repeat_interleave``d
+            cos/sin (:64-68, :95-97), for MLA (:377) and the indexer's last 64 dims (:173-182); vLLM
+            ``is_neox_style=False`` (:418-436). The reference's default (``Hy4PrefillReference.rope_pairing``).
+          * one-axis positions for text-only prompts: ``arange`` expanded to the three M-RoPE axes (:1180-1183), so the
+            interleaved section recomposition (:1124-1133) gives the one-axis angles; theta 1e7 (:1103-1108).
+          * ``qk_norm``: read by no official code (transformers 5.24.0 / 5.27.0, vLLM, SGLang PR #51672); nothing applied.
+        """
+        from models.demos.deepseek_v3_d_p.reference.hy4_vl_config import read_hy4_vl_config
+
+        vl = read_hy4_vl_config(raw)
+        text = dict(vl.text)
+        rope = text["rope_parameters"]
+        names = set(cls.__dataclass_fields__) - {"model_family", "mrope_section", "low_rank_norm_eps"}
+        kw = {k: v for k, v in text.items() if k in names}
+        kw.update(
+            rope_theta=float(rope["rope_theta"]),
+            low_rank_norm_eps=float(text["rms_norm_eps"]),
+            model_family="hy4",
+            mrope_section=tuple(rope["mrope_section"]),
+        )
+        assert kw["num_nextn_predict_layers"] == 0
+        return cls(**kw)
+
+    @classmethod
+    def from_any(cls, raw: dict) -> "Hy4RefConfig":
+        """Hy4 (``hy_v4_vl``) or Hy4-preview (``hy_v4``) by the file's model_type."""
+        return cls.from_hy4_vl(raw) if raw.get("model_type") == "hy_v4_vl" else cls.from_dict(raw)
+
+    @classmethod
     def from_pretrained(cls, model_dir) -> "Hy4RefConfig":
-        return cls.from_dict(json.loads((Path(model_dir) / "config.json").read_text()))
+        return cls.from_any(json.loads((Path(model_dir) / "config.json").read_text()))
 
     def to_hf_dict(self) -> dict:
         """A ``config.json`` HF ``HYV4Config`` loads (used to save the random smoke-test checkpoint)."""
+        assert self.model_family == "hy4_preview", "to_hf_dict writes a Hy4-preview (hy_v4) config"
         d = asdict(self)
         d.pop("rope_theta")
+        d.pop("model_family")
+        d.pop("mrope_section")
         d.pop("low_rank_norm_eps")  # HF hard-codes it (HYV4RMSNorm default), not a config field
         d["indexer_types"] = list(self.indexer_types)
         d["mlp_layer_types"] = list(self.mlp_layer_types)
