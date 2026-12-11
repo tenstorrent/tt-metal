@@ -52,7 +52,7 @@ class MultiHeadAttention(AbstractModuleBase):
         )
 
     def forward(self, x: ttml.autograd.Tensor, mask: Optional[ttml.autograd.Tensor] = None) -> ttml.autograd.Tensor:
-        # QKV projection (matching C++ qkv = (*m_qkv_linear)(x))
+        # QKV projection
         qkv = self.qkv_linear(x)
 
         # Split into heads using ttml's heads_creation

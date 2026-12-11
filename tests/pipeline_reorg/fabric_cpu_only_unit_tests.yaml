@@ -30,6 +30,17 @@
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
 
+- id: fabric-cpu-builder-inter-domain
+  name: fabric cpu unit tests (builder-inter-domain)
+  cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group fabric-builder-inter-domain
+  skus:
+    cpu_medium:
+      timeout: 6  # two mock Galaxy-half fabric builds, ~1.5 min each
+  team: scaleout
+  budget_type: unit
+  arch: wormhole_b0
+  owner_id: U08RRAU5E15 # Ridvan Song
+
 - id: fabric-cpu-bh-pod-pipeline-revab
   name: fabric cpu unit tests (bh-pod-pipeline-revAB)
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group bh-pod-pipeline --grep revAB --grep-exclude llama_8b
@@ -147,7 +158,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group bh-ring-stress
   skus:
     cpu_medium:
-      timeout: 80
+      timeout: 74  # ~39 min measured; 6 min of its slack went to builder-inter-domain to stay in scaleout's budget
   team: scaleout
   budget_type: unit
   arch: wormhole_b0

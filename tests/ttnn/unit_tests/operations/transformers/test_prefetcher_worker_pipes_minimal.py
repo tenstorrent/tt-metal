@@ -86,7 +86,7 @@ def _make_pipe(device, layout):
     """The pipe space and its one pipe. The space must outlive the pipe, so both are returned."""
     # Two and a half entries, as in the full tests: the matmul needs two resident K-blocks, and the half
     # entry makes the ring a non-multiple of the entry size so each wrap skips a gap.
-    ring_size = round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment())
+    ring_size = round_up(5 * layout.entry_size // 2, ttnn.get_l1_alignment(device))
     space = ttnn.experimental.create_prefetcher_pipe_space(
         device,
         sender_cores=layout.sender_cores,

@@ -584,8 +584,7 @@ def _run_chunked_prefill(
     against the reference: name -> measure_accuracy's thresholds (``pcc_threshold``, ``nrmse_threshold``),
     for one user; the fitted gain is reported beside them. None leaves them to the 0.98 PCC gates.
 
-    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
-    4x4-stage layout, where SP's ring is mesh axis 1.
+    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one.
 
     `reference` selects how inputs + ground truth are produced -- independent of prefill_len / env:
       * "cpu"   -> synthetic inputs + torch MLA reference (k_pe in Meta basis). Partial-chunk iters
@@ -605,6 +604,8 @@ def _run_chunked_prefill(
     # Same exclusion, same reason: a reference run pays a CPU torch pass this measurement does not want.
     if host_times is not None and reference is not None:
         pytest.skip("host_times needs reference=None (func) -- accuracy is the cpu/trace path's job")
+    det_runs = request.config.getoption("--mla-determinism-reps")
+    det_runs = RUNS if det_runs is None else det_runs
     tp_axis = 1 - sp_axis
     if topology is None:
         topology = per_axis_topology(mesh_device=mesh_device)
@@ -895,7 +896,7 @@ def _run_chunked_prefill(
             if check_chunk is not None:
                 check_chunk(mla_tt, tt_h, chunk_in)
             if determinism_check:
-                # On device (tests/measure/determinism.py): RUNS eager forwards and RUNS replays of a captured one,
+                # On device (tests/measure/determinism.py): det_runs eager forwards and RUNS replays of a captured one,
                 # each against the first, and the first replay against the first eager run. Collect rather than
                 # assert: one report listing every non-deterministic (user, iter).
                 failure = check_determinism(
@@ -907,6 +908,7 @@ def _run_chunked_prefill(
                         attach=mla_tt.set_trace_controller,
                         detach=lambda: mla_tt.set_trace_controller(None),
                     ),
+                    runs=det_runs,
                 )
                 logger.info(f"  user {u} iter {i}: determinism {'FAIL' if failure else 'PASS'}")
                 if failure:
@@ -956,7 +958,7 @@ def _run_chunked_prefill(
             msg = "\n".join(f"user {u} iter {i}: {failure}" for u, i, failure in det_failures)
             pytest.fail(f"Chunked prefill is not deterministic:\n{msg}")
         logger.success(
-            f"✓ Chunked prefill determinism: {RUNS} eager runs, {RUNS} replays and traced vs eager identical "
+            f"✓ Chunked prefill determinism: {det_runs} eager runs, {RUNS} replays and traced vs eager identical "
             f"for every forward ({n_iters} iter(s) x {num_users} user(s))"
         )
         return
@@ -1377,6 +1379,8 @@ _CHUNKED_SCENARIOS = (
         # a drifted start can overrun. See tight_cache in the driver.
         ("padoverflow-1u", dict(iters_isl=[5120 - 32] * 2 + [32], tight_cache=True)),
         ("deep-50k+5k", dict(iters_isl=[5120], prefill_len=50 * 1024)),
+        # The DIDT weekly soak (tests/didt/runner_configs/weekly.json, mla-soak): a 200k prefix, k2_7 func only.
+        ("deep-200k+5k", dict(iters_isl=[5120], prefill_len=200 * 1024)),
         ("deep-2u", dict(iters_isl=[5120, 5120], prefill_len=50 * 1024, num_users=2)),
     ]
 )
@@ -1391,20 +1395,20 @@ _CHUNKED_SCENARIOS = (
         # fallback fragments general L1 enough that a later op's static circular buffers collide.
         #
         pytest.param((8, 4), torus_xy_device_params(**_CHUNKED_DEVICE_PARAMS), 0, id="torus-xy-8x4"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(**_CHUNKED_DEVICE_PARAMS),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(l1_small_size=1152),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1425,6 +1429,18 @@ _CHUNKED_SCENARIOS = (
 @pytest.mark.parametrize("use_metadata_tensor", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
 @pytest.mark.parametrize("tp_shard_kv", [False, True], ids=["sp_only", "tp_sharded"])
+# deep-200k+5k is the DIDT soak's case alone: k2_7, func, with_determinism, the 8x4 galaxy. The variant-unqualified CI
+# selectors (mistral4, k3) pin no scenario, a CPU reference over a 200k prefix is not worth its time, and a 4x4 stage
+# holds twice the per-chip KV.
+@pytest.mark.uncollect_if(
+    pred=lambda **p: p["kwargs"].get("prefill_len") == 200 * 1024
+    and not (
+        p["variant"] == "kimi_k2_7"
+        and p["reference"] is None
+        and p["determinism_check"]
+        and tuple(p["mesh_device"]) == (8, 4)
+    )
+)
 @pytest.mark.timeout(0)
 def test_mla_chunked_prefill(
     request,

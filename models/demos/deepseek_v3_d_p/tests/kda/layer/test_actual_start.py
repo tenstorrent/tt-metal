@@ -33,18 +33,16 @@ from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState
 
 pytestmark = run_for_blackhole()
 
-# One 4x4 prefill stage (a Galaxy tray half) runs only its deployed layout: TP=4 on the axis-0 line, SP=4
+# One 4x4 prefill stage (a Galaxy tray half) runs only its deployed layout: SP=4 on the axis-0 line, TP=4
 # on the axis-1 ring.
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
-        pytest.param((4, 4), kda_device_params((4, 4)), 0, marks=_ON_4X4_STAGE, id="4x4-torus-x-tp0"),
-        pytest.param(
-            (4, 4), kda_device_params((4, 4), wrap_both_axes=True), 0, marks=_ON_4X4_STAGE, id="4x4-torus-xy-tp0"
-        ),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
+        pytest.param((4, 4), kda_device_params((4, 4)), 1, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
+        pytest.param((4, 4), kda_device_params((4, 4), wrap_both_axes=True), 1, marks=_ON_4X4_STAGE, id="4x4-torus-xy"),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -82,25 +80,25 @@ _SP4_SPLITS = tuple(rank * 320 + split for rank in range(4) for split in (0, 32,
             id="2x4-SP2-four-groups-exhaustive-remainder",
         ),
         pytest.param(
-            (2, 4),
-            kda_device_params((2, 4)),
-            0,
+            (4, 2),
+            kda_device_params((4, 2)),
+            1,
             10240,
             (0, 2560, 32, 640, 1312, 2528, 6432),
             20,
             0.65,
-            id="2x4-SP4-four-groups",
+            id="4x2-SP4-four-groups",
         ),
         pytest.param(
             (2, 4), kda_device_params((2, 4)), 1, 1280, _SP2_SPLITS, 5, 0.6, id="2x4-SP2-boundaries-and-splits"
         ),
         pytest.param(
-            (2, 4), kda_device_params((2, 4)), 0, 1280, _SP4_SPLITS, 5, 0.6, id="2x4-SP4-boundaries-and-splits"
+            (4, 2), kda_device_params((4, 2)), 1, 1280, _SP4_SPLITS, 5, 0.6, id="4x2-SP4-boundaries-and-splits"
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             10240,
             (0, 2560, 32, 640, 1312, 2528, 6432),
             20,
@@ -111,7 +109,7 @@ _SP4_SPLITS = tuple(rank * 320 + split for rank in range(4) for split in (0, 32,
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             10240,
             (0, 2560, 32, 640, 1312, 2528, 6432),
             20,
@@ -122,7 +120,7 @@ _SP4_SPLITS = tuple(rank * 320 + split for rank in range(4) for split in (0, 32,
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             1280,
             _SP4_SPLITS,
             5,
@@ -133,7 +131,7 @@ _SP4_SPLITS = tuple(rank * 320 + split for rank in range(4) for split in (0, 32,
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             1280,
             _SP4_SPLITS,
             5,
@@ -241,9 +239,9 @@ def test_actual_start_is_deterministic_and_matches_reference(
 @pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis,sequence,state_peak",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, SEQUENCE, 0.6, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, SEQUENCE, 0.6, id="2x4-tp1"),
-        pytest.param((4, 4), kda_device_params((4, 4)), 0, SEQUENCE, 0.6, marks=_ON_4X4_STAGE, id="4x4-torus-x-tp0"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, SEQUENCE, 0.6, id="4x2-tp1"),
+        pytest.param((4, 4), kda_device_params((4, 4)), 1, SEQUENCE, 0.6, marks=_ON_4X4_STAGE, id="4x4-torus-x"),
         pytest.param(
             (8, 4),
             kda_device_params((8, 4)),

@@ -16,6 +16,7 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.param_config import get_max_dst_index, max_dest_tiles
+from helpers.stimuli_config import StimuliConfig
 
 
 # =========================
@@ -168,8 +169,26 @@ def matmul_config_from_axes(
     )
 
 
-# Keep in sync with tests/helpers/include/perf.h (PERF_ADDRESS wrap).
-PERF_RING_TILES = 16
+def matmul_fits_l1(
+    formats: FormatConfig, rt_dim: int, ct_dim: int, kt_dim: int
+) -> bool:
+    """True when A, B and the result of a ``matmul_test.cpp`` variant fit in L1 below the perf counters."""
+    # test_config imports this module (via test_variant_parameters), so import it here
+    from helpers.test_config import TestConfig
+
+    layout = StimuliConfig(
+        None,
+        formats.input_format,
+        None,
+        formats.input_format,
+        formats.output_format,
+        tile_count_A=rt_dim * kt_dim,
+        tile_count_B=kt_dim * ct_dim,
+        tile_count_res=rt_dim * ct_dim,
+    )
+    res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
+    return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
 # Filtered by dest capacity. Dest-fill vectors/square and mid-fill stay separate.
@@ -211,22 +230,6 @@ def dest_corner_mn(max_tiles: int) -> List[tuple]:
     corners.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
     corners.extend(mid_fill_rt_ct_pairs(max_tiles))
     return list(dict.fromkeys(corners))
-
-
-def unpack_matmul_fits_perf_ring(
-    rt_dim: int, ct_dim: int, kt_dim: int, ring_tiles: int = PERF_RING_TILES
-) -> bool:
-    """True when one `_llk_unpack_AB_matmul_` from index 0 stays in the perf ring.
-
-    PERF_ADDRESS only wraps the caller-programmed base. The unpack MOP then
-    strides THCON: A by `kt_dim` for each extra output row, B by 1 for each
-    extra output column. Last A index is `(rt-1)*kt`; last B index is `ct-1`.
-    1×N keeps long-K (A does not stride); N×1 drops K that would walk A off
-    the ring (and through PERF_INPUT_B / past L1).
-    """
-    last_a = (rt_dim - 1) * kt_dim
-    last_b = ct_dim - 1
-    return last_a < ring_tiles and last_b < ring_tiles
 
 
 # ======================================================================

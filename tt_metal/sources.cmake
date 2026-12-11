@@ -35,6 +35,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/allocation_context.hpp
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
+    api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
@@ -45,27 +46,12 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/device.hpp
     api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
     api/tt-metalium/experimental/dispatch_context.hpp
-    api/tt-metalium/experimental/fabric/control_plane.hpp
-    api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
-    api/tt-metalium/experimental/fabric/fabric_switch_manager.hpp
-    api/tt-metalium/experimental/fabric/fabric_telemetry.hpp
-    api/tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
-    api/tt-metalium/experimental/fabric/link_health.hpp
     api/tt-metalium/experimental/fabric/mesh_graph.hpp
     api/tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp
-    api/tt-metalium/experimental/fabric/physical_descriptor_builder.hpp
-    api/tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp
-    api/tt-metalium/experimental/fabric/physical_node_id.hpp
-    api/tt-metalium/experimental/fabric/physical_system_descriptor.hpp
     api/tt-metalium/experimental/fabric/pipeline_builder.hpp
-    api/tt-metalium/experimental/fabric/routing_table_generator.hpp
-    api/tt-metalium/experimental/fabric/topology_mapper.hpp
-    api/tt-metalium/experimental/fabric/topology_mapper_utils.hpp
-    api/tt-metalium/experimental/fabric/topology_solver.hpp
-    api/tt-metalium/experimental/fabric/topology_solver.tpp
     api/tt-metalium/experimental/cb_descriptor_options.hpp
     api/tt-metalium/experimental/forge_backdoor/global_semaphore.hpp
     api/tt-metalium/experimental/global_circular_buffer.hpp
@@ -328,7 +314,6 @@ set(TT_METAL_SOURCES
 
 set(JITAPI_FILES
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
-    api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     core_descriptors/blackhole_140_arch.yaml
     core_descriptors/blackhole_140_arch_eth_dispatch.yaml
     core_descriptors/blackhole_140_arch_fabric_mux.yaml

@@ -9,7 +9,7 @@ into one whole-mesh destination; each op runs only on its service's rows. This i
 halves of one Galaxy (each rank owns both of its peer's row blocks, so the test needs one host).
 
 Launch with the intragalaxy binding of this host:
-    tt-run --rank-binding models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml \\
+    tt-run --rank-binding models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml \\
         --mpi-args "--bind-to none" pytest models/demos/deepseek_v3_d_p/tests/test_d2d_row_block_services.py
 """
 
@@ -20,7 +20,6 @@ from loguru import logger
 import ttnn
 
 SIDE = 4
-SP_AXIS = 1  # tokens (dim 2) over mesh axis 1, hidden (dim 3) over mesh axis 0, as a 4x4 prefill stage's D2D
 TOKENS = SIDE * 32 * 2
 HIDDEN = SIDE * 64
 METADATA_WORDS = [11, 22, 33, 44]
@@ -43,7 +42,7 @@ def mesh():
 
 
 def _placements():
-    return [ttnn.PlacementShard(3), ttnn.PlacementShard(2)]  # axis 0: hidden, axis 1 (SP): tokens
+    return [ttnn.PlacementShard(2), ttnn.PlacementShard(3)]  # axis 0 (SP): tokens, axis 1: hidden
 
 
 def _full_mapper(mesh):
@@ -53,7 +52,7 @@ def _full_mapper(mesh):
 def _block(mesh, rows):
     lo, hi = rows
     spec = ttnn.TensorSpec(
-        shape=ttnn.Shape([1, 1, TOKENS, HIDDEN // SIDE * (hi - lo)]),
+        shape=ttnn.Shape([1, 1, TOKENS // SIDE * (hi - lo), HIDDEN]),
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         buffer_type=ttnn.BufferType.DRAM,
@@ -144,7 +143,7 @@ def test_two_row_block_services_on_whole_meshes(mesh):
             extras_out=[],
         )
     ttnn.synchronize_device(mesh)
-    got = ttnn.to_torch(tokens_out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(SIDE, SIDE), dims=(3, 2)))
+    got = ttnn.to_torch(tokens_out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(SIDE, SIDE), dims=(2, 3)))
     for dev_md in ttnn.get_device_tensors(metadata_out):
         assert ttnn.to_torch(dev_md).flatten().to(torch.int64).tolist() == METADATA_WORDS
     ttnn.distributed_context_barrier()

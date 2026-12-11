@@ -4,7 +4,8 @@
 
 """The MoE block's test models and meshes, shared by the block tests (models/demos/deepseek_v3_d_p/tests/moe_block) and
 the op-level checks that run the block's stages (block_stages.py): a model config (BlockModel, MODELS) is what a model
-brings - its block dims, seeded random weights, the host reference on them; MESHES the stages it runs on."""
+brings - its block dims, seeded random weights, the host reference on them; MESHES the stages it runs on (SP on
+mesh axis 0, TP on axis 1 on every one)."""
 
 from dataclasses import dataclass
 from typing import Callable
@@ -363,22 +364,15 @@ MESHES = {  # id -> (mesh shape, device params maker, requires_mesh_topology's t
     # TT_MESH_GRAPH_DESC_PATH = experimental_descriptors/single_bh_galaxy_sub_2x4_graph_descriptor.textproto and
     # TT_VISIBLE_DEVICES = one tray's 8 chips, e.g. 0-7)
     "2x4": ((2, 4), fabric2d_device_params, "mesh-2x4"),
-    # The 4x4 prefill stage as #61481 runs it: one tray half, SP on the axis-1 ring, TP on the axis-0 line (run with
+    # The 4x4 prefill stage: one tray half, SP on the axis-0 line, TP on the axis-1 ring (run with
     # TT_MESH_GRAPH_DESC_PATH = experimental_descriptors/single_bh_galaxy_tray_half_sp1_graph_descriptor.textproto and
-    # TT_VISIBLE_DEVICES = the half's 16 chips, gen_pipeline_binding.py --layout 4x4) - the block on the transposed mesh
-    "4x4-sp1": ((4, 4), torus_x_device_params, "mesh-4x4"),
-    # The same tray half ([LINE, RING], the same descriptor and devices) with SP on the axis-0 line and TP on the axis-1
-    # ring: the 4x4 stage as the manifests now run it (PREFILL_SP_AXIS 0) - the block on the mesh as it is
-    "4x4-sp0": ((4, 4), torus_x_device_params, "mesh-4x4"),
-    # The [RING, RING] 4x4 prefill stage: the sub-torus carve of one Galaxy (single_bh_galaxy_subtorus_xy4 descriptor, run
-    # by run_subtorus_4x4_tests.sh), both axes rings, SP on the axis-1 ring and TP on the axis-0 ring
-    "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
+    # TT_VISIBLE_DEVICES = the half's 16 chips, gen_pipeline_binding.py --layout 4x4)
+    "4x4": ((4, 4), torus_x_device_params, "mesh-4x4"),
+    # The [RING, RING] 4x4 prefill stage (sparse MLA's "Galaxy 4x4 subtorus"): the sub-torus carve of one Galaxy, both
+    # axes rings (run through tests/run_subtorus_4x4_tests.sh, which narrows the Galaxy to the carve's 16 chips and the
+    # single_bh_galaxy_subtorus_xy4 descriptor; its row selector matches the "-xy4" in the id)
+    "xy4": ((4, 4), torus_xy_device_params, "mesh-4x4"),
     # MiniMax-M3 on a 4x2 stage (SP 4 x TP 2, one tray's 8 chips, plain Fabric2D: run with TT_MESH_GRAPH_DESC_PATH =
     # experimental_descriptors/single_bh_galaxy_sub_4x2_graph_descriptor.textproto and TT_VISIBLE_DEVICES = 0-7)
     "4x2": ((4, 2), fabric2d_device_params, "mesh-4x2"),
-    # The 4x4 stage on the single-Galaxy [RING, RING] carve (sparse MLA's "Galaxy 4x4 subtorus"): SP on mesh axis 1 as
-    # on 4x4-sp1, rings on both axes (run through tests/run_subtorus_4x4_tests.sh, which narrows the Galaxy to the
-    # carve's 16 chips and the xy4 descriptor; its row selector matches the "-xy4" in the id)
-    "xy4-sp1": ((4, 4), torus_xy_device_params, "mesh-4x4"),
 }
-MESH_SP_AXIS = {"4x4-sp1": 1, "xy4-sp1": 1}  # (the mesh axis SP runs on; 0 elsewhere)

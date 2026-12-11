@@ -24,6 +24,7 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -211,6 +212,7 @@ class TtPrefillTransformer(LightweightModule):
         mtp_predictor=None,
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
+        kv_cache_seq_len: Optional[int] = None,
     ):
         super().__init__()
         self.mesh_device = mesh_device
@@ -283,6 +285,9 @@ class TtPrefillTransformer(LightweightModule):
         )
 
         self.num_kvpe_cache_layers = num_layers + num_mtp_levels
+        # KVPE positions per cache slot as the blocks address it: max_seq_len, unless a model variant's slots hold
+        # more (GLM-5.4's loop pass-2 stages keep a window ring past the pass-1 positions).
+        self.kv_cache_seq_len = max_seq_len if kv_cache_seq_len is None else kv_cache_seq_len
 
         # --- Transformer layers ---
         # layer_idx is the GLOBAL index (drives weight cache keys + dense/MoE selection);
@@ -323,7 +328,7 @@ class TtPrefillTransformer(LightweightModule):
                 is_chunked=is_chunked,
                 slot_num=slot_num,
                 layer_num=self.num_kvpe_cache_layers,
-                max_seq_len=max_seq_len,
+                max_seq_len=self.kv_cache_seq_len,
                 kv_only=kv_only_last_layer and is_last,
                 next_kv_only=kv_only_last_layer and local_idx == num_layers - 2,
                 routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
@@ -335,6 +340,7 @@ class TtPrefillTransformer(LightweightModule):
                 llama4_scale_cache=self._llama4_scale_cache,
                 use_fused_rmsnorm=use_fused_rmsnorm,
                 forward_chunks=forward_chunks,
+                mla_cls=self._layer_mla_cls(layer_idx),
             )
             self.layers.append(layer)
 
@@ -414,6 +420,7 @@ class TtPrefillTransformer(LightweightModule):
         self.tp_factor = mesh_device.shape[tp_axis]
         self.emb_dim_per_chip = config.hidden_size // self.tp_factor
         self.num_links = num_links
+        self.tp_topology = tp_topology
         self.sp_topology = sp_topology
 
         self.mtp_predictor = mtp_predictor
@@ -450,6 +457,11 @@ class TtPrefillTransformer(LightweightModule):
                     "slot short. Call enable_mtp_indexer_slot(config, layer_idx) before building the "
                     "predictor -- on a COPY, since config_only is lru_cached and this mutates."
                 )
+            mtp_rows = getattr(mtp_predictor.module.layer.mla, "max_seq_len", None)
+            assert not is_chunked or mtp_rows in (None, self.kv_cache_seq_len), (
+                f"the MTP block addresses {mtp_rows} positions per KVPE slot but the stage's slots hold "
+                f"{self.kv_cache_seq_len}; build the predictor with max_seq_len={self.kv_cache_seq_len}"
+            )
             mtp_stride = getattr(mtp_predictor.module.layer.mla, "layer_num", None)
             assert mtp_stride in (None, self.num_kvpe_cache_layers), (
                 f"the MTP block strides users by {mtp_stride} but the trunk blocks stride by "
@@ -572,6 +584,83 @@ class TtPrefillTransformer(LightweightModule):
         if n == 1:
             return [packed]
         return [ttnn.slice(packed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, packed.shape[-1])) for k in range(n)]
+
+    def _layer_mla_cls(self, layer_idx: int) -> type:
+        """The MLA class of global layer ``layer_idx``'s block: ttMLA, unless a model variant's layer adds a mode."""
+        return ttMLA
+
+    def _run_layers(
+        self,
+        h,
+        rope_tensors,
+        kvpe_cache,
+        *,
+        seed_indexer_indices,
+        intermediates,
+        read_profiler,
+        seed_kv_record=None,
+        **block_kwargs,
+    ):
+        """Run this instance's blocks on ``h``, each once, in order. ``block_kwargs`` are the per-chunk arguments
+        every block call takes (TtPrefillBlock.forward); ``intermediates`` (None: off) collects each block's output.
+        Returns (h, the last full layer's top-k indices or None); h is None when a kv-only last layer ended the
+        stack. A model variant with another block order overrides this (GLM-5.4's loop).
+
+        KV sharing (kv_sharing.py): ``seed_kv_record`` (forward's) is the live source layer's record; each source
+        layer's own replaces it, and each consumer layer gets the live one. With forwards_kv_record the live record
+        is left in last_kv_record for the next rank; this stack's own source record is freed otherwise."""
+        kv_record, own_kv_record = seed_kv_record, None  # the live source's record; this rank's own source's
+        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
+        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
+        # exactly as before.
+        reuse = self.indexer_types is not None
+        if reuse:
+            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
+                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
+                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
+            )
+        indexer_indices = seed_indexer_indices if reuse else None
+        for i, layer in enumerate(self.layers):
+            signpost(f"forward_layer_{i}_start")
+            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
+            inject = indexer_indices if (reuse and mode == "shared") else None
+            ret = layer(
+                h,
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=i,
+                indexer_indices=inject,
+                return_indexer_indices=reuse,
+                kv_record=kv_record if self._kv_consumer[i] else None,
+                **block_kwargs,
+            )
+            if layer.mla.is_kv_source:
+                own_kv_record = kv_record = layer.mla.take_kv_record()
+            if reuse:
+                h, _, new_idx = ret
+                if mode == "full":
+                    # Keep the full layer's indices alive through every shared consumer. TP sequence
+                    # shards own their top-k allocation; reference replacement releases it when no
+                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
+                    # explicitly deallocate the old tensor (it may back new_idx as well).
+                    indexer_indices = new_idx
+            else:
+                h, _ = ret
+            signpost(f"forward_layer_{i}_end")
+            if self.kv_only_last_layer and i == len(self.layers) - 1:
+                if own_kv_record is not None:
+                    ttnn.deallocate(own_kv_record)
+                return None, None
+            if intermediates is not None:
+                ttnn.synchronize_device(self.mesh_device)
+                intermediates[f"layer_{i}"] = self._to_host(h)
+            if read_profiler:
+                ttnn.ReadDeviceProfiler(self.mesh_device)
+        if self.forwards_kv_record:
+            self.last_kv_record = kv_record
+        elif own_kv_record is not None:
+            ttnn.deallocate(own_kv_record)
+        return h, indexer_indices
 
     def forward(
         self,
@@ -734,79 +823,40 @@ class TtPrefillTransformer(LightweightModule):
         else:
             h = token_ids
 
-        # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
-        # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
-        # exactly as before.
-        reuse = self.indexer_types is not None
-        if reuse:
-            assert self.indexer_types[self.first_layer_idx] == "full" or seed_indexer_indices is not None, (
-                f"first layer {self.first_layer_idx} is '{self.indexer_types[self.first_layer_idx]}': "
-                "a stack starting on a shared layer needs seed_indexer_indices from the upstream rank"
-            )
-        indexer_indices = seed_indexer_indices if reuse else None
         self.last_indexer_indices = None
         assert (seed_kv_record is not None) == self.receives_kv_record, (
             f"first layer {self.first_layer_idx}: a seed KV record is passed exactly when the rank receives one "
             f"(receives_kv_record={self.receives_kv_record})"
         )
-        kv_record, own_kv_record = seed_kv_record, None  # the live source's record; this rank's own source's
         self.last_kv_record = None
-        for i, layer in enumerate(self.layers):
-            signpost(f"forward_layer_{i}_start")
-            mode = self.indexer_types[self.first_layer_idx + i] if reuse else "full"
-            inject = indexer_indices if (reuse and mode == "shared") else None
-            ret = layer(
-                h,
-                rope_tensors,
-                kvpe_cache,
-                cache_layer_idx=i,
-                return_intermediates=return_intermediates,
-                d2h_service=d2h_service,
-                metadata_msg=metadata_msg,
-                on_layer_complete=on_layer_complete,
-                on_layer_hidden=on_layer_hidden,
-                actual_start=actual_start,
-                actual_end=actual_end,
-                cache_user_id=cache_user_id,
-                actual_isl=actual_isl,
-                padding_side=self.padding_side,
-                indexer_indices=inject,
-                return_indexer_indices=reuse,
-                index_kv_cache=index_kv_cache,
-                metadata=metadata,
-                kv_record=kv_record if self._kv_consumer[i] else None,
-            )
-            if layer.mla.is_kv_source:
-                own_kv_record = kv_record = layer.mla.take_kv_record()
-            if reuse:
-                h, _, new_idx = ret
-                if mode == "full":
-                    # Keep the full layer's indices alive through every shared consumer. TP sequence
-                    # shards own their top-k allocation; reference replacement releases it when no
-                    # consumer holds it. Gathered outputs can alias persistent scratch, so do not
-                    # explicitly deallocate the old tensor (it may back new_idx as well).
-                    indexer_indices = new_idx
-            else:
-                h, _ = ret
-            signpost(f"forward_layer_{i}_end")
-            if self.kv_only_last_layer and i == len(self.layers) - 1:
-                # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
-                # produced. Nothing more to run or snapshot; the populated cache is the output.
-                if own_kv_record is not None:
-                    ttnn.deallocate(own_kv_record)
-                return intermediates
-            if return_intermediates:
-                ttnn.synchronize_device(self.mesh_device)
-                intermediates[f"layer_{i}"] = self._to_host(h)
-            if read_profiler:
-                ttnn.ReadDeviceProfiler(self.mesh_device)
+        h, indexer_indices = self._run_layers(
+            h,
+            rope_tensors,
+            kvpe_cache,
+            seed_indexer_indices=seed_indexer_indices,
+            # (only a KV-sharing stack takes one: a variant's own _run_layers, GLM-5.4's, shares no KV)
+            **({"seed_kv_record": seed_kv_record} if seed_kv_record is not None else {}),
+            intermediates=intermediates,
+            read_profiler=read_profiler,
+            return_intermediates=return_intermediates,
+            d2h_service=d2h_service,
+            metadata_msg=metadata_msg,
+            on_layer_complete=on_layer_complete,
+            on_layer_hidden=on_layer_hidden,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            cache_user_id=cache_user_id,
+            actual_isl=actual_isl,
+            padding_side=self.padding_side,
+            index_kv_cache=index_kv_cache,
+            metadata=metadata,
+        )
+        if h is None:
+            # Last layer was kv-only: KV cache filled, migration callback fired, no hidden state
+            # produced. Nothing more to run or snapshot; the populated cache is the output.
+            return intermediates
         if self.forwards_indexer_indices:
             self.last_indexer_indices = indexer_indices
-        if self.forwards_kv_record:
-            self.last_kv_record = kv_record
-        elif own_kv_record is not None:
-            ttnn.deallocate(own_kv_record)
-        kv_record = own_kv_record = None
         # Drop the held reference. Python reference counting releases owned top-k allocations after
         # their last consumer; any TP gather scratch remains owned by TT_CCL.
         indexer_indices = None

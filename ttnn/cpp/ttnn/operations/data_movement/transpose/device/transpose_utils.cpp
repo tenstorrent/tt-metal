@@ -150,17 +150,18 @@ ShardSpec generate_transpose_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     TensorMemoryLayout memory_layout,
+    BufferType buffer_type,
     std::optional<ShardOrientation> orientation_hint,
     OutputTiling output_tiling) {
     auto* device = input_tensor.device();
-    const auto compute_grid_size = device->compute_with_storage_grid_size();
+    const auto synthesis_grid = common::shard_synthesis_grid(device, buffer_type);
     const auto input_orientation = input_tensor.shard_spec().has_value()
                                        ? std::optional{input_tensor.shard_spec()->orientation}
                                        : std::nullopt;
     // Default preserves pre-existing tile-aligned synth; only RowMajor unlocks RM synth.
     const bool is_tile = output_tiling != OutputTiling::RowMajor;
     auto spec = common::synthesize_output_shard_spec(
-        compute_grid_size,
+        synthesis_grid,
         padded_out_shape,
         memory_layout,
         {.is_tile = is_tile,
@@ -174,7 +175,7 @@ ShardSpec generate_transpose_shard_spec(
             input_tensor.layout(),
             input_tensor.element_size(),
             static_cast<uint64_t>(padded_out_shape[-1]),
-            compute_grid_size,
+            synthesis_grid,
             memory_layout,
             tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             common::RmPageAlignmentMode::Lenient);

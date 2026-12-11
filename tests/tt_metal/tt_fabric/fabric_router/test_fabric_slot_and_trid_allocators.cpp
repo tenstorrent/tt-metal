@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "tt_metal/fabric/builder/fabric_slot_allocator.hpp"
@@ -168,6 +169,53 @@ TEST(FabricSlotAllocatorTest, LargePacketsOnATorusKeepTheReceiverFloor) {
     EXPECT_EQ(a.slots(0, sa::ChannelKind::Worker), 5u);
     for (std::size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(a.slots(0, sa::ChannelKind::Forwarding, i), 4u);
+    }
+}
+
+TEST(FabricSlotAllocatorTest, TheVc0FloorDoublesWhileTheForwardingPathDeepens) {
+    // A Blackhole torus router (361,280 B of buffers), receiver/forwarding: 6 KB packets (6,304 B slots) 8/12 -> 16/10
+    // deepens the path, 32/6 would not; 12 KB packets (12,448 B slots) 8/5 -> 16/3 would not.
+    sa::RouterShape shape = router_shapes()[0].shape;
+    shape.vcs[0].bubble_flow_control = true;
+    shape.buffer_bytes = 361280;
+    for (const auto& [slot_bytes, receiver, forwarding] :
+         {std::tuple<std::size_t, std::size_t, std::size_t>{6304, 16, 10}, {12448, 8, 5}}) {
+        shape.slot_bytes = slot_bytes;
+        const sa::Allocation a = sa::allocate_slots(shape);
+        ASSERT_FALSE(a.error.has_value()) << slot_bytes;
+        EXPECT_EQ(a.slots(0, sa::ChannelKind::Receiver), receiver) << slot_bytes;
+        EXPECT_EQ(a.slots(0, sa::ChannelKind::Forwarding), forwarding) << slot_bytes;
+    }
+    // Without bubble flow control there is no floor to raise.
+    shape.vcs[0].bubble_flow_control = false;
+    shape.slot_bytes = 6304;
+    EXPECT_EQ(sa::allocate_slots(shape).slots(0, sa::ChannelKind::Receiver), 8u);
+}
+
+TEST(FabricSlotAllocatorTest, OnlyVc0sFloorDoubles) {
+    // An inter-domain torus (bubble flow control on VC0 and VC1). On a Blackhole router with 4,448 B slots VC0 goes
+    // 8/11 -> 16/9 (receiver/forwarding) and VC1's receiver keeps the 8-slot floor. Where the buffer covers the
+    // full-rate depths, every channel keeps its depth.
+    sa::RouterShape shape = router_shapes()[0].shape;
+    shape.vcs[0].bubble_flow_control = true;
+    shape.vcs[1] = {0, 3, 1, /*bubble_flow_control=*/true};
+    shape.buffer_bytes = 361280;
+    const sa::Allocation a = sa::allocate_slots(shape);
+    ASSERT_FALSE(a.error.has_value());
+    EXPECT_EQ(a.slots(0, sa::ChannelKind::Receiver), 16u);
+    EXPECT_EQ(a.slots(0, sa::ChannelKind::Forwarding), 9u);
+    EXPECT_EQ(a.slots(1, sa::ChannelKind::Receiver), 8u);
+
+    const sa::Limits limits;
+    for (std::size_t n = 40; n <= 300; ++n) {
+        shape.buffer_bytes = n * shape.slot_bytes;
+        const sa::Allocation b = sa::allocate_slots(shape);
+        ASSERT_FALSE(b.error.has_value()) << n;
+        if (b.total_slots >= b.all_depths) {
+            for (const auto& c : b.channels) {
+                EXPECT_GE(c.slots, std::min(sa::full_rate_depth(c.vc, c.kind, shape.is_2d), limits.max_slots)) << n;
+            }
+        }
     }
 }
 
