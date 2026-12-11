@@ -60,6 +60,11 @@ _LOFI = ttnn.WormholeComputeKernelConfig(
 )
 
 
+_SDPA_PAST = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=True
+)
+
+
 def _chunks_env(name, default):
     """PI07_MEM_SDPA_PLAIN / _TEMPORAL = "frames:q,k;frames:q,k" ("" = the tower's / old defaults)"""
     v = os.environ.get(name)
@@ -130,6 +135,11 @@ class TtMemVision:
         # PI07_MEM_LOFI_PAST=0 keeps the tower's fidelity
         mm_past = layout.stop_at_drop and os.environ.get("PI07_MEM_LOFI_PAST", "1") == "1"
         self._ck = (lambda d: _LOFI) if mm_past else (lambda d: d)  # noqa: E731  the 2-frame matmuls' compute config
+        # past-frame chips, plain layers: bf8 q / k / v and the SDPA at HiFi2 with bf16 DST (2 frames: 238 -> 125 us
+        # alone); PI07_MEM_SDPA_PAST=0 keeps bf16 / HiFi4 / fp32 DST
+        sdpa_past = layout.stop_at_drop and os.environ.get("PI07_MEM_SDPA_PAST", "1") == "1"
+        self.qkv_dt = ttnn.bfloat8_b if sdpa_past else sg._SIGLIP_ACT_DTYPE
+        self.sdpa_ck = _SDPA_PAST if sdpa_past else None
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -322,7 +332,7 @@ class TtMemVision:
             h,
             at.wqkv,
             bias=at.bqkv,
-            dtype=sg._SIGLIP_ACT_DTYPE,
+            dtype=self.qkv_dt,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             compute_kernel_config=self._ck(at.compute_kernel_config_hifi4),
             program_config=self._pc(b, self.W // 32, at._qkv_n_tiles),
@@ -346,7 +356,7 @@ class TtMemVision:
                 k_chunk_size=kc,
                 exp_approx_mode=sg.get_sdpa_exp_approx_mode(self.P),
             ),
-            compute_kernel_config=at.compute_kernel_config_sdpa,
+            compute_kernel_config=self.sdpa_ck or at.compute_kernel_config_sdpa,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         for t in (q, k, v):

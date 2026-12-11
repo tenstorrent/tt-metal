@@ -2075,3 +2075,28 @@ restores HiFi2). Alone, [2048, K] x [K, N] bf16 x bf8 on 12 x 10, traced (PCC vs
 |---|---|---|---|---|---|---|
 | fast GELU on past-frame chips | 72.4 ms | 47.8 | 24.6 | 51.0 | 0.99916 (0.99920) | 0.99949 |
 | **+ LoFi matmuls on past-frame chips** | **70.3** (min 70.1) | **45.7** | 24.5 | **48.6** | **0.99921 (0.99928)** | 0.99955 |
+
+### 2026-12-11: bf8 attention on the past-frame chips (full policy 70.3 -> 67.7 ms, throughput 46.2)
+
+The plain layers' SDPA was the largest op left on C / D (~231 us per 2-frame layer). Alone, [2, 16, 1024, 96]
+(head dim 72 padded), traced, PCC vs torch:
+
+| q / k / v, compute | 128 / 256 chunks | 256 / 256 | 128 / 512 | PCC |
+|---|---|---|---|---|
+| bf16, HiFi4, fp32 DST (was) | 238 us | 315 | 263 | 0.99979 |
+| bf16, HiFi2, bf16 DST | 190 | 201 | 214 | 0.99975 |
+| bf16, LoFi, bf16 DST | 189 | 184 | 212 | 0.99870 |
+| bf8, HiFi2, fp32 DST | 168 | 217 | 156 | 0.99969 |
+| **bf8, HiFi2, bf16 DST** | **125** | 164 | 134 | **0.99970** |
+| bf8, LoFi, bf16 DST | 116 | 151 | 126 | 0.99884 |
+
+On C / D the plain layers' qkv matmul now writes bf8 and the SDPA runs at HiFi2 with bf16 DST (`PI07_MEM_SDPA_PAST=0`
+restores bf16 / HiFi4 / fp32). The temporal layers keep bf16 q / o (`mem_merge` reads them as bf16).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| LoFi matmuls on past-frame chips | 70.3 ms | 45.7 | 24.5 | 48.6 | 0.99921 (0.99928) | 0.99955 |
+| **+ bf8 attention on past-frame chips** | **67.7** (min 67.6) | **43.2** | 24.6 | **46.2** | 0.99911 (0.99924) | 0.99950 |
+
+The three past-frame precision changes together (fast GELU, LoFi matmuls, bf8 attention): 73.9 -> 67.7 ms for actions
+PCC 0.99923 -> 0.99911, back to this morning's level (0.99912 at 77.5 ms). Each has its own knob.
