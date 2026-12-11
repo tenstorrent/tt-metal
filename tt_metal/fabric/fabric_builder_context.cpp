@@ -194,12 +194,11 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
             resolved_path.string(), fabric_context.get_fabric_topology(), intermesh_vc_config_.requires_vc1);
     }
 
-    // Compute max channel counts for this fabric instance
-    compute_max_channel_counts();
-
     tensix_config_ = nullptr;
 
     if (!fabric_context.get_control_plane().fabric_uses_flat_addressing()) {
+        // Compute max channel counts for this fabric instance (EDM-only; skip for flat-address archs like Horizon)
+        compute_max_channel_counts();
         router_config_ = create_edm_config();
         for (size_t direction = 0; direction < eth_chan_directions::COUNT; direction++) {
             router_with_mux_config_[direction] =
