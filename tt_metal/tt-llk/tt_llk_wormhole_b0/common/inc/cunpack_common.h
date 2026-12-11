@@ -14,8 +14,8 @@
 
 namespace ckernel::unpacker
 {
-constexpr std::uint32_t TILE_DESC_SIZE = 2; // Unpacker descriptor size in dwords
-constexpr std::uint32_t CONFIG_SIZE    = 2; // Unpacker configuration size in dwords
+constexpr std::uint32_t TILE_DESC_SIZE = 4; // Unpacker descriptor size in dwords
+constexpr std::uint32_t CONFIG_SIZE    = 4; // Unpacker configuration size in dwords
 constexpr std::uint32_t NUM_UNPACKERS  = 2; // Number of unpackers
 
 // Unpack tile descriptor
@@ -880,8 +880,7 @@ inline void configure_unpack_AB(
     // config.f.shift_amount = 0;
     config.f.uncompress_cntx0_3 = 0xf;
     config.f.uncompress_cntx4_7 = 0xf;
-    // config.f.limit_addr = 0; // Set dynamically
-    // config.f.fifo_size = 0; // Set dynamically
+    // limit_addr = 0 and fifo_size = 0 disable the input address wraparound.
     for (std::uint32_t i = 0; i < CONFIG_SIZE; i++)
     {
         cfg[THCON_SEC0_REG2_Out_data_format_ADDR32 + i] = config.val[i];
