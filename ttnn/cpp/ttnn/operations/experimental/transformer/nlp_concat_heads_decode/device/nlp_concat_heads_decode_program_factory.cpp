@@ -60,15 +60,14 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsDecodeProgramFactory::cre
         .borrowed_from = OUTPUT,
     };
 
-    // cores to read and write to output
+    // cores to read and write to output. Shard order, not a rectangle anchored at logical (0, 0).
     uint32_t num_cores = q_cores.num_cores();  // number of cores of the output
-    auto core_grid = q_cores.bounding_box();
-    uint32_t num_cores_x = core_grid.end_coord.x + 1, num_cores_y = core_grid.end_coord.y + 1;
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, true);
+    const auto cores = corerange_to_cores(q_cores, num_cores, /*row_wise=*/true);
 
-    // cores for input
-    auto in_core_grid = in_cores.bounding_box();
-    uint32_t in_num_cores_x = in_core_grid.end_coord.x + 1, in_num_cores_y = in_core_grid.end_coord.y + 1;
+    // Input tile count is num_x * num_y. grid_size() is the bounding rectangle; end_coord + 1
+    // counts from logical (0, 0) and inflates a grid that does not start there.
+    const auto in_grid_extent = in_cores.bounding_box().grid_size();
+    uint32_t in_num_cores_x = in_grid_extent.x, in_num_cores_y = in_grid_extent.y;
 
     // We parallelize the reader on risc0 and risc1, where each risc reads a sub-tile of the input (phase1 and phase2 of
     // a tile respectively)
