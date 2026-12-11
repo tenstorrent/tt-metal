@@ -719,7 +719,7 @@ std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double o
     if (paced) {
         const auto [lp, dp] = write_link_pages(*cfg->geo, Nt, cfg->pcn, w_tb, *segs, cfg->place, cfg->corner, Mt,
                                                out_noc1(dout) ? 1 : 0);
-        const double door = double(std::max(lp, dp)) * osc * WR_DOOR_CYC;
+        const double door = double(std::max(lp, dp)) * noc::wr_page_scale(2048.0 * osc) * WR_DOOR_CYC;  // PWR
         if (out_wflush()) {
             return {st * noc::C_ISS_FLOOR + noc::C_ISS_FLOOR, door};
         }

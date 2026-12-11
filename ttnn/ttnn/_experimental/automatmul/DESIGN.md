@@ -6104,9 +6104,24 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     (bytes / WR_DOOR_GBPS 60.4 GB/s) was considered again and rejected: N14's in-situ points at lower clocks fit only
     the AICLK-cycle form (lm_head M=256 at 1.069 GHz: 19.8 k cycles measured, 14.5 k GDDR form, 18.3 k cycle form;
     lmh_odd at 1.22 GHz the same; the N14 bullet "The write door's pace is in AICLK cycles, not GDDR time"). The
-    page-size scaling (osc) is untested beyond 2 KB pages: probe WRDOOR (p_wrdoor.py, 2048 / 1088 / 576 B pages, one
-    door and all doors on each NoC, cycles per page = a + b x flits) checks whether part of the 45.8 cycles is fixed
-    per page.
+    page-size scaling (osc = page bytes / 2048, in 1D, 2D and the BANDS sim alike) had only 2 KB points.
+  - **The write door per page (probe WRDOOR, exabox 273432, QB2 p02t05 d0 / d1; `fp_model/ibw/scripts/p_wrdoor.py`,
+    W1's 84 writers of an 8 x 250-page output in flushed 1 x 3 subblocks, page size an argument; AICLK cycles).** One
+    door (bank 0 only; NoC0 and NoC1 alike, both dies, 2 KB twice): 2048 B 47.1-48.2 cycles per page, 1088 B 27.1-28.3,
+    576 B 16.3-18.8. Least squares over flits (page / 64 + the header): 4.22 + 1.315 x flits cycles: 1.315 cycles per
+    flit (48.7 B / clk) plus 4.2 cycles per packet that does not shrink with the page (a fixed per-write cost at the
+    door: the packet's header / response turnaround, about 3 flit times). Byte scaling under-prices small pages: 1088 B
+    25.2 by osc vs 27.8 measured (-9 %), 576 B 13.3 vs 17.4 (-24 %). All doors on NoC1 / NoC0 (the path-paced arms):
+    76.4-78.8 / 136-138 cycles per bank-0 page at 2 KB, 43.9-45.5 / 78.4 at 1088 B, 28.1-28.3 / 46.4-46.7 at 576 B:
+    the same per-packet shape. The 2 KB value (47.7) is 4 % above N14's in-situ 45.8 on another die; the writers keep
+    WR_DOOR_CYC = 45.8 for 2 KB and scale a page of b bytes by wr_page_scale(b) = (4.22 + 1.315 fl(b)) / (4.22 +
+    1.315 x 33) (noc.hpp), the same in 2D's out_write (door and link pages), 1D's out_writer and the BANDS sim
+    (tcheda/automatmul-pwr). Pick changes against il0 (P8 harness, 830 cell x die runs at the suite's dtypes, plus the
+    real bf8 output of l70_ff1_p2k / l70_ff2_p4k / l70_wo_p1k): 5 picks move, prices up 0-2.5 % on bf8 / bf4 outputs:
+    glx dt_up_bf16_bf4_m32 BANDS cs 1 -> 2 (24.32 -> 24.34); qb2 d0 l70_ff2_p4k strips ibw 8 -> 14 (349.7 -> 350.9);
+    glx l70_ff2_p4k in place one chunk 13 / 6 ibw 8 -> two chunks (48 x 64 tr 4 / 7 ibw 16 + 80 x 64 8 / 6 ibw 8;
+    387.6 -> 389.7) and strips the reverse (392.8 -> 393.7); glx l70_wo_p1k strips 3 / 7 1 x 4 amm tr -> 11 x 8 4 / 6
+    1 x 3 (42.9 -> 43.8). Not measured on the device yet.
   - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured

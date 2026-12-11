@@ -31,6 +31,15 @@ inline constexpr int PKT_MAX = 16384;
 inline constexpr int L_INJ = 5, L_HOP = 9, L_EJ = 5;
 inline constexpr int T_SVC_L1 = 40, T_SVC_DRAM_X = 132;
 inline constexpr double CH_GBPS = 63.3;
+// PWR (DESIGN.md 2.33 round 16; probe WRDOOR, exabox 273432, QB2 p02t05 d0 / d1, one door on NoC0 and on NoC1): a DRAM
+// door takes a write page in WR_PKT_CYC + WR_FLIT_DOOR_CYC x flits AICLK cycles (flits = page bytes / 64 + the header):
+// 2048 / 1088 / 576 B pages 47.7 / 27.8 / 17.4 cycles. The writers' door constants are 2 KB pages' (WR_DOOR_CYC); a page
+// of other size takes wr_page_scale(bytes) of it (not bytes / 2048: the per-packet part does not shrink with the page)
+inline constexpr double WR_PKT_CYC = 4.22, WR_FLIT_DOOR_CYC = 1.315;
+inline double wr_page_scale(double page_bytes) {
+    const double fl = double(int64_t((page_bytes + 63.0) / 64.0)) + 1.0;
+    return (WR_PKT_CYC + WR_FLIT_DOOR_CYC * fl) / (WR_PKT_CYC + WR_FLIT_DOOR_CYC * 33.0);
+}
 inline constexpr double REQ_A = 5.0;
 // the DRAM door read model shared by the 1D il read and the 2D strip read (_noc.door_read_cycles; CMO round 4)
 inline constexpr double T_REQ_MIN = 18.0;

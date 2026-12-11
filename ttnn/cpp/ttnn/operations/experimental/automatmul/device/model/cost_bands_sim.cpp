@@ -1892,7 +1892,9 @@ std::tuple<double, double, Detail> Sim::run() {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
         // door) passes one 2 KB page per WR_DOOR_CYC once the path backs up (replaces BW_W_DRAM's aggregate cap)
         const double mx = write_load_max(w, epi, pl, die);
-        t_w = us(mx * C::WR_DOOR_CYC / 2048.0);
+        // PWR (2.33 round 16): pages of the output's tile size, each WR_DOOR_CYC x wr_page_scale (per page, not per byte)
+        const double otb = double(pl.th * 64) * hw::out_scale(epi.act, epi.odt);
+        t_w = us(mx / otb * C::WR_DOOR_CYC * noc::wr_page_scale(otb));
     }
     const double lwr = pl.out_l1 ? C::L_L1_US : C::L_WR_US;
     for (const auto& [m, t] : out_starts) {

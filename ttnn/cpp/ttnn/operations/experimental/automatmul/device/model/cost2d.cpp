@@ -948,7 +948,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                  cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                b.osc;
+                noc::wr_page_scale(2048.0 * b.osc);  // PWR: per page, not per byte (2.33 round 16)
     }
     b.iss0pg = C::C_ISS0_PG();
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;
@@ -2873,7 +2873,7 @@ struct LbGrid {
             door_on = true;
             door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                     cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                   osc;
+                   noc::wr_page_scale(2048.0 * osc);  // PWR
         }
         const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                      O_b = double(Mt * Nt * 2048) * osc;
