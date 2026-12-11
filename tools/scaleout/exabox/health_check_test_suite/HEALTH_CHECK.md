@@ -156,9 +156,9 @@ recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 `daily` ends with `didt_runner_daily` and `weekly` and `full` with `didt_runner_weekly`: each runs
 [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
 `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the two NOC data integrity screens (`nd:noc-integrity-eth` and
-`nd:noc-integrity-tensix`, `tests/didt/test_noc_integrity.py`: the deployment suite's NOC integrity test on
-OpTestBase). A failing screen gets its fallbacks: a rerun
+determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+(`nd:noc-integrity-*`: the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in
+`tests/didt/test_noc_integrity.py`). A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
 throttled rerun after a hang; for the NOC screens only the VF sweep, which sweeps their non-determinism, while
 a NOC hang is reported as HANG and not swept). The runner resets the galaxy before each of its attempts, which is why it runs after

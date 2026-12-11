@@ -262,6 +262,12 @@ def _quote(args: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in args)
 
 
+def _gtest_cmd(test_id: str, opts: list[str], report: Path) -> str:
+    """A gtest step's command: its binary with the filter and a JSON report, then the opts."""
+    binary, test = test_id.split("::", 1)
+    return _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
+
+
 def _device_line(d: dict, why: str | None = None) -> str:
     """why: the failure text for a device the check names without a hang or ND result (a crash, a build error)."""
     who = " ".join([f"device {d['dev']}"] + [f"{k}={d[k]}" for k in ("bdf", "tray", "asic") if k in d])
@@ -474,10 +480,9 @@ class Runner:
         env = {**base_env(), **self.mesh_env(step), **extra_env}
         cmd = "pytest " + _quote(ids + opts)
         if step.runner == "gtest":
-            binary, test = ids[0].split("::", 1)
             report = d / "gtest.json"
             report.unlink(missing_ok=True)
-            cmd = _quote([str(REPO / binary), f"--gtest_filter={test}", f"--gtest_output=json:{report}"] + opts)
+            cmd = _gtest_cmd(ids[0], opts, report)
         if step.runner in ("pytest", "gtest"):
             rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, step.timeout)
         else:
@@ -648,13 +653,22 @@ class Runner:
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
+        text = read_tail(log) if log.is_file() else ""
+        hung, warnings = noc_hang_devices(text, chips)
+        if hung:  # the C++ NOC test names its wedged chips, as the Python one does, then exits without a JSON report
+            return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
         if rc == TIMEOUT_RC:
             return Result(Status.FAIL, f"timeout after {step.timeout:g} s"), [], [], {}
         try:
             doc = json.loads(report.read_text())
         except (OSError, ValueError):
             doc = None
-        return classify_gtest(doc, read_tail(log) if log.is_file() else "", rc), [], [], {}
+        r = classify_gtest(doc, text, rc)
+        if r.status == Status.PASS or step.check != "nd_report":
+            return r, [], [], {}
+        devices, warnings = nd_report_devices(text, chips)
+        add_noc_links(devices, text)
+        return r, devices, warnings, {}
 
     def pin_core(self, step: StepCfg, fb: Fallback, state: StepState) -> None:
         """Rerun the step's per-chip test (pin_id) on each failing device of the first attempt, alone, at twice the
@@ -984,7 +998,10 @@ class Runner:
             why = "no target chip on the bus after the reset"
             return SweepRun(Status.FAIL, why, "", log, [], warnings, dev_now, devs, opts)
         env = {**base_env(), **self.mesh_env(step), **extra_env}
-        rc = self.shell("pytest " + _quote(step.ids + opts), log, env | triage_env(self.cfg, csv), REPO, timeout)
+        cmd = "pytest " + _quote(step.ids + opts)
+        if step.runner == "gtest":  # the C++ NOC test: the same sweep flags and lines as OpTestBase
+            cmd = _gtest_cmd(step.ids[0], opts, d / "gtest.json")
+        rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, timeout)
         self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
         text = read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:

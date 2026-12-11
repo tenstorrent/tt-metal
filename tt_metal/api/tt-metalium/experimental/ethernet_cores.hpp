@@ -14,14 +14,14 @@ namespace tt::tt_metal::distributed {
 class MeshDevice;
 }  // namespace tt::tt_metal::distributed
 
-// Ethernet-core queries for host code that builds Ethernet kernels through ProgramDescriptor
-// (EthernetConfigDescriptor), e.g. from Python.
+// Ethernet-core queries: a chip's Ethernet cores and their free L1, for host code that tests the NOC paths to and from
+// them, e.g. the NOC integrity tests.
 namespace tt::tt_metal::experimental::ethernet {
 
 struct EthernetCore {
-    CoreCoord logical;       // logical Ethernet coordinate, as KernelDescriptor core_ranges take it
+    CoreCoord logical;       // logical Ethernet coordinate
     CoreCoord virtual_core;  // coordinate a NOC transaction addresses
-    bool active = false;     // linked core: kernels on it need slow dispatch and an EthernetKernelMode SENDER/RECEIVER
+    bool active = false;     // linked (active) core; false for an idle one
     int channel = -1;        // Ethernet channel
 };
 
@@ -35,14 +35,5 @@ struct EthernetL1Range {
     uint32_t end = 0;
 };
 EthernetL1Range get_common_unreserved_l1_range(const distributed::MeshDevice& mesh_device);
-
-// What an Ethernet kernel on mesh_device may use: with non-cooperative base firmware and several active-Ethernet RISCs,
-// the NOC must equal the processor index; with one, the kernel must use NOC1 (base firmware owns NOC0).
-struct EthernetRiscInfo {
-    bool active_fw_cooperative = false;
-    uint32_t active_eth_riscs = 0;
-    uint32_t idle_eth_riscs = 0;
-};
-EthernetRiscInfo get_risc_info(const distributed::MeshDevice& mesh_device);
 
 }  // namespace tt::tt_metal::experimental::ethernet

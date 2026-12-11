@@ -113,8 +113,8 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
     if s.get("check", "nd_report") not in CHECKS:
         errors.append(f"{where}: unknown check {s['check']!r}")
     if s.get("runner") == "gtest":
-        if s.get("check") != "gtest":
-            errors.append(f"{where}: gtest runner needs check 'gtest'")
+        if s.get("check") not in ("gtest", "nd_report"):
+            errors.append(f"{where}: gtest runner needs check 'gtest' or 'nd_report'")
         for k in ("pin_id", "chip_id"):
             if k in s:
                 errors.append(f"{where}: {k!r} is for the pytest runner")
@@ -144,9 +144,9 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
         kind = fallback_names[f].get("kind", "env") if isinstance(fallback_names.get(f), dict) else "env"
         if kind == "chip" and "chip_id" not in s:
             errors.append(f"{where}: fallback {f!r} ({kind}) needs the step's 'chip_id'")
-        if kind == "vf_sweep" and s.get("runner") != "pytest":
+        if kind == "vf_sweep" and s.get("runner") not in ("pytest", "gtest"):
             errors.append(
-                f"{where}: fallback {f!r} (vf_sweep) reruns the step's pytest ids; not for {s.get('runner')!r}"
+                f"{where}: fallback {f!r} (vf_sweep) reruns the step's full-mesh ids; not for {s.get('runner')!r}"
             )
         if kind == "vf_sweep" and isinstance(s.get("ids"), list) and len(s["ids"]) != 1:
             errors.append(f"{where}: fallback {f!r} (vf_sweep) needs exactly one id: one sweep summary per run")

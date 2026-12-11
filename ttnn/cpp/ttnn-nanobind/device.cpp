@@ -717,8 +717,8 @@ void device_module(nb::module_& m_device) {
         nb::arg("device_coord"),
         R"doc(
         Every Ethernet core of the chip at ``device_coord``, sorted by channel, as dicts with ``logical``
-        (CoreCoord for KernelDescriptor core_ranges), ``virtual`` (CoreCoord a NOC transaction addresses),
-        ``active`` (linked: kernels need slow dispatch and EthernetKernelMode SENDER/RECEIVER) and ``channel``.
+        (logical Ethernet CoreCoord), ``virtual`` (CoreCoord a NOC transaction addresses), ``active`` (linked core;
+        False for an idle one) and ``channel``.
     )doc");
     m_device.def(
         "ExperimentalGetEthernetL1Range",
@@ -730,22 +730,6 @@ void device_module(nb::module_& m_device) {
         R"doc(
         ``(start, end)`` of the unreserved L1 that both active and idle Ethernet cores of ``mesh_device`` leave to
         kernels.
-    )doc");
-    m_device.def(
-        "ExperimentalGetEthernetRiscInfo",
-        [](const MeshDevice& mesh_device) {
-            const auto info = tt::tt_metal::experimental::ethernet::get_risc_info(mesh_device);
-            nb::dict out;
-            out["active_fw_cooperative"] = info.active_fw_cooperative;
-            out["active_eth_riscs"] = info.active_eth_riscs;
-            out["idle_eth_riscs"] = info.idle_eth_riscs;
-            return out;
-        },
-        nb::arg("mesh_device").noconvert(),
-        R"doc(
-        Ethernet RISC counts of ``mesh_device`` and whether its active-Ethernet base firmware is cooperative, as a dict.
-        With non-cooperative firmware and several active-Ethernet RISCs a kernel's NOC must equal its processor index;
-        with one, NOC 1.
     )doc");
 
     m_device.def(

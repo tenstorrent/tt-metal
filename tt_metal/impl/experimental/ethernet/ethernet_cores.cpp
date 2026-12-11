@@ -57,13 +57,4 @@ EthernetL1Range get_common_unreserved_l1_range(const distributed::MeshDevice& me
     };
 }
 
-EthernetRiscInfo get_risc_info(const distributed::MeshDevice& mesh_device) {
-    const auto& hal = owning_hal(mesh_device);
-    return {
-        .active_fw_cooperative = hal.get_eth_fw_is_cooperative(),
-        .active_eth_riscs = hal.get_num_risc_processors(HalProgrammableCoreType::ACTIVE_ETH),
-        .idle_eth_riscs = hal.get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH),
-    };
-}
-
 }  // namespace tt::tt_metal::experimental::ethernet

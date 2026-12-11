@@ -52,7 +52,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step; last `nd:noc-integrity-eth` and `nd:noc-integrity-tensix` (NOC data integrity, `test_noc_integrity.py`, `vf_sweep` only: it sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
+| `weekly` | every step; last the NOC data integrity steps `nd:noc-integrity-*` (the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in `test_noc_integrity.py`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
 | `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
 
 ### Results
@@ -159,6 +159,11 @@ at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilizat
 has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTILIZATION_PCT=50` after a FAIL or HANG.
 It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
 triage hook does not fire: a hang ends as `timeout after 1200 s` (FAIL), not HANG.
+
+`nd:noc-integrity-eth`, `-eth-txns` and `-eth-mcast` run `unit_tests_didt_noc_eth` (gtest runner, check `nd_report`,
+needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet kernels the
+runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same lines, so
+the runner treats them as the Python steps, `vf_sweep` included; a wedged chip ends the run with its hang lines.
 
 ### Env knobs
 

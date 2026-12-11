@@ -28,6 +28,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 
 - `tests/didt/didt_chip.py`: `pick_submesh`, `DIDT_DEVICE_ID` picks a per-chip test's submesh by device id.
 - `tt_py_test_utils_common/op_test_base.py`: writes the `Chip map`, `ND summary` and iteration lines the parsers read.
+- `tests/didt/noc_eth/`: the C++ NOC test (the Ethernet cases); `didt_report.cpp` writes the same `Chip map` and
+  `ND summary` lines, its other files the same NOC lines as `tests/didt/test_noc_integrity.py`.
 - `tt_py_test_utils_common/nd_core_map.py`: per-core ND attribution (cores, pattern) inside those lines.
 
 ## Invariants (never break)
@@ -107,7 +109,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Test first, from REAL log text saved in `runner/testdata/` (cite the source run dir).
 - Return the `devices[]` shape above; identity joined from the chip snapshot on `dev`.
 - A per-chip child process sees itself as `device 0`: join on the parent's chip id.
-- Log format comes from the test (`op_test_base.py`, test file). Change both together, never one.
+- Log format comes from the test (`op_test_base.py`, test file). Change both together, never one. The NOC lines have
+  two producers, `tests/didt/test_noc_integrity.py` and the C++ test in `tests/didt/noc_eth/`: change all of them.
 
 ## each_chip runner
 
@@ -132,7 +135,8 @@ Read by the tests the runner launches, never imported by `runner/`:
   sender. The reruns never
   change the step's status: `noc_all_txns` (`NOC_TEST_TXN_MASK=0xffff`: all 16 transaction types at the step's own
   burst, for the eth and tensix steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`, 5 passes:
-  every Tensix core as a source to every destination, for more routes into each tile). After the sweep, so it sweeps the
+  every Tensix core as a source to every destination, for more routes into each tile; the Python steps only, as the C++
+  Ethernet steps run no Tensix sources). After the sweep, so it sweeps the
   screen's own load. In the weekly health check `vf_sweep` sweeps their ND (tensix); a hang
   (eth) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so `runner/noc_hang.py` reads the
   test's own lines (`NOC integrity: chip N (...) timed out|failed pass`, `wedged chips: chip N (...)`), joins each
@@ -164,7 +168,9 @@ Read by the tests the runner launches, never imported by `runner/`:
 - `chip` kind: each hung device alone via `chip_id`, all at once, with the fallback's env. No shipped tier uses it.
 - One galaxy reset before each parallel batch; no single-chip reset while other chips run.
 - `gtest` runner: ids `<binary>::<gtest filter>`; the collect gate lists the binary; JSON report decides (skip or no
-  test = FAIL). Hang = triage CSV, as pytest.
+  test = FAIL). Hang = triage CSV, or the NOC integrity test's wedged-chip lines, as pytest (checked before the wall
+  timeout and the JSON: a wedge exits without a report). Check `gtest` (max_util: no devices) or `nd_report` (the C++
+  NOC test, `tests/didt/noc_eth`: devices from its `Chip map`, `ND summary` and `NOC link report` lines).
 - A new fallback kind consumes `devices[]` of the attempt before it. Never re-parse logs for it.
 - `TT_VISIBLE_DEVICES`: dropped from the caller's env (`DROPPED_ENV`), so `dev` = BDF rank. An `each_chip` child
   gets the rank: UMD maps an integer through its BDF-sorted device list, and the mcast test parses it as an integer.

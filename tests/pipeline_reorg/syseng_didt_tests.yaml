@@ -147,12 +147,12 @@
   budget_type: integration
 
 - name: didt_noc_integrity
-  # Every NOC integrity case (eth, tensix, eth_txns, tensix_all) at 1 iteration, plus Ethernet kernels through
-  # generic_op. Slow dispatch: the eth cases launch kernels on Ethernet cores.
+  # Every NOC integrity case at 1 iteration: the Python ones (tests/didt/test_noc_integrity.py) and the Ethernet-source
+  # ones in C++ (tests/didt/noc_eth). Slow dispatch: the Ethernet cases launch kernels on Ethernet cores.
   cmd: |
     export TT_METAL_SLOW_DISPATCH_MODE=1
     pytest tests/didt/test_noc_integrity.py -k "1chips" --didt-workload-iterations 1 --determinism-check-interval 1
-    pytest tests/ttnn/unit_tests/base_functionality/test_generic_op_ethernet.py
+    ./build/test/didt/unit_tests_didt_noc_eth --didt-workload-iterations=1 --determinism-check-interval=1
   skus:
     bh_p150b_civ2:
       timeout: 3
