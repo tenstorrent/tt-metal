@@ -63,7 +63,7 @@ inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
 // vectors 8f .. 8f + 7, and vector 2b + g of a face holds the face's rows 4b .. 4b + 3 at the columns of parity g,
 // lane 8j + k being (row 4b + j, column 2k + g). A band with all four rows in the range is stored whole; a band the
 // range cuts is stored under a lane predicate on the lane's row, vConstTileId / 16 (tile id = 2 * lane; the same lane
-// map holds on Quasar, checked on ttsim and the emulator by storing vConstTileId to Dest).
+// map holds on Quasar, checked on ttsim by storing vConstTileId to Dest; emulator check pending).
 template <bool APPROXIMATION_MODE>
 inline void _calculate_fill_rows_(const std::uint32_t row_begin, const std::uint32_t row_end, const float value) {
     const sfpi::vFloat fill_val = value;
