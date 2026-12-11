@@ -202,6 +202,20 @@ class ACC_TO_DEST(TemplateParameter):
 
 
 @dataclass
+class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
+    """``#define ELTWISE_BCAST_HIFI_INIT <broadcast type>``: the binary SFPU kernel runs a Float32 HiFi3 Elwmul broadcast init after its SFPU init.
+
+    The multiply is never issued; the init records its replay body and programs the MOP, which must leave the SFPU body recorded by the
+    SFPU init alone for the SFPU calculate that follows.
+    """
+
+    broadcast_type: BroadcastType
+
+    def convert_to_cpp(self) -> str:
+        return f"#define ELTWISE_BCAST_HIFI_INIT ckernel::BroadcastType::{self.broadcast_type.value}"
+
+
+@dataclass
 class MATH_INIT_FORMAT(TemplateParameter):
     """Source format the Quasar eltwise binary math init is given, when it is not the format of the data.
 

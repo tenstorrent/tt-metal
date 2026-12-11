@@ -185,6 +185,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "cfg_defines.h"
 #include "cmath_common.h"
 #include "llk_math_common.h"
+#include "llk_math_eltwise_binary_broadcast.h"
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "params.h"
@@ -253,6 +254,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // the INIT zone before the measured TILE_LOOP.
         _llk_math_eltwise_sfpu_init_();
         test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BROADCAST_TYPE>(ZERO_POINT);
+#ifdef ELTWISE_BCAST_HIFI_INIT
+        // A HiFi3 Float32 Elwmul broadcast init after the SFPU init, as a flow with one init per op has it. Unpack-to-Dest stages the operands, so no FPU datacopy
+        // MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own init recorded, which the broadcast
+        // schedule has to leave alone.
+        static_assert(unpack_to_dest, "the FPU datacopy path would share its MOP with the broadcast init");
+        _llk_math_eltwise_binary_broadcast_init_<EltwiseBinaryType::ELWMUL, ELTWISE_BCAST_HIFI_INIT, MathFidelity::HiFi3>(
+            DataFormat::Float32, DataFormat::Float32, ckernel::DEFAULT_TENSOR_SHAPE);
+#endif
         PROFILER_SYNC();
     }
     {
