@@ -3,7 +3,7 @@
 
 import pytest
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation, MathFidelity
+from helpers.llk_params import PERF_LOOP_FACTOR_QUASAR, DestAccumulation, MathFidelity
 from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.reduce_perf_matrix import (
@@ -12,7 +12,6 @@ from helpers.reduce_perf_matrix import (
     CORE_FORMATS,
     CORE_REDUCE_DIMS,
     CORE_TILE_DIMENSIONS,
-    PERF_LOOP_FACTOR,
     PERF_POOL_TYPES,
     PERF_TILE_COUNT,
     SCALAR_REPRESENTATIVE,
@@ -74,7 +73,9 @@ REDUCE_SCALAR_PERF_SWEEP = {
 
 PERF_MEASUREMENT = dict(
     run_types=[ALL_PERF_RUN_TYPES],
-    loop_factor=[PERF_LOOP_FACTOR],
+    # Quasar's factor, so per-tile TILE_LOOP numbers amortize the loop's fixed cost
+    # alike and the WH/BH and Quasar rows compare directly.
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
 

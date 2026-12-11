@@ -6,6 +6,7 @@ from helpers.chip_architecture import is_4row_arch
 from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
+    PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
     MathFidelity,
     ReduceDimension,
@@ -18,7 +19,6 @@ from helpers.reduce_perf_matrix import (
     CORE_FORMATS,
     CORE_REDUCE_DIMS,
     CORE_TILE_DIMENSIONS,
-    PERF_LOOP_FACTOR,
     PERF_POOL_TYPES,
     PERF_TILE_COUNT,
     SCALAR_REPRESENTATIVE,
@@ -46,7 +46,7 @@ REDUCE_PERF_FORMATS = (
 PERF_MEASUREMENT = dict(
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     run_types=PERF_RUN_TYPES_QUASAR,
-    loop_factor=[PERF_LOOP_FACTOR],
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
 
@@ -238,7 +238,7 @@ def test_perf_reduce_block_length_quasar(
     math_fidelity=lambda formats: get_valid_math_fidelities(formats),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     run_types=PERF_RUN_TYPES_QUASAR,
-    loop_factor=[PERF_LOOP_FACTOR],
+    loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
 def test_perf_reduce_mxfp4_2x_gapool_quasar(
