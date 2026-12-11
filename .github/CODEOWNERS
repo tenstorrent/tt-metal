@@ -69,7 +69,7 @@ CMakePresets.json @tenstorrent/metalium-developers-infra
 **/CMakeLists.txt @tenstorrent/metalium-developers-infra
 cmake/ @tenstorrent/metalium-developers-infra
 scripts/* @tenstorrent/metalium-developers-infra
-scripts/build_kernel_clang_tidy_commands.py @blozano-tt @nathan-TT
+scripts/build_kernel_clang_tidy_commands.py @blozano-tt @nathan-TT @tenstorrent/metalium-developers-infra
 scripts/build_scripts/ @tenstorrent/metalium-developers-infra
 scripts/validate_api/ @tenstorrent/metalium-api-owners
 scripts/detect_undocumented_ttnn_ops.py @tenstorrent/metalium-developers-external-experience
