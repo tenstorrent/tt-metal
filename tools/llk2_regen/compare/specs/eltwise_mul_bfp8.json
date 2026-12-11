@@ -1,0 +1,16 @@
+{
+ "name": "eltwise_mul_bfp8_special",
+ "pattern": "eltwise",
+ "seed": 7,
+ "inputs": [
+  {"shape": [1, 1, 512, 512], "dtype": "bfloat8_b", "dist": "activation"},
+  {"shape": [1, 1, 512, 512], "dtype": "bfloat16", "dist": "unit", "special": {"fraction": 0.001, "values": ["inf", "-inf", "zero"]}}
+ ],
+ "output": {"dtype": "float32"},
+ "common": {"kernel": "tools/llk2_regen/compare/kernels/compute/eltwise_binary.cpp", "defines": {"OP_MUL": "1"},
+            "math_fidelity": "HiFi4", "fp32_dest_acc_en": true},
+ "a": {},
+ "b": {},
+ "golden": "x0 * x1",
+ "tolerance_class": "op"
+}

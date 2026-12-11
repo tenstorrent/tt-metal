@@ -1,0 +1,16 @@
+{
+ "name": "eltwise_sub_bf16",
+ "pattern": "eltwise",
+ "seed": 42,
+ "inputs": [
+  {"shape": [1, 2, 256, 512], "dtype": "bfloat16", "dist": "activation"},
+  {"shape": [1, 2, 256, 512], "dtype": "bfloat16", "dist": "activation"}
+ ],
+ "output": {"dtype": "bfloat16"},
+ "common": {"kernel": "tools/llk2_regen/compare/kernels/compute/eltwise_binary.cpp", "defines": {"OP_SUB": "1"},
+            "math_fidelity": "HiFi4", "fp32_dest_acc_en": false},
+ "a": {},
+ "b": {},
+ "golden": "x0 - x1",
+ "tolerance_class": "op"
+}
