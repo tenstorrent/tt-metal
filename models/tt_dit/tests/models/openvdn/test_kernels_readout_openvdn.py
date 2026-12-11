@@ -105,9 +105,9 @@ def test_readout_fused_kernel(mesh_device):
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     base_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused(lofi_lo: bool, fast_silu: bool = False):
+    def fused(lofi_lo: bool, fast_silu: bool = False, skip: int = 0):
         return lambda: kernels.readout_fused(
-            q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=lofi_lo, fast_silu=fast_silu
+            q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=lofi_lo, fast_silu=fast_silu, skip=skip
         )
 
     def base():  # what forward_aligned ran before: three launches and the TTNN glue around the state
@@ -136,12 +136,24 @@ def test_readout_fused_kernel(mesh_device):
         return (o - e).pow(2).mean(-1).sqrt() / e.pow(2).mean(-1).sqrt()
 
     failures = []
-    for lofi_lo, fast_silu in ((False, False), (True, False), (True, True)):
-        tag = f"lofi_lo={lofi_lo},fast_silu={fast_silu}"
-        fused(lofi_lo, fast_silu)()
+    # Diagnosis: without the norms the output is bf16(silu(q)) @ state^T; PCC per output column tile.
+    fused(False, False, 2)()
+    ttnn.synchronize_device(mesh_device)
+    raw = ttnn.to_torch(out_tt).double().reshape(total, -1)[row0 : row0 + f * slot]
+    raw = raw.reshape(f, slot, h, HEAD_DIM).permute(0, 2, 1, 3)
+    raw_ref = s.bfloat16().double() @ state.double().transpose(-2, -1)
+    for c in range(4):
+        pcc, rmse = _metrics(raw[..., 32 * c : 32 * c + 32], raw_ref[..., 32 * c : 32 * c + 32])
+        scale = (raw[..., 32 * c : 32 * c + 32] * raw_ref[..., 32 * c : 32 * c + 32]).sum() / raw_ref[..., 32 * c : 32 * c + 32].pow(2).sum()
+        logger.info(f"diag no norms, column tile {c}: PCC {pcc:.7f}, RMSE/std {rmse:.2e}, fitted scale {scale.item():.4f}")
+
+    variants = ((False, False, 0), (True, False, 16), (True, False, 32), (True, False, 48), (True, True, 16))
+    for lofi_lo, fast_silu, skip in variants:
+        tag = f"lofi_lo={lofi_lo},fast_silu={fast_silu},order={skip}"
+        fused(lofi_lo, fast_silu, skip)()
         ttnn.synchronize_device(mesh_device)
         out = ttnn.to_torch(out_tt).double().reshape(total, -1)
-        fused_ms = _traced_ms(mesh_device, fused(lofi_lo, fast_silu))
+        fused_ms = _traced_ms(mesh_device, fused(lofi_lo, fast_silu, skip))
         logger.info(f"readout fused ({tag}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, grid {grid.x}x{grid.y}")
         _log_compare(f"readout_fused ({tag}) vs base path", out, base_out)
         err = unit_errors(out)

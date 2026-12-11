@@ -184,11 +184,15 @@ FORCE_INLINE void pack_tiles(uint32_t first_dst, uint32_t n, uint32_t cb) {
 
 FORCE_INLINE void sqrt_consts() { MATH((ckernel::sfpu::sqrt_init<false>())); }
 
-template <bool SKIP_SFPU>
+template <bool SKIP_SFPU, bool W_FIRST>
 FORCE_INLINE void split_state() {
     for (uint32_t t0 = 0; t0 < STATE_TILES; t0 += STATE_PUSH) {
         cb_wait_front(cb_s, STATE_PUSH);
         tile_regs_acquire();
+        if constexpr (W_FIRST) {
+            copy_init_for(cb_w);
+            copy_to(cb_w, 0, 4);
+        }
         copy_init_for(cb_s);
         for (uint32_t t = 0; t < STATE_PUSH; ++t) {
             copy_to(cb_s, t, t);
@@ -213,6 +217,8 @@ void kernel_main() {
     const uint32_t rt_count = get_arg_val<uint32_t>(2);
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
+    // Ordering experiments (results valid): w face copied after the matmuls (16), a w copy first in each split
+    // batch (32).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
     constexpr bool FAST_SILU = get_compile_time_arg_val(2) != 0;
 
@@ -221,7 +227,7 @@ void kernel_main() {
 
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
-            split_state<(SKIP & 8) != 0>();
+            split_state<(SKIP & 8) != 0, (SKIP & 32) != 0>();
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
@@ -256,8 +262,10 @@ void kernel_main() {
         // Phase B: q^ state^T, RMSNorm, w.
         cb_wait_front(cb_qn, HEAD_TILES);
         tile_regs_acquire();
-        copy_init_for(cb_w);
-        copy_to(cb_w, 0, 4);
+        if constexpr (!(SKIP & 16)) {
+            copy_init_for(cb_w);
+            copy_to(cb_w, 0, 4);
+        }
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
         for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
@@ -278,6 +286,10 @@ void kernel_main() {
                     matmul_tiles(cb_qn, cb_lo, k, c * HEAD_TILES + k, c);
                 }
             }
+        }
+        if constexpr (SKIP & 16) {
+            copy_init_for(cb_w);
+            copy_to(cb_w, 0, 4);
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (!(SKIP & 2)) {
