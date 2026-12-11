@@ -32,7 +32,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,readout,stats,alpha")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,statsl1,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -157,13 +157,22 @@ def delta_solve(
     jobs 272538 / 272632), the block output unchanged."""
     if dst_split is None:
         dst_split = os.environ.get("OPENVDN_SOLVE_DST_SPLIT", "1") != "0"
+    # `a` may be a `StatsL1` (frame_statistics(..., l1_out=True)), b then None: A and B read from the statistics
+    # cores' L1.
+    stats_l1 = a if isinstance(a, StatsL1) else None
+    if stats_l1 is not None:
+        assert b is None
+        a = b = stats_l1.buffer
     if stop is None:
         stop = os.environ.get("OPENVDN_SOLVE_STOP", "1") != "0"
     stop = stop and dst_split
     device = a.device()
-    shape = list(a.shape)
-    assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
-    assert a.dtype == ttnn.float32 and b.dtype == ttnn.float32
+    if stats_l1 is not None:
+        shape = list(stats_l1.shape)
+    else:
+        shape = list(a.shape)
+        assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
+        assert a.dtype == ttnn.float32 and b.dtype == ttnn.float32
     units = math.prod(shape[:-2])
     has_alpha = alpha_rows is not None
     if has_alpha:
@@ -199,13 +208,13 @@ def delta_solve(
     # No per-core runtime args (in eager mode each core's args are host dispatch time on every device): core i of the
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
-    key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop)
+    key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None)
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
             _delta_solve_program(
                 a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations,
-                has_alpha, split, e_split, dst_split, stop,
+                has_alpha, split, e_split, dst_split, stop, stats_l1 is not None,
             ),
         )
     prog = _solve_programs[key][1]
@@ -213,11 +222,12 @@ def delta_solve(
         a2, b2, constants2, injection2 = a, b, constants, injection  # unused
     prog.kernels[0].common_runtime_args = [
         t.buffer_address() for t in (a, b, alpha, constants, a2, b2, constants2)
-    ]
+    ] + (list(stats_l1.table) if stats_l1 is not None else [])
     prog.kernels[1].common_runtime_args = [
         t.buffer_address() for t in (transition, injection, transition_lo, injection2)
     ]
-    io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + ([transition_lo] if split else [])
+    io = ([a] if stats_l1 is not None else [a, b]) + [alpha, constants]
+    io += ([transition] if has_alpha else []) + ([transition_lo] if split else [])
     io += [injection]
     if extra is not None:
         io += [a2, b2, constants2, injection2]
@@ -234,7 +244,7 @@ _solve_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {
 
 def _delta_solve_program(
     a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations, has_alpha,
-    split, e_split, dst_split, stop,
+    split, e_split, dst_split, stop, l1_in=False,
 ) -> ttnn.ProgramDescriptor:
     device = a.device()
     grid = device.compute_with_storage_grid_size()
@@ -268,7 +278,9 @@ def _delta_solve_program(
             kernel_source=f"{KERNEL_DIR}/delta_solve_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[int(has_alpha)] + place + _accessor_args(a, b, alpha, constants),
+            # (with l1_in, a and b are read over the NoC: an fp32 DRAM tensor's accessor args for the layout)
+            compile_time_args=[int(has_alpha)] + place + [int(l1_in)]
+            + _accessor_args(*([_empty(device, [1, 1, TILE, TILE])] * 2 if l1_in else [a, b]), alpha, constants),
             runtime_args=ttnn.RuntimeArgs(),
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -312,7 +324,8 @@ def frame_statistics(
     reader_noc0: bool = True,
     read_batch: int = 1,
     spread: bool = False,
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    l1_out: bool = False,
+) -> tuple[ttnn.Tensor, ttnn.Tensor] | StatsL1:
     """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
 
     key, value: `[F, H, S, 128]` bf16 tiled. beta, bf16 tiled, either `[F, H, S, 1]` (`ops.frame_statistics`' layout)
@@ -325,7 +338,10 @@ def frame_statistics(
     Work: the units' rows in chunks of `chunk` row tiles, dealt to the cores in order (`_frame_stats_plan`). Without
     `spread`, whole units per core when there are at most as many units as cores; with it, all cores, a unit's rows
     then split over up to three cores with a reduction. At the production shape both are DRAM-bound and the whole
-    units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail)."""
+    units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail).
+
+    `l1_out`: A and B stay in the L1 of the cores that finish each unit (`StatsL1`, for `delta_solve`) instead of
+    going to DRAM: the DRAM writes were the kernel's tail (all units finish together at the end)."""
     l1 = None
     if isinstance(key, ConvKVL1):
         # key and value in the conv cores' L1 (`conv_kv_features(..., l1=True)`): read over the NoC by
@@ -359,7 +375,29 @@ def frame_statistics(
         assert row0 % TILE == 0 and stride % TILE == 0 and stride >= rows and list(beta.shape)[:2] == [1, 1]
         assert row0 + (frames - 1) * stride + rows <= beta.shape[-2], f"frame_statistics: beta {beta.shape} too short"
         beta_layout = (row0 // TILE, stride // TILE, math.ceil(beta.shape[-1] / TILE), heads, beta.shape[-1])
-    a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
+    if l1_out:
+        plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
+        table, slots = _stats_owner_table(device, plan, frames * heads)
+        grid = device.compute_with_storage_grid_size()
+        words = slots * 2 * 16 * FP32_TILE_BYTES // 4
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([grid.x * grid.y, words]),
+            ttnn.uint32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            device,
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(
+                    ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]),
+                    [1, words],
+                    ttnn.ShardOrientation.ROW_MAJOR,
+                ),
+            ),
+        )
+        a = b = out
+    else:
+        a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
 
     # The programs depend only on shapes and options; buffer addresses go in as common runtime args, set per call, so
     # an eager call does not rebuild one descriptor per head-split position.
@@ -379,6 +417,7 @@ def frame_statistics(
         _stats_skip(),
         _stats_l1_depth(),
         _stats_l1_order(),
+        l1_out,
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -401,6 +440,7 @@ def frame_statistics(
                 spread,
                 (frames, heads),
                 l1 is not None,
+                l1_out,
             ),
         )
     mesh = _frame_stats_programs[cache_key][1]
@@ -412,9 +452,34 @@ def frame_statistics(
         else:  # the reader's constants (after the addresses) were set with the program
             prog.kernels[0].common_runtime_args = addresses + list(prog.kernels[0].common_runtime_args)[3:]
         prog.kernels[1].common_runtime_args = writer_common
-    io = [key, beta, a, b] if l1 is not None else [key, value, beta, a, b]
+    io = [key, beta, a] if l1 is not None else [key, value, beta, a]
+    io += [] if l1_out else [b]
     ttnn.generic_op(io, mesh)
+    if l1_out:
+        return StatsL1(a, table, [frames, heads, 128, 128])
     return a, b
+
+
+class StatsL1(collections.namedtuple("StatsL1", "buffer table shape")):
+    """A and B of `frame_statistics(..., l1_out=True)` in the L1 of the cores that finished each unit: unit u's 32
+    fp32 tiles (A row-major, then B) at `buffer`'s shard + 4096 (32 slot + t) on core `table[u]` = x | y << 8 | slot <<
+    16 (NoC coordinates). `shape` the statistics' `[F, H, 128, 128]`. Deallocate `buffer` once the solve ran."""
+
+
+def _stats_owner_table(device, plan, units: int) -> tuple[list[int], int]:
+    """Per unit, the core of `plan` that finishes it and its slot there (the core's finishing segments in order), as
+    `StatsL1.table` entries; and the most slots a core needs."""
+    table = [0] * units
+    slots = 1
+    for core, segments in plan:
+        xy = device.worker_core_from_logical_core(core)
+        slot = 0
+        for unit, _, _, finisher, _, _ in segments:
+            if finisher is None:
+                table[unit] = xy.x | (xy.y << 8) | (slot << 16)
+                slot += 1
+        slots = max(slots, slot)
+    return table, slots
 
 
 def _stats_sfpu_split() -> bool:
@@ -463,6 +528,7 @@ def _frame_stats_mesh_program(
     spread,
     shape,
     l1=False,
+    l1_out=False,
 ) -> ttnn.MeshProgramDescriptor:
     """One program per head-split position (the whole mesh without `head_split`); `shape` (frames, heads)."""
     device = key.device()
@@ -499,7 +565,7 @@ def _frame_stats_mesh_program(
         place = [int(uniform), grid_x]
         prog = _frame_stats_program(
             key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place,
-            unit_chunks, l1,
+            unit_chunks, l1, l1_out,
         )
         if not l1:  # addresses (the first three) are set per call
             prog.kernels[0].common_runtime_args = [0, 0, 0] + [
@@ -526,6 +592,7 @@ def _frame_stats_mesh_program(
 def _frame_stats_program(
     key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place, unit_chunks,
     l1=False,
+    l1_out=False,
 ):
     """The frame-statistics program for the given runtime args (see `frame_statistics`); `l1`: key and value in the
     conv cores' L1 (kernels/frame_stats_l1_reader.cpp)."""
@@ -566,7 +633,10 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=place + [2 if _stats_skip() & 512 else (_stats_skip() >> 4) & 1] + _accessor_args(a, b),
+            compile_time_args=place
+            + [2 if _stats_skip() & 512 else (_stats_skip() >> 4) & 1, int(l1_out)]
+            # (with l1_out the writer does not use them: an fp32 DRAM tensor's, for the argument layout)
+            + (_accessor_args(*[_empty(a.device(), [1, 1, TILE, TILE])] * 2) if l1_out else _accessor_args(a, b)),
             runtime_args=writer_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
         ),

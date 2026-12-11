@@ -189,7 +189,22 @@ def test_frame_stats_l1_kernel(mesh_device):
     a_ref, b_ref = _expected(k_t, v_t, bt)
     features = kernels.conv_kv_features(*args, **place, l1=True)
 
+    # A and B left in L1 (l1_out) feed the delta solve exactly as the DRAM ones do.
+    a, b = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+    stats = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True)
+    _, j_dram = kernels.delta_solve(a, b, None, max_eig=1009.0)
+    _, j_l1 = kernels.delta_solve(stats, None, None, max_eig=1009.0)
+    ttnn.deallocate(stats.buffer)
+    assert bool((ttnn.to_torch(j_dram) == ttnn.to_torch(j_l1)).all()), "solve from L1 statistics differs"
+
+    def run_stats(l1_out):
+        if l1_out:
+            ttnn.deallocate(kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True).buffer)
+        else:
+            kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+
     for name, env in _env_variants():
+        l1_out = env.get("OPENVDN_STATS_TEST_L1_OUT") == "1"
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         try:
@@ -201,7 +216,7 @@ def test_frame_stats_l1_kernel(mesh_device):
             per_trace, replays = 10, 5
             trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
             for _ in range(per_trace):
-                kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+                run_stats(l1_out)
             ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
             ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
             t0 = time.perf_counter()

@@ -6,7 +6,8 @@
 // (HAS_ALPHA), then B's 16 tiles. A and B are `[..., 128, 128]` fp32 tiled, so matrix m is pages 16 m .. 16 m + 15;
 // alpha is `[..., 1, 128]` fp32 tiled (row 0 of 4 tiles per matrix, pages 4 m .. 4 m + 3).
 //
-// Compile-time args: has_alpha, units, main cores, grid width, then the tensor accessor args of a, b, alpha, constants.
+// Compile-time args: has_alpha, units, main cores, grid width, L1_IN, then the tensor accessor args of a, b, alpha,
+// constants.
 // Common runtime args: a, b, alpha, constants addresses, then a, b, constants of the extra set (see delta_solve).
 // No per-core args: core i of the grid (row-major) takes the main set's matrices first .. first + count - 1 as
 // `_split_work` deals them, or, from i = main cores on, extra matrix i - main cores.
@@ -44,7 +45,11 @@ void kernel_main() {
     const uint32_t const_addr = get_common_arg_val<uint32_t>(in_main ? 3 : 6);
 
     const bool has_alpha = get_compile_time_arg_val(0) != 0 && in_main;
-    constexpr auto a_args = TensorAccessorArgs<4>();
+    // L1_IN: the main set's A and B in the L1 of the statistics cores (kernels_openvdn.StatsL1): matrix m's tiles at
+    // a's address + 4096 (32 slot + t) (A) and + 4096 (32 slot + 16 + t) (B) on the core of common arg 7 + m
+    // (x | y << 8 | slot << 16).
+    constexpr bool L1_IN = get_compile_time_arg_val(4) != 0;
+    constexpr auto a_args = TensorAccessorArgs<5>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto alpha_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<alpha_args.next_compile_time_args_offset()>();
@@ -77,8 +82,25 @@ void kernel_main() {
         }
     };
 
+    // Matrix m's A (part 0) or B (part 1) from the statistics core's L1.
+    const auto stream_l1 = [&](DataflowBuffer& buf, uint32_t m, uint32_t part) {
+        const uint32_t entry = get_common_arg_val<uint32_t>(7 + m);
+        const uint32_t base = a_addr + ((entry >> 16) * 2 + part) * TILES * tile_bytes;
+        for (uint32_t t = 0; t < TILES; ++t) {
+            buf.reserve_back(1);
+            noc_async_read(get_noc_addr(entry & 0xFF, (entry >> 8) & 0xFF, base + t * tile_bytes), buf.get_write_ptr(), tile_bytes);
+            noc_async_read_barrier();
+            buf.push_back(1);
+        }
+    };
+    const bool from_l1 = L1_IN && in_main;
+
     for (uint32_t m = first; m < first + count; ++m) {
-        stream(a_buf, a, m * TILES);
+        if (from_l1) {
+            stream_l1(a_buf, m, 0);
+        } else {
+            stream(a_buf, a, m * TILES);
+        }
         if (has_alpha) {
             // Tile i of the alpha row holds alpha[32 i + c] in row 0, column c. The broadcast tile for rows 32 i ..
             // 32 i + 31 of the transition holds alpha[32 i + r] at every (r, c). Tiles are four 16x16 faces, row-major
@@ -101,6 +123,10 @@ void kernel_main() {
                 alpha_buf.push_back(1);
             }
         }
-        stream(b_buf, b, m * TILES);
+        if (from_l1) {
+            stream_l1(b_buf, m, 1);
+        } else {
+            stream(b_buf, b, m * TILES);
+        }
     }
 }
