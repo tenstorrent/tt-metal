@@ -77,7 +77,7 @@ class MiniMaxM3Attention(Qwen3Attention):
 
     Raises:
         NotImplementedError: ``max_position_embeddings`` is above 2,048.
-        ValueError: ``rope_params`` don't match ``config``: their length, rotary_dim or theta differ.
+        ValueError: ``rope_params`` don't match ``config``: their length, rotary_dim, theta or RoPE scaling differ.
     """
 
     def __init__(self, config, layer_idx: int, rope_params: ttml.ops.rope.RotaryEmbeddingParams) -> None:
@@ -88,17 +88,24 @@ class MiniMaxM3Attention(Qwen3Attention):
                 "attention drops key blocks past sparse_topk_blocks * sparse_block_size tokens, and this layer "
                 "computes causal attention over all of them"
             )
-        tables = (rope_params.sequence_length, rope_params.head_dim, rope_params.rotary_dim, rope_params.theta)
-        # build_rope_params keeps theta as an fp32 value.
+        tables = (
+            rope_params.sequence_length,
+            rope_params.head_dim,
+            rope_params.rotary_dim,
+            rope_params.theta,
+            rope_params.rope_scaling_params.scaling_factor,
+        )
+        # build_rope_params keeps theta as an fp32 value. M3.1 doesn't scale RoPE, which is scaling_factor 1.
         wanted = (
             config.max_position_embeddings,
             config.head_dim,
             config.rotary_dim,
             float(np.float32(config.rope_theta)),
+            1.0,
         )
         if tables != wanted:
             raise ValueError(
-                f"rope_params have (positions, head_dim, rotary_dim, theta) = {tables}, the config needs {wanted}: "
-                "build them with build_rope_params_from_config(config, config.head_dim)"
+                f"rope_params have (positions, head_dim, rotary_dim, theta, scaling_factor) = {tables}, the config "
+                f"needs {wanted}: build them with build_rope_params_from_config(config, config.head_dim)"
             )
         super().__init__(config, layer_idx, rope_params)
