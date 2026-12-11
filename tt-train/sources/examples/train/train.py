@@ -591,9 +591,6 @@ def run_training(
     if args.track_memory:
         callbacks.append(MemoryTrackerCallback())
 
-    if training_cfg.use_clip_grad_norm and (device_cfg.enable_tp or device_cfg.enable_fsdp):
-        raise ValueError("Clip grad norm is not supported with TP or FSDP")
-
     saver, loader = build_checkpoint_io(tokenizer, model_cfg)
 
     # Shape the LR curve over lr_schedule_steps (default: the run length). A larger horizon runs only
