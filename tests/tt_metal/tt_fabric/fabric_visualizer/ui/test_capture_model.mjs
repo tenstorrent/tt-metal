@@ -115,6 +115,7 @@ function makeRouterManifest({
                 fields: [{
                     is_injection_channel: true,
                     first_level_ack: true,
+                    injection_min_free_slots: null,
                     free_slots: makeStreamRegDef(0, "sender_free_slots"),
                     producer_credit_return_noc: 0,
                     producer_credit_return_cmd_buf: "wr_cmd_buf",
@@ -133,6 +134,7 @@ function makeRouterManifest({
                 fields: [{
                     is_injection_channel: false,
                     first_level_ack: false,
+                    injection_min_free_slots: null,
                     free_slots: null,
                     producer_credit_return_noc: 0,
                     producer_credit_return_cmd_buf: "wr_cmd_buf",
@@ -240,7 +242,6 @@ function makeRouterManifest({
             txq_seq_update_timeout: 0,
             risc_cpu_data_cache: false,
             vc0_bubble_flow_control: false,
-            injection_min_free_slots: null,
             speedy_vc0: false,
             forward_noc_vc: 0,
             local_write_noc_vc: 0,
