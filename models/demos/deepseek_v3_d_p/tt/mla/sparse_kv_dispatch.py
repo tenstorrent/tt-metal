@@ -60,12 +60,12 @@ _PLAN_GENERATIONS = itertools.count(1)  # (32-bit on device: wraps after 4G plan
 @dataclass
 class SparseKvDispatchPlan:
     table: ttnn.Tensor  # this chip's owner-major plan table; the dispatch exchanges the tables through `inbox`
-    compact_indices: ttnn.Tensor
+    compact_indices: ttnn.Tensor | None  # (None: a table-only plan, for natural_landing dispatches)
     stripe_chunk: int
     max_rows: int
     inbox: ttnn.Tensor
-    # The plan's rank table: the dispatch lands rows at their compact pages.
-    rank_table: ttnn.Tensor
+    # The plan's rank table: the dispatch lands rows at their compact pages (None: a table-only plan).
+    rank_table: ttnn.Tensor | None
     replay_buffer: ttnn.Tensor
     # The first dispatch records routes and exchanges slices for this axis. Later calls reuse both.
     sp_axis: int | None = None
@@ -151,6 +151,14 @@ class SparseKvDispatchPlanner:
         self.prefetched = {}
         # Pre-sends on/off, for comparing against sending every row in line (tests).
         self.presend = True
+        # Full (indexer) layers send their rows with the dispatch, not the KV gather, for chunks starting at or past
+        # this row (set from config.sparse_kv_full_layers_from): their top-k beside a gather that copies nothing, then
+        # the dispatch of every needed row, instead of top-k beside the gather, which is faster at shorter caches. The
+        # ops decide per chunk on device. None: full layers always gather.
+        self.full_layers_from = None
+        # On while the runtime warms and captures its traced forwards with a chunk at or past full_layers_from (read
+        # only with device metadata). Off, full layers gather without launching the gated plan and dispatch.
+        self.full_layers_dispatch = False
         # Sends enqueued by part name (ALL / PREFIX / REST), counted on the host as they are enqueued.
         self.dispatches = Counter()
         # sparse_kv_dispatch: its four persistent words a program variant, made on first use
@@ -182,6 +190,9 @@ class SparseKvDispatchPlanner:
         query_rows: int,
         sp_axis: int,
         single_program: bool = False,
+        chunk_start_tensor: ttnn.Tensor | None = None,
+        active_from: int = 0,
+        natural_landing: bool = False,
         **slot,
     ) -> ttnn.Tensor:
         """Moves the rows of `plan`'s `part` from `storage` into `output` (the compact buffer) with sparse_kv_dispatch
@@ -201,7 +212,7 @@ class SparseKvDispatchPlanner:
             storage,
             output_tensor=output,
             table=plan.table,
-            rank_table=plan.rank_table,
+            rank_table=None if natural_landing else plan.rank_table,
             inbox=plan.inbox,
             stripe_chunk=plan.stripe_chunk,
             max_rows=plan.max_rows,
@@ -215,6 +226,9 @@ class SparseKvDispatchPlanner:
             skip_exchange=reuse_plan,
             sp_axis=sp_axis,
             single_program=single_program,
+            chunk_start_tensor=chunk_start_tensor,
+            active_from=active_from,
+            natural_landing=natural_landing,
             replay=2 if reuse_plan else 1,
             replay_buffer=plan.replay_buffer,
             replay_generation=plan.generation & 0xFFFFFFFF,
@@ -288,6 +302,8 @@ class SparseKvDispatchPlanner:
         max_rows: int,
         chunk_start: int = 0,
         chunk_start_tensor: ttnn.Tensor | None = None,
+        active_from: int = 0,
+        table_only: bool = False,
     ) -> SparseKvDispatchPlan:
         """The plan for `indices`, cached across the layers that reuse them, one per chunk of a packed forward. On a
         traced replay the plan op reads the chunk start from chunk_start_tensor on device, so one cached plan serves
@@ -298,22 +314,34 @@ class SparseKvDispatchPlanner:
             start_key = ("scalar", chunk_start)
         else:
             start_key = ("tensor", chunk_start_tensor.buffer_address())
-        key = (indices.buffer_address(), stripe_chunk, max_rows, start_key)
+        key = (indices.buffer_address(), stripe_chunk, max_rows, start_key, active_from, table_only)
         plan = self._plans.get(key)
         if plan is None:
-            plan = self._build(len(self._plans), indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor)
+            plan = self._build(
+                len(self._plans),
+                indices,
+                stripe_chunk,
+                max_rows,
+                chunk_start,
+                chunk_start_tensor,
+                active_from,
+                table_only,
+            )
             self._plans[key] = plan
         return plan
 
-    def _build(self, slot, indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor):
+    def _build(self, slot, indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor, active_from, table_only):
         n = self.mesh_device.get_num_devices()
-        table, compact_indices, rank_table = ttnn.experimental.sparse_kv_plan(
+        outputs = ttnn.experimental.sparse_kv_plan(
             indices,
             stripe_chunk=stripe_chunk,
             max_rows=max_rows,
             chunk_start=None if chunk_start_tensor is not None else chunk_start,
             chunk_start_tensor=chunk_start_tensor,
+            active_from=active_from,
+            table_only=table_only,
         )
+        table, compact_indices, rank_table = (*outputs, None, None) if table_only else outputs
         self.builds += 1
         slot_words = ttnn.experimental.sparse_kv_dispatch_inbox_slot_bytes(max_rows, stripe_chunk, n) // 4
         # one inbox per cached plan slot: a later call on this plan reuses its exchanged slices

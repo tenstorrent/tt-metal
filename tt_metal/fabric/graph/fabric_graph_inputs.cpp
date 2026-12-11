@@ -12,11 +12,11 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
+#include "tt_metal/fabric/physical_node_id.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "llrt/tt_cluster.hpp"
@@ -271,10 +271,21 @@ std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_p
     return relays;
 }
 
-std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter) {
-    const auto relays = relay_planes(perimeter);
+std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter, const std::vector<Port>& domain_ports) {
+    // a down link relays only on a plane its chip routes on: the down links take the planes after the live ones, so one
+    // past the chip's planes carries nothing (a chip with no domain port is its whole domain and keeps them all)
+    std::map<FabricNodeId, std::set<uint32_t>> chip_planes;
+    for (const auto& p : domain_ports) {
+        chip_planes[p.node].insert(p.plane);
+    }
+    std::vector<PerimeterPort> kept;
+    std::copy_if(perimeter.begin(), perimeter.end(), std::back_inserter(kept), [&](const PerimeterPort& p) {
+        const auto it = chip_planes.find(p.node);
+        return p.link_trained || it == chip_planes.end() || it->second.contains(p.plane);
+    });
+    const auto relays = relay_planes(kept);
     std::vector<Port> ports;
-    for (const auto& p : perimeter) {
+    for (const auto& p : kept) {
         std::optional<uint32_t> relay_plane;
         if (!p.link_trained) {
             const auto it = relays.find({p.node, *p.direction, p.plane});

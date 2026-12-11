@@ -94,7 +94,11 @@ void kernel_main() {
     compute_kernel_hw_startup(dfb::in0, dfb::max_scaler, dfb::exps);
 
     DataflowBuffer dfb_exps_obj(dfb::exps);
+#ifdef NUMERIC_STABLE
     DataflowBuffer dfb_x_obj(dfb_x_id);
+#else
+    auto& dfb_x_obj = dfb_exps_obj;
+#endif
     DataflowBuffer dfb_max_scaler_obj(dfb::max_scaler);
     DataflowBuffer dfb_sum_scaler_obj(dfb::sum_scaler);
     // in0 and out0 are the borrowed input / output shards and this kernel is the only producer and consumer of
@@ -138,7 +142,6 @@ void kernel_main() {
     constexpr auto mask_bcast = causal_mask ? ckl::BroadcastDim::None : ckl::BroadcastDim::Row;
     constexpr auto mask_wait = sharded_causal_mask ? ckl::WaitPolicy::None : ckl::WaitPolicy::Upfront;
     constexpr auto mask_pop = causal_mask ? ckl::PopPolicy::AtEnd : ckl::PopPolicy::None;
-#ifdef ARCH_QUASAR
     if constexpr (sharded_causal_mask) {
         // The sharded-resident causal mask borrows the mask shard and, like in0, has no producer: the
         // reader never touches it and the per-row chains below wait nothing and pop block_w each row.
@@ -149,7 +152,6 @@ void kernel_main() {
         dfb_fused_attn_obj.push_back(block_h * block_w);
         dfb_fused_attn_obj.wait_front(block_h * block_w);
     }
-#endif
 #endif
 
 #if defined(ROWS_PER_PASS) && !defined(FUSED_SCALE_MASK) && defined(MASK_PADDED_DATA) && defined(NUMERIC_STABLE)
@@ -259,6 +261,9 @@ void kernel_main() {
             dfb::sum_scaler,
             dfb::recip_sum_exps,
             compute_kernel_lib::ReduceInputPolicy::NoWaitNoPop>(
+            dfb_exps_obj,
+            dfb_sum_scaler_obj,
+            dfb_recip_sum_exps_obj,
             compute_kernel_lib::ReduceInputBlockShape::of(shk, block_w),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},
@@ -557,7 +562,7 @@ void kernel_main() {
     // gated its reductions, so the buffers are left balanced.
 #ifdef NUMERIC_STABLE
     dfb_max_scaler_obj.pop_front(1);
-#elif defined(ARCH_QUASAR)
+#else
     // The reader pushes the max scaler whether or not this build reduces with it; without the pop the
     // reader's kernel-scope DataflowBuffer never drains at kernel exit. dummy_unpack is the UNPACR the
     // TEN-4746 guard wants between the wait and the pop (nothing else unpacks it here).

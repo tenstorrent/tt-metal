@@ -77,7 +77,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack);
+            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack, tensor_shape);
         }
         else
         {
@@ -126,7 +126,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // One section: tile t of the block at DEST tile t, then the dest-dvalid hand-off to math.
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
-                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile);
+                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile, tensor_shape);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {

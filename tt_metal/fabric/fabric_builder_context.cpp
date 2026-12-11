@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/channel_trimming_import.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/channel_trimming_report.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include <tt_stl/assert.hpp>
@@ -166,9 +166,9 @@ void FabricBuilderContext::compute_max_channel_counts() {
         }
     }
 
-    // An inter-domain router that takes a relay (a down link on its side) has one more VC0 sender, its relay sender.
-    // This is the fabric's capacity only: each router is laid out from its own channels (the graph's counts), so a
-    // router without a relay sender has no slots for one.
+    // An inter-domain router that takes a relay (a down link on its side, scenario 1) or a split (an aux router,
+    // scenario 3) has one more VC0 sender, its relay sender. This is the fabric's capacity only: each router is laid
+    // out from its own channels (the graph's counts), so a router without a relay sender has no slots for one.
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
         is_2D_topology(fabric_context_.get_fabric_topology())) {
         max_sender_channels_per_vc_[0] =

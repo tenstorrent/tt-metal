@@ -29,6 +29,10 @@ constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
  * The store uses ADDR_MOD_6 (dest.incr = 2), programmed by
  * @c _llk_math_eltwise_ternary_sfpu_init_ for @c SfpuType::where.
  *
+ * @tparam FMT               Math-side DataFormat, values = <Float16/Float16_b/Float32/Tf32/MxFp8R/MxFp8P/Int32>.
+ *         @c DataFormat::Int32 selects @c sfpmem::INT32 for every SFPLOAD/SFPSTORE; the float and MX formats
+ *         select @c sfpmem::DEFAULT (see @c trisc::sfpu_dest_sfpmem_mode). The 8/16-bit integer formats are
+ *         rejected at compile time.
  * @tparam APPROXIMATION_MODE Unused for @c where; kept for API parity with
  *         other SFPU kernels.
  * @tparam ITERATIONS         Inner SFPU row-pair count per face. Defaults
@@ -44,6 +48,7 @@ constexpr std::uint32_t WHERE_REPLAY_LEN = 6;
  * @param dst_index_out DEST tile index that receives the per-lane result.
  */
 template <
+    DataFormat FMT,
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
@@ -52,6 +57,14 @@ inline void calculate_where(
     const std::uint32_t dst_index_in1,
     const std::uint32_t dst_index_in2,
     const std::uint32_t dst_index_out) {
+    static_assert(
+        FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
+            FMT == DataFormat::Tf32 || FMT == DataFormat::MxFp8R || FMT == DataFormat::MxFp8P ||
+            FMT == DataFormat::Int32,
+        "Unsupported DataFormat for calculate_where().");
+
+    constexpr std::uint32_t SFPMEM_MODE = trisc::sfpu_dest_sfpmem_mode<FMT>();
+
     // Raw SFPU row addressing (Dest rows), as in calculate_binary_max_min: the per-group stride comes from
     // ADDR_MOD_6 (dest.incr = 2) on the SFPSTORE, programmed by _llk_math_eltwise_ternary_sfpu_init_.
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
@@ -63,12 +76,12 @@ inline void calculate_where(
     // 6-slot body recorded once, replayed ITERATIONS times. SFPLOAD is CC-predicated, so the false
     // operand is loaded before SFPSETCC (otherwise cond==0 lanes would never receive it).
     TTI_REPLAY(0, WHERE_REPLAY_LEN, 0, 0, 0, 1);
-    TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_false);
-    TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_cond);
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, off_false);
+    TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, off_cond);
     TTI_SFPSETCC(0 /* imm12 */, p_sfpu::LREG0, sfpi::SFPSETCC_MOD1_LREG_NE0);
-    TT_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, off_true);  // CC-masked
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, off_true);  // CC-masked
     TTI_SFPENCC(0 /* imm12 */, 0 /* mod1: clear CC */);
-    TT_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, off_out);
+    TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_6, 0 /* done */, off_out);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

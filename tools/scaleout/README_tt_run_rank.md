@@ -39,6 +39,14 @@ mpirun --host "$HOSTS" --mca mpi_ft_enable 1 ... ./build/tools/scaleout/tt-run-r
 # a rank that may take long to close: force it after 300 s instead of 120 s
 mpirun --mca mpi_ft_enable 1 ... tt-run-rank --stop-grace 300 -- python run.py
 
+# a rank whose output a shell tags: put tt-run-rank first and let bash exec the program, so the launcher's
+# signals reach the wrapper (the exabox scripts do this)
+mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- bash -c 'exec ./app > >(sed "s/^/[$(hostname)] /") 2>&1'
+
+# a rank in a container (tools/scaleout/exabox/mpi-docker): the wrapper runs inside it, from the image
+./tools/scaleout/exabox/mpi-docker --host host1,host2 --mca mpi_ft_enable 1 \
+    ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation
+
 # keep the job running when a rank fails; the others are told which rank (see --on-peer-exit)
 mpirun --mca mpi_ft_enable 1 --mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 \
        --mca mpi_ft_detector_timeout 1 ... tt-run-rank --on-peer-exit notify -- python run.py
@@ -69,7 +77,8 @@ returns 137.
   the stop or after it reported its own failure (exit 137, with a line saying the devices may need `tt-smi -r`).
 - **A core dump** of a crashing rank is cut short after 10 s, at once when the job is already stopping.
 - **A rank never outlives its daemon**: if the daemon that started it dies, the rank gets SIGTERM, then SIGKILL the
-  stop grace later.
+  stop grace later. In a container, where the wrapper's parent is the container's init, the daemon is the one in
+  `PMIX_SERVER_TMPDIR`, and its loss is seen as the PMIx connection dropping.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
 - **One more process per rank**: the rank is the wrapper's child. Tools that find a rank by its parent pid see the
   wrapper first.

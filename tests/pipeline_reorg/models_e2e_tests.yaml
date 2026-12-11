@@ -928,16 +928,21 @@
 - name: GPT-OSS 20B e2e tests
   cmd: |
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-20b/ HF_MODEL=openai/gpt-oss-20b
+    # The release settings (models/demos/gpt_oss/settings.py) read GPTQ-rounded weights from a pinned Hugging Face Hub
+    # revision. A run with mlperf-write-access goes online once to put them in the shared Hub cache and rebuild the
+    # shared tensor cache; read-only runs then load everything offline from the two caches.
+    [ "${MLPERF_READ_ONLY:-true}" = "false" ] && export HF_HUB_OFFLINE=0
     pytest models/demos/gpt_oss/demo/text_demo.py --timeout 600
     # DFlash accuracy (QuietBox 2; skips elsewhere). The drafter is not in the shared HF cache (read-only, offline here):
     # download it into a job-local cache.
     DFLASH_DRAFT_PATH=$(HF_HUB_OFFLINE=0 HF_HUB_CACHE=/tmp/dflash_hf python3 -c "from huggingface_hub import snapshot_download; print(snapshot_download('z-lab/gpt-oss-20b-DFlash'))")
     export DFLASH_DRAFT_PATH
-    pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
-    # Batched DFlash, 32 and 128 users (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round.
-    # Its dense expert weights are not in the shared cache (read-only): run on a job-local cache of links into it, so the
-    # cached files are read from there and only the missing ones are written locally.
+    # The DFlash tests build weights the shared cache may not hold (read-only): run them on a job-local cache of links into
+    # it, so the cached files are read from there and only the missing ones are written locally.
     GPT_OSS_JOB_CACHE=$(mktemp -d)/cache && cp -rs "${TT_CACHE_PATH:?}" "$GPT_OSS_JOB_CACHE"
+    # One-user DFlash with the release settings (their GPTQ-rounded and exact top-1 expert streams, tt/dflash/verify.py)
+    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
+    # Batched DFlash, 32 and 128 users (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round.
     TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py
   model: gpt-oss-20b
   model_family: GPT-OSS
@@ -951,7 +956,7 @@
       tier: 2
       release_ready: false
     bh_quietbox_2:
-      timeout: 32 # text_demo 7.2 min + DFlash test 9-12 min + batched DFlash ~3 min plus its model load (the load from the shared cache varies)
+      timeout: 50 # measured on QB2 runners: 25 min with the shared cache warm (run 47819398513: text_demo 9.6, DFlash 3.4, batched DFlash 32 users 8.3 + 128 users 2.0); a cold load from the shared cache adds ~9 min per model build (run 47254825473: text_demo 10.3, DFlash 10.1, batched 32 users 10.4, then the 40 min limit at 128 users)
       tier: 2
       release_ready: false
   owner_id: U08TJ70UFRT # Harry Andrews

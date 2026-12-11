@@ -16,6 +16,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
+    PackReconfig,
     PerfRunType,
     Tilize,
 )
@@ -37,6 +38,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PACK_RECONFIG,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
@@ -119,6 +121,7 @@ def _run_pack_l1_acc_test(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    pack_reconfig=PackReconfig.No,
 ):
     """Shared body for the functional and perf L1-accumulation pack tests.
 
@@ -175,6 +178,7 @@ def _run_pack_l1_acc_test(
             "templates": [
                 TILIZE(tilize),
                 LOOP_FACTOR(loop_factor),
+                PACK_RECONFIG(pack_reconfig),
             ],
             "runtimes": [
                 generate_input_dim(input_dimensions, input_dimensions),

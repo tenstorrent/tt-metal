@@ -56,7 +56,15 @@ Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, con
     const auto shape = domain.shape();
     const auto chip = domain.domain_chip.at(port.node);
     Vc2DomainInputs vc2{.y = chip / shape[1], .x = chip % shape[1], .rows = shape[0], .cols = shape[1]};
-    // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed
+    // its downstreams are on its own plane: a domain direction the chip has elsewhere but not there can't be routed. An
+    // aux router (#65598: an inter-domain router on a plane with no domain router on its chip) forwards nothing itself:
+    // its VC2 receiver relays everything into its owner's receive relay (#65599). Its VC2 grid inputs take the chip's
+    // routers on any plane, which it never uses.
+    const bool aux = port.capability == EdgeCapability::INTERDOMAIN &&
+                     std::none_of(g.routers.begin(), g.routers.end(), [&](const LogicalRouter& r) {
+                         return r.port.node == port.node && r.port.plane == port.plane &&
+                                domain.direction(port.node, r.port.peer).has_value();
+                     });
     std::set<RoutingDirection> on_chip;
     for (const auto& r : g.routers) {
         if (r.port.node != port.node) {
@@ -64,7 +72,7 @@ Vc2DomainInputs vc2_domain_inputs(const LogicalGraph& g, RouterIndex router, con
         }
         if (const auto d = domain.direction(port.node, r.port.peer)) {
             on_chip.insert(*d);
-            if (r.port.plane != port.plane) {
+            if (r.port.plane != port.plane && !aux) {
                 continue;
             }
             const auto local = builder::routing_direction_to_eth_direction(*r.port.direction);
@@ -235,8 +243,14 @@ void GraphFabricBuilder::connect_routers() {
         }
         if (g.channels[e.from].kind == ChannelKind::Sender) {
             if (relaying.insert(up).second) {
-                builder_of(up).connect_inter_domain_relay(builder_of(down), graph_.index_in_vc[e.to]);
+                builder_of(up).connect_inter_domain_relay(
+                    builder_of(down), graph_.index_in_vc[e.to], /*split=*/!g.routers[up].port.relay_plane);
             }
+            continue;
+        }
+        if (is_receive_relay(g, g.channels[e.to])) {
+            // scenario 4: an aux router's VC2 receiver into a same-side owner's receive relay (validated by the graph)
+            builder_of(up).connect_inter_domain_receive_relay(builder_of(down));
             continue;
         }
         if (g.routers[up].port.plane != g.routers[down].port.plane) {

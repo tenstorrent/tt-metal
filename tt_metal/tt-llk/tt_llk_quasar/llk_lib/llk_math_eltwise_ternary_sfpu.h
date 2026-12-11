@@ -43,7 +43,7 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  * @tparam F              Callable type matching the ternary SFPU kernel signature.
  * @tparam ARGS           Any extra arguments forwarded verbatim to @p sfpu_func.
  *
- * @param sfpu_func       Ternary SFPU kernel (e.g. @c calculate_where<false>).
+ * @param sfpu_func       Ternary SFPU kernel (e.g. @c calculate_where<DataFormat::Float32, false>).
  * @param dst_index_in0   DEST tile index for the first input operand (e.g. condition).
  * @param dst_index_in1   DEST tile index for the second input operand (e.g. true_val).
  * @param dst_index_in2   DEST tile index for the third input operand (e.g. false_val).

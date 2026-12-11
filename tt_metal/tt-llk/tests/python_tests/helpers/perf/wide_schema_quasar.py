@@ -67,6 +67,7 @@ DB_SCHEMA = [
     # configuration — Quasar test parameters + pipeline-injected dims
     Column("acc_to_dest", "bool", True, "configuration"),
     Column("approx_mode", "string", True, "configuration"),
+    Column("binop_mathop", "string", True, "configuration"),
     Column("block_ct_dim", "int64", True, "configuration"),
     Column("block_rt_dim", "int64", True, "configuration"),
     Column("broadcast_type", "string", True, "configuration"),
@@ -138,6 +139,7 @@ DB_SCHEMA = [
     Column("unpack_transpose_faces", "string", True, "configuration"),
     Column("unpack_transpose_within_face", "string", True, "configuration"),
     Column("unpacker_engine_sel", "string", True, "configuration"),
+    Column("value_bits", "int64", True, "configuration"),
     Column("vector_mode", "string", True, "configuration"),
     Column("zero_point_bits", "int64", True, "configuration"),
     # timing (complete {mean, std} x base grid — see _TIMING_COLUMNS above)

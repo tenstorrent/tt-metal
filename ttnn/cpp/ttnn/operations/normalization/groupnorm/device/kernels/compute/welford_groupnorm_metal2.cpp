@@ -259,6 +259,19 @@ void kernel_main() {
 #ifdef ROW_STATS_NORMALIZE
     DataflowBuffer dfb_row_stats(dfb_row_stats_id);
 #endif
+#if defined(TILIZE_IN) && defined(READER_REPACK)
+    DataflowBuffer dfb_repack(dfb_repack_id);
+#endif
+#ifdef UNTILIZE_OUT
+    DataflowBuffer dfb_reread_write_out(dfb_reread_write_out_id);
+    static_assert(
+        dfb_untilize_in_id == dfb_in_id || dfb_untilize_in_id == dfb_out_id ||
+        dfb_untilize_in_id == dfb_reread_write_out_id);
+    auto& dfb_untilize_in = dfb_untilize_in_id == dfb_in_id    ? dfb_in
+                            : dfb_untilize_in_id == dfb_out_id ? dfb_out
+                                                               : dfb_reread_write_out;
+    DataflowBuffer dfb_untilize_out(dfb_untilize_out_id);
+#endif
 
 // tilize input from RM to tile layout
 #ifdef TILIZE_IN
@@ -272,7 +285,8 @@ void kernel_main() {
         dfb_in_id,
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_repack, dfb_in, per_core_M);
 #else
     constexpr uint32_t dfb_in_rm_id = dfb_in0_id;
     compute_kernel_lib::tilize<
@@ -281,7 +295,7 @@ void kernel_main() {
         dfb_in_id,
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::NoWait,
-        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(dfb_in0, dfb_in, per_core_M);
 #endif
     dfb_in.wait_front(per_core_MN);
 #else
@@ -936,7 +950,8 @@ void kernel_main() {
                 dfb_untilize_out_id,
                 compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
                 compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
-                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                dfb_untilize_in, dfb_untilize_out, per_core_M);
 #endif
         }
         // End Final Normalization

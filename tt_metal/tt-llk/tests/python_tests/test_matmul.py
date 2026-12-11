@@ -3,6 +3,7 @@
 
 from typing import List
 
+import pytest
 import torch
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
@@ -11,6 +12,7 @@ from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DEST_ACC_MODES,
     DestAccumulation,
+    DestSync,
     PerfRunType,
     Transpose,
     format_dict,
@@ -18,6 +20,7 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     generate_matmul_dimension_combinations,
     generate_tile_dims,
+    matmul_fits_l1,
 )
 from helpers.param_config import (
     flat_axes,
@@ -25,19 +28,27 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
+    DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
+    NUM_BLOCKS,
     NUM_FACES,
+    NUM_TILES_IN_BLOCK,
+    PARTIAL_FACE,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
+    UNPACK_TRANS_WITHIN_FACE,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
@@ -111,6 +122,10 @@ def test_matmul(
 ):
     torch_format = format_dict[formats.output_format]
 
+    # A, B and the result are addressed through their real L1 buffers
+    if not matmul_fits_l1(formats, rt_dim, ct_dim, kt_dim):
+        pytest.skip(f"matmul {rt_dim}x{ct_dim}x{kt_dim} does not fit in L1")
+
     input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
     input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
 
@@ -153,21 +168,30 @@ def test_matmul(
         tilized_A = src_A
         tilized_B = src_B
 
+    # The kernel also reads the dest index, block, tile-shape and partial-face params; the perf report has no
+    # columns for them, so they stay compile-only. Parameters with one value per variant are templates.
     configuration = TestConfig(
         "sources/matmul_test.cpp",
         formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
-            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            DEST_SYNC(),
+            DEST_SYNC(DestSync.Half),
             THROTTLE_LEVEL(),
-        ],
-        runtimes=[
-            NUM_FACES(),
-            TILE_COUNT(matmul_dims.output_tile_cnt),
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+            compile_only(MATMUL_ROW_MOP()),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            compile_only(DEST_INDEX()),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
         ],
         variant_stimuli=StimuliConfig(
             tilized_A.flatten(),
