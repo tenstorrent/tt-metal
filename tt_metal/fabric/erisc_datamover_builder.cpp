@@ -1124,19 +1124,7 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
     };
 }
 
-/*
- * Channel allocations CT args schema (ChannelAllocations format):
- * 1) Alignment tag (0xabcd1234)
- * 2) num_entries: total channel data entries (sender + receiver)
- * 3) Per-entry data: [base_addr, num_slots] × num_entries
- * 4) Sender channel-to-entry index mapping (NUM_SENDER_CHANNELS entries)
- * 5) Receiver channel-to-entry index mapping (NUM_RECEIVER_CHANNELS entries)
- *
- * Then remote channel allocations block (same format, receiver-only), then downstream sender data.
- */
-
-FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
-    uint32_t risc_id) const {
+std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compile_time_args(uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
     // The router's shape, which the kernel reads back from these args (read_router_shape) and walks its runtime args by
     const RouterShape router_shape = this->get_router_shape();
@@ -1904,26 +1892,21 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["SENDER_CREDIT_AMORTIZATION_FREQUENCY"] = sender_amort_freq;
     named_args["RECEIVER_CREDIT_AMORTIZATION_FREQUENCY"] = receiver_amort_freq;
 
-    // ===== Build positional args (channel allocations + downstream data) =====
-    std::vector<uint32_t> ct_args;
-
-    // Emit local channel allocations
+    // Channel allocations: this router's channels, then the link peer's receivers its senders write into
     auto* static_alloc_ptr = dynamic_cast<FabricStaticSizedChannelsAllocator*>(config.channel_allocator.get());
     TT_FATAL(static_alloc_ptr != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator");
-    static_alloc_ptr->emit_channel_allocations_ct_args(ct_args, num_sender_channels, num_receiver_channels);
+    const std::array<size_t, builder_config::MAX_NUM_VCS> kernel_sender_channels_per_vc = {
+        actual_sender_channels_vc0, actual_sender_channels_vc1, actual_sender_channels_vc2};
+    static_alloc_ptr->emit_channel_allocations_ct_args(
+        named_args, kernel_sender_channels_per_vc, num_sender_channels, num_receiver_channels);
+    emit_peer_receiver_allocations_ct_args(named_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
 
-    // Emit remote channel allocations
-    ct_args.push_back(0xabaddad6);
-    emit_peer_receiver_allocations_ct_args(ct_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
-
-    // Downstream sender data
-    ct_args.push_back(0xabaddad7);
-    receiver_channel_to_downstream_adapter->emit_ct_args(ct_args, config.num_fwd_paths);
-    ct_args.push_back(0xabaddad9);
+    // Downstream sender channel slot counts
+    receiver_channel_to_downstream_adapter->emit_ct_args(named_args);
 
     validate_router_config(config.arch, named_args);
     validate_router_resources(named_args, peer_layout, config, local_fabric_node_id, my_eth_channel);
-    return {std::move(ct_args), std::move(named_args)};
+    return named_args;
 }
 
 FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_metadata_buffer_map() const {
