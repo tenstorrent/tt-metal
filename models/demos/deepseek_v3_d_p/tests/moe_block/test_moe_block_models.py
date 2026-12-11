@@ -427,10 +427,10 @@ BLOCK_US = {
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
     "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
-    # (Mistral Large 4: midpoints of the runs on bh-glx-120-b09u08 (130 W, 14 kW class), both 4x4 tray halves,
-    # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on bh-glx-110-c10u14 (2026-12-07)
-    # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change in between)
-    "mistral_large_4-4x4-2560": (291.1, 143.8, 1399.8, 60.6),
+    # (Mistral Large 4: midpoints of 14 runs on bh-glx-120-b09u08 (130 W, 14 kW class), 7 per 4x4 tray half, at
+    # f47de67be0c / 6bfd1b63c35, 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on
+    # bh-glx-110-c10u14 (2026-12-07) and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
+    "mistral_large_4-4x4-2560": (290.8, 141.6, 1400.4, 58.1),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -447,13 +447,13 @@ BLOCK_US = {
 # own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 # Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
 BAND_MARGINS = {
-    # (each op's range on bh-glx-120-b09u08 at 130 W (14 kW class), 2026-12-11, over 8 runs at f47de67be0c (4 per tray
-    # half) and, for the ops whose code that commit did not change, 8 earlier runs of the same day at 3cd7f78740f
-    # (6 on tray half 0, 2 on half 1): moe_head 289.6-292.7 us (8 runs; its code changed), sparse_dispatch_2d
-    # 139.2-148.4, routed_experts_combine 1382.4-1417.1 (tray half 1 ~1.6% slower), moe_tail 54.6-66.6 (16 runs each);
-    # half-ranges ±0.5%, ±3.2%, ±1.2%, ±9.9% -> margins with >= 3.5 points of headroom: ±5%, ±7%, ±5%, ±15%. Another host
-    # can sit outside these bands on host offset alone.)
-    "mistral_large_4-4x4-2560": (0.05, 0.07, 0.05, 0.15),
+    # (each op's range over the 14 runs of BLOCK_US on bh-glx-120-b09u08 at 130 W (14 kW class), 2026-12-11: moe_head
+    # 288.8-292.7, sparse_dispatch_2d 139.2-143.9, routed_experts_combine 1383.8-1417.1 us (tray half 1 ~1.6% slower),
+    # half-ranges ±0.7%, ±1.7%, ±1.2% -> ±5%; moe_tail 54.8-61.4 us, ±5.7% -> ±10%. Not pooled: 8 earlier runs of the
+    # same day on the same host at e799ef3d1e2..1ec372ec695 (7 on tray half 0, 1 on half 1), before a main sync that
+    # changed runtime and fabric code: sparse_dispatch_2d read ~3% higher there (142.4-148.4), moe_tail up to 66.6 (2 of
+    # the 8 above this band). Another host can sit outside these bands on host offset alone.)
+    "mistral_large_4-4x4-2560": (0.05, 0.05, 0.05, 0.10),
 }
 # test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
 PERF_CASES = [c for c in CASES if c.model != "mistral_large_4" or c.id in BLOCK_US]

@@ -466,7 +466,7 @@ ML4_SC1_4X4_130W = {
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 MOE_BLOCK_US = {
-    "mistral_large_4": (291.1, 143.8, 1399.8, 60.6),  # "mistral_large_4-4x4-2560", synthetic weights, b09u08
+    "mistral_large_4": (290.8, 141.6, 1400.4, 58.1),  # "mistral_large_4-4x4-2560", synthetic weights, b09u08
     "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-2560" (measured with SP on axis 1, kept by #68747)
 }
 # GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4"): test_sparse_mla_perf._TARGETS_MS
