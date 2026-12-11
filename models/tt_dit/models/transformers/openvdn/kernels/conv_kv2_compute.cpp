@@ -229,13 +229,16 @@ inline void math_tap() {
 inline void math_tap_spatial() {
     if constexpr (DEBUG & 1) {
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+    } else if constexpr (DEBUG & 1024) {  // two fidelity phases only (timing experiment)
+        TTI_REPLAY(16, 8, 0, 0);
+        TTI_REPLAY(16, 8, 0, 0);
     } else {
         TTI_REPLAY(16, 8, 0, 0);
         TTI_REPLAY(16, 8, 0, 0);
         TTI_REPLAY(16, 8, 0, 0);
         TTI_REPLAY(16, 8, 0, 0);
     }
-    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, (DEBUG & 1024) ? p_setrwc::SET_AD_F : p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
 
@@ -356,7 +359,7 @@ inline void silu(uint32_t tile) {
     }
     sfpu_base(tile);
     // The bf16-accurate SiLU, rounded to bf16: the reference's SiLU in bf16.
-    ckernel::sfpu::calculate_silu<false, 32>();
+    ckernel::sfpu::calculate_silu<false, (DEBUG & 2048) ? 16 : 32>();  // 2048: half the tile (timing experiment)
 }
 #endif
 }  // namespace

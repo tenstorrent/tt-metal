@@ -963,7 +963,8 @@ def conv_kv_features(
     debug = int(os.environ.get("OPENVDN_CONVKV_DEBUG", "0"))
     # The program depends only on shapes and options; the buffer addresses are common runtime args set per call, so
     # an eager call does not rebuild the 120 cores' argument lists.
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug)
+    nocs = os.environ.get("OPENVDN_CONVKV_NOC", "0")
+    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs)
     if cache_key not in _conv_kv_programs:
         _conv_kv_programs[cache_key] = (
             device,
@@ -1030,6 +1031,12 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
     zero_unit = 2 * (plane_tiles + 8)
     cb_units = zero_unit + 2
 
+    # DRAM reads from cores spread over the grid are faster on NoC 0 (a2's frame statistics: 138 against 231 us), so the
+    # reader (DRAM reads, halo writes) takes NoC 0 and the writer NoC 1, unless OPENVDN_CONVKV_NOC=1 swaps them.
+    if os.environ.get("OPENVDN_CONVKV_NOC", "0") == "1":
+        read_noc, write_noc = ttnn.NOC.NOC_1, ttnn.NOC.NOC_0
+    else:
+        read_noc, write_noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
     kernels = []
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
         ng = 4 if is_k else 1
@@ -1062,7 +1069,7 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
                 compile_time_args=[frames, channels // TILE, S, ng, pu, zero_unit, debug, variants, gw]
                 + _accessor_args(x, pages),
                 runtime_args=reader_rt,
-                config=ttnn.ReaderConfigDescriptor(),
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
@@ -1070,7 +1077,7 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
                 core_ranges=kernel_set,
                 compile_time_args=[frames, heads, rt, S, ng, debug] + _accessor_args(out),
                 runtime_args=writer_rt,
-                config=ttnn.WriterConfigDescriptor(),
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/{compute_source}",

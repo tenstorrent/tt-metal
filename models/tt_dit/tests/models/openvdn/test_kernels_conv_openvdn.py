@@ -243,19 +243,29 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
 @ONE_CHIP
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 @pytest.mark.parametrize(
-    ("version", "debug"),
-    [("2", "0"), ("2", "477"), ("2", "349")],
+    ("mask", "debug", "noc", "frames"),
+    [
+        ("2", "0", "0", 35),
+        ("2", "1024", "0", 35),
+        ("2", "2048", "0", 35),
+        ("2", "3072", "0", 35),
+        ("2", "388", "0", 35),
+        ("2", "1412", "0", 35),
+        ("2", "2436", "0", 35),
+        ("2", "3460", "0", 35),
+    ],
 )
-def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
+def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
     OPENVDN_CONVKV_DEBUG bits parts are switched off for the timing (1 no ELWMUL, 2 one UNPACR per tap, 4 no
     neighbour exchange, 8 no SFPU); results are then wrong."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
-    monkeypatch.setenv("OPENVDN_CONVKV", version)
+    monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
+    monkeypatch.setenv("OPENVDN_CONVKV_NOC", noc)
     monkeypatch.setenv("OPENVDN_CONVKV_DEBUG", debug)
     gen = torch.Generator().manual_seed(5)
-    frames, (gh, gw), heads, slot = 35, (24, 42), 2, 1024
+    (gh, gw), heads, slot = (24, 42), 2, 1024
     channels = heads * 128
     row0 = 2 * slot
     rows = row0 + (frames + 1) * slot
@@ -299,4 +309,4 @@ def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
     ttnn.synchronize_device(mesh_device)
     seconds = (time.perf_counter() - start) / (replays * per_trace)
     ttnn.release_trace(mesh_device, trace_id)
-    logger.info(f"conv_kv traced v{version} debug={debug}: {seconds * 1e3:.3f} ms per call (device)")
+    logger.info(f"conv_kv traced mask={mask} debug={debug} noc={noc} frames={frames}: {seconds * 1e3:.3f} ms per call (device)")
