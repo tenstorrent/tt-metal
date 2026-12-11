@@ -370,6 +370,80 @@ FORCE_INLINE void publish_stateful_from_record(Header* header, uint8_t direction
     forward_to_a2a<op>(route_mask(header, direction), header, src_addr);
 }
 
+// ---- Op-generic helpers (the mesh implementation names its op once per call) ----
+
+// The non-stateful op on `mask`.
+template <StatefulOp op, typename CommandHeaderT>
+FORCE_INLINE void send(uint32_t mask, uint32_t src_addr, uint32_t size, const CommandHeaderT& command) {
+    if constexpr (op == StatefulOp::UnicastWrite) {
+        a2a_detail::unicast_write(mask, src_addr, size, command);
+    } else if constexpr (op == StatefulOp::AtomicInc) {
+        a2a_detail::unicast_atomic_inc(mask, command);
+    } else if constexpr (op == StatefulOp::InlineWrite) {
+        a2a_detail::unicast_inline_write(mask, command);
+    } else if constexpr (op == StatefulOp::ScatterWrite) {
+        a2a_detail::scatter_write(mask, src_addr, size, command);
+    } else if constexpr (op == StatefulOp::FusedWriteAtomicInc) {
+        a2a_detail::fused_unicast_with_atomic_inc(mask, src_addr, size, command);
+    } else {
+        static_assert(op == StatefulOp::FusedScatterWriteAtomicInc);
+        a2a_detail::fused_scatter_write_atomic_inc(mask, src_addr, size, command);
+    }
+}
+
+// The command-field update of op `op` under its UpdateMask type.
+template <StatefulOp op, auto UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void update(Header* header, const CommandHeaderT& command, uint16_t packet_size_bytes) {
+    if constexpr (op == StatefulOp::UnicastWrite) {
+        update_unicast_write<UpdateMask>(header, command, packet_size_bytes);
+    } else if constexpr (op == StatefulOp::AtomicInc) {
+        update_atomic_inc<UpdateMask>(header, command);
+    } else if constexpr (op == StatefulOp::InlineWrite) {
+        update_inline_write<UpdateMask>(header, command);
+    } else if constexpr (op == StatefulOp::ScatterWrite) {
+        update_scatter_write<UpdateMask>(header, command, packet_size_bytes);
+    } else if constexpr (op == StatefulOp::FusedWriteAtomicInc) {
+        update_fused_atomic_inc<UpdateMask>(header, command, packet_size_bytes);
+    } else {
+        static_assert(op == StatefulOp::FusedScatterWriteAtomicInc);
+        update_fused_scatter_write_atomic_inc<UpdateMask>(header, command, packet_size_bytes);
+    }
+}
+
+constexpr tt::tt_fabric::NocSendType noc_send_type_of(StatefulOp op) {
+    switch (op) {
+        case StatefulOp::UnicastWrite: return tt::tt_fabric::NOC_UNICAST_WRITE;
+        case StatefulOp::AtomicInc: return tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
+        case StatefulOp::InlineWrite: return tt::tt_fabric::NOC_UNICAST_INLINE_WRITE;
+        case StatefulOp::FusedWriteAtomicInc: return tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC;
+        case StatefulOp::ScatterWrite:
+        case StatefulOp::FusedScatterWriteAtomicInc: return tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    }
+    return tt::tt_fabric::NOC_UNICAST_WRITE;
+}
+
+// _set_state with a route already resolved to `mask` (2D): the op type, its fields under UpdateMask, the route.
+template <StatefulOp op, auto UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void set_state(Header* header, uint32_t mask, const CommandHeaderT& command, uint16_t packet_size_bytes) {
+    header->noc_send_type = noc_send_type_of(op);
+    if constexpr (is_header_only(op)) {
+        header->payload_size_bytes = 0;
+    }
+    update<op, UpdateMask>(header, command, packet_size_bytes);
+    set_peer_route(header, mask);
+}
+
+// _with_state on a client_interface: the fields under UpdateMask, then the header's own route.
+template <StatefulOp op, auto UpdateMask, typename SenderT, typename CommandHeaderT>
+FORCE_INLINE void with_state(
+    SenderT* sender, Header* header, uint32_t src_addr, const CommandHeaderT& command, uint16_t packet_size_bytes) {
+    update<op, UpdateMask>(header, command, packet_size_bytes);
+    publish_stateful<op>(sender, header, /*direction=*/0, src_addr);
+}
+
+// Largest piece the addrgen calls put in one stateful request (the header's payload size is 16-bit).
+constexpr uint32_t kMaxStatefulPieceBytes = a2a_detail::kMaxRequestPayloadBytes;
+
 // ---- Sparse 1D multicast scatter: each writing chip gets the payload at each of its own addresses ----
 
 FORCE_INLINE void sparse_multicast_scatter_write(
