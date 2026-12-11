@@ -179,6 +179,44 @@ def _layout(seed):
 
 
 LAYOUT_FLAGS, LAYOUT_SHIFTS = _layout(LLK_LAYOUT_SEED)
+# Function-level random placement (Stabilizer-style): each function gets its own section, and a per-seed linker
+# script puts the kernel's .text.<function> sections in a random order with a random pad before each one.
+LLK_LAYOUT_FUNC_SEED = os.environ.get("LLK_LAYOUT_FUNC_SEED")
+if LLK_LAYOUT_FUNC_SEED is not None:
+    LAYOUT_FLAGS = LAYOUT_FLAGS + ["-ffunction-sections"]
+_FIXED_TEXT = (".text.unlikely", ".text.exit", ".text.startup", ".text.hot")
+
+
+def _function_layout_command(command, source, name, variant_dir):
+    """Link once with a map to learn the kernel's function sections, then point -T at a shuffled sections.ld."""
+    if LLK_LAYOUT_FUNC_SEED == "zero":
+        return (
+            command  # the control: function sections in the linker's own order, no pads
+        )
+    script = next(
+        t for t in command if t.startswith("-T") and t.endswith("sections.ld")
+    )
+    probe_elf = variant_dir / f"{name}.layout-probe.elf"
+    probe_map = variant_dir / f"{name}.layout-probe.map"
+    probe = list(command[:-1]) + [str(probe_elf), f"-Wl,-Map={probe_map}"]
+    run_shell_command(probe, TestConfig.TESTS_WORKING_DIR, source)
+    sections = []
+    for line in probe_map.read_text().splitlines():
+        m = re.match(r"^ (\.text\.\S+)", line)
+        if m and not m.group(1).startswith(_FIXED_TEXT) and m.group(1) not in sections:
+            sections.append(m.group(1))
+    rng = random.Random(f"{LLK_LAYOUT_FUNC_SEED}:{name}")
+    rng.shuffle(sections)
+    placed = "".join(
+        f"    . += {4 * rng.randrange(128)};\n    *({sec})\n" for sec in sections
+    )
+    shift = "    . += DEFINED(__llk_code_shift) ? __llk_code_shift : 0;\n"
+    text = Path(script[2:]).read_text()
+    assert shift in text
+    out = variant_dir / f"sections.{name}.ld"
+    out.write_text(text.replace(shift, shift + placed))
+    (variant_dir / f"sections.{name}.order").write_text("\n".join(sections) + "\n")
+    return [f"-T{out}" if t == script else t for t in command]
 
 
 class TestConfig:
@@ -1559,6 +1597,8 @@ class TestConfig:
         parts = temp_str + ["<<search-dirs>>"] + search_dirs + build_modes
         if LLK_LAYOUT_SEED is not None:
             parts += [f"<<layout>>{LLK_LAYOUT_SEED}"]
+        if LLK_LAYOUT_FUNC_SEED is not None:
+            parts += [f"<<layout-func>>{LLK_LAYOUT_FUNC_SEED}"]
         self.unshifted_variant_id = sha256(str(" | ".join(parts)).encode()).hexdigest()
         self.variant_id = (
             sha256(
@@ -2315,16 +2355,18 @@ class TestConfig:
                     [str(VARIANT_ELF_DIR / f"{name}.elf")],
                 )
 
+                kernel_source = (
+                    f"{self._barrier_reservation_include()}"
+                    f"{self._kernel_source_include()}#include  <trisc.cpp>\n"
+                )
+                if LLK_LAYOUT_FUNC_SEED is not None:
+                    compile_command = _function_layout_command(
+                        compile_command, kernel_source, name, VARIANT_ELF_DIR
+                    )
+
                 logger.trace(" ".join(shlex.quote(part) for part in compile_command))
 
-                self._compile_kernel_part(
-                    name,
-                    compile_command,
-                    (
-                        f"{self._barrier_reservation_include()}"
-                        f"{self._kernel_source_include()}#include  <trisc.cpp>\n"
-                    ),
-                )
+                self._compile_kernel_part(name, compile_command, kernel_source)
 
             with ThreadPoolExecutor(
                 max_workers=len(TestConfig.KERNEL_COMPONENTS)
