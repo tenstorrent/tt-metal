@@ -41,16 +41,16 @@
 #include "tt-metalium/mesh/mesh_config.hpp"
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
-#include <experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "impl/threading/thread_pool.hpp"
 #include "device/device_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/topology_mapper.hpp>
-#include <experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
@@ -78,7 +78,7 @@
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
 #include <experimental/context/metal_env.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "mesh_device_view_impl.hpp"
@@ -88,14 +88,9 @@
 #include "emule_mesh_command_queue.hpp"
 #endif
 
-namespace tt::tt_metal {
-class SystemMemoryManager;
-
-namespace program_cache::detail {
+namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
-}  // namespace program_cache::detail
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::program_cache::detail
 
 namespace tt::tt_metal::distributed {
 namespace {
@@ -1008,10 +1003,7 @@ tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate&
     return view_->get_fabric_node_id(coord);
 }
 
-MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1023,10 +1015,7 @@ MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_i
     return *command_queue;
 }
 
-MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1751,10 +1740,7 @@ uint32_t MeshDeviceImpl::get_noc_multicast_encoding(uint8_t noc_index, const Cor
 }
 
 // System memory and command queue management
-SystemMemoryManager& MeshDeviceImpl::sysmem_manager() {
-    TT_THROW("sysmem_manager() is not supported on MeshDevice - use individual devices instead");
-    return reference_device()->sysmem_manager();
-}
+SystemMemoryManager& MeshDeviceImpl::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 
 void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     TracyTTMetalReleaseMeshTrace(*this, this->get_device_ids(), *trace_id);
@@ -2165,10 +2151,8 @@ void MeshDeviceImpl::quiesce_devices() {
     for (auto& command_queue : mesh_command_queues_) {
         for (auto& device : get_devices()) {
             TT_ASSERT(
-                device->sysmem_manager().get_last_completed_event(command_queue->id()) == 0,
-                "Last completed event is not 0");
-            TT_ASSERT(
-                device->sysmem_manager().get_last_issued_event(command_queue->id()) == 0, "Last issued event is not 0");
+                host_cq(*device, command_queue->id()).last_completed_event() == 0, "Last completed event is not 0");
+            TT_ASSERT(host_cq(*device, command_queue->id()).last_issued_event() == 0, "Last issued event is not 0");
         }
     }
 }
@@ -2318,7 +2302,7 @@ uint32_t MeshDevice::get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord
 uint32_t MeshDevice::get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const {
     return pimpl_->get_noc_multicast_encoding(noc_index, cores);
 }
-SystemMemoryManager& MeshDevice::sysmem_manager() { return pimpl_->sysmem_manager(); }
+SystemMemoryManager& MeshDevice::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 MeshTraceId MeshDevice::begin_mesh_trace(MeshCommandQueue& cq) {
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     return pimpl_->begin_mesh_trace(static_cast<uint8_t>(cq.id()));
@@ -2442,8 +2426,10 @@ std::shared_ptr<MeshDevice> MeshDevice::create_submesh(
 std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const MeshShape& submesh_shape) {
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
+MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    return pimpl_->mesh_command_queue(cq_id);
+    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
+    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));

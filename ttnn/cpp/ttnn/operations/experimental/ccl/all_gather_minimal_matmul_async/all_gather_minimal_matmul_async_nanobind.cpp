@@ -23,7 +23,7 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
     ttnn::bind_function<"experimental.all_gather_minimal_matmul_async">(
         mod,
         R"doc(
-        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False)
+        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False, situ_beta=None, situ_linear_beta=None)
 
         Experimental, high-performance matrix multiply (A @ B [+ bias]) with optional fused activation.
         This op expects TILE layout tensors on device and operates in tile units internally. It is designed
@@ -80,6 +80,12 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             can be used to produce this layout). The op computes silu(gate) * up and the output width is therefore N/2.
             The bias (if provided) must use the same column layout. N must be divisible by 2*32 (two
             tile-aligned halves). Mutually exclusive with fused_activation.
+
+        situ_beta, situ_linear_beta : Optional[float], default: None
+            With fuse_swiglu=True, both set: the fused GLU is SiTU-GLU instead of SwiGLU (Kimi-K3's activation,
+            ``ttnn.situ_glu``), on the same tile-pair-interleaved [gate|up] weight:
+            situ_beta * tanh(gate / situ_beta) * sigmoid(gate) * situ_linear_beta * tanh(up / situ_linear_beta).
+            Both positive; compile-time constants of the compute kernel (a program per pair). Blackhole only.
 
         config : Optional[MinimalMatmulConfig], default: None
             Execution configuration in tile units. If omitted, reasonable defaults are selected based on tensor
@@ -179,6 +185,16 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
         num_buffers_per_channel : Optional[int], default: 1
             The number of buffers per channel for the mux cores used for all gather.
 
+        swiglu_last_chunk : bool, default: False
+            The last chunk gets the fused SwiGLU (see fuse_swiglu): its weight columns are a tile-pair-interleaved
+            [gate|up] block (models.tt_dit.utils.tensor.prepare_for_fused_swiglu) and its output is half as wide; the
+            chunks before it are plain (e.g. QKV and a gated MLP input in one op). Each N core computes an equal share
+            of the plain chunks and of the SwiGLU chunk. Needs chunks >= 2 with explicit chunk_sizes, the transposed
+            core grid, and a Ring on the 1D fabric without use_mcast. In tiles, the plain chunks' total and the SwiGLU
+            chunk must each split evenly over the N cores; N_block_size must be even and divide every plain chunk and
+            both per-core shares; an odd SwiGLU block count per core needs a single M block per core. Does not combine
+            with fuse_swiglu, fused_activation, addcmul, bias or FSDP.
+
         Returns
         -------
         std::vector<ttnn.Tensor>
@@ -275,7 +291,10 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             nb::arg("transpose_core_grid") = nb::none(),
             nb::arg("use_mcast") = false,
             nb::arg("gather_in1") = false,
-            nb::arg("transpose_b") = false});
+            nb::arg("transpose_b") = false,
+            nb::arg("swiglu_last_chunk") = false,
+            nb::arg("situ_beta") = nb::none(),
+            nb::arg("situ_linear_beta") = nb::none()});
 }
 
 }  // namespace ttnn::operations::experimental::ccl

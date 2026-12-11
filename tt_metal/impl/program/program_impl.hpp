@@ -307,7 +307,6 @@ public:
     bool is_finalized() const;
     bool is_compiled() const { return !compiled_.empty(); }
     void set_finalized();
-    void allocate_kernel_bin_buf_on_device(IDevice* device);
     bool is_cached() const { return this->cached_device_hash_.has_value(); }
     ProgramBinaryStatus get_program_binary_status(ChipId device_id) const {
         if (auto it = this->binaries_on_device_.find(device_id); it != this->binaries_on_device_.end()) {
@@ -357,7 +356,7 @@ public:
     void set_last_used_command_queue_for_testing(HWCommandQueue* queue);
     HWCommandQueue* get_last_used_command_queue() const;
 
-    void set_kernels_bin_buffer(const std::shared_ptr<Buffer>& buffer);
+    void set_kernels_bin_buffer(const distributed::MeshDevice& mesh_device, const std::shared_ptr<Buffer>& buffer);
 
     // Runtime binary reload: see internal::ReloadTable (ProgramDescriptor::reload_table).
     std::optional<uint32_t> reload_table_addr_;
@@ -921,8 +920,8 @@ private:
     // Buffers temporarily owned by the program
     std::vector<std::shared_ptr<Buffer>> owned_buffer_pool;
 
-    // The buffer that holds the kernel/binaries/etc for this program
-    std::unordered_map<ChipId, std::shared_ptr<Buffer>> kernels_buffer_;
+    // The buffer that holds the kernel/binaries/etc for this program, by MeshDevice::id() of the mesh it was loaded on
+    std::unordered_map<int, std::shared_ptr<Buffer>> kernels_buffer_;
     ProgramTransferInfo program_transfer_info;
 
     bool finalized_{false};
@@ -1095,7 +1094,7 @@ private:
     void set_program_attrs_across_core_types(IDevice* device);
 
     const ProgramTransferInfo& get_program_transfer_info() const noexcept;
-    std::shared_ptr<Buffer> get_kernels_buffer(IDevice* device) const noexcept;
+    std::shared_ptr<Buffer> get_kernels_buffer(const distributed::MeshDevice& mesh_device) const noexcept;
 
     friend void program_dispatch::assemble_device_commands(
         ProgramCommandSequence& program_command_sequence,
