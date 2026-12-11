@@ -55,6 +55,7 @@ CASES = [
                 "fields": {"math_fidelity": "LoFi", "fp32_dest_acc_en": False, "packer_l1_acc": False},
             },
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "conv_config": {"k": "cfg", "kind": "Conv1dConfig", "fields": {"shard_layout": "BLOCK_SHARDED"}},
             "slice_config": {
                 "k": "cfg",
@@ -66,7 +67,8 @@ CASES = [
         "notes": (
             "conv2 split into 4 x 320 out-channel convs (L1 workaround); no conv_config -> de"
             "fault Conv2dConfig, shard layout auto-selected (output sharding unresolved); wei"
-            "ghts host RM on first call | shrink: shrunk (key preserved)"
+            "ghts host RM on first call | device=mesh_device restored (dropped by extraction)"
+            " | shrink: shrunk (key preserved)"
         ),
         "id": "00_1x1x128x16_bf16_i-dram_02d770",
         "kernel_key": [
@@ -131,6 +133,7 @@ CASES = [
                 "fields": {"math_fidelity": "LoFi", "fp32_dest_acc_en": False, "packer_l1_acc": False},
             },
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -141,8 +144,8 @@ CASES = [
         "notes": (
             "weights/bias are HOST row-major (mem=null) on the first call, then the device-pr"
             "epared tensors returned by the previous call; output shard grid auto-chosen (unr"
-            "esolved); compute_config via init_device_compute_kernel_config | shrink: shrunk "
-            "(key preserved)"
+            "esolved); compute_config via init_device_compute_kernel_config | device=mesh_dev"
+            "ice restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "01_1x1x64x8_bf16_i-dram_a06795",
         "kernel_key": [

@@ -847,9 +847,15 @@ def _key_untilize(rec, op):
     if _prod(t["shape"]) == 0:
         return ("NO_DEVICE_OP", "empty")
     out_mem = _mem_arg(rec, None) or t.get("mem")
-    return _key_untilize_core(
-        op, t, out_mem, bool(_arg(rec, None, "use_multicore", True)), bool(_arg(rec, None, "sub_core_grids"))
-    )
+    sub = bool(_arg(rec, None, "sub_core_grids"))
+    if sub and not _sh(t.get("mem")):
+        # untilize_device_operation.cpp (quasar and mainline, #51216): the sub_core_grids writer only handles a single
+        # tile row (ntiles_per_column = tensor height / 32 must be 1)
+        s = list(t["shape"]) or [1]
+        rows = _prod(s[:-2]) * (-(-s[-2] // T) * T) if len(s) >= 2 else T
+        if rows // T != 1:
+            return (op, "FATAL", "sub_core_grids_multi_tile_row")
+    return _key_untilize_core(op, t, out_mem, bool(_arg(rec, None, "use_multicore", True)), sub)
 
 
 def _key_uwu(rec, op):

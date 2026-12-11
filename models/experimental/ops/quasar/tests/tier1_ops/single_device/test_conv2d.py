@@ -87,6 +87,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -96,7 +97,8 @@ CASES = [
             "eights_and_bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parall"
             "el_config empty), runs 2-3=optimized_run. Shard grids of the large model are aut"
             "o-selected by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred"
-            ", not computed. | shrink: shrunk (key preserved)"
+            ", not computed. | device=mesh_device restored (dropped by extraction) | shrink: "
+            "shrunk (key preserved)"
         ),
         "id": "00_1x1x16x16_bf16_bs-l1_e960f3",
         "kernel_key": [
@@ -184,6 +186,7 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -191,8 +194,9 @@ CASES = [
             "ct_block_h_override=49*32; enable_activation_reuse True (WH, <=8 devices). Outpu"
             "t keeps input HS 64-core grid; NHW 16*112*112=200704 -> shard 3136. weight/bias "
             "recorded as the first-call host tensors (torch fp32 RM, BN folded); later calls "
-            "pass the prepared device weights returned by return_weights_and_bias=True. | shr"
-            "ink: shrunk (key preserved)"
+            "pass the prepared device weights returned by return_weights_and_bias=True. | dev"
+            "ice=mesh_device restored (dropped by extraction) | shrink: shrunk (key preserved"
+            ")"
         ),
         "id": "01_1x1x25x8_bf16_hs-l1_f963d4",
         "kernel_key": [
@@ -278,6 +282,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -286,8 +291,8 @@ CASES = [
             "ls pass the prepared device weights returned by return_weights_and_bias=True. | "
             "test_resnet_50 runs model 3x: run1=first_run (ops_parallel_config empty), runs 2"
             "-3=optimized_run. Shard grids of the large model are auto-selected by conv (HS 6"
-            "4 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink"
-            ": shrunk (key preserved)"
+            "4 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device"
+            "=mesh_device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "02_1x1x16x8_bf16_hs-l1_22f70b",
         "kernel_key": [
@@ -370,6 +375,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -379,8 +385,8 @@ CASES = [
             "pass the prepared device weights returned by return_weights_and_bias=True. | tes"
             "t_resnet_50 runs model 3x: run1=first_run (ops_parallel_config empty), runs 2-3="
             "optimized_run. Shard grids of the large model are auto-selected by conv (HS 64 c"
-            "ores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink: s"
-            "hrunk (key preserved)"
+            "ores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device=me"
+            "sh_device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "03_1x4x512x3_bf16_x-_33b252",
         "kernel_key": [
@@ -474,6 +480,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -483,7 +490,8 @@ CASES = [
             "and_bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parallel_conf"
             "ig empty), runs 2-3=optimized_run. Shard grids of the large model are auto-selec"
             "ted by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not c"
-            "omputed. | shrink: shrunk (key preserved)"
+            "omputed. | device=mesh_device restored (dropped by extraction) | shrink: shrunk "
+            "(key preserved)"
         ),
         "id": "04_1x1x64x64_bf16_bs-l1_a14dd2",
         "kernel_key": [
@@ -578,13 +586,15 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": False},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer3_module1 downsample 1x1 s2 512->1024; output mem equals conv3 output -> no"
             " to_memory_config. weight/bias recorded as the first-call host tensors (torch fp"
             "32 RM, BN folded); later calls pass the prepared device weights returned by retu"
-            "rn_weights_and_bias=True. | shrink: shrunk (key preserved)"
+            "rn_weights_and_bias=True. | device=mesh_device restored (dropped by extraction) "
+            "| shrink: shrunk (key preserved)"
         ),
         "id": "05_1x1x64x64_bf16_bs-l1_dd08f4",
         "kernel_key": [
@@ -681,13 +691,15 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer3_module1 conv2 3x3 s2 256->256 28->14; WH act_block_h_override=0. weight/b"
             "ias recorded as the first-call host tensors (torch fp32 RM, BN folded); later ca"
             "lls pass the prepared device weights returned by return_weights_and_bias=True. |"
-            " shrink: shrunk (key preserved)"
+            " device=mesh_device restored (dropped by extraction) | shrink: shrunk (key prese"
+            "rved)"
         ),
         "id": "06_1x1x64x64_bf16_bs-l1_91cb09",
         "kernel_key": [
@@ -776,13 +788,15 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": False},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer2_module1 downsample 1x1 s2 256->512; output mem equals conv3 output -> no "
             "to_memory_config. weight/bias recorded as the first-call host tensors (torch fp3"
             "2 RM, BN folded); later calls pass the prepared device weights returned by retur"
-            "n_weights_and_bias=True. | shrink: shrunk (key preserved)"
+            "n_weights_and_bias=True. | device=mesh_device restored (dropped by extraction) |"
+            " shrink: shrunk (key preserved)"
         ),
         "id": "07_1x1x64x32_bf16_hs-l1_af6962",
         "kernel_key": [
@@ -873,13 +887,15 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer1_module1 conv2 3x3 s1 64->64 56->56; WH act_block_h_override=0. weight/bia"
             "s recorded as the first-call host tensors (torch fp32 RM, BN folded); later call"
-            "s pass the prepared device weights returned by return_weights_and_bias=True. | s"
-            "hrink: shrunk (key preserved)"
+            "s pass the prepared device weights returned by return_weights_and_bias=True. | d"
+            "evice=mesh_device restored (dropped by extraction) | shrink: shrunk (key preserv"
+            "ed)"
         ),
         "id": "08_1x1x64x32_bf16_hs-l1_6e25f5",
         "kernel_key": [
@@ -957,6 +973,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -967,7 +984,8 @@ CASES = [
         "notes": (
             "in-channel TP (reduce_scatter after); slice table key (h,w,Cin,Cout)=(66,128,512"
             ",512) -> None; output layout/mem = conv2d default (TILE; L1-sharded unless DRAM-"
-            "sliced) | shrink: shrunk (key preserved)"
+            "sliced) | device=mesh_device restored (dropped by extraction) | shrink: shrunk ("
+            "key preserved)"
         ),
         "id": "09_1x18x4x16_bf16_i-dram_ff9fb6",
         "kernel_key": [
@@ -1039,6 +1057,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1048,8 +1067,8 @@ CASES = [
         "outs": [],
         "notes": (
             "no channel TP; slice table key (h,w,Cin,Cout)=(66,128,512,32) -> None; output la"
-            "yout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shrunk"
-            " (key preserved)"
+            "yout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_de"
+            "vice restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "10_1x18x4x16_bf16_i-dram_1d3bf6",
         "kernel_key": [
@@ -1108,11 +1127,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "11_1x2x32x16_bf16_i-dram_ac75ba",
         "kernel_key": [
@@ -1175,11 +1196,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "12_1x2x32x16_bf16_i-dram_ec7f07",
         "kernel_key": [
@@ -1255,6 +1278,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1264,8 +1288,8 @@ CASES = [
         "outs": [],
         "notes": (
             "out-channel TP; slice table key (h,w,Cin,Cout)=(66,128,32,512) -> None; output l"
-            "ayout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shrun"
-            "k (key preserved)"
+            "ayout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_d"
+            "evice restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "13_1x18x4x8_bf16_i-dram_6b2fc7",
         "kernel_key": [
@@ -1324,11 +1348,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "14_1x2x32x8_bf16_i-dram_31b903",
         "kernel_key": [
@@ -1414,6 +1440,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -1423,7 +1450,8 @@ CASES = [
             "_bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parallel_config "
             "empty), runs 2-3=optimized_run. Shard grids of the large model are auto-selected"
             " by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not comp"
-            "uted. | shrink: shrunk (key preserved)"
+            "uted. | device=mesh_device restored (dropped by extraction) | shrink: shrunk (ke"
+            "y preserved)"
         ),
         "id": "15_1x1x256x64_bf16_i-l1_d1853f",
         "kernel_key": [
@@ -1501,6 +1529,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1511,7 +1540,8 @@ CASES = [
         "notes": (
             "in-channel TP (reduce_scatter after); slice table key (h,w,Cin,Cout)=(258,512,51"
             "2,512) -> None; output layout/mem = conv2d default (TILE; L1-sharded unless DRAM"
-            "-sliced) | shrink: shrunk (key preserved)"
+            "-sliced) | device=mesh_device restored (dropped by extraction) | shrink: shrunk "
+            "(key preserved)"
         ),
         "id": "16_1x18x8x16_bf16_i-dram_12160d",
         "kernel_key": [
@@ -1583,6 +1613,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1593,7 +1624,8 @@ CASES = [
         "notes": (
             "in-channel TP (reduce_scatter after); slice table key (h,w,Cin,Cout)=(514,1024,2"
             "56,128) -> None; output layout/mem = conv2d default (TILE; L1-sharded unless DRA"
-            "M-sliced) | shrink: shrunk (key preserved)"
+            "M-sliced) | device=mesh_device restored (dropped by extraction) | shrink: shrunk"
+            " (key preserved)"
         ),
         "id": "17_1x18x8x16_bf16_i-dram_5ed93e",
         "kernel_key": [
@@ -1652,11 +1684,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "18_1x2x64x16_bf16_i-dram_89ad1d",
         "kernel_key": [
@@ -1719,11 +1753,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "19_1x2x64x16_bf16_i-dram_9c007d",
         "kernel_key": [
@@ -1799,6 +1835,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -1809,7 +1846,8 @@ CASES = [
         "notes": (
             "in-channel TP (reduce_scatter after); slice table key (h,w,Cin,Cout)=(514,1024,1"
             "28,128) -> None; output layout/mem = conv2d default (TILE; L1-sharded unless DRA"
-            "M-sliced) | shrink: shrunk (key preserved)"
+            "M-sliced) | device=mesh_device restored (dropped by extraction) | shrink: shrunk"
+            " (key preserved)"
         ),
         "id": "20_1x18x8x8_bf16_i-dram_fe6f71",
         "kernel_key": [
@@ -1868,11 +1906,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "Conv2d with out_mesh_axis TP (input all-gathered first). 3x3 pad 1; resnet short"
-            "cut 1x1 convs omitted | shrink: shrunk (key preserved)"
+            "cut 1x1 convs omitted | device=mesh_device restored (dropped by extraction) | sh"
+            "rink: shrunk (key preserved)"
         ),
         "id": "21_1x2x64x8_bf16_i-dram_92eebe",
         "kernel_key": [
@@ -1962,6 +2002,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -1971,7 +2012,8 @@ CASES = [
             "bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parallel_config e"
             "mpty), runs 2-3=optimized_run. Shard grids of the large model are auto-selected "
             "by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not compu"
-            "ted. | shrink: shrunk (key preserved)"
+            "ted. | device=mesh_device restored (dropped by extraction) | shrink: shrunk (key"
+            " preserved)"
         ),
         "id": "22_1x1x256x64_bf16_hs-l1_ab4b28",
         "kernel_key": [
@@ -2065,6 +2107,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -2074,7 +2117,8 @@ CASES = [
             "ts_and_bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parallel_c"
             "onfig empty), runs 2-3=optimized_run. Shard grids of the large model are auto-se"
             "lected by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, no"
-            "t computed. | shrink: shrunk (key preserved)"
+            "t computed. | device=mesh_device restored (dropped by extraction) | shrink: shru"
+            "nk (key preserved)"
         ),
         "id": "23_1x1x16x16_bf16_bs-l1_a4679e",
         "kernel_key": [
@@ -2166,6 +2210,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -2175,7 +2220,8 @@ CASES = [
             "_and_bias=True. | test_resnet_50 runs model 3x: run1=first_run (ops_parallel_con"
             "fig empty), runs 2-3=optimized_run. Shard grids of the large model are auto-sele"
             "cted by conv (HS 64 cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not "
-            "computed. | shrink: shrunk (key preserved)"
+            "computed. | device=mesh_device restored (dropped by extraction) | shrink: shrunk"
+            " (key preserved)"
         ),
         "id": "24_1x1x64x64_bf16_bs-l1_cdf57a",
         "kernel_key": [
@@ -2253,6 +2299,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -2262,8 +2309,8 @@ CASES = [
         "outs": [],
         "notes": (
             "out-channel TP; slice table key (h,w,Cin,Cout)=(130,256,256,512) -> None; output"
-            " layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shr"
-            "unk (key preserved)"
+            " layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh"
+            "_device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "25_1x18x4x16_bf16_i-dram_794671",
         "kernel_key": [
@@ -2335,6 +2382,7 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
@@ -2344,8 +2392,8 @@ CASES = [
         "outs": [],
         "notes": (
             "out-channel TP; slice table key (h,w,Cin,Cout)=(66,512,128,256) -> None; output "
-            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shru"
-            "nk (key preserved)"
+            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_"
+            "device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "26_1x18x4x16_bf16_i-dram_aecb46",
         "kernel_key": [
@@ -2422,12 +2470,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "no channel TP; slice table key (h,w,Cin,Cout)=(128,128,32,512) -> 1; output layo"
-            "ut/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shrunk ("
-            "key preserved)"
+            "ut/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_devi"
+            "ce restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "27_1x2x32x8_bf16_i-dram_04b81c",
         "kernel_key": [
@@ -2504,12 +2553,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "no channel TP; slice table key (h,w,Cin,Cout)=(128,128,512,512) -> 4; output lay"
-            "out/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shrunk "
-            "(key preserved)"
+            "out/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_dev"
+            "ice restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "28_1x2x64x16_bf16_i-dram_e7fdbd",
         "kernel_key": [
@@ -2596,12 +2646,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "no channel TP; slice table key (h,w,Cin,Cout)=(1024,1024,256,128) -> 16; output "
-            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shru"
-            "nk (key preserved)"
+            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_"
+            "device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "29_1x2x64x16_bf16_i-dram_e62131",
         "kernel_key": [
@@ -2688,9 +2739,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("slice table (h,w,Cin,Cout)=(128,128,512,512) -> 4 | shrink: shrunk (key preserve" "d)"),
+        "notes": (
+            "slice table (h,w,Cin,Cout)=(128,128,512,512) -> 4 | device=mesh_device restored "
+            "(dropped by extraction) | shrink: shrunk (key preserved)"
+        ),
         "id": "30_1x2x64x16_bf16_i-dram_343b48",
         "kernel_key": [
             "qsr::Conv2dShardedProgramFactory",
@@ -2766,9 +2821,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("slice table (h,w,Cin,Cout)=(128,128,512,512) -> 4 | shrink: shrunk (key preserve" "d)"),
+        "notes": (
+            "slice table (h,w,Cin,Cout)=(128,128,512,512) -> 4 | device=mesh_device restored "
+            "(dropped by extraction) | shrink: shrunk (key preserved)"
+        ),
         "id": "31_1x2x64x16_bf16_i-dram_ba554c",
         "kernel_key": [
             "qsr::Conv2dShardedProgramFactory",
@@ -2844,12 +2903,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "no channel TP; slice table key (h,w,Cin,Cout)=(1024,1024,128,128) -> 16; output "
-            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shru"
-            "nk (key preserved)"
+            "layout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_"
+            "device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "32_1x2x64x8_bf16_i-dram_578eaf",
         "kernel_key": [
@@ -2936,9 +2996,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("slice table (h,w,Cin,Cout)=(128,128,16,512) -> 4 | shrink: shrunk (key preserved" ")"),
+        "notes": (
+            "slice table (h,w,Cin,Cout)=(128,128,16,512) -> 4 | device=mesh_device restored ("
+            "dropped by extraction) | shrink: shrunk (key preserved)"
+        ),
         "id": "33_1x2x64x8_bf16_i-dram_1fc152",
         "kernel_key": [
             "qsr::Conv2dShardedProgramFactory",
@@ -3015,12 +3079,14 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer1_module1 conv1 1x1 64->64 @ 56x56. weight/bias recorded as the first-call "
             "host tensors (torch fp32 RM, BN folded); later calls pass the prepared device we"
-            "ights returned by return_weights_and_bias=True. | shrink: shrunk (key preserved)"
+            "ights returned by return_weights_and_bias=True. | device=mesh_device restored (d"
+            "ropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "34_1x1x64x32_bf16_hs-l1_f2b15d",
         "kernel_key": [
@@ -3097,13 +3163,14 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": False},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer1_module1 conv3 1x1 64->256 @ 56x56. weight/bias recorded as the first-call"
             " host tensors (torch fp32 RM, BN folded); later calls pass the prepared device w"
-            "eights returned by return_weights_and_bias=True. | shrink: shrunk (key preserved"
-            ")"
+            "eights returned by return_weights_and_bias=True. | device=mesh_device restored ("
+            "dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "35_1x1x64x32_bf16_hs-l1_2c00b9",
         "kernel_key": [
@@ -3183,6 +3250,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -3191,8 +3259,8 @@ CASES = [
             "s pass the prepared device weights returned by return_weights_and_bias=True. | t"
             "est_resnet_50 runs model 3x: run1=first_run (ops_parallel_config empty), runs 2-"
             "3=optimized_run. Shard grids of the large model are auto-selected by conv (HS 64"
-            " cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink:"
-            " shrunk (key preserved)"
+            " cores for layer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device="
+            "mesh_device restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "36_1x1x64x32_bf16_hs-l1_bc3876",
         "kernel_key": [
@@ -3271,6 +3339,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -3279,8 +3348,8 @@ CASES = [
             "red device weights returned by return_weights_and_bias=True. | test_resnet_50 ru"
             "ns model 3x: run1=first_run (ops_parallel_config empty), runs 2-3=optimized_run."
             " Shard grids of the large model are auto-selected by conv (HS 64 cores for layer"
-            "1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink: shrunk (key pre"
-            "served)"
+            "1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device=mesh_device rest"
+            "ored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "37_1x1x64x64_bf16_i-l1_5c3a16",
         "kernel_key": [
@@ -3357,13 +3426,14 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer3_module1 conv1 1x1 512->256 @ 28x28. weight/bias recorded as the first-cal"
             "l host tensors (torch fp32 RM, BN folded); later calls pass the prepared device "
-            "weights returned by return_weights_and_bias=True. | shrink: shrunk (key preserve"
-            "d)"
+            "weights returned by return_weights_and_bias=True. | device=mesh_device restored "
+            "(dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "38_1x1x56x64_bf16_bs-l1_edd488",
         "kernel_key": [
@@ -3441,13 +3511,14 @@ CASES = [
             "return_output_dim": {"k": "lit", "v": False},
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "layer3_module1 conv3 1x1 256->1024 @ 14x14. weight/bias recorded as the first-ca"
             "ll host tensors (torch fp32 RM, BN folded); later calls pass the prepared device"
-            " weights returned by return_weights_and_bias=True. | shrink: shrunk (key preserv"
-            "ed)"
+            " weights returned by return_weights_and_bias=True. | device=mesh_device restored"
+            " (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "39_1x1x56x64_bf16_bs-l1_be8d75",
         "kernel_key": [
@@ -3532,6 +3603,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -3540,8 +3612,8 @@ CASES = [
             "red device weights returned by return_weights_and_bias=True. | test_resnet_50 ru"
             "ns model 3x: run1=first_run (ops_parallel_config empty), runs 2-3=optimized_run."
             " Shard grids of the large model are auto-selected by conv (HS 64 cores for layer"
-            "1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink: shrunk (key pre"
-            "served)"
+            "1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device=mesh_device rest"
+            "ored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "40_1x1x64x64_bf16_hs-l1_7cb15f",
         "kernel_key": [
@@ -3619,6 +3691,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -3627,8 +3700,8 @@ CASES = [
             "repared device weights returned by return_weights_and_bias=True. | test_resnet_5"
             "0 runs model 3x: run1=first_run (ops_parallel_config empty), runs 2-3=optimized_"
             "run. Shard grids of the large model are auto-selected by conv (HS 64 cores for l"
-            "ayer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink: shrunk (key"
-            " preserved)"
+            "ayer1/2, BLOCK 8x8 for layer3/4) - inferred, not computed. | device=mesh_device "
+            "restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "41_1x1x64x64_bf16_bs-l1_bf7029",
         "kernel_key": [
@@ -3705,6 +3778,7 @@ CASES = [
             "return_weights_and_bias": {"k": "lit", "v": True},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "slice_config": {"k": "cfg", "kind": "Op2DSliceConfig", "fields": {"slice_type": "L1_FULL"}},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
@@ -3713,8 +3787,8 @@ CASES = [
             "device weights returned by return_weights_and_bias=True. | test_resnet_50 runs m"
             "odel 3x: run1=first_run (ops_parallel_config empty), runs 2-3=optimized_run. Sha"
             "rd grids of the large model are auto-selected by conv (HS 64 cores for layer1/2,"
-            " BLOCK 8x8 for layer3/4) - inferred, not computed. | shrink: shrunk (key preserv"
-            "ed)"
+            " BLOCK 8x8 for layer3/4) - inferred, not computed. | device=mesh_device restored"
+            " (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "42_1x1x64x64_bf16_bs-l1_8b02e3",
         "kernel_key": [
@@ -3785,12 +3859,13 @@ CASES = [
             },
             "return_output_dim": {"k": "lit", "v": True},
             "return_weights_and_bias": {"k": "lit", "v": True},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
             "out-channel TP; slice table key (h,w,Cin,Cout)=(512,512,512,256) -> 16; output l"
-            "ayout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | shrink: shrun"
-            "k (key preserved)"
+            "ayout/mem = conv2d default (TILE; L1-sharded unless DRAM-sliced) | device=mesh_d"
+            "evice restored (dropped by extraction) | shrink: shrunk (key preserved)"
         ),
         "id": "43_1x2x2x8_bf16_i-dram_3dc650",
         "kernel_key": [

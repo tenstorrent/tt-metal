@@ -1048,7 +1048,9 @@ def _line_class(rec, axis_name):
     except _Unresolved:
         raise
     n = mesh[a] if a < len(mesh) else 1
-    return "line1" if n <= 1 else ("line2" if n == 2 else "line3+")
+    # First/last device are runtime args (neighbor_pad_halo_program_factory.cpp:486-506): 2 devices exercise both
+    # send directions with the same kernels, so a longer line is not a separate class.
+    return "line1" if n <= 1 else "line2+"
 
 
 def _halo_scatter_key(rec, aux=None):
@@ -1414,6 +1416,12 @@ def _shrink_fold(rec):
     c = copy.deepcopy(rec)
     nt = copy.deepcopy(t)
     H, W = sh * 2, sw * 2
+    if s[1] <= 8 and t.get("layout") == "ROW_MAJOR":
+        # W is the row-major page: its bytes must be L1 aligned (16 B; quasar pad_device_operation.cpp:215, the
+        # first stage of fold_with_transpose_sharded_ pads the input as is)
+        per = max(1, 16 // {"FLOAT32": 4, "INT32": 4, "UINT32": 4}.get(t.get("dtype"), 2))
+        while W % per:
+            W += sw
     nt["shape"] = [1, s[1] if s[1] <= 4 else 4, H, W] if False else [1, s[1], H, W] if s[1] <= 8 else [1, H, W, s[3]]
     m = _mem(nt)
     if _sharded(m):
@@ -1496,10 +1504,10 @@ def _shrink_conv3d(rec):
 
 
 def _shrink_mesh(rec):
-    """neighbor_pad_halo: keep each exchange axis' line class (1 / 2 / >=3, ccl.md conventions)."""
+    """neighbor_pad_halo: keep each exchange axis' line class (1 / >=2): every axis > 1 shrinks to 2."""
     c = copy.deepcopy(rec)
     mesh = list((rec.get("mesh") or {}).get("shape") or [1, 1])
-    new = [1 if x <= 1 else (2 if x == 2 else 3) for x in mesh]
+    new = [1 if x <= 1 else 2 for x in mesh]
     c.setdefault("mesh", {})["shape"] = new
     if c.get("ccl"):
         if (c["ccl"].get("num_links") or 1) > 2:

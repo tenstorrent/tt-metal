@@ -219,10 +219,13 @@ CASES = [
                 "shape": [1, 2, 32, 32],
                 "dtype": "FLOAT32",
                 "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "L1", "shard": None},
+                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": "fused_decay_and_write outer product | shrink: shrunk by kernel_keys/matmul.py",
+        "notes": (
+            "fused_decay_and_write outer product | shrink: shrunk by kernel_keys/matmul.py | "
+            "shrink: out placement -> DRAM interleaved (no memory_config: op default)"
+        ),
         "id": "02_1x2x32x1_f32_i-l1_24ff4f",
         "kernel_key": [
             "MatmulMultiCoreProgramFactory",

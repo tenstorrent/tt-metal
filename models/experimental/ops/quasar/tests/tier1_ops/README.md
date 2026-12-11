@@ -71,6 +71,13 @@ meshes the system cannot provide are skipped by the fixture.
   then the torch golden where one is unambiguous (bit-exact for data movement, else PCC), or a
   postcondition for side-effect ops (paged caches, copy, dram_prefetcher).
 
+## Known failures
+
+`_lib/known_failures.py` (hand-maintained, survives regeneration) marks cases by op and case id, or `"*"` for a whole op:
+non-strict `xfail` for paths Quasar does not support yet, `skip` for cases that hang, and `skip` under
+`TT_METAL_SIMULATOR` for cases that abort the simulator process, listed by id or matched by rule (INT32 input to a unary, tilize, untilize, typecast or WH-transpose program). An XPASS means the entry can go. A case id hashes
+its record, so an entry for a changed record stops matching.
+
 ## Environment knobs
 
 | variable | effect |
@@ -81,6 +88,7 @@ meshes the system cannot provide are skipped by the fixture.
 | `TIER1_OPS_STRICT_SHAPES=1` | fail (not warn) when an op without a golden returns a shape that differs from the statically inferred recorded one |
 | `TIER1_OPS_FIT_GRIDS=1` | fit 2D-mcast matmul grids larger than the device instead of skipping |
 | `TIER1_OPS_L1_SMALL_SIZE` | L1_SMALL the mesh is opened with (default 4 KiB) |
+| `TIER1_OPS_RUN_KNOWN=1\|sim\|hang\|xfail` | ignore `_lib/known_failures.py`: `1` runs every known xfail / hang / simulator-abort case unmarked; `sim`, `hang`, `xfail` (or a comma list) drop only those marks |
 
 ## Decisions
 

@@ -678,11 +678,13 @@ def emit_decode(C, d):
         bpd = B * 2 if fused_rope else B
         rows = max(32, ((bpd + 31) // 32) * 32)
         idx = T([1, rows], U32, "ROW_MAJOR")
-        emb_m = DRAM if not pf else mem("HEIGHT_SHARDED", "L1", None)
+        # prefetcher: RotarySetup.get_rot_mats (rope.py:985) shards (TILE_SIZE, head_dim) HEIGHT on the prefetcher
+        # worker cores; the grid here is the cores that hold the rows
+        emb_m = DRAM if not pf else mem("HEIGHT_SHARDED", "L1", ncores_ranges(rows // 32), (32, 128))
         rec(
             C,
             "ttnn.embedding",
-            f"{R}:718; {R}:721",
+            f"{R}:998; {R}:1001" if pf else f"{R}:718; {R}:721",
             ph,
             [idx, T([1, 1, C["max_seq"], 128], BF16, "ROW_MAJOR")],
             {"layout": lay("TILE"), "memory_config": KM(emb_m)},

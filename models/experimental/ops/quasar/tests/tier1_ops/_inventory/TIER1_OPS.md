@@ -2,8 +2,8 @@
 
 - extracted records: 19400 from 16 cluster files
 - EXCLUDED shapeless call-site-scan records (need tracing): {'tt_dit': 1906, 'tt_dit approx encoder (superseded by tt_dit_encoders)': 11}
-- distinct ops: 222; merged cases: 1130 (single-device 963, multi-device 167)
-- case status: ready 1006, unresolved-but-op-covered 124, needs hand-authored shapes 0
+- distinct ops: 222; merged cases: 1126 (single-device 962, multi-device 164)
+- case status: ready 1002, unresolved-but-op-covered 124, needs hand-authored shapes 0
 - ops with no kernel-key family yet (exact-signature dedupe only): 0
 - key errors: 0
 - cases where the merge safety net replaced leftover block-float with BFLOAT16: 11
@@ -100,10 +100,10 @@
 | `ttnn.experimental.minimal_matmul_split` | matmul | 3 |  |  |  |  |  |  |  |  |  | 3 |  | 2 | 1 |  |  | 1 |
 | `ttnn.experimental.minimal_matmul_strided_reduce_scatter_async` | ccl | 3 |  |  |  | 1 |  |  |  |  |  | 2 |  | 1 |  |  |  |  |
 | `ttnn.experimental.moe_gpt` | moe | 1 |  |  |  | 1 |  |  |  |  |  |  |  |  |  |  |  |  |
-| `ttnn.experimental.neighbor_pad_async` | ccl | 7 |  |  |  |  |  |  |  |  |  |  |  |  | 7 |  |  |  |
+| `ttnn.experimental.neighbor_pad_async` | ccl | 4 |  |  |  |  |  |  |  |  |  |  |  |  | 4 |  |  |  |
 | `ttnn.experimental.neighbor_pad_halo` | conv_pool | 2 |  |  |  |  |  |  |  |  |  |  |  |  | 2 |  |  |  |
 | `ttnn.experimental.nlp_concat_heads` | sdpa | 1 |  | 1 | 1 |  |  | 1 | 1 | 1 |  |  | 1 |  |  | 1 | 1 |  |
-| `ttnn.experimental.nlp_concat_heads_decode` | sdpa | 3 |  | 1 |  | 1 | 1 | 1 |  | 1 |  |  | 1 |  |  | 1 |  |  |
+| `ttnn.experimental.nlp_concat_heads_decode` | sdpa | 2 |  | 1 |  | 1 | 1 | 1 |  | 1 |  |  | 1 |  |  | 1 |  |  |
 | `ttnn.experimental.nlp_create_qkv_heads` | sdpa | 5 |  | 2 | 1 | 2 |  | 2 | 2 | 2 |  | 2 | 2 | 3 |  | 2 | 3 | 2 |
 | `ttnn.experimental.nlp_create_qkv_heads_decode` | sdpa | 4 |  | 1 |  | 1 | 1 | 1 |  | 1 |  |  | 1 |  |  | 2 |  |  |
 | `ttnn.experimental.paged_fill_cache` | sdpa | 4 | 1 | 1 | 1 | 2 |  | 1 |  | 1 |  |  |  |  |  | 1 |  |  |

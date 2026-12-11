@@ -88,7 +88,7 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [2, 1, 64, 32],
+                "shape": [2, 1, 128, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -98,7 +98,11 @@ CASES = [
                 "shape": [1, 2, 1, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {
+                    "layout": "HEIGHT_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                },
             },
         ],
         "kwargs": {
@@ -111,8 +115,11 @@ CASES = [
             }
         },
         "outs": [],
-        "notes": (" | shrink: no smaller config found that preserves the key; kept original (fits 8" "x4)"),
-        "id": "01_2x1x64x32_bf16_i-dram_d9af9c",
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row)"
+        ),
+        "id": "01_2x1x128x32_bf16_i-dram_d9af9c",
         "kernel_key": ["PagedUpdateCacheProgramFactory", "idxT", "unpaged", "non_fp32_cache"],
         "covers": {
             "models": ["dit-encoders", "gpt-oss-120b", "llama3.1-8b", "tt-transformers-common", "whisper"],

@@ -781,9 +781,19 @@ def _decode_build(rec, p, B, nq, nkv, S, grid, mcph):
             return None
     _set(r, "input_tensor_q", q)
     k = copy.deepcopy(p["k"])
+    geo = _get(r, "paged_cache_geometry")
+    geo_f = geo.get("fields") if isinstance(geo, dict) and geo.get("k") == "cfg" and not p["use_mla"] else None
     if p["paged"]:
         bs = p["k"]["shape"][2]
-        if bs >= TILE:
+        if geo_f:
+            # PagedCacheGeometryOverride: validate (sdpa_decode_device_operation.cpp, "geometry mismatch") needs
+            # cache kv_heads * block_size * head_dim == override num_kv_heads * block_size * Q head_dim. Keep the
+            # override's block size and make the cache's kv heads and the override follow the shrunk nkv.
+            bs = int(geo_f["block_size"])
+            geo = copy.deepcopy(geo)
+            geo["fields"]["num_kv_heads"] = nkv
+            _set(r, "paged_cache_geometry", geo)
+        elif bs >= TILE:
             bs = TILE if not p["pc"] or int(p["pc"].get("k_chunk_size", 32) or 32) <= 64 else bs
         max_blocks = max(1, S // bs)
         k["shape"] = [B * max_blocks, nkv, bs, k["shape"][3]]
@@ -1041,6 +1051,10 @@ def _create_heads_shrink(rec, q_split=None):
         _set(r, "num_heads", {"k": "lit", "v": nq2})
         if q_split is None and _get(rec, "num_kv_heads") is not None:
             _set(r, "num_kv_heads", {"k": "lit", "v": nkv2})
+        # recorded outs are stale after the shrink, and often list only the Q head the model kept
+        # (the op always returns the (Q, K, V) triple, nlp_create_qkv_heads.cpp): recompute
+        if q_split is None:
+            r["outs"] = []
         if _create_heads_key(r, q_split) == want:
             return r
     return None
@@ -1096,9 +1110,9 @@ def _concat_heads_shrink(rec, wrapper=False):
 def _concat_heads_decode_key(rec):
     t = _t(rec, "input_tensor")
     sub = _get(rec, "sub_core_grids") is not None and _lit(rec, "sub_core_grids", None) is not None
-    sub = sub or (
-        _sharded(t) and (len(_mem_of(t)["shard"]["grid"]) > 1 or _mem_of(t)["shard"]["grid"][0][:2] != [0, 0])
-    )
+    # a shard given as {"shape", "cores"} (no grid) is laid out from core (0, 0) on one range
+    grid = (_mem_of(t).get("shard") or {}).get("grid") if _sharded(t) else None
+    sub = sub or (bool(grid) and (len(grid) > 1 or grid[0][:2] != [0, 0]))
     return (
         "NLPConcatHeadsDecodeSubcoregridsProgramFactory" if sub else "NLPConcatHeadsDecodeProgramFactory",
         "fp32" if t["dtype"] == "FLOAT32" else "bf",
@@ -1114,9 +1128,17 @@ def _concat_heads_decode_shrink(rec):
     B, hd = 2, t["shape"][3]
     t2 = copy.deepcopy(t)
     t2["shape"] = [1, B, t["shape"][2], hd]
-    t2["mem"] = _hshard(B, [t["shape"][2], hd])
+    # one user per core; a TILE shard holds the user's heads padded to whole tiles (tensor_layout.cpp: physical shard
+    # shape must be tile sized)
+    t2["mem"] = _hshard(B, [_pad(t["shape"][2]) if t["layout"] == "TILE" else t["shape"][2], hd])
     _set(r, "input_tensor", t2)
     _set(r, "num_heads", {"k": "lit", "v": 2})
+    for o in r.get("outs") or []:
+        if isinstance(o, dict) and o.get("shape"):
+            # the op pads the user rows to 32 and always writes WIDTH_SHARDED L1 over num_heads cores
+            # (nlp_concat_heads_decode_device_operation.cpp compute_output_specs)
+            o["shape"] = [1, 1, max(B, TILE), 2 * hd]
+            o["mem"] = {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None}
     _note(r, "shrink: output is WIDTH_SHARDED over num_heads cores (2); users=2 cores")
     return r if _concat_heads_decode_key(r) == want else None
 
@@ -1537,6 +1559,12 @@ def _paged_fill_shrink(rec):
     _set(r, "page_table", p2)
     if _lit(rec, "batch_idx", 0):
         _set(r, "batch_idx", {"k": "lit", "v": 1})
+    bit = _t(rec, "batch_idx_tensor")
+    if bit is not None:
+        # one batch index per input batch row (paged_fill_cache_device_operation.cpp validate)
+        b2 = copy.deepcopy(bit)
+        b2["shape"] = [x["shape"][0]]
+        _set(r, "batch_idx_tensor", b2)
     if _t(rec, "valid_seq_len_tensor") is not None:
         _note(r, "shrink: valid_seq_len_tensor value must be <= %d" % S)
     return r if _paged_fill_key(r) == want else None
@@ -1628,6 +1656,40 @@ def _key_dispatch(rec):
     raise KeyError(rec.get("op"))
 
 
+def _ring_distributed_shrink(rec):
+    """ring_distributed SDPA: no fabric (each device computes its own balanced Q chunks); ring_size only picks the
+    ring id (program_factory.cpp:52-69: ring_size must equal a mesh dim) and the chunk offsets, which are numeric.
+    ring_size must stay even (device_operation.cpp:47), so the smallest ring is 2 on a [1, 2] mesh. The sequence
+    keeps the same per-device chunk count: S = (S / (2 * ring)) * 2 * 2 (validate :218-242)."""
+    if not rec.get("op", "").endswith("ring_distributed_scaled_dot_product_attention"):
+        return None
+    rec = copy.deepcopy(rec)
+
+    def is_t(t):
+        return isinstance(t, dict) and t.get("k") == "t"
+
+    ring = _lit(rec, "ring_size")
+    if not isinstance(ring, int) or ring <= 2 or ring % 2:
+        return None
+    q = (rec.get("args") or [None])[0]
+    if not is_t(q):
+        return None
+    s_old = q["shape"][2]
+    if s_old % (2 * ring):
+        return None
+    s_new = (s_old // (2 * ring)) * 4
+    for t in (rec.get("args") or [])[:3] + list(rec.get("outs") or []):
+        if is_t(t) and t["shape"][2] == s_old:
+            t["shape"] = list(t["shape"][:2]) + [s_new] + list(t["shape"][3:])
+    rec["kwargs"]["ring_size"] = {"k": "lit", "v": 2}
+    m = list((rec.get("mesh") or {}).get("shape") or [1, 1])
+    rec.setdefault("mesh", {})["shape"] = [1, 2]
+    if rec.get("ccl") is not None:
+        rec["ccl"].update(cluster_axis=1, ring_size=2)
+    _note(rec, f"shrink: ring_size {ring} -> 2, mesh {m} -> [1, 2], seq {s_old} -> {s_new} (same chunks per device)")
+    return rec
+
+
 def _shrink_dispatch(rec):
     kind, var = _kind(rec)
     return {
@@ -1636,7 +1698,7 @@ def _shrink_dispatch(rec):
         "joint": _joint_shrink,
         "sparse": lambda r: _sparse_shrink(r, "q"),
         "sparse_msa": lambda r: _sparse_shrink(r, "q"),
-        "multidev": lambda r: None,
+        "multidev": _ring_distributed_shrink,
         "create_heads": _create_heads_shrink,
         "create_q_split": lambda r: _create_heads_shrink(r, q_split=int(_lit(r, "split_head_dim"))),
         "create_heads_decode": _create_heads_decode_shrink,
