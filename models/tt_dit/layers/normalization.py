@@ -963,7 +963,7 @@ class DistributedGroupNorm(Module):
             cluster_axis=self.cluster_axis,
             mesh_device=self.mesh_device,
             multi_device_global_semaphore=semaphores,
-            topology=self.ccl_manager.get_topology(self.cluster_axis) if self.ccl_manager is not None else ttnn.Topology.Linear,
+            topology=self.ccl_manager.get_topology(self.cluster_axis) if self.ccl_manager else ttnn.Topology.Linear,
             input_mask=self.mask.data,
             weight=self.weight.data,
             bias=self.bias.data,
