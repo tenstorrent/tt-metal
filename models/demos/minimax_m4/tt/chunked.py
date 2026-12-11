@@ -46,7 +46,7 @@ from models.demos.common.prefill.adapter import KvCaches
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
 from .attention import FORCED, SENTINEL, M4PrefillAttention, rope_rows
-from .expand import apply_block_mask, block_row_consts, expand_blocks, row_blocks, row_positions, token_offsets
+from .expand import apply_block_mask, block_row_consts, expand_blocks, token_offsets
 from .layer import M4PrefillLayer
 from .profiling import COARSE, zone
 
@@ -132,7 +132,34 @@ def device_indexer() -> bool:
     return v == "1"
 
 
+def tensor_meta() -> bool:
+    """M4_TENSOR_META=1 (default): every per-chunk input (RoPE tables, row tensors, slot/start/end) is a persistent
+    device tensor refreshed in place each chunk, and the KV writes / slot gathers take slot, start and end as device
+    scalars (trace-safe: no per-chunk Python ints, no per-chunk allocations). 0: the per-chunk int / alloc path."""
+    v = os.getenv("M4_TENSOR_META", "1")
+    assert v in ("0", "1"), f"M4_TENSOR_META={v!r}: expected 0 or 1"
+    return v == "1"
+
+
 _CONSTS: dict = {}  # (id(mesh), name, size) -> replicated device constant, shared by every layer
+_INPUTS: dict = {}  # (id(mesh), name) -> persistent per-chunk input (tensor_meta path), rewritten in place
+
+
+def _upload(mesh, name: str, t: torch.Tensor, dtype, layout, mapper):
+    """Host tensor -> device. tensor_meta: one persistent tensor per name, rewritten in place each call (a fixed
+    address, so a captured trace reads the new values); otherwise a fresh device tensor."""
+    if not tensor_meta():
+        return ttnn.from_torch(
+            t, device=mesh, dtype=dtype, layout=layout, mesh_mapper=mapper, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+    host = ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=mapper)
+    key = (id(mesh), name)
+    dst = _INPUTS.get(key)
+    if dst is None or tuple(dst.shape) != tuple(host.shape):
+        dst = _INPUTS[key] = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        ttnn.copy_host_to_device_tensor(host, dst)
+    return dst
 
 
 def _const(mesh, name: str, size: int, make):
@@ -170,12 +197,12 @@ class M4ChunkedAttention(M4PrefillAttention):
         acos, asin = rope_cos_sin(c, c.idx_rotary_dim, pos[:, :: c.pool_ratio].reshape(-1))
         ga = cl // c.pool_ratio
         return {
-            "cos": self._shard_rows(cs(cos, cl)),
-            "sin": self._shard_rows(cs(sin, cl)),
-            "icos": self._shard_rows(cs(icos, cl)),
-            "isin": self._shard_rows(cs(isin, cl)),
-            "acos": self._shard_rows(cs(acos, ga)),
-            "asin": self._shard_rows(cs(asin, ga)),
+            "cos": self._input_rows("cos", cs(cos, cl)),
+            "sin": self._input_rows("sin", cs(sin, cl)),
+            "icos": self._input_rows("icos", cs(icos, cl)),
+            "isin": self._input_rows("isin", cs(isin, cl)),
+            "acos": self._input_rows("acos", cs(acos, ga)),
+            "asin": self._input_rows("asin", cs(asin, ga)),
         }
 
     def chunk_mask(self, pos: torch.Tensor, nb: int):
@@ -190,14 +217,52 @@ class M4ChunkedAttention(M4PrefillAttention):
         m[torch.arange(p.shape[0]), cur] = FORCED
         return self._shard_rows(m.reshape(sp, 1, cl, nb))
 
-    def chunk_context(self, start: int, chunk: int) -> dict:
+    def _input_rows(self, name: str, t: torch.Tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+        """[sp, ...] host rows -> SP-sharded device input `name` (persistent and rewritten in place, tensor_meta)."""
+        dims = (0, None) if self.sp_axis == 0 else (None, 0)
+        return _upload(
+            self.mesh,
+            name,
+            t.contiguous(),
+            dtype,
+            layout,
+            ttnn.ShardTensor2dMesh(self.mesh, self.mesh.shape, dims=dims),
+        )
+
+    def _input_scalar(self, name: str, value: int, shape=(1, 1, 1, 1)):
+        """Replicated uint32 device scalar `name` (ROW_MAJOR), for the tensor-metadata KV write / gather."""
+        return _upload(
+            self.mesh,
+            name,
+            torch.full(shape, int(value), dtype=torch.int32),
+            ttnn.uint32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+
+    def chunk_context(self, start: int, chunk: int, slot: int | None = None, end: int | None = None) -> dict:
         """Per-chunk inputs every layer of the stage shares, built once per chunk (runtime.prefill_chunk): row
-        positions, the RoPE tables and, on the device indexer path, each row's position and own block on device."""
+        positions, the RoPE tables and, on the device indexer path, each row's position and own block on device.
+        tensor_meta (and slot/end given): also the slot / start / end device scalars of the KV writes and gathers,
+        all in persistent tensors rewritten in place (trace inputs)."""
         pos = self.chunk_positions(start, chunk)
         ctx = {"pos": pos, "tab": self.chunk_tables(pos)}
         if device_indexer():
-            ctx["row_pos"] = row_positions(self.mesh, pos, self.sp_axis)
-            ctx["cur"] = row_blocks(self.mesh, pos, self.cfg.block, self.sp_axis)
+            f32 = lambda p: p.reshape(self.sp, 1, -1, 1).to(torch.float32)  # noqa: E731
+            ctx["row_pos"] = self._input_rows("row_pos", f32(pos), ttnn.float32)
+            ctx["cur"] = self._input_rows(
+                "cur", f32(torch.div(pos, self.cfg.block, rounding_mode="floor")), ttnn.float32
+            )
+        if tensor_meta() and slot is not None and end is not None:
+            r = self.cfg.pool_ratio
+            ctx["meta"] = {
+                "slot": self._input_scalar("slot", slot),
+                "slot_g": self._input_scalar("slot_g", slot, shape=(1,)),
+                "start": self._input_scalar("start", start),
+                "end": self._input_scalar("end", end),
+                "kstart": self._input_scalar("kstart", start // r),
+                "kend": self._input_scalar("kend", -(-end // r)),
+            }
         return ctx
 
     def host_block_ids(self, block_ids) -> torch.Tensor:
@@ -213,7 +278,7 @@ class M4ChunkedAttention(M4PrefillAttention):
         )
         return ids.reshape(-1, self.cfg.topk_blocks)
 
-    def _slot_prefix(self, caches: M4Caches, kind: str, user: int, layer_slot: int, rows_per_chip: int):
+    def _slot_prefix(self, caches: M4Caches, kind: str, user: int, layer_slot: int, rows_per_chip: int, meta=None):
         """Slot (user, layer_slot)'s first rows_per_chip rows on every chip, gathered: [1,1,sp*rows,W] chip-major."""
         cache = getattr(caches, kind)
         w, cap, sp = cache.shape[-1], cache.shape[2], self.sp
@@ -226,7 +291,7 @@ class M4ChunkedAttention(M4PrefillAttention):
         buf = caches.gather_bufs.get(kind)
         if buf is None:
             buf = caches.gather_bufs[kind] = _zeros_like_rows(cache, sp * cap)
-        uid = caches.user_ids.get(user)
+        uid = meta["slot_g"] if meta is not None else caches.user_ids.get(user)
         if uid is None:
             uid = caches.user_ids[user] = ttnn.from_torch(
                 torch.tensor([user], dtype=torch.int32),
@@ -264,8 +329,9 @@ class M4ChunkedAttention(M4PrefillAttention):
         C = cl * sp
         if ctx is None:
             with zone("chunk_context"):
-                ctx = self.chunk_context(start, C)
+                ctx = self.chunk_context(start, C, slot=user, end=end)
         pos, tab = ctx["pos"], ctx["tab"]
+        meta = ctx.get("meta")
         dev = "cur" in ctx
         assert caches.max_seq_len % C == 0, f"max_seq_len {caches.max_seq_len} must be whole {C}-token chunks"
         nslab = prefix_slabs(start // C + 1, caches.max_seq_len // C)  # bucketed: shapes depend on it only
@@ -275,19 +341,33 @@ class M4ChunkedAttention(M4PrefillAttention):
         with zone("idx_keys"):
             keys, _ = self.pooled_keys(x, tab)  # [1,1,cl/4,128] bf16
         with zone("kv_write_keys"):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                caches.keys,
-                ttnn.typecast(keys, ttnn.bfloat8_b),
-                slot_idx=user,
-                layer_idx=layer_slot,
-                num_layers=L,
-                kv_actual_global=start // c.pool_ratio,
-                cluster_axis=self.sp_axis,
-                valid_global=-(-end // c.pool_ratio),
-                tp_axis=1 - self.sp_axis,
-            )
+            kq = ttnn.typecast(keys, ttnn.bfloat8_b)
+            if meta is not None:  # tensor overload: slot / start / end are device scalars (trace-safe)
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    caches.keys,
+                    kq,
+                    meta["slot"],
+                    meta["kstart"],
+                    layer_idx=layer_slot,
+                    num_layers=L,
+                    cluster_axis=self.sp_axis,
+                    valid_global=meta["kend"],
+                    tp_axis=1 - self.sp_axis,
+                )
+            else:
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    caches.keys,
+                    kq,
+                    slot_idx=user,
+                    layer_idx=layer_slot,
+                    num_layers=L,
+                    kv_actual_global=start // c.pool_ratio,
+                    cluster_axis=self.sp_axis,
+                    valid_global=-(-end // c.pool_ratio),
+                    tp_axis=1 - self.sp_axis,
+                )
         with zone("gather_keys"):
-            kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio)  # [1,1,G,128]
+            kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio, meta)  # [1,1,G,128]
         g = kp.shape[2]
         with zone("idx_query"):
             q = ttnn.linear(src, self.wq_idx, dtype=ttnn.bfloat16)  # [1,1,cl,2048]
@@ -345,19 +425,32 @@ class M4ChunkedAttention(M4PrefillAttention):
             if caches.latent.dtype != ttnn.bfloat16:
                 kv = ttnn.typecast(kv, caches.latent.dtype)
         with zone("kv_write_latent"):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                caches.latent,
-                kv,
-                slot_idx=user,
-                layer_idx=layer_slot,
-                num_layers=L,
-                kv_actual_global=start,
-                cluster_axis=self.sp_axis,
-                valid_global=end,
-                tp_axis=1 - self.sp_axis,
-            )
+            if meta is not None:
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    caches.latent,
+                    kv,
+                    meta["slot"],
+                    meta["start"],
+                    layer_idx=layer_slot,
+                    num_layers=L,
+                    cluster_axis=self.sp_axis,
+                    valid_global=meta["end"],
+                    tp_axis=1 - self.sp_axis,
+                )
+            else:
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    caches.latent,
+                    kv,
+                    slot_idx=user,
+                    layer_idx=layer_slot,
+                    num_layers=L,
+                    kv_actual_global=start,
+                    cluster_axis=self.sp_axis,
+                    valid_global=end,
+                    tp_axis=1 - self.sp_axis,
+                )
         with zone("gather_latent"):
-            kv_prefix = self._slot_prefix(caches, "latent", user, layer_slot, nslab * cl)  # [1,1,bucket tok,256]
+            kv_prefix = self._slot_prefix(caches, "latent", user, layer_slot, nslab * cl, meta)  # [1,1,bucket tok,256]
         with zone("sparse_sdpa"):
             out = ttnn.transformer.sparse_sdpa(
                 ttnn.to_layout(qa, ttnn.ROW_MAJOR_LAYOUT),

@@ -18,6 +18,10 @@ sees real activations. Steps:
        models/demos/common/prefill/profiling/parse_zone_perf.py-style tooling (tests/perf/m4_zone_split.py).
 Re-running chunk k rewrites the same KV rows, so repeats are idempotent. A JSON summary goes to PROFILE_OUT.
 
+PROFILE_TRACE=1: the runtime runs with use_trace; after compile() it captures one trace per prefix bucket
+(capture_traces) and every chunk replays its bucket's trace (no section-synced run: zones are inside the trace).
+PROFILE_TRACE_REGION (bytes, default 512 MiB) sizes the trace region.
+
 PROFILE_SKIP_PREFIX=1 skips the fill (the profiled chunk attends an unfilled slot at its real start, so every shape and
 kernel is the real one; KV contents only change values). Use it for tracy: a filled 128K run records every op of
 every fill chunk on every core (~45 GB of device markers) and its final profiler read failed.
@@ -62,7 +66,14 @@ def _env_int(name, default):
     [
         pytest.param(
             (8, 1),
-            torus_y_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            torus_y_device_params(
+                fabric_payload_size=moe_fabric_payload(DeepSeekV3Config),
+                **(
+                    {"trace_region_size": int(os.getenv("PROFILE_TRACE_REGION", str(512 << 20)))}
+                    if os.getenv("PROFILE_TRACE", "0") == "1"
+                    else {}
+                ),
+            ),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
             id="torus-y-8x1",
         )
@@ -79,6 +90,7 @@ def test_m4_profile_chunk(mesh_device, device_params):
     reps = _env_int("PROFILE_REPEATS", 3)
     mode = os.getenv("PROFILE_MODE", "wall")
     out_path = os.getenv("PROFILE_OUT")
+    trace = os.getenv("PROFILE_TRACE", "0") == "1"
     assert max_seq % C == 0 and isls[-1] <= max_seq, f"max_seq {max_seq}: whole {C} chunks, >= ISL {isls[-1]}"
     assert mode == "wall" or len(isls) == 1, "PROFILE_MODE=tracy profiles one ISL (one profiled_chunk zone)"
     total = max_seq // C
@@ -107,6 +119,7 @@ def test_m4_profile_chunk(mesh_device, device_params):
         num_users=1,
         mesh_shape=tuple(mesh_device.shape),
         num_links=_env_int("M4_NUM_LINKS", 1),
+        use_trace=trace,
     )
     rt = TtM4PrefillRuntime(mesh_device, cfg, w, rc, weight_cache_path=os.getenv("M4_WEIGHT_CACHE"))
     kv = allocate_runtime_caches(mesh_device, cfg, rc)
@@ -116,6 +129,12 @@ def test_m4_profile_chunk(mesh_device, device_params):
     compile_s = time.perf_counter() - t0
     profiling.read_profiler(mesh_device)
     logger.info(f"[m4-prof] compile(): {compile_s:.1f}s")
+    capture_s = None
+    if trace:
+        t0 = time.perf_counter()
+        rt.capture_traces(kv)
+        capture_s = time.perf_counter() - t0
+        logger.info(f"[m4-prof] capture_traces(): {capture_s:.1f}s")
     progs0 = mesh_device.num_program_cache_entries()
 
     tokens = torch.randint(0, cfg.vocab, ((kmax + 1) * C,), generator=torch.Generator().manual_seed(9)).tolist()
@@ -135,6 +154,8 @@ def test_m4_profile_chunk(mesh_device, device_params):
         "layers": nl,
         "max_seq": max_seq,
         "compile_s": round(compile_s, 1),
+        "trace": trace,
+        "capture_s": None if capture_s is None else round(capture_s, 1),
         "fill_ms": [],
         "points": [],
     }
@@ -159,13 +180,16 @@ def test_m4_profile_chunk(mesh_device, device_params):
         else:
             ack = [run(j) for _ in range(reps)]
             noack = [run(j, ack=False) for _ in range(reps)]
-            profiling.SYNC_MESH = mesh_device
-            profiling._init()
-            profiling._state["sync"] = True
+            synced = float("nan")
             profiling.reset_sections()
-            synced = run(j)
-            profiling._state["sync"] = False
-            profiling.SYNC_MESH = None
+            if not trace:  # a traced replay has no host-side zones to sync around
+                profiling.SYNC_MESH = mesh_device
+                profiling._init()
+                profiling._state["sync"] = True
+                profiling.reset_sections()
+                synced = run(j)
+                profiling._state["sync"] = False
+                profiling.SYNC_MESH = None
             pt.update(
                 wall_ack_ms=round(statistics.median(ack), 1),
                 wall_noack_ms=round(statistics.median(noack), 1),
