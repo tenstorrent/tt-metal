@@ -264,7 +264,8 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     if (!sh_) {
         return std::nullopt;
     }
-    const auto lay_ = bands::layout(w, a.ks > 1 ? a.ks : a.P, a.cs, a.compact);
+    const auto layp_ = bands::layout_ptr(w, a.ks > 1 ? a.ks : a.P, a.cs, a.compact);
+    const auto& lay_ = *layp_;
     if (!lay_) {
         return std::nullopt;
     }
@@ -853,39 +854,6 @@ double phase_finish(const Phases& ph, double t0, double nbytes) {
 
 }  // namespace detail_api
 
-namespace {
-// _portfair_cached: the channel caps taken to 1/256 B/clk (Python round: ties to even). PSF step 3: the weight
-// responses' rates by the measured merge rule R (noc::rule_r) in place of portfair's damped iteration
-std::vector<double> portfair_q(const noc::Flows& flows, const std::map<noc::Link, double>& caps) {
-    noc::Caps c;
-    for (const auto& [k, v] : caps) {
-        c.special[k] = std::nearbyint(v * 256) / 256;
-    }
-    return noc::rule_r(flows, c);
-}
-// PSF step 3: memoised per thread on what decides it: the NoC, each reader's (bank, physical core) in order, the
-// channel cap (the plan's other fields do not enter: variants and the lower bound share it)
-struct PfKey {
-    std::vector<int32_t> v;
-    double chb;
-    bool operator==(const PfKey&) const = default;
-};
-struct PfHash {
-    size_t operator()(const PfKey& k) const noexcept {
-        uint64_t h = 0x9E3779B97F4A7C15ull;
-        for (int32_t x : k.v) {
-            h = (h ^ uint64_t(uint32_t(x))) * 0x100000001B3ull;
-        }
-        uint64_t b;
-        std::memcpy(&b, &k.chb, sizeof b);
-        h ^= b + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-        h ^= h >> 31;
-        return size_t(h * 0xBF58476D1CE4E5B9ull);
-    }
-};
-
-}  // namespace
-
 double xch_cycles(double nbytes, bool loaded) {
     if (!loaded) {
         return C::XCH_FIX + C::XCH_PER_2K * nbytes / 2048 + C::XCH_SEM;
@@ -1130,9 +1098,10 @@ const CreditPre& credit_pre(const WeightLayout& w, const Geometry& die, const Pl
     return *slot;
 }
 
+const CreditPre& credit_pre_of(const WeightLayout& w, const Geometry& die, const Plan& pl);
 std::array<double, 8> credit_extra(
     const WeightLayout& w, const Geometry& die, const Plan& pl, const std::array<double, 8>& ch_b, double f) {
-    const auto& pre = credit_pre(w, die, pl);
+    const auto& pre = credit_pre_of(w, die, pl);
     std::array<double, 8> out{};
     for (uint32_t b = 0; b < 8; ++b) {
         double e = 0.0;
@@ -1163,6 +1132,43 @@ std::array<double, 8> credit_extra(
 }
 }  // namespace
 
+// P8 (DESIGN.md 2.39): what channel_rates reads that does not depend on the clock, kept on the plan so that its clock
+// iterations, its lower bound and its estimate do not rebuild the memo keys (the readers' banks and cores): the rule R
+// walk's flows with its results by channel cap (shared by the plans with the same readers), credit_pre's entry
+struct RuleMemo {
+    noc::RulePrep prep;  // the rule R walk's structure over the weight responses' routes
+    std::map<double, std::vector<double>> by_cap;  // the cap rounded to 1/256 B/clk -> rates
+};
+struct PlanRates {
+    std::shared_ptr<RuleMemo> rule;
+    const void* credit = nullptr;  // credit_pre's entry (a CreditPre; that memo never drops entries)
+};
+namespace {
+PlanRates& rates_of(const Plan& pl) {
+    if (!pl.rates) {
+        pl.rates = std::make_shared<PlanRates>();
+    }
+    return *pl.rates;
+}
+struct I32Hash {
+    size_t operator()(const std::vector<int32_t>& v) const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (int32_t x : v) {
+            h = (h ^ uint64_t(uint32_t(x))) * 0x100000001B3ull;
+        }
+        h ^= h >> 31;
+        return size_t(h * 0xBF58476D1CE4E5B9ull);
+    }
+};
+const CreditPre& credit_pre_of(const WeightLayout& w, const Geometry& die, const Plan& pl) {
+    PlanRates& pr = rates_of(pl);
+    if (!pr.credit) {
+        pr.credit = &credit_pre(w, die, pl);
+    }
+    return *static_cast<const CreditPre*>(pr.credit);
+}
+}  // namespace
+
 std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     const WeightLayout& w, const Geometry& die, const Plan& pl, double f) {
     double ch = pl.noc_w == 0 ? C::CH_GBPS : C::CH_GBPS_NOC1;
@@ -1180,27 +1186,42 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
         const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
         const double fk_ = f * 1e3;
         const double chb = ch * 1e3 / fk_;
-        PfKey key{{int32_t(pl.noc_w)}, chb};
-        for (const auto& r : pl.readers) {
-            const auto ph = die.ph(r.core);
-            key.v.insert(key.v.end(), {int32_t(r.bank), ph.first, ph.second});
-        }
-        thread_local std::unordered_map<PfKey, std::vector<double>, PfHash> memo;
-        auto it = memo.find(key);
-        if (it == memo.end()) {
-            noc::Flows flows;
-            std::map<noc::Link, double> caps;
+        PlanRates& pr = rates_of(pl);
+        if (!pr.rule) {
+            std::vector<int32_t> key{int32_t(pl.noc_w)};
             for (const auto& r : pl.readers) {
-                noc::Route rt{noc::Link::ch(int(r.bank))};
-                const auto rr = noc::route(pl.noc_w, ep[r.bank], die.ph(r.core));
-                rt.insert(rt.end(), rr.begin(), rr.end());
-                flows.emplace_back(std::move(rt), 1e9);
-                caps[noc::Link::ch(int(r.bank))] = chb;
+                const auto ph = die.ph(r.core);
+                key.insert(key.end(), {int32_t(r.bank), ph.first, ph.second});
             }
-            if (memo.size() >= 4096) {
-                memo.clear();
+            thread_local std::unordered_map<std::vector<int32_t>, std::shared_ptr<RuleMemo>, I32Hash> memo;
+            auto mi = memo.find(key);
+            if (mi == memo.end()) {
+                auto rm = std::make_shared<RuleMemo>();
+                noc::Flows flows;
+                for (const auto& r : pl.readers) {
+                    noc::Route rt{noc::Link::ch(int(r.bank))};
+                    const auto rr = noc::route(pl.noc_w, ep[r.bank], die.ph(r.core));
+                    rt.insert(rt.end(), rr.begin(), rr.end());
+                    flows.emplace_back(std::move(rt), 1e9);
+                }
+                rm->prep = noc::rule_prep(flows);
+                if (memo.size() >= 4096) {
+                    memo.clear();
+                }
+                mi = memo.emplace(std::move(key), std::move(rm)).first;
             }
-            it = memo.emplace(std::move(key), portfair_q(flows, caps)).first;
+            pr.rule = mi->second;
+        }
+        // _portfair_cached: every channel pseudo-link at the cap rounded to 1/256 B/clk (Python round: ties to even),
+        // LINK_B elsewhere; PSF step 3: the weight responses' rates by the measured merge rule R (noc::rule_r)
+        const double q = std::nearbyint(chb * 256) / 256;
+        auto it = pr.rule->by_cap.find(q);
+        if (it == pr.rule->by_cap.end()) {
+            noc::Caps c;
+            for (const auto& r : pl.readers) {
+                c.special[noc::Link::ch(int(r.bank))] = q;
+            }
+            it = pr.rule->by_cap.emplace(q, noc::rule_run(pr.rule->prep, c)).first;
         }
         const auto& rr = it->second;
         for (size_t i = 0; i < pl.readers.size(); ++i) {

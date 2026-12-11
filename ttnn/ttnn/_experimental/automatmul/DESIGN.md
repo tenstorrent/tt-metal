@@ -6893,6 +6893,7 @@ headers (the Mac's load moves them by about 5 %).
 | base (P7 64103ee6b0c) | 5.6 / 79 / 148 (9 of 22) | 7.2 / 13.5 / 157 (28 of 122) | 5.5 / 16.1 / 120 (41 of 166) | 6.7 / 16.5 / 157 (78) | - |
 | a1 door_kresp per layout, portfair_finish dense | 5.8 / 68 / 116 (7) | 7.4 / 13.5 / 109 (27) | 5.4 / 16.0 / 74 (41) | 6.4 / 15.8 / 116 (75) | bit-identical, 310 + 22 runs |
 | a2 1D strip closed form | 5.8 / 63 / 113 (7) | 7.4 / 13.5 / 107 (29) | 5.3 / 15.7 / 75 (41) | 6.6 / 15.7 / 113 (77) | 1 of 310 non-il picks moves (qb2 tra_m32, +0.15 %); il bit-identical |
+| b1 BANDS setup (write phase, rule R prep, plan caches, layout by pointer) | 5.9 / 37 / 74 (7) | 5.9 / 10.3 / 97 (14) | 5.6 / 15.1 / 66 (45) | 5.7 / 14.5 / 97 (66) | bit-identical, 310 + 22 runs |
 
 **Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
@@ -6961,6 +6962,31 @@ loop stays behind debug hook `1D_SIM=1` (offline A/B). The il path (simulate_il,
   measured Galaxy tra_m32 pick is unchanged); 5 prices move by at most 0.77 %. The 22 il runs: bit-identical.
 - **Time**: the block loop was not where the 1D planner spends (about 1.5 % of the slow runs' time; door_kresp and
   the bounds are), so planning time does not move (table row a2, within the Mac's noise).
+
+**Step b1, BANDS: the per-clock setup without its repeated work (exact).** Where a BANDS decode shape spent its time
+(lap timers inside `Sim::run`, glx il_head_m32 prep, 39 runs): the write phase 11.5 of 27 ms, the closed form 4.7,
+channel_rates 2.8, port phases 3.0, the rest a few ms each; glx bias_m32 prep: channel_rates (the rule R walk for every
+new clock, 36 per shape, and credit_extra) about 40 %. Each change below is bit-identical on all 310 non-il and 22 il
+runs:
+- The write phase read only the busiest resource of the DRAM output writes, but rebuilt every member's routes
+  (`write_links`, per estimate) and summed them link by link in std::maps on every clock iteration (and scanned the
+  whole list per member). It is clock-free: `write_load_max` sums the routes once per plan on dense per-link arrays
+  (a route is one run of x hops and one run of y hops; byte counts are whole numbers, so any order gives the same
+  sums) and caches the maximum in the plan (`Plan::wr_mx` replaces `wr_links`).
+- `Sim::closed`'s activation-arrival function A at pass 1 (MC_STARVE, the ring term) was re-evaluated for every
+  candidate window of every member: memoised (it reads only fixed values by then).
+- channel_rates: the rule R walk's structure (`noc::rule_prep`: links in first-seen order, their input ports, each
+  port's flows) built once per reader set and run per channel cap by `noc::rule_run` (dense arrays, the same
+  operations in the same order; `rule_r` = prep + run). Its results are memoised on the cap as the walk uses it
+  (rounded to 1/256 B/clk; the memo was keyed on the unrounded cap). The memo entries and credit_pre's entry are
+  kept on the plan (`Plan::rates`), so the clock iterations no longer rebuild the readers' keys.
+- `bands::layout_ptr`: the layout memo's entry without a copy (shape5, variants and build each copied the whole
+  layout on every call).
+The rates as a function of the channel cap (2.38's suggestion) were not built: under rule R a port's grant is split
+in proportion to its flows' arriving rates, so once a link throttles, a flow's rate is a ratio of affine functions of
+the cap (rational, not piecewise linear; it would be piecewise linear under max-min filling). A walk per distinct cap
+remains, now about 5x cheaper. Times (min of 15 cold plans, one at a time): glx bias_m32 prep 13.6 -> 9.8 ms, glx
+il_head_m32 prep 25.8 -> 13.4 ms, qb2 bias_silu_m32 inplace 10.4 -> 8.6 ms.
 
 ## 3. Rejected or removed: do not retry
 

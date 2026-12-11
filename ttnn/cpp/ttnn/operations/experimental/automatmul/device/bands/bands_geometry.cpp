@@ -88,7 +88,7 @@ struct KeyHash {
 
 // PSF (DESIGN.md 2.36): memoised per thread on everything it reads of the weight (grid, tile bytes, pairs, the
 // strips, the cores' NoC coordinates, the readers) and its arguments: the same layout
-std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact) {
+std::shared_ptr<const std::optional<Layout>> layout_ptr(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact) {
     std::vector<int64_t> key{P, cs, int64_t(compact), w.gx, w.gy, w.tb, int64_t(w.pairs)};
     key.reserve(16 + 6 * w.strips.size() + 6 * w.co.size() + 4 * w.readers.size());
     key.push_back(int64_t(w.strips.size()));
@@ -103,14 +103,19 @@ std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, boo
     for (const auto& r : w.readers) {
         key.insert(key.end(), {r[0], r[1], r[2], r[3]});
     }
-    thread_local std::unordered_map<std::vector<int64_t>, std::optional<Layout>, KeyHash> memo;
+    thread_local std::unordered_map<std::vector<int64_t>, std::shared_ptr<const std::optional<Layout>>, KeyHash> memo;
     if (auto it = memo.find(key); it != memo.end()) {
         return it->second;
     }
     if (memo.size() >= 1024) {
         memo.clear();
     }
-    return memo.emplace(std::move(key), layout_calc(w, P, cs, compact)).first->second;
+    return memo.emplace(std::move(key), std::make_shared<const std::optional<Layout>>(layout_calc(w, P, cs, compact)))
+        .first->second;
+}
+
+std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact) {
+    return *layout_ptr(w, P, cs, compact);
 }
 
 namespace {
@@ -321,7 +326,7 @@ std::optional<Shape5> shape5(
     if (ks > 1 && (P != 1 || w.Kt % ks)) {
         return std::nullopt;
     }
-    if (!layout(w, ks > 1 ? ks : P, cs, false).has_value()) {
+    if (!layout_ptr(w, ks > 1 ? ks : P, cs, false)->has_value()) {
         return std::nullopt;
     }
     const uint32_t budget = cb_budget5(l1b_kb, cb_room);

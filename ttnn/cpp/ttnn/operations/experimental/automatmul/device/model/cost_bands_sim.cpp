@@ -87,39 +87,49 @@ std::vector<std::pair<Core, std::vector<std::pair<uint32_t, double>>>> out_banks
 }
 
 // BSM2 write_links: every noc_a link of the route from the member to its page's bank door, and the door (an eject
-// pseudo-link here) -> bytes; cached in the plan
-const Plan::WrLinks& write_links(const WeightLayout& w, const CostEpi& epi, Plan& pl, const Geometry& die) {
-    if (pl.wr_links) {
-        return *pl.wr_links;
+// pseudo-link here) -> bytes. P8: only the busiest resource's bytes are read (the write phase's bound), and they do not
+// depend on the clock: summed once per plan on dense per-link arrays (a route is one run of x hops and one run of y
+// hops). Byte counts are whole numbers, so the sums are the same in any order; cached in the plan
+double write_load_max(const WeightLayout& w, const CostEpi& epi, Plan& pl, const Geometry& die) {
+    if (pl.wr_mx) {
+        return *pl.wr_mx;
     }
     const int noc = pl.noc_a;
-    Plan::WrLinks wl;
+    constexpr int GX = noc::GX, GY = noc::GY;
+    std::vector<double> hop(size_t(GX * GY * 2), 0.0), door(size_t(GX * GY), 0.0);
+    auto pm = [](int a, int m) { return ((a % m) + m) % m; };
     for (const auto& [m, banks] : out_banks(w, epi, pl)) {
         const XY src = die.ph(m);
-        std::vector<std::pair<noc::Link, double>> cnt;
-        std::map<noc::Link, size_t> at;
-        auto add = [&](const noc::Link& l, double v) {
-            auto it = at.find(l);
-            if (it == at.end()) {
-                at.emplace(l, cnt.size());
-                cnt.emplace_back(l, 0 + v);
-            } else {
-                cnt[it->second].second += v;
-            }
-        };
         for (const auto& [b, nbytes] : banks) {
-            const XY d = noc == 0 ? noc::EP_NOC0[b] : noc::EP_NOC1[b];
-            for (const auto& l : noc::route(noc, src, d)) {
-                if (l.kind == noc::Link::Hop && l.noc == noc) {
-                    add(l, nbytes);
+            const XY dd = noc == 0 ? noc::EP_NOC0[b] : noc::EP_NOC1[b];
+            int x = src.first, y = src.second;
+            if (noc == 0) {
+                for (; x != dd.first; x = pm(x + 1, GX)) {
+                    hop[size_t((x * GY + y) * 2)] += nbytes;
+                }
+                for (; y != dd.second; y = pm(y + 1, GY)) {
+                    hop[size_t((x * GY + y) * 2 + 1)] += nbytes;
+                }
+            } else {
+                for (; y != dd.second; y = pm(y - 1, GY)) {
+                    hop[size_t((x * GY + y) * 2 + 1)] += nbytes;
+                }
+                for (; x != dd.first; x = pm(x - 1, GX)) {
+                    hop[size_t((x * GY + y) * 2)] += nbytes;
                 }
             }
-            add(noc::Link::ej(noc, d), nbytes);  // ("door", noc, d)
+            door[size_t(dd.first * GY + dd.second)] += nbytes;
         }
-        wl.emplace_back(m, cnt);
     }
-    pl.wr_links = wl;
-    return *pl.wr_links;
+    double mx = 0.0;
+    for (const double v : hop) {
+        mx = v > mx ? v : mx;
+    }
+    for (const double v : door) {
+        mx = v > mx ? v : mx;
+    }
+    pl.wr_mx = mx;
+    return mx;
 }
 
 // ISR-5 out_l1_links: an L1-sharded output's writes on NoC0 (l1s_astream.cpp AMM_OUT_NOCW / swap) -> member ->
@@ -1291,7 +1301,17 @@ void Sim::closed() {
     int pass = 0;
     std::function<double(const Core&, uint32_t)> ce_at;
     std::function<double(int, uint32_t)> A;
+    // P8: A at pass 1 memoised (it reads only a_at, the ring deltas and pass 0's compute ends, all fixed by then; the
+    // MC_STARVE and ring terms called it again for every candidate window of every member)
+    std::map<std::pair<int, uint32_t>, double> a1_memo;
     A = [&](int gi, uint32_t ci) -> double {
+        if (pass == 1) {
+            auto it = a1_memo.find({gi, ci});
+            if (it != a1_memo.end()) {
+                return it->second;
+            }
+        }
+        const bool p1 = pass == 1;
         double a = a_at(gi, ci);
         if (pass == 1) {  // MC_STARVE: the multicast waits for its starving groups' chunk ci + ahead
             const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
@@ -1321,6 +1341,9 @@ void Sim::closed() {
                 }
             }
             pass = 1;
+        }
+        if (p1) {
+            a1_memo[{gi, ci}] = a;
         }
         return a;
     };
@@ -1868,31 +1891,7 @@ std::tuple<double, double, Detail> Sim::run() {
     } else {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
         // door) passes one 2 KB page per WR_DOOR_CYC once the path backs up (replaces BW_W_DRAM's aggregate cap)
-        const auto& wl = write_links(w, epi, pl, die);
-        std::vector<std::pair<noc::Link, double>> load;  // insertion order
-        std::map<noc::Link, size_t> at;
-        for (const auto& [m, t] : out_starts) {
-            for (const auto& [cm, links] : wl) {
-                if (cm != m) {
-                    continue;
-                }
-                for (const auto& [l, nbytes] : links) {
-                    auto it = at.find(l);
-                    if (it == at.end()) {
-                        at.emplace(l, load.size());
-                        load.emplace_back(l, 0.0 + nbytes);
-                    } else {
-                        load[it->second].second += nbytes;
-                    }
-                }
-            }
-        }
-        double mx = 0.0;
-        bool first = true;
-        for (const auto& [l, v] : load) {
-            mx = first ? v : (v > mx ? v : mx);
-            first = false;
-        }
+        const double mx = write_load_max(w, epi, pl, die);
         t_w = us(mx * C::WR_DOOR_CYC / 2048.0);
     }
     const double lwr = pl.out_l1 ? C::L_L1_US : C::L_WR_US;
