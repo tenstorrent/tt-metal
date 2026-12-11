@@ -26,8 +26,10 @@ void kernel_main() {
     const uint32_t inj_addr = get_arg_val<uint32_t>(1);
     const uint32_t first = get_arg_val<uint32_t>(2);
     const uint32_t count = get_arg_val<uint32_t>(3);
+    // A core of the second set of matrices (no alpha, see delta_solve's `extra`) writes no transition.
+    const bool alpha_here = get_arg_val<uint32_t>(4) != 0;
 
-    constexpr bool has_alpha = get_compile_time_arg_val(0) != 0;
+    const bool has_alpha = get_compile_time_arg_val(0) != 0 && alpha_here;
     constexpr auto tr_args = TensorAccessorArgs<1>();
     constexpr auto inj_args = TensorAccessorArgs<tr_args.next_compile_time_args_offset()>();
 
@@ -48,7 +50,7 @@ void kernel_main() {
     };
 
     for (uint32_t m = first; m < first + count; ++m) {
-        if constexpr (has_alpha) {
+        if (has_alpha) {
             drain(tr_buf, tr, m * TILES);
         }
         drain(inj_buf, inj, m * TILES);

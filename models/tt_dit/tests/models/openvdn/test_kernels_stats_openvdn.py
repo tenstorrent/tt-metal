@@ -273,3 +273,50 @@ def test_state_gather_kernel(mesh_device, text_state):
         kernels.state_gather(*args, first=first, text_state=text)
     ttnn.synchronize_device(mesh_device)
     logger.info(f"state_gather kernel [{tag}]: {(time.perf_counter() - t0) * 1e3 / reps:.3f} ms per launch")
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_delta_solve_joint_text(mesh_device):
+    """`kernels.delta_solve(..., extra=text)`: the frames' solve (35 frames x 2 heads, with alpha) and the text
+    state's (64 tokens, 2 heads, no alpha) in one launch. The frames' outputs must equal the frames-only launch bit for
+    bit; the text injection must meet the text-T64 bars of test_delta_solve_kernel (INV bars vs the reference's
+    Cholesky factors) and stay within the fp32 bars of the text-only launch."""
+    inv_pcc, inv_rmse = 0.9998, 0.02
+    gen = torch.Generator().manual_seed(9)
+    h = 2
+
+    def stats(frames, tokens):
+        key, value, beta = _inputs(frames, h, tokens, "correlated", gen)
+        return ref.frame_statistics(key, value, beta)
+
+    a_ref, b_ref = stats(35, 1008)
+    ta_ref, tb_ref = stats(1, 64)
+    alpha = 0.8 + 0.2 * torch.rand(35, h, HEAD_DIM, generator=gen)
+    _, tj_ref = ref.vdn_factor_apply(torch.ones(1, h, HEAD_DIM), ta_ref, tb_ref)
+
+    def dev(x):
+        return tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+
+    a, b, ta, tb = dev(a_ref), dev(b_ref), dev(ta_ref), dev(tb_ref)
+    alpha_tt = dev(alpha.reshape(35, h, 1, HEAD_DIM))
+    t1, j1 = kernels.delta_solve(a, b, alpha_tt, max_eig=1.0 + 1008)
+    _, tj1 = kernels.delta_solve(ta, tb, None, max_eig=1.0 + 64)
+    t2, j2, tj2 = kernels.delta_solve(a, b, alpha_tt, max_eig=1.0 + 1008, extra=(ta, tb, 1.0 + 64))
+    assert bool((ttnn.to_torch(t1) == ttnn.to_torch(t2)).all()), "frames' transition differs in the joint launch"
+    assert bool((ttnn.to_torch(j1) == ttnn.to_torch(j2)).all()), "frames' injection differs in the joint launch"
+    tj2_out = ttnn.to_torch(tj2).double()
+    pcc, rmse = _metrics(tj2_out, tj_ref)
+    logger.info(f"delta_solve joint text injection vs reference: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
+    assert pcc >= inv_pcc and rmse <= inv_rmse
+    _check("delta_solve_joint_text_vs_text_only", tj2_out, ttnn.to_torch(tj1).double(), shape="T64 H2")
+
+    for name, fn in (
+        ("frames only + text only", lambda: (kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0), kernels.delta_solve(ta, tb, None, max_eig=65.0))),
+        ("joint", lambda: kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, extra=(ta, tb, 65.0))),
+    ):
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(10):
+            fn()
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"delta_solve {name}: {(time.perf_counter() - t0) * 1e3 / 10:.3f} ms")

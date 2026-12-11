@@ -121,12 +121,18 @@ def delta_solve(
     *,
     max_eig: float,
     iterations: int | None = None,
-) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
+    extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
+) -> tuple[ttnn.Tensor | None, ttnn.Tensor] | tuple[ttnn.Tensor | None, ttnn.Tensor, ttnn.Tensor]:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
     a, b: `[..., 128, 128]` fp32 tiled, interleaved. alpha_rows: `[..., 1, 128]` fp32 tiled (`ops.rows_to_heads`), or
     None (no transition). Eigenvalues of `I + a` must lie in `[1, max_eig]`. `iterations` overrides the
-    Newton-Schulz count (tests)."""
+    Newton-Schulz count (tests).
+
+    `extra = (a2, b2, max_eig2)`: a second set of matrices without alpha (the text state's), solved in the same launch
+    on cores of their own (each with its own start `c`, all with the larger iteration count: the count only depends
+    on the worst start `1 - c`, so the second set converges no later); `b2 inv2` is returned third. One launch instead
+    of two, and the second set rides beside the first instead of running alone on a few cores."""
     device = a.device()
     shape = list(a.shape)
     assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
@@ -137,26 +143,44 @@ def delta_solve(
         assert list(alpha_rows.shape) == shape[:-2] + [1, 128] and alpha_rows.dtype == ttnn.float32
 
     c, default_iterations = solve_start(max_eig)
-    iterations = default_iterations if iterations is None else iterations
     constants = _solve_constants(device, c)
     injection = _empty(device, shape)
     transition = _empty(device, shape) if has_alpha else injection
     alpha = alpha_rows if has_alpha else constants
 
     work = _split_work(device, units)
-    _, cores = _cores(device, len(work))
+    sets = [(a, b, alpha, constants, transition, injection, int(has_alpha), work)]
+    grid = device.compute_with_storage_grid_size()
+    if extra is not None:
+        a2, b2, max_eig2 = extra
+        shape2 = list(a2.shape)
+        assert shape2[-2:] == [128, 128] and list(b2.shape) == shape2 and a2.dtype == b2.dtype == ttnn.float32
+        units2 = math.prod(shape2[:-2])
+        assert len(work) + units2 <= grid.x * grid.y, "delta_solve: no cores left for the extra matrices"
+        c2, iterations2 = solve_start(max_eig2)
+        default_iterations = max(default_iterations, iterations2)
+        constants2 = _solve_constants(device, c2)
+        injection2 = _empty(device, shape2)
+        all_cores, _ = _cores(device, len(work) + units2)
+        work2 = [(all_cores[len(work) + u], u, 1) for u in range(units2)]
+        sets.append((a2, b2, constants2, constants2, injection2, injection2, 0, work2))
+    iterations = default_iterations if iterations is None else iterations
+    _, cores = _cores(device, sum(len(s[-1]) for s in sets))
+
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for core, first, n in work:
-        reader_rt[core.x][core.y] = [
-            a.buffer_address(),
-            b.buffer_address(),
-            alpha.buffer_address(),
-            constants.buffer_address(),
-            first,
-            n,
-        ]
-        writer_rt[core.x][core.y] = [transition.buffer_address(), injection.buffer_address(), first, n]
-        compute_rt[core.x][core.y] = [n]
+    for sa, sb, salpha, sconst, str_, sinj, alpha_here, swork in sets:
+        for core, first, n in swork:
+            reader_rt[core.x][core.y] = [
+                sa.buffer_address(),
+                sb.buffer_address(),
+                salpha.buffer_address(),
+                sconst.buffer_address(),
+                first,
+                n,
+                alpha_here,
+            ]
+            writer_rt[core.x][core.y] = [str_.buffer_address(), sinj.buffer_address(), first, n, alpha_here]
+            compute_rt[core.x][core.y] = [n, alpha_here]
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
@@ -205,7 +229,11 @@ def delta_solve(
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
+    if extra is not None:
+        io += [a2, b2, constants2, injection2]
     ttnn.generic_op(io, program)
+    if extra is not None:
+        return (transition if has_alpha else None), injection, injection2
     return (transition if has_alpha else None), injection
 
 
