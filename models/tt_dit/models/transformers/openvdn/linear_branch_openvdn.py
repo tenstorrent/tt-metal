@@ -39,8 +39,6 @@ from . import linear_ops_openvdn as ops
 Range = tuple[int, int]
 
 
-@dataclasses.dataclass
-
 def _dbg_snap(t):
     import torch
 
@@ -55,6 +53,8 @@ def _dbg_check(name, snaps):
         bad = (now != ref) & ~(now.isnan() & ref.isnan())
         logger.info(f"prep debug after {name}: {key}: {int(bad.sum())} of {ref.numel()} changed")
 
+
+@dataclasses.dataclass
 class RowInputs:
     """The branch's per-row inputs, computed by the caller on its own rows instead of from the whole `xv` (stage 4):
     `beta` `[1, 1, F*S, H]` = `sigmoid(beta_proj(xv))`, `frame_mean` `[1, 1, F, hidden]` fp32 = the per-frame mean of
