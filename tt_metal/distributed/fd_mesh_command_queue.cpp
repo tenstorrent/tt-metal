@@ -651,7 +651,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 dispatch_metadata.stall_before_program,
                 *per_device_resolved->per_device,
                 *per_device_resolved->resolved,
-                fan_out_writes ? &packed_programs_[program_index] : nullptr);
+                fan_out_writes);
         } else if (fan_out_writes) {
             ProgramWrite write{
                 .program_cmd_seq = &program_cmd_seq, .program = update_on_worker ? &program.impl() : nullptr};
@@ -740,12 +740,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                         go_signal_sync_count);
                     return;
                 }
+                static thread_local std::vector<RtaPatch> patches;
+                patches.clear();
                 if (write.resolved != nullptr) {
-                    static thread_local std::vector<RtaPatch> patches;
                     per_device_runtime_args_patches(*write.resolved, write.coord_index, patches);
-                    program_dispatch::write_program_command_sequence(
-                        *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
-                    return;
                 }
                 if (write.program != nullptr) {
                     program_dispatch::update_program_dispatch_commands(
@@ -759,41 +757,35 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 }
                 const vector_aligned<uint32_t>* packed = write.packed;
                 uint32_t packed_size = write.packed_size;
-                // One hugepage write instead of one per fragment.
+                // One hugepage write instead of one per fragment. The worker packs (and patches) its own copy: one
+                // packed by the caller would cost the caller a cache miss per line on its next enqueue.
                 static thread_local vector_aligned<uint32_t> worker_packed;
-                if (packed == nullptr && write.program != nullptr) {
+                static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
+                if (packed == nullptr && (write.program != nullptr || write.resolved != nullptr)) {
                     const auto size =
                         write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
                     if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
                         program_dispatch::pack_program_command_sequence(
-                            *write.program_cmd_seq, stall_first, stall_before_program, true, worker_packed);
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, worker_packed, chunks);
+                        for (const auto& patch : patches) {
+                            const uint32_t bytes = patch.num_words * sizeof(uint32_t);
+                            std::memcpy(
+                                reinterpret_cast<uint8_t*>(worker_packed.data()) +
+                                    program_dispatch::packed_offset_of(chunks, patch.location, bytes),
+                                patch.src,
+                                bytes);
+                        }
                         packed = &worker_packed;
                         packed_size = size;
                     }
                 }
                 if (packed != nullptr) {
                     cq.issue_queue_reserve(packed_size);
-                    const uint32_t write_ptr = cq.issue_queue_write_ptr();
-                    if (write.region_bytes == 0) {
-                        cq.cq_write(packed->data(), packed_size, write_ptr);
-                    } else {
-                        // Packed prefix, this device's region, packed suffix.
-                        const uint32_t region_end = write.region_offset + write.region_bytes;
-                        if (write.region_offset) {
-                            cq.cq_write(packed->data(), write.region_offset, write_ptr);
-                        }
-                        cq.cq_write(write.region, write.region_bytes, write_ptr + write.region_offset);
-                        if (region_end < packed_size) {
-                            cq.cq_write(
-                                packed->data() + region_end / sizeof(uint32_t),
-                                packed_size - region_end,
-                                write_ptr + region_end);
-                        }
-                    }
+                    cq.cq_write(packed->data(), packed_size, cq.issue_queue_write_ptr());
                     cq.publish(packed_size);
                 } else {
                     program_dispatch::write_program_command_sequence(
-                        *write.program_cmd_seq, cq, stall_first, stall_before_program);
+                        *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
                 }
             });
     }
@@ -1695,7 +1687,7 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     bool stall_before_program,
     const PerDeviceRuntimeArgs& per_device_runtime_args,
     const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
-    vector_aligned<uint32_t>* fan_out_packed) {
+    bool fan_out) {
     static thread_local std::vector<std::pair<uint32_t, Device*>> local_devices;  // (coordinate index, device)
     local_devices.clear();
     // The mesh device caches the range's local devices in range order: when all are local, the index is the position.
@@ -1724,12 +1716,22 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
                 HostTransferCategory::ProgramConfigFastDispatch, local_devices.size() * size);
         }
     }
+    if (fan_out) {
+        for (const auto& [coord_index, device] : local_devices) {
+            program_writes_.push_back(ProgramWrite{
+                .device = device,
+                .program_cmd_seq = &program_cmd_seq,
+                .resolved = &resolved,
+                .coord_index = coord_index});
+            program_write_device_ids_.push_back(device->id());
+        }
+        return;
+    }
     static thread_local std::vector<RtaPatch> patches;
     if (local_devices.size() > 1 && size <= program_cmd_seq.ctx->dispatch_mem_map().max_prefetch_command_size()) {
         // Pack once; each device's command is the packed prefix, that device's copy of the region holding the
         // fields, and the packed suffix (see PerDeviceRuntimeArgs::DeviceImages).
-        static thread_local vector_aligned<uint32_t> serial_packed;
-        vector_aligned<uint32_t>& packed = fan_out_packed != nullptr ? *fan_out_packed : serial_packed;
+        static thread_local vector_aligned<uint32_t> packed;
         static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
         program_dispatch::pack_program_command_sequence(
             program_cmd_seq, stall_first, stall_before_program, true, packed, chunks);
@@ -1746,18 +1748,6 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
         const uint32_t region_bytes = images.words * sizeof(uint32_t);
         const uint32_t suffix_bytes = size - prefix_bytes - region_bytes;
         for (size_t d = 0; d < local_devices.size(); ++d) {
-            if (fan_out_packed != nullptr) {
-                program_writes_.push_back(ProgramWrite{
-                    .device = local_devices[d].second,
-                    .program_cmd_seq = &program_cmd_seq,
-                    .packed = &packed,
-                    .packed_size = size,
-                    .region = images.images.data() + d * images.words,
-                    .region_offset = prefix_bytes,
-                    .region_bytes = region_bytes});
-                program_write_device_ids_.push_back(local_devices[d].second->id());
-                continue;
-            }
             HostCq& cq = host_cq(*local_devices[d].second, id_);
             cq.issue_queue_reserve(size);
             const uint32_t write_ptr = cq.issue_queue_write_ptr();
@@ -1776,15 +1766,6 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
         return;
     }
     for (const auto& [coord_index, device] : local_devices) {
-        if (fan_out_packed != nullptr) {
-            program_writes_.push_back(ProgramWrite{
-                .device = device,
-                .program_cmd_seq = &program_cmd_seq,
-                .resolved = &resolved,
-                .coord_index = coord_index});
-            program_write_device_ids_.push_back(device->id());
-            continue;
-        }
         per_device_runtime_args_patches(resolved, coord_index, patches);
         program_dispatch::write_program_command_sequence(
             program_cmd_seq, host_cq(*device, id_), stall_first, stall_before_program, true, patches, nullptr);

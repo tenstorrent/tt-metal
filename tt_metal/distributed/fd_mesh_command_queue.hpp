@@ -73,7 +73,8 @@ private:
         bool stall_first,
         bool stall_before_program);
     // As above for a program with per-device runtime args: each local device of `device_range` gets the sequence
-    // with its own values patched in. With `fan_out_packed`, packs into it and queues the writes in program_writes_.
+    // with its own values patched in. With `fan_out`, queues one write per device in program_writes_ instead: each
+    // worker builds its device's command, so this thread writes nothing the workers read.
     void write_program_commands_to_devices(
         const MeshCoordinateRange& device_range,
         ProgramCommandSequence& program_cmd_seq,
@@ -81,7 +82,7 @@ private:
         bool stall_before_program,
         const PerDeviceRuntimeArgs& per_device_runtime_args,
         const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
-        vector_aligned<uint32_t>* fan_out_packed = nullptr);
+        bool fan_out = false);
     void add_program_config_bytes(uint64_t bytes);
     // A workload's device writes, collected to fan out across dispatch_thread_pool_.
     struct ProgramWrite {
@@ -90,11 +91,7 @@ private:
         tt::tt_metal::detail::ProgramImpl* program = nullptr;  // set: the worker updates program_cmd_seq first
         const vector_aligned<uint32_t>* packed = nullptr;      // nullptr: write the fragments
         uint32_t packed_size = 0;
-        // Per-device runtime args. Packed: this device's words for bytes [region_offset, region_offset + region_bytes).
-        const uint32_t* region = nullptr;
-        uint32_t region_offset = 0;
-        uint32_t region_bytes = 0;
-        // Fragments: the fields patched in at coord_index.
+        // Per-device runtime args: the fields, patched in with their values at coord_index.
         const std::vector<ResolvedPerDeviceRuntimeArgsField>* resolved = nullptr;
         uint32_t coord_index = 0;
     };
