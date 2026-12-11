@@ -66,11 +66,14 @@ void kernel_main() {
         out.pop_front(1);
     };
     const auto exchange = [&](uint32_t e) {
-        lo.wait_front(1);  // pushed after hi, which the compute reads until lo is made
-        hi.wait_front(1);
         const uint32_t half = inbox + (e % 2) * 2 * NT * bf16_bytes;
+        // hi goes out while the compute still makes lo from it (both only read it); it is popped after lo.
+        hi.wait_front(1);
         for (uint32_t p = 0; p < PEERS; ++p) {
             noc_async_write(hi.get_read_ptr(), get_noc_addr(xy[p][0], xy[p][1], half + c * bf16_bytes), bf16_bytes);
+        }
+        lo.wait_front(1);
+        for (uint32_t p = 0; p < PEERS; ++p) {
             noc_async_write(
                 lo.get_read_ptr(), get_noc_addr(xy[p][0], xy[p][1], half + (NT + c) * bf16_bytes), bf16_bytes);
         }
