@@ -262,7 +262,6 @@ def ttrun_mpi_cmd(mpi_extra: str = "", ttrun_extra: tuple = ()) -> list:
 
 
 TT_RUN_RANK = ROOT / "build/tools/scaleout/tt-run-rank"
-ULFM_DETECTOR = "--mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 --mca mpi_ft_detector_timeout 1"
 
 
 def wrapped_mpirun_cmd(env: dict, *, options=(), mpi_extra="", rank_program=None) -> list:
