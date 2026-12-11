@@ -134,10 +134,6 @@ quasar:
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float16_b]
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float16]
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_rand_dest32__op1_math2_Rand__op1_math3_Neg__op1_math4_Add1__op1_math5_Add1__op1_math6_Abs__op1_math7_Neg__op1_math8_Add1__op1_math9_GreaterThanEqualZero__operand1_format_Float32]
-  # ttsim: tensix_movd2b does not convert a Dest read as Float16_b (it follows SrcA) into a Tf32 SrcB (read_fmt=5, write_fmt=4). The 32-bit Dest
-  # reuse ids with Float16_b at HiFi3 and HiFi4 (Dest to SrcB) program SrcB as Tf32, the format the phase schedule counts its mantissa bits in.
-  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_binary_reuse_dest_quasar.py::test_eltwise_binary_reuse_dest_wide_dest_quasar[formats:Float16_b->Float16_b-mathop:Elwmul-math_fidelity:HiFi3-reuse_dest_type:DEST_TO_SRCB-"
-  - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_binary_reuse_dest_quasar.py::test_eltwise_binary_reuse_dest_wide_dest_quasar[formats:Float16_b->Float16_b-mathop:Elwmul-math_fidelity:HiFi4-reuse_dest_type:DEST_TO_SRCB-"
   # ttsim: tensix_cfg_wr32 reg=82 (PRNG_SEED_OVERRIDE_CTRL, dropout's seeding) is unimplemented.
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_quasar[mathop_formats_dest_acc_sync_input_dims:(<MathOperation.Dropout:"

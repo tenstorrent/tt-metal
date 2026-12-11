@@ -192,14 +192,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
                 if constexpr (is_fp32_dest_acc_en)
                 {
-                    // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the schedule above counts its mantissa bits as
-                    // Tf32. Program the ALU the same way for that operand (the datacopy above ran with the data format), so the fidelity phases the schedule
-                    // issues are phases of the format the ALU is told, not of the narrower one the data came in.
-                    const DataFormat data_format = static_cast<DataFormat>(formats.math);
-                    const DataFormat dest_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(data_format);
-                    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(
-                        REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_format : data_format,
-                        REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_format : data_format);
+                    // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the phase schedule counts the mantissa bits of both
+                    // operands in the Dest source format. The datacopy above ran with the data format; declare the Dest source format for both operands before
+                    // the binary init, as the reduce API does, so the ALU is told the format the schedule uses. Float16 and Float32 are their own Dest source format.
+                    const DataFormat alu_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math));
+                    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(alu_format, alu_format);
                 }
                 _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
