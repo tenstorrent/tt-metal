@@ -6,10 +6,11 @@
 
 The ranks of a save or load form a group: by default every rank of the current context (the MPI world ``tt-run``
 launches, or this process's sub-context when tt-run splits the job), or the ranks the caller lists in ``ranks=``. A
-group of several ranks talks over an MPI communicator of its own, made from the current context with
-``create_sub_context`` on the group's first save or load (only the listed ranks take part) and kept for the life of the
-process, so no message of the coordinator can be matched with any other traffic. A rank's position in its group is its
-``rank`` here. The rules callers follow are in the package docstring.
+group of several ranks talks over an MPI communicator of its own, made from the current context on the group's first
+save or load and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
+of the listed ranks made with ``create_sub_context``, in which only they take part. No message of the coordinator can
+then be matched with any other traffic, except while a sub-context is made (see ``_transport``). A rank's position in
+its group is its ``rank`` here. The rules callers follow are in the package docstring.
 
 Save and load each run as a fixed sequence of phases. A phase is one named step of local work that every rank reaches at
 the same point (collecting its live tensors, writing its shards or, on rank 0 alone, merging the ranks' plan parts),
@@ -155,8 +156,9 @@ class Transport(Protocol):
 
 
 class MpiTransport:
-    """A group's own communicator: ``context``, a ``ttml.core.distributed.DistributedContext`` made with
-    ``create_sub_context``, which numbers the ranks by their position in the group."""
+    """A group's own communicator: ``context``, a ``ttml.core.distributed.DistributedContext`` made with ``duplicate``
+    (every rank of the current context) or ``create_sub_context`` (some ranks), which numbers the ranks by their
+    position in the group."""
 
     def __init__(self, context, world_rank: int) -> None:
         self.broken: str | None = None
