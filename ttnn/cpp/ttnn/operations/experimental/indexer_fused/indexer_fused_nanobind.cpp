@@ -160,8 +160,10 @@ void bind_indexer_fused_operation(nb::module_& mod) {
                 row 0 (the full worker grid will do) in L1_SMALL or L1, call ttnn.synchronize_device(mesh_device)
                 before the first call (every chip must have zeroed it before a neighbour increments it), and pass it
                 to every call on that mesh. Each call returns it to zero. Dedicated to indexer_fused: no other op may
-                use it. Anything else (another mesh's, DRAM, cores missing row 0) raises ValueError. Everything else
-                the op synchronizes on is its own program's, set up at the start of every call.
+                use it. One semaphore serves one (sp_axis, num_links) setting: the ports it pairs depend on both, so
+                calls that change either need their own semaphore (or ttnn.synchronize_device between them). Anything
+                else (another mesh's, DRAM, cores missing row 0) raises ValueError. Everything else the op
+                synchronizes on is its own program's, set up at the start of every call.
             layer_idx (int): layer written in the cache, 0 <= layer_idx < num_layers.
             num_layers (int): layers interleaved in the cache.
             sp_axis (int): mesh axis of sequence parallelism (0 or 1).
