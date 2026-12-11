@@ -27,11 +27,16 @@ void kernel_main() {
     constexpr uint32_t onetile = 1;
 
     Noc noc;
-
-#if !DST_SHARDED
-    // dfb::out exists in this kernel only when the output is not natively sharded: a sharded output is packed
-    // straight into its shard, and the host does not bind out to the writer.
     DataflowBuffer dfb_dst(dfb::out);
+
+#if DST_SHARDED
+    // The compute kernel packs a natively sharded output straight into its shard. Quasar's kernel exit waits for
+    // every DFB to drain, so pop what it pushed there; elsewhere the extra handshake only costs time.
+#ifdef ARCH_QUASAR
+    dfb_dst.wait_front(dst_num_tiles);
+    dfb_dst.pop_front(dst_num_tiles);
+#endif
+#else
     const uint32_t dst_tile_bytes = dfb_dst.get_entry_size();
     const auto dst = TensorAccessor(tensor::dst);
 
