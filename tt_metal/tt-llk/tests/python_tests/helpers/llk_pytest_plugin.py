@@ -937,7 +937,7 @@ def _select_node_list(config, items):
 def _select_merge_gate_subset(config, items):
     if not config.getoption("--merge-gate-subset"):
         return
-    from helpers.perf_merge_gate_skip import KEEP, SKIP, test_id_params
+    from helpers.perf_merge_gate_skip import KEEP, SKIP, id_params
 
     skip_rules = SKIP.get(TestConfig.CHIP_ARCH.value, {})
     keep_rules = KEEP.get(TestConfig.CHIP_ARCH.value, {})
@@ -948,7 +948,7 @@ def _select_merge_gate_subset(config, items):
         key = f"{item.path.name}::{function}"
         skip, keep = skip_rules.get(key, {}), keep_rules.get(key, {})
         if skip or keep:
-            params = test_id_params(function, test_id[:-1])
+            params = id_params(function, test_id[:-1])
             if any(params.get(axis) in values for axis, values in skip.items()) or any(
                 params.get(axis) not in values for axis, values in keep.items()
             ):

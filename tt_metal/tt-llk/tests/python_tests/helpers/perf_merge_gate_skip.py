@@ -2,11 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Parameter values the LLK perf merge gate skips (SKIP) or keeps (KEEP, functions in GROUPS) with
-# --merge-gate-subset, per architecture and test function. ttsim coverage shows the tests that remain
-# execute every branch edge, Tensix instruction form and config field of the full suite, plus the
-# smallest and largest problem size of each code path. tests/ttsim_coverage/skip_rule.py writes SKIP
-# and KEEP. Values that SKIP does not list (new ones too) run; values that KEEP does not list do not.
+# Parameter values the LLK perf merge gate skips (SKIP) or keeps (KEEP) with --merge-gate-subset, per
+# architecture and test function: values SKIP does not list run, values KEEP does not list do not.
 
 import re
 
@@ -30,7 +27,7 @@ GROUPS = {
 }
 
 
-def test_id_params(function, test_id):
+def id_params(function, test_id):
     """Axis -> value from a test id "key:value-key:value"; an id without keys is axis "id"."""
     if not re.match(r"[A-Za-z_][A-Za-z0-9_.]*:", test_id):
         return {"id": test_id} if test_id else {}
