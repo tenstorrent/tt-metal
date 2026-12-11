@@ -363,7 +363,7 @@ if(ENABLE_DISTRIBUTED)
     add_executable(
         tt-run-rank
         src/tt_run_rank.cpp
-        src/tt_run_rank_checks.cpp
+        tt_run/rank_host_checks.cpp
     )
     add_executable(tt-run-guard src/tt_run_guard.cpp)
     # Build both launcher tools when building the rank wrapper explicitly.

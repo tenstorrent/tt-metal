@@ -8,6 +8,7 @@ The guard uses program startup checkpoints to enforce the launch deadline and fo
 | Checkpoint states and application milestone IDs | [Checkpoint types](mpi_rank_control.hpp) |
 | Report codes, fields, and atomic pipe writes | [Rank reports](mpi_rank_report.hpp) |
 | JSON encoding and decoding | [Report codec](rank_report_json.cpp) |
+| Transport checks before workload startup | [Rank host checks](rank_host_checks.hpp) |
 | Child signals and peer-exit delivery | [Rank wrapper](../src/tt_run_rank.cpp) |
 | Startup deadline and launcher exit handling | [Launcher guard](../src/tt_run_guard.cpp) |
 | Stop grace and PMIx connection helpers | [Launcher helpers](../src/tt_run_common.cpp) |

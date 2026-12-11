@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 
-#include "tt_run_rank_checks.hpp"
+#include "rank_host_checks.hpp"
 
-#include "tt_run_common.hpp"
+#include "src/tt_run_common.hpp"
 
 #include <algorithm>
 #include <chrono>

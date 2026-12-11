@@ -24,7 +24,7 @@
 // Without PMIx the wrapper still passes signals on, stops a rank whose daemon died and prints the stop line, but leaves
 // ending the job to the launcher.
 #include "tt_run_common.hpp"
-#include "tt_run_rank_checks.hpp"
+#include "tt_run/rank_host_checks.hpp"
 #include "tt_run/mpi_rank_report.hpp"
 #ifdef TT_RUN_RANK_HAS_PMIX
 #include <pmix.h>

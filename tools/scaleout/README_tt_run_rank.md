@@ -98,7 +98,7 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 - **A rank never outlives its daemon**: if the daemon that started it dies, the rank gets SIGTERM, then SIGKILL the
   stop grace later.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
-- **Every rank checks its host, and every rank's result, before any program starts**: the wrapper runs the [host checks](src/tt_run_rank_checks.cpp)
+- **Every rank checks its host, and every rank's result, before any program starts**: the wrapper runs the [host checks](tt_run/rank_host_checks.cpp)
   that apply to the job (today RoCE: with the UCX PML and an RDMA transport in `UCX_TLS`, as tt-run
   `--transport roce` sets them, an ACTIVE RDMA port with its own verbs device in `/dev/infiniband`, UCX, and the UCX PML
   in the Open MPI the rank loads, which may differ from the launcher's). It sends
