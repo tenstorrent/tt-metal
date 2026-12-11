@@ -1635,28 +1635,23 @@
   budget_type: e2e
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
+  # CI-ONLY (LLK 2.0 regen trace branch, not for merge): the QB2 leg runs only the 480p T2V perf test on 1.0 with
+  # the LLK 2.0 trace hook on (switch off), then prints the packed trace into the log and saves it under
+  # generated/test_reports/ (uploaded as the test_reports_<uuid> artifact). VBench and the pipeline test are dropped.
   cmd: |
     unset HF_HUB_OFFLINE
-    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
-    # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
-    # for 4 seeds at 480p), then the device scores them once the test has released it. The device
-    # scorer is validated on Blackhole only, so other SKUs keep running the perf test without the gate.
-    VBENCH_BUNDLE=/tmp/wan_vbench_t2v
-    if python3 -c 'import sys, ttnn; sys.exit("blackhole" not in ttnn.get_arch_name())'; then
-      RUN_VBENCH=1 VBENCH_EXPORT_DIR="${VBENCH_BUNDLE}" pytest --timeout 5400 \
-        models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || exit $?
-      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_BUNDLE}" \
-        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}' || exit $?
-    else
-      pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-        -k "resolution_480p and t2v" || exit $?
-    fi
-    # The pipeline test's one-clip VBench gate is off: on Blackhole the perf test above gates on four
-    # seeds, and the device scorer is not ported to Wormhole.
-    RUN_VBENCH=0 pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
-      -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))" || exit $?
-    pytest --timeout 1700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-      -k "wh_4x8_sp1tp0 and resolution_720p and t2v" || exit $?
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
+    export TT_LLK2_TRACE_DIR=$PWD/generated/llk2_trace
+    export TT_LLK2_TRACE_PARTS='text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**'
+    mkdir -p "$TT_LLK2_TRACE_DIR" generated/test_reports/llk2_trace
+    # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+    echo "REGEN_LEG" "llk1-stock"
+    rc=0
+    PYTHONPATH=$PWD/tools/llk2_regen:$PYTHONPATH pytest -p llk2_trace_parts --timeout 5400 \
+      models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || rc=$?
+    tar -czf generated/test_reports/llk2_trace/llk2_trace_e2e.tar.gz -C "$TT_LLK2_TRACE_DIR" . || exit $?
+    python3 tools/llk2_regen/trace_pack.py pack "$TT_LLK2_TRACE_DIR" || exit $?
+    exit $rc
   model: wan-2.2-t2v
   model_family: Wan
   skus:
@@ -1664,11 +1659,7 @@
       timeout: 115
       tier: 1
       release_ready: true
-    wh_galaxy_perf:
-      timeout: 85
-      tier: 1
-      release_ready: false
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1709,7 +1700,7 @@
       timeout: 40
       tier: 1
       release_ready: false
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1750,7 +1741,7 @@
       timeout: 75
       tier: 1
       release_ready: false
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1866,7 +1857,7 @@
       timeout: 65
       tier: 1
       release_ready: true
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
