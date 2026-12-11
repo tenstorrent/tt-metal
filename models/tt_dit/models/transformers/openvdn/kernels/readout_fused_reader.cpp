@@ -30,6 +30,8 @@
 namespace {
 constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_s = 1;
+constexpr uint32_t cb_hi = 3;
+constexpr uint32_t cb_lo = 4;
 constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_wrows = 6;
 constexpr uint32_t cb_g = 7;
@@ -58,18 +60,22 @@ void kernel_main() {
     // once, gate_up's weight `[128, h 128]` and bias `[1, h 128]` for this device's heads (bf16).
     const uint32_t wg_addr = get_arg_val<uint32_t>(11);
     const uint32_t bg_addr = get_arg_val<uint32_t>(12);
+    // PRE_SPLIT: the state comes as bf16 hi (s_addr) and lo (lo_addr) parts, read straight into cb_hi / cb_lo.
+    const uint32_t lo_addr = get_arg_val<uint32_t>(13);
 
     constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
     constexpr bool GATE = get_compile_time_arg_val(1) != 0;
     // HEAD_MAJOR: unit u = (head F + f) RT + rt instead of (f h + head) RT + rt.
     constexpr bool HEAD_MAJOR = get_compile_time_arg_val(2) != 0;
     constexpr bool GATE_ROWS = get_compile_time_arg_val(3) != 0;
-    constexpr auto q_args = TensorAccessorArgs<4>();
+    constexpr bool PRE_SPLIT = get_compile_time_arg_val(4) != 0;
+    constexpr auto q_args = TensorAccessorArgs<5>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto wg_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto bg_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
+    constexpr auto lo_args = TensorAccessorArgs<bg_args.next_compile_time_args_offset()>();
 
     Noc noc;
     DataflowBuffer q_buf(cb_q);
@@ -109,7 +115,7 @@ void kernel_main() {
     DeviceZoneScopedN("RD-W");
     wrows_buf.reserve_back(HEAD_TILES);
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-        noc.async_read(w, wrows_buf, s_bytes, {.page_id = c}, {.offset_bytes = c * s_bytes});
+        noc.async_read(w, wrows_buf, w_buf.get_entry_size(), {.page_id = c}, {.offset_bytes = c * w_buf.get_entry_size()});
     }
     noc.async_read_barrier();
     {
@@ -117,7 +123,7 @@ void kernel_main() {
         auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wrows_buf.get_write_ptr());
         w_buf.reserve_back(1);
         auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_buf.get_write_ptr());
-        const uint32_t tile_words = s_bytes / 4;
+        const uint32_t tile_words = w_buf.get_entry_size() / 4;
         for (uint32_t i = 0; i < tile_words; ++i) {
             dst[i] = 0;
         }
@@ -147,13 +153,29 @@ void kernel_main() {
                 DeviceZoneScopedN("RD-S");
                 const uint32_t g = u / rt_count;
                 const uint32_t group = HEAD_MAJOR ? (g % frames) * heads + g / frames : g;
-                s_buf.reserve_back(STATE_TILES);
-                for (uint32_t t = 0; t < STATE_TILES; ++t) {
-                    noc.async_read(
-                        s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+                if constexpr (PRE_SPLIT) {
+                    DataflowBuffer hi_buf(cb_hi);
+                    DataflowBuffer lo_buf(cb_lo);
+                    const auto lo = TensorAccessor(lo_args, lo_addr);
+                    const uint32_t b = hi_buf.get_entry_size();
+                    hi_buf.reserve_back(STATE_TILES);
+                    lo_buf.reserve_back(STATE_TILES);
+                    for (uint32_t t = 0; t < STATE_TILES; ++t) {
+                        noc.async_read(s, hi_buf, b, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * b});
+                        noc.async_read(lo, lo_buf, b, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * b});
+                    }
+                    noc.async_read_barrier();
+                    hi_buf.push_back(STATE_TILES);
+                    lo_buf.push_back(STATE_TILES);
+                } else {
+                    s_buf.reserve_back(STATE_TILES);
+                    for (uint32_t t = 0; t < STATE_TILES; ++t) {
+                        noc.async_read(
+                            s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+                    }
+                    noc.async_read_barrier();
+                    s_buf.push_back(STATE_TILES);
                 }
-                noc.async_read_barrier();
-                s_buf.push_back(STATE_TILES);
             }
         }
         {

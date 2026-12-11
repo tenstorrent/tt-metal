@@ -301,6 +301,29 @@ def test_readout_fused_kernel(mesh_device):
         logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
         failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
 
+    # The state as bf16 hi / lo (state_gather split=True): hi = bf16(x), lo = bf16(x - hi), here by ttnn.typecast
+    # (round to nearest even; the kernels' split rounds ties away from zero, so only exact ties may differ).
+    hi_tt = ttnn.typecast(state_tt, ttnn.bfloat16)
+    lo_tt = ttnn.typecast(ttnn.subtract(state_tt, ttnn.typecast(hi_tt, ttnn.float32)), ttnn.bfloat16)
+    split_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused_split():
+        return kernels.readout_fused(
+            q_tt, (hi_tt, lo_tt), w_tt, split_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+        )
+
+    fused_split()
+    ttnn.synchronize_device(mesh_device)
+    got_split = ttnn.to_torch(split_tt).reshape(total, -1)
+    bad_split = int((got_split != got).sum())
+    split_ms = _traced_ms(mesh_device, fused_split)
+    logger.info(
+        f"readout with the state pre-split: {split_ms * 1e3:.1f} us traced per launch (in-kernel split "
+        f"{in_ms * 1e3:.1f} us); {bad_split} of {got.numel()} differ from the in-kernel split"
+    )
+    if bad_split > got.numel() * 1e-4:
+        failures.append(f"pre-split state: {bad_split} elements differ from the in-kernel split")
+
     # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
     # ungated kernel's fp32 readout times the gate, rounded once.
     fs, slots, row0s, totals = 24, 96, 128, 2560

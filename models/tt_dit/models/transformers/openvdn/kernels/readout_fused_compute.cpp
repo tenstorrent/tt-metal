@@ -265,6 +265,8 @@ void kernel_main() {
     // phase A; 3: folded into phase B, the gate copied (SrcA) straight to DST; 4: as 3, the gate computed here
     // from the gate_down rows (see gate_chain).
     constexpr uint32_t GATE = get_compile_time_arg_val(2);
+    // PRE_SPLIT: the reader brings the state as bf16 hi / lo (state_gather's split): no split here.
+    constexpr bool PRE_SPLIT = get_compile_time_arg_val(3) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -272,7 +274,9 @@ void kernel_main() {
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
             DeviceZoneScopedN("C-SPLIT");
-            split_state<(SKIP & 8) != 0>();
+            if constexpr (!PRE_SPLIT) {
+                split_state<(SKIP & 8) != 0>();
+            }
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
