@@ -212,12 +212,16 @@ void kernel_main() {
         }
         {
         DeviceZoneScopedN("C-A");
-        tile_regs_acquire();
+        {
+            DeviceZoneScopedN("M-ACQ-A");
+            tile_regs_acquire();
+        }
         copy_init_for(cb_q);
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
         if constexpr (!(SKIP & 1)) {
+            DeviceZoneScopedN("M-SILU");
             silu_tile_init();
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 silu_tile(c);
@@ -225,9 +229,13 @@ void kernel_main() {
         }
         sqrt_consts();
         if constexpr (!(SKIP & 2)) {
+            DeviceZoneScopedN("M-L2");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<false>, 0, VectorMode::RC_custom)));
         }
-        tile_regs_commit();
+        {
+            DeviceZoneScopedN("M-COMMIT-A");
+            tile_regs_commit();
+        }
         cb_pop_front(cb_q, HEAD_TILES);
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, cb_qn);
@@ -237,9 +245,14 @@ void kernel_main() {
         // Phase B: q^ state^T, RMSNorm, w.
         DeviceZoneScopedN("C-B");
         cb_wait_front(cb_qn, HEAD_TILES);
-        tile_regs_acquire();
+        {
+            DeviceZoneScopedN("M-ACQ-B");
+            tile_regs_acquire();
+        }
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
+        {
+        DeviceZoneScopedN("M-MM");
         for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
                 matmul_tiles(cb_qn, cb_hi, k, c * HEAD_TILES + k, c);
@@ -259,15 +272,20 @@ void kernel_main() {
                 }
             }
         }
+        }
         // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
         // tile 0 with only its last k term (job 271632/271676).
         copy_init_for(cb_w);
         copy_to(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (!(SKIP & 2)) {
+            DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }
-        tile_regs_commit();
+        {
+            DeviceZoneScopedN("M-COMMIT-B");
+            tile_regs_commit();
+        }
         cb_pop_front(cb_qn, HEAD_TILES);
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, cb_out);
