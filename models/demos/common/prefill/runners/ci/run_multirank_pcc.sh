@@ -304,27 +304,6 @@ case "${MODEL}" in
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
     fi
-    # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack
-    # segment and the H2D descriptor afresh under fixed names, after removing a prior run's; a host can keep another
-    # user's leftover that this job may not remove (a root-owned ring_0 failed runs 48367813203 and 48372683094). The
-    # service id names the ack segment and the H2D descriptor, which the runner and producer both derive from it; the
-    # ring base names the runner's ring. A caller's value wins; manual runs keep the defaults (ds_prefill).
-    if [ -n "${GITHUB_RUN_ID:-}" ]; then
-      : "${PREFILL_H2D_SERVICE_ID:=glm54_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
-      : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
-    fi
-    # tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
-    if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
-      [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-      PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-    fi
-    if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
-      [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
-    fi
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -453,6 +432,28 @@ case "${MODEL}" in
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+
+# Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
+# and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
+# and a killed job can leave a root-owned ring this job may not remove. The service id names the ack segment and the
+# H2D descriptor, which the runner and producer both derive from it; the ring base names the runner's ring. A caller's
+# value wins; manual runs keep the defaults (ds_prefill).
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  : "${PREFILL_H2D_SERVICE_ID:=${RUN_NAME}_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
+  : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
+fi
+# tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
+if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
+  [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+  PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+fi
+if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
+  [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
+fi
 
 # A PP model carries its descriptor in its rank binding, so only the discovery path needs one.
 if [ "${PP_RANKS}" -eq 0 ]; then
