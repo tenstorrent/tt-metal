@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner): greedy DFlash for 32 / 128 users on the batched decode
-model, every user's block of rows in one pass (32 users: 8-row blocks, a 256-row pass; 128 users: 4-row blocks, a
-512-row pass). Each user's prompt is the demo's chat-template book prompt (256 tokens, its book cut at offset 997 p, 32
+"""Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner): greedy DFlash for 32 / 64 / 128 / 256 users on the
+batched decode model, every user's block of rows in one pass (32 users: 8-row blocks, a 256-row pass; 64: 4-row blocks,
+256 rows; 128: 4-row blocks, a 512-row pass; 256: 2-row blocks, 512 rows). Each user's prompt is the demo's chat-template book prompt (256 tokens, its book cut at offset 997 p, 32
 distinct prompts; user u reads prompt u % 32's K / V blocks). Checks the DFlash tokens against the target's own greedy
 decode, teacher-forced (the batch-32 decode fed DFlash's tokens, its argmax at every position compared with DFlash's
 next token; the first and last 32-user groups), and the mean accepted tokens per round; logs the tokens / s / user.
@@ -11,7 +11,9 @@ next token; the first and last 32-user groups), and the mean accepted tokens per
     pytest models/demos/gpt_oss/tests/test_dflash_batched.py
 """
 
+import hashlib
 import json
+import os
 import time
 
 import pytest
@@ -32,9 +34,27 @@ NEW_TOKENS = 256  # decoded tokens per user
 PROMPTS = 32  # distinct prompts (user u reads prompt u % 32)
 N_CHECK = 32  # teacher-forced positions per user
 # (measured on QuietBox 2, 2026-10-23: agreement 0.96-0.98 over 16 positions; 4.47 / 3.13 tokens per round, 234 / 106
-# tok/s/user)
+# tok/s/user; on a Galaxy ring, 2026-11-22: 32 / 64 / 128 / 256 users 4.77 / 3.23 / 3.23 / 1.85 tokens per round,
+# 19.3 / 18.9 / 29.0 / 31.0 ms per round, 247.3 / 171.1 / 111.3 / 59.8 tok/s/user)
 MIN_AGREEMENT = 0.9
-MIN_ACCEPT = {32: 3.5, 128: 2.5}
+MIN_ACCEPT = {32: 3.5, 64: 3.0, 128: 2.5, 256: 1.7}
+RESULT_ENV = "DFLASH_BATCHED_RESULT"  # a JSON file to write the run's result to (tests/test_dflash_galaxy_dp.py)
+ROWS_ENV = "DFLASH_ROWS_PER_PASS"  # rows per draft / verify pass (BatchedDFlashRunner rows_per_pass; the block follows)
+BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # "<n>:<dir>": wait for n processes in dir before the timed rounds (galaxy dp)
+BARRIER_TIMEOUT = 1800  # seconds
+
+
+def barrier(spec, timeout=BARRIER_TIMEOUT):
+    """Wait for the n processes of spec "<n>:<dir>" to arrive: each creates its own file in dir, then waits until n
+    files exist (raises TimeoutError after timeout seconds)."""
+    n, d = spec.split(":", 1)
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, f"ready.{os.getpid()}"), "w").close()
+    end = time.monotonic() + timeout
+    while sum(f.startswith("ready.") for f in os.listdir(d)) < int(n):
+        if time.monotonic() > end:
+            raise TimeoutError(f"barrier {spec}: not all {n} processes ready after {timeout} s")
+        time.sleep(0.05)
 
 
 def book_prompts(tokenizer, n, isl):
@@ -59,7 +79,7 @@ def book_prompts(tokenizer, n, isl):
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("users", [32, 128], ids=["users_32", "users_128"])
+@pytest.mark.parametrize("users", [32, 64, 128, 256], ids=["users_32", "users_64", "users_128", "users_256"])
 @parametrize_dflash_mesh()
 def test_dflash_batched(mesh_device, device_params, users):
     import models.demos.gpt_oss.demo.text_demo as text_demo
@@ -100,7 +120,8 @@ def test_dflash_batched(mesh_device, device_params, users):
     generator = Generator(model, model_args, mesh_device, processor=processor, tokenizer=tokenizer)
     V = model[0].vocab_size
     prompts = book_prompts(tokenizer, PROMPTS, ISL)
-    runner = BatchedDFlashRunner(generator, model[0], table, kv_cache, users=U)  # (the default block / rows per pass)
+    rows_per_pass = int(os.getenv(ROWS_ENV, "0")) or None  # (default: the runner's block / rows per pass)
+    runner = BatchedDFlashRunner(generator, model[0], table, kv_cache, users=U, rows_per_pass=rows_per_pass)
 
     # the prompts: prompt p into its blocks (the prefill's page table row: its blocks, then padding); the drafter's
     # context for every user reading it
@@ -125,9 +146,12 @@ def test_dflash_batched(mesh_device, device_params, users):
     runner._set_inputs(lens, firsts)
     runner.capture_traces()
     try:
-        t = time.perf_counter()
+        if os.getenv(BARRIER_ENV):  # (the data-parallel replicas time their rounds together)
+            barrier(os.environ[BARRIER_ENV])
+        t_start, t = time.time(), time.perf_counter()
         toks, accept, times = runner.generate([[0] * ISL] * U, NEW_TOKENS, firsts)
         wall = time.perf_counter() - t
+        t_end = time.time()
     finally:
         runner.release_traces()
     rounds = len(times)
@@ -159,5 +183,26 @@ def test_dflash_batched(mesh_device, device_params, users):
             n += sum(j < len(dec[u]) for u in us)
         agree.append(a / n)
     logger.info(f"batched DFlash vs the batch-32 decode, teacher-forced over {N_CHECK - 1} positions: {agree}")
+    if os.getenv(RESULT_ENV):  # (the Galaxy data-parallel test reads every replica's result)
+        with open(os.environ[RESULT_ENV], "w") as f:
+            json.dump(
+                {
+                    "users": U,
+                    "rounds": rounds,
+                    "round_ms": round_ms,
+                    "tokens_per_round": mean_accept,
+                    "tok_s_user": mean_accept * 1000 / round_ms,
+                    # the tokens the users kept (after the prefill's, up to EOS or the limit): the Galaxy total
+                    "tokens_emitted": sum(max(len(t) - 1, 0) for t in toks),
+                    "agreement": agree,
+                    "t_start": t_start,  # (wall-clock time.time(): the timed rounds' window)
+                    "t_end": t_end,
+                    "tokens_sha256": hashlib.sha256(json.dumps(toks).encode()).hexdigest(),
+                },
+                f,
+            )
     assert min(agree) >= MIN_AGREEMENT, f"teacher-forced agreement {agree} < {MIN_AGREEMENT}"
-    assert mean_accept >= MIN_ACCEPT[U], f"mean accepted tokens per round {mean_accept:.2f} < {MIN_ACCEPT[U]}"
+    if rows_per_pass is None:  # (the gates are for the default blocks; another pass size picks another block)
+        assert mean_accept >= MIN_ACCEPT[U], f"mean accepted tokens per round {mean_accept:.2f} < {MIN_ACCEPT[U]}"
+    else:
+        logger.info(f"{ROWS_ENV}={rows_per_pass} ({runner.block}-row blocks): no acceptance gate")

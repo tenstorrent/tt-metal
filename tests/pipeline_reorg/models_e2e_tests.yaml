@@ -942,8 +942,10 @@
     GPT_OSS_JOB_CACHE=$(mktemp -d)/cache && cp -rs "${TT_CACHE_PATH:?}" "$GPT_OSS_JOB_CACHE"
     # One-user DFlash with the release settings (their GPTQ-rounded and exact top-1 expert streams, tt/dflash/verify.py)
     TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
-    # Batched DFlash, 32 and 128 users (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round.
-    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py
+    # Batched DFlash (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round. Only 32 and
+    # 128 users here (as on main): the 64 / 256-user cases are Galaxy speed points (tests/test_dflash_galaxy_dp.py) and
+    # would push this job past its time limit.
+    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py -k "users_32 or users_128"
   model: gpt-oss-20b
   model_family: GPT-OSS
   skus:
@@ -956,7 +958,7 @@
       tier: 2
       release_ready: false
     bh_quietbox_2:
-      timeout: 50 # measured on QB2 runners: 25 min with the shared cache warm (run 47819398513: text_demo 9.6, DFlash 3.4, batched DFlash 32 users 8.3 + 128 users 2.0); a cold load from the shared cache adds ~9 min per model build (run 47254825473: text_demo 10.3, DFlash 10.1, batched 32 users 10.4, then the 40 min limit at 128 users)
+      timeout: 55 # 50 -> 55 min for the batched DFlash changes; measured on QB2 runners: 25 min with the shared cache warm (run 47819398513: text_demo 9.6, DFlash 3.4, batched DFlash 32 users 8.3 + 128 users 2.0); a cold load from the shared cache adds ~9 min per model build (run 47254825473: text_demo 10.3, DFlash 10.1, batched 32 users 10.4, then the 40 min limit at 128 users)
       tier: 2
       release_ready: false
   owner_id: U08TJ70UFRT # Harry Andrews
