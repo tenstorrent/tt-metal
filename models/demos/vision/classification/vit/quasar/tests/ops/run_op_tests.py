@@ -15,6 +15,7 @@ usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 import collections
 import datetime
 import functools
+import importlib
 import json
 import os
 import re
@@ -27,12 +28,13 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The child prints it before each case: the parent keeps only the running case's output.
 _START = "[op test] "
+FALLBACK_MODULE = "models.demos.vision.classification.vit.quasar.tt.tt_host_fallback"
 # The tt-metal checkout, cut from the paths in error messages.
 _ROOT = os.path.abspath(os.path.join(HERE, *[".."] * 8)) + os.sep
 
 
 class _Results:
-    """The result of each test case: passed, xfail, failed or skipped, and why.
+    """The result of each test case: passed, xfail, failed or skipped, why, and the device op it called.
 
     Kept in STATUS_<platform>.json across runs, so a run of some cases (-k, or a run split to fit a
     job time limit) updates those and keeps the others' last result. Saved after each case: a killed
@@ -56,12 +58,23 @@ class _Results:
                 self.ran = set(stream.read().split())
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=HERE)
         self.commit = commit.stdout.strip() or "?"
+        # The port's code as run differs from the commit: the STATUS files, which a run rewrites, do not count.
+        port = os.path.dirname(os.path.dirname(HERE))
+        changes = subprocess.run(
+            ["git", "status", "--porcelain", "--", port, ":(exclude)" + os.path.join(HERE, "STATUS_*")],
+            capture_output=True,
+            text=True,
+            cwd=HERE,
+        )
+        if changes.stdout.strip():
+            self.commit += " + uncommitted changes in quasar/"
 
     def _saved(self):
         if not os.path.exists(self.state):
             return {}
         with open(self.state) as stream:
-            return {nodeid: tuple(case) for nodeid, case in json.load(stream).items()}
+            # A result saved before the device op was recorded has none.
+            return {nodeid: (*case, "")[:3] for nodeid, case in json.load(stream).items()}
 
     def record(self, nodeid, case):
         self.cases[nodeid] = self.updates[nodeid] = case
@@ -93,7 +106,7 @@ class _Results:
             outcome, why = "passed", ""
         # The first result that is not a pass: a teardown error must not hide the call's failure.
         if report.nodeid not in self.not_passed:
-            self.record(report.nodeid, (outcome, why))
+            self.record(report.nodeid, (outcome, why, _device_op(_case(report.nodeid)[0])))
         if outcome != "passed":
             self.not_passed.add(report.nodeid)
         self.ran.add(report.nodeid)
@@ -131,6 +144,14 @@ def _case(nodeid):
     return (match.group(1), match.group(2)) if match else (nodeid, "")
 
 
+@functools.cache
+def _device_op(op):
+    """The ttnn op ``qttnn.<op>`` calls in this build: a fork op takes over the name once it exists, so a
+    result holds the one it ran."""
+    qttnn = importlib.import_module(FALLBACK_MODULE).qttnn
+    return getattr(qttnn, op).device_name
+
+
 def _why(message):
     """A device error without its backtrace, which runs to kilobytes, and with paths from the
     checkout: what failed and its info line."""
@@ -144,12 +165,17 @@ def _cell(text):
 
 def _report(results):
     # A case without a result: a killed or crashed run stopped before it.
-    cases = {nodeid: ("not run", "no result; the run stopped before it, see its log") for nodeid in results.collected}
+    cases = {
+        nodeid: ("not run", "no result; the run stopped before it, see its log", "") for nodeid in results.collected
+    }
     cases.update(results.cases)
-    counts = collections.Counter(outcome for outcome, _ in cases.values())
+    counts = collections.Counter(outcome for outcome, _, _ in cases.values())
     by_op = collections.defaultdict(collections.Counter)
-    for nodeid, (outcome, _) in cases.items():
+    device_ops = collections.defaultdict(set)
+    for nodeid, (outcome, _, device_op) in cases.items():
         by_op[_case(nodeid)[0]][outcome] += 1
+        if device_op:
+            device_ops[_case(nodeid)[0]].add(device_op)
     run = [
         datetime.date.today().isoformat(),
         f"commit {results.commit}",
@@ -171,13 +197,18 @@ def _report(results):
         "- not run: no result, the run was killed or crashed before the case (ttsim aborts the process on",
         "  an unsupported feature).",
         "",
-        "Cases per op:",
+        "Cases per op; device op is the ttnn op the cases called: the Quasar fork"
+        " (`ttnn.experimental.quasar.*`) where the build has one, else mainline ttnn. Two of them: the"
+        " cases ran on different builds.",
         "",
-        "| op | " + " | ".join(outcomes) + " |",
-        "|---|" + "---|" * len(outcomes),
+        "| op | device op | " + " | ".join(outcomes) + " |",
+        "|---|---|" + "---|" * len(outcomes),
     ]
-    lines += [f"| {op} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |" for op, c in sorted(by_op.items())]
-    not_passed = sorted((_case(nodeid), outcome, why) for nodeid, (outcome, why) in cases.items())
+    lines += [
+        f"| {op} | {', '.join(sorted(device_ops[op]))} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |"
+        for op, c in sorted(by_op.items())
+    ]
+    not_passed = sorted((_case(nodeid), outcome, why) for nodeid, (outcome, why, _) in cases.items())
     not_passed = [
         (case, outcome, why) for case, outcome, why in not_passed if outcome in ("failed", "xfail", "not run")
     ]
@@ -237,7 +268,7 @@ def main(pytest_args):
             print(f"{nodeid} killed the process: {why}; going on with the cases after it", flush=True)
             # The next child writes the report: it sees the whole collection.
             results = _Results(platform, pytest_args)
-            results.record(nodeid, ("failed", f"killed the process: {why}"))
+            results.record(nodeid, ("failed", f"killed the process: {why}", _device_op(_case(nodeid)[0])))
             results.save(report=False)
             os.remove(running)
             with open(done, "a") as stream:

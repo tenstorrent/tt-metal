@@ -57,6 +57,8 @@ _TORCH_DTYPES = {
 
 # (op, call site, reason) -> host runs.
 _host_runs = collections.Counter()
+# The device op of each op that ran on the host, for the exit report.
+_device_names = {}
 # HOST_OPS entries some call matched.
 _matched = set()
 
@@ -215,12 +217,24 @@ class _Op:
                 raise
             return _HOST, _reason(error)
 
+    @property
+    def device_name(self):
+        """The device op this one calls, e.g. ``ttnn.experimental.quasar.softmax`` or ``ttnn.concat``:
+        which one depends on the build, since a fork op that appears takes over its name."""
+        if getattr(self.device, "missing", False):
+            return "none"
+        for path, module in _device_modules():
+            if getattr(module, self.name, None) is self.device:
+                return f"{path}.{self.name}"
+        return getattr(self.device, "__qualname__", "replaced")
+
     def _record(self, reason):
         if _forced:
             return
         site = _call_site()
+        _device_names[self.name] = self.device_name
         if _host_runs[(self.name, site, reason)] == 0:
-            logger.warning(f"[QSR] {self.name} at {site} on the host: {reason}")
+            logger.warning(f"[QSR] {self.name} ({self.device_name}) at {site} on the host: {reason}")
         _host_runs[(self.name, site, reason)] += 1
 
     def __call__(self, *args, **kwargs):
@@ -250,7 +264,9 @@ def _report():
     by_op = collections.defaultdict(list)
     for (name, site, reason), runs in _host_runs.items():
         by_op[name].append(f"    {site} x{runs}: {reason}")
-    report = "\n".join(f"  {name}\n" + "\n".join(sorted(sites)) for name, sites in sorted(by_op.items()))
+    report = "\n".join(
+        f"  {name} ({_device_names[name]})\n" + "\n".join(sorted(sites)) for name, sites in sorted(by_op.items())
+    )
     logger.warning(f"[QSR] ops that ran on the host:\n{report}")
 
 
@@ -411,11 +427,22 @@ class _Namespace:
 qttnn = _Namespace()
 
 
+def _device_modules():
+    """Where device ops are looked up, in order, with their paths. ttnn.experimental last: some of its ops
+    share a name with a ttnn op and take other arguments."""
+    quasar = ttnn.experimental.quasar
+    return (
+        ("ttnn.experimental.quasar", quasar),
+        ("ttnn.experimental.quasar.transformer", quasar.transformer),
+        ("ttnn", ttnn),
+        ("ttnn.transformer", ttnn.transformer),
+        ("ttnn.experimental", ttnn.experimental),
+    )
+
+
 def _device_op(name):
     """The Quasar op ``name`` if there is one, else the ttnn op."""
-    quasar = ttnn.experimental.quasar
-    # ttnn.experimental last: some of its ops share a name with a ttnn op and take other arguments.
-    for module in (quasar, quasar.transformer, ttnn, ttnn.transformer, ttnn.experimental):
+    for _, module in _device_modules():
         op = getattr(module, name, None)
         if op is not None:
             return op
@@ -426,6 +453,7 @@ def _missing(name):
     def device(*args, **kwargs):
         raise RuntimeError(f"ttnn has no op {name}")
 
+    device.missing = True
     return device
 
 

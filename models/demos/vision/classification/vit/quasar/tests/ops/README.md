@@ -78,7 +78,7 @@ first feature it lacks. The recorded device errors are Blackhole's, so a call th
 Blackhole is an xfail there and a normal case on ttsim.
 
 The run logs a `critical` line for every device call that raises (tt-metal logs each `TT_THROW` and
-`TT_FATAL`), followed the first time per call site by `[QSR] <op> at <site> on the host: <reason>`:
+`TT_FATAL`), followed the first time per call site by `[QSR] <op> (<device op>) at <site> on the host: <reason>`:
 the host fallback ran it, and the recording keeps the error.
 
 ### 2. Generate
@@ -102,6 +102,8 @@ child goes on with the next cases. A run too long for one sitting splits with `-
 have run on ttsim. A run updates the cases it runs, so `-k` parts add up, also when they run at the
 same time: each save writes the run's own cases over the json as it is on disk then. Delete the json
 to start over without regenerating. The md lists the counts per op and every failed, xfail or not
-run case with why.
+run case with why. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
+`ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
+moves its cases to it, and the md's device op column shows which one a result belongs to.
 
 Blackhole, 2 cores: 31 cases, 30 passed, 1 xfail (softmax).

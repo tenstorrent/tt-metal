@@ -18,7 +18,7 @@ Differences from the Blackhole model:
   scores are freed after it. It rejects sharded scores, which a grid that runs from L1 gives.
 - **Host fallback** (`VIT_HOST_FALLBACK=1`): an op whose device call raises runs on the host in
   torch, and its result goes back to the device in the layout and placement the device op gives, so
-  the run continues past it. Each one is logged as `[QSR] <op> at <file:line> on the host: <reason>`,
+  the run continues past it. Each one is logged as `[QSR] <op> (<device op>) at <file:line> on the host: <reason>`,
   and at exit `[QSR] ops that ran on the host:` lists them all: the work left for Quasar.
 
 | Variable | Effect |
