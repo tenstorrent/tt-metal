@@ -153,6 +153,10 @@ def glm_5_3_hf_config(max_seq: int = 8192):
         # worker row below the Ethernet row (11 cores on QB2, 12 on LoudBox/Galaxy); TopK gets the other
         # nine rows. Shared layers reuse those indices.
         sparse_mla_overlap_profile="auto",
+        # Full layers dispatch their rows (two-level top-k, then sparse_kv_dispatch) instead of top-k || gather for
+        # chunks starting at 165K on: on a 4x4 [RING,RING] stage (2560-token chunks), real-prompt L58 (median) gains
+        # from below 128K and L42 (most rows) from ~165K (8x4: ~128K, ~155K).
+        sparse_kv_full_layers_from=165 * 1024,
         # Indexer reuse: the per-layer full/shared map (length NUM_LAYERS) plus the params it derives
         # from. Consumers read `indexer_types` by layer index; absent -> all layers full.
         indexer_types=GLM53Config.indexer_types(),
