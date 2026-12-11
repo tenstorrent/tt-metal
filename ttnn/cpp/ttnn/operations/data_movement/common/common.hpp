@@ -557,10 +557,11 @@ bool has_subaligned_shard_row(
 bool has_subaligned_split_row(
     const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
-// True for a ROW_MAJOR tensor whose rows each span several pages when the buffer folds the shard's outer
-// dims into the row's pages, e.g. a BLOCK/WIDTH shard one row high on two or more shard columns. The folded
-// page grid no longer says how many pages a row has, so `noc_async_*_sharded` place every row after the first
-// at the wrong pages (#67023).
+// True for a ROW_MAJOR tensor whose squeezed page grid no longer says how many pages a row has, so
+// `noc_async_*_sharded` place every row after the first at the wrong pages. Either the rows span several pages
+// and the buffer folds the shard's outer dims into them (e.g. a BLOCK/WIDTH shard one row high on two or more
+// shard columns), or a shard as wide as the row leaves the row count as the grid's innermost dim (an ND shard
+// whose height doesn't divide the tensor's).
 bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
 
 // True when `noc_async_*_sharded` can't move this tensor's rows correctly: has_subaligned_split_row or

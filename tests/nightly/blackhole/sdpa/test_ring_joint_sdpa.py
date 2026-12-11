@@ -27,6 +27,7 @@ import csv
 import math
 import operator
 import os
+import time
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import product
@@ -7445,9 +7446,8 @@ def test_is_supported_ring_joint_head_mode(nhq, nhk, nhv, supported):
     [
         (False, True, False, "GQA with joint tensors"),
         (True, True, True, "attention_sink does not support joint attention tensors"),
-        (True, False, False, "attention_sink is supported only for causal attention"),
     ],
-    ids=["gqa_joint", "sink_joint", "sink_noncausal"],
+    ids=["gqa_joint", "sink_joint"],
 )
 def test_ring_joint_attention_gqa_with_joint_tensors_rejected(
     expect_error, use_attention_sink, include_joint_tensors, is_causal, expected_message
@@ -7734,6 +7734,160 @@ def test_ring_joint_attention_rotated_q_sink_accuracy_and_cache_reuse(q_chunk_si
         )
     finally:
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+def run_ring_joint_non_causal(
+    runtime,
+    mesh_config,
+    *,
+    heads_per_chip,
+    local_seq,
+    pad_rows,
+    q_chunk_size,
+    k_chunk_size,
+    kv_dtype=ttnn.bfloat16,
+    use_attention_sink=False,
+    program_config_kwargs=None,
+    inputs=None,
+    check_rows=None,
+    timed_iterations=0,
+):
+    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call)."""
+    sp, tp = mesh_config.sp_size, mesh_config.tp_size
+    nh, sq = heads_per_chip * tp, local_seq * sp
+    logical_n = sq - pad_rows
+    head_dim = 128
+    mesh_device = runtime.mesh_device
+    torch.manual_seed(1234)
+    if inputs is None:
+        inputs = tuple(fa_rand(1, nh, sq, head_dim) for _ in range(3))
+    Q, K, V = inputs
+    sink = None
+    if use_attention_sink:
+        sink = torch.linspace(-4.0, 12.0, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
+
+    tp_dim = 1 if tp > 1 else None
+
+    def to_device(t, dtype, seq_dim):
+        dims = [None, None]
+        dims[runtime.tp_axis], dims[runtime.sp_axis] = tp_dim, seq_dim
+        return ttnn.from_torch(
+            t,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+        )
+
+    tt_Q = to_device(Q, ttnn.bfloat16, 2)
+    tt_K, tt_V = (to_device(t, kv_dtype, 2) for t in (K, V))
+    gather_k, gather_v = (to_device(torch.zeros(1, nh, sq, head_dim), kv_dtype, None) for _ in range(2))
+    fence_persistent_buffers(mesh_device)
+    tt_sink = to_device(sink, ttnn.bfloat16, None) if sink is not None else None
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+        **(program_config_kwargs or {}),
+    )
+
+    def run():
+        return call_sdpa(
+            tt_Q,
+            tt_K,
+            tt_V,
+            logical_n,
+            is_causal=False,
+            is_balanced=False,
+            p_buf_k=gather_k,
+            p_buf_v=gather_v,
+            program_config=program_config,
+            compute_kernel_config=runtime.compute_kernel_config,
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=runtime.ccl_column,
+            attention_sink=tt_sink,
+        )
+
+    tt_out = run()
+    ms = None
+    if timed_iterations:
+        ttnn.synchronize_device(mesh_device)
+        start = time.perf_counter()
+        for _ in range(timed_iterations):
+            tt_out = run()
+        ttnn.synchronize_device(mesh_device)
+        ms = (time.perf_counter() - start) * 1000 / timed_iterations
+    dims = [-1, -1]
+    dims[runtime.tp_axis], dims[runtime.sp_axis] = 1, 2
+    composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*dims))
+    out = ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :logical_n].float()
+
+    rows = torch.arange(logical_n) if check_rows is None else torch.randperm(logical_n)[:check_rows].sort().values
+    kv_ref = [t[:, :, :logical_n] for t in (K, V)]
+    if kv_dtype == ttnn.bfloat8_b:  # compare with what the device holds
+        kv_ref = [ttnn.to_torch(ttnn.from_torch(t, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT)) for t in kv_ref]
+    ref = torch_sdpa_reference(*(t.bfloat16().float() for t in [Q[:, :, rows]] + kv_ref), attention_sink=sink)
+    assert_pcc_rmse(
+        ref.float(),
+        out[:, :, rows],
+        DEFAULT_PCC_THRESHOLD,
+        DEFAULT_RMSE_THRESHOLD,
+        f"non-causal ring SDPA {heads_per_chip}h x {sq - pad_rows} rows q{q_chunk_size} k{k_chunk_size} "
+        f"kv {kv_dtype} sink {use_attention_sink} {program_config_kwargs or ''}",
+    )
+    if ms is not None:
+        logger.info(f"non-causal ring SDPA {sq - pad_rows} rows {program_config_kwargs or ''}: {ms:.3f} ms per call")
+    return out, ms
+
+
+# padded: logical_n falls inside a tile, with partial Q and K chunks.
+NON_CAUSAL_SHAPES = [(1024, 0, 128, 512), (608, 45, 128, 256)]
+NON_CAUSAL_SHAPE_AXIS = dict(zip(["aligned", "padded"], NON_CAUSAL_SHAPES))
+
+
+def ci_cases(axes, ci_ids):
+    """pytest.params of the product of axes ({id: values}), ids joined with "-"; on CI only those in ci_ids."""
+    cases = [
+        pytest.param(*(v for _, vals in combo for v in vals), id="-".join(i for i, _ in combo))
+        for combo in product(*(axis.items() for axis in axes))
+    ]
+    return [c for c in cases if os.environ.get("CI") != "true" or c.id in ci_ids]
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"sink": (ttnn.bfloat16, True), "bf8_kv": (ttnn.bfloat8_b, False), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"sink-aligned", "bf8_kv_sink-padded"},
+    ),
+)
+def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink
+):
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
 
 
 @pytest.mark.timeout(1200)
@@ -9911,11 +10065,12 @@ def test_ring_joint_sdpa_cache_hit_uses_new_semaphores(sliding):
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
 
-def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
+@pytest.mark.parametrize("topology", [Topology.Ring, Topology.Linear], ids=["ring", "linear"])
+def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(topology, expect_error):
     """A first call that passes one buffer as both Q and K builds an entry whose buffer bindings cannot be re-patched
     (the binding resolver bails on the alias). A same-shape hit with distinct tensors must then raise, as the
     descriptor adapter does for an op without an override, instead of running on the first call's addresses."""
-    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, num_global_semaphores=3)
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology, num_global_semaphores=3)
     mesh_device = runtime.mesh_device
     try:
         sp_dims = [None, None]
@@ -9983,10 +10138,10 @@ def test_ring_joint_sdpa_cache_hit_after_aliased_first_call(expect_error):
 @pytest.mark.parametrize("joint_seq_len", [0, 128], ids=["no_joint", "joint"])
 def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
     """Program-cache hits whose tensors sit at new addresses with new contents. A hit re-patches every buffer binding;
-    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time, and finally run on
-    reallocated tensors. Each output must match torch and, byte for byte, a fresh-cache run of the same inputs. Ring
-    merges the per-chip programs into one; on Linear the ends' runtime-arg counts differ, the merge declines and the
-    hits patch per-chip programs."""
+    the calls move every tensor (A -> B), move them back (B -> A), move one tensor at a time (Ring with a joint sequence
+    only, which has every slot), and finally run on reallocated tensors. Each output must match torch and, byte for
+    byte, a fresh-cache run of the same inputs. Ring merges the per-chip programs into one; on Linear the ends'
+    runtime-arg counts differ, the merge declines and the hits patch per-chip programs."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, topology=topology)
     mesh_device = runtime.mesh_device
     try:
@@ -10105,7 +10260,9 @@ def test_ring_joint_sdpa_cache_hit_moved_buffers(topology, joint_seq_len):
             assert not differ, f"{label}: (output, device) pairs differ from a fresh-cache run: {differ[:8]}"
 
         all_a = {name: "A" for name in slot_dims}
-        picks = [all_a, {name: "B" for name in slot_dims}, all_a] + [{**all_a, name: "B"} for name in slot_dims]
+        picks = [all_a, {name: "B" for name in slot_dims}, all_a]
+        if topology == Topology.Ring and joint_seq_len:
+            picks += [{**all_a, name: "B"} for name in slot_dims]
         fresh = [fresh_run(pick, f"call {i} {pick}") for i, pick in enumerate(picks)]
 
         def hit(pick):
