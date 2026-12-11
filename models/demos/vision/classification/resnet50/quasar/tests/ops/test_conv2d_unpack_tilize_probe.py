@@ -56,7 +56,7 @@ def test_quasar_conv2d_unpack_tilize_probe(mesh_device):
         pytest.xfail(
             "WH: the unpack-tilize probe kernel is Quasar-only; on WH the conv falls through to the fused "
             "conv_bmm_tilize, hitting the fast_tilize->matmul cadence race (kRaceGuardSpin family). Quasar-only "
-            "diagnostic; not the WH model path."
+            "diagnostic; not the WH model path. (#69464)"
         )
 
     # Folded-stem conv1 params (verbatim from the model / test_conv2d_stem.py). Shape unchanged so the probe

@@ -210,7 +210,7 @@ def test_quasar_conv2d_layer3_hs(mesh_device, cfg):
     if tuple(k) == (3, 3) and is_wormhole_b0():
         pytest.xfail(
             "WH fused conv_bmm_tilize fast_tilize->matmul cadence race (kRaceGuardSpin family) on layer3 3x3 HS "
-            "(no split env -> fused path). Same family as relu/stem_7x7; not the WH model path."
+            "(no split env -> fused path). Same family as relu/stem_7x7; not the WH model path. (#69464)"
         )
     _run_conv(
         mesh_device,
