@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include "dev_mem_map.h"
 #include "internal/risc_attribs.h"
 
 extern "C" void wzerorange(uint32_t* start, uint32_t* end);
@@ -20,6 +21,10 @@ inline void do_crt1(uint32_t tt_l1_ptr* data_image) {
     extern uint32_t __ldm_data_start[];
     extern uint32_t __ldm_data_end[];
     if (__ldm_data_start != data_image) {
+#if defined(FW_BUILD) && defined(PROFILE_STREAMING)
+        // main.ld places .data above the streaming profiler's publish state.
+        data_image += (reinterpret_cast<uintptr_t>(__ldm_data_start) - MEM_LOCAL_BASE) / sizeof(uint32_t);
+#endif
         l1_to_local_mem_copy(__ldm_data_start, data_image, l1_word_count_from_range(__ldm_data_start, __ldm_data_end));
     }
 }

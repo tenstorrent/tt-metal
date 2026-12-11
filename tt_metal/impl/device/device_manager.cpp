@@ -22,8 +22,7 @@
 #include "firmware/profiler_initializer.hpp"
 #include "firmware/fabric_firmware_initializer.hpp"
 #include "firmware/dispatch_kernel_initializer.hpp"
-#include "impl/streaming_profiler/sync/link_sync.hpp"
-#include "impl/streaming_profiler/sync/tile_sync.hpp"
+#include "impl/streaming_profiler/capture.hpp"
 
 #include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
@@ -473,12 +472,8 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
 
     auto active_devices = this->get_all_active_devices();
 
-    // These run before the fabric and dispatch firmware start. Measuring the tile clock offsets needs the Tensix, eth
-    // and DRAM cores to itself, and a fabric router that runs the device-to-device sync must not read what an earlier
-    // process left in its L1.
     if (env_impl_.get_rtoptions().get_streaming_profiler_enabled()) {
-        streaming_profiler::measure_tile_clock_offsets(active_devices, ctx_.get_context_id());
-        streaming_profiler::link_sync::clear_port_state(active_devices, ctx_.get_context_id());
+        streaming_profiler::start_capture(env_impl_.get_cluster(), env_impl_.get_rtoptions());
     }
 
     initializers_[FabricFirmwareInitializer::key] =
@@ -741,6 +736,9 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
     if (initializers_.contains(CommandQueueInitializer::key)) {
         initializers_[CommandQueueInitializer::key]->post_teardown();
     }
+
+    // The fabric routers have exited by now, so the capture has their last records.
+    streaming_profiler::stop_capture();
 
     bool pass = true;
     for (const auto& dev_id : devices_to_close) {

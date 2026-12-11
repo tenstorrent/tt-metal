@@ -15,14 +15,14 @@ OUTPUT_ARCH(riscv)
 
 #include "dev_mem_map.h"
 
-/* Fake VMAs for the kernel profiler's observability event metadata sections below. The value is arbitrary: both
-   sections are (INFO), so they are non-ALLOC, never appear in a PT_LOAD and are never placed on the
-   device, and the host resolves the pointers they hold by subtracting the section's own sh_addr
-   (llrt/observability_event_meta.cpp). They only need a defined base so that the link-time pointers from
-   .tt_event_descriptor_meta into .tt_event_descriptor_str are well-formed. Kept 1 MB apart and clear of the device memory
-   map, continuing the ladder the .device_print_strings sections started at 0x6400000. */
-#define TT_EVENT_DESCRIPTOR_STR_VMA 0x6600000
-#define TT_EVENT_DESCRIPTOR_META_VMA 0x6700000
+/* tt-insight's publish state takes the first 32 bytes of local data RAM. */
+#if defined(ARCH_BLACKHOLE) && (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_TRISC) || \
+                                defined(COMPILE_FOR_MAIN_AERISC) || defined(COMPILE_FOR_SUBORDINATE_AERISC) || \
+                                defined(COMPILE_FOR_AERISC))
+#define PUBLISH_STATE_BYTES (DEFINED(__streaming_profiler) ? 32 : 0)
+#else
+#define PUBLISH_STATE_BYTES 0
+#endif
 
 #if defined(COMPILE_FOR_BRISC)
 #define DATA_START MEM_LOCAL_BASE
@@ -208,7 +208,7 @@ SECTIONS
 /* Begin the data area.  */
 #if defined(TYPE_FIRMWARE)
   PROVIDE(__global_pointer$ = DATA_START + 0x7f0);
-  .data DATA_START :
+  .data DATA_START + PUBLISH_STATE_BYTES :
 #define SECTION(NEW, PREV) NEW :
 #else
   /* Where firmware ended. */
@@ -290,6 +290,8 @@ SECTIONS
    LONG(ADDR(.data)) LONG(ADDR(.data)) LONG(DATA_SIZE - STACK_MIN_SIZE
 #if defined(TYPE_KERNEL)
          - (__fw_export_ldm_end - DATA_START)
+#else
+         - PUBLISH_STATE_BYTES
 #endif
          )
   }

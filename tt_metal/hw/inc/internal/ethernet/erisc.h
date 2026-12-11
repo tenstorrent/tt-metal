@@ -7,6 +7,10 @@
 #include "noc_nonblocking_api.h"
 
 #include "eth_fw_api.h"
+#if defined(PROFILE_STREAMING) && defined(ARCH_BLACKHOLE) && defined(COMPILE_FOR_AERISC) && \
+    (PHYSICAL_AERISC_ID == 0 || !defined(ENABLE_2_ERISC_MODE))
+#include "tt/insight/device/ptp_clock_sync.hpp"
+#endif
 
 inline void (*rtos_context_switch_ptr)();
 inline void (*toggle_macpcs_ptr)(uint32_t);
@@ -30,6 +34,9 @@ inline __attribute__((always_inline)) void risc_context_switch([[maybe_unused]] 
     if (!skip_sync) {
         ncrisc_noc_full_sync<1>();
     }
+#if defined(PROFILE_STREAMING) && defined(ARCH_BLACKHOLE)
+    tt::insight::service_ptp_clock_sync();
+#endif
     aerisc_context_switch();
 
     // Not harmful to initialize the counters again
@@ -42,6 +49,9 @@ inline __attribute__((always_inline)) void risc_context_switch([[maybe_unused]] 
     // to reinit them using dynamic_noc_local_state_init()
 #endif  // NOC_MODE == DM_DYNAMIC_NOC
 
+#elif defined(COMPILE_FOR_AERISC) && !defined(ENABLE_2_ERISC_MODE) && defined(PROFILE_STREAMING) && \
+    defined(ARCH_BLACKHOLE)
+    tt::insight::service_ptp_clock_sync();
 #endif  // (COMPILE_FOR_AERISC) && (PHYSICAL_AERISC_ID == 0)
 
 #endif  // COMPILE_FOR_ERISC

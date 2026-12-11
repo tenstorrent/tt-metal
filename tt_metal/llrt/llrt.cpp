@@ -25,6 +25,7 @@
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <impl/debug/watcher_server.hpp>
+#include "impl/streaming_profiler/capture.hpp"
 #include <internal/l1_ecc_halt.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include "llrt/hal_types.hpp"
@@ -84,12 +85,8 @@ const CachedBinary& get_cached_binary(
         ll_api::ElfFile elf;
         elf.ReadImage(path);
         ll_api::BinaryMetadata metadata = ll_api::parse_binary_metadata(elf);
-        // Every device-executed image, kernel or firmware, passes through here before it can run, so
-        // harvesting .tt_event_descriptor_meta registers an event's name strictly before that event can reach the
-        // host. Not gated on the streaming profiler: only ELFs built with PROFILE_STREAMING (part of the JIT build key)
-        // carry .tt_event_descriptor_meta, and ingest_elf returns immediately for the rest. Must run before
-        // from_elf, which may XIP-transform the ELF in place.
-        ObservabilityEventMetaRegistry::instance().ingest_elf(elf, path);
+        // patch_image() must run before from_elf(), which may XIP-transform the ELF in place.
+        tt::tt_metal::streaming_profiler::patch_image(path, elf.GetContents());
         ll_api::memory image = ll_api::memory::from_elf(elf, path, loading);
         if (update_callback) {
             update_callback(image);

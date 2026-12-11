@@ -299,20 +299,23 @@ void JitBuildEnv::init(
         // Streaming profiler. Mutually exclusive with get_profiler_enabled() (rtoptions
         // TT_FATALs on both), so this branch never stacks on the one above. PROFILE_KERNEL=1 keeps every
         // DeviceZoneScopedN / DeviceTimestampedData event compiled; PROFILE_STREAMING makes
-        // api/debug/kernel_profiler.hpp select the SPSC producer (kernel_profiler_streaming.hpp) instead of
-        // the DRAM one. No DRAM options (dispatch cores, trace-only, sum, accumulate) apply here.
+        // api/debug/kernel_profiler.hpp select tt-insight's markers (kernel_profiler_streaming.hpp) instead of
+        // the DRAM profiler's. No DRAM options (dispatch cores, trace-only, sum, accumulate) apply here.
         TT_FATAL(
             this->arch_ != tt::ARCH::QUASAR,
-            "TT_METAL_STREAMING_PROFILER is not supported on Quasar: the streaming profiler needs a DRISC "
-            "drainer, which Quasar does not have. Use TT_METAL_DEVICE_PROFILER instead.");
-        this->defines_ += "-DPROFILE_KERNEL=1 -DPROFILE_STREAMING=1 ";
-        if (rtoptions.get_streaming_profiler_sync_events_enabled()) {
-            // Enable synchronization-event instrumentation (internal/profiler/synchronization_event_profiler.hpp)
-            // Note: only enabled with streaming profiler.
-            this->defines_ += "-DPROFILE_SYNC_EVENTS=1 ";
-        }
-        if (rtoptions.get_streaming_profiler_inline_enabled()) {
-            this->defines_ += "-DPROFILE_INLINE_ENABLED=1 ";
+            "TT_METAL_STREAMING_PROFILER is not supported on Quasar: it runs on Blackhole only. Use "
+            "TT_METAL_DEVICE_PROFILER instead.");
+        if (this->arch_ == tt::ARCH::BLACKHOLE) {
+            this->defines_ += "-DPROFILE_KERNEL=1 -DPROFILE_STREAMING=1 ";
+            if (rtoptions.get_streaming_profiler_sync_events_enabled()) {
+                // Enable synchronization-event instrumentation
+                // (internal/profiler/synchronization_event_profiler.hpp)
+                // Note: only enabled with streaming profiler.
+                this->defines_ += "-DPROFILE_SYNC_EVENTS=1 ";
+            }
+            if (!rtoptions.get_streaming_profiler_inline_enabled()) {
+                this->defines_ += "-DTT_INSIGHT_PUBLISH_OPTIMIZE_FOR_SIZE ";
+            }
         }
     }
     if (rtoptions.get_profiler_noc_events_enabled()) {
@@ -495,6 +498,10 @@ void JitBuildEnv::init(
         root_ + "tt_metal/hostdevcommon/api",
         root_ + "tt_metal/api/"};
 
+    if (rtoptions.get_streaming_profiler_enabled()) {
+        includeDirs.push_back(root_ + "tt_metal/third_party/tt-insight/include");
+    }
+
     std::ostringstream oss;
     for (const auto& includeDir : includeDirs) {
         oss << "-I" << includeDir << " ";
@@ -503,6 +510,10 @@ void JitBuildEnv::init(
 
     this->lflags_ = common_flags;
     this->lflags_ += "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -nostartfiles ";
+    if (rtoptions.get_streaming_profiler_enabled() && this->arch_ == tt::ARCH::BLACKHOLE) {
+        // main.ld reserves room for the publish state when this symbol is defined.
+        this->lflags_ += "-Wl,--defsym=__streaming_profiler=1 ";
+    }
 
     // Need to capture more info in build key to prevent stale binaries from being reused.
     tt::StableHasher hasher;

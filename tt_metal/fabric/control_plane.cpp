@@ -65,6 +65,7 @@
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
+#include "impl/streaming_profiler/capture.hpp"
 
 namespace tt::tt_fabric {
 
@@ -2553,6 +2554,9 @@ static void write_to_all_cores(
             for (const tt::tt_metal::CoreCoord& logical_eth_core : logical_eth_cores) {
                 tt::tt_metal::CoreCoord virtual_eth_core = cluster.get_virtual_coordinate_from_logical_coordinates(
                     physical_chip_id, logical_eth_core, CoreType::ETH);
+                if (tt::tt_metal::streaming_profiler::is_lent_tile(physical_chip_id, virtual_eth_core)) {
+                    continue;
+                }
                 cluster.write_core(
                     data,
                     size,

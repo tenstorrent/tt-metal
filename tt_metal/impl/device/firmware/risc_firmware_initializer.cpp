@@ -5,6 +5,7 @@
 #include "risc_firmware_initializer.hpp"
 
 #include <algorithm>
+#include <map>
 #include <cstdint>
 #include <chrono>
 #include <future>
@@ -34,6 +35,7 @@
 #include "jit_build/build_env_manager.hpp"
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
+#include "impl/streaming_profiler/capture.hpp"
 #include "common/executor.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
@@ -228,7 +230,8 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
         // Before any firmware starts, since a reader sees only the events that arrive after it.
         device_events_ = std::make_unique<internal::DeviceEventListener>(
             *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
-        for (tt::ChipId device_id : device_ids) {
+        std::map<tt::ChipId, std::vector<internal::LatchedBrisc>> released_briscs;
+        const auto reset = [&](tt::ChipId device_id) {
             ClearNocData(descriptor_->env_impl(), device_id);
             // Wait for base FW to finish its eth_init() on all idle ETH cores before
             // asserting reset (otherwise we could kill it mid-init)
@@ -244,20 +247,34 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                 }
             }
             // 1. Find BRISCs an earlier process left in an interrupt handler, before their halt records are cleared.
-            const std::vector<internal::LatchedBrisc> released_briscs =
-                internal::find_latched_briscs(descriptor_->metal_context(), device_id);
+            released_briscs[device_id] = internal::find_latched_briscs(descriptor_->metal_context(), device_id);
             internal::clear_l1_ecc_halt_records(descriptor_->metal_context(), device_id);
             // 2. With every core held in reset, point those interrupts at code that returns from the handler.
             reset_cores(device_id);
-            internal::release_latched_briscs(descriptor_->metal_context(), device_id, released_briscs);
-            // 3. Load firmware and release the cores. A latched BRISC returns from the handler first, then boots.
+            internal::release_latched_briscs(descriptor_->metal_context(), device_id, released_briscs[device_id]);
+        };
+        // 3. Load firmware and release the cores. A latched BRISC returns from the handler first, then boots.
+        const auto launch = [&](tt::ChipId device_id) {
             try {
                 initialize_and_launch_firmware(device_id);
             } catch (const std::exception&) {
                 // A BRISC that stayed in its interrupt handler is the likelier cause of a firmware init timeout.
-                internal::check_briscs_released(descriptor_->metal_context(), device_id, released_briscs);
+                internal::check_briscs_released(descriptor_->metal_context(), device_id, released_briscs[device_id]);
                 throw;
             }
+        };
+        // tt-insight needs every device in reset with no firmware loaded when the capture is created.
+        const bool is_profiled = rtoptions_.get_streaming_profiler_enabled() && hal_.get_arch() == tt::ARCH::BLACKHOLE;
+        for (tt::ChipId device_id : device_ids) {
+            reset(device_id);
+            if (!is_profiled) {
+                launch(device_id);
+            }
+        }
+        if (is_profiled) {
+            streaming_profiler::lease_devices(
+                device_ids, cluster_, hal_, rtoptions_, this->get_control_plane_(), descriptor_->fabric_config());
+            std::ranges::for_each(device_ids, launch);
         }
     }
     initialized_ = true;
@@ -288,6 +305,8 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
     device_events_.reset();
     auto all_devices = cluster_.all_chip_ids();
+    // The capture must end before the processors are reset.
+    streaming_profiler::end_leases();
 
     if (!cluster_.is_mock_or_emulated()) {
         // Teardown runs from ~MetalContext and from the atexit handler, both of which cannot let an
@@ -1614,6 +1633,9 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     for (const auto& eth_core : this->get_control_plane_().get_inactive_ethernet_cores(device_id)) {
         CoreCoord virtual_core =
             cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
+        if (streaming_profiler::is_lent_tile(device_id, virtual_core)) {
+            continue;
+        }
         core_info.view().absolute_logical_x() = eth_core.x;
         core_info.view().absolute_logical_y() = eth_core.y;
         cluster_.write_core_immediate(
