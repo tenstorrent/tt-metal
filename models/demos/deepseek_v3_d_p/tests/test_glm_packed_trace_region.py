@@ -38,11 +38,15 @@ class _Controller:
         return self.region.used
 
 
-def _captures(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0):
+def _captures(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, planner=None):
     region = _Region(region_mb * MB)
     region.used = used_before_mb * MB  # e.g. another capture made earlier on the device
     rt = object.__new__(TtPrefillRuntime)
-    rt.config = SimpleNamespace(forward_chunks=4, use_trace=True, num_layers=1, is_last_rank=True)
+    rt.config = SimpleNamespace(
+        forward_chunks=4, use_trace=True, num_layers=1, is_last_rank=True, chunk_size=1, max_seq_len=8
+    )
+    rt.mtp_predictor = None
+    rt._on_layer_complete = None
     rt.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
     rt.model = SimpleNamespace(
         packed_trace_skips_empty_positions=True, set_trace_controller=lambda c: None, last_indexer_indices=None
@@ -61,10 +65,16 @@ def _captures(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0):
     monkeypatch.setattr(runtime_module.ttnn, "get_memory_view", view)
     monkeypatch.setattr(runtime_module.ttnn, "synchronize_device", lambda mesh: None)
     monkeypatch.setattr(runtime_module, "SubDeviceTraceController", lambda mesh: _Controller(region, partial_mb * MB))
-    monkeypatch.setattr(
-        runtime_module, "get_tt_ccl", lambda mesh: SimpleNamespace(set_shared_rs_input_keepalive=lambda t: None)
+    ccl = SimpleNamespace(
+        set_shared_rs_input_keepalive=lambda t: None,
+        sparse_kv_dispatch_planner=planner,
     )
+    monkeypatch.setattr(runtime_module, "get_tt_ccl", lambda mesh: ccl)
+    rt._dispatch_captures = None
+    rt._full_layer_gathers_bounded = planner is not None
     rt._capture_trace_packed(None)
+    if planner is not None:
+        return sorted(rt._controllers_by_real_count), sorted(rt._dispatch_captures[1])
     return sorted(rt._controllers_by_real_count)
 
 
@@ -81,3 +91,34 @@ def test_captures_stop_when_the_region_cannot_hold_a_full_capture(
     monkeypatch, region_mb, full_mb, partial_mb, used_before_mb, counts
 ):
     assert _captures(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb) == counts
+
+
+def test_the_full_dispatching_capture_comes_before_the_optional_ones(monkeypatch):
+    """Past the cutoff the bounded gather buffer holds no prefix, so the full capture with full layers dispatching is
+    required: it takes its room before the gathering partial captures, which then take what is left, and the
+    dispatching partial ones after them."""
+    planner = SimpleNamespace(full_layers_from=0, full_layers_dispatch=False)
+    # 40 MB full, 10 MB dispatching: 50 MB left, two gathering partials, then two dispatching partials
+    assert _captures(monkeypatch, 100, 40, 10, planner=planner) == ([1, 2], [1, 2])
+
+
+def test_bounded_gather_is_read_from_this_models_full_layers(monkeypatch):
+    """Only this model's full layers with the cutoff decide whether its gathering capture holds no long prefix."""
+    planner = SimpleNamespace(full_layers_from=0)
+    monkeypatch.setattr(runtime_module, "get_tt_ccl", lambda mesh: SimpleNamespace(sparse_kv_dispatch_planner=planner))
+    rt = object.__new__(TtPrefillRuntime)
+    rt.config = SimpleNamespace(chunk_size=1, max_seq_len=8)
+    rt.mesh_device = None
+
+    def layer(rows, full_layers_from=0):
+        mla = SimpleNamespace(
+            _full_layers_from=full_layers_from,
+            _sparse_kv_gather_buffer=SimpleNamespace(shape=(1, 1, rows, 1)),
+            _sparse_kv_gather_spec={"seq_len": 8},
+        )
+        return SimpleNamespace(attention=mla)
+
+    rt.model = SimpleNamespace(layers=[SimpleNamespace(), layer(4, full_layers_from=None), layer(8)])
+    assert not rt._full_layer_gather_buffer_bounded()  # a shared layer's smaller buffer does not count
+    rt.model.layers.append(layer(4))
+    assert rt._full_layer_gather_buffer_bounded()
