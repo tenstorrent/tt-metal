@@ -1570,6 +1570,108 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileCr
     }
 }
 
+// tilize_block takes one DEST section per chunk of up to half of DEST (all of it with a full sync): 32x32 tiles, 8 per
+// chunk in a 16-bit DEST and 4 in a 32-bit one, double those with a full sync. The block widths here sit on and next
+// to the chunk size, and past a whole number of chunks, so a full chunk, a partial last chunk and several chunks per
+// block all run.
+// {block width, dst_full_sync_en}
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks) {
+    const std::vector<std::array<std::uint32_t, 2>> dest16_blocks = {{8, 0}, {9, 0}, {17, 0}, {16, 1}, {17, 1}};
+    const std::vector<std::array<std::uint32_t, 2>> dest32_blocks = {{4, 0}, {5, 0}, {9, 0}, {8, 1}, {9, 1}};
+    for (bool fp32_dest_acc_en : {false, true}) {
+        for (auto& blk : fp32_dest_acc_en ? dest32_blocks : dest16_blocks) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                1,
+                blk[0],
+                QuasarTestMode::TILIZE,
+                /*dst_full_sync_en=*/blk[1] != 0,
+                fp32_dest_acc_en,
+                tt::DataFormat::Float16_b,
+                fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
+        }
+    }
+}
+
+// The same chunk boundaries with a nonzero input and output tile index per tile row (tilize_across_tile_rows.cpp):
+// the second row starts at output tile block width, so the chunks of that row land past the first row's tiles.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunksCrossTileRows) {
+    for (bool dst_full_sync_en : {false, true}) {
+        for (bool fp32_dest_acc_en : {false, true}) {
+            // One chunk and a bit more in a half-sync DEST, a partial chunk in a full-sync one.
+            const std::uint32_t width = fp32_dest_acc_en ? 5 : 9;
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                2,
+                width,
+                QuasarTestMode::TILIZE,
+                dst_full_sync_en,
+                fp32_dest_acc_en,
+                tt::DataFormat::Float16_b,
+                fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+                /*tile_shape_in_faces=*/{2, 2},
+                /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+                /*tilize_cross_tile_rows=*/true);
+        }
+    }
+}
+
+// Unpack-to-dest chunks: one Dest loan per chunk of 4 tiles (32-bit DEST), and per chunk of 8 tiles for Float16_b in a
+// 16-bit DEST.
+// {block width, dst_full_sync_en}
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChunks) {
+    for (auto& blk : std::vector<std::array<std::uint32_t, 2>>{{5, 0}, {9, 0}, {9, 1}}) {
+        run_quasar_tilize_untilize_test(
+            this->device(),
+            1,
+            blk[0],
+            QuasarTestMode::TILIZE,
+            /*dst_full_sync_en=*/blk[1] != 0,
+            /*fp32_dest_acc_en=*/true,
+            tt::DataFormat::Float32,
+            tt::DataFormat::Float32,
+            /*tile_shape_in_faces=*/{2, 2},
+            /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+            /*tilize_cross_tile_rows=*/false,
+            /*unpack_to_dest=*/true);
+    }
+    run_quasar_tilize_untilize_test(
+        this->device(),
+        1,
+        9,
+        QuasarTestMode::TILIZE,
+        /*dst_full_sync_en=*/false,
+        /*fp32_dest_acc_en=*/false,
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        /*tile_shape_in_faces=*/{2, 2},
+        /*face_r_dim=*/tt::constants::FACE_HEIGHT,
+        /*tilize_cross_tile_rows=*/false,
+        /*unpack_to_dest=*/true);
+}
+
+// Tiny tiles take the chunk of 32x32 tiles, so a block of more tiles than that still splits into sections, and the
+// tiles of a chunk sit at the tiny-tile DEST stride.
+// {faces_r, faces_c, face_r_dim}: 1x32 = {1, 2, 1}, 2x32 = {1, 2, 2}.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileDestChunks) {
+    std::vector<std::array<std::uint32_t, 3>> geometries = {{1, 2, 1}, {1, 2, 2}};
+    for (auto& geo : geometries) {
+        for (bool dst_full_sync_en : {false, true}) {
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                1,
+                dst_full_sync_en ? 17 : 9,
+                QuasarTestMode::TILIZE,
+                dst_full_sync_en,
+                /*fp32_dest_acc_en=*/false,
+                tt::DataFormat::Float16_b,
+                tt::DataFormat::Float16_b,
+                /*tile_shape_in_faces=*/{geo[0], geo[1]},
+                /*face_r_dim=*/geo[2]);
+        }
+    }
+}
+
 // Quasar Unpack TilizeA_B (tilize + reduce col max)
 // Quasar's unpack_tilizeA_B is only compatible with the reduce math kernel.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeA_B) {
@@ -1927,6 +2029,25 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
                 unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
             }
         }
+    }
+}
+
+// fast_tilize_block forwards to tilize_block on Quasar, so a block of more than one DEST chunk runs the chunked
+// sequence through it, in a 16-bit and a 32-bit DEST.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilizeDestChunks) {
+    for (bool fp32_dest_acc_en : {false, true}) {
+        unit_tests::compute::tilize::TestConfig test_config = {
+            .dst_full_sync_en = false,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .fast_tilize = true,
+            .input_single_tile_size = 2 * 1024,
+            .output_single_tile_size = 1024 * (fp32_dest_acc_en ? 4 : 2),
+            .num_tiles_r = 2,
+            .num_tiles_c = fp32_dest_acc_en ? 9 : 17,
+            .tilize_type = unit_tests::compute::tilize::TilizeType::UNPACK_A,
+            .output_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+            .golden_function = ::unit_tests::compute::gold_standard_tilize};
+        unit_tests::compute::tilize::run_single_core_tilize_program(this->device(), test_config);
     }
 }
 
