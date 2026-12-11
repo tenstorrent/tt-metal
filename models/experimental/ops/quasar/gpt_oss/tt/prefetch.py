@@ -114,8 +114,6 @@ class _Session:
         self.required_ring = 0
         self.receivers: list[tuple[int, int]] = []
         self.grid: tuple[int, int] = (1, 1)
-        self.nodes = 0
-        self.banks = 0
 
 
 def sparse_matmul(input_a, input_b, **kwargs):
@@ -360,8 +358,6 @@ def stop(device=None) -> None:
         session.space = None
         session.ring_bytes = 0
         session.required_ring = 0
-        session.nodes = 0
-        session.banks = 0
     _prepared_dense.clear()
 
 
@@ -646,8 +642,6 @@ def _ensure_pipes(device, ring_bytes: int):
     session.ring_bytes = ring_bytes
     session.receivers = receivers
     session.grid = (cols, rows)
-    session.nodes = nodes
-    session.banks = banks
     logger.info(
         f"gpt-oss prefetch: {nodes} compute nodes on grid {cols}x{rows}, "
         f"{banks} DRAM bank(s), ring {ring_bytes} bytes"
@@ -750,6 +744,7 @@ def _tile_bytes(dtype) -> int:
         getattr(ttnn, "mxfp8_e5m2", None),
         getattr(ttnn, "mxint8", None),
         getattr(ttnn, "mxfp6_e3m2", None),
+        getattr(ttnn, "mxfp6_e2m3", None),
     ):
         return 1056
     return 2048
