@@ -69,8 +69,8 @@ device_config:
 ```
 
 As in GRPO, the architecture comes from the model's HuggingFace config: `transformer_config`'s other keys (the sizes of
-a from-scratch model) are not read. `device_config.enable_fsdp`, `enable_sp`, a MoE axis and multihost runs are
-refused before a device opens.
+a from-scratch model) are not read. `device_config.enable_fsdp`, `enable_cp`, `enable_sp`, a MoE axis and multihost runs
+are refused before a device opens.
 
 ## Components
 
