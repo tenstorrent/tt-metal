@@ -9,7 +9,7 @@ same kernel sources and the same code-path defines; numeric compile-time args (b
 ``shrink(record)`` returns a smaller record with the same key: it searches a small parameter space per factory (tile
 counts, shard grids, program-config numbers), rebuilds the record and keeps the cheapest candidate whose key matches.
 
-Modelled device: Quasar on tt-sim -- compute grid 8x4, 2 DRAM banks (tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml)
+Modelled device: Quasar on tt-sim -- compute grid 8x4, 2 DRAM banks (tt_metal/soc_descriptors/quasar_32_arch.yaml)
 and 3+ MB of L1 (so the auto picker's per-core factor is always 16). Selection logic is cited in matmul.md.
 """
 
@@ -24,7 +24,7 @@ import math
 # --------------------------------------------------------------------------------------------------------------------
 DEVICE_GRID = (8, 4)  # tt-sim Quasar compute_with_storage_grid_size (x cols, y rows)
 MAX_X, MAX_Y = 8, 4
-NUM_DRAM_BANKS = 2  # quasar_32_arch_ttsim.yaml: two DRAM channels
+NUM_DRAM_BANKS = 2  # quasar_32_arch.yaml: two DRAM channels
 PER_CORE_FACTOR = 16  # get_per_core_factor(): 16x16 tiles always fit Quasar L1 (matmul_program_config.cpp:47)
 TILE = 32
 BLOCK_FLOATS = ("BFLOAT8_B", "BFLOAT4_B")

@@ -104,7 +104,7 @@ QUASAR_STATUS = {
     ),
     "ttnn.experimental.topk_router_gpt": (
         "Metal 2.0 host, but needs >= 8 DRAM-bank-aligned worker cores (topk_router_gpt_program_factory.cpp:99-106); "
-        "Quasar (tt-sim soc quasar_32_arch_ttsim.yaml) has 2 DRAM channels -> TT_FATAL"
+        "Quasar (tt-sim soc quasar_32_arch.yaml) has 2 DRAM channels -> TT_FATAL"
     ),
     "ttnn.moe_routing_remap": _GEN1,
     "ttnn.dram_prefetcher": (
