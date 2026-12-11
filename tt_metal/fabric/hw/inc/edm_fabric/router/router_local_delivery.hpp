@@ -66,7 +66,6 @@ struct PendingAtomic {
 static_assert(sizeof(PendingAtomic) == 16);
 
 constexpr uint32_t PENDING_NEEDS_CMD_BUF_SYNC = 1u << 16;
-constexpr uint32_t PENDING_SKIP_FIRST_POLL = 1u << 17;
 
 // Opportunistic 1-read global write-ACK fast path is valid only when every non-posted write on LOCAL_DELIVERY_NOC is
 // tracked by this ERISC's software counter (same predicate as flush_write_to_noc_pipeline).
@@ -135,7 +134,7 @@ __attribute__((noinline, cold, optimize("Os"))) bool defer_or_issue_flushed_atom
     auto& slot = pending_atomics_table<ENABLED>().slots[key];
     slot.noc_addr = addr;
     slot.value = value;
-    slot.state = trid_mask | PENDING_NEEDS_CMD_BUF_SYNC | (check_fast_path ? 0u : PENDING_SKIP_FIRST_POLL);
+    slot.state = trid_mask | PENDING_NEEDS_CMD_BUF_SYNC;
     return true;
 }
 

@@ -118,31 +118,43 @@ void kernel_main() {
                 invalidate_l1_cache();
             }
         }
-        const uint32_t flush_every = use_fused;  // 0 = plain writes + 1 final flushed atomic; K>0 = flush every K pkts
+        const uint32_t flush_every =
+            use_fused;  // 0 = plain writes + 1 final flushed atomic; K>0 (pow2) = flush every K pkts
+        const uint32_t flush_mask = flush_every - 1u;
+        // Pre-build plain and fused headers outside the timed loop and inject non-blockingly (matching test_tt_fabric
+        // benchmark_mode) so VC0 saturates the router instead of being worker-injection bound.
+        auto* plain_hdr = pkt_hdr;
+        auto* fused_hdr = PacketHeaderPool::allocate_header();
+        tt::tt_fabric::fabric_set_unicast_route(
+            fused_hdr, static_cast<uint16_t>(dst_chip_id), static_cast<uint16_t>(dst_mesh_id));
+        const uint64_t dst_l1_noc = get_noc_addr(dst_data_noc_x, dst_data_noc_y, dst_data_base_addr);
+        plain_hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_l1_noc}, page_bytes);
+        fused_hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst_l1_noc, sem_noc_addr, 1u, use_flush != 0},
+            page_bytes);
+        const uint32_t plain_hdr_addr = reinterpret_cast<uint32_t>(plain_hdr);
+        const uint32_t fused_hdr_addr = reinterpret_cast<uint32_t>(fused_hdr);
+
         const uint64_t start_ts = get_timestamp();
         for (uint32_t i = 0; i < num_rounds; ++i) {
-            const uint64_t dst_l1_noc =
-                get_noc_addr(dst_data_noc_x, dst_data_noc_y, dst_data_base_addr + (i & 3u) * page_bytes);
-            const bool do_flush_pkt = (flush_every != 0) && (((i + 1u) % flush_every) == 0);
-            if (do_flush_pkt) {
-                pkt_hdr->to_noc_fused_unicast_write_atomic_inc(
-                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst_l1_noc, sem_noc_addr, 1u, use_flush != 0},
-                    page_bytes);
-            } else {
-                pkt_hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_l1_noc}, page_bytes);
-            }
+            const uint32_t hdr_addr =
+                (flush_every != 0 && (((i + 1u) & flush_mask) == 0)) ? fused_hdr_addr : plain_hdr_addr;
             sender.wait_for_empty_write_slot();
             sender.send_payload_without_header_non_blocking_from_address(src_l1_addr, page_bytes);
-            sender.send_payload_flush_blocking_from_address(
-                reinterpret_cast<uint32_t>(pkt_hdr), sizeof(PACKET_HEADER_TYPE));
+            sender.send_payload_flush_non_blocking_from_address(hdr_addr, sizeof(PACKET_HEADER_TYPE));
         }
         // Final flushed atomic guarantees all num_rounds packets have landed on [0,1] before stopping timer.
         if (flush_every == 0) {
-            pkt_hdr->to_noc_unicast_atomic_inc(
+            auto* final_hdr = PacketHeaderPool::allocate_header();
+            tt::tt_fabric::fabric_set_unicast_route(
+                final_hdr, static_cast<uint16_t>(dst_chip_id), static_cast<uint16_t>(dst_mesh_id));
+            final_hdr->to_noc_unicast_atomic_inc(
                 tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, 1u, true});
             sender.wait_for_empty_write_slot();
             sender.send_payload_flush_blocking_from_address(
-                reinterpret_cast<uint32_t>(pkt_hdr), sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uint32_t>(final_hdr), sizeof(PACKET_HEADER_TYPE));
+        } else {
+            noc_async_writes_flushed();
         }
         const uint64_t elapsed = get_timestamp() - start_ts;
         sync_words[2] = static_cast<uint32_t>(elapsed & 0xFFFFFFFFu);

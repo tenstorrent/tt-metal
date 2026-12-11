@@ -700,8 +700,8 @@ FORCE_INLINE bool trid_writes_sent_within(uint32_t trid) {
 
 // How many of the oldest uncredited slots are due this pass: 0, or the retired rest of the oldest one's group.
 template <uint32_t GROUP_SIZE, uint32_t NUM_SLOTS>
-FORCE_INLINE uint32_t
-slots_due_for_credit(ReceiverChannelProgress& progress, uint32_t next_index, bool handled_packet) {
+FORCE_INLINE uint32_t slots_due_for_credit(
+    ReceiverChannelProgress& progress, uint32_t next_index, bool handled_packet, bool flush_pending = false) {
     const uint32_t waiting = progress.uncredited;
     if constexpr (GROUP_SIZE == 1) {
         // Due once a slot waits, without credit_this_pass_slot one other than this pass's (no partial groups, so no
@@ -713,8 +713,11 @@ slots_due_for_credit(ReceiverChannelProgress& progress, uint32_t next_index, boo
             progress.idle_passes_with_partial_group = 0;
             is_due = waiting > GROUP_SIZE;
         } else {
+            // While a channel is paused waiting for its own flushed atomic, keep crediting full groups immediately,
+            // but do not count the flush wait as idle passes that split a partial completion group mid-stream.
             is_due = waiting >= GROUP_SIZE ||
-                     (waiting != 0 && ++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
+                     (waiting != 0 && !flush_pending &&
+                      ++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
         }
         if (!is_due) {
             return 0;
@@ -753,13 +756,18 @@ FORCE_INLINE void accumulate_completion_credits(
 // Credits VC's oldest uncredited slots when they are due and their writes have left; returns whether it did.
 template <size_t VC, typename CreditSender>
 FORCE_INLINE bool credit_completions(
-    ReceiverChannelProgress& progress, const SlotSourcesOf<VC>& sources, bool handled_packet, CreditSender& credits) {
+    ReceiverChannelProgress& progress,
+    const SlotSourcesOf<VC>& sources,
+    bool handled_packet,
+    CreditSender& credits,
+    bool flush_pending = false) {
     constexpr uint32_t completion_group_size = ReceiverChannel<VC>::completion_group_size;
     constexpr uint32_t num_slots = ReceiverChannel<VC>::num_slots;
     static_assert(completion_group_size >= 1 && completion_group_size <= 4 && completion_group_size <= num_slots);
     const uint32_t next_index = progress.next_index;
     const uint32_t waiting = progress.uncredited;
-    const uint32_t count = slots_due_for_credit<completion_group_size, num_slots>(progress, next_index, handled_packet);
+    const uint32_t count =
+        slots_due_for_credit<completion_group_size, num_slots>(progress, next_index, handled_packet, flush_pending);
     if (count == 0) {
         return false;
     }
@@ -828,7 +836,8 @@ FORCE_INLINE void step(
     timer.open();
     const bool handled_packet = receive<VC>(progress, sources, downstreams, flags, arrived, my_chip);
     timer.close();
-    const bool credited = credit_completions<VC>(progress, sources, handled_packet, credits);
+    const bool credited =
+        credit_completions<VC>(progress, sources, handled_packet, credits, pass_flags::channel_pending<VC>(flags));
     if constexpr (VC != kReceiveRelayKey) {
         pass_flags::mark_credit_due(flags, credited);
     }
@@ -898,36 +907,47 @@ struct ReceiverChannelStates : Each<receiver_channel_keys, ReceiverChannelState>
 // Out-of-line cold helpers for non-blocking flushed atomics (instantiated only when enable_nonblocking_atomic_flush).
 // `flags` is passed by value (never by reference) so GCC keeps it in its loop-carried register, `pending_atomics`
 // lives in .bss, and `cold` keeps GCC oriented toward the non-flushing fall-through path.
+// Splitting `issue_settled_atomics` out of `poll_pending_atomics_once` keeps the "still pending" poll a zero-spill
+// leaf function (no callee-saved prologue/epilogue when nothing settled).
+template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
+__attribute__((noinline, cold, optimize("Os"))) Flags issue_settled_atomics(uint32_t f, uint32_t settled_mask) {
+    while (settled_mask != 0) {
+        const size_t key = lowest_bit(settled_mask);
+        settled_mask = without_lowest_bit(settled_mask);
+        const auto& a = pending_atomics_table<ENABLED>().slots[key];
+        issue_local_atomic_inc(a.noc_addr, a.value);
+        pass_flags::clear_pending_key(f, key);
+    }
+    pass_flags::sync_any_pending_summary(f);
+    return static_cast<Flags>(f);
+}
+
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
 __attribute__((noinline, cold, optimize("Os"))) Flags poll_pending_atomics_once(Flags flags) {
-    uint32_t f = static_cast<uint32_t>(flags);
+    const uint32_t f = static_cast<uint32_t>(flags);
     constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
     // On single-VC routers with global write-ACK tracking, 1 global counter read is exact and sufficient (no other VC
-    // can delay it). On multi-VC routers, skip the extra global read and poll up to 4 per-channel TRIDs directly in
-    // one overlapped NIU read group (~1 MMIO read latency).
+    // can delay it). On multi-VC routers, skip the extra global read and poll per-channel TRIDs directly.
     if constexpr (!multi_channel && can_use_global_write_ack_fast_path) {
         constexpr size_t key = ReceiverChannelStates::loop_local_vc;
         auto& a = pending_atomics_table<ENABLED>().slots[key];
-        if ((a.state & PENDING_SKIP_FIRST_POLL) != 0) {
-            a.state &= ~PENDING_SKIP_FIRST_POLL;
+        if ((a.state & PENDING_NEEDS_CMD_BUF_SYNC) != 0) {
+            a.state &= ~PENDING_NEEDS_CMD_BUF_SYNC;
             return flags;
         }
         if (ncrisc_noc_nonposted_writes_flushed(LOCAL_DELIVERY_NOC)) {
             a.state = 0;
-            issue_local_atomic_inc(a.noc_addr, a.value);
-            pass_flags::clear_pending_key(f, key);
+            return issue_settled_atomics<Flags, ENABLED>(f, 1u << key);
         }
+        return flags;
     } else {
         uint32_t pending = pass_flags::pending_keys(f);
+        uint32_t settled_mask = 0;
         while (pending != 0) {
             const size_t key = lowest_bit(pending);
             pending = without_lowest_bit(pending);
             auto& a = pending_atomics_table<ENABLED>().slots[key];
             uint32_t st = a.state;
-            if ((st & PENDING_SKIP_FIRST_POLL) != 0) {
-                a.state = st & ~PENDING_SKIP_FIRST_POLL;
-                continue;
-            }
             if ((st & PENDING_NEEDS_CMD_BUF_SYNC) != 0) {
                 // Counters.md:43: observe and consume NOC_CMD_CTRL == 0 before trusting NIU_MST_REQS_OUTSTANDING_ID.
                 if (!noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes)) {
@@ -935,16 +955,17 @@ __attribute__((noinline, cold, optimize("Os"))) Flags poll_pending_atomics_once(
                 }
                 st &= ~PENDING_NEEDS_CMD_BUF_SYNC;
             }
-            st = poll_unproven_trids(st);
-            a.state = st;
-            if (st == 0) {
-                issue_local_atomic_inc(a.noc_addr, a.value);
-                pass_flags::clear_pending_key(f, key);
+            const uint32_t rem = poll_unproven_trids(st);
+            a.state = rem;
+            if (rem == 0) {
+                settled_mask |= (1u << key);
             }
         }
+        if (settled_mask != 0) {
+            return issue_settled_atomics<Flags, ENABLED>(f, settled_mask);
+        }
+        return flags;
     }
-    pass_flags::sync_any_pending_summary(f);
-    return static_cast<Flags>(f);
 }
 
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
