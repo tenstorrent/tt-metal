@@ -1144,10 +1144,6 @@ class TtIndexerBase:
                 ttnn.deallocate(qr_local)
         if self._ssmax:
             q = self._ssmax_scale_rows(q, query_scale_terms, q_heads_dtype)
-        elif q.dtype != q_heads_dtype:  # hidden-state queries leave the fused matmul in bf16
-            q_cast = ttnn.typecast(q, q_heads_dtype)
-            ttnn.deallocate(q)
-            q = q_cast
         # The heads and their RoPE go to L1 when the per-call Hadamard writes the scored query to DRAM after them:
         # ring_indexer_score_dsa writes its logits where q is.
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(

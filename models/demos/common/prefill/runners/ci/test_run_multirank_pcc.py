@@ -1311,6 +1311,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/ml4-glm53-1m-text-perf"))
         self.assertNotIn("PREFILL_KV_ERROR_BARS", producer)
         self.assertIn("PCC GATE SKIPPED", result.stdout)
+        # Its evidence has its own directory, so the accuracy launch's in the same CI job is not overwritten.
+        self.assertTrue((Path(self.root) / "prefill_summaries" / "pcc" / "mistral_large_4_sc1_4x4_perf").is_dir())
         probes = self.one_record(records, "summary")["args"]
         probes = probes[probes.index("--probe-chunks") + 1]
         _, glm_records = self.run_harness("glm53", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])

@@ -1,5 +1,5 @@
 {
- "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on a 130 W Galaxy, 2026-12-10: two clean runs, whose 288 NRMSE values were bit-identical; nrmse_max = 1.25 x max clean NRMSE, 1 - pcc_min = 1.25 x max clean (1 - PCC); window: the positions the bars were derived on (the 7680-token request's KV rows), scored at every request length",
+ "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on a 130 W Galaxy, 2026-12-10: two clean runs, whose 144 NRMSE values a run were bit-identical; nrmse_max = 1.25 x max clean NRMSE, 1 - pcc_min = 1.25 x max clean (1 - PCC); window: the positions the bars were derived on (the 7680-token request's KV rows), scored at every request length",
  "window": [0, 7680],
  "layers": {
   "0": {"nope": {"pcc_min": 0.999572, "nrmse_max": 0.0327}, "pe": {"pcc_min": 0.99998, "nrmse_max": 0.0078}},

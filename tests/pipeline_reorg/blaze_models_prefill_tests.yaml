@@ -1833,8 +1833,8 @@
 # Mistral Large 4, launched as the GLM-5.3 SC1 job above: all 72 layers as two 4x4 stages (35 + 37 layers at the
 # default cut), one per tray half (the only layout the adapter accepts). Two launches. [1/2] accuracy (sc1_4x4), batch
 # 1, against the serving golden: 7680 tokens (three 2,560-token chunks), every layer's KV held to its own PCC and NRMSE
-# bars; no perf gate. [2/2] perf only (sc1_4x4_perf), as GLM-5.4's legs: a 1M request of real text (the golden's 8192
-# prompt tokens, then GLM-5.3's 1M CI text re-tokenized for this model), timed at GLM-5.3 sc1_4x4's probes and gated
+# bars; no perf gate. [2/2] perf only (sc1_4x4_perf), as GLM-5.4's legs: a 1M request of real text (GLM-5.3's 1M CI
+# text re-tokenized for this model), timed at GLM-5.3 sc1_4x4's probes and gated
 # two-sided on perf_baselines.json mistral_large_4/sc1_4x4_perf (14kw), so the job runs on the high-power pool, and a
 # missing baseline fails it. [2/2] is skipped when [1/2] fails.
 # Reads the prepared 4x4 weight cache, the serving golden and the 1M perf text under /mnt/weka/model-cache/scratch/

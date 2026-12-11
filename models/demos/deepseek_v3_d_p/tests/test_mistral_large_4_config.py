@@ -39,7 +39,6 @@ MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_la
 STAGES = [(0, 35), (35, 37)]  # the default layout: two 4x4 stages on one Galaxy, cut at 35 (the manifest's)
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
-# A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
 
 KV_CONSUMER_LAYERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
 # Layers that reuse the previous full layer's top-k; every other layer runs its own indexer.

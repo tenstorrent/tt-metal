@@ -421,9 +421,10 @@ case "${MODEL}" in
     if [ "${CONFIG}" = sc1_4x4_perf ]; then
       # Perf only, as GLM-5.4's legs: a 1,044,480-token request of real text and real weights, timed at the probes
       # GLM-5.3's sc1_4x4 gates (the same request length and 2560-token chunks) and gated two-sided on
-      # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is the
-      # serving golden's 8192 prompt tokens followed by GLM-5.3's 1M CI text re-tokenized for this model
-      # (ml4-glm53-1m-text-perf/README.md); the producer reads only its token ids.
+      # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is
+      # GLM-5.3's 1M CI text re-tokenized for this model (ml4-glm53-1m-text-perf/README.md); the producer reads only
+      # its token ids. Its evidence goes to its own directory, so the accuracy launch's in the same job is kept.
+      EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
       PERF_ONLY=1
       READY_RANKS=2
       REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
