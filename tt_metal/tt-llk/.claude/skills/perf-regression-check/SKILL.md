@@ -75,7 +75,9 @@ Show the verdict, the top regressions, and the improvements if any. Point at
   configuration column changes the point key. A rename recorded in
   `tests/python_tests/helpers/perf/test_schemas.py` (`test_name_aliases`,
   `aliases`) is mapped to the current name on both sides first and still
-  matches; an unrecorded one does not. When no point matches, the compare exits
+  matches; an unrecorded one does not. A side without a column listed in the
+  entry's `column_defaults` gets that default, so a new swept column still
+  matches its old points. When no point matches, the compare exits
   with "No points compared" before writing a report: that is a key mismatch,
   not a crash. When only a few points match, a clean verdict covers just those
   points. In the multi-module CI gate, one module can lose every match while
