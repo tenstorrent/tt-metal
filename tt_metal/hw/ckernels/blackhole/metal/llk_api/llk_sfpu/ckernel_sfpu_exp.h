@@ -19,6 +19,7 @@
 #include "ckernel_sfpu_recip.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
+#include "llk_assert.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -739,7 +740,7 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
 // _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
 // sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
 // give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
-// float32-scale form, which calculate_exponential (exp_tile, exp_scaled_tile) uses, has its own name:
+// float32-scale form, which calculate_exponential (exp_tile) uses, has its own name:
 // _ckernel_sfpu_exp_accurate_fp32_scale_.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
@@ -756,6 +757,13 @@ template <
     int ITERATIONS = 8,
     bool CLAMP_NEGATIVE = true>
 void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP32) {
+    if constexpr (SCALE_EN) {
+        // The scale is float32 bits. A bfloat16 scale passed without its << 16 reads as a subnormal (zero exponent,
+        // non-zero mantissa), which the SFPU flushes to zero: every output would silently be exp(0).
+        LLK_ASSERT(
+            (exp_base_scale_factor & 0x7F800000u) != 0 || (exp_base_scale_factor & 0x007FFFFFu) == 0,
+            "exp scale is a subnormal float32: a bfloat16 scale passed as float32 bits?");
+    }
     if constexpr (!APPROXIMATION_MODE) {
         if constexpr (!is_fp32_dest_acc_en) {
             // bfloat16-accurate path: hand-tuned TTI exp_21f kernel.

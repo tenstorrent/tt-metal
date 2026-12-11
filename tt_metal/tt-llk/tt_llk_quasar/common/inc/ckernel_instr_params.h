@@ -471,7 +471,7 @@ struct p_sfpu
     // Quasar currently accepts only this unscaled value.
     constexpr static std::uint32_t kCONST_1_FP16B = 0x3F80;
     // float32 encoding of 1.0: the default scale of the exp LLK (calculate_exponential) and of the
-    // exp_tile_init / exp_scaled_tile_init template scale.
+    // exp_tile_init template scale.
     constexpr static std::uint32_t kCONST_1_FP32 = 0x3F800000;
 };
 

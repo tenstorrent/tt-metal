@@ -4,9 +4,9 @@
 Accurate exp with an input scale: exp(s * x) through calculate_exponential with SCALE_EN.
 
 The kernel takes s as an fp32 bit pattern. The compute API reaches it two ways:
-  * exp_tile passes a bf16 scale in the high half (scale << 16), so its scales are the
-    ones exact in bf16 (BF16_SCALES);
-  * exp_scaled_tile passes the fp32 scale as is (FP32_SCALES, not exact in bf16).
+  * exp_tile with ScaleDType::Bf16 (the default) passes a bf16 scale in the high half
+    (scale << 16), so its scales are the ones exact in bf16 (BF16_SCALES);
+  * exp_tile with ScaleDType::Fp32 passes the fp32 scale as is (FP32_SCALES, not exact in bf16).
 A kernel that dropped the low 16 bits of an FP32_SCALES scale would miss this golden:
 about 0.85 % at |s * x| = 80 for 1/sqrt(128), and 30 % for -log2(e). The step budgets in
 _max_ulp are tight enough to see the first.
@@ -36,7 +36,7 @@ FORMATS = [
 
 # Scales exact in bf16, as exp_tile passes them: 1.5 and -0.5.
 BF16_SCALES = [0x3FC00000, 0xBF000000]
-# Scales that are not exact in bf16, as exp_scaled_tile passes them: 1/sqrt(128) and -log2(e).
+# Scales that are not exact in bf16, as exp_tile passes them with ScaleDType::Fp32: 1/sqrt(128) and -log2(e).
 FP32_SCALES = [0x3DB504F3, 0xBFB8AA3B]
 
 # The largest |s * x| swept: under the bf16 overflow at 88.7, and exp(-80) is still a

@@ -5,8 +5,8 @@
 // Driver for the accurate exp with an input scale: calculate_exponential<false, ..., SCALE_EN = true> from the metal
 // llk_api tree (hw/ckernels/<arch>/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h), over VectorMode::RC.
 //
-// calculate_exponential takes the scale as an fp32 bit pattern (SFPU_UNARY_SCALAR). exp_tile passes its bf16 scale
-// in the high half (scale << 16), exp_scaled_tile passes a full fp32 one; test_sfpu_exp_scaled.py sweeps both kinds.
+// calculate_exponential takes the scale as an fp32 bit pattern (SFPU_UNARY_SCALAR). exp_tile passes a ScaleDType::Bf16
+// scale in the high half (scale << 16) and a ScaleDType::Fp32 one as is; test_sfpu_exp_scaled.py sweeps both kinds.
 // The DEST mode picks the kernel: a 16-bit DEST runs the bf16 replay body, a 32-bit DEST the fp32 one.
 
 #include <cstdint>

@@ -30,13 +30,13 @@
 
 #include "llk_device_fixture.hpp"
 
-// exp_scaled_tile, the exp with a float32 input scale, against exp_tile, whose scale is a bfloat16.
+// exp_tile with a float32 input scale (ScaleDType::Fp32) against exp_tile with a bfloat16 one (the default).
 //
 // For each DEST mode and each fp32 scale s (neither exact in fp16b), one core runs reader_unary -> eltwise_sfpu ->
 // writer_unary three times over the same inputs:
-//   - exp_scaled_tile<false>(s): held against the host's exp(x * s), the product rounded to fp32;
-//   - exp_tile<false, true>(s >> 16) and exp_scaled_tile<false>(s & 0xFFFF0000): bit-identical, since exp_tile
-//     is exp_scaled_tile with the fp16b scale in the high half.
+//   - the Fp32 scale s: held against the host's exp(x * s), the product rounded to fp32;
+//   - the Bf16 scale s >> 16 and the Fp32 scale s & 0xFFFF0000: bit-identical, since a Bf16 scale is the Fp32 one
+//     with the fp16b bits in the high half.
 // fp32 DEST takes the unpack-to-dest path from Float32 CBs; bf16 DEST uses Float16_b CBs and inputs exact in bf16.
 // The inputs times s stay inside [-80, 80], where the fp32 DEST exp is within 2e-6 of the host and the bf16 DEST
 // exp within 1 %. With the scale cut to fp16b, |x * s| up to 80 misses the golden by up to 30 % (s = log2(e)).
@@ -174,8 +174,11 @@ std::string exp_tile_chain(uint32_t scale_fp16b) {
     return fmt::format("exp_tile_init(); exp_tile<false, true>(0, VectorMode::RC, 0x{:04x});", scale_fp16b);
 }
 
-std::string exp_scaled_tile_chain(uint32_t scale_fp32) {
-    return fmt::format("exp_scaled_tile_init(); exp_scaled_tile<false>(0, 0x{:08x}u);", scale_fp32);
+std::string exp_tile_fp32_scale_chain(uint32_t scale_fp32) {
+    return fmt::format(
+        "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, 8, DST_ACCUM_MODE, ScaleDType::Fp32>"
+        "(0, VectorMode::RC, 0x{:08x}u);",
+        scale_fp32);
 }
 
 void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_device, bool fp32_dest, uint32_t scale) {
@@ -184,8 +187,8 @@ void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
     const double rel_tol = fp32_dest ? kFp32ExpRelTol : kBf16ExpRelTol;
     const std::string what = fmt::format("{} DEST, scale 0x{:08x}", fp32_dest ? "fp32" : "bf16", scale);
 
-    // exp_scaled_tile against the host.
-    const auto scaled = run_chain(mesh_device, input, fp32_dest, exp_scaled_tile_chain(scale));
+    // The Fp32 scale against the host.
+    const auto scaled = run_chain(mesh_device, input, fp32_dest, exp_tile_fp32_scale_chain(scale));
     ASSERT_EQ(scaled.size(), input.size());
     size_t host_mismatches = 0;
     double max_rel_err = 0.0;
@@ -205,16 +208,16 @@ void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
     }
     log_info(
         tt::LogTest,
-        "exp_scaled_tile, {}: {} host mismatches over {} values, max relative error {:.3g}",
+        "exp_tile, Fp32 scale, {}: {} host mismatches over {} values, max relative error {:.3g}",
         what,
         host_mismatches,
         input.size(),
         max_rel_err);
     EXPECT_EQ(host_mismatches, 0u);
 
-    // exp_tile with the fp16b scale is exp_scaled_tile with that scale in the high half, bit for bit.
+    // The Bf16 scale is the Fp32 scale with the fp16b bits in the high half, bit for bit.
     const auto via_exp_tile = run_chain(mesh_device, input, fp32_dest, exp_tile_chain(scale >> 16));
-    const auto via_scaled = run_chain(mesh_device, input, fp32_dest, exp_scaled_tile_chain(scale & 0xFFFF0000u));
+    const auto via_scaled = run_chain(mesh_device, input, fp32_dest, exp_tile_fp32_scale_chain(scale & 0xFFFF0000u));
     ASSERT_EQ(via_exp_tile.size(), input.size());
     ASSERT_EQ(via_scaled.size(), input.size());
     size_t api_mismatches = 0;
@@ -223,7 +226,7 @@ void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
             if (api_mismatches < kMaxReportedMismatches) {
                 log_error(
                     tt::LogTest,
-                    "{}: element {}: exp_tile 0x{:08x}, exp_scaled_tile 0x{:08x}",
+                    "{}: element {}: Bf16 scale 0x{:08x}, Fp32 scale 0x{:08x}",
                     what,
                     i,
                     via_exp_tile[i],
@@ -243,7 +246,7 @@ void check_all_scales(const std::shared_ptr<distributed::MeshDevice>& mesh_devic
 
 }  // namespace unit_tests::compute::sfpu::exp_scaled
 
-TEST_F(LLKMeshDeviceFixture, TensixSfpuExpScaledTileFp32Dest) {
+TEST_F(LLKMeshDeviceFixture, TensixSfpuExpFp32ScaleFp32Dest) {
     using namespace unit_tests::compute::sfpu::exp_scaled;
     for (const auto& mesh_device : this->devices_) {
         if (mesh_device->arch() == tt::ARCH::QUASAR) {
@@ -253,7 +256,7 @@ TEST_F(LLKMeshDeviceFixture, TensixSfpuExpScaledTileFp32Dest) {
     }
 }
 
-TEST_F(LLKMeshDeviceFixture, TensixSfpuExpScaledTileBf16Dest) {
+TEST_F(LLKMeshDeviceFixture, TensixSfpuExpFp32ScaleBf16Dest) {
     using namespace unit_tests::compute::sfpu::exp_scaled;
     for (const auto& mesh_device : this->devices_) {
         if (mesh_device->arch() == tt::ARCH::QUASAR) {
