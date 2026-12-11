@@ -403,6 +403,10 @@ class TtPrefillTransformer(LightweightModule):
 
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
+        if mtp_predictor is not None and self.sp_factor > 1:
+            # The SP gather's shared counters: the layers make them when tp > 1; here for tp == 1, so they are never
+            # made mid-forward or inside a trace capture.
+            get_tt_ccl(mesh_device).get_mla_high_bw_gather_semaphores()
         # The MoE layers' implementation (tt/moe_impl.py; one for the whole model, the MTP layer's included): the MoE
         # block takes a packed forward's padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed;
         # TtPrefillRuntime's traced path).
@@ -1053,6 +1057,9 @@ class TtPrefillTransformer(LightweightModule):
         """``H^k -> [1, 1, 32*sp, H/tp]``: the greedy next token at ``last_row``, embedded and
         SP-broadcast so every chip can read it. ``last_row`` is the chip-major flat row carrying the
         chunk's last real position, which is ``actual_isl - 1`` only when the chunk starts on a chunk boundary.
+
+        With SP the result is borrowed (:meth:`TT_CCL.gather_rows_sp`): it holds until the next SP gather, and the
+        caller does not deallocate it. Without SP it is owned.
         """
         return self._mtp_embed_greedy(h_normed, last_row)
 
@@ -1084,7 +1091,8 @@ class TtPrefillTransformer(LightweightModule):
     def mtp_generate_embedding_selected(self, h_normed: ttnn.Tensor, lm_rows: ttnn.Tensor) -> ttnn.Tensor:
         """:meth:`mtp_generate_embedding` with the LM head's input picked on device by the one-hot ``lm_rows``.
 
-        ``lm_rows`` copies the last real row into all 32 rows, so the argmax reads row 0 only.
+        ``lm_rows`` copies the last real row into all 32 rows, so the argmax reads row 0 only. Borrowed with SP, as
+        :meth:`mtp_generate_embedding`.
         """
         assert self.lm_head is not None, "MTP generation needs the LM head (last rank, build_tail)"
         tile = select_rows(lm_rows, h_normed)

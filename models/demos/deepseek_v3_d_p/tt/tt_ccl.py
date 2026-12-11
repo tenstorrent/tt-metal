@@ -587,7 +587,7 @@ class TT_CCL:
         return self.mla_sparse_kv_gather_buffers[key]
 
     def get_mla_high_bw_all_gather_buffer(self, *, name, shape, dtype, layout):
-        """Return an MLA TP all-gather output allocated during model construction.
+        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's SP gather), made on first use.
 
         Layers execute serially, so one buffer for each fixed activation shape can be shared across the
         model.  ``shape`` is the maximum (fixed) prefill chunk shape seen by the corresponding gather.
@@ -606,8 +606,8 @@ class TT_CCL:
     def gather_rows_sp(self, rows, *, sp_axis, num_links):
         """MTP's ``[1, 1, 32, H/tp]`` rows a chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order.
 
-        high_bw_all_gather into a persistent buffer with MLA's shared counters, so it allocates no L1_SMALL. The
-        result is borrowed: it holds until the next call; callers consume it and do not deallocate it.
+        high_bw_all_gather into a persistent DRAM buffer with MLA's shared counters, so a gather adds no L1_SMALL of
+        its own. The result is borrowed: it holds until the next call; callers consume it and do not deallocate it.
         """
         s = list(rows.shape)
         sp = self.mesh_device.shape[sp_axis]
