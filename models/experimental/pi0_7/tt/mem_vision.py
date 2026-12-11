@@ -58,6 +58,9 @@ _GELU_PAST = (
 _LOFI = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=True, fp32_dest_acc_en=True, packer_l1_acc=True
 )
+_LOFI_PAST = ttnn.WormholeComputeKernelConfig(  # bf16 DST: 3-6 us less per 2-frame matmul than fp32 DST
+    math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=True, fp32_dest_acc_en=False, packer_l1_acc=True
+)
 
 
 _SDPA_PAST = ttnn.WormholeComputeKernelConfig(
@@ -134,7 +137,9 @@ class TtMemVision:
         # past-frame chips: the matmuls at LoFi (2-frame QKV / fc1 96 -> 59 us, fc2 101 -> 85, O 36 -> 24);
         # PI07_MEM_LOFI_PAST=0 keeps the tower's fidelity
         mm_past = layout.stop_at_drop and os.environ.get("PI07_MEM_LOFI_PAST", "1") == "1"
-        self._ck = (lambda d: _LOFI) if mm_past else (lambda d: d)  # noqa: E731  the 2-frame matmuls' compute config
+        self._ck = (lambda d: _LOFI_PAST) if mm_past else (lambda d: d)  # noqa: E731  the 2-frame matmuls' config
+        # past-frame chips: fc1 writes bf8 (fc2 reads half the bytes: 90 -> 61 us); PI07_MEM_FC1_BF8=0 keeps bf16
+        self.fc1_dt = ttnn.bfloat8_b if mm_past and os.environ.get("PI07_MEM_FC1_BF8", "1") == "1" else None
         # past-frame chips, plain layers: bf8 q / k / v and the SDPA at HiFi2 with bf16 DST (2 frames: 238 -> 125 us
         # alone); PI07_MEM_SDPA_PAST=0 keeps bf16 / HiFi4 / fp32 DST
         sdpa_past = layout.stop_at_drop and os.environ.get("PI07_MEM_SDPA_PAST", "1") == "1"
@@ -304,7 +309,7 @@ class TtMemVision:
             h,
             m.fc1_weight,
             bias=m.fc1_bias,
-            dtype=sg._SIGLIP_ACT_DTYPE,
+            dtype=self.fc1_dt or sg._SIGLIP_ACT_DTYPE,
             memory_config=mi,
             compute_kernel_config=self._ck(m.compute_kernel_config),
             program_config=self._pc(b, self.W // 32, n, act=self.gelu),
@@ -458,12 +463,32 @@ class TtMemVision:
             b = self.bqkv[i]
             self.bkv[i] = ttnn.slice(b, [0] * (len(b.shape) - 1) + [n // 3], list(b.shape))
 
+    def _send_h_only(self, blk, plan, zs):
+        """the drop layer on a chip that stops there and only sends h: the layer norm, no q / k / v"""
+        hs = []
+        for c, (a, b) in enumerate(self.chunks):
+            mh = self._mcs(b - a)[0]
+            z = ttnn.add(zs[c], ttnn.to_memory_config(self.E[c], mh), memory_config=mh)  # MEM-EMB: in residual
+            h = self._ln(blk, z, blk.ln1_weight, blk.ln1_bias, b - a)
+            hk = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG, output_dtype=self.kv_dt)
+            hs.append(ttnn.reshape(hk, (b - a, 1, self.P, self.W)))
+            for t in (z, h, zs[c]):
+                ttnn.deallocate(t)
+        for op in plan:
+            for h in hs:
+                ttnn.experimental.send_direct_async(h, op[1])
+        for h in hs:
+            ttnn.deallocate(h)
+        return []
+
     def _temporal_layer(self, blk, i, zs):
         if self.hslots is None:
             self._init_h()
         last = i == self.drop
         plan = self.lay.plan_last if last and self.lay.plan_last is not None else self.lay.plan
         keep_h = any(op[0] == "send_h" for op in plan)
+        if last and self.lay.stop_at_drop and all(op[0] == "send_h" for op in plan):
+            return self._send_h_only(blk, plan, zs)
         qs, ks, vs, hs, os_ = [], [], [], [], []
         for c, (a, b) in enumerate(self.chunks):
             mh = self._mcs(b - a)[0]

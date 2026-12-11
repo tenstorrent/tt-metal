@@ -89,7 +89,7 @@ Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
 | 4 cameras × 6 MEM history frames | `PI07_HISTORY=6` | 1,088 | 88.8 ms | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
 | × 6 history frames + 3 subgoals | `PI07_HISTORY=6 PI07_SUBGOALS=3` | 1,856 | 101.7 ms | 82.0 | 19.7 | 83.9 | 0.99952 (0.99960) |
 | + 6 history state tokens + RTC (d = 5) | `full_variant/test_pcc_pi07_full16.py`, `PI07_CFG=0` | 1,856 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
-| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **66.1 ms** | 42.6 | 23.5 | 44.7 | **0.99913 (0.99928)** |
+| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **65.3 ms** | 41.9 | 23.5 | 43.6 | **0.99925 (0.99934)** |
 
 The first and last rows are from 2026-12-11 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
 socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU, then the MEM frames over 4 chips per camera; the full

@@ -2134,3 +2134,25 @@ set the step time: denoise -1.1 ms.
 |---|---|---|---|---|---|---|
 | h on every MEM transfer | 67.2 ms | 42.6 | 24.6 | 46.0 | 0.99913 (0.99928) | 0.99950 |
 | **+ bf4 uncond mask** | **66.1** (min 66.0) | 42.6 | **23.5** | **44.7** | 0.99913 (0.99928) | 0.99950 |
+
+### 2026-12-11: past-frame chips: bf8 fc1 output, bf16-DST LoFi; h only at the drop layer (66.1 -> 65.3 ms)
+
+Where row 0's MEM ends now: LoFi on every MEM matmul including the newest frame (B) made B's layers ~1.7 ms faster
+but the full policy only 0.2 ms (and failed `test_tt_mem_vision.py`'s per-layer check, 0.9985 < 0.999, so not
+kept); posting B's receives after its local SDPA changed nothing. Row 0's MEM ends when C / D reach the drop layer
+plus B's ~1.5 ms tail, so C / D still set the pace. Per 2-frame layer on C (profile): matmuls ~246 us (fc2 85, fc1 ~78,
+QKV 59, O 24), SDPA ~120, 2 layer norms 42, head split 30.
+
+- **fc1 writes bf8 on the past-frame chips** (`PI07_MEM_FC1_BF8=0` restores bf16): fc2 reads half the bytes. Alone,
+  LoFi: fc2 90 -> 61 us with a bf8 input (QKV / fc1 / O barely move: bound elsewhere).
+- **LoFi with bf16 DST** there instead of fp32 DST: 3-6 us less per matmul, PCC unchanged at this size.
+- **The drop layer on C / D computes only h** (`TtMemVision._send_h_only`): with every transfer carrying h, C and D
+  sent nothing else there but still ran the QKV matmul, head split and K/V typecasts (~200 us), right where B waits.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf4 uncond mask | 66.1 ms | 42.6 | 23.5 | 44.7 | 0.99913 (0.99928) | 0.99950 |
+| **+ bf8 fc1, bf16-DST LoFi, h-only drop layer** | **65.3** (min 65.2) | **41.9** | 23.5 | **43.6** | **0.99925 (0.99934)** | 0.99959 |
+
+Also measured, not kept: the expert attention on 10 key chunks at 1,920 keys instead of 12 (alone 33.3 -> 31.1 us,
+full policy 66.3 vs 66.1 ms).
