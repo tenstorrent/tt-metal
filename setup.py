@@ -385,7 +385,6 @@ class CMakeBuild(build_ext):
             "impl/buffers/tensor_prefetcher_fifo.hpp",
             "impl/buffers/tensor_prefetcher_request.hpp",
             "impl/dispatch/kernels/**/*",
-            "impl/streaming_profiler/kernels/**/*",
             "third_party/tt-insight/include/**/*",
             "include/**/*",
             "kernels/**/*",

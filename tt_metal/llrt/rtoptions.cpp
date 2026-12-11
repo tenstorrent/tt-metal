@@ -7,7 +7,6 @@
 #include "perf_counters/router_counters_types.h"
 
 #include <algorithm>
-#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -1341,7 +1340,6 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             TT_FATAL(std::has_single_bit(mb), "TT_METAL_STREAMING_PROFILER_FIFO_MB='{}' is not a power of two", value);
             this->streaming_profiler_fifo_mb = mb;
             break;
-        }
 
         // TT_METAL_STREAMING_PROFILER_OPS_CSV
         // Path for the per-op CSV consumer; empty leaves it unregistered.

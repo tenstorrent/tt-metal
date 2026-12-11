@@ -6,9 +6,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <concepts>
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -66,11 +64,6 @@ struct Core {
 /** @brief Name of a stall zone. */
 inline constexpr std::string_view STALL_ZONE_NAME = "PROFILER-STALL";
 
-class Zone;
-class TimestampedData;
-class Event;
-class Callback;
-
 // Implementation detail.
 namespace detail {
 inline constexpr uint32_t EVENT_DESCRIPTOR_ID_BITS = 27;
@@ -126,7 +119,6 @@ protected:
         if (tsc < line.from || tsc > line.to) {
             return refill_tsc_to_steady_line(tsc);
         }
-        return line.at(tsc);
     }
 
     uint64_t device_cycles_ = 0;
@@ -224,11 +216,6 @@ class Batch;
 
 // Implementation detail.
 namespace detail {
-struct BatchData {
-    RecordSpans records;
-    uint64_t dropped_bytes = 0;
-    uint64_t stall_count = 0;
-};
 template <typename Signature>
 struct BatchParameter {};
 template <typename R, typename... Ts>

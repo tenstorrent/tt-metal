@@ -161,29 +161,6 @@ SECTIONS
     . = ALIGN(4);
   }
 
-  /* Observability event names + __FILE__ strings for the kernel profiler. Mergeable strings, so each distinct
-     string is stored once however many events reference it. .tt_event_descriptor_meta holds VMAs into here,
-     which the host rebases by this section's sh_addr. (INFO) strips SHF_ALLOC, so the section
-     never enters a PT_LOAD and costs no device memory. */
-  .tt_event_descriptor_str TT_EVENT_DESCRIPTOR_STR_VMA (INFO) :
-  {
-    __tt_event_descriptor_str_start = .;
-    KEEP(*(.tt_event_descriptor_str))
-    __tt_event_descriptor_str_end = .;
-    . = ALIGN(4);
-  }
-
-  /* Observability event descriptors: a fixed-stride array of 16-byte {descriptor_id, name_ptr, file_ptr, line}
-     records emitted by TT_EVENT_DESCRIPTOR_DEFINE_ID (hostdev/observability_event_descriptor.h), which the host walks
-     by that stride. (INFO) for the same reason as above. */
-  .tt_event_descriptor_meta TT_EVENT_DESCRIPTOR_META_VMA (INFO) :
-  {
-    __tt_event_descriptor_meta_start = .;
-    KEEP(*(.tt_event_descriptor_meta))
-    __tt_event_descriptor_meta_end = .;
-    . = ALIGN(4);
-  }
-
 #if defined(TYPE_FIRMWARE) || (defined(COMPILE_FOR_NCRISC) && defined(ARCH_WORMHOLE))
   .text TEXT_START :
 #else
