@@ -209,7 +209,8 @@ def test_readout_fused_kernel(mesh_device):
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     fused()()
     ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
-    emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
+    product = ungated * gate_t.float().reshape(total, -1)
+    emulated, emulated_away = product.bfloat16(), _bf16_away(product)
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
     def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0, gate_mode: int = 2):
@@ -242,7 +243,7 @@ def test_readout_fused_kernel(mesh_device):
         fused_gated(gate_pass)()
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        mismatches = int((gated != emulated).sum())
+        mismatches = min(int((gated != emulated).sum()), int((gated != emulated_away).sum()))
         gated_ms = _traced_ms(mesh_device, fused_gated(gate_pass))
         logger.info(
             f"readout fused gated (gate_pass={gate_pass}): {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs "
@@ -367,14 +368,15 @@ def test_readout_fused_kernel(mesh_device):
     g_s = _to_device(g_s_t, mesh_device, ttnn.bfloat16)
     o32 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     kernels.readout_fused(q_s, st_s, w_tt, o32, row0=row0s, frame_stride=slots)
-    emu_s = (ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)).bfloat16()
+    prod_s = ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)
+    emu_s, emu_s_away = prod_s.bfloat16(), _bf16_away(prod_s)
     for gate_mode, gate_pass in ((3, False), (2, False), (1, True)):
         o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
         kernels.readout_fused(
             q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s, gate_mode=gate_mode, gate_pass=gate_pass
         )
         got = ttnn.to_torch(o16).reshape(totals, -1)
-        bad = int((got != emu_s).sum())
+        bad = min(int((got != emu_s).sum()), int((got != emu_s_away).sum()))
         logger.info(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} of {got.numel()} differ")
         if bad:
             failures.append(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} differ")
@@ -384,6 +386,12 @@ def test_readout_fused_kernel(mesh_device):
         probe_ms = _traced_ms(mesh_device, fused(skip=skip))
         logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
     assert not failures, "; ".join(failures)
+
+
+def _bf16_away(x: torch.Tensor) -> torch.Tensor:
+    """fp32 -> bf16 to nearest, ties away from zero (SFPSTOCHRND's rounding), as bf16."""
+    bits = x.float().contiguous().view(torch.int32)
+    return ((bits + 0x8000) & ~0xFFFF).view(torch.float32).bfloat16()
 
 
 def _bf16_ulp(y: torch.Tensor) -> torch.Tensor:
