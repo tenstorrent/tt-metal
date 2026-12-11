@@ -43,12 +43,20 @@ PRO_CFG = {"pro10": "standard (10 options)", "pro4": "standard (4 options)", "pr
 POST = {"direct": "Answer with the option's letter from the given choices directly.",
         "cot": "Answer the preceding multiple choice question. The last line of your response should be of the following "
                "format: 'Answer: $LETTER' (without quotes) where LETTER is one of options. Think step by step before "
-               "answering."}  # fmt: skip
+               "answering.",
+        # C's release task (tt-inference-server e8f5a543f, lmms-eval mmmu_pro_standard_cot_shuffled): "following"
+        "cot_c": "Answer the following multiple choice question. The last line of your response should be of the "
+                 "following format: 'Answer: $LETTER' (without quotes) where LETTER is one of options. Think step by "
+                 "step before answering."}  # fmt: skip
 PROMPT = "direct"
+TEXT_FIRST = False  # the TT lmms client sends the text part first, then the images
+# C's Answer-line parser (card_vision/utils.py), read before the MMMU letter heuristics
+ANSWER_LINE_RE = re.compile(r"Answer\s*:\s*[*_]*\s*\$?\s*\(?([A-Z])\)?(?![A-Za-z])")
 
 
-def load_pro(root, cfg):
-    """MMMU-Pro (MMMU/MMMU_Pro parquet) as MMMU-style rows; vision: the question is the image itself"""
+def load_pro(root, cfg, sort=True):
+    """MMMU-Pro (MMMU/MMMU_Pro parquet) as MMMU-style rows; vision: the question is the image itself.
+    sort=False keeps the HF dataset order (parquet shards in name order), which the seeded shuffle needs"""
     rows = []
     for f in sorted(glob.glob(os.path.join(os.path.expanduser(root), PRO_CFG[cfg], "*.parquet"))):
         rows += pd.read_parquet(f).to_dict("records")
@@ -56,7 +64,8 @@ def load_pro(root, cfg):
         r["question_type"] = "multiple-choice"
         if cfg == "provision":
             r["question"], r["image_1"], r["vision"] = "<image 1>", r.pop("image"), True
-    rows.sort(key=lambda r: r["id"])
+    if sort:
+        rows.sort(key=lambda r: r["id"])
     return rows
 
 
@@ -64,7 +73,7 @@ def build(r):
     opts = options_of(r)
     q = r["question"]
     if r.get("vision"):  # MMMU-Pro vision: question + options are in the image
-        q += "\n\n" + (POST["cot"] if PROMPT == "cot" else "Answer with the option letter from the given choices directly.")
+        q += "\n\n" + (POST[PROMPT] if PROMPT.startswith("cot") else "Answer with the option letter from the given choices directly.")
     elif r["question_type"] == "multiple-choice" and opts:
         q += "\n" + "\n".join(f"{chr(65 + i)}. {o}" for i, o in enumerate(opts))
         q += "\n\n" + POST[PROMPT]
@@ -81,7 +90,10 @@ def build(r):
             continue
         b = im["bytes"] if isinstance(im, dict) else im
         content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b).decode()}})
-    content.append({"type": "text", "text": q})
+    if TEXT_FIRST:
+        content.insert(0, {"type": "text", "text": q})
+    else:
+        content.append({"type": "text", "text": q})
     return content, opts
 
 
@@ -172,9 +184,13 @@ def eval_open(gold, preds):
     return False
 
 
-def ask(url, model, content, max_tokens, thinking, timeout, effort=None, temperature=0.0):
+def ask(url, model, content, max_tokens, thinking, timeout, effort=None, temperature=0.0, top_p=None, top_k=None):
     body = {"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": max_tokens,
             "temperature": temperature}  # fmt: skip
+    if top_p is not None:
+        body["top_p"] = top_p
+    if top_k is not None:
+        body["top_k"] = top_k
     if thinking and effort:
         body["chat_template_kwargs"] = {"reasoning_effort": effort}
     if not thinking:
@@ -204,27 +220,51 @@ def main():
     ap.add_argument("--thinking", action="store_true")
     ap.add_argument("--effort", default=None, help="with --thinking: chat_template_kwargs reasoning_effort (Shield: high)")
     ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--top-k", type=int, default=None)
+    ap.add_argument("--order", default="stride", choices=["stride", "shuffle1234"],
+                    help="--n subset: every len/n-th row (id order), or the first n of C's seed-1234 shuffle of the HF order")
+    ap.add_argument("--text-first", action="store_true", help="text part before the images (the TT lmms client)")
+    ap.add_argument("--card", action="store_true",
+                    help="Shield/card sampling: thinking, effort high, T 1.0, top_p 0.95, top_k 20, text first")
     ap.add_argument("--timeout", type=float, default=1800)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    global PROMPT
-    PROMPT = a.prompt
-    rows = load(a.data) if a.dataset == "mmmu" else load_pro(a.pro_root, a.dataset)
-    if a.n:
+    if a.card:
+        a.thinking, a.effort, a.temperature, a.top_p, a.top_k, a.text_first = True, a.effort or "high", 1.0, 0.95, 20, True
+    global PROMPT, TEXT_FIRST
+    PROMPT, TEXT_FIRST = a.prompt, a.text_first
+    shuffled = a.order == "shuffle1234"
+    rows = load(a.data) if a.dataset == "mmmu" else load_pro(a.pro_root, a.dataset, sort=not shuffled)
+    if shuffled:
+        import random
+
+        order = list(range(len(rows)))
+        random.Random(1234).shuffle(order)
+        rows = [rows[i] for i in order]
+        if a.n:
+            rows = rows[: a.n]
+    elif a.n:
         rows = rows[:: max(1, len(rows) // a.n)][: a.n]
     model = a.model or json.load(urllib.request.urlopen(a.url + "/v1/models"))["data"][0]["id"]
 
     def one(r):
         content, opts = build(r)
         try:
-            resp, usage, dt = ask(a.url, model, content, a.max_tokens, a.thinking, a.timeout, a.effort, a.temperature)
+            resp, usage, dt = ask(a.url, model, content, a.max_tokens, a.thinking, a.timeout, a.effort, a.temperature,
+                                   a.top_p, a.top_k)  # fmt: skip
             err = None
         except Exception as e:  # noqa: BLE001  (recorded per question, counted wrong)
             resp, usage, dt, err = "", {}, 0.0, repr(e)
         rec = dict(id=r["id"], type=r["question_type"], answer=r["answer"], response=resp, usage=usage, s=dt, err=err)
         if r["question_type"] == "multiple-choice" and opts:
             choices = [chr(65 + i) for i in range(len(opts))]
-            pred = parse_mc(resp, choices, dict(zip(choices, opts)))
+            pred = None
+            if PROMPT.startswith("cot"):  # C: the last "Answer:" line, if its letter is an option
+                m = ANSWER_LINE_RE.findall(resp)
+                pred = m[-1] if m and m[-1] in choices else None
+            if pred is None:
+                pred = parse_mc(resp, choices, dict(zip(choices, opts)))
             rec.update(pred=pred, correct=pred == r["answer"], unparsed=pred is None)
         else:
             gold = r["answer"]
@@ -251,7 +291,8 @@ def main():
     acc = sum(r["correct"] for r in recs) / max(n, 1)
     summ = dict(n=n, acc=acc, unparsed=sum(r["unparsed"] for r in recs), errors=sum(r["err"] is not None for r in recs),
                 wall_s=time.time() - t0, model=model, thinking=a.thinking, effort=a.effort,
-                max_tokens=a.max_tokens, conc=a.conc, temperature=a.temperature,
+                max_tokens=a.max_tokens, conc=a.conc, temperature=a.temperature, top_p=a.top_p, top_k=a.top_k,
+                prompt=a.prompt, order=a.order, text_first=a.text_first, dataset=a.dataset,
                 truncated=sum((r["usage"] or {}).get("finish_reason") == "length" for r in recs),
                 completion_tokens_mean=sum((r["usage"] or {}).get("completion_tokens", 0) for r in recs) / max(len(recs), 1))  # fmt: skip
     subj = {}
