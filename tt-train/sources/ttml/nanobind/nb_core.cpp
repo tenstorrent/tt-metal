@@ -412,6 +412,8 @@ void py_module(nb::module_& m) {
             [](DistributedContext& self, const std::vector<int>& ranks) {
                 // Checked here, before any message: MPI calls a list that repeats a rank erroneous, and Open MPI makes
                 // the group anyway, so the repeated rank would wait for its own second copy forever.
+                // TODO(awliu-TT): #69343 - drop this check once that PR lands: it moves the check into
+                // MPIContext::create_sub_context, with the same messages, for its C++ callers too.
                 const int size = *self.size();
                 const int me = *self.rank();
                 std::vector<bool> seen(static_cast<std::size_t>(size), false);
@@ -450,7 +452,7 @@ void py_module(nb::module_& m) {
             "this rank out raises ValueError before any message. The group is made under tag 0 on this context, "
             "which Open MPI matches against point-to-point traffic: no tag-0 message (the default tag of send and "
             "recv) may be outstanding between the listed ranks when they call it, or the creation can fail, hang, or "
-            "exchange its own message with that one (#67864).");
+            "exchange its own message with that one.");
         // Byte-level point-to-point primitives — pure host-MPI, no device or
         // mesh-socket dependency. These are the operations the C++ training
         // stack uses underneath SocketManager (e.g. for the multi-host socket
