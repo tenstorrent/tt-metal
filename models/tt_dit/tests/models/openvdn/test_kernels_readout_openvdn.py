@@ -125,10 +125,15 @@ def test_readout_fused_kernel(mesh_device):
         return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
 
     if os.environ.get("OPENVDN_READOUT_PROFILE"):  # zones only (streaming profiler): a few plain launches
-        for _ in range(3):
-            fused(batch=1)()
-        for _ in range(3):
-            fused(True, 1, skip=15)()
+        rows_p = (
+            _to_device(torch.randn(1, 1, total, HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
+            _to_device((torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / 11).bfloat16(), mesh_device, ttnn.bfloat16),
+            _to_device(torch.randn(1, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
+        )
+        out_p = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        for skip in (0, 15):
+            for _ in range(3):
+                kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate_rows=rows_p, skip=skip)
         ttnn.synchronize_device(mesh_device)
         return
 
@@ -198,62 +203,124 @@ def test_readout_fused_kernel(mesh_device):
             failures.append(str(e))
 
     # Gated (the output gate on the head owners): bf16(readout * gate) must match the unfused path's rounding of the
-    # same fp32 readout times the bf16 gate, up to exact ties (the kernel rounds them away from zero).
+    # same fp32 readout times the bf16 gate exactly (the stock fp32 multiply and typecast).
     gate_t = torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16()
     gate_tt = _to_device(gate_t, mesh_device, ttnn.bfloat16)
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     fused()()
     ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
+    emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gated(skip: int = 0):
-        return kernels.readout_fused(
-            q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt, skip=skip
+    def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0, gate_mode: int = 2):
+        return lambda: kernels.readout_fused(
+            q_tt,
+            state_tt,
+            w_tt,
+            gated_tt,
+            row0=row0,
+            frame_stride=slot,
+            gate=gate_tt,
+            gate_pass=gate_pass,
+            swap_nocs=swap_nocs,
+            head_major=head_major,
+            skip=skip,
+            gate_mode=gate_mode,
         )
 
-    emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
-    for skip in (0,):
-        fused_gated(skip)
+    for gate_mode, skip in ((3, 0), (3, 16), (2, 16)):
+        swap_nocs, head_major = False, 0
+        fused_gated(False, swap_nocs, head_major, skip, gate_mode)()
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        frame = gated[row0 : row0 + f * slot].float()
-        emu = emulated[row0 : row0 + f * slot].float()
-        per_tile = [
-            round(((frame[:, 32 * c : 32 * c + 32] - emu[:, 32 * c : 32 * c + 32]).abs().mean() / emu[:, 32 * c : 32 * c + 32].abs().mean()).item(), 3)
-            for c in range(h * 4)
-        ]
-        if skip & (512 | 2048):
-            emu = ungated[row0 : row0 + f * slot].bfloat16().float()
-        if skip in (1024, 4096):
-            g = gate_t.float().reshape(total, -1)[row0 : row0 + f * slot]
-            emu = g.clone()
-        per_tile = [
-            round(((frame[:, 32 * c : 32 * c + 32] - emu[:, 32 * c : 32 * c + 32]).abs().mean() / emu[:, 32 * c : 32 * c + 32].abs().mean()).item(), 3)
-            for c in range(h * 4)
-        ]
-        ratio = (frame / emu.where(emu != 0, torch.ones_like(emu))).median().item()
+        variant_ms = _traced_ms(mesh_device, fused_gated(False, swap_nocs, head_major, skip, gate_mode))
         logger.info(
-            f"gated diag skip={skip}: mismatches {int((gated != emulated).sum())}, rel error per column tile "
-            f"{per_tile}, median ratio {ratio:.4f}, zeros {int((frame == 0).sum())}"
+            f"readout fused gated (gate_mode={gate_mode}, skip={skip}): {variant_ms * 1e3:.1f} us "
+            f"traced per launch; {int((gated != emulated).sum())} of {gated.numel()} differ from bf16(readout * gate)"
         )
-    mismatches = int((gated != emulated).sum())
-    gated_ms = _traced_ms(mesh_device, fused_gated)
+    for gate_pass in (False, True):
+        fused_gated(gate_pass)()
+        ttnn.synchronize_device(mesh_device)
+        gated = ttnn.to_torch(gated_tt).reshape(total, -1)
+        mismatches = int((gated != emulated).sum())
+        gated_ms = _traced_ms(mesh_device, fused_gated(gate_pass))
+        logger.info(
+            f"readout fused gated (gate_pass={gate_pass}): {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs "
+            f"the unfused rounding: {mismatches} of {gated.numel()} differ"
+        )
+        if mismatches:
+            failures.append(f"gated (gate_pass={gate_pass}): {mismatches} elements differ from bf16(readout * gate)")
+        try:
+            _check(
+                f"readout_fused_kernel[gated,gate_pass={gate_pass}]",
+                gated.double(),
+                expected * gate_t.double().reshape(total, -1),
+                pcc=0.9999,
+                rmse=0.01,
+            )
+        except AssertionError as e:
+            failures.append(str(e))
+
+    # The gate computed in the kernel (gate_rows) against the TTNN chain's gate (head_gate: _linear + sigmoid) fed in.
+    from models.tt_dit.layers.linear import _linear
+
+    down_t = (0.5 * torch.randn(1, 1, total, HEAD_DIM, generator=gen)).bfloat16()
+    wg_t = (torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / HEAD_DIM**0.5).bfloat16()
+    bg_t = (0.5 + 0.5 * torch.randn(1, h * HEAD_DIM, generator=gen)).bfloat16()
+    down_tt = _to_device(down_t, mesh_device, ttnn.bfloat16)
+    wg_tt = _to_device(wg_t, mesh_device, ttnn.bfloat16)
+    bg_tt = _to_device(bg_t, mesh_device, ttnn.bfloat16)
+
+    def chain_gate():
+        up = _linear(down_tt, wg_tt, bias=bg_tt, mesh_device=mesh_device, compute_kernel_config=ops.compute_config(mesh_device), dtype=None)
+        return ttnn.sigmoid(up)
+
+    gate_chain_tt = chain_gate()
+    ref_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt)
+    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused_gate_rows():
+        return kernels.readout_fused(
+            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+        )
+
+    fused_gate_rows()
+    ttnn.synchronize_device(mesh_device)
+    ref = ttnn.to_torch(ref_tt).reshape(total, -1)
+    got = ttnn.to_torch(in_tt).reshape(total, -1)
+    bad = int((got != ref).sum())
+    chain_ms = _traced_ms(mesh_device, lambda: kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=chain_gate()))
+    in_ms = _traced_ms(mesh_device, fused_gate_rows)
     logger.info(
-        f"readout fused gated: {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs the unfused rounding: "
-        f"{mismatches} of {gated.numel()} differ"
+        f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch, vs gate ops + kernel "
+        f"{chain_ms * 1e3:.1f} us; {bad} of {got.numel()} differ from the TTNN chain's gate"
     )
-    if mismatches > gated.numel() * 1e-4:
-        failures.append(f"gated: {mismatches} elements differ from bf16(readout * gate)")
-    try:
-        _check(
-            "readout_fused_kernel[gated]",
-            gated.double(),
-            expected * gate_t.double().reshape(total, -1),
-            pcc=0.9999,
-            rmse=0.01,
+    if bad:
+        d = (got.float() - ref.float()).abs()
+        logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
+        failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
+
+    # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
+    # ungated kernel's fp32 readout times the gate, rounded once.
+    fs, slots, row0s, totals = 24, 96, 128, 2560
+    q_s = _to_device(torch.randn(1, 1, totals, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16)
+    st_s = _to_device(torch.randn(fs, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    g_s_t = torch.sigmoid(torch.randn(1, 1, totals, h * HEAD_DIM, generator=gen)).bfloat16()
+    g_s = _to_device(g_s_t, mesh_device, ttnn.bfloat16)
+    o32 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_s, st_s, w_tt, o32, row0=row0s, frame_stride=slots)
+    emu_s = (ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)).bfloat16()
+    for gate_mode, gate_pass in ((3, False), (2, False), (1, True)):
+        o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        kernels.readout_fused(
+            q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s, gate_mode=gate_mode, gate_pass=gate_pass
         )
-    except AssertionError as e:
-        failures.append(str(e))
+        got = ttnn.to_torch(o16).reshape(totals, -1)
+        bad = int((got != emu_s).sum())
+        logger.info(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} of {got.numel()} differ")
+        if bad:
+            failures.append(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} differ")
 
     # Timing probes (results not checked): the time each part adds, by leaving it out.
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):

@@ -30,9 +30,11 @@ void kernel_main() {
     const uint32_t rt_count = get_arg_val<uint32_t>(4);
     const uint32_t row_tile0 = get_arg_val<uint32_t>(5);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(6);
+    const uint32_t frames = get_arg_val<uint32_t>(7);
 
     constexpr uint32_t W_BATCH = get_compile_time_arg_val(0);
-    constexpr auto out_args = TensorAccessorArgs<1>();
+    constexpr bool HEAD_MAJOR = get_compile_time_arg_val(1) != 0;  // as the reader
+    constexpr auto out_args = TensorAccessorArgs<2>();
 
     Noc noc;
     DataflowBuffer out_buf(cb_out);
@@ -41,9 +43,9 @@ void kernel_main() {
     const uint32_t col_tiles = heads * HEAD_TILES;
 
     for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t group = u / rt_count;
-        const uint32_t f = group / heads;
-        const uint32_t head = group % heads;
+        const uint32_t g = u / rt_count;
+        const uint32_t f = HEAD_MAJOR ? g % frames : g / heads;
+        const uint32_t head = HEAD_MAJOR ? g / frames : g % heads;
         const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
         const uint32_t i = (u - first) % W_BATCH;
         {

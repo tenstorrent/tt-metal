@@ -756,10 +756,9 @@ class OpenVDNLinearBranch(Module):
             lambda: ttnn.zeros(shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device),
         )
 
-    def head_gate(self, gate_down: ttnn.Tensor) -> ttnn.Tensor:
-        """`sigmoid(gate_up(gate_down))` for this device's heads of the head split, `[1, 1, R, h d]` bf16, from
-        `gate_down(x)` `[1, 1, R, d]` for every row: `output_gate` with gate_up's columns (and bias) cut to these
-        heads (zero pad heads), the same matmul call and kernel config."""
+    def gate_up_heads(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """gate_up's weight `[d, h d]` and bias `[1, h d]` cut to this device's heads of the head split (zero pad
+        heads), cached."""
         if self._local_weights.get("gate_up_heads") is None:
             _, local_channels, _ = self._head_split()
             w, b = self.gate_up.weight.data, self.gate_up.bias.data
@@ -769,7 +768,13 @@ class OpenVDNLinearBranch(Module):
                 ttnn.reshape(w, [w.shape[-2], w.shape[-1]]),
                 ttnn.reshape(b, [1, b.shape[-1]]),
             )
-        w, b = self._local_weights["gate_up_heads"]
+        return self._local_weights["gate_up_heads"]
+
+    def head_gate(self, gate_down: ttnn.Tensor) -> ttnn.Tensor:
+        """`sigmoid(gate_up(gate_down))` for this device's heads of the head split, `[1, 1, R, h d]` bf16, from
+        `gate_down(x)` `[1, 1, R, d]` for every row: `output_gate` with gate_up's columns (and bias) cut to these
+        heads, the same matmul call and kernel config."""
+        w, b = self.gate_up_heads()
         up = _linear(
             gate_down,
             w,
@@ -920,11 +925,23 @@ class OpenVDNLinearBranch(Module):
             # hi / lo split and transpose, q . state^T, RMSNorm); the rows outside the frames stay zero in a buffer
             # kept for the purpose (each call overwrites the same frame rows).
             if rows.gate_down is not None:
-                gate = self.head_gate(rows.gate_down)
                 out = self._readout_rows(total, q_heads.shape[-1], ttnn.bfloat16)
-                kernels.readout_fused(
-                    q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride, gate=gate
-                )
+                if os.environ.get("OPENVDN_GATE_IN_KERNEL", "1") != "0":
+                    # The kernel computes the gate from the gate_down rows, as head_gate does.
+                    gate_rows = (rows.gate_down, *self.gate_up_heads())
+                    kernels.readout_fused(
+                        q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride, gate_rows=gate_rows
+                    )
+                else:
+                    kernels.readout_fused(
+                        q_heads,
+                        state,
+                        self._norm_rows(),
+                        out,
+                        row0=row0,
+                        frame_stride=frame_stride,
+                        gate=self.head_gate(rows.gate_down),
+                    )
                 mark("readout")
                 return out
             out = self._readout_rows(total, q_heads.shape[-1])
