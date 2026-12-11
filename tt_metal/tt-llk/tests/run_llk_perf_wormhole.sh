@@ -81,15 +81,19 @@ mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
 export LLK_WINDOW_HASH=1 PERF_KEEP_RUNS=100
 export LLK_PERF_RUN_TYPES="L1_TO_L1,MATH_ISOLATE"
 i=0
-for seed in ${LLK_LAYOUT_SEEDS:-zero $(seq -s " " 1 64) 1 zero}; do
+# Each group runs every test for its own slice of the seeds (group g: seeds g, g+N, ...), with the control at both ends.
+MY_SEEDS=""
+for s in $(seq 1 64); do
+  if (( (s - 1) % N_GROUPS == GROUP - 1 )); then MY_SEEDS+=" $s"; fi
+done
+FIRST="${MY_SEEDS# }"; FIRST="${FIRST%% *}"
+for seed in ${LLK_LAYOUT_SEEDS:-zero$MY_SEEDS $FIRST zero}; do
   i=$((i + 1))
   export LLK_LAYOUT_SEED="$seed" PERF_RUN_TAG="seed-${seed}-${i}"
   echo "=== layout seed $seed (#$i) $(date -u +%H:%M:%S)"
   timeout -k 60 1800 pytest $PYTEST_COMPILE_EXTRA --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
-    --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
     --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}" || true
   timeout -k 60 1800 pytest $PYTEST_RUN_EXTRA --compile-consumer --dist loadgroup -n 15 -m "perf and not accuracy" --timeout=60 \
-    --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
     --junitxml="$RUN_XML" --node-list="$NODES" "${TRIAL_FILES[@]}" || true
 done
 if [[ -f "$COMPILE_XML" ]]; then
