@@ -111,11 +111,15 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
     // hash, so the streaming and replay programmes remain distinct cache entries as the available L1 span changes.
     const auto usable_l1 = ttnn::operations::core::usable_program_l1_capacity(tensor_arg.device());
     plan.use_l1_replay = replay_tiles >= replay_min_tiles && footprint < usable_l1;
+    // Width groups use consecutive cores from the full grid. A custom manager can split
+    // a group across sub-devices or leave some of those workers outside its partitions.
+    const auto* device = tensor_arg.device();
     if ((arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0) && plan.reduce_w &&
         plan.input_format == DataFormat::Float32 && plan.output_format == DataFormat::Float32 &&
         plan.fp32_dest_acc_en && plan.tile_width == 32 && plan.tile_height == 32 && plan.W == plan.W_padded &&
-        !operation_attributes.sub_core_grids) {
-        const auto grid = tensor_arg.device()->compute_with_storage_grid_size();
+        !operation_attributes.sub_core_grids &&
+        device->get_active_sub_device_manager_id() == device->get_default_sub_device_manager_id()) {
+        const auto grid = device->compute_with_storage_grid_size();
         // Split each output only when enough cores are idle to give every shard a full-width tile range.
         for (auto shards : {8u, 4u}) {
             // At higher grid occupancy the gather cost moves the crossover to wider rows.
