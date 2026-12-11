@@ -481,6 +481,9 @@ std::optional<uint32_t> read_source(
     return std::visit(
         ttsl::overloaded{
             [&](const manifest::CompileTimeArg& arg) -> std::optional<uint32_t> {
+                if (arg.index == manifest::ArgIndex::VC && index.vc >= arg.fed_vcs) {
+                    return std::nullopt;
+                }
                 const std::string name = manifest::format_arg_name(arg, index);
                 if (!arg.emitted_when.has_value()) {
                     return args.read_erisc_arg(erisc, name);

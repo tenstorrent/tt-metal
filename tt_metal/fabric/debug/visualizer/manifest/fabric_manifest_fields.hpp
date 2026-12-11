@@ -65,19 +65,27 @@ struct FieldIndex {
     uint32_t edge = 0;
 };
 
+// The VCs the builder feeds the bubble flow control injection threshold for (VC0 and VC1): VC2 is neighbour exchange,
+// which has no bubble flow control.
+inline constexpr std::uint32_t k_bubble_flow_control_vcs = 2;
+
 // A compile-time argument, e.g. "EDM_STATUS_PTR_ADDR", or "SENDER_CH_{}_IS_INJECTION" for each channel.
 struct CompileTimeArg {
     template <std::size_t N>
     constexpr CompileTimeArg(
         const char (&name)[N],
         ArgIndex index = ArgIndex::NONE,
-        std::optional<std::string_view> emitted_when = std::nullopt) :
-        name(name, N - 1), index(index), emitted_when(emitted_when) {}
+        std::optional<std::string_view> emitted_when = std::nullopt,
+        std::uint32_t fed_vcs = static_cast<std::uint32_t>(builder_config::MAX_NUM_VCS)) :
+        name(name, N - 1), index(index), emitted_when(emitted_when), fed_vcs(fed_vcs) {}
     std::string_view name;
     ArgIndex index;
     // The compile-time argument whose nonzero value makes the builder emit this one, e.g. "IS_2D_FABRIC". Null: the
     // builder always emits it.
     std::optional<std::string_view> emitted_when;
+    // For an ArgIndex::VC argument, how many VCs the builder feeds it for, from VC0 up. Parts on a later VC are never
+    // fed it, so their member stays null instead of failing the gate.
+    std::uint32_t fed_vcs;
 };
 
 // A runtime argument, by the label parse_runtime_args gives its value, e.g. "SENDER_CH_{}_CONNECTION_SEMAPHORE_ID"
@@ -417,15 +425,6 @@ struct SourceTable<RouterFields> {
                 .category = KERNEL_PARAMS,
             },
             {
-                .member = "injection_min_free_slots",
-                .source =
-                    CompileTimeArg{
-                        "BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS",
-                        ArgIndex::NONE,
-                        "ENABLE_DEADLOCK_AVOIDANCE"},
-                .category = FLOW_CONTROL,
-            },
-            {
                 .member = "speedy_vc0",
                 .source = "ENABLE_SPEEDY_VC0",
                 .category = KERNEL_PARAMS,
@@ -593,6 +592,16 @@ struct SourceTable<SenderChannelFields> {
             {
                 .member = "is_injection_channel",
                 .source = CompileTimeArg{"SENDER_CH_{}_IS_INJECTION", ArgIndex::COMPACT},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "injection_min_free_slots",
+                .source =
+                    CompileTimeArg{
+                        "BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC{}",
+                        ArgIndex::VC,
+                        "ENABLE_DEADLOCK_AVOIDANCE",
+                        k_bubble_flow_control_vcs},
                 .category = FLOW_CONTROL,
             },
             {

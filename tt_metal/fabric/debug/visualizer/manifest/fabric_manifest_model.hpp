@@ -386,8 +386,6 @@ struct RouterFields {
     uint32_t txq_seq_update_timeout = 0;
     bool risc_cpu_data_cache = false;
     bool vc0_bubble_flow_control = false;
-    // Fed only with deadlock avoidance on.
-    std::optional<uint32_t> injection_min_free_slots;
     bool speedy_vc0 = false;
     // The router's pair of NoC VCs: forwards to the next router go out on one, writes to this chip on the other.
     uint32_t forward_noc_vc = 0;
@@ -430,6 +428,9 @@ struct RouterFields {
 struct SenderChannelFields {
     bool first_level_ack = false;
     bool is_injection_channel = false;
+    // How many free slots the peer's receiver must have before an injection channel sends. Fed once per VC, and only
+    // with deadlock avoidance on; VC2 has no bubble flow control, so its senders leave it null.
+    std::optional<uint32_t> injection_min_free_slots;
     std::optional<StreamReg<uint32_t>> free_slots;
     uint32_t producer_credit_return_noc = 0;
     FabricEriscDatamoverConfig::NocCmdBuf producer_credit_return_cmd_buf{};
