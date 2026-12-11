@@ -137,7 +137,7 @@ int run_decode(const cxxopts::ParseResult& options) {
     std::cerr << "fabric_decode: decoding " << request.capture_record_path.string() << " against "
               << inputs.manifest.path.string() << "\n";
 
-    const decode::DecodedRank rank = decode::decode_rank(request, inputs, make_decode_identity());
+    const decode::DecodedRank rank = decode::decode_rank(inputs, make_decode_identity());
     decode::write_decoded_file(
         output_path, decode::make_decoded_json(rank, inputs.manifest.facts), options["replace"].as<bool>());
 

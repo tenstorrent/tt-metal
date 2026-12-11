@@ -83,9 +83,8 @@ struct DecodedRank {
 };
 
 // Decodes one rank from its inputs: pairs each router with its record entry, reads its regions into their types,
-// decodes each into its DecodedRegion, and works out chip/router analyses and findings. `request` gives the inputs'
-// file names for the provenance. Reads no file but the capture record, to hash it.
-DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity);
+// decodes each into its DecodedRegion, and works out chip/router analyses and findings. Reads no files.
+DecodedRank decode_rank(const DecodeInputs& inputs, DecodeIdentity identity);
 
 // The decoded file's header: its version and kind, the version of the manifest within, provenance, and rank coverage.
 struct DecodedFileHeader {

@@ -17,7 +17,6 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -137,7 +136,7 @@ Serializer<DynamicInfo>::Wire Serializer<DynamicInfo>::to_wire(const DynamicInfo
         .tx_bandwidth = value.tx_bandwidth, .rx_bandwidth = value.rx_bandwidth, .erisc = std::to_array(value.erisc)};
 }
 
-// Only what is the router core's own: the rest of the table is the chip's, written by make_chip_routing_table_json.
+// Only what is the router core's own: the rest of the table is the chip's, decoded by decode_chip_routing_table.
 Serializer<routing_l1_info_t>::Wire Serializer<routing_l1_info_t>::to_wire(const routing_l1_info_t& value) {
     return decode::RouterStateView{.state = value.state_manager.state, .command = value.state_manager.command};
 }

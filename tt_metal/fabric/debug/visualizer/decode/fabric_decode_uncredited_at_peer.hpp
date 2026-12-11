@@ -23,8 +23,7 @@ namespace tt::tt_fabric::decode {
 // A sibling-fed sender channel's packets sent over Ethernet whose credits haven't come back to the producer yet: in
 // the peer's receiver, or their credits still on the wire. The producer's uncredited slots in the channel, from its
 // edge into it, less the channel's packets not sent yet, from its own free slots. Capture reads the two registers at
-// different times, so on routers that are moving it can be off, even negative. The decoded file writes it as the
-// channel's analysis.uncredited_at_peer, a member per key (visualizer::write_json).
+// different times, so on routers that are moving it can be off, even negative.
 struct UncreditedAtPeer {
     int32_t value = 0;
     // The producer's edge register: its router's path, then the register's path below the router.

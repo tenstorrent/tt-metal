@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Findings: what decode reports about a rank beside its values, each with a code from a closed set. A finding never
-// aborts decode; it's written in the decoded file's top-level analysis.findings.
+// aborts decode; it's written in the decoded file's decoded.findings.
 
 #pragma once
 
@@ -27,8 +27,7 @@
 
 namespace tt::tt_fabric::decode {
 
-// What a finding is about. The decoded file writes it by lower_enum_name, and lists every code in
-// analysis.vocabulary.finding_code.
+// What a finding is about. Written by lower_enum_name.
 enum class FindingCode : uint8_t {
     // -- What capture recorded. --
 

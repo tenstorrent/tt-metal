@@ -116,15 +116,12 @@ public:
     const std::string& get_path() const { return paired_.path; }
     // The router's manifest entry.
     const manifest::Router& get_router() const { return *paired_.router; }
-    // The record's entries for the router's chip and for the router. Null where the record has none.
-    const capture::ChipRecord* find_chip_record() const { return paired_.chip_record; }
+    // The record's entry for the router. Null when the record has none.
     const capture::RouterRecord* find_record() const { return paired_.record; }
 
     RouterReadStatus get_read_status() const { return status_; }
     // Why the router is NOT_READ or PARTIAL. Null when it's COMPLETE.
     const std::optional<Unread>& get_unread_reason() const { return unread_reason_; }
-    // The full read's read that failed: its address and error. Null when none did.
-    const capture::ReadRecord* find_failed_read() const;
     // The full read's L1 read: its address, size and .bin offset. Null when the L1 wasn't read.
     const capture::ReadRecord* find_l1_read() const { return l1_read_; }
     // The L1 read's bytes. Empty when the L1 wasn't read.

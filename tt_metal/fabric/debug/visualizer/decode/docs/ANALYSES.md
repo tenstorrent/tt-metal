@@ -1,203 +1,110 @@
-# Analyses
+# Analyses & Dynamic Runtime Domain Model
 
-What decode works out beyond each value's meaning. A router analysis needs only one router's capture and manifest
-entry, so the router stage (boundary 5 in decode's [README](../README.md)) runs it. A rank analysis needs several
-routers, so it runs after every router is decoded, on the whole rank's capture (boundary 6).
+## Role & Boundary
 
-```mermaid
-flowchart LR
-    subgraph router_stage ["Router stage, per router"]
-        coverage["coverage"]
-        activity["judge_router_activity"]
-        directions["find_router_directions"]
-        handshakes["analyze_handshakes"]
-        timers["find_enabled_code_profiling_timers"]
-        telemetry["find_written_telemetry_statistics"]
-        header_slots["analyze_header_slots"]
-    end
-    subgraph rank_analyses ["Rank analyses, once per rank"]
-        routing["analyze_routing_tables"]
-        uncredited["analyze_uncredited_at_peer"]
-    end
-    router_capture(["RouterCapture"]) --> router_stage
-    rank_capture(["RankCapture"]) --> rank_analyses
-    router_stage --> router_analysis(["router's analysis:<br/>capture, activity, directions;<br/>handshake, code_profiling,<br/>fabric_telemetry and<br/>ring_buffer regions' analysis"])
-    rank_analyses --> rank_results(["router's routing_table,<br/>chip's routing,<br/>sender channel's uncredited_at_peer"])
-```
+This layer turns typed region reads and static manifest facts into **dynamic runtime conclusions** — everything that requires combining multiple reads, cross-checking ERISC configuration masks, or correlating multiple routers — and assembles the rank's typed `DecodedFile`.
 
-Every analysis reads its inputs itself, with typed read, from the capture it's given. None depends on another's
-results, and none reads JSON. An analysis that finds a problem adds a finding; it never stops decode.
+Single-router analyses run inside `decode_router` on one `RouterCapture`. Cross-router analyses run afterward in `decode_rank` on `RankCapture`. Both emit closed-set `Finding`s and attach typed results directly to `DecodedRankData`, which `make_decoded_file` packages alongside the untouched static `ManifestFacts`.
 
-## Router analyses
+### Dynamic Fabric Domain Model
 
-### Coverage
-
-A router's `analysis.capture` says how much of it capture read: its read status, why it isn't complete, and how many
-of its regions were decoded, inactive or unread. The router stage counts each region as it walks. Coverage sets the
-exit status: decode exits 0 only when every router is `complete`, no region is unread, and no finding is an error.
-
-### Activity
-
-Whether a router was moving during the capture, and if its main loop ran, whether it made progress. It's judged from
-two arch areas, across every read of them, each round's and then the full read's:
-
-- **the loop heartbeat word** (`l1_areas/heartbeat`), which the router's main loop counts up. Base firmware writes the
-same word with its own magic, so only a word whose bits under `magic_mask` are the router's magic counts;
-- **the telemetry heartbeats** (`l1_areas/fabric_telemetry`): each ERISC's TX and RX heartbeats, where the ERISC
-writes them, as its `telemetry_enabled` and `telemetry_stats_mask` fields say.
-
-A heartbeat has moved when any two of its reads differ.
+Whereas [`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md) defines the **static** topology and L1/register layout from init, `DecodedFile` captures the **dynamic runtime model** layered onto those same paths:
 
 ```mermaid
 flowchart TD
-    start(["the router's reads"]) --> mine{"two or more reads,<br/>none with the router's magic?"}
-    mine -- "yes" --> not_looping_1["not_looping"]
-    mine -- "no" --> enough{"two or more reads<br/>with the router's magic?"}
-    enough -- "no" --> unknown["unknown"]
-    enough -- "yes" --> loop{"loop heartbeat moved?"}
-    loop -- "no" --> not_looping_2["not_looping"]
-    loop -- "yes" --> stopped{"a written telemetry<br/>heartbeat didn't move?"}
-    stopped -- "yes" --> stuck["stuck"]
-    stopped -- "no" --> all{"any written, and<br/>all of them moved?"}
-    all -- "yes" --> running["running"]
-    all -- "no" --> looping["looping"]
+    file["DecodedFile<br/>(header, field_categories, manifest, decoded)"]
+    file --> header["DecodedFileHeader<br/>(provenance digests, capture metadata, RankCoverage)"]
+    file --> static["ManifestFacts<br/>(untouched static model)"]
+    file --> rank["DecodedRankData"]
+
+    rank --> findings["Finding[]<br/>(code, severity, origin, paths, message)"]
+    rank --> chip["ChipAnalysis (by chip path)"]
+    rank --> router["DecodedRouterData (by router path)"]
+
+    chip --> rcopies["RoutingTableCopyAnalysis[]<br/>(deduplicated ChipRoutingTable copies)"]
+
+    router --> regions["DecodedRegion maps<br/>(router regions & arch areas)"]
+    router --> ranal["RouterAnalysis<br/>(coverage, activity, 2D directions, routing copy index)"]
+    router --> eriscs["Per-ERISC conclusions<br/>(handshakes, code profiling timers, written telemetry)"]
+    router --> sender["SenderChannelAnalysis[vc][ch]<br/>(uncredited_at_peer)"]
+    router --> slots["HeaderSlotsAnalysis (by ring buffer path)<br/>(written flag & traced packet paths)"]
 ```
 
-| Verdict | Means |
-| --- | --- |
-| `running` | The loop and every telemetry heartbeat the router writes moved: moving packets, or idle. Its L1 may be torn, since it changed while capture read it |
-| `stuck` | The loop moved, but a telemetry heartbeat didn't: a side has work it can't do. The hang case. Its L1 is consistent, and `stopped` lists the heartbeats that didn't move |
-| `looping` | The loop moved, and no telemetry heartbeat says more: running and stuck can't be told apart |
-| `not_looping` | The loop heartbeat didn't move, or no read of it was the router's: it never started, is stuck outside its main loop, or exited |
-| `unknown` | Too few reads of the loop heartbeat to tell |
+- **Per-router runtime state (`DecodedRouterData`)** keeps every decoded region/arch area alongside single-router conclusions (`RouterAnalysis`, ERISC handshakes/timers/telemetry, and ring-buffer `HeaderSlotsAnalysis`) plus rank-populated slots (`routing_table` copy index and per-sender-channel `uncredited_at_peer`).
+- **Per-chip shared state (`ChipAnalysis`)** deduplicates the chip-wide `routing_l1_info_t` across all routers on a chip so identical tables are decoded and stored once per chip rather than repeated per router.
+- **Rank-wide findings (`Finding[]`)** collect every capture and decode diagnostic in deterministic order: pairing findings, then each router's findings, then rank-analysis findings.
 
-A telemetry block of another version than this build's has another layout, so its heartbeats count as not written.
-`analysis.activity` lists every read of each heartbeat, whether it moved, then the verdict and the heartbeats that
-`stopped`. Each read of the loop heartbeat has its `word`, whether the router wrote it (`written_by_router`), and its
-iteration `count`, null when the router didn't write it. A telemetry heartbeat that isn't written has no reads, and
-`moved` is null. A router capture read nothing of has no activity, and one whose full read failed has one from its
-rounds.
+---
 
-### Directions
+### Router-Level Analyses (`decode_router`)
 
-In 2D, each VC of a router has two sets of directions:
+- **Coverage (`CaptureCoverage`):** Tracks router read status (`complete`, `partial`, `not_read`), unread reason, and per-router decoded/inactive/unread region counts. Aggregated into `RankCoverage`, which together with `error`-severity findings determines exit status `0` vs. `1`.
+- **2D Directions:** For each VC in 2D fabrics (null in 1D), compares physically connected siblings (`intra_chip_downstream_edges`) against forwarding masks (`live_downstreams`), recording `connected_not_live` and `live_not_connected` as `info` findings (both occur legitimately, e.g. non-turning routers or corner chips, though routing to a `live_not_connected` direction would block).
+- **Handshakes:** Checks whether each ERISC's full-read handshake reached the kernel's completion magic.
+- **Code Profiling Timers:** Maps each ERISC's `code_profiling_timers` bitmask onto the elements of its `code_profiling` region (derived purely from the manifest, even if the router wasn't read).
+- **Written Telemetry Statistics:** Determines from each ERISC's `telemetry_enabled` and `telemetry_stats_mask` which bandwidth and per-ERISC statistics the kernel actually updates (also used by activity classification).
+- **Header Slots & Path Tracing:** Marks which ring-buffer slots were ever written (non-zero header bytes) and traces each written packet's route through `MeshGeometry`. Dedicated subsystem doc: [PACKET_PATH.md](PACKET_PATH.md).
 
-- **connected:** the siblings it has a downstream edge to (`intra_chip_downstream_edges`);
-- **live:** the directions it forwards packets to (`live_downstreams`).
+#### Activity
 
-`analysis.directions` lists both per VC, and the two differences: `connected_not_live` and `live_not_connected`. Both
-happen on a correct fabric, so their findings are info, not errors. An east or west router that can't turn is
-connected to siblings it never forwards to. A corner chip's router may forward to a direction it has no sibling for,
-which a correct route never asks for, but a packet routed there blocks. In 1D, directions are null.
+Determines whether a router was making progress during capture across all reads (multi-sample rounds followed by the full read) of two arch areas: the **loop heartbeat** word (filtering out base-firmware writes via the manifest's `HeartbeatProtocol` magic mask) and **telemetry TX/RX heartbeats** (restricted to statistics each ERISC actually writes, and ignored if the telemetry layout version differs):
 
-### Handshakes
+```mermaid
+flowchart TD
+    reads(["Heartbeat reads<br/>(rounds + full)"]) --> magic{"≥2 reads, none<br/>with router magic?"}
+    magic -- "Yes" --> nl1["not_looping"]
+    magic -- "No" --> enough{"≥2 router-magic<br/>reads?"}
+    enough -- "No" --> unk["unknown"]
+    enough -- "Yes" --> moved{"Loop count<br/>changed?"}
+    moved -- "No" --> nl2["not_looping"]
+    moved -- "Yes" --> stopped{"Any written telemetry<br/>heartbeat static?"}
+    stopped -- "Yes" --> stuck["stuck (hang case)"]
+    stopped -- "No" --> all{"Any written, and<br/>all moved?"}
+    all -- "Yes" --> running["running (L1 may be torn)"]
+    all -- "No" --> looping["looping"]
+```
 
-Whether each ERISC's handshake with its peer completed: its `handshake_info_t`'s `local_value` is
-`MAGIC_HANDSHAKE_VALUE`, which the peer writes (`is_handshake_complete`). It's a conclusion about one region, so it's
-placed on that region's node, `fields/erisc<n>/handshake`, as its `analysis`: `{ complete }`. The region's `decoded`
-keeps the handshake's members as read. An ERISC whose handshake region capture didn't read in full has no `analysis`.
+---
 
-### Code profiling timers
+### Rank-Level Analyses (`decode_rank`)
 
-Which code profiling timers each ERISC has on. Element `i` of an ERISC's `code_profiling` region is timer bit `i`, and
-the timer is on where the bit is set in the ERISC's `code_profiling_timers` field. The region's `analysis` is
-`{ enabled }`, one flag per element, beside its `decoded` timers. It comes from the manifest alone, so every ERISC with
-a `code_profiling` region has it, read or not.
+#### Routing Tables
 
-### Telemetry statistics
+Reads every router's full `routing_l1_info_t`, skips the router-local `state_manager` prefix, and groups each chip's routers by byte-identical chip table copies. Emits findings when copies on one chip differ (`warning`), when a copy's mesh/device identity disagrees with the manifest (`error`), when a 2D shape is invalid (`error`) or disagrees with the manifest (`warning`), or when chips in the same mesh have differing 2D action vectors or 1D path tables (`warning`). Decodes each unique copy once into `ChipRoutingTable`.
 
-Which of the `FabricTelemetry`'s dynamic statistics the router writes. An ERISC writes a statistic when its
-`telemetry_enabled` field is set and the statistic's bit is in its `telemetry_stats_mask` (`writes_telemetry_statistic`);
-the kernel leaves every other statistic as it was. The `l1_areas/fabric_telemetry` node's `analysis` is
-`{ written: { bandwidth, erisc: [{ router_state, tx_heartbeat, rx_heartbeat }] } }`, in `dynamic_info`'s shape: the
-bandwidth counts are the router's, written when any ERISC writes `BANDWIDTH`, and each ERISC's entry is its own. The
-area's `decoded` shows every statistic as read. Activity reads the same rule for the heartbeats. It comes from the
-manifest alone, so every router has it.
+#### Uncredited at Peer
 
-### Header slots
-
-Whether each ring buffer slot was ever written, and where its packet's route goes. A slot is written when some byte of
-its header isn't zero, since routers zero every header at startup (`is_slot_written`). A written slot's path is the
-hops its route takes from the receiver that reads it next, walked through the rank's `MeshGeometry`
-(`trace_header_path`, in [PACKET_PATH.md](PACKET_PATH.md)). Each ring buffer node's `analysis` is
-`{ slots: [{ written, path }] }`, beside its `decoded` headers, which show every slot as read. A ring buffer capture
-didn't read in full has no `analysis`.
-
-## Rank analyses
-
-### Routing tables
-
-Every router core has its own copy of its chip's routing table (`l1_areas/routing_table`, a `routing_l1_info_t`).
-`analyze_routing_tables` reads each router's copy from its full read, and groups each chip's routers by the copy's
-bytes, so the chip's table is written once.
+For every sender channel fed by an intra-chip sibling router (not via the tensix mux), estimates how many packets have been sent over Ethernet whose credits have not yet returned to the producer:
 
 ```mermaid
 flowchart LR
-    e0(["E0's table"]) --> group{"same bytes,<br/>past state_manager?"}
-    w0(["W0's table"]) --> group
-    n0(["N0's table"]) --> group
-    group --> copy0(["copy 0: E0, W0"])
-    group --> copy1(["copy 1: N0"])
+    prod["Producer sibling<br/>(edge free_slots)"] -- "packets" --> cons["Consumer sender channel<br/>(channel free_slots)"]
+    cons -- "over Ethernet" --> peer(["Peer receiver"])
+    peer -. "credits" .-> prod
 ```
 
-The comparison skips `state_manager`, which is each router's own state, and the router stage shows it with the
-router's regions. Everything past it is the chip's.
+Computes `(depth - producer_edge_count) - (depth - channel_count)` from full reads when both counts are in range, recording `read_apart_ns`. Because the two registers are read sequentially on potentially live routers, transient skew can yield a negative result — recorded as an `info` finding rather than an error.
 
-| Finding | When |
-| --- | --- |
-| `routing_table_copies_differ` | A chip's routers hold more than one copy. One per chip |
-| `routing_table_identity_mismatch` | A copy's mesh id, device id or, in 2D, coordinates aren't the manifest chip's |
-| `routing_table_shape_mismatch` | 2D: a copy's mesh shape isn't the manifest mesh's |
-| `routing_table_shape_invalid` | 2D: a copy's mesh shape can't be a 2D route table's, so its action vectors and trees aren't shown |
-| `routing_table_mesh_members_differ` | Chips of one mesh whose 2D action vectors or 1D path table differ from the mesh's first chip's. One per mesh |
+---
 
-A chip's `analysis.routing` lists its copies: the routers that hold each, the router whose read is shown, where its
-bytes are in the `.bin`, and the table. Each router's `analysis.routing_table` says which copy is its own. A router
-with no full read of its table is in no copy.
+### Findings (`FindingCode`)
 
-### Uncredited at peer
+Findings live in `decoded.findings` as `FindingRecord`s (`code`, `severity`, `origin`, `paths`, `message`). `Finding` itself holds only `code`, `paths`, and `message`; `Serializer<Finding>` looks up `severity` (`error`, `warning`, `info`) and `origin` (`capture`, `decode`) from `FindingCode` at serialization time so they can never disagree with the code.
 
-A sender channel fed by a sibling router on the same chip has a producer, which keeps an edge into it. Both routers
-keep a free slots count for the channel, and the difference says how many packets the channel has sent over Ethernet
-whose credits haven't come back to the producer yet: still in the peer's receiver, or their credits still on the wire.
+---
 
-```mermaid
-flowchart LR
-    subgraph producer ["producer, such as Z0"]
-        edge["edge into the channel<br/>free_slots"]
-    end
-    subgraph consumer ["consumer, such as E0"]
-        channel["sender channel<br/>free_slots"]
-    end
-    edge -- "packets" --> channel
-    channel -- "over Ethernet" --> peer(["peer's receiver"])
-    peer -.->|credits back| edge
-```
+## Policies & Invariants
 
-With `depth`, the channel's slots:
+- **Independent, typed reads:** Every analysis reads its own inputs via `read_region` / `find_full_read` (and `RankCapture::find_router` for sibling routers). No analysis parses JSON or consumes another analysis's output struct.
+- **Strict router vs. rank boundary:** Anything computable from one router's capture and the manifest belongs in `decode_router`; anything reading two or more routers belongs in `decode_rank`.
+- **Non-aborting diagnostics:** Analyses record `Finding`s and optional/partial results; they never throw on bad hardware state.
+- **Single typed contract:** `make_decoded_file` builds the single `DecodedFile` struct tree serialized by `make_decoded_json` and exported by `emit_decoded_ts` ([`common/docs/SERIALIZE.md`](../../common/docs/SERIALIZE.md)), guaranteeing JSON output and TypeScript declarations cannot drift.
 
-- the producer's uncredited slots are `depth - edge count`;
-- the channel's unsent packets are `depth - channel count`;
-- `uncredited_at_peer` is the first less the second.
+---
 
-Each sender channel's `analysis.uncredited_at_peer` is `{ value, producer_edge, producer_uncredited, unsent,
-read_apart_ns }`, or null when:
+## Extending This Layer
 
-- the channel isn't fed by a sibling on this rank, or the edge goes through the tensix mux;
-- the channel has no slots;
-- either register has no full read, or a count above the depth.
-
-Capture reads the two registers at different times, `read_apart_ns` apart. On routers that are still moving the value
-can be off, even negative, which is an `uncredited_at_peer_negative` finding naming both registers. It's info, not an
-error: the registers were read while they moved.
-
-## Adding an analysis
-
-| It needs | Where it goes |
-| --- | --- |
-| One value | Not an analysis: the value's interpreter (see [INTERPRET.md](INTERPRET.md)) |
-| One router's values | The router stage, in `decode_router`, with its result on `DecodedRouter` |
-| Several routers' values | A rank analysis: a function of the facts and the `RankCapture`, called from `decode_rank` after the routers, with its result on `DecodedRank` and placed by `make_decoded_json` |
-
-A rank analysis reads its routers' regions with typed read, and finds another router with `RankCapture::find_router`.
-It never reads a `DecodedRouter`, so the router stage carries nothing for it.
+- **Single-value formatting or bit decoding:** Does not belong here — add a `Serializer<T>` or `Interpreter<T>` in [INTERPRET.md](INTERPRET.md).
+- **New single-router analysis:** Implement a typed function taking `RouterCapture` (and `ManifestFacts` / `RankContext` if needed), call it from `decode_router`, and add its result struct to `DecodedRouterData`.
+- **New cross-router analysis:** Implement a function taking `RankCapture` (and `ManifestFacts` + `std::vector<Finding>&`), call it from `decode_rank`, and attach its result to `DecodedRankData` (chip or router map).
+- **New diagnostic:** Add an enumerator to `FindingCode` and map its severity and origin in `get_finding_severity` / `get_finding_origin` (`fabric_decode_findings.cpp`).

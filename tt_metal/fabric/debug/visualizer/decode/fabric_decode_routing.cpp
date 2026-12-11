@@ -9,12 +9,10 @@
 #include <iterator>
 #include <span>
 #include <utility>
-#include <variant>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -212,11 +210,8 @@ RoutingAnalysis analyze_routing_tables(
 
 ChipAnalysis make_chip_analysis(const ChipRouting& routing, const RankContext& rank) {
     ChipAnalysis analysis;
-    const std::string routing_table_path =
-        make_arch_area_path(visualizer::get_member_name<&manifest::ArchAreas::routing_table>());
     for (const RoutingTableCopy& copy : routing.copies) {
-        const ValueContext context{
-            .rank = rank, .mesh = get_router_mesh(rank.facts, copy.read_router_ref), .path = routing_table_path};
+        const ValueContext context{.rank = rank, .mesh = get_router_mesh(rank.facts, copy.read_router_ref)};
         analysis.routing.copies.push_back(RoutingTableCopyAnalysis{
             .routers = copy.routers,
             .read_router = copy.routers.front(),

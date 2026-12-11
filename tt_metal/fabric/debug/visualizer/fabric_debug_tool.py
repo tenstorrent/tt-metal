@@ -122,8 +122,8 @@ def print_results(logs_dir, capture_id):
         )
     # python3, not this interpreter: the copy runs where the results should land, such as outside a job's container.
     copy_script = pathlib.Path(__file__).resolve().parent / "fabric_debug_tool_copy.py"
-    copy_command = ["python3", str(copy_script), capture_id, "--logs-path", str(logs_dir)]
-    print(f"To copy them to /scratch/$USER/fabric_debug_tool_artifacts/{capture_id}/ (or another folder with --dest):")
+    copy_command = ["python3", str(copy_script), capture_id, "--logs-path", str(logs_dir), "--dest", "<dest_dir>"]
+    print(f"To copy them to <dest_dir>/{capture_id}/:")
     print(f"  {shlex.join(copy_command)}")
 
 

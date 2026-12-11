@@ -1,178 +1,64 @@
-# Interpretation
+# Value Interpretation & Region Decoding
 
-How decode turns a typed value into what a person reads, and how a region's values become its `decoded` in the
-decoded file. This is boundary 4 in decode's [README](../README.md), and the region shapes the router stage (boundary
-5) writes with it.
+## Role & Boundary
 
-```mermaid
-flowchart LR
-    values(["RegionValues#lt;T#gt;"]) --> region_json["make_decoded_region_json"]
-    region_json -- "each element<br/>+ ValueContext" --> shown["make_shown"]
-    shown -- "the T, or its<br/>Interpreter's Output" --> write_json["write_json"]
-    write_json --> region_json
-    region_json --> decoded(["the region's decoded"])
-```
-
-## How a value is shown
-
-### The contract
-
-A value is written by the visualizer's serializer, as any type the visualizer writes is (see the common
-[SERIALIZE.md](../../common/docs/SERIALIZE.md)):
-
-| `T` | JSON |
-| --- | --- |
-| An enum | Its enumerator's name in lower case, or its number as text when no enumerator has the value |
-| An integer | The number |
-| A `std::array` | A list, each element by its own type's rule |
-| A struct reflection can read | An object of every member by its name, padding included, each by its own type's rule |
-
-The keys are the device struct's member names: a member added to a kernel struct appears in the decoded file, and a
-renamed one changes its key.
-
-A kernel type whose meaning is more than its members, or that reflection can't read (a union, a struct with
-constructors, a struct with a C array member), has a write-only `Serializer` in `fabric_decode_interpret.hpp`: a wire
-type that holds its meaning. Being a serializer, it applies wherever its type appears, inside another kernel struct
-too. Each is for a type only decode writes: the manifest holds device types only inside an `L1At` or `StreamReg`,
-which never write a value.
-
-A meaning that needs where the value is, its `ValueContext`, can't be a serializer, since `write_json` sees only the
-value. Such a type specializes `Interpreter<T>` with an `Output`, a struct or a variant of structs the serializer
-writes, and one of:
-
-```cpp
-using Output = ...;
-// One element of a region.
-static Output interpret(const T& value, const ValueContext& context);
-// The whole region at once, for a type that means nothing one element at a time (std::byte).
-static Output interpret_region(std::span<const T> elements, const ValueContext& context);
-```
-
-`shown_t<T>` is what one element is shown as: its `Interpreter`'s `Output`, or `T` itself. `make_shown(value,
-context)` makes it, and `make_interpreted_json(value, context)` writes it.
-
-### Described from the types
-
-`describe_interpreted<T>()` describes what a `T` is shown as, from the type alone: `describe<shown_t<T>>()`, or a region
-interpreter's `Output`, by the serializer's `describe` (see the common [DESCRIBE.md](../../common/docs/DESCRIBE.md)).
-Nothing is described by hand. `EveryRegisteredTypeIsShownAsDescribed` shows each registered type and checks the JSON
-against its description.
-
-An interpreter, and a kernel type's `Serializer`:
-
-- sees one value, already its type. It never sees bytes, another region, another round or another router. Anything
-that needs two values is analysis (see [ANALYSES.md](ANALYSES.md));
-- never throws, whatever the value holds. A value no enumerator names, or a telemetry block of another version, is
-shown as what it is.
-
-A `static_assert` at the end of `fabric_decode_interpret.hpp` checks that every type in the manifest's
-`RegisteredTypes` has a serializer rule or an `Interpreter`, the packet header types included. A struct with a member
-no rule writes, such as a float, fails where it's written.
-
-### The context
-
-Most values need nothing but themselves. The few interpreters that need more read it from the value's `ValueContext`,
-which the router stage builds as it walks, so building one looks nothing up:
+This layer translates typed device values from `read_region` / `read_ring_buffer` into human-readable, serializable types (`DecodedElement`, `ReadValue`, and `DecodedRegion`) without touching raw bytes or cross-region relationships. It is enforced at compile time across every type in `manifest::RegisteredTypes`.
 
 ```mermaid
 flowchart LR
-    rank(["RankContext<br/>facts, MeshGeometry<br/>once per rank"]) --> context
-    router(["mesh<br/>once per router"]) --> context
-    region(["path<br/>once per region"]) --> context
-    element(["element_index<br/>once per element"]) --> context(["ValueContext"])
+    vals(["RegionValues#lt;T#gt;"]) --> region["decode_l1_region /<br/>decode_stream_region"]
+    ctx(["ValueContext<br/>rank facts, mesh, element index"]) --> interp["make_decoded_element<br/>(Reflection | Serializer#lt;T#gt; | Interpreter#lt;T#gt;)"]
+    region --> interp
+    region --> stream["decode_stream_count /<br/>decode_erisc_sync"]
+    interp -- "DecodedElement / ByteCounts" --> out(["DecodedRegion<br/>Active | Inactive | Unread"])
+    stream -- "StreamCount / EriscSync" --> out
 ```
 
-| Member | What reads it |
-| --- | --- |
-| `rank.facts` | The NOC address layout for a packet's command, the telemetry version, whether the fabric is 2D |
-| `mesh` | A 2D route's maps, whose lengths are the mesh's rows and columns |
-| `path` | Which ERISC or channel the value is in, read with the manifest's path accessors (`find_region_path_erisc`, `find_region_path_channel`) |
-| `element_index` | Which element of the region the value is, such as a code profiling timer's bit |
+### Three-Tier Value Dispatch
 
-### What each type is shown as
+Every registered device type is shown through the narrowest mechanism that fits:
 
-| Type | Shown as |
-| --- | --- |
-| `uint32_t`, the enums, `SenderChannelProducerCursor`, `EDMChannelWorkerLocationInfo`, `ChannelTrimmingOverrides` | As the serializer writes them |
-| `WorkerXY` | Serializer: `WorkerCoordinates`, `{ x, y }`. It has constructors, so reflection can't read its members |
-| `RiscTimestampV2` | Serializer: the whole 64-bit word. It's a union |
-| `DynamicStatistics` | Serializer: `FlagsView`, a mask: `{ value, names, unnamed_bits }`, the name of each one-bit statistic set in it, and the bits none names, null when there are none |
-| `handshake_info_t`, `DynamicInfo` | Serializer: `HandshakeInfoView`, `DynamicInfoView`, every member by its name, its C arrays as `std::array`s. Reflection counts a C array member as one member per element |
-| `routing_l1_info_t` | Serializer: `RouterStateView`, only `state_manager`, the router's own part. The rest is the chip's, written once per chip by the routing table analysis |
-| `EDMStatus`, `EriscSyncStep` | Serializer: the enumerator's name, from their tables (below), or the number as text. Described as text |
-| `std::byte` | Interpreter: `ByteCounts`, the whole region: `size_bytes` and `nonzero_bytes` |
-| `CodeProfilingTimerResult` | Interpreter: `CodeProfilingTimerView`, `timer`, then its members. Element `i` is timer bit `i`, so `timer` is that bit's enumerator, null past a word's bits. A `static_assert` fails the build when the kernel struct gains a member the view doesn't list |
-| `FabricTelemetry` | Interpreter: this build's layout, `FabricTelemetryView`, every member by its name, listed for its `scratch` C array, every statistic as read, with `postcode` as an `EDMStatus`. Which statistics the router's ERISCs write is the area's analysis. A block of another version is another layout, so it's `OtherFabricTelemetryVersion`, its version and raw words. Each has its `kind` |
-| A packet header | Interpreter: `PacketHeaderView`, its shared members, its command and its route, for every slot as read. The command and route are held as JSON, and so not yet described. Whether a slot was ever written, and the path its route takes, are the ring buffer's analysis (see [PACKET_PATH.md](PACKET_PATH.md)) |
+1. **Default reflection (`common/` serializer):** Plain integers, reflectable enums, `std::array`, and aggregate kernel structs need no decode-side code — `common/`'s serializer ([SERIALIZE.md](../../common/docs/SERIALIZE.md)) writes them directly by member name.
+2. **Write-only `Serializer<T>`** (`fabric_decode_interpret.hpp`): Used when a kernel type's meaning is **context-free** but reflection cannot read it directly or its raw layout is misleading — such as unions, structs with constructors or C arrays, bitmask enums, sparse enums outside enchantum's default range (named via exhaustive switch tables in `fabric_decode_enum_names.hpp`), or router-local slices (e.g., `routing_l1_info_t` exposing only its per-router `state_manager`, leaving the shared chip table to rank analysis). Because it is a `Serializer<T>`, it applies everywhere `T` appears, including nested inside other kernel structs.
+3. **`Interpreter<T>`** (`fabric_decode_interpret.hpp`): Reserved strictly for types that require `ValueContext` (manifest facts such as NOC layout or telemetry version, the router's mesh shape, or element index) or whole-region interpretation (`std::byte` → `ByteCounts`). Specializes `Output` plus either `interpret(value, context)` or `interpret_region(elements, context)`.
 
-Enchantum finds an enum's enumerators by searching a range of values, and `EDMStatus`'s and `EriscSyncStep`'s are
-outside it, so their names are listed in `fabric_decode_enum_names.hpp`. The serializer fails the build for an enum
-enchantum finds no enumerator of, so another such enum needs a `Serializer` the same way.
+`DecodedElement` is a `std::variant` derived automatically at compile time from `manifest::RegisteredTypes` (flattening variant `Interpreter<T>::Output`s and unwrapping struct-wire `Serializer<T>`s so every struct alternative serializes with its discriminant). `make_decoded_element` converts any interpreted value into `DecodedElement`.
 
-### Meaning analysis shares
+### Decode Types vs. Kernel Types
 
-Some meaning is needed by analysis as well as by the JSON, such as an enum value's name. It's written once as a named
-function returning a typed result (`find_enum_name`), and analysis never reads JSON. A conclusion about a value, such
-as whether a handshake completed or which telemetry statistics an ERISC writes, isn't the interpreter's: it's an
-analysis, placed on the region's node as its `analysis` (see [ANALYSES.md](ANALYSES.md)).
+Decode reuses kernel types directly wherever reflection can read them, and only introduces decode-side types for one of two reasons:
 
-## A region's decoded
+- **Decoded domain representations** (e.g., `NocCommand`, `Route1d`/`Route2d`, `ChipRoutingTable`, `StreamCount`, `CodeProfilingTimerView`, `RouterStateView`): The kernel's on-wire layout is an untagged union, bit-packed word, shifted hop buffer, packed 64-bit NOC address, or padded super-struct whose meaning must be decoded before it can be serialized or displayed. These are not duplicates of kernel types and would exist even if every kernel struct were reflectable.
+- **Reflection & enum-range mirrors** (e.g., `WorkerCoordinates`, `HandshakeInfoView`, `DynamicInfoView`, `FabricTelemetryView`, and the switch tables in `fabric_decode_enum_names.hpp`): The kernel type already has the right shape, but `reflect` cannot inspect structs with C arrays or user-declared constructors, and `enchantum`'s default ±256 scan range misses sparse enums (`EDMStatus`, `EriscSyncStep`). Every mirror carries compile-time drift guards (`static_assert` on size/extents or a default-free `-Wswitch`) and can be deleted if the upstream kernel type becomes reflectable (e.g., switching C arrays to `std::array`).
 
-`make_decoded_region_json` puts a region's values into its `decoded`. The shape is picked from the manifest, never
-from the data, so every router's same region has the same shape:
+### Region Decoding & Stream Register Roles
 
-| Region | `decoded` |
-| --- | --- |
-| L1, one element | `{ at, value }` |
-| L1, several elements | `{ at, elements: [...] }` |
-| L1 of `std::byte` | `{ at, size_bytes, nonzero_bytes }` |
-| Stream register | `{ at, raw, ... }`: `raw` is the whole word, then the value under `read_mask`, by its role (below) |
-| Multi-sampled | Its shape above for the full read, and `rounds: [{ round, t_ns, value or elements }]` |
-| Inactive | `{ active: false, at, size_bytes, nonzero_bytes }`, or for a stream register `{ active: false, at, raw }` |
-| Unread | `{ unread: "<code>" }` |
+`decode_l1_region` and `decode_stream_region` (`fabric_decode_router.hpp`) turn `RegionValues<T>` into `DecodedRegion` — a four-way variant (`DecodedActive`, `DecodedInactiveL1`, `DecodedInactiveReg`, `DecodedUnread`):
 
-`at` is where the full read's bytes of the region start in the `.bin`, so a person can find the raw bytes. A
-multi-sampled region the full read didn't reach has only its `rounds`.
+- **`DecodedActive`** carries an optional full `DecodedRead` and an optional list of `DecodedRoundRead`s (present only for `multi_sampled` regions). Each `DecodedRead` records its `.bin` offset, capture timestamp, and typed `ReadValue`:
+  - **`L1Elements`** or **`ByteCounts`** for L1 and ring-buffer regions.
+  - **`StreamCount`** for `StreamRole` count registers, decoded via `decode_stream_count` against `StreamRegisterFacts` (`describe_stream_register_facts` resolves channel or landing-edge slot depth and VC credit mode from the manifest path). Role-specific variants compute derived counts (such as `unsent`, `uncredited`, or `credit_mode`). Counts exceeding channel depth cannot be valid under normal wrap-free operation, so derived counts are omitted, the count is sign-extended from the hardware counter width, and a finding is emitted.
+  - **`EriscSync`** for `MULTI_RISC_TEARDOWN_SYNC`, decoding phase and step from the hardware sync word (`read_erisc_sync`).
+  - **`StreamValue`** for all other scratch stream registers, falling back to `make_decoded_element`.
+- **`DecodedInactiveL1` / `DecodedInactiveReg`** preserve only `.bin` offset and raw byte counts or unmasked word, never interpreting inactive data.
+- **`DecodedUnread`** records only the `UnreadCode` reason.
 
-## Stream registers
+---
 
-A stream register holds a count or a scratch value. What a count means depends on the channel it's about, so its
-`decoded` is read against facts from the manifest.
+## Policies & Invariants
 
-### The facts, from where the register sits
+- **Single-value scope only:** A `Serializer<T>` or `Interpreter<T>` sees one typed value (or one `std::byte` span) and `ValueContext`. It never inspects raw bytes, another region, another round, or another router — any conclusion across values or against ERISC enable masks belongs in [ANALYSES.md](ANALYSES.md).
+- **Never throws on device contents:** Arbitrary bit patterns from a corrupted or hung chip must still render cleanly. Unknown enumerators serialize as their numeric value (with a top-level region finding); unrecognized `FabricTelemetry` versions serialize as a distinct raw-words variant alternative.
+- **Shared meaning stays typed:** Any semantic helper needed by both interpretation and analysis (such as `find_enum_name` or `read_erisc_sync`) lives as a named C++ function returning a typed value. Analyses never inspect JSON.
+- **Compile-time drift checks:** A `static_assert` over `manifest::RegisteredTypes` fails the build if any registered type lacks both a serializer rule and an `Interpreter<T>`. Mirror wire/view structs carry `sizeof` / member-count `static_assert`s against their kernel structs, and sparse enum tables use default-free `switch` statements so new enumerators trigger compiler errors.
 
-`describe_stream_register_facts(facts, router, path)` reads the register's path to find the channel or edge it
-belongs to, and takes the facts from the model:
+---
 
-| Where | `depth` | `credit_mode` |
-| --- | --- | --- |
-| A sender channel's fields | The channel's slots | Null |
-| A receiver channel's fields | The channel's slots | The VC's credit mode on the ERISC in the path: `first_level_ack` where the VC has it, else `completion` |
-| A downstream edge's fields | The slots of the sibling's sender channel the edge lands on. Null when it lands on the tensix mux | Null |
-| The router's own fields | Null | Null |
+## Extending This Layer
 
-### What each role shows
-
-| Role | Beside `count` and `depth` |
-| --- | --- |
-| `sender_free_slots`, `vc2_sender_free_slots` | `unsent`: `depth - count`, the channel's packets not sent yet |
-| `downstream_free_slots` | `uncredited`: `depth - count`, the edge's slots in the sibling not credited back yet |
-| `receiver_pkts_sent` | `credit_mode`: `first_level_ack`, where the ERISC takes the count at the ack, or `completion`, where it takes it at retire |
-| Any other count role | Nothing more |
-| The ERISC sync (`multi_risc_teardown_sync`) | `value`, and the `phase` and `step` it says |
-| Any other scratch register | Its type's interpreter's `value` |
-
-A count above its depth can't be right: it was taken below zero, or given more than the channel holds. It's shown
-with `signed`, the count sign-extended from the hardware count's width, and the derived value is null. The router
-stage adds a `stream_count_out_of_range` finding for it.
-
-## Adding a type
-
-1. Register the type in the manifest's model, so a member can hold it (see the manifest's
-[TYPE_REGISTRY.md](../../manifest/docs/TYPE_REGISTRY.md)). A plain struct of integers, enums and `std::array`s needs
-nothing more: the serializer writes it.
-2. If reflection can't read it, or its meaning is more than its members, give it a write-only `Serializer` with a wire
-type in `fabric_decode_interpret.hpp`. Only if the meaning needs the value's context, specialize `Interpreter<T>`
-instead, with its `Output`. `EveryRegisteredTypeIsShownAsDescribed` then checks it.
-3. If analysis needs the same meaning, write it as a named function, and call it from both.
-4. Add a test in `test_decode_interpret.cpp` when the interpreter reads its context.
+- **New registered device type:**
+  1. Register the type in `manifest/` ([`manifest/docs/MODEL.md`](../../manifest/docs/MODEL.md)). If it is a plain reflectable integer, enum, array, or aggregate struct, no decode change is needed.
+  2. If reflection cannot read it or its meaning is context-free, add a write-only `Serializer<T>` with a wire struct (and drift `static_assert`) in `fabric_decode_interpret.hpp`.
+  3. Only if interpretation genuinely needs `ValueContext` or whole-region aggregation, specialize `Interpreter<T>` in `fabric_decode_interpret.hpp`.
+- **New sparse enum (outside enchantum's range):** Add an exhaustive name switch in `fabric_decode_enum_names.hpp`, wire it into `find_enum_name`, and add a write-only `Serializer<E>` in `fabric_decode_interpret.hpp`.
+- **New stream register role:** Handle the new `StreamRole` in `decode_stream_count` (or scratch role in `decode_stream_read_value`) and, if it needs manifest metadata, extend `describe_stream_register_facts` in `fabric_decode_stream_registers.{hpp,cpp}`.

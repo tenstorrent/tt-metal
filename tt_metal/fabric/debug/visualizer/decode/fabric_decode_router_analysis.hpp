@@ -38,7 +38,7 @@ struct CaptureCoverage {
 };
 
 // One VC's directions, each list in eth_chan_directions order: what the router is connected to and forwards to, and
-// the two differences, which legitimately happen (decision 20).
+// the two differences, which can occur legitimately on a correct fabric.
 struct VcDirections {
     uint32_t vc = 0;
     // The siblings the router has a downstream connection to (intra_chip_downstream_edges).

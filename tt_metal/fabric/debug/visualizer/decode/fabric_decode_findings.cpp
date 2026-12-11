@@ -174,7 +174,7 @@ FindingSeverity get_finding_severity(FindingCode code) {
         case FindingCode::ROUTING_TABLE_MESH_MEMBERS_DIFFER: return FindingSeverity::WARNING;
         case FindingCode::ROUTING_TABLE_IDENTITY_MISMATCH:
         case FindingCode::ROUTING_TABLE_SHAPE_INVALID: return FindingSeverity::ERROR;
-        // Both differences happen on a correct router (decision 20): a corner chip is live toward a missing sibling.
+        // Both differences occur legitimately on a correct router (e.g., a corner chip live toward a missing sibling).
         case FindingCode::CONNECTED_NOT_LIVE:
         case FindingCode::LIVE_NOT_CONNECTED:
         case FindingCode::UNCREDITED_AT_PEER_NEGATIVE: return FindingSeverity::INFO;
