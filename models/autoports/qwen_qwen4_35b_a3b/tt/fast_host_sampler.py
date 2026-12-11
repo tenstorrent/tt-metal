@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in fast host sampler (QWEN4_FAST_HOST_SAMPLER=1): a model-side override of the plugin's base top-k / top-p
 sampler for host-sampled decode steps (a request with penalties, min_p, logit_bias, json_schema or logprobs moves
-the whole batch to host sampling).
+the whole batch to host sampling). Also the penalties (sparse_penalties: bitwise equal to the plugin's).
 
 The plugin's TopKTopPSampler.forward_native masks the full [B, V] logits (vLLM sorts the whole vocab when top_p < 1,
 ~17 ms at B 4, V 248320) and then draws exponential noise for every vocab entry (~12 ms) to sample from at most k
@@ -44,12 +44,43 @@ def candidate_sample(logits: torch.Tensor, generators: dict, k: torch.Tensor, p:
     return idx.gather(1, (probs / q).argmax(-1, keepdim=True)).view(-1)
 
 
+def sparse_penalties(logits, prompt_token_ids, presence, frequency, repetition, output_token_ids):
+    """vLLM's apply_all_penalties (repetition, then frequency, then presence, in place) touching only the token ids a
+    row has seen instead of [B, V] bin counts and masks. Bitwise equal: vLLM's CPU path scales every other logit by
+    exactly 1.0 and subtracts exactly 0.0 from it. prompt_token_ids: [B, P] padded with V; output_token_ids: lists
+    (-1 / V entries ignored)."""
+    B, V = logits.shape
+    for r in range(B):
+        rp, fp, pp = repetition[r], frequency[r], presence[r]
+        if float(rp) == 1.0 and float(fp) == 0.0 and float(pp) == 0.0:
+            continue
+        out = torch.as_tensor(output_token_ids[r], dtype=torch.long)
+        out = out[(out >= 0) & (out < V)]
+        oid, cnt = torch.unique(out, return_counts=True)
+        if float(rp) != 1.0:
+            pr = prompt_token_ids[r]
+            pr = pr[(pr >= 0) & (pr < V)]
+            seen = torch.unique(torch.cat([pr, oid]))
+            x = logits[r, seen]
+            pen = rp.reshape(1).to(logits.dtype)
+            logits[r, seen] = x * torch.where(x > 0, 1.0 / pen, pen)
+        if oid.numel():
+            if float(fp) != 0.0:
+                logits[r, oid] -= fp.to(logits.dtype) * cnt.to(logits.dtype)
+            if float(pp) != 0.0:
+                logits[r, oid] -= pp.to(logits.dtype)
+    return logits
+
+
 def install():
-    """patch the plugin's TopKTopPSampler.forward_native (once)"""
+    """patch the plugin's TopKTopPSampler.forward_native and its penalties (once)"""
     global _installed
     if _installed:
         return
+    from vllm_tt_plugin.sample import sampler as SA
     from vllm_tt_plugin.sample import topk_topp_sampler as TS
+
+    SA.apply_all_penalties = sparse_penalties
 
     orig = TS.TopKTopPSampler.forward_native
 
