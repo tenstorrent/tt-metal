@@ -13,7 +13,10 @@ keys share a per-frame direction, which gives `I + A` the large condition number
 
 Set OPENVDN_CHECKS=<file> to append one JSON line per check.
 
-Run (one chip): pytest models/tt_dit/tests/models/openvdn/test_ops_openvdn.py -s --tb=short
+Run (one chip): OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=0 pytest models/tt_dit/tests/models/openvdn/test_ops_openvdn.py
+-s --tb=short. Without the two variables the process's OpenMP threads busy-wait on every core for its whole life (they
+must be set before Python starts: the runtime is up by the time this module loads); on a 64-core host the CPU
+references then crawl and the session reaches the CPU-time limit (SIGXCPU).
 """
 
 from __future__ import annotations
@@ -185,20 +188,26 @@ def test_spd_inverse(mesh_device, kind, batch):
     _log_gpu_floor(
         f"spd_inverse[{kind}]", ref.vdn_inverse(_a_tf32(key, beta).reshape(1, 224, HEAD_DIM, HEAD_DIM)), inv_ref_224
     )
-    if batch > 224:
-        a_ref = a_ref.repeat(1, math.ceil(batch / 224), 1, 1)[:, :batch]
-    inv_ref = ref.vdn_inverse(a_ref)
+    # The larger batch repeats the 224 matrices: the host references (and the comparison) run on the 224 distinct ones,
+    # and every repeat of the device result must equal the first bit for bit.
+    inv_ref = inv_ref_224
     eig = torch.linalg.eigvalsh(a_ref.double() + torch.eye(HEAD_DIM, dtype=torch.float64))
     cond = (eig[..., -1] / eig[..., 0]).max().item()
 
     config = ops.compute_config(mesh_device)
-    a_tt = _to_device(a_ref, mesh_device)
+    a_tt = _to_device(a_ref.repeat(1, math.ceil(batch / 224), 1, 1)[:, :batch], mesh_device)
     max_eig = 1.0 + TOKENS_PER_FRAME
     eye = ops.identity(mesh_device, HEAD_DIM)
     inv, seconds = _timed(
         mesh_device, lambda: ops.spd_inverse(ttnn.add(a_tt, eye), max_eig=max_eig, config=config)
     )
     inv = ttnn.to_torch(inv)
+    if batch > 224:
+        first = inv[:, :224]
+        for start in range(224, batch, 224):
+            part = inv[:, start : start + 224]
+            assert torch.equal(part, first[:, : part.shape[1]]), f"spd_inverse B{batch}: matrices {start}.. differ"
+        inv = first
     m = a_ref.double() + torch.eye(HEAD_DIM, dtype=torch.float64)
     residual = (m @ inv.double() - torch.eye(HEAD_DIM, dtype=torch.float64)).abs().max().item()
     iterations = ops.newton_schulz_iterations(max_eig)
