@@ -9,6 +9,8 @@
 #include <set>
 #include <tuple>
 
+#include <enchantum/enchantum.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
@@ -41,6 +43,7 @@ public:
         fold_1d_corners();
         add_relays();
         add_scatters();
+        add_splits();
         for (const auto& vc : g_.vcs) {
             add_eth_edges(vc.id);
         }
@@ -195,6 +198,82 @@ private:
             for (auto& e : g_.edges) {
                 if (e.transport == Transport::Noc && e.from == *partner_rx) {
                     e.from = *live_rx;
+                }
+            }
+        }
+    }
+
+    // The send side of more live links than the domain has planes: a live perimeter router whose plane has no domain
+    // router (an aux router) takes, on its relay sender, what a same-side router owning a plane splits off to it (by
+    // destination chip, in the kernel). Owners and aux routers pair in plane order; an aux router already taking a
+    // relay takes no split. Only the owner's worker channels split (VC0's, and VC1's with VC1), onto the aux router's
+    // relay sender (VC0): splitting forwarded traffic is deferred.
+    void add_splits() {
+        auto plane_has_domain_router = [&](RouterIndex r) {
+            const auto& p = g_.routers[r].port;
+            for (RouterIndex o : on_chip_plane_[{p.node, p.plane}]) {
+                if (g_.routers[o].port.capability != EdgeCapability::INTERDOMAIN) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::map<std::pair<FabricNodeId, PortDirection>, std::pair<std::vector<RouterIndex>, std::vector<RouterIndex>>>
+            sides;  // -> (owners, aux), in plane order (routers are added in port order)
+        for (RouterIndex r = 0; r < g_.routers.size(); ++r) {
+            const auto& p = g_.routers[r].port;
+            if (p.capability != EdgeCapability::INTERDOMAIN || p.relay_plane) {
+                continue;
+            }
+            auto& [owners, aux] = sides[{p.node, p.direction}];
+            (plane_has_domain_router(r) ? owners : aux).push_back(r);
+        }
+        for (auto& [side, routers] : sides) {
+            auto& [owners, aux] = routers;
+            // the design (#65599) pairs each aux router with one owner: at most two links per plane on a side. An aux
+            // router with no owner left has no receive relay, and the peer, knowing nothing of this domain's planes,
+            // sends on its link anyway: whatever it sends there for another chip could go nowhere, and its sender
+            // would stall on credits. Refuse the topology at build instead. A side with no owner at all is on a chip
+            // with no domain router (live links take the lowest planes, so any routed plane would have an owner): a
+            // domain of that one chip, where every link lands its traffic on the chip and nothing needs relaying.
+            TT_FATAL(
+                owners.empty() || aux.size() <= owners.size(),
+                "fabric graph: {} {} has {} live inter-domain link(s) on no routing plane but only {} owning one: "
+                "more than two links per routing plane on an inter-domain side is not supported (#65599)",
+                side.first,
+                enchantum::to_string(*side.second),
+                aux.size(),
+                owners.size());
+            // an owner taking a down router's relay scatters what it receives onto that plane, through the same VC0
+            // downstream register a split's credits come back on: it takes no split (with live links on the lowest
+            // planes, such a side has no aux router anyway)
+            std::erase_if(owners, [&](RouterIndex o) { return forwarding_.contains({o, 0, side.second}); });
+            std::sort(owners.begin(), owners.end(), [&](auto a, auto b) {
+                return g_.routers[a].port.plane < g_.routers[b].port.plane;
+            });
+            std::sort(aux.begin(), aux.end(), [&](auto a, auto b) {
+                return g_.routers[a].port.plane < g_.routers[b].port.plane;
+            });
+            for (size_t k = 0; k < std::min(owners.size(), aux.size()); ++k) {
+                // scenario 4 (#65599): the aux router's VC2 receiver hands everything it receives to the owner's
+                // receive relay (its otherwise idle VC0 receiver), which lands and forwards it on the owner's plane
+                if (const auto aux_rx = g_.receiver(aux[k], 2)) {
+                    const ChannelIndex relay_rx =
+                        add_channel(LogicalChannel{.router = owners[k], .vc = 0, .kind = ChannelKind::Receiver});
+                    g_.edges.push_back(LogicalEdge{.from = *aux_rx, .to = relay_rx, .transport = Transport::Noc});
+                }
+                auto [slot, fresh] = forwarding_.try_emplace({aux[k], 0, side.second}, 0);
+                if (!fresh) {
+                    continue;  // takes a relay already
+                }
+                slot->second = add_channel(
+                    LogicalChannel{.router = aux[k], .vc = 0, .kind = ChannelKind::Sender, .from = side.second});
+                for (ChannelIndex c : g_.channels_of(owners[k], ChannelKind::Sender)) {
+                    // VC0/VC1 traffic leaving the domain, from the worker channels only: the kernel does not split
+                    // forwarded traffic (deferred), so only they get split edges
+                    if (g_.channels[c].vc != 2 && !g_.channels[c].from.has_value()) {
+                        g_.edges.push_back(LogicalEdge{.from = c, .to = slot->second, .transport = Transport::Noc});
+                    }
                 }
             }
         }

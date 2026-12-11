@@ -626,10 +626,8 @@ uint32_t rm_width_concat_common_alignment(
         align = std::max<uint32_t>(align, t.mesh_buffer().alignment());
     }
     TT_FATAL(!tensors.empty(), "ttnn.concat: expected at least one input tensor");
-    const auto props = tt::tt_metal::experimental::get_device_properties(*tensors.front().device());
-    const uint32_t out_align = output_mem_config.buffer_type() == tt::tt_metal::BufferType::DRAM
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t out_align = tt::tt_metal::experimental::get_device_properties(*tensors.front().device())
+                                   .alignment(output_mem_config.buffer_type());
     return std::max(align, out_align);
 }
 

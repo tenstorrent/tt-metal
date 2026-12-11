@@ -13,7 +13,7 @@
 
 #include <internal/fabric.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
@@ -486,11 +486,13 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
     const AllToAllMatmulInputs& tensor_args,
     std::vector<Tensor>& outputs,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device()).num_dataflow_buffers();
     TT_FATAL(
-        cv::cb::LAST < hal::get_num_dataflow_buffers(),
+        cv::cb::LAST < num_dataflow_buffers,
         "all_to_all_matmul (converse): circular-buffer id {} exceeds the {} circular buffers of this architecture",
         cv::cb::LAST,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
     TT_FATAL(outputs.size() == 1, "all_to_all_matmul (converse): one output, got {}", outputs.size());
     const Tensor& input = tensor_args.input;
     auto* mesh_device = input.device();
