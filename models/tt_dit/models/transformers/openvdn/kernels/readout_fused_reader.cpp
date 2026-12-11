@@ -33,6 +33,9 @@ constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_wrows = 6;
 constexpr uint32_t cb_g = 7;
+constexpr uint32_t cb_d = 10;
+constexpr uint32_t cb_wg = 11;
+constexpr uint32_t cb_bg = 12;
 constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t STATE_TILES = 16;
 constexpr uint32_t FACE_WORDS = 256;
@@ -50,13 +53,23 @@ void kernel_main() {
     const uint32_t row_tile0 = get_arg_val<uint32_t>(7);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(8);
     const uint32_t g_addr = get_arg_val<uint32_t>(9);
+    const uint32_t frames = get_arg_val<uint32_t>(10);
+    // GATE_ROWS: instead of the gate, the gate_down rows `[1, 1, R, 128]` bf16 (4 tiles a unit, into cb_d) and,
+    // once, gate_up's weight `[128, h 128]` and bias `[1, h 128]` for this device's heads (bf16).
+    const uint32_t wg_addr = get_arg_val<uint32_t>(11);
+    const uint32_t bg_addr = get_arg_val<uint32_t>(12);
 
     constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
     constexpr bool GATE = get_compile_time_arg_val(1) != 0;
-    constexpr auto q_args = TensorAccessorArgs<2>();
+    // HEAD_MAJOR: unit u = (head F + f) RT + rt instead of (f h + head) RT + rt.
+    constexpr bool HEAD_MAJOR = get_compile_time_arg_val(2) != 0;
+    constexpr bool GATE_ROWS = get_compile_time_arg_val(3) != 0;
+    constexpr auto q_args = TensorAccessorArgs<4>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr auto wg_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    constexpr auto bg_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
 
     Noc noc;
     DataflowBuffer q_buf(cb_q);
@@ -66,7 +79,25 @@ void kernel_main() {
     const auto q = TensorAccessor(q_args, q_addr);
     const auto s = TensorAccessor(s_args, s_addr);
     const auto gate = TensorAccessor(g_args, g_addr);
-    DataflowBuffer g_buf(cb_g);
+    DataflowBuffer g_buf(GATE_ROWS ? cb_d : cb_g);
+    if constexpr (GATE_ROWS) {
+        DataflowBuffer wg_buf(cb_wg);
+        DataflowBuffer bg_buf(cb_bg);
+        const auto wg = TensorAccessor(wg_args, wg_addr);
+        const auto bg = TensorAccessor(bg_args, bg_addr);
+        const uint32_t n_w = 2 * HEAD_TILES * HEAD_TILES;
+        wg_buf.reserve_back(n_w);
+        bg_buf.reserve_back(2 * HEAD_TILES);
+        for (uint32_t t = 0; t < n_w; ++t) {
+            noc.async_read(wg, wg_buf, q_buf.get_entry_size(), {.page_id = t}, {.offset_bytes = t * q_buf.get_entry_size()});
+        }
+        for (uint32_t t = 0; t < 2 * HEAD_TILES; ++t) {
+            noc.async_read(bg, bg_buf, q_buf.get_entry_size(), {.page_id = t}, {.offset_bytes = t * q_buf.get_entry_size()});
+        }
+        noc.async_read_barrier();
+        wg_buf.push_back(n_w);
+        bg_buf.push_back(2 * HEAD_TILES);
+    }
     const auto w = TensorAccessor(w_args, w_addr);
     const uint32_t q_bytes = q_buf.get_entry_size();
     const uint32_t s_bytes = s_buf.get_entry_size();
@@ -114,7 +145,8 @@ void kernel_main() {
         for (uint32_t u = u0; u < u0 + n; ++u) {
             if (u == first || u % rt_count == 0) {
                 DeviceZoneScopedN("RD-S");
-                const uint32_t group = u / rt_count;
+                const uint32_t g = u / rt_count;
+                const uint32_t group = HEAD_MAJOR ? (g % frames) * heads + g / frames : g;
                 s_buf.reserve_back(STATE_TILES);
                 for (uint32_t t = 0; t < STATE_TILES; ++t) {
                     noc.async_read(
@@ -134,9 +166,9 @@ void kernel_main() {
         DeviceZoneScopedN("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
-            const uint32_t group = u / rt_count;
-            const uint32_t f = group / heads;
-            const uint32_t head = group % heads;
+            const uint32_t g = u / rt_count;
+            const uint32_t f = HEAD_MAJOR ? g % frames : g / heads;
+            const uint32_t head = HEAD_MAJOR ? g / frames : g % heads;
             const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 noc.async_read(
@@ -150,7 +182,7 @@ void kernel_main() {
                         gate,
                         g_buf,
                         q_bytes,
-                        {.page_id = row_tile * col_tiles + head * HEAD_TILES + c},
+                        {.page_id = GATE_ROWS ? row_tile * HEAD_TILES + c : row_tile * col_tiles + head * HEAD_TILES + c},
                         {.offset_bytes = (i * HEAD_TILES + c) * q_bytes});
                 }
             }

@@ -10,10 +10,12 @@
 //
 // Same arithmetic as `linear_ops_openvdn.spd_inverse` / `vdn_factor_apply`, fused: every fp32 product is split, each
 // fp32 operand `x = hi + lo` with `hi = bf16(x)`, `lo = bf16(x - hi)`, and `a b ~= a_hi b_hi + a_hi b_lo + a_lo b_hi`
-// is accumulated in fp32 DST. Sums, differences and the alpha scaling run on the SFPU in fp32; fp32 tiles enter DST
-// unpacked to DST (exact). The whole matrix and its split parts stay in L1 between iterations.
+// is accumulated in fp32 DST. The Newton-Schulz products run a row block at a time (three block matmuls) onto DST
+// seeded with the added term (I, or X; M is kept negated so E = I + (-M) X), so no separate add; the alpha scaling
+// and symmetrisation run on the SFPU in fp32; fp32 tiles enter DST unpacked to DST (exact). The whole matrix and its
+// split parts stay in L1 between iterations.
 //
-// Compile-time args: iterations, has_alpha. Runtime args: number of matrices for this core.
+// Compile-time args: iterations, has_alpha, split_t. Runtime args: number of matrices for this core, alpha here.
 
 #include <cstdint>
 
@@ -22,6 +24,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/eltwise_unary/negative.h"
 #include "api/compute/matmul.h"
 #include "api/compute/transpose_dest.h"
 #include "api/compute/pack.h"
@@ -54,6 +57,8 @@ constexpr uint32_t cb_b_lo = 15;
 // outputs, fp32
 constexpr uint32_t cb_tr = 16;
 constexpr uint32_t cb_inj = 17;
+constexpr uint32_t cb_tr_hi = 18;  // bf16, with split_t
+constexpr uint32_t cb_tr_lo = 19;
 
 constexpr uint32_t IDENTITY = 0, ZEROS = 1, START = 2;
 
@@ -72,16 +77,24 @@ FORCE_INLINE void pack_to(uint32_t dst, uint32_t cb) {
     cb_push_back(cb, 1);
 }
 
-// DST[dst] += (a b)[i, j] with a = a_hi + a_lo and b = b_hi + b_lo, the a_lo b_lo term dropped. Tile indices are
-// relative to each buffer's front; the matrices are TILES tiles, row-major.
-FORCE_INLINE void split_matmul_tile(
-    uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t j, uint32_t dst) {
-    reconfig_data_format<SrcOrder::Reverse>(a_hi, b_hi);
-    matmul_init(a_hi, b_hi);
-    for (uint32_t k = 0; k < NT; ++k) {
-        matmul_tiles(a_hi, b_hi, i * NT + k, k * NT + j, dst);
-        matmul_tiles(a_hi, b_lo, i * NT + k, k * NT + j, dst);
-        matmul_tiles(a_lo, b_hi, i * NT + k, k * NT + j, dst);
+// DST[0 .. NT) += row block i of (a b), the a_lo b_lo term dropped: three block matmuls (a's row block reused in SrcB
+// across b's four column tiles, the k loop in one call) instead of 48 tile matmuls with an init per output tile.
+FORCE_INLINE void split_matmul_row(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i) {
+    const uint32_t terms[3][2] = {{a_hi, b_hi}, {a_hi, b_lo}, {a_lo, b_hi}};
+    for (const auto& term : terms) {
+        reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
+        matmul_block_init(term[0], term[1], 0, NT, 1, NT);
+        matmul_block_k(term[0], term[1], i * NT, 0, 0, 0, NT, 1, NT, NT, NT);
+    }
+}
+
+// DST[0 .. NT) += row block i of (a b) with a split and b bf16 only: a_hi b + a_lo b.
+FORCE_INLINE void split_matmul_row2(uint32_t a_hi, uint32_t a_lo, uint32_t b, uint32_t i) {
+    const uint32_t terms[2] = {a_hi, a_lo};
+    for (const auto a : terms) {
+        reconfig_data_format<SrcOrder::Reverse>(a, b);
+        matmul_block_init(a, b, 0, NT, 1, NT);
+        matmul_block_k(a, b, i * NT, 0, 0, 0, NT, 1, NT, NT, NT);
     }
 }
 
@@ -102,7 +115,7 @@ FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base)
 
 // Split an fp32 matrix streamed through `in` (plus the identity on the diagonal tiles when `add_identity`) into
 // hi/lo. Leaves TILES tiles in each of hi and lo.
-FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint32_t lo) {
+FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint32_t lo, bool negate = false) {
     for (uint32_t t = 0; t < TILES; ++t) {
         cb_wait_front(in, 1);
         tile_regs_acquire();
@@ -111,6 +124,10 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
             copy_to(cb_const, (t / NT == t % NT) ? IDENTITY : ZEROS, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
+        }
+        if (negate) {  // exact; its bf16 parts are the negated parts
+            negative_tile_init();
+            negative_tile(0);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -130,6 +147,8 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
 
 void kernel_main() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
+    constexpr bool split_t = get_compile_time_arg_val(2) != 0;  // transition out as bf16 hi / lo parts
+    constexpr bool e_split = get_compile_time_arg_val(3) != 0;  // the update X E with E split too (the old way)
     const uint32_t num_matrices = get_arg_val<uint32_t>(0);
     // A core of the second set of matrices (no alpha, see delta_solve's `extra`) computes no transition.
     const bool has_alpha = get_compile_time_arg_val(1) != 0 && get_arg_val<uint32_t>(1) != 0;
@@ -139,7 +158,7 @@ void kernel_main() {
 
     for (uint32_t m = 0; m < num_matrices; ++m) {
         // M = A + I, split.
-        split_input(cb_a, true, cb_m_hi, cb_m_lo);
+        split_input(cb_a, true, cb_m_hi, cb_m_lo, true);  // -M = -(A + I), so E = I + (-M) X accumulates in DST
 
         // X0 = c I (c is bf16-exact, so X0's lo part is zero).
         uint32_t cur = 0;
@@ -160,44 +179,57 @@ void kernel_main() {
         for (uint32_t it = 0; it < iterations; ++it) {
             const uint32_t x32 = cb_x32[cur], x_hi = cb_x_hi[cur], x_lo = cb_x_lo[cur];
             const uint32_t nx32 = cb_x32[1 - cur], nx_hi = cb_x_hi[1 - cur], nx_lo = cb_x_lo[1 - cur];
-            // E = I - M X, split (fp32 staging in cb_tmp).
+            // E = I - M X, split (fp32 staging in cb_tmp): DST starts at I's row block and the matmuls add (-M) X.
             for (uint32_t i = 0; i < NT; ++i) {
+                tile_regs_acquire();
                 for (uint32_t j = 0; j < NT; ++j) {
-                    tile_regs_acquire();
-                    split_matmul_tile(cb_m_hi, cb_m_lo, x_hi, x_lo, i, j, 0);
-                    copy_to(cb_const, i == j ? IDENTITY : ZEROS, 1);
-                    sub_binary_tile_init();
-                    sub_binary_tile(1, 0, 0);
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_to(0, cb_tmp);
-                    pack_to(0, cb_e_hi);
-                    tile_regs_release();
+                    copy_to(cb_const, i == j ? IDENTITY : ZEROS, j);
                 }
+                split_matmul_row(cb_m_hi, cb_m_lo, x_hi, x_lo, i);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < NT; ++j) {
+                    if constexpr (e_split) {
+                        pack_to(j, cb_tmp);
+                    }
+                    pack_to(j, cb_e_hi);
+                }
+                tile_regs_release();
             }
-            cb_wait_front(cb_tmp, TILES);
             cb_wait_front(cb_e_hi, TILES);
-            make_lo(cb_tmp, cb_e_hi, cb_e_lo, 0);
-            cb_pop_front(cb_tmp, TILES);
-            cb_wait_front(cb_e_lo, TILES);
+            if constexpr (e_split) {
+                cb_wait_front(cb_tmp, TILES);
+                make_lo(cb_tmp, cb_e_hi, cb_e_lo, 0);
+                cb_pop_front(cb_tmp, TILES);
+                cb_wait_front(cb_e_lo, TILES);
+            }
 
-            // X_next = X + X E into the other set, then its lo part; the current X is dropped.
+            // X_next = X + X E into the other set, then its lo part; the current X is dropped. Without e_split the
+            // update takes E as bf16 only (X_hi E + X_lo E): the residual form corrects the update's error at the next
+            // step (E' = E^2 - M X dE, |dE| <= 2^-9 |E|), so only the residual E = I - M X needs full precision; the
+            // quadratic phase is unchanged and the last steps still contract by 2^-9 each.
             for (uint32_t i = 0; i < NT; ++i) {
+                tile_regs_acquire();
                 for (uint32_t j = 0; j < NT; ++j) {
-                    tile_regs_acquire();
-                    split_matmul_tile(x_hi, x_lo, cb_e_hi, cb_e_lo, i, j, 0);
-                    copy_to(x32, i * NT + j, 1);
-                    add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_to(0, nx32);
-                    pack_to(0, nx_hi);
-                    tile_regs_release();
+                    copy_to(x32, i * NT + j, j);
                 }
+                if constexpr (e_split) {
+                    split_matmul_row(x_hi, x_lo, cb_e_hi, cb_e_lo, i);
+                } else {
+                    split_matmul_row2(x_hi, x_lo, cb_e_hi, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < NT; ++j) {
+                    pack_to(j, nx32);
+                    pack_to(j, nx_hi);
+                }
+                tile_regs_release();
             }
             cb_pop_front(cb_e_hi, TILES);
-            cb_pop_front(cb_e_lo, TILES);
+            if constexpr (e_split) {
+                cb_pop_front(cb_e_lo, TILES);
+            }
             cb_pop_front(x32, TILES);
             cb_pop_front(x_hi, TILES);
             cb_pop_front(x_lo, TILES);
@@ -233,24 +265,36 @@ void kernel_main() {
                     mul_binary_tile(0, 1, 0);
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, cb_tr);
+                    if constexpr (split_t) {
+                        pack_to(0, cb_tmp);
+                        pack_to(0, cb_tr_hi);
+                    } else {
+                        pack_to(0, cb_tr);
+                    }
                     tile_regs_release();
                 }
             }
             cb_pop_front(cb_alpha, NT);
+            if constexpr (split_t) {
+                // The scan's operand split, once here rather than in each of its cores at every step.
+                cb_wait_front(cb_tmp, TILES);
+                cb_wait_front(cb_tr_hi, TILES);
+                make_lo(cb_tmp, cb_tr_hi, cb_tr_lo, 0);
+                cb_pop_front(cb_tmp, TILES);
+            }
         }
 
         // injection = B X.
         split_input(cb_b, false, cb_b_hi, cb_b_lo);
         for (uint32_t i = 0; i < NT; ++i) {
+            tile_regs_acquire();
+            split_matmul_row(cb_b_hi, cb_b_lo, x_hi, x_lo, i);
+            tile_regs_commit();
+            tile_regs_wait();
             for (uint32_t j = 0; j < NT; ++j) {
-                tile_regs_acquire();
-                split_matmul_tile(cb_b_hi, cb_b_lo, x_hi, x_lo, i, j, 0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_to(0, cb_inj);
-                tile_regs_release();
+                pack_to(j, cb_inj);
             }
+            tile_regs_release();
         }
         cb_pop_front(cb_b_hi, TILES);
         cb_pop_front(cb_b_lo, TILES);
