@@ -271,7 +271,9 @@ void kernel_main() {
     constexpr bool dst_split = get_compile_time_arg_val(7) != 0;
     // stop (with dst_split): end the iterations one after the residual's Frobenius norm is <= 2^-6, instead of always
     // running the count for the worst start (eigenvalues of I + A spread over all of [1, max_eig]).
-    constexpr bool stop = get_compile_time_arg_val(8) != 0 && dst_split;
+    // The main set's cores only: the extra set (the text state, see delta_solve) runs on cores of its own and never
+    // sets the launch time, so it keeps the full count.
+    const bool stop = get_compile_time_arg_val(8) != 0 && dst_split && in_main;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
@@ -324,7 +326,7 @@ void kernel_main() {
                         copy_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
                     }
                     split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
-                    if constexpr (!stop) {
+                    if (!stop) {
                         split_pair_in_dst<false>();
                     } else if (i == 0 && h == 0) {
                         split_pair_in_dst<false, 2>();
@@ -342,7 +344,7 @@ void kernel_main() {
                     tile_regs_release();
                 }
             }
-            if constexpr (stop) {
+            if (stop) {
                 emit_norm();
             }
             cb_wait_front(cb_e_hi, TILES);
@@ -391,7 +393,7 @@ void kernel_main() {
             cb_wait_front(nx_hi, TILES);
             cb_wait_front(nx_lo, TILES);
             cur = 1 - cur;
-            if constexpr (stop) {
+            if (stop) {
                 // Converged stop: once |E|_F <= 2^-6 the update just made leaves a residual E^2 <= 2^-12, and one
                 // more iteration E^4 <= 2^-24 (|E|_2 <= |E|_F); the fixed count stays the upper bound.
                 const bool small = residual_small();  // always read: the norm tile must leave cb_norm
