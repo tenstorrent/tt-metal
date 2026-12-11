@@ -116,6 +116,9 @@ class Unpack:
             # because it reports neither exponent family and would otherwise
             # fall through unchanged.
             return DataFormat.Float16
+        if l1_format is DataFormat.Int4:
+            # The unpacker widens the sign-magnitude nibble to Int8.
+            return DataFormat.Int8
         if l1_format.is_exponent_A():
             return DataFormat.Float16
         if l1_format.is_exponent_B():

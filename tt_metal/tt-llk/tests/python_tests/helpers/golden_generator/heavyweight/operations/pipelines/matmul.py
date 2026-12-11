@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, FrozenSet, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -38,17 +38,24 @@ class RegisterFormat:
     #: it, so ``MxFp4_2x_A`` runs a Float16 Dest where plain MxFp4 runs
     #: Float16_b.
     family: DataFormat
-    #: The L1 format it expands.
-    l1_format: DataFormat
+    #: The L1 formats it expands.
+    l1_formats: FrozenSet[DataFormat]
 
 
 #: The register formats matmul models, by the harness's ``register_format_hint``.
 #: ``Int8_2x`` exists only on the 4-row arch and ``MxFp4_2x_A/B`` only on the
 #: 8-row one. The tests pick which runs where.
 REGISTER_FORMATS = {
-    DataFormat.MxFp4_2x_A: RegisterFormat(DataFormat.Float16, DataFormat.MxFp4),
-    DataFormat.MxFp4_2x_B: RegisterFormat(DataFormat.Float16_b, DataFormat.MxFp4),
-    DataFormat.Int8_2x: RegisterFormat(DataFormat.Int8, DataFormat.Int8),
+    DataFormat.MxFp4_2x_A: RegisterFormat(
+        DataFormat.Float16, frozenset({DataFormat.MxFp4})
+    ),
+    DataFormat.MxFp4_2x_B: RegisterFormat(
+        DataFormat.Float16_b, frozenset({DataFormat.MxFp4})
+    ),
+    # Int4 widens to Int8 in the unpacker, so it lands as Int8_2x too.
+    DataFormat.Int8_2x: RegisterFormat(
+        DataFormat.Int8, frozenset({DataFormat.Int8, DataFormat.Int4})
+    ),
 }
 
 #: Datums of the inner dimension one 2x MVMUL consumes. SrcA expands two
@@ -251,10 +258,11 @@ class MatmulGolden(Golden):
         """Refuse what the 2x path cannot run: another input format or tile."""
         if self.register_format_hint is None:
             return
-        l1_format = REGISTER_FORMATS[self.register_format_hint].l1_format
-        if any(fmt != l1_format for fmt in cfg.in_formats):
+        l1_formats = REGISTER_FORMATS[self.register_format_hint].l1_formats
+        if any(fmt not in l1_formats for fmt in cfg.in_formats):
+            expands = " and ".join(sorted(fmt.name for fmt in l1_formats))
             raise ValueError(
-                f"{self.register_format_hint} expands {l1_format} inputs only, "
+                f"{self.register_format_hint} expands {expands} inputs only, "
                 f"got {list(cfg.in_formats)}"
             )
         layout = cfg.layout
