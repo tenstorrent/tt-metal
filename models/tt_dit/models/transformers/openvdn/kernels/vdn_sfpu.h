@@ -53,10 +53,12 @@ template <int TILES>
 inline void silu_fast_tiles() {
 #pragma GCC unroll 1
     for (int v = 0; v < TILES * TILE_VECS; ++v) {
-        const sfpi::vFloat d = one_plus_exp_neg(sfpi::dst_reg[0]);
+        const sfpi::vFloat x0 = sfpi::dst_reg[0];
+        const sfpi::vFloat d = one_plus_exp_neg(x0);
         const sfpi::vFloat r = sfpi::approx_recip(d);
         const sfpi::vFloat e = 1.0f - d * r;
-        const sfpi::vFloat u = sfpi::dst_reg[0] * r;  // x reloaded, as a1's: fewer live LRegs
+        const sfpi::vFloat x1 = sfpi::dst_reg[0];  // x reloaded, as a1's: fewer live LRegs
+        const sfpi::vFloat u = x1 * r;
         sfpi::dst_reg[0] = u * e + u;
         sfpi::dst_reg++;
     }
@@ -85,7 +87,9 @@ inline void mul_round_tiles() {
     for (int v = 0; v < TILE_VECS; ++v) {
 #pragma GCC unroll 4
         for (int t = 0; t < TILES; ++t) {
-            const sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS] * sfpi::dst_reg[(G0 + t) * TILE_VECS];
+            const sfpi::vFloat a = sfpi::dst_reg[t * TILE_VECS];
+            const sfpi::vFloat g = sfpi::dst_reg[(G0 + t) * TILE_VECS];
+            const sfpi::vFloat x = a * g;
             sfpi::dst_reg[t * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg++;

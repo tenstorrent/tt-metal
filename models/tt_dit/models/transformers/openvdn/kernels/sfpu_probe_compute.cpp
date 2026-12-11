@@ -37,16 +37,21 @@ inline void probe_bisect() {
     for (int v = 0; v < 32; ++v) {
         sfpi::vFloat y;
         if constexpr (M == 7) {
-            y = sfpi::dst_reg[32];
+            const sfpi::vFloat g = sfpi::dst_reg[32];
+            y = g;
         } else if constexpr (M == 8) {
-            y = sfpi::dst_reg[0] * 2.0f;
+            const sfpi::vFloat x = sfpi::dst_reg[0];
+            y = x * 2.0f;
         } else if constexpr (M == 9) {
             const sfpi::vFloat x = sfpi::dst_reg[0];
             y = x * x;
         } else if constexpr (M == 10) {
-            y = sfpi::dst_reg[0] * sfpi::dst_reg[32];
+            const sfpi::vFloat x = sfpi::dst_reg[0];
+            const sfpi::vFloat g = sfpi::dst_reg[32];
+            y = x * g;
         } else {
-            y = sfpi::convert<sfpi::vFloat16b>(sfpi::dst_reg[0], sfpi::RoundMode::Nearest);
+            const sfpi::vFloat x = sfpi::dst_reg[0];
+            y = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[0] = y;
         sfpi::dst_reg++;
