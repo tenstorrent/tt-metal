@@ -251,7 +251,7 @@ def delta_solve(
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
     key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None,
            _solve_skip(), *(_solve_flag(n) for n in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")),
-           os.environ.get("OPENVDN_SOLVE_UNROLL", "1"), os.environ.get("OPENVDN_SOLVE_STOP_FROM", "0"))
+           os.environ.get("OPENVDN_SOLVE_UNROLL", "2"), _solve_stop_from(iterations))
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
@@ -287,11 +287,17 @@ def _solve_skip() -> int:
     return int(os.environ.get("OPENVDN_SOLVE_SKIP", "0"))
 
 
+def _solve_stop_from(iterations: int) -> int:
+    """The converged stop's first residual check (`OPENVDN_SOLVE_STOP_FROM`, default half the count): the check costs
+    ~2 us an iteration, and the residual is not near 2^-6 in the first half of the worst-start count."""
+    return int(os.environ.get("OPENVDN_SOLVE_STOP_FROM", iterations // 2))
+
+
 def _solve_flag(name: str) -> bool:
     """`OPENVDN_SOLVE_<name>=0/1` for the delta solve's options (see delta_solve_compute.cpp): ONE_INIT (one matmul
     init per half block), GROUP_SEED (seed copies grouped by buffer), FAST_ONCE (the once-per-matrix splits in DST),
-    EYE_MM (E's identity by a matmul instead of seed copies). Default off."""
-    return os.environ.get(f"OPENVDN_SOLVE_{name}", "0") == "1"
+    EYE_MM (E's identity by a matmul instead of seed copies). Default on; all bit-identical to off (job 273122)."""
+    return os.environ.get(f"OPENVDN_SOLVE_{name}", "1") == "1"
 
 
 #: delta-solve programs by shape and options; the device is held so its id is not reused.
@@ -309,8 +315,8 @@ def _delta_solve_program(
     place = [units, main_cores, grid.x]
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, f32, 2, cores),  # a
-        _cb(1, f32, 2, cores),  # b
+        _cb(0, f32, 16, cores),  # a, a whole matrix
+        _cb(1, f32, 16, cores),  # b, a whole matrix (read while the iterations run)
         _cb(2, f32, 4, cores),  # alpha, column broadcast
         _cb(3, f32, 3, cores),  # constants
         _cb(4, f32, 1, cores),  # reader scratch
@@ -336,7 +342,7 @@ def _delta_solve_program(
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             # (with l1_in, a and b are read over the NoC: an fp32 DRAM tensor's accessor args for the layout)
-            compile_time_args=[int(has_alpha)] + place + [int(l1_in)]
+            compile_time_args=[int(has_alpha)] + place + [int(l1_in), int(_solve_flag("FAST_ONCE"))]
             + _accessor_args(*([_empty(device, [1, 1, TILE, TILE])] * 2 if l1_in else [a, b]), alpha, constants),
             runtime_args=ttnn.RuntimeArgs(),
             config=ttnn.ReaderConfigDescriptor(),
@@ -356,7 +362,7 @@ def _delta_solve_program(
             compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place
             + [int(dst_split), int(stop), _solve_skip()]
             + [int(_solve_flag(name)) for name in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")]
-            + [int(os.environ.get("OPENVDN_SOLVE_UNROLL", "1")), int(os.environ.get("OPENVDN_SOLVE_STOP_FROM", "0"))],
+            + [int(os.environ.get("OPENVDN_SOLVE_UNROLL", "2")), _solve_stop_from(iterations)],
             runtime_args=ttnn.RuntimeArgs(),
             config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),

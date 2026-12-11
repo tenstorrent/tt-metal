@@ -652,10 +652,12 @@ void kernel_main() {
                     transpose_dest<true>(1);
                     add_binary_tile_init();
                     add_binary_tile(0, 1, 0);
-                    fill_tile_init();
-                    fill_tile(1, 0.5f);
-                    mul_binary_tile_init();
-                    mul_binary_tile(0, 1, 0);
+                    if constexpr (!FAST_ONCE) {  // with FAST_ONCE the reader halves alpha instead (exact)
+                        fill_tile_init();
+                        fill_tile(1, 0.5f);
+                        mul_binary_tile_init();
+                        mul_binary_tile(0, 1, 0);
+                    }
                     copy_to(cb_alpha, i, 1);
                     mul_binary_tile_init();
                     mul_binary_tile(0, 1, 0);
