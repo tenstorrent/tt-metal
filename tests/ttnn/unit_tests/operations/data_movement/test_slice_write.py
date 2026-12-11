@@ -2,14 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import math
-import os
-import secrets
-
-import numpy as np
 import pytest
 
 import torch
+
+import math
+import os
+
+import numpy as np
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
@@ -24,19 +24,14 @@ def random_torch_tensor(dtype, shape):
 
 
 def _rand_shape(rng, dim_size, choices=(8, 16, 32, 64, 128, 256), max_numel=1 << 22):
-    # Choose a reasonable size per dim (keeps DRAM/L1 happy), at most max_numel elements in all.
-    # Rank 6+ tensors are too big, so the leading rank - 5 dims are 1.
-    shape = [1] * max(dim_size - 5, 0)
-    prod = 1
-    for i in range(len(shape), dim_size):
-        # Only allow sizes that still leave room for the smallest size in every remaining dim
-        room = max_numel // (prod * min(choices) ** (dim_size - i - 1))
-        allowed = [c for c in choices if c <= room]
-        size = int(rng.choice(allowed))
-        shape.append(size)
-        prod *= size
-    assert math.prod(shape) <= max_numel
-    return shape
+    # Choose a reasonable size per dim (keeps DRAM/L1 happy), at most max_numel elements in all
+    while True:
+        ret = [int(rng.choice(choices)) for _ in range(dim_size)]
+        if dim_size > 5:
+            ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # keep leading dims at 1 (keeps rank 6 shape stable)
+        # <= not <: the rank 5 and 6 shapes are exactly max_numel
+        if math.prod(ret) <= max_numel:
+            return ret
 
 
 def _rand_slice_params(
@@ -106,11 +101,11 @@ def offset_increment_tensor(shape, offset=0, dtype=torch.int32, step=1):
 @pytest.mark.parametrize("rank", range(1, 9))  # 1D … 8D
 @pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
 def test_slice_write_nd(rank, layout, device):
-    torch.manual_seed(2005)
-
-    # A fresh seed per run for variety. It is printed, and SLICE_WRITE_ND_SEED=<seed> replays a failing run.
-    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", secrets.randbits(32)))
-    rng = np.random.default_rng(seed)
+    # Deterministic by default; set SLICE_WRITE_ND_SEED=<seed> to explore other shapes and slices locally.
+    # The printed line below is enough to replay a failing case. The strided-last-dim bug from
+    # https://github.com/tenstorrent/tt-metal/issues/69346 is covered by test_slice_write_last_dim_stride_keeps_untouched_elements.
+    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", 14))
+    rng = np.random.default_rng([seed, rank])  # per-rank stream, so each rank gets its own shape and slice
     shape = _rand_shape(rng, rank)
     begins, ends, strides = _rand_slice_params(rng, shape)
     print(f"SLICE_WRITE_ND_SEED={seed} shape={shape} begins={begins} ends={ends} strides={strides}")
@@ -153,6 +148,33 @@ def test_slice_write_nd(rank, layout, device):
     assert device.num_program_cache_entries() == entries
     assert_equal(torch_src, ttnn.to_torch(tt_out_hit)[slices])
     assert_equal(torch_out_ref, ttnn.to_torch(tt_out_hit))
+
+
+# Regression test for https://github.com/tenstorrent/tt-metal/issues/69346: slice_write used to write garbage
+# between the strided last-dim elements.
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_slice_write_last_dim_stride_keeps_untouched_elements(layout, device):
+    shape = [256, 16, 8, 16, 8]
+    begins, ends, strides = [84, 7, 4, 0, 0], [226, 16, 6, 6, 7], [40, 3, 2, 1, 6]
+    slices = tuple(slice(b, e, s) for b, e, s in zip(begins, ends, strides))
+
+    torch_out_ref = torch.zeros(shape, dtype=torch.bfloat16)
+    torch_src = torch.ones(torch_out_ref[slices].shape, dtype=torch.bfloat16)
+    torch_out_ref[slices] = torch_src
+
+    tt_out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), device=device, layout=layout, dtype=ttnn.bfloat16
+    )
+    tt_out = ttnn.to_memory_config(tt_out, ttnn.DRAM_MEMORY_CONFIG)
+    tt_in = ttnn.from_torch(torch_src, device=device, layout=layout, dtype=ttnn.bfloat16)
+    tt_in = ttnn.to_memory_config(tt_in, ttnn.L1_MEMORY_CONFIG)
+
+    ttnn.experimental.slice_write(tt_in, tt_out, begins, ends, strides)
+
+    out_host = ttnn.to_torch(tt_out)
+    assert_equal(torch_src, out_host[slices])
+    # Elements outside the slice must keep their old values
+    assert_equal(torch_out_ref, out_host)
 
 
 def _bf16_pattern(shape, offset):
