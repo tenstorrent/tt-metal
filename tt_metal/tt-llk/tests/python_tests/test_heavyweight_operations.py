@@ -813,6 +813,42 @@ def test_a_tiny_tile_integer_matmul_is_exact(tile_A, tile_B):
     assert torch.equal(_untilize_grid(out.flatten(), rows, cols, tile_out), a @ b)
 
 
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_an_mx_input_matmul_is_the_float16_b_matmul_of_its_decoded_values(dest_acc):
+    """On Quasar an MX input unpacks to Float16_b, so past the unpack the
+    matmul is the Float16_b one, Dest format included. The MX encoding only
+    decides which values reach the registers."""
+    torch.manual_seed(0)
+    rt, ct, kt = 1, 2, 2
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    layout = MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt)
+    a = torch.rand(rt * kt * 1024)
+    b = torch.rand(kt * ct * 1024)
+    images = golden.pack_stimuli([a, b], DataFormat.MxInt8)
+    decoded = [
+        golden.blocks.unpack_from_l1(image, DataFormat.MxInt8) for image in images
+    ]
+    results = {}
+    for in_format, operands in (
+        (DataFormat.MxInt8, images),
+        (DataFormat.Float16_b, decoded),
+    ):
+        out = golden.run(
+            operands,
+            in_format,
+            DataFormat.Float16_b,
+            layout=layout,
+            dest_acc=dest_acc,
+        )
+        results[in_format] = (out, golden.last_dest_format)
+    mx_out, mx_dest = results[DataFormat.MxInt8]
+    bf_out, bf_dest = results[DataFormat.Float16_b]
+    assert mx_dest == bf_dest
+    assert torch.equal(mx_out, bf_out)
+    # The decoded values really are on the MxInt8 lattice, not the inputs.
+    assert not torch.equal(decoded[0].float(), a)
+
+
 def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
     """The kernel transposes every B tile where it sits, which is not B.T.
 

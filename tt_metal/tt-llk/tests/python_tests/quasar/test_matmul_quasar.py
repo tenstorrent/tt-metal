@@ -264,13 +264,14 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
 def heavyweight_golden_applies(formats):
-    """No MX or 2x formats, A and B formats equal.
+    """No MX output or 2x formats, A and B formats equal.
 
-    Only the single-tile case was checked against hardware, by hand.
+    An MX output stays on the old golden because the comparison below
+    requantizes the golden onto the MX lattice, which the heavyweight pack
+    already did.
     """
     return (
         formats.input_format == formats.input_format_B
-        and not formats.input_format.is_mx_format()
         and not formats.output_format.is_mx_format()
         and formats.register_format_hint is None
     )
