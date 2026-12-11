@@ -8,12 +8,13 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
@@ -23,8 +24,31 @@ using std::vector;
 using namespace tt;
 using namespace tt::tt_metal;
 
+// Named (not anonymous) so helper names cannot collide with other tests in the unity build.
+namespace test_matmul_single_tile_output_in_l1_ns {
+
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and only needs
+// the DFB implicit sync off because the kernel uses explicit reserve/push/wait/pop.
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
+}
+
 TEST_F(UnitMeshFixture, MatmulSingleTileOutputInL1) {
-    CoreCoord core = {0, 0};
+    const NodeCoord node{0, 0};
 
     uint32_t single_tile_size = 2 * 1024;
     uint32_t num_tiles = 1;
@@ -41,47 +65,92 @@ TEST_F(UnitMeshFixture, MatmulSingleTileOutputInL1) {
     auto l1_dst_noc_xy = this->device().virtual_core_from_logical_core(
         this->device().allocator()->get_logical_core_from_bank_id(0), CoreType::WORKER);
 
-    Program program = CreateProgram(this->device());
+    const DFBSpecName IN0_DFB{"in0_dfb"};
+    const DFBSpecName IN1_DFB{"in1_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    uint32_t src0_cb_index = 0;
     uint32_t num_input_tiles = 1;
-    CircularBufferConfig cb_src0_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_src0_config);
+    DataflowBufferSpec in0_dfb_spec{
+        .unique_id = IN0_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+    DataflowBufferSpec in1_dfb_spec{
+        .unique_id = IN1_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
 
-    uint32_t src1_cb_index = 1;
-    CircularBufferConfig cb_src1_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_src1_config);
-
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
     uint32_t num_output_tiles = 1;
-    CircularBufferConfig cb_output_config =
-        CircularBufferConfig(num_output_tiles * single_tile_size, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(ouput_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_output_config);
+    DataflowBufferSpec out_dfb_spec{
+        .unique_id = OUT_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
 
-    auto mm_reader_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_blocked.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default});
+    // Reads one block of one tile from each DRAM source (num_blocks = 1, block_tile_cnt = 1 in the Gen 1 test).
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_small_block.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ProducerOf(IN0_DFB, "in0"), ProducerOf(IN1_DFB, "in1")},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(this->device().arch(), DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
 
-    auto unary_writer_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_1.cpp",
-        core,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    // Same writer configuration as the DatacopyOutputInL1 test (the kernel uses the DFB implicit sync on Quasar).
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_1_named_args.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_x", "dst_y", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    },
+            },
+    };
 
-    vector<uint32_t> compute_kernel_args = {1, 1, 1, 1, 1, 1, 1};
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_dfb_named_args.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(IN0_DFB, "in0"), ConsumerOf(IN1_DFB, "in1"), ProducerOf(OUT_DFB, "out")},
+        .compile_time_args =
+            {{"block_tile_dim", 1u},
+             {"dst_tile_rows", 1u},
+             {"dst_tile_cols", 1u},
+             {"block_cnt", 1u},
+             {"in0_block_tile_cnt", 1u},
+             {"in1_block_tile_cnt", 1u},
+             {"out_block_tile_cnt", 1u}},
+        .hw_config = ComputeHardwareConfig{},
+    };
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/matmul.cpp",
-        core,
-        ComputeConfig{.compile_args = compute_kernel_args});
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {READER, WRITER, COMPUTE},
+        .target_nodes = node,
+    };
+
+    ProgramSpec spec{
+        .name = "matmul_single_tile_output_in_l1",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = {in0_dfb_spec, in1_dfb_spec, out_dfb_spec},
+        .work_units = {wu},
+    };
+    Program program = Program(this->device(), spec);
 
     // Execute
     SHAPE shape = {1, 1, 32, 32};
@@ -97,25 +166,30 @@ TEST_F(UnitMeshFixture, MatmulSingleTileOutputInL1) {
     auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
     slow_dispatch::WriteToBuffer(*src1_dram_buffer, weights);
 
-    SetRuntimeArgs(
-        program,
-        mm_reader_kernel,
-        core,
-        {src0_dram_buffer->address(),
-         0,
-         src1_dram_buffer->address(),
-         0,
-         1,
-         1,
-         1,
-         1 * single_tile_size,
-         1 * single_tile_size});
-
-    SetRuntimeArgs(
-        program,
-        unary_writer_kernel,
-        core,
-        {dst_l1_buffer->address(), (std::uint32_t)l1_dst_noc_xy.x, (std::uint32_t)l1_dst_noc_xy.y, num_tiles});
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"src0_addr", static_cast<uint32_t>(src0_dram_buffer->address())},
+                 {"src0_bank_id", 0u},
+                 {"src1_addr", static_cast<uint32_t>(src1_dram_buffer->address())},
+                 {"src1_bank_id", 0u},
+                 {"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", static_cast<uint32_t>(dst_l1_buffer->address())},
+                 {"dst_x", static_cast<uint32_t>(l1_dst_noc_xy.x)},
+                 {"dst_y", static_cast<uint32_t>(l1_dst_noc_xy.y)},
+                 {"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    program.set_program_run_args(params);
 
     LaunchProgram(this->device(), std::move(program));
 
@@ -127,3 +201,5 @@ TEST_F(UnitMeshFixture, MatmulSingleTileOutputInL1) {
     auto result_flat_layout = convert_layout_tile_nfaces_to_tile_swizzled(ttsl::make_const_span(result_bfp16));
     EXPECT_EQ(tensor.get_values(), result_flat_layout);
 }
+
+}  // namespace test_matmul_single_tile_output_in_l1_ns

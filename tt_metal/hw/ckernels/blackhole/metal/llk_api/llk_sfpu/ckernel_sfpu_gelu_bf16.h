@@ -29,6 +29,7 @@ inline void calculate_gelu_bf16_scheduled() {
 // A loop, not unrolled: the body stays in the instruction cache.
 #pragma GCC unroll 1
     for (int pass = 0; pass < 8; ++pass) {
+        asm volatile("" : "+r"(pass));
         TTI_SFPLOAD(2, 0, 7, 0);
         TTI_SFPMUL(2, 2, 9, 3, 0);
         TTI_SFPLOADI(0, 0, 0x42fe);

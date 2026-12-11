@@ -128,7 +128,7 @@ def test_gelu_bf16_exhaustive_inputs(device):
     SKIP lists inputs the LLK sweep judges instead. MODEL: the kernel's offset in BF16 steps from torch's word.
     """
     STEPS = 1
-    SKIP = [(0x0003, 0x00FE), (0x8004, 0x80FE), (0xC0F9, 0xC101), (0xC103, 0xC158)]
+    SKIP = [(0x0003, 0x00FE), (0x8004, 0x80FF), (0xC0F9, 0xC101), (0xC103, 0xC158)]
     MODEL = {
         -1: (
             "3B4B 3C63 3CBE 3CD7 3CEE 3D37 3D51 3D5D 3D8B 3D94 "

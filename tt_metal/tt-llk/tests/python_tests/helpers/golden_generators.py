@@ -2284,6 +2284,7 @@ class UnarySFPUGolden:
             MathOperation.Log,
             MathOperation.Log1p,
             MathOperation.LogWithBase,
+            MathOperation.Log10,
             MathOperation.Reciprocal,
             MathOperation.Rsqrt,
             MathOperation.Sin,
@@ -2384,6 +2385,7 @@ class UnarySFPUGolden:
             MathOperation.GeluTanh: self._gelu_tanh,
             MathOperation.GeluDerivative: self._gelu_derivative,
             MathOperation.LogWithBase: self._log_with_base,
+            MathOperation.Log10: self._log10,
             MathOperation.ExpWithBase: self._exp_with_base,
             MathOperation.Neg: self._neg,
             MathOperation.Tanh: self._tanh,
@@ -2457,6 +2459,7 @@ class UnarySFPUGolden:
             MathOperation.UnaryBitwiseOr: self._unary_bitwise_or,
             MathOperation.UnaryBitwiseXor: self._unary_bitwise_xor,
             MathOperation.RsubScalarInt32: self._rsub_scalar_int32,
+            MathOperation.QuickGelu: self._quick_gelu,
             MathOperation.RemainderUint32: self._remainder_uint32,
             MathOperation.SumIntCol: self._sum_int_col,
             MathOperation.SumIntRow: self._sum_int_row,
@@ -3094,6 +3097,9 @@ class UnarySFPUGolden:
     def _log_with_base(self, x):
         return self._torch_unary(x, torch.log2)
 
+    def _log10(self, x):
+        return self._torch_unary(x, torch.log10)
+
     def _log1p(self, x):
         return self._torch_unary(x, torch.log1p)
 
@@ -3117,8 +3123,16 @@ class UnarySFPUGolden:
         return math.tanh(x)
 
     def _tanhshrink(self, x):
-        # tanhshrink(x) = x - tanh(x)
-        return x - math.tanh(x)
+        # Torch's result at its special inputs, else x - tanh(x), rounded once onto Dest's grid.
+        if math.isnan(x):
+            return math.nan
+        if math.isinf(x):
+            return math.inf if x > 0 else -math.inf
+        if x == 0.0:
+            return 0.0 if math.copysign(1.0, x) > 0 else 0.0
+        with mpmath.workprec(320):
+            x = mpmath.mpf(x)
+            return self._round_once_to_dest(x - mpmath.tanh(x))
 
     def _floor(self, x):
         return math.floor(x) if math.isfinite(x) else x
@@ -3555,6 +3569,12 @@ class UnarySFPUGolden:
         cdf = 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
         return cdf + x * phi
 
+    def _quick_gelu(self, x):
+        # The exact value of the leaf in float64,
+        # at the input as the SFPU reads it (a subnormal as 0).
+        x = 0.0 if abs(float(x)) < 2.0**-126 else x
+        return self._in_fp64(x, lambda a: (a / (1 + torch.exp(-1.702 * a))))
+
     def _rand(self, x):
         # No element-wise golden exists: the midpoint is only valid ahead of a downstream op whose
         # result is the same for every draw. test_rand_quasar checks rand statistically.
@@ -3642,14 +3662,36 @@ class UnarySFPUGolden:
         )
 
     def _i1_bessel(self, x):
-        # Modified Bessel I1; the kernel poly approx is valid on |x| <= ~3.75. Same torch
-        # limitation as _i0, with the sign kept: I1 is odd, so I1(+/-inf) = +/-inf. I1 stays
-        # outside SPECIALS_READY_OPS because the kernel saturates a non-finite input.
+        if isinstance(x, (int, float)):
+            return self._i1_bessel_scalar(x)
+        values = [self._i1_bessel_scalar(value) for value in x.flatten().tolist()]
+        return torch.tensor(values, dtype=x.dtype).reshape(x.shape)
+
+    def _i1_bessel_scalar(self, x):
+        # Torch's result at its special inputs, else i1(x), rounded once onto Dest's grid.
         if math.isnan(x):
-            return x
+            return self._infinite(math.nan)
         if math.isinf(x):
-            return math.copysign(self.handle_infinite_numbers(math.inf), x)
-        return self._torch_unary(x, torch.special.i1)
+            return self._infinite(math.nan) if x > 0 else self._infinite(math.nan)
+        if x == 0.0:
+            return (
+                self._infinite(0.0)
+                if math.copysign(1.0, x) > 0
+                else self._infinite(0.0)
+            )
+        fast = None
+        bits = struct.unpack("<I", struct.pack("<f", x))[0]
+        if bits & 0xFFFF == 0 and struct.unpack("<f", struct.pack("<f", x))[0] == x:
+            try:
+                fast = self._bf16_table("torch.special.i1(x)")[bits >> 16]
+            except (ArithmeticError, ValueError):
+                fast = None
+        rounded = self._round_fast(fast, 1.9571240437549286e-14)
+        if rounded is not None:
+            return self._infinite(rounded)
+        with mpmath.workprec(320):
+            x = mpmath.mpf(x)
+            return self._infinite(self._round_once_to_dest(mpmath.besseli(1, x)))
 
     def _sign(self, x):
         # Matches calculate_sign: -1 for x<0, 0 for x==0, +1 otherwise.
@@ -4186,6 +4228,9 @@ class EltwiseBinaryGolden(FidelityMasking):
                 t2,
                 math_format_for_fidelity,
                 math_fidelity,
+                # A Float32 output from 16-bit operands keeps the fp32 Dest result; rounding it
+                # to the operand dtype first would check the packed value against a BF16 golden.
+                keep_float32=data_format == DataFormat.Float32,
                 exponent_bias=15 if hw_dest_dtype is torch.float16 else 127,
             )
 
@@ -4370,8 +4415,11 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 MathOperation.SfpuRemainderUint32: self._remainder_int,
                 MathOperation.SfpuLgammaStirlingFp32: self._lgamma_stirling_fp32,
                 MathOperation.SfpuFmodInt32: self._fmod_int,
+                MathOperation.SfpuGegluTanh: self._geglu_tanh,
+                MathOperation.SfpuMoeGateSqrtSoftplusAddBias: self._moe_gate_sqrt_softplus_add_bias,
                 MathOperation.SfpuIntSumAdd: self._int_sum_add,
                 MathOperation.SfpuClampedSiluGlu: self._clamped_silu_glu,
+                MathOperation.SfpuSiluGlu: self._silu_glu,
                 MathOperation.SfpuSituGlu: self._situ_glu,
             }
         )
@@ -4781,6 +4829,33 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
     def _lt(self, t1, t2):
         return (t1 < t2).to(torch.float32)
 
+    def _geglu_tanh(self, t1, t2):
+        # The exact product of the leaves in float64,
+        # each at its input as the SFPU reads it (a subnormal as 0).
+        a, b = (
+            torch.tensor(
+                0.0 if abs(float(t)) < 2.0**-126 else float(t), dtype=torch.float64
+            )
+            for t in (t1, t2)
+        )
+        return float(
+            (
+                a
+                / (
+                    1
+                    + torch.exp(-(1.5957691216057308 * a + 0.07135481627260025 * a**3))
+                )
+            )
+            * (b)
+        )
+
+    def _moe_gate_sqrt_softplus_add_bias(self, t1, t2):
+        # calculate_moe_gate_sqrt_softplus_add_bias: sqrt(softplus(x)) + bias with x = t1 and
+        # bias = t2, softplus as torch's (beta = 1, threshold = 20), exact in float64.
+        x, bias = float(t1), float(t2)
+        softplus = x if x > 20.0 else math.log1p(math.exp(x))
+        return math.sqrt(softplus) + bias
+
     def _gt(self, t1, t2):
         return (t1 > t2).to(torch.float32)
 
@@ -4922,6 +4997,17 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         gate = torch.tensor(sfpu_min(float(t1), limit), dtype=torch.float32)
         up = sfpu_max(sfpu_min(float(t2), limit), -limit)
         return float(gate * torch.sigmoid(gate) * up)
+
+    def _silu_glu(self, t1, t2):
+        # The exact product of the leaves in float64,
+        # each at its input as the SFPU reads it (a subnormal as 0).
+        a, b = (
+            torch.tensor(
+                0.0 if abs(float(t)) < 2.0**-126 else float(t), dtype=torch.float64
+            )
+            for t in (t1, t2)
+        )
+        return float((a / (1 + torch.exp(-a))) * (b))
 
     def _situ_glu(self, t1, t2):
         # calculate_situ_glu: softcap(gate, beta_gate) * sigmoid(gate) * softcap(up, beta_up), gate
@@ -5579,6 +5665,15 @@ class UntilizeGolden:
 
         operand = quantize_input_to_unpack_format(operand, input_format)
 
+        # untilize_block's cast wraps where the packer clamps to sign-magnitude, so a modelled pack
+        # saturates first; a caller that omits input_format is reshaping a device result, not packing.
+        if (
+            input_format is not None
+            and input_format.is_integer()
+            and data_format.is_integer()
+        ):
+            operand = saturate_integer(operand, data_format)
+
         result = untilize_block(
             operand,
             stimuli_format=data_format,
@@ -6078,7 +6173,7 @@ class WhereGolden:
 
 @register_golden
 class TernarySFPUGolden:
-    """Golden for the ternary SFPU kernels (addcmul / addcdiv / lerp / snake_beta).
+    """Golden for the ternary SFPU kernels (addcmul / addcdiv / lerp / mac / snake_beta).
 
     All operate element-wise on three same-shaped operands (a, b, c) — and, for
     the addc kernels, a scalar constant — so, like where, each result depends only
@@ -6089,6 +6184,7 @@ class TernarySFPUGolden:
         addcmul:    out = a + (value * b * c)
         addcdiv:    out = a + (value * b / c)
         lerp:       out = a + c * (b - a)
+        mac:        out = a * b + c
         snake_beta: out = a + sin(b * a)^2 / c    (a=x, b=alpha, c=beta)
 
     Known limitation: this reference computes in fp32 with a single final cast,
@@ -6124,6 +6220,8 @@ class TernarySFPUGolden:
             result = a + (value * b / c)
         elif operation == MathOperation.SfpuLerp:
             result = a + c * (b - a)
+        elif operation == MathOperation.SfpuMac:
+            result = a * b + c
         elif operation == MathOperation.SfpuSnakeBeta:
             result = a + torch.sin(b * a) ** 2 / c
         else:
@@ -6210,39 +6308,26 @@ def round_to_dest_width(
 
 @register_golden
 class SoftmaxKGolden:
-    """Golden for the softmax_k SFPU entry (experimental/ckernel_sfpu_softmax_k.h).
+    """Golden for the softmax_k SFPU entry (experimental/llk_sfpu/ckernel_sfpu_softmax_k.h).
 
-    Per-row softmax over the 16 columns of face 0's first row band, with the row
-    maximum supplied by the caller instead of being reduced on the fly:
+    Per-row softmax over the first ``k`` columns (``1 <= k <= 16``) of ``rows``
+    (``1, 2, 4, or 8``) independent rows in face 0:
 
-        out[r][c] = exp(x[r][c] - m[r]) / sum_{c' < k} exp(x[r][c'] - m[r])   c < k
-        out[r][c] = 0                                                        c >= k
+        out[r][c] = exp(x[r][c] - max_{c' < k} x[r][c']) / sum_{c' < k} exp(x[r][c'] - max)   c < k
+        out[r][c] = 0                                                                          c >= k
 
-    Columns >= k have to be exactly 0.0 in the input: the kernel takes a condition
-    code from |even-column value| before subtracting the max and only re-enables all
-    lanes after the exponential, so those lanes stay 0 and are then multiplied by the
-    reciprocal. Rows outside the processed band come back untouched.
-
-    The kernel round-trips through Dest three times -- x - max, exp(), and the
-    normalized result -- so the golden quantizes at each of those stores to the width
-    dest_acc selects. Plain SFPSTORE truncates; only the exp kernels round, via the
-    SFP_STOCH_RND(RND_EVEN, FP32_TO_FP16B) they do before their own store.
+    All intermediate reductions (max, exp, sum, reciprocal) stay in FP32 inside SFPU LRegs;
+    only the final store rounds to the DEST width (BF16 nearest when ``dest_acc == No``,
+    FP32 when ``dest_acc == Yes``). Dirty tail columns ``[k, face_dim)`` are masked before
+    max and zeroed on output. Rows outside the processed SFPU band and face 1 remain untouched.
     """
 
     def __call__(self, input_tile, logits, k, dest_acc, rows=4, face_dim=16):
         golden = input_tile.to(torch.float32).clone()
-
-        def stored(values):
-            """A plain SFPSTORE: truncating on a 16-bit Dest, exact on a 32-bit one."""
-            if dest_acc == DestAccumulation.Yes:
-                return values.to(torch.float32)
-            return truncate_to_bfloat16(values)
-
-        for row in range(rows):
-            shifted = stored(logits[row] - logits[row].max())
-            exponentials = round_to_dest_width(torch.exp(shifted), dest_acc)
-            golden[row, :k] = stored(exponentials / exponentials.sum())
-            golden[row, k:face_dim] = 0.0
+        probs = torch.softmax(logits.to(torch.float32), dim=-1)
+        probs = round_to_dest_width(probs, dest_acc)
+        golden[:rows, :k] = probs
+        golden[:rows, k:face_dim] = 0.0
         return golden
 
 

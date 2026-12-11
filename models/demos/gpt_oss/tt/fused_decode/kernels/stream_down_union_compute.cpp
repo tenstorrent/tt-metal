@@ -12,6 +12,14 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/experimental/custom_mm.h"
 #include "api/compute/pack.h"
+#ifdef UNION_SPLIT
+// exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): per column one cb_w page (an exact expert's BFP4 small part +
+// bias, or the GPTQ-rounded part) and, for an exact expert (bit e of the router's mask, through the mailbox), one cb_w2
+// page (BFP2 big part), each a compressed custom_mm accumulated into the column's DST tile
+// (kernels/stream_down_union_split_reader.cpp, fused_decode/mxfp4_split.py down_sequences)
+#include "api/compute/experimental/compressed_custom_mm.h"
+#include "split_meta.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
@@ -26,19 +34,60 @@ void kernel_main() {
     constexpr uint32_t ncols = cols;
 #endif
 
+#ifdef UNION_SPLIT
+    constexpr uint32_t cb_w2 = get_compile_time_arg_val(5);
+    constexpr uint32_t kt4 = get_compile_time_arg_val(6);
+    constexpr uint32_t kt2 = get_compile_time_arg_val(7);
+    constexpr uint32_t n4 = get_compile_time_arg_val(8);
+    constexpr uint32_t n2 = get_compile_time_arg_val(9);
+    static constexpr auto meta4 = split_meta::cta_array<10, n4>();
+    static constexpr auto meta2 = split_meta::cta_array<10 + n4, n2>();
+    const uint32_t meta4_addr = reinterpret_cast<uint32_t>(meta4.data());
+    const uint32_t meta2_addr = reinterpret_cast<uint32_t>(meta2.data());
+    constexpr bool transpose = true;
+    constexpr auto dest_layout = CustomMmDestLayout::Default;  // accumulates over the union in DST directly
+    compressed_custom_mm_block_init<transpose, dest_layout>(cb_in0, cb_w, cb_out);
+#else
+#ifdef W_TRANSPOSED
+    constexpr bool transpose = true;  // weights in transposed BFP4 tiles (GPT_OSS_DECODE_SPLIT_NATIVE)
+#else
     constexpr bool transpose = false;
+#endif
     constexpr auto dest_layout = CustomMmDestLayout::DefaultSplitAcc;
     custom_mm_block_init<transpose, dest_layout>(cb_in0, cb_w, cb_out);
+#endif
 
     uint32_t num_sel = 0;
     UNPACK(num_sel = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(num_sel = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(num_sel = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#ifdef UNION_SPLIT
+    uint32_t xmask = 0;
+    UNPACK(xmask = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(xmask = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(xmask = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#endif
 
     tile_regs_acquire();
     // union expert e (processing order) from weight CB wcb, accumulated into DST 0 .. cols - 1
-    auto expert = [&](uint32_t e, uint32_t wcb) {
+    auto expert = [&](uint32_t e, uint32_t wcb, uint32_t wcb2) {
+        (void)wcb2;
         cb_wait_front(cb_in0, seg_tiles);  // slot e's activation (a ring: the writer pushes slot by slot)
+#ifdef UNION_SPLIT
+        const bool exact = (xmask >> e) & 1;
+        for (uint32_t c = 0; c < ncols; ++c) {
+            cb_wait_front(wcb, 1);
+            compressed_custom_mm_block<dest_layout>(cb_in0, wcb, meta4_addr, c, kt4);
+            cb_pop_front(wcb, 1);
+            if (exact) {
+                cb_wait_front(wcb2, 1);
+                compressed_custom_mm_block<dest_layout>(cb_in0, wcb2, meta2_addr, c, kt2);
+                cb_pop_front(wcb2, 1);
+            }
+        }
+        cb_pop_front(cb_in0, seg_tiles);
+        return;
+#endif
         cb_wait_front(wcb, cols * seg_tiles);
         for (uint32_t c = 0; c < ncols; ++c) {
             if (e + 1 == num_sel) {
@@ -59,16 +108,34 @@ void kernel_main() {
     PACK(hits = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     for (uint32_t k = 0; k < MOE_PRED; ++k) {
         if ((hits >> k) & 1) {
-            expert(e, MOE_PRED_CB);
+#ifdef UNION_SPLIT
+            expert(e, MOE_PRED_CB, MOE_PRED_CB2);  // (BFP2 pages used only when exact; else skipped)
+            if (!((xmask >> e) & 1)) {
+                cb_wait_front(MOE_PRED_CB2, ncols);
+                cb_pop_front(MOE_PRED_CB2, ncols);
+            }
+#else
+            expert(e, MOE_PRED_CB, MOE_PRED_CB);
+#endif
             ++e;
         } else {
+#ifdef UNION_SPLIT
+            cb_wait_front(MOE_PRED_CB, ncols);
+            cb_pop_front(MOE_PRED_CB, ncols);
+            cb_wait_front(MOE_PRED_CB2, ncols);
+            cb_pop_front(MOE_PRED_CB2, ncols);
+#else
             cb_wait_front(MOE_PRED_CB, cols * seg_tiles);
             cb_pop_front(MOE_PRED_CB, cols * seg_tiles);
+#endif
         }
     }
 #endif
+#ifndef UNION_SPLIT
+    constexpr uint32_t cb_w2 = cb_w;  // (unused without the split streams)
+#endif
     for (; e < num_sel; ++e) {
-        expert(e, cb_w);
+        expert(e, cb_w, cb_w2);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -78,5 +145,9 @@ void kernel_main() {
         cb_push_back(cb_out, 1);
     }
     tile_regs_release();
+#ifdef UNION_SPLIT
+    compressed_custom_mm_block_uninit<dest_layout>(cb_out);
+#else
     custom_mm_block_uninit<dest_layout>(cb_out);
+#endif
 }

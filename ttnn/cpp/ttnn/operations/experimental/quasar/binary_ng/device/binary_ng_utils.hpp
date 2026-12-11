@@ -146,19 +146,25 @@ struct NativeTuning {
 // The user DM cores of a Quasar cluster, which the reader and the writer threads share.
 inline constexpr uint32_t kNativeUserDmCores = 6;
 
-// The max batch size of a native compute kernel: the tiles that one DST section holds at the factory's compute
-// config, 8 slots in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile, and the SFPU kernel
-// two, the copies of the two operands. The legacy binary_ng runs the SFPU kernel at 2 in a 16-bit DST, as 4 fails on
-// Blackhole for a reason not yet known.
-uint32_t native_max_tiles_per_cycle(bool sfpu, bool dst_32bit);
+// The DST slots that one tile takes in a native compute kernel: the FPU kernel takes one; the SFPU kernel two, the
+// copies of the two operands; and the where branch of the SFPU kernel three, the condition, the tensor value and the
+// filled scalar.
+inline constexpr uint32_t kNativeFpuDstSlots = 1;
+inline constexpr uint32_t kNativeSfpuDstSlots = 2;
+inline constexpr uint32_t kNativeWhereDstSlots = 3;
 
-// What a program moves over the NoC, and which compute kernel it runs in which DST mode. A borrowed operand moves
-// nothing.
+// The max batch size of a native compute kernel: the tiles that one DST section holds at the factory's compute
+// config, 8 slots in a 16-bit DST and 4 in a 32-bit DST, divided by the slots of one tile. The legacy binary_ng runs
+// the SFPU kernel at 2 in a 16-bit DST, as 4 fails on Blackhole for a reason not yet known.
+uint32_t native_max_tiles_per_cycle(uint32_t dst_slots_per_tile, bool dst_32bit);
+
+// What a program moves over the NoC, and how many DST slots a tile of its compute kernel takes in which DST mode. A
+// borrowed operand moves nothing.
 struct NativeMoves {
-    bool inputs = false;     // a or b is read over the NoC
-    bool output = false;     // c is written over the NoC
-    bool sfpu = false;       // the SFPU compute kernel runs the op
-    bool dst_32bit = false;  // the DST is 32-bit (fp32_dest_acc_en)
+    bool inputs = false;                               // a or b is read over the NoC
+    bool output = false;                               // c is written over the NoC
+    uint32_t dst_slots_per_tile = kNativeFpuDstSlots;  // the slots of one tile in the compute kernel
+    bool dst_32bit = false;                            // the DST is 32-bit (fp32_dest_acc_en)
 };
 
 // The values one program runs with.

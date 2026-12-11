@@ -1082,13 +1082,30 @@ struct detail::CopyTileImpl : InputStream<DataflowBufferType>, CopyTileTag {
         check_bound_dataflow_buffer<Cb>(in);
     }
 
+    // On Quasar with UnpackToDestEn, copy_tile sends an operand straight to Dest when operand_fits_unpack_to_dest
+    // (llk_operands.h) says it fits, and that copy needs a loan from MATH, or math reads Dest before the unpack
+    // lands. The unpack dst-format table is generated for the UNPACK and MATH TRISCs only; the loan does nothing on
+    // PACK.
+    static constexpr bool unpacks_to_dest =
+#if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
+        UnpackToDestEn && operand_fits_unpack_to_dest(Cb);
+#else
+        false;
+#endif
+
     // ---- chain pipeline hooks ----
     static ALWI void init() { copy_init(Cb); }
 
     ALWI void exec(uint32_t i_flat, uint32_t ht, uint32_t wt, uint32_t slot_offset) const {
         const uint32_t in_idx = tile_base_value<Addressing>(tile_base) +
                                 detail::input_idx<Mapping, Wait, Pop, Addressing>(i_flat, ht, wt, row_stride);
+        if constexpr (unpacks_to_dest) {
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        }
         copy_tile(Cb, in_idx, to_u32(DstSlot) + slot_offset);
+        if constexpr (unpacks_to_dest) {
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        }
     }
 
     static constexpr uint32_t lane_width = to_u32(DstSlot) + 1;

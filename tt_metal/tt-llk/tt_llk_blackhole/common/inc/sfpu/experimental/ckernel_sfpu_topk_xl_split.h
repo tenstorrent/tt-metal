@@ -25,14 +25,14 @@
 namespace topk_xl_split
 {
 
-constexpr std::uint8_t F2S                   = ckernel::semaphore::FPU_SFPU;
-constexpr std::uint8_t S2F                   = ckernel::semaphore::UNPACK_MATH_DONE;
+constexpr std::uint8_t F2S = ckernel::semaphore::FPU_SFPU;
+constexpr std::uint8_t S2F = ckernel::semaphore::UNPACK_MATH_DONE;
 // The schedule runs ahead of PACK, so the shared semaphores need more than their default depth of 1.
 constexpr std::uint8_t TOKEN_DEPTH             = 15;
 constexpr std::uint8_t DEFAULT_SEMAPHORE_DEPTH = 1;
-constexpr std::uint32_t STEPS_PER_CHUNK      = 9;
-constexpr std::uint32_t STAGES_FIRST_CHUNK   = 7;
-constexpr std::uint32_t STAGES_MERGING_CHUNK = 9;
+constexpr std::uint32_t STEPS_PER_CHUNK        = 9;
+constexpr std::uint32_t STAGES_FIRST_CHUNK     = 7;
+constexpr std::uint32_t STAGES_MERGING_CHUNK   = 9;
 
 inline bool decode_step(const std::uint32_t c1, const std::uint32_t r, const std::uint32_t num_chunks, std::uint32_t& chunk, std::uint32_t& stage)
 {
@@ -363,10 +363,15 @@ inline void release_dest_bank0()
 }
 
 // rebuild_dir: the direction of stages 7 and 8 (ascending for the last chunk of a mirrored segment). take_next: a merge
-// takes the token of MATH's next step before it stores (see case 6).
+// takes the token of MATH's next step before it stores (see case 6). first_chunk: see pack_row.
 template <std::uint32_t K>
 inline __attribute__((always_inline)) void sfpu_stage_body(
-    const std::uint32_t chunk, const std::uint32_t stage, const std::uint32_t num_chunks, const bool rebuild_dir, const bool take_next)
+    const std::uint32_t chunk,
+    const std::uint32_t stage,
+    const std::uint32_t num_chunks,
+    const bool rebuild_dir,
+    const bool take_next,
+    const std::uint32_t first_chunk)
 {
     static_assert(supported_split<K>, "the split takes fused K = 512, 1024 and 2048 rows");
     namespace sfpu                  = ckernel::sfpu;
@@ -375,37 +380,26 @@ inline __attribute__((always_inline)) void sfpu_stage_body(
     switch (stage)
     {
         case 0:
-            sfpu::_topk_xl_split_stamp_<K>(tile_offset, chunk);
-            if constexpr (K == 2048)
-            {
-                sfpu::_topk_xl_split_sort_head_2048_(tile_offset, ascending);
-            }
-            else if constexpr (K == 1024)
-            {
-                sfpu::_topk_xl_split_sort_head_1024_(tile_offset, ascending);
-            }
-            else
-            {
-                sfpu::_topk_xl_split_sort_head_512_<true /*macros*/>(tile_offset, ascending);
-            }
+            sfpu::_topk_xl_split_stamp_<K>(tile_offset, first_chunk + chunk);
+            sfpu::_topk_xl_split_sort_head_<K, true /*macros*/>(tile_offset, ascending);
             break;
         case 1:
-            sfpu::_topk_xl_split_stride2_<K, 4 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_column_pairs_<K, 4 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
             break;
         case 2:
-            sfpu::_topk_xl_split_columns_<K, 0x5050 /*lane_mask*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::EVERY_2_LANES>(tile_offset, ascending);
             break;
         case 3:
-            sfpu::_topk_xl_split_stride2_<K, 8 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_column_pairs_<K, 8 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
             break;
         case 4:
-            sfpu::_topk_xl_split_columns_<K, 0x5500 /*lane_mask*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::EVERY_4_LANES>(tile_offset, ascending);
             break;
         case 5:
-            sfpu::_topk_xl_split_stride2_<K, 16 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_column_pairs_<K, 16 /*sort_len*/, true /*macros*/>(tile_offset, ascending);
             break;
         case 6:
-            sfpu::_topk_xl_split_columns_<K, 0 /*lane_mask*/>(tile_offset, ascending);
+            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::NONE>(tile_offset, ascending);
             if (chunk > 0)
             {
                 // The merge also stores into the previous survivor, whose Dst bank MATH's next step works in, so that step
@@ -440,7 +434,7 @@ inline __attribute__((always_inline)) void sfpu_stage_body(
             sfpu::_topk_xl_split_rebuild_build_<K>(survivor_tile<K>(chunk, num_chunks) << 6, rebuild_dir);
             break;
         default:
-            sfpu::_topk_xl_split_columns_<K, 0 /*lane_mask*/>(survivor_tile<K>(chunk, num_chunks) << 6, rebuild_dir);
+            sfpu::_topk_xl_split_columns_<K, sfpu::detail::LaneFlip::NONE>(survivor_tile<K>(chunk, num_chunks) << 6, rebuild_dir);
             break;
     }
 }
@@ -451,144 +445,162 @@ inline __attribute__((always_inline)) void sfpu_stage_body(
 // templating on it duplicates every stage body in PACK instruction memory for identical code.
 template <std::uint32_t K, std::uint32_t stage>
 inline __attribute__((always_inline)) void sfpu_step_inline(
-    const std::uint32_t chunk, const std::uint32_t num_chunks, const bool mirror_last, const bool take, const bool take_next)
+    const std::uint32_t chunk, const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last, const bool take, const bool take_next)
 {
     if (take)
     {
         take_math_token();
     }
-    sfpu_stage_body<K>(chunk, stage, num_chunks, mirror_last && chunk + 1 == num_chunks, take_next);
+    sfpu_stage_body<K>(chunk, stage, num_chunks, mirror_last && chunk + 1 == num_chunks, take_next, first_chunk);
     ckernel::t6_semaphore_post<ckernel::p_stall::WAIT_SFPU>(S2F);
 }
 
 template <std::uint32_t K, std::uint32_t stage>
 inline __attribute__((noinline, noclone)) void sfpu_step_call(
-    const std::uint32_t chunk, const std::uint32_t num_chunks, const bool mirror_last, const bool take, const bool take_next)
+    const std::uint32_t chunk, const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last, const bool take, const bool take_next)
 {
-    sfpu_step_inline<K, stage>(chunk, num_chunks, mirror_last, take, take_next);
+    sfpu_step_inline<K, stage>(chunk, num_chunks, first_chunk, mirror_last, take, take_next);
 }
 
 template <std::uint32_t K, std::uint32_t stage>
 inline __attribute__((always_inline)) void sfpu_step(
-    const std::uint32_t chunk, const std::uint32_t num_chunks, const bool mirror_last, const bool take = true, const bool take_next = false)
+    const std::uint32_t chunk,
+    const std::uint32_t num_chunks,
+    const std::uint32_t first_chunk,
+    const bool mirror_last,
+    const bool take      = true,
+    const bool take_next = false)
 {
     if constexpr (K == 512)
     {
-        sfpu_step_inline<K, stage>(chunk, num_chunks, mirror_last, take, take_next);
+        sfpu_step_inline<K, stage>(chunk, num_chunks, first_chunk, mirror_last, take, take_next);
     }
     else
     {
-        sfpu_step_call<K, stage>(chunk, num_chunks, mirror_last, take, take_next);
+        sfpu_step_call<K, stage>(chunk, num_chunks, first_chunk, mirror_last, take, take_next);
     }
 }
 
 // PACK's steps of chunk slot c1 in decode_step's order: chunk c1's stages 0 to 4 between chunk c1 - 1's stages 5 to 8
 // (7 and 8 only for a merged chunk). pack_row takes slot 0's first token.
 template <std::uint32_t K>
-inline __attribute__((noinline)) void pack_slot(const std::uint32_t c1, const std::uint32_t num_chunks, const bool mirror_last)
+inline __attribute__((noinline)) void pack_slot(const std::uint32_t c1, const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last)
 {
     const bool cur = c1 < num_chunks, prev = c1 > 0, prev_merged = c1 > 1;
     // Chunk c1 - 1's merge takes the token of chunk c1's stage 2.
     const bool merge_takes_next = cur && prev_merged;
     if (cur)
     {
-        sfpu_step<K, 0>(c1, num_chunks, mirror_last, c1 > 0);
+        sfpu_step<K, 0>(c1, num_chunks, first_chunk, mirror_last, c1 > 0);
     }
     if (prev)
     {
-        sfpu_step<K, 5>(c1 - 1, num_chunks, mirror_last);
+        sfpu_step<K, 5>(c1 - 1, num_chunks, first_chunk, mirror_last);
     }
     if (cur)
     {
-        sfpu_step<K, 1>(c1, num_chunks, mirror_last);
+        sfpu_step<K, 1>(c1, num_chunks, first_chunk, mirror_last);
     }
     if (prev)
     {
-        sfpu_step<K, 6>(c1 - 1, num_chunks, mirror_last, true /*take*/, merge_takes_next);
+        sfpu_step<K, 6>(c1 - 1, num_chunks, first_chunk, mirror_last, true /*take*/, merge_takes_next);
     }
     if (cur)
     {
-        sfpu_step<K, 2>(c1, num_chunks, mirror_last, !merge_takes_next /*take*/);
+        sfpu_step<K, 2>(c1, num_chunks, first_chunk, mirror_last, !merge_takes_next /*take*/);
     }
     if (prev_merged)
     {
-        sfpu_step<K, 7>(c1 - 1, num_chunks, mirror_last);
+        sfpu_step<K, 7>(c1 - 1, num_chunks, first_chunk, mirror_last);
     }
     if (cur)
     {
-        sfpu_step<K, 3>(c1, num_chunks, mirror_last);
+        sfpu_step<K, 3>(c1, num_chunks, first_chunk, mirror_last);
     }
     if (prev_merged)
     {
-        sfpu_step<K, 8>(c1 - 1, num_chunks, mirror_last);
+        sfpu_step<K, 8>(c1 - 1, num_chunks, first_chunk, mirror_last);
     }
     if (cur)
     {
-        sfpu_step<K, 4>(c1, num_chunks, mirror_last);
+        sfpu_step<K, 4>(c1, num_chunks, first_chunk, mirror_last);
     }
 }
 
 template <std::uint32_t K>
-inline __attribute__((noinline)) void pack_head(const std::uint32_t num_chunks, const bool mirror_last)
+inline __attribute__((noinline)) void pack_head(const std::uint32_t num_chunks, const std::uint32_t first_chunk, const bool mirror_last)
 {
-    sfpu_step<K, 0>(0, num_chunks, mirror_last, false /*take*/);
-    sfpu_step<K, 0>(1, num_chunks, mirror_last);
-    sfpu_step<K, 1>(0, num_chunks, mirror_last);
-    sfpu_step<K, 1>(1, num_chunks, mirror_last);
-    sfpu_step<K, 2>(0, num_chunks, mirror_last);
-    sfpu_step<K, 2>(1, num_chunks, mirror_last);
-    sfpu_step<K, 3>(0, num_chunks, mirror_last);
-    sfpu_step<K, 3>(1, num_chunks, mirror_last);
-    sfpu_step<K, 4>(0, num_chunks, mirror_last);
-    sfpu_step<K, 4>(1, num_chunks, mirror_last);
-    sfpu_step<K, 5>(0, num_chunks, mirror_last);
-    sfpu_step<K, 5>(1, num_chunks, mirror_last);
+    sfpu_step<K, 0>(0, num_chunks, first_chunk, mirror_last, false /*take*/);
+    sfpu_step<K, 0>(1, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 1>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 1>(1, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 2>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 2>(1, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 3>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 3>(1, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 4>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 4>(1, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 5>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 5>(1, num_chunks, first_chunk, mirror_last);
     // Chunk 1's merge takes the token of chunk 2's copy.
     const bool cur = num_chunks > 2;
-    sfpu_step<K, 6>(0, num_chunks, mirror_last);
-    sfpu_step<K, 6>(1, num_chunks, mirror_last, true /*take*/, cur /*take_next*/);
+    sfpu_step<K, 6>(0, num_chunks, first_chunk, mirror_last);
+    sfpu_step<K, 6>(1, num_chunks, first_chunk, mirror_last, true /*take*/, cur /*take_next*/);
     if (cur)
     {
-        sfpu_step<K, 0>(2, num_chunks, mirror_last, false /*take*/);
+        sfpu_step<K, 0>(2, num_chunks, first_chunk, mirror_last, false /*take*/);
     }
-    sfpu_step<K, 7>(1, num_chunks, mirror_last);
+    sfpu_step<K, 7>(1, num_chunks, first_chunk, mirror_last);
     if (cur)
     {
-        sfpu_step<K, 1>(2, num_chunks, mirror_last);
+        sfpu_step<K, 1>(2, num_chunks, first_chunk, mirror_last);
     }
-    sfpu_step<K, 8>(1, num_chunks, mirror_last);
+    sfpu_step<K, 8>(1, num_chunks, first_chunk, mirror_last);
     if (cur)
     {
-        sfpu_step<K, 2>(2, num_chunks, mirror_last);
-        sfpu_step<K, 3>(2, num_chunks, mirror_last);
-        sfpu_step<K, 4>(2, num_chunks, mirror_last);
+        sfpu_step<K, 2>(2, num_chunks, first_chunk, mirror_last);
+        sfpu_step<K, 3>(2, num_chunks, first_chunk, mirror_last);
+        sfpu_step<K, 4>(2, num_chunks, first_chunk, mirror_last);
     }
 }
 
 // Every SFPU part of one row, survivor left in tile 0 (ascending if mirror_last), then epilogue(). PACK takes the SFPU
-// over (its state) after its first token, once MATH's last SFPU instruction has run.
+// over (its state) after its first token, once MATH's last SFPU instruction has run. first_chunk is the stamp (chunk id
+// within its 32-chunk block) of the row's first chunk: a row that is the later part of a longer one keeps that row's
+// chunk ids, so its fused values order ties as the longer row's would and its indices decode to the longer row's.
 template <std::uint32_t K, typename Epilogue>
-inline void pack_row(const std::uint32_t num_chunks, const bool mirror_last, Epilogue&& epilogue)
+inline void pack_row(const std::uint32_t num_chunks, const bool mirror_last, Epilogue&& epilogue, const std::uint32_t first_chunk = 0)
 {
+    // The sort's alternate stores advance dest through ADDR_MOD_6 by one face row (+32).
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
+
     static_assert(supported_split<K>, "the split takes fused K = 512, 1024 and 2048 rows");
     LLK_ASSERT(num_chunks >= 1, "pack_row needs at least one chunk");
     // Only stages 7 and 8 read the rebuild direction, and a single-chunk row never reaches them, so it would
     // end descending whatever mirror_last says.
     LLK_ASSERT(num_chunks >= 2 || !mirror_last, "a single-chunk row cannot honour mirror_last");
+    LLK_ASSERT(
+        first_chunk < ckernel::sfpu::topk_xl_chunk_stamps && num_chunks <= ckernel::sfpu::topk_xl_chunk_stamps - first_chunk,
+        "chunk stamps are 5 bits: first_chunk + num_chunks must fit in 32");
     take_math_token();
     ckernel::sfpu::_topk_xl_split_sfpu_init_<K, true /*macros*/>();
     TTI_STALLWAIT(ckernel::p_stall::STALL_SFPU, ckernel::p_stall::MATH);
     std::uint32_t c1 = 0;
     if (paired_head<K>(num_chunks))
     {
-        pack_head<K>(num_chunks, mirror_last);
+        pack_head<K>(num_chunks, first_chunk, mirror_last);
         c1 = 3;
     }
     for (; c1 <= num_chunks; c1++)
     {
-        pack_slot<K>(c1, num_chunks, mirror_last);
+        pack_slot<K>(c1, num_chunks, first_chunk, mirror_last);
     }
     epilogue();
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next PACK SFPU op. ADDR_MOD slots
+    // are per-thread config, so this restore is PACK-local -- it cannot land in MATH's section;
+    // MATH's own sections program their slot themselves.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     ckernel::t6_semaphore_post<ckernel::p_stall::WAIT_SFPU>(S2F);
 }
 

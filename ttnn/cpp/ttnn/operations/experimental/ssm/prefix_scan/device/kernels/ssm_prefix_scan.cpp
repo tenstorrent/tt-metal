@@ -8,8 +8,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "api/compute/pack_untilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 
 constexpr uint32_t NUM_TILES_IN_TILIZED_CHUNK = 32;
 
@@ -25,8 +26,8 @@ static_assert(UNTILIZE_FULL_CT % UNTILIZE_SUBBLOCK_CT == 0);
 
 // Staging CB always has NUM_TILES_IN_TILIZED_CHUNK tiles; pop the full chunk to keep it clean.
 FORCE_INLINE void pack_block_rows_into_tiles(uint32_t cb_in, uint32_t cb_out) {
-    CircularBuffer cb_in_obj(cb_in);
-    CircularBuffer cb_out_obj(cb_out);
+    DataflowBuffer cb_in_obj(cb_in);
+    DataflowBuffer cb_out_obj(cb_out);
 
     reconfig_data_format_srca(cb_in);
     pack_reconfig_data_format(cb_out);
@@ -50,8 +51,8 @@ FORCE_INLINE void pack_block_rows_into_tiles(uint32_t cb_in, uint32_t cb_out) {
 }
 
 FORCE_INLINE void tilize_full_chunk(uint32_t cb_in, uint32_t cb_dst) {
-    CircularBuffer cb_in_obj(cb_in);
-    CircularBuffer cb_dst_obj(cb_dst);
+    DataflowBuffer cb_in_obj(cb_in);
+    DataflowBuffer cb_dst_obj(cb_dst);
 
     reconfig_data_format_srca(cb_in);
     pack_reconfig_data_format(cb_dst);
@@ -70,14 +71,17 @@ FORCE_INLINE void tilize_full_chunk(uint32_t cb_in, uint32_t cb_dst) {
 }
 
 FORCE_INLINE void copy_valid_tiles(uint32_t cb_src, uint32_t cb_dst, uint32_t num_valid_tiles) {
-    CircularBuffer cb_src_obj(cb_src);
-    CircularBuffer cb_dst_obj(cb_dst);
+    DataflowBuffer cb_src_obj(cb_src);
+    DataflowBuffer cb_dst_obj(cb_dst);
 
     cb_src_obj.wait_front(NUM_TILES_IN_TILIZED_CHUNK);
 
     reconfig_data_format_srca(cb_src);
     pack_reconfig_data_format(cb_dst);
     copy_init(cb_src);
+#ifdef ARCH_QUASAR
+    pack_init(cb_dst);
+#endif
 
     for (uint32_t tile_idx = 0; tile_idx < num_valid_tiles; ++tile_idx) {
         cb_dst_obj.reserve_back(1);
@@ -97,31 +101,33 @@ FORCE_INLINE void copy_valid_tiles(uint32_t cb_src, uint32_t cb_dst, uint32_t nu
 
 // tilize_block writes 32 tiles; cb_out only has room for num_valid_tiles.
 FORCE_INLINE void pack_block_tiles_into_rows(uint32_t cb_in, uint32_t cb_out, uint32_t num_valid_tiles) {
-    constexpr uint32_t cb_scratch = get_compile_time_arg_val(11);
-    constexpr bool partial_row = get_compile_time_arg_val(12) != 0;
-
-    if constexpr (partial_row) {
-        if (num_valid_tiles != NUM_TILES_IN_TILIZED_CHUNK) {
-            tilize_full_chunk(cb_in, cb_scratch);
-            copy_valid_tiles(cb_scratch, cb_out, num_valid_tiles);
-            return;
-        }
-    } else {
-        // Row length is a multiple of 32 here, so every chunk is full.
-        ASSERT(num_valid_tiles == NUM_TILES_IN_TILIZED_CHUNK);
+#ifdef PARTIAL_ROW
+    constexpr uint32_t cb_scratch = dfb::tilize_scratch;
+    if (num_valid_tiles != NUM_TILES_IN_TILIZED_CHUNK) {
+        tilize_full_chunk(cb_in, cb_scratch);
+        copy_valid_tiles(cb_scratch, cb_out, num_valid_tiles);
+        return;
     }
+#else
+    // Row length is a multiple of 32 here, so every chunk is full.
+    ASSERT(num_valid_tiles == NUM_TILES_IN_TILIZED_CHUNK);
+#endif
     tilize_full_chunk(cb_in, cb_out);
 }
 
 FORCE_INLINE void mul(uint32_t cb_a, uint32_t cb_b, uint32_t cb_out) {
-    CircularBuffer cb_a_obj(cb_a);
-    CircularBuffer cb_b_obj(cb_b);
-    CircularBuffer cb_out_obj(cb_out);
+    DataflowBuffer cb_a_obj(cb_a);
+    DataflowBuffer cb_b_obj(cb_b);
+    DataflowBuffer cb_out_obj(cb_out);
 
     reconfig_data_format(cb_a, cb_b);
     pack_reconfig_data_format(cb_out);
 
     mul_init(cb_a, cb_b);
+#ifdef ARCH_QUASAR
+    // Quasar bakes the pack output buffer at init: retarget it at cb_out.
+    pack_init(cb_out);
+#endif
 
     cb_a_obj.wait_front(1);
     cb_b_obj.wait_front(1);
@@ -140,14 +146,17 @@ FORCE_INLINE void mul(uint32_t cb_a, uint32_t cb_b, uint32_t cb_out) {
 }
 
 FORCE_INLINE void sum(uint32_t cb_a, uint32_t cb_b, uint32_t cb_out) {
-    CircularBuffer cb_a_obj(cb_a);
-    CircularBuffer cb_b_obj(cb_b);
-    CircularBuffer cb_out_obj(cb_out);
+    DataflowBuffer cb_a_obj(cb_a);
+    DataflowBuffer cb_b_obj(cb_b);
+    DataflowBuffer cb_out_obj(cb_out);
 
     reconfig_data_format(cb_a, cb_b);
     pack_reconfig_data_format(cb_out);
 
     add_init(cb_a, cb_b);
+#ifdef ARCH_QUASAR
+    pack_init(cb_out);
+#endif
 
     cb_a_obj.wait_front(1);
     cb_b_obj.wait_front(1);
@@ -165,16 +174,19 @@ FORCE_INLINE void sum(uint32_t cb_a, uint32_t cb_b, uint32_t cb_out) {
     cb_b_obj.pop_front(1);
 }
 
-FORCE_INLINE void copy(uint32_t cb_in, uint32_t cb_out, uint32_t num_input_units = 1) {
-    CircularBuffer cb_in_obj(cb_in);
-    CircularBuffer cb_out_obj(cb_out);
+FORCE_INLINE void copy(uint32_t cb_in, uint32_t cb_out) {
+    DataflowBuffer cb_in_obj(cb_in);
+    DataflowBuffer cb_out_obj(cb_out);
 
     reconfig_data_format_srca(cb_in);
     pack_reconfig_data_format(cb_out);
 
     copy_init(cb_in);
+#ifdef ARCH_QUASAR
+    pack_init(cb_out);
+#endif
 
-    cb_in_obj.wait_front(num_input_units);
+    cb_in_obj.wait_front(1);
     cb_out_obj.reserve_back(1);
 
     tile_regs_acquire();
@@ -197,8 +209,8 @@ FORCE_INLINE void compute_ht(
     uint32_t cb_h,
     uint32_t cb_h_acc,
     uint32_t num_tiles) {
-    CircularBuffer cb_h_obj(cb_h);
-    CircularBuffer cb_h_prev_obj(cb_h_prev);
+    DataflowBuffer cb_h_obj(cb_h);
+    DataflowBuffer cb_h_prev_obj(cb_h_prev);
     for (uint32_t idx = 0; idx < num_tiles; idx++) {
         mul(cb_a, cb_h_prev, cb_ah);
         sum(cb_ah, cb_bx, cb_h);
@@ -208,31 +220,32 @@ FORCE_INLINE void compute_ht(
     }
     copy(cb_h_prev, cb_h_acc);  // Store the last row of this tile for the next iteration
 
-    // Make sure to remove the last hidden state
-    cb_h_prev_obj.wait_front(1);
+    // Remove the last hidden state; copy() above already waited for it and unpacked it.
     cb_h_prev_obj.pop_front(1);
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_a_in = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_bx_in = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_h_in = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_a_tilize_in = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_bx_tilize_in = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_h_prev = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_ah = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_h = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_tilize_out = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_h_acc = get_compile_time_arg_val(10);
+    // a and bx share the staging DFB.
+    constexpr uint32_t cb_a_in = dfb::staging;
+    constexpr uint32_t cb_bx_in = dfb::staging;
+    constexpr uint32_t cb_h_in = dfb::h_in;
+    constexpr uint32_t cb_a_tilize_in = dfb::a_tilize_in;
+    constexpr uint32_t cb_bx_tilize_in = dfb::bx_tilize_in;
+    constexpr uint32_t cb_h_prev = dfb::h_prev;
+    constexpr uint32_t cb_ah = dfb::ah;
+    constexpr uint32_t cb_h = dfb::h;
+    constexpr uint32_t cb_tilize_out = dfb::tilize_out;
+    constexpr uint32_t cb_out = dfb::out;
+    constexpr uint32_t cb_h_acc = dfb::h_acc;
+    constexpr uint32_t cb_h_final = dfb::h_final;
 
-    const uint32_t total_tiles = get_arg_val<uint32_t>(0);
-    const uint32_t total_tiles_per_row = get_arg_val<uint32_t>(1);
-    const uint32_t total_tiles_per_col = get_arg_val<uint32_t>(2);
-    const uint32_t num_chunks_per_row = get_arg_val<uint32_t>(3);
+    const uint32_t total_tiles = get_arg(args::total_tiles);
+    const uint32_t total_tiles_per_row = get_arg(args::total_tiles_per_row);
+    const uint32_t total_tiles_per_col = get_arg(args::total_tiles_per_col);
+    const uint32_t num_chunks_per_row = get_arg(args::num_chunks_per_row);
 
-    CircularBuffer cb_h_in_obj(cb_h_in);
-    CircularBuffer cb_h_acc_obj(cb_h_acc);
+    DataflowBuffer cb_h_in_obj(cb_h_in);
+    DataflowBuffer cb_h_acc_obj(cb_h_acc);
 
     compute_kernel_hw_startup(cb_a_in, cb_bx_in, cb_out);
     const uint32_t num_tiles_last_chunk = total_tiles_per_row % NUM_TILES_IN_TILIZED_CHUNK == 0
@@ -241,10 +254,8 @@ void kernel_main() {
 
     // Fill initial hidden states
     for (uint32_t tilized_chunk_idx = 0; tilized_chunk_idx < num_chunks_per_row; tilized_chunk_idx++) {
-        const uint32_t remaining_tiles_in_chunk =
-            tilized_chunk_idx == num_chunks_per_row - 1 ? num_tiles_last_chunk : NUM_TILES_IN_TILIZED_CHUNK;
-        copy(cb_h_in, cb_h_acc, remaining_tiles_in_chunk);
-        cb_h_in_obj.pop_front(remaining_tiles_in_chunk);
+        copy(cb_h_in, cb_h_acc);
+        cb_h_in_obj.pop_front(1);
     }
 
     // For each row of tiles we want to tilize chunks of 32 tiles to pack the rows into tiles
@@ -275,4 +286,18 @@ void kernel_main() {
             pack_block_tiles_into_rows(cb_tilize_out, cb_out, remaining_tiles_in_chunk);
         }
     }
+
+    // The last row's hidden state stays in h_acc's memory; hand it to the writer through the aliased h_final.
+    DataflowBuffer cb_h_final_obj(cb_h_final);
+    // On Quasar a pop must follow an unpack and a push must follow a pack (TEN-4746); the dummies touch no L1.
+    cb_h_acc_obj.wait_front(num_chunks_per_row);
+#ifdef ARCH_QUASAR
+    dummy_unpack(cb_h_acc);
+#endif
+    cb_h_acc_obj.pop_front(num_chunks_per_row);
+    cb_h_final_obj.reserve_back(num_chunks_per_row);
+#ifdef ARCH_QUASAR
+    dummy_pack(cb_h_final);
+#endif
+    cb_h_final_obj.push_back(num_chunks_per_row);
 }

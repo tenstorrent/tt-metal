@@ -6,7 +6,7 @@ import torch
 from conftest import skip_for_blackhole
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TilizeGolden, get_golden_generator
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import DestAccumulation, PerfRunType, format_dict
 from helpers.param_config import input_output_formats, parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -14,6 +14,7 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
+    PERF_RUN_TYPE,
     TILE_COUNT,
     generate_input_dim,
 )
@@ -30,7 +31,7 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     Parameters:
     max_size (int): Maximum number of tiles the resulting tensor can have.
     Returns:
-    List[tuple[int, int]]: A list of tuples representing the width and height of the input tensor in tiles.
+    List[tuple[int, int]]: A list of (height, width) tuples of the input tensor in tiles.
     """
     dimensions = []
     for width in range(1, max_size + 1):
@@ -53,13 +54,19 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     return dimensions
 
 
+# perf_fast_tilize.py imports the 16-tile grid; functional checks it as well as the 25-tile one.
+PERF_DIMENSIONS = generate_input_dimensions(16)
+DIMENSIONS = generate_input_dimensions(25)
+DIMENSIONS += [d for d in PERF_DIMENSIONS if d not in DIMENSIONS]
+
+
 @skip_for_blackhole
 @parametrize(
     formats=input_output_formats(
         [DataFormat.Float32, DataFormat.Float16_b, DataFormat.Bfp8_b]
     ),
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
-    dimensions=generate_input_dimensions(25),
+    dimensions=DIMENSIONS,
 )
 def test_fast_tilize(
     formats,
@@ -87,7 +94,7 @@ def test_fast_tilize(
     configuration = TestConfig(
         "sources/fast_tilize_test.cpp",
         formats,
-        templates=[],
+        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_cnt_A),
