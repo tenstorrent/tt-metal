@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "automatmul_device_operation.hpp"
+#include "amm_debug.hpp"
 
 #include <functional>
 
@@ -257,6 +258,12 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
         combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
                                                                t.bias->tensor_spec().tile(), t.bias->memory_config()));
+    }
+    // the debug hooks (IN0_PFWAIT, 1D_ILNOC1, ...) change the built program (defines, kernels) but not the launch: a
+    // forced call must not hit the unforced call's cached program (job 272221: _debug.force(IN0_PFWAIT) in one process
+    // reran A's program). An empty table adds nothing, so the default key is unchanged.
+    if (const std::string dk = debug::key(); !dk.empty()) {
+        combine(h, std::hash<std::string>{}(dk));
     }
     return h;
 }
