@@ -128,8 +128,13 @@ class FuserConfig(TestConfig):
     )
 
     def _variant_hash_inputs(self):
+        from .kernel_generator import format_state
+
         # The perf kernel compiles the loop count in.
-        return [f"loop_factor={self.global_config.loop_factor}"]
+        inputs = [f"loop_factor={self.global_config.loop_factor}"]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        inputs.append(format_state())
+        return inputs
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -166,6 +171,12 @@ class FuserConfig(TestConfig):
             repr((self._path_free(options), expanded_source)).encode()
         ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
+        # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
+        file_maps = [
+            f"-ffile-prefix-map={root}/=fused-kernels/"
+            for root in sorted({str(cache_dir), str(cache_dir.resolve())})
+        ]
+        source_at = options.index("-x")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
         done = cache_dir / ".build_complete"
@@ -179,7 +190,8 @@ class FuserConfig(TestConfig):
                 )
                 super()._compile_kernel_part(
                     name,
-                    [*options, "-o", str(cached_elf)],
+                    [*options[:source_at], *file_maps, *options[source_at:]]
+                    + ["-o", str(cached_elf)],
                     cached_source,
                 )
                 done.touch()

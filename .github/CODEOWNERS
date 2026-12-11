@@ -469,6 +469,8 @@ ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/ @tenstorrent/metalium-
 ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/indexed_page_cache/ @tenstorrent/metallium-maintainers-llama-models
 ttnn/cpp/ttnn/operations/experimental/indexed_page_cache/**/CMakeLists.txt @tenstorrent/metallium-maintainers-llama-models @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/indexer_fused/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
+ttnn/cpp/ttnn/operations/experimental/indexer_fused/**/CMakeLists.txt @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/indexer_score/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/experimental/indexer_score/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/isin/ @tenstorrent/metalium-developers-external-experience
@@ -620,6 +622,7 @@ tests/ttnn/integration_tests/deepseek_moe/ @tenstorrent/metalium-developers-ds-p
 tt_py_test_utils_common/moe_block_op_checks.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
+tests/ttnn/unit_tests/operations/experimental/indexer_fused/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py @tenstorrent/metalium-developers-external-experience @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/ @tenstorrent/metalium-developers-ops-data-movement

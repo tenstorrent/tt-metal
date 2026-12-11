@@ -1653,11 +1653,14 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
         auto routing_table = this->init_fabric_flat_address_routing_table_(src_node);
 
         for (const auto& [dst_node, dst_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
-            // Index by physical chip ID — the kernel receives dst_dev_id as the physical chip ID.
-            const auto& entry = flat_addr_table[0][src_phys][dst_phys];
+            // Routing table slot is indexed by logical chip_id — that is what the kernel
+            // receives as dst_dev_id from the host construction path.
+            const uint32_t dst_slot = dst_node.chip_id;
+            const uint32_t flat_table_idx = dst_phys;
+            const auto& entry = flat_addr_table[0][src_phys][flat_table_idx];
             for (uint32_t x = 0; x < tt::tt_fabric::MAX_HORIZON_NOC_X; x++) {
                 for (uint32_t y = 0; y < tt::tt_fabric::MAX_HORIZON_NOC_Y; y++) {
-                    routing_table.flat_addr[0][dst_phys][x][y] = entry.flat_addr[x][y];
+                    routing_table.flat_addr[0][dst_slot][x][y] = entry.flat_addr[x][y];
                 }
             }
         }
