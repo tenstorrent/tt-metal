@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,6 +47,55 @@ from ...parallel.config import DiTParallelConfig, ParallelFactor, VaeHWParallelC
 from ...parallel.manager import CCLManager
 from ...utils import tensor as tensor_utils
 from ...utils.tracing import Tracer
+from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
+from ..pipeline_api import PipelineAPIMixin
+from . import policy
+
+HF_REPO = "inclusionAI/Ming-Image-0.2-Design"
+_WEIGHTS_SUBFOLDERS = ("mllm", "mlp", "connector", "transformer", "vae", "scheduler")
+
+# Per-mesh-shape presets (Blackhole). `sp` and `tp` are mesh axes (the DiT's sequence and tensor parallel axes; the
+# factors are the mesh's sizes on them). The device params are what the mesh must be opened with: the 1D ring fabric
+# (the DiT's collectives then run as rings), L1_SMALL for the VAE's convolutions, and a trace region for the opt-in
+# encode / step traces (MING_TRACE_ENCODE, MING_TRACE_STEP). These are the stage 2 / 4 pipeline test's settings.
+_PRESETS: dict[tuple[int, ...], dict] = {
+    (4, 8): {
+        "sp_axis": 0,
+        "tp_axis": 1,
+        "num_links": 2,
+        "device_params": {"fabric": "ring", "l1_small_size": 32768, "trace_region_size": 400_000_000},
+    },
+}
+
+
+def _preset(mesh_shape: Sequence[int]) -> dict:
+    preset = _PRESETS.get(tuple(mesh_shape))
+    if preset is None:
+        msg = f"no Ming-Image preset for mesh shape {tuple(mesh_shape)}; known: {list(_PRESETS)}"
+        raise ValueError(msg)
+    return preset
+
+
+def device_params(mesh_shape: Sequence[int]) -> dict:
+    """The keyword arguments to open a mesh of `mesh_shape` with (`ttnn.open_mesh_device` / pytest `device_params`)."""
+    params = dict(_preset(mesh_shape)["device_params"])
+    fabric = params.pop("fabric")
+    params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if fabric == "ring" else ttnn.FabricConfig.FABRIC_1D
+    return params
+
+
+def resolve_weights_dir(weights_dir: str | os.PathLike | None = None) -> Path:
+    """A local checkpoint directory as is; else MING_WEIGHTS; else the Hugging Face repo, downloaded (cached)."""
+    weights = weights_dir if weights_dir is not None else os.environ.get("MING_WEIGHTS")
+    if weights is not None and os.path.isdir(weights):
+        return Path(weights)
+    from huggingface_hub import snapshot_download
+
+    repo = HF_REPO if weights is None else str(weights)
+    logger.info(f"resolving Ming-Image weights from Hugging Face repo {repo}")
+    patterns = ["config.json", *(f"{sub}/*" for sub in _WEIGHTS_SUBFOLDERS)]
+    return Path(snapshot_download(repo_id=repo, allow_patterns=patterns))
+
 
 # The reference processor's text-to-image chat text (BailingMM2Processor.apply_chat_template with one HUMAN text
 # message and add_generation_prompt=True): a fixed system turn, the prompt, then the assistant role.
@@ -163,9 +213,40 @@ class MingImageTimings:
         )
 
 
-class MingImagePipeline:
-    """Text-to-image. `MingImagePipeline(mesh_device=..., weights_dir=...)` loads every component on the mesh; calling
-    it with a prompt returns the RGBA PIL image (and records `last_timings`, `last_latents`)."""
+class MingImagePipeline(PipelineAPIMixin):
+    """Text-to-image. `MingImagePipeline.create_pipeline(mesh_device=...)` (or `MingImagePipeline(mesh_device=...,
+    weights_dir=...)`) loads every component on the mesh; calling it with a prompt returns the RGBA PIL image (and
+    records `last_timings`, `last_latents`); with `prompts=[...]` it returns a list of images."""
+
+    @classmethod
+    def create_pipeline(
+        cls,
+        *,
+        mesh_device: ttnn.MeshDevice,
+        weights_dir: str | os.PathLike | None = None,
+        precision: str | MingPrecision | None = None,
+        num_links: int | None = None,
+        resolutions: Sequence[tuple[int, int]] | None = None,
+        run_warmup: bool = True,
+    ) -> MingImagePipeline:
+        """Build the pipeline with the preset of the mesh's shape and, by default, warm it up to serve.
+
+        `weights_dir`: a checkpoint directory, else MING_WEIGHTS, else the Hugging Face repo (downloaded). The mesh
+        must be open with `device_params(mesh_device.shape)`. `resolutions` ((width, height); default
+        `policy.served_resolutions(mesh_shape)`) are warmed by `warmup`: after it, no request at those sizes with a
+        prompt of at most `policy.MING_IMAGE_MAX_TEXT_TOKENS` tokens compiles a program. `run_warmup=False` skips it."""
+        preset = _preset(mesh_device.shape)
+        pipe = cls(
+            mesh_device=mesh_device,
+            weights_dir=resolve_weights_dir(weights_dir),
+            sp_axis=preset["sp_axis"],
+            tp_axis=preset["tp_axis"],
+            num_links=num_links if num_links is not None else preset["num_links"],
+            precision=precision,
+        )
+        if run_warmup:
+            pipe.warmup(sizes=resolutions)
+        return pipe
 
     def __init__(
         self,
@@ -282,6 +363,10 @@ class MingImagePipeline:
         ids = self.tokenizer.encode(CHAT_TEMPLATE.format(prompt=prompt), add_special_tokens=False).ids
         return torch.tensor(ids, dtype=torch.int64)
 
+    def count_text_tokens(self, prompt: str) -> int:
+        """Tokens of the chat-templated prompt (what `policy.validate_prompt` limits)."""
+        return int(self.tokenize(prompt).numel())
+
     def latent_size(self, width: int, height: int) -> tuple[int, int]:
         r = self.vae.spatial_compression_ratio
         return 2 * (height // (r * 2)), 2 * (width // (r * 2))
@@ -306,8 +391,11 @@ class MingImagePipeline:
 
         Every device shape depends only on the tile-padded sequence length (and L rounded up to 128 for
         proj_directvlm), so a new prompt length in the same bucket reuses the compiled programs and the trace."""
+        return self._encode_ids(self.tokenize(prompt), traced=traced)
+
+    def _encode_ids(self, text_ids: torch.Tensor, *, traced: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         traced = self.trace_encode if traced is None else traced
-        inputs = self.mllm.prepare_inputs(self.tokenize(prompt))
+        inputs = self.mllm.prepare_inputs(text_ids)
         text_len = inputs.text_len
         args = self.mllm.device_inputs(inputs)
         rows = self.mllm.text_rows_padded(text_len, args[0].shape[2])
@@ -344,7 +432,16 @@ class MingImagePipeline:
         return self._tracers[key]
 
     def _denoise_device(
-        self, latents: torch.Tensor, timesteps, sigmas, caption, geometry, *, traced: bool, timings: MingImageTimings
+        self,
+        latents: torch.Tensor,
+        timesteps,
+        sigmas,
+        caption,
+        geometry,
+        *,
+        traced: bool,
+        timings: MingImageTimings,
+        on_event: PipelineEventCallback = null_callback,
     ) -> torch.Tensor:
         """The sampling loop with the latents on device: fp32 patchified latents [1, image_len, 64], replicated; per
         step the DiT forward (`MingImageTransformer.velocity`, bf16 input as the reference) and the fp32 Euler step
@@ -375,17 +472,19 @@ class MingImagePipeline:
                 logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: dt = 0, skipped (output unchanged)")
                 continue
             t = time.time()
-            t_freq = dit.timestep_frequencies(((1000 - ts) / 1000).reshape(1)).reshape(1, 1, -1)
-            args[1] = tensor_utils.from_torch(t_freq, device=mesh, on_host=traced)
-            if tracer is not None:
-                out = tracer(*args, **kwargs, traced=True, tracer_blocking_execution=False)
-                args = [tracer.inputs[k] for k in range(len(args))]
-            else:
-                out = dit.velocity(*args, **kwargs)
-            # latents + dt * (-v) == latents + (-dt) * v exactly (fp32, round to nearest)
-            args[0] = ttnn.add(args[0], ttnn.multiply(ttnn.typecast(out, ttnn.float32), -dt))
-            if self.sync_steps:  # per-step times; else step_s holds dispatch times and the loop syncs once
-                ttnn.synchronize_device(mesh)
+            on_event(DenoiseStep(step=i + 1, total=n, sigma=float(sigmas[i])))
+            with event_section(on_event, f"denoising_step_{i + 1}"):
+                t_freq = dit.timestep_frequencies(((1000 - ts) / 1000).reshape(1)).reshape(1, 1, -1)
+                args[1] = tensor_utils.from_torch(t_freq, device=mesh, on_host=traced)
+                if tracer is not None:
+                    out = tracer(*args, **kwargs, traced=True, tracer_blocking_execution=False)
+                    args = [tracer.inputs[k] for k in range(len(args))]
+                else:
+                    out = dit.velocity(*args, **kwargs)
+                # latents + dt * (-v) == latents + (-dt) * v exactly (fp32, round to nearest)
+                args[0] = ttnn.add(args[0], ttnn.multiply(ttnn.typecast(out, ttnn.float32), -dt))
+                if self.sync_steps:  # per-step times; else step_s holds dispatch times and the loop syncs once
+                    ttnn.synchronize_device(mesh)
             timings.step_s.append(time.time() - t)
             timings.steps_synced = self.sync_steps
             logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s"
@@ -398,26 +497,72 @@ class MingImagePipeline:
 
     def __call__(
         self,
-        prompt: str,
+        prompt: str | None = None,
         *,
+        prompts: Sequence[str] | None = None,
+        negative_prompts: Sequence[str] | None = None,
         width: int = 2048,
         height: int = 2048,
-        num_inference_steps: int = 12,
-        guidance_scale: float = 1.0,
+        num_inference_steps: int = policy.MING_IMAGE_NUM_INFERENCE_STEPS,
+        guidance_scale: float = policy.MING_IMAGE_GUIDANCE_SCALE,
         seed: int = 0,
         loop: str = "device",
         traced: bool | None = None,
         caption_bucket: int | None = CAPTION_BUCKET,
-    ) -> Image.Image:
-        """`loop="device"` (default): latents on device, dt = 0 steps skipped, DiT step traced if `traced` (needs
+        on_event: PipelineEventCallback | None = None,
+    ) -> Image.Image | list[Image.Image]:
+        """`prompt` returns one image; `prompts` (the tt_dit pipeline API, `PipelineAPIMixin.run_single_prompt`)
+        returns a list, one image per prompt, all with `seed`. `negative_prompts` must be None or empty: without
+        classifier-free guidance (guidance 1.0) the reference has no negative prompt.
+
+        `loop="device"` (default): latents on device, dt = 0 steps skipped, DiT step traced if `traced` (needs
         `trace_region_size` in the device params, e.g. 150 MB). Default untraced (MING_TRACE_STEP=1 turns it on): a
         trace replays its intermediates at addresses freed after capture, so any device buffer allocated after the
         capture and alive at a replay is overwritten (corrupt images in stage 4 job 269188); the trace saves ~3 ms
-        per step. `loop="host"`: the stage 2 loop (host latents and
-        Euler step, every step run), kept as the reference for the device loop. `caption_bucket`: caption rows on
-        device rounded up to this many (`MingImageTransformer.prepare_geometry`), so prompts of different lengths
-        in a bucket share compiled programs and the captured trace; None rounds to 32 as the reference.
-        All of these give final latents bit-identical to the stage 2 host loop."""
+        per step. So `traced=True` with `prompts` (what `run_single_prompt` passes) is treated like None.
+        `loop="host"`: the stage 2 loop (host latents and Euler step, every step run), kept as the reference for the
+        device loop. `caption_bucket`: caption rows on device rounded up to this many
+        (`MingImageTransformer.prepare_geometry`), so prompts of different lengths in a bucket share compiled
+        programs and the captured trace; None rounds to 32 as the reference. All of these give final latents
+        bit-identical to the stage 2 host loop. `on_event`: section events `total`, `encoder`, `denoising` (with
+        `denoising_step_<n>` per forward, each after a `DenoiseStep`) and `vae`."""
+        if negative_prompts and any(negative_prompts):
+            msg = "negative prompts need classifier-free guidance, which Ming-Image does not run at guidance 1.0"
+            raise ValueError(msg)
+        if (prompt is None) == (prompts is None):
+            msg = "pass exactly one of prompt or prompts"
+            raise ValueError(msg)
+        if traced is True and prompts is not None:
+            traced = None  # the API's default request; the step trace stays opt-in (see above)
+        kwargs = dict(
+            width=width,
+            height=height,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            seed=seed,
+            loop=loop,
+            traced=traced,
+            caption_bucket=caption_bucket,
+            on_event=on_event or null_callback,
+        )
+        if prompts is not None:
+            return [self._generate(self.tokenize(p), **kwargs) for p in prompts]
+        return self._generate(self.tokenize(prompt), **kwargs)
+
+    def _generate(
+        self,
+        text_ids: torch.Tensor,
+        *,
+        width: int,
+        height: int,
+        num_inference_steps: int,
+        guidance_scale: float,
+        seed: int,
+        loop: str,
+        traced: bool | None,
+        caption_bucket: int | None,
+        on_event: PipelineEventCallback,
+    ) -> Image.Image:
         if guidance_scale > 1.0:
             msg = "classifier-free guidance (guidance_scale > 1) is not implemented; the checkpoint's setting is 1.0"
             raise NotImplementedError(msg)
@@ -427,40 +572,113 @@ class MingImagePipeline:
         sync = lambda: ttnn.synchronize_device(self.mesh_device)  # noqa: E731
         t_all = time.time()
 
-        cap_feats, cap_feats_2 = self.encode_prompt(prompt)
-        sync()
-        timings.encode_s = time.time() - t_all
+        with event_section(on_event, "total"):
+            with event_section(on_event, "encoder"):
+                cap_feats, cap_feats_2 = self._encode_ids(text_ids)
+                sync()
+                timings.encode_s = time.time() - t_all
 
-        t = time.time()
-        latent_h, latent_w = self.latent_size(width, height)
-        geometry = self.dit.prepare_geometry(
-            latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1], caption_bucket=caption_bucket
-        )
-        caption = self.dit.prepare_caption(cap_feats, cap_feats_2, geometry)
-        sync()
-        timings.caption_s = time.time() - t
-
-        latents = self.initial_latents(latent_h, latent_w, self.dit.in_channels, seed)
-        timesteps, sigmas = self.schedule.sigmas(num_inference_steps)
-        t_loop = time.time()
-        if loop == "device":
-            latents = self._denoise_device(latents, timesteps, sigmas, caption, geometry, traced=traced, timings=timings)
-        elif loop == "host":
-            for i, ts in enumerate(timesteps):
                 t = time.time()
-                latents = self.denoise_step(latents, ts, sigmas[i], sigmas[i + 1], caption, geometry)
-                timings.step_s.append(time.time() - t)
-                logger.info(f"step {i + 1}/{num_inference_steps} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
-        else:
-            msg = f"loop must be 'device' or 'host', got {loop!r}"
-            raise ValueError(msg)
-        timings.loop_s = time.time() - t_loop
-        self.last_latents = latents
+                latent_h, latent_w = self.latent_size(width, height)
+                geometry = self.dit.prepare_geometry(
+                    latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1], caption_bucket=caption_bucket
+                )
+                caption = self.dit.prepare_caption(cap_feats, cap_feats_2, geometry)
+                sync()
+                timings.caption_s = time.time() - t
 
-        t = time.time()
-        pil = self.vae.decode_pil(latents)[0]  # the same pixels as postprocess(decode(latents))
-        timings.vae_s = timings.decode_s = time.time() - t
+            latents = self.initial_latents(latent_h, latent_w, self.dit.in_channels, seed)
+            timesteps, sigmas = self.schedule.sigmas(num_inference_steps)
+            t_loop = time.time()
+            with event_section(on_event, "denoising"):
+                if loop == "device":
+                    latents = self._denoise_device(
+                        latents, timesteps, sigmas, caption, geometry, traced=traced, timings=timings, on_event=on_event
+                    )
+                elif loop == "host":
+                    for i, ts in enumerate(timesteps):
+                        t = time.time()
+                        latents = self.denoise_step(latents, ts, sigmas[i], sigmas[i + 1], caption, geometry)
+                        timings.step_s.append(time.time() - t)
+                        logger.info(f"step {i + 1}/{num_inference_steps} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+                else:
+                    msg = f"loop must be 'device' or 'host', got {loop!r}"
+                    raise ValueError(msg)
+            timings.loop_s = time.time() - t_loop
+            self.last_latents = latents
+
+            t = time.time()
+            with event_section(on_event, "vae"):
+                pil = self.vae.decode_pil(latents)[0]  # the same pixels as postprocess(decode(latents))
+            timings.vae_s = timings.decode_s = time.time() - t
         timings.total_s = time.time() - t_all
         self.last_timings = timings
         logger.info(f"generated {width}x{height}: {timings.summary()}")
         return pil
+
+    # ------------------------------------------------------------------------------------------------------------
+    # serving
+    # ------------------------------------------------------------------------------------------------------------
+
+    def warmup_text_lengths(self, max_text_tokens: int = policy.MING_IMAGE_MAX_TEXT_TOKENS) -> tuple[list[int], list[int]]:
+        """Text lengths (chat-templated tokens) covering every prompt-length shape up to `max_text_tokens`: one per
+        MLLM shape (sequence of text + query tokens in 32-row tiles, and directvlm rows in `mllm.TEXT_BUCKET`s), and
+        one per DiT caption bucket (`CAPTION_BUCKET`)."""
+        nq = self.mllm.cfg.num_query_tokens + 2  # the query tokens and their start / end markers
+        mllm: dict[tuple[int, int], int] = {}
+        dit: dict[int, int] = {}
+        for n in range(self.count_text_tokens(""), max_text_tokens + 1):
+            padded = -(-(n + nq) // 32) * 32
+            mllm.setdefault((padded, self.mllm.text_rows_padded(n, padded)), n)
+            caption_len, _ = self.dit.caption_lengths(n)
+            dit.setdefault(-(-caption_len // self.CAPTION_BUCKET), n)
+        return sorted(mllm.values()), sorted(dit.values())
+
+    def warmup_ids(self, text_len: int) -> torch.Tensor:
+        """Chat-templated token ids of `text_len` tokens: the template with a repeated word as the prompt."""
+        head, tail = CHAT_TEMPLATE.split("{prompt}")
+        head_ids = self.tokenizer.encode(head, add_special_tokens=False).ids
+        tail_ids = self.tokenizer.encode(tail, add_special_tokens=False).ids
+        word = self.tokenizer.encode("sunrise", add_special_tokens=False).ids[0]
+        n = text_len - len(head_ids) - len(tail_ids)
+        assert n >= 0, (text_len, len(head_ids), len(tail_ids))
+        return torch.tensor([*head_ids, *([word] * n), *tail_ids], dtype=torch.int64)
+
+    def warmup(
+        self,
+        sizes: Sequence[tuple[int, int]] | None = None,
+        *,
+        max_text_tokens: int = policy.MING_IMAGE_MAX_TEXT_TOKENS,
+        num_inference_steps: int = 2,
+    ) -> float:
+        """Compile every program a request at `sizes` (default the mesh's served sizes) with a prompt of at most
+        `max_text_tokens` tokens runs: the prompt encode at one length per MLLM sequence bucket, then a whole image
+        (`num_inference_steps` = 2: one forward and the dt = 0 step) at one length per DiT caption bucket and size.
+        The images are discarded. Returns the time it took (s), also kept in `warmup_s`."""
+        if sizes is None:
+            sizes = policy.served_resolutions(self.mesh_device.shape)
+        t = time.time()
+        mllm_lengths, dit_lengths = self.warmup_text_lengths(max_text_tokens)
+        for n in mllm_lengths:
+            self._encode_ids(self.warmup_ids(n))
+        for width, height in sizes:
+            for n in dit_lengths:
+                self._generate(
+                    self.warmup_ids(n),
+                    width=width,
+                    height=height,
+                    num_inference_steps=num_inference_steps,
+                    guidance_scale=1.0,
+                    seed=0,
+                    loop="device",
+                    traced=None,
+                    caption_bucket=self.CAPTION_BUCKET,
+                    on_event=null_callback,
+                )
+        ttnn.synchronize_device(self.mesh_device)
+        self.warmup_s = time.time() - t
+        logger.info(
+            f"warmup {self.warmup_s:.1f}s: sizes {list(sizes)}, encode at text lengths {mllm_lengths}, "
+            f"images at text lengths {dit_lengths}"
+        )
+        return self.warmup_s
