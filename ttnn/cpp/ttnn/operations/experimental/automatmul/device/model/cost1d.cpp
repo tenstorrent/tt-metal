@@ -1263,6 +1263,13 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
     double t = 0.0;
     int64_t ndone = 0;
     const int64_t yd = 11;
+    // ILFAST: the gate is a function of the landings (the coupled loop advances on them; with them unchanged a call
+    // makes no progress and returns what it returned). The first gate call after a landing is still made where the
+    // reference makes it (it advances the loop then); after it, a known gate is reused and an unknown one not re-asked
+    // until the next landing
+    int64_t land_gen = 0, adv_gen = -1;
+    std::vector<int64_t> gk(ng, -1), miss_gen(ng, -1);
+    std::vector<double> gv(ng, 0.0);
     while (ndone < ng) {
         for (int64_t g = 0; g < ng; ++g) {
             if (done[g] || !started[g]) {
@@ -1409,10 +1416,12 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
                 const int64_t k = blk[g];
                 land[g][k] = t + IL_RT / 2;
                 if (k + 1 >= nb) {
+                    ++land_gen;
                     done[g] = true;
                     ndone += 1;
                     continue;
                 }
+                ++land_gen;
                 blk[g] = k + 1;
                 started[g] = false;
                 wait[g] = *land[g][k];
@@ -1424,7 +1433,21 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
             }
             const int64_t k = blk[g];
             double ready = wait[g];
-            const std::optional<double> c = gate(g, k, land);
+            std::optional<double> c;
+            if (adv_gen != land_gen) {  // the first call since a landing: as the reference (advances the loop)
+                adv_gen = land_gen;
+                c = gate(g, k, land);
+            } else if (gk[g] == k) {
+                c = gv[g];
+            } else if (miss_gen[g] != land_gen) {
+                c = gate(g, k, land);
+            }
+            if (c) {
+                gk[g] = k;
+                gv[g] = *c;
+            } else {
+                miss_gen[g] = land_gen;
+            }
             if (!c) {
                 continue;
             }
@@ -1591,6 +1614,21 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
     IlOut o;
     if (IlReqCtx* q = t_ilr) {
         // IBW round 11: the request-level read (il_req.hpp) in place of il_coupled, same coupled loop
+        if (q->bound_only) {  // the whole-run capacity bound: the read's (every door, every response link; the layout's
+                              // load, per thread memo) + one block; the compute chain
+            using LK = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t>;
+            thread_local std::map<LK, il_req::Load> loads;
+            const LK key{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, Kt};
+            auto it = loads.find(key);
+            if (it == loads.end()) {
+                it = loads.emplace(key, il_req::layout_load(il_readers(*cfg.geo, Nt, cfg.pcn, w_tb).rd, Kt, Nt)).first;
+            }
+            const double rb = il_req::load_bound(it->second, w_tb, f, noc::CH_GBPS);
+            const double lb = std::max(rb + t_blk_c, double(nb) * t_blk_c + reload_c);
+            q->lb = q->T_of(lb / fk);
+            q->aborted = true;
+            return o;
+        }
         il_req::Params prm;
         prm.door_gbps = noc::CH_GBPS;
         prm.rt = IL_RT;
@@ -1608,13 +1646,6 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
             return v;
         };
         auto adv = [&] { advance_by(landS); };
-        if (q->bound_only) {  // the whole-run capacity bound: the read's (every door, every response link) + one block;
-                              // the compute chain
-            const double lb = std::max(S.read_bound(0.0) + t_blk_c, double(nb) * t_blk_c + reload_c);
-            q->lb = q->T_of(lb / fk);
-            q->aborted = true;
-            return o;
-        }
         S.gate_fn = [&](int g, int k) -> std::optional<double> {
             adv();
             if (k < nslot1) {
@@ -2067,7 +2098,10 @@ std::vector<ReqPick> il_req_refine(int64_t Mt, int64_t Kt, int64_t Nt, const std
                                    Io io, int64_t w_tb, const Segs& segs, double act_cyc,
                                    const std::vector<const Cfg*>& ils, double seed, double lim, double tie) {
     const size_t m = ils.size();
-    const unsigned nth = std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+    unsigned nth = std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+    if (const auto th = debug::get_or("1D_ILR_THREADS", ""); !th.empty()) {  // measurement only: the worker count
+        nth = std::max(1U, unsigned(std::stoul(th)));
+    }
     std::vector<double> fq(m, 0.0), lbq(m, 0.0);
     par_for(m, nth, [&](size_t j) {
         fq[j] = estimate(Mt, Kt, Nt, dtype, fid, *ils[j], io, w_tb, segs, 0.0, act_cyc).second.f;

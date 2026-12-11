@@ -137,6 +137,8 @@ public:
         rland_.assign(NR_, std::vector<double>(nb_, NAN));
         land.assign(G_, std::vector<double>(nb_, NAN));
         gate_c_.resize(G_);
+        miss_gen_.assign(G_, -1);
+        miss_k_.assign(G_, -1);
         link_rem_.assign(NN * 2, 0);
         for (int i = 0; i < NR_; ++i) {
             for (int64_t k = 0; k < nb_; ++k) {
@@ -200,7 +202,8 @@ public:
                 }
             };
             if (step < int64_t(evb_.size()) && !evb_[step].empty()) {
-                std::vector<Ev> cur;
+                std::vector<Ev>& cur = cur_;  // ILFAST: the bucket's buffer and the scratch swap (no allocation)
+                cur.clear();
                 cur.swap(evb_[step]);
                 std::sort(cur.begin(), cur.end());
                 for (const Ev& e : cur) {
@@ -259,6 +262,9 @@ public:
                         }
                     }
                 }
+            }
+            if (!newland.empty()) {
+                ++land_gen_;  // the coupled loop's inputs changed: a gate not known before may be known now
             }
             if (!newland.empty() && abort_fn && abort_fn(t)) {
                 aborted = true;
@@ -355,6 +361,11 @@ private:
     std::vector<double> t_next_;
     std::vector<std::vector<double>> rland_;
     std::vector<std::map<int, double>> gate_c_;
+    std::vector<Ev> cur_;
+    std::vector<int> act2_;
+    std::vector<int64_t> miss_gen_;
+    std::vector<int> miss_k_;
+    int64_t land_gen_ = 0;
     std::vector<int> active_;
     std::vector<char> inact_;
     std::vector<Arr> arr_;
@@ -396,20 +407,29 @@ private:
         }
         return v;
     }
+    // ILFAST: gate_fn is a function of the landings alone (the coupled loop advances on them; with them unchanged a
+    // second call makes no progress and returns the same), so a gate not known is not asked again until a block lands
     std::optional<double> gate(int i, int k) {
         const int g = rg_[i];
         const auto it = gate_c_[g].find(k);
         if (it != gate_c_[g].end()) {
             return it->second;
         }
+        if (miss_gen_[g] == land_gen_ && miss_k_[g] == k) {
+            return std::nullopt;
+        }
         const std::optional<double> c = gate_fn ? gate_fn(g, k) : std::optional<double>(0.0);
         if (c) {
             gate_c_[g][k] = *c;
+        } else {
+            miss_gen_[g] = land_gen_;
+            miss_k_[g] = k;
         }
         return c;
     }
     void route(double t) {
-        std::vector<int> act2;
+        std::vector<int>& act2 = act2_;  // ILFAST: double-buffered active list (no allocation)
+        act2.clear();
         act2.swap(active_);
         for (int n : act2) {
             inact_[n] = 0;
@@ -507,6 +527,51 @@ private:
         }
     }
 };
+
+// ILFAST: the layout's read load (reads per bank, the busiest response link's packets), for whole_run_bound at any clock
+struct Load {
+    std::array<double, 8> bank{};
+    double link = 0.0;
+};
+inline Load layout_load(const std::vector<std::array<int64_t, 4>>& readers, int64_t Kt, int64_t Nt) {
+    Load L;
+    std::vector<double> lk(size_t(NN) * 2, 0.0);
+    for (const auto& r : readers) {
+        std::array<int64_t, 8> cnt{};
+        for (int64_t k = 0; k < Kt; ++k) {
+            for (int64_t w = 0; w < r[3]; ++w) {
+                cnt[(k * Nt + r[2] + w) % 8]++;
+            }
+        }
+        for (int b = 0; b < 8; ++b) {
+            if (!cnt[b]) {
+                continue;
+            }
+            L.bank[b] += double(cnt[b]);
+            int x = EPX[b], y = EPY[b];
+            while (x != r[0]) {
+                lk[size_t((y * GX + x) * 2)] += double(cnt[b]);
+                x = (x + 1) % GX;
+            }
+            while (y != r[1]) {
+                lk[size_t((y * GX + x) * 2 + 1)] += double(cnt[b]);
+                y = (y + 1) % GY;
+            }
+        }
+    }
+    L.link = *std::max_element(lk.begin(), lk.end());
+    return L;
+}
+// = whole_run_bound (and Sim::read_bound(0)): the same values, the same operations
+inline double load_bound(const Load& L, int64_t w_tb, double f, double door_gbps) {
+    const double door_cyc = double(w_tb) / (door_gbps / f);
+    const int FL = int(w_tb / 64 + 1);
+    double rb = L.link * FL;
+    for (int b = 0; b < 8; ++b) {
+        rb = std::max(rb, L.bank[b] * door_cyc);
+    }
+    return rb;
+}
 
 // the read's whole-run capacity bound (cycles) at clock f from the layout alone: the busiest door's reads x its channel
 // read time and the busiest response link's packets x FL (each a hard bound on the last response's arrival)
