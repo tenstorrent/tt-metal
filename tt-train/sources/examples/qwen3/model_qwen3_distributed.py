@@ -4,7 +4,7 @@
 
 """Distributed (Tensor Parallel + Data Parallel) Qwen3 model implementation.
 
-TP strategy (Megatron-LM / C++ DistributedLlama):
+TP strategy (Megatron-LM):
   - Attention Q, K, V:  ColumnParallel (shard output heads)
   - Attention O:         RowParallel    (shard input, all-reduce)
   - MLP gate, up:        ColumnParallel (shard intermediate)
