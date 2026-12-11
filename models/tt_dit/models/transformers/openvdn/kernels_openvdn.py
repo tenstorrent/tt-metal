@@ -31,7 +31,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,readout")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,readout,stats")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -206,6 +206,85 @@ def delta_solve(
     io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
     ttnn.generic_op(io, program)
     return (transition if has_alpha else None), injection
+
+
+# ---------------------------------------------------------------------------------------------- frame statistics
+
+STATS_CHUNK = 8  # row tiles per chunk: the reader keeps two chunks of key ahead
+
+
+def frame_statistics(
+    key: ttnn.Tensor, value: ttnn.Tensor, beta: ttnn.Tensor, *, chunk: int = STATS_CHUNK
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
+
+    key, value: `[F, H, S, 128]` bf16 tiled; beta: `[F, H, S, 1]` bf16 tiled (rows past S are ignored, so padded
+    tokens add nothing). Returns `[F, H, 128, 128]` fp32 twice. One (frame, head) unit per core."""
+    device = key.device()
+    frames, heads, rows, d = key.shape
+    assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, value {value.shape}"
+    assert list(beta.shape) == [frames, heads, rows, 1], f"frame_statistics: beta {beta.shape}"
+    assert key.dtype == value.dtype == beta.dtype == ttnn.bfloat16
+    rt = math.ceil(rows / TILE)
+    a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
+
+    work = _split_work(device, frames * heads)
+    _, cores = _cores(device, len(work))
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for core, first, n in work:
+        reader_rt[core.x][core.y] = [
+            key.buffer_address(),
+            value.buffer_address(),
+            beta.buffer_address(),
+            first,
+            n,
+            rows,
+            rt,
+        ]
+        writer_rt[core.x][core.y] = [a.buffer_address(), b.buffer_address(), first, n]
+        compute_rt[core.x][core.y] = [n, rt]
+
+    f32, bf16 = ttnn.float32, ttnn.bfloat16
+    cbs = [
+        _cb(0, bf16, 2 * chunk * 4, cores),  # key, two chunks
+        _cb(1, bf16, 2 * chunk * 4, cores),  # value
+        _cb(2, bf16, 2 * chunk, cores),  # beta^T row tiles
+        _cb(3, bf16, 1, cores),  # zeros
+        _cb(4, bf16, 1, cores),  # reader scratch (beta faces)
+        _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
+        _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
+        _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
+        _cb(16, f32, 4, cores),  # out
+        _cb(24, f32, 26, cores),  # accumulators
+    ]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=_accessor_args(key, value, beta),
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=_accessor_args(a, b),
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[chunk],
+            runtime_args=compute_rt,
+            config=_compute_config([24]),
+        ),
+    ]
+    ttnn.generic_op([key, value, beta, a, b], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return a, b
 
 
 # ---------------------------------------------------------------------------------------------- frame scan

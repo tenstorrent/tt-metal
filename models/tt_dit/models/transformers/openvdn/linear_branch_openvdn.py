@@ -411,6 +411,12 @@ class OpenVDNLinearBranch(Module):
         delta = ttnn.add(delta, self.alpha_dt_bias.data)
         return ttnn.exp(ttnn.neg(ttnn.multiply(softplus(delta), self.alpha_scale.data)))
 
+    def statistics(self, key: ttnn.Tensor, value: ttnn.Tensor, beta: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`ops.frame_statistics`, as the fused `frame_statistics` kernel unless OPENVDN_KERNELS leaves out "stats"."""
+        if kernels.enabled("stats"):
+            return kernels.frame_statistics(key, value, beta)
+        return ops.frame_statistics(key, value, beta, config=self.config)
+
     def factor_apply(
         self, alpha: ttnn.Tensor | None, a: ttnn.Tensor, b: ttnn.Tensor, *, max_eig: float
     ) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
@@ -459,7 +465,7 @@ class OpenVDNLinearBranch(Module):
             key = self.features(local_channels(text_k_raw), "k", 1, None)
             value = self.features(local_channels(text_v_raw), "v", 1, None)
         beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
-        a, b = ops.frame_statistics(key, value, local(beta), config=self.config)
+        a, b = self.statistics(key, value, local(beta))
         _, injection = self.factor_apply(None, a, b, max_eig=1.0 + length)
         return ttnn.multiply(injection, self.TEXT_STATE_SCALE)
 
@@ -516,7 +522,7 @@ class OpenVDNLinearBranch(Module):
         value = self.features(v_raw, "v", num_frames, frame_size, partition=partition)
         mark("v features (conv)")
 
-        a, b = ops.frame_statistics(key, value, local(self.beta(xv, num_frames)), config=self.config)
+        a, b = self.statistics(key, value, local(self.beta(xv, num_frames)))
         alpha_rows = self.alpha(xv, num_frames)
         alpha = local(ops.rows_to_heads(alpha_rows, num_frames, self.num_local_heads, self.head_dim))
         mark("frame statistics and alpha")
@@ -593,7 +599,7 @@ class OpenVDNLinearBranch(Module):
         mark("q, k, v features (conv)")
 
         beta = self.beta(xv, num_frames) if rows is None else heads_column(rows.beta, num_frames)
-        a, b = ops.frame_statistics(key, value, local(beta), config=self.config)
+        a, b = self.statistics(key, value, local(beta))
         alpha_rows = self.alpha(xv, num_frames) if rows is None else self.alpha_from_mean(rows.frame_mean)
         alpha_rows = local_channels(alpha_rows)
         alpha = ops.rows_to_heads(alpha_rows, num_frames, local_heads, self.head_dim)
@@ -754,7 +760,7 @@ class OpenVDNLinearBranch(Module):
         mark("q, k, v features (conv)")
 
         beta = rows_slice(rows.beta, first * frame_stride, (first + frames) * frame_stride)
-        a, b = ops.frame_statistics(key, value, local(heads_column(beta, frames, per_frame)), config=self.config)
+        a, b = self.statistics(key, value, local(heads_column(beta, frames, per_frame)))
         mean = rows.frame_mean
         if skip_ends:
             mean = rows_slice(mean, 1, num_frames - 1)
