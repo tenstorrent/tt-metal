@@ -9,8 +9,9 @@ wrong or missing one fails where the spec is written.
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, ClassVar, Union
+from typing import TYPE_CHECKING, ClassVar, Optional, Union
 
+from helpers.format_config import DataFormat
 from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
@@ -65,10 +66,17 @@ class MatmulSpec:
     math_fidelity: MathFidelity
     #: The kernel's ``UNPACK_TRANS_FACES``: every B tile transposed in SrcA.
     transpose_srcA: Transpose = Transpose.No
+    #: ``MxFp4_2x_A`` or ``MxFp4_2x_B``, the harness's ``register_format_hint``.
+    register_format_hint: Optional[DataFormat] = None
     OP: ClassVar[Op] = Op.Matmul
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.math_fidelity, self.transpose_srcA, arch=arch)
+        return pipeline(
+            self.math_fidelity,
+            self.transpose_srcA,
+            arch=arch,
+            register_format_hint=self.register_format_hint,
+        )
 
 
 @dataclass(frozen=True)
