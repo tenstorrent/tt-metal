@@ -11,14 +11,33 @@
 #include <nanobind/stl/vector.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "moreh_clip_grad_norm.hpp"
 
 namespace ttnn::operations::moreh::moreh_clip_grad_norm {
+namespace {
+Tensor moreh_clip_grad_norm_with_warning(
+    const std::vector<Tensor>& inputs,
+    float max_norm,
+    float norm_type,
+    bool error_if_nonfinite,
+    const std::optional<const Tensor>& total_norm,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    ttnn::warn_deprecated("ttnn.moreh_clip_grad_norm", "ttml.core.clip_grad_norm from tt-train");
+    return ttnn::moreh_clip_grad_norm(
+        inputs, max_norm, norm_type, error_if_nonfinite, total_norm, memory_config, compute_kernel_config);
+}
+}  // namespace
 
 void bind_moreh_clip_grad_norm_operation(nb::module_& mod) {
     const auto* const doc =
         R"doc(
             Clips gradient norm of an iterable of tensors.
+
+            .. deprecated:: 0.85
+               For tt-train model parameters, use ``ttml.core.clip_grad_norm``.
+               There is no drop-in replacement for a list of ``ttnn.Tensor`` objects.
 
             This operation computes the total norm of gradients across all input tensors and clips
             them to a maximum value. It is commonly used in training to prevent exploding gradients.
@@ -68,14 +87,7 @@ void bind_moreh_clip_grad_norm_operation(nb::module_& mod) {
     ttnn::bind_function<"moreh_clip_grad_norm">(
         mod,
         doc,
-        nb::overload_cast<
-            const std::vector<Tensor>&,
-            float,
-            float,
-            bool,
-            const std::optional<const Tensor>&,
-            const std::optional<MemoryConfig>&,
-            const std::optional<DeviceComputeKernelConfig>&>(&ttnn::moreh_clip_grad_norm),
+        &moreh_clip_grad_norm_with_warning,
         nb::arg("inputs").noconvert(),
         nb::arg("max_norm"),
         nb::arg("norm_type") = 2.0f,

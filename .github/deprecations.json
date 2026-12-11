@@ -187,6 +187,21 @@
       "introduced_by_pr": 65577,
       "grace": "4w",
       "owners": ["ezaiakinTT"]
+    },
+    {
+      "id": "moreh-clip-grad-norm",
+      "description": "ttnn.moreh_clip_grad_norm (Python) and ttnn::moreh_clip_grad_norm (C++) are deprecated in favor of ttml.core.clip_grad_norm / ttml::core::clip_grad_norm in tt-train, which runs on two ttml::metal ops (grad_pow_sum and clip_grads) since tt-metal#69077. tt-train was its only in-repo production caller. C++ callers get [[deprecated]]; Python callers get a FutureWarning through the shared helper. The cleanup PR deletes the op (moreh_clip_grad_norm and its step1, step2 and step3 device operations, the binding, the ttnn.operations.moreh.clip_grad_norm alias and its golden function), its tests (the unit and nightly test_moreh_clip_grad_norm.py and the comparison-mode tests that use it), and its entries in scripts/detect_undocumented_ttnn_ops.py and tests/sweep_framework/Allops.txt.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm.hpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_nanobind.cpp",
+        "ttnn/ttnn/operations/moreh.py"
+      ],
+      "introduced_by_pr": 69079,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": [
+        "mdragulaTT"
+      ]
     }
   ]
 }
