@@ -1111,6 +1111,8 @@ IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
 // ILCF2 (DESIGN.md 2.33 round 13): the il price in closed form (default); debug hook 1D_ILCF=0: the fluid il read and
 // the request-level refine (1D_ILR) as before
 bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
+// IL0 (DESIGN.md 2.33 round 15): the in0 sender's chain in the il closed form (default); debug hook 1D_IL0=0: without it
+bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
@@ -2030,12 +2032,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // a_cred per block). The in0 prefetch is the fixed kernel's (as 2D, 2.37: the next block's reads go out as soon as
     // the sender's own slot frees). T = each chain's first block (block 0's equations) + its middle blocks at its period
     // + its last interval (max-plus over the chains), the last block's compute and the writer's tail.
+    // IL0 (DESIGN.md 2.33 round 15): an in-place il price (ILCF2) runs the same closed form for its in0 sender's chain
+    // and slots, with no strip read (the il read is ILCF2's bound): C_last is the later of the two
     const bool closed = !ilq && !sim_1d();
+    const bool il_in0 = ilq && il_cf_enabled() && il0_enabled();
     double C_last_c = 0.0;
-    if (closed) {
-        const bool pf = nslot0 > 2 && nb > 1, ra = nslot1 > 2 && nb > 1;
-        const double W1 = std::max({L1 + rd1c, rd1ch, iss1});  // a core's strip block, back to back
-        const double Wwin = std::max(L1 + rd1c, rd1ch);          // the block's strip window on the doors
+    if (closed || il_in0) {
+        const bool pf = nslot0 > 2 && nb > 1, ra = !ilq && nslot1 > 2 && nb > 1;
+        const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1});  // a core's strip block, back to back
+        const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
         // the in0 read and multicast at a trial period
         auto rd0_at = [&](double lam) {
@@ -2313,7 +2318,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     }
 
     if (ilq) {
-        C_end.back() = ilo->C_last;
+        C_end.back() = il_in0 ? std::max(ilo->C_last, C_last_c) : ilo->C_last;  // IL0
         r1 = ilo->last;
         A0 = ilo->A0;
         B0_ = ilo->B0;

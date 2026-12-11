@@ -6050,6 +6050,22 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     dies, ibw 8 +0.6..+2.8 %) ILNOC1 is the default for the il path since INT4, in the program and the price alike
     (`1D_ILNOC1=0`: the earlier NoC0-only read, kept for A / B). Open: ibw 8 on Galaxy, slower on (§4 IBW-1); the
     release validation's il cells at ibw >= 4 (il_q27) on the Galaxy chip check that no pick loses to tt.
+- **Round 15 (IL0): the in0 sender's chain is back in the il price (default; debug hook `1D_IL0=0`: ILCF2 without
+  it).** INT4's QB2 release check (exabox 272351, d0, all defaults) found two in-place cells slower than tt that NAT-4
+  had passed: tra_m32 (M 32, K 2048, N 2048, transpose_a) picks pcn 1 ibw 4 1 x 1, priced 11.9 us, measured 21.62 vs tt
+  15.51; notra_m128_k4096 picks 1D pcn 1 ibw 32, priced 16.8, measured 37.75 vs tt 27.99. Mechanism: round 13's closed
+  form bounds the il read and compute only; the in0 sender's chain (per block its Mt x ibw page read, the multicast
+  into the box, the flag, the receivers' credits, and the two-slot loops through compute) was dropped when the fluid il
+  read (which stepped it) left the planning path. At 16-32 blocks of 1-4 pages that chain, not the weight read, sets
+  the run. Fix: simulate runs P8's closed strip form (2.39) for an il candidate too, with no strip read (W1 = 0, no
+  read-ahead: the weight read is ILCF2's bound), and C_last is the later of the two. No new constant. Local harness
+  (default 11 x 10 die, bf8 HiFi2, 1 thread): tra_m32 1 / 4 11.9 -> 25.2 (measured 21.6), 1 / 8 12.2 -> 15.0 (NAT-4
+  in place 14.4), 2 / 8 1 x 2 12.5 -> 13.1 (14.6), 1 / 2 17.4 -> 46.1; the fluid il model (1D_ILCF=0) gives the same
+  shape (25.8 / 15.4 / 14.9 / 47.0). tra_m32's 1D pick moves to 1 / 16 1 x 1 (12.7); notra_m128_k4096's 1D price
+  16.8 -> 34.6 (measured 37.75), so the planner's mode choice returns to BANDS (measured 18.4-18.9); il_q27 m32 / m128,
+  il_head and t5120 m128 keep their picks and prices (il_q27 m32 3 / 4 -> 3 / 5 at +0.05 %), il_q27 m1024 340 -> 371.
+  The in0 chain over-prices tra_m32 1 / 4 by 17 % (the tt sender's transposed read, a pre-existing in0 term; open).
+  Device check pending.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
