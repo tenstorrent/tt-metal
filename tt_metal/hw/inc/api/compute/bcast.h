@@ -118,11 +118,18 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
     // Broadcast mode is fixed in unary_bcast_init. A DEST operand is unpacked under a loan from MATH and broadcast by
-    // math after the return; with UnpackToDestEn false the borrow and return do nothing.
-    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    // math after the return. An operand that does not fit DEST broadcasts from SrcB and takes no loan: ROW and COL post
+    // four SrcB faces per tile, so the unpacker needs math to drain SrcB before it can finish, and math only does that
+    // after the return.
+    const bool from_dest = UnpackToDestEn && operand_fits_unpack_to_dest<true /*is_broadcast*/>(get_operand_id(icb));
+    if (from_dest) {
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    }
     UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         icb, in_tile_index, dst_tile_index)));
-    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    if (from_dest) {
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    }
     MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
         dst_tile_index, icb)));
 #endif
