@@ -39,21 +39,6 @@ from . import linear_ops_openvdn as ops
 Range = tuple[int, int]
 
 
-def _dbg_snap(t):
-    import torch
-
-    return torch.cat([ttnn.to_torch(d).float().flatten() for d in ttnn.get_device_tensors(t)])
-
-
-def _dbg_check(name, snaps):
-    from loguru import logger
-
-    for key, (t, ref) in snaps.items():
-        now = _dbg_snap(t)
-        bad = (now != ref) & ~(now.isnan() & ref.isnan())
-        logger.info(f"prep debug after {name}: {key}: {int(bad.sum())} of {ref.numel()} changed")
-
-
 @dataclasses.dataclass
 class RowInputs:
     """The branch's per-row inputs, computed by the caller on its own rows instead of from the whole `xv` (stage 4):
@@ -901,7 +886,7 @@ class OpenVDNLinearBranch(Module):
         # A and B left in the statistics cores' L1 for the fused delta solve (no DRAM round trip) unless
         # OPENVDN_KERNELS leaves out "statsl1".
         split_scan = kernels.enabled("solve") and kernels.enabled("scan") and kernels.enabled("scan2")
-        stats_l1 = in_l1 and split_scan and kernels.enabled("statsl1") and os.environ.get("OPENVDN_PREP_DEBUG") != "nostatsl1"
+        stats_l1 = in_l1 and split_scan and kernels.enabled("statsl1")
         a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride, l1_out=stats_l1)
         if in_l1:
             ttnn.deallocate(features.buffer)
@@ -934,18 +919,6 @@ class OpenVDNLinearBranch(Module):
         prep = None
         if fused_readout and split_scan and kernels.enabled("prep") and (gate_in_kernel or rows.gate_down is None):
             prep = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
-        dbg = os.environ.get("OPENVDN_PREP_DEBUG", "")
-        companion = None if dbg in ("alone", "after") else prep
-        if prep is not None and dbg in ("alone", "check"):
-            prep.launch()
-        if dbg == "check":
-            companion = None
-        snaps = {}
-        if prep is not None and dbg == "check":
-            ttnn.synchronize_device(self.mesh_device)
-            for key_, t_ in (("features", prep.features), ("gate", prep.gate), ("q_heads", q_heads), ("gate_down", rows.gate_down)):
-                if t_ is not None:
-                    snaps[key_] = (t_, _dbg_snap(t_))
         # The one-tile-per-core scan takes the transition already split by the delta solve.
         if joint_text:
             ta, tb = text_ab
@@ -956,27 +929,23 @@ class OpenVDNLinearBranch(Module):
                 max_eig=1.0 + per_frame,
                 extra=(ta, tb, 1.0 + (text[1] - text[0])),
                 split_transition=split_scan,
-                companion=companion,
+                companion=prep,
             )
             text_state = ttnn.multiply(text_injection, self.TEXT_STATE_SCALE)
         elif split_scan:
             transition, injection = kernels.delta_solve(
-                a, b, alpha, max_eig=1.0 + per_frame, split_transition=True, companion=companion
+                a, b, alpha, max_eig=1.0 + per_frame, split_transition=True, companion=prep
             )
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         if stats_l1:
             ttnn.deallocate(a.buffer)
         mark("inverse")
-        if snaps:
-            _dbg_check("solve", snaps)
         if split_scan:
             prefix, suffix = kernels.frame_scan_split(transition, injection, text_state=text_state)
         else:
             prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
-        if snaps:
-            _dbg_check("scans", snaps)
         if fused_alpha:
             # For the fused readout the state comes as its bf16 hi / lo parts (the readout's operands), not fp32.
             split_state = fused_readout and os.environ.get("OPENVDN_STATE_SPLIT", "1") != "0"
@@ -988,26 +957,6 @@ class OpenVDNLinearBranch(Module):
                 prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config
             )
         mark("state gather")
-        if snaps:
-            _dbg_check("gather", snaps)
-            from loguru import logger
-
-            prep2 = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
-            prep2.launch()
-            for key_ in ("features", "gate"):
-                a_, b_ = getattr(prep, key_), getattr(prep2, key_)
-                if a_ is None:
-                    continue
-                for dev, (x_, y_) in enumerate(zip(ttnn.get_device_tensors(a_), ttnn.get_device_tensors(b_))):
-                    x_, y_ = ttnn.to_torch(x_).float().reshape(-1, 32 * 128), ttnn.to_torch(y_).float().reshape(-1, 32 * 128)
-                    bad_units = ((x_ != y_).sum(-1) > 0).nonzero().flatten().tolist()
-                    if bad_units or dev == 0:
-                        logger.info(
-                            f"prep debug early vs late {key_} dev {dev}: {len(bad_units)} of {x_.shape[0]} units differ, "
-                            f"first {bad_units[:16]}, last {bad_units[-4:]}"
-                        )
-        if prep is not None and dbg == "after":
-            prep.launch()
 
         total = q_heads.shape[-2]
         if fused_readout:

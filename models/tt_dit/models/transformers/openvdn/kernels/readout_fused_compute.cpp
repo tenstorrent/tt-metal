@@ -87,6 +87,10 @@ void kernel_main() {
         copy_init_for(cb_w);
         copy_tile(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        if constexpr (FEATURES) {
+            // The rsqrt's programmable constants (q_features loads them otherwise).
+            MATH((ckernel::sfpu::sqrt_init<false>()));
+        }
         MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         if constexpr (GATE != 0) {
             // The gate tiles overwrite the w face: wait for the SFPU's RMSNorm first. Then bf16(out * gate).
