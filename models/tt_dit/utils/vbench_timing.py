@@ -37,6 +37,38 @@ from models.tt_dit.utils.vbench_bundle import clip_path, read_manifest
 
 CLIP_SCORE = "clip_score"
 
+# VBench's dimensions, each a module ``vbench.<dimension>`` with a ``compute_<dimension>`` function.
+# Only these names are imported, so a dimension from the command line or a manifest can't name another module.
+VBENCH_DIMENSIONS = frozenset(
+    {
+        "aesthetic_quality",
+        "appearance_style",
+        "background_consistency",
+        "color",
+        "dynamic_degree",
+        "human_action",
+        "imaging_quality",
+        "motion_smoothness",
+        "multiple_objects",
+        "object_class",
+        "overall_consistency",
+        "scene",
+        "spatial_relationship",
+        "subject_consistency",
+        "temporal_flickering",
+        "temporal_style",
+    }
+)
+
+
+def _vbench_compute(dim):
+    """VBench's ``compute_<dim>``, for a dimension in ``VBENCH_DIMENSIONS``."""
+    import importlib
+
+    if dim not in VBENCH_DIMENSIONS:
+        raise ValueError(f"unknown VBench dimension {dim!r}; expected one of {sorted(VBENCH_DIMENSIONS)}")
+    return getattr(importlib.import_module(f"vbench.{dim}"), f"compute_{dim}")
+
 
 def _timed(fn, *args, **kwargs):
     start = time.perf_counter()
@@ -58,8 +90,6 @@ def _clip_score(encoder, video, prompt, num_frames=8):
 
 
 def time_bundle(bundle, *, device, dimensions=None, clip_score=True, vbench_obj, warmup=False):
-    import importlib
-
     from vbench.utils import init_submodules
 
     manifest = read_manifest(bundle)
@@ -72,7 +102,7 @@ def time_bundle(bundle, *, device, dimensions=None, clip_score=True, vbench_obj,
         for dim in dims:
             submodules = init_submodules([dim])
             load_s = None  # loaded inside compute: see the module docstring
-            compute = getattr(importlib.import_module(f"vbench.{dim}"), f"compute_{dim}")
+            compute = _vbench_compute(dim)
             per_clip = []
             for seed, video in zip(seeds, clips):
                 info = vbench_obj.build_full_info_json(
