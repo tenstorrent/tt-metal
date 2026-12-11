@@ -37,7 +37,6 @@ from sanity_common import (
     MGD,
     ROOT,
     TTRUN,
-    ULFM_DETECTOR,
     clean,
     ended,
     fault_delivered,
@@ -702,9 +701,7 @@ def test_peer_exit(launcher, has_handler, exit_kind):
     env = {"PROBE_ENDING": exit_kind}
     if has_handler:
         env["PROBE_SURVIVOR_ACTION"] = "handle_peer_exit"
-    r = job(
-        f"E_peer_exit_{has_handler}_{exit_kind}", launcher, env, mpi_extra=ULFM_DETECTOR if launcher == "mpirun" else ""
-    )
+    r = job(f"E_peer_exit_{has_handler}_{exit_kind}", launcher, env)
     assert_job(r, 1, code, {0, 2})
     reports = [json.loads(frame) for frame in re.findall(r"\[tt-run-rank\] report (\{[^\n]+\})", r.log)]
     stop_requests = {report["rank"] for report in reports if report["code"] == 503}

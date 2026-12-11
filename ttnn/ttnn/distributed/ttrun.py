@@ -2429,19 +2429,9 @@ def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[
     ):
         return []
 
-    # The wrapper can remain alive after its workload exits. MPI's heartbeat detector
-    # lets survivors discover the lost rank before the wrapper itself exits.
-    defaults = (
-        ("mpi_ft_enable", "1"),
-        ("mpi_ft_detector", "true"),
-        ("mpi_ft_detector_period", "0.2"),
-        ("mpi_ft_detector_timeout", "1"),
-    )
-    out = []
-    for name, value in defaults:
-        if not has_mca_param(args, name):
-            out.extend(["--mca", name, value])
-    return out
+    # A short heartbeat can mistake a paused or busy rank for a dead one. Leave
+    # detector settings to Open MPI and the workload's explicit MPI arguments.
+    return [] if has_mca_param(args, "mpi_ft_enable") else ["--mca", "mpi_ft_enable", "1"]
 
 
 def build_mpi_command(
