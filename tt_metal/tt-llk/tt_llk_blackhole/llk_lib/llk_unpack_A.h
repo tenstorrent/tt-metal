@@ -236,7 +236,7 @@ inline void _llk_unpack_A_mop_config_(
             const std::uint32_t outerloop = num_faces < 4 ? 1 : 2;
             const std::uint32_t innerloop = num_faces < 2 ? 1 : 2;
             ckernel_template tmp(outerloop, innerloop, TT_OP_REPLAY(0, replay_buf_len, 0, 0)); // Unpack faces 0/2 && 1/3 to srcA
-                                                                                              // or 0/1 for 2 face tile
+                                                                                               // or 0/1 for 2 face tile
             if (num_faces > 2)
             {
                 tmp.set_end_op(srca_set_z_1);
@@ -429,6 +429,7 @@ template <
     bool unpack_to_dest                          = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
+    LLK_LAYOUT_PAD(6);
     LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
 
     // Clear z/w start counters

@@ -67,3 +67,12 @@ extern bool llk_assert_fp32_dest_acc_en;
 // Asserts that a passed is_fp32_dest_acc_en matches the configured dest accumulation mode.
 #define LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en) \
     LLK_ASSERT(((is_fp32_dest_acc_en) == llk_assert_fp32_dest_acc_en), "is_fp32_dest_acc_en does not match the configured dest accumulation mode")
+
+// Layout-randomization trial (perf-trial/layoutrand): with LLK_LAYOUT_PADS, each hook jumps over LLK_PAD_<k> bytes,
+// so the code after it moves while the executed work stays the same (one jump) for every pad size.
+#if defined(LLK_LAYOUT_PADS)
+#define LLK_LAYOUT_PAD_EXPAND(k) asm volatile("j 1f\n\t.space %0\n1:" ::"i"(LLK_PAD_##k))
+#define LLK_LAYOUT_PAD(k)        LLK_LAYOUT_PAD_EXPAND(k)
+#else
+#define LLK_LAYOUT_PAD(k) ((void)0)
+#endif

@@ -306,8 +306,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     }
 
     ckernel_unpack_template tmp = ckernel_unpack_template(
-        false,                                    // src B
-        false,                                    // halo - just used for 4 unpacks
+        false,                                     // src B
+        false,                                     // halo - just used for 4 unpacks
         TT_OP_REPLAY(0, replay_buf_run_len, 0, 0), // runs when context is 0
         0,
         0,
@@ -451,6 +451,7 @@ inline void _llk_unpack_AB_matmul_(
     const std::uint32_t rt_dim                  = 1,
     const std::uint32_t kt_dim                  = 1)
 {
+    LLK_LAYOUT_PAD(5);
     // In0/InA -> srcB (supports partial face)
     // In1/InB -> srcA
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_", in0_tensor_shape);

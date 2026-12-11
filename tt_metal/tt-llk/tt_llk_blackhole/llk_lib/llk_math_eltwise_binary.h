@@ -758,6 +758,7 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_math_eltwise_binary_(const ckernel::TensorShape tensor_shape, std::uint32_t dst_index, const bool clear_fp32_dst_acc = false)
 {
+    LLK_LAYOUT_PAD(3);
     // Zero-flag leak guard. ELWADD/ELWMUL/ELWSUB honor ALU_ACC_CTRL_Zero_Flag_disabled_src; a prior
     // copy_init/datacopy op leaking PRESERVE here changes denormal Src results. eltwise_binary_init
     // must have re-established the format-driven DEFAULT (fires only under LLK asserts).

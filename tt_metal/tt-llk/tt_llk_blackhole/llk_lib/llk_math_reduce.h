@@ -229,6 +229,7 @@ inline void reduce_configure_mop(const ckernel::TensorShape& tensor_shape)
 template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity math_fidelity, bool is_int_fpu_en = false>
 inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::TensorShape tensor_shape)
 {
+    LLK_LAYOUT_PAD(1);
     static_assert(
         !is_int_fpu_en || type != PoolType::MAX || dim != ReduceDim::REDUCE_ROW,
         "Integer MAX REDUCE_ROW requires an int32 to int8 cast, which the Blackhole reduce MOP does not implement");

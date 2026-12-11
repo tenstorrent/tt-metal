@@ -5,6 +5,7 @@ import contextlib
 import glob
 import json
 import os
+import random
 import re
 import secrets
 import shlex
@@ -155,6 +156,29 @@ class TestOutcome:
 LLK_CODE_SHIFT = int(os.environ.get("LLK_CODE_SHIFT", "0"))
 # The link flag that applies it; the object cache key leaves it out, so every position reuses the objects.
 CODE_SHIFT_FLAG = "-Wl,--defsym=__llk_code_shift="
+
+# Layout-randomization trial: unset = off; "zero" = hooks on with 0-byte pads (the control);
+# an integer seed = random pads at every LLK_LAYOUT_PAD hook plus a random shift per thread.
+LLK_LAYOUT_SEED = os.environ.get("LLK_LAYOUT_SEED")
+LLK_LAYOUT_HOOKS = 9
+
+
+def _layout(seed):
+    if seed is None:
+        return [], {}
+    if seed == "zero":
+        return ["-DLLK_LAYOUT_PADS"] + [
+            f"-DLLK_PAD_{k}=0" for k in range(LLK_LAYOUT_HOOKS)
+        ], {}
+    rng = random.Random(int(seed))
+    pads = [4 * rng.randrange(128) for _ in range(LLK_LAYOUT_HOOKS)]
+    shifts = {t: 4 * rng.randrange(128) for t in ("unpack", "math", "pack", "sfpu")}
+    return ["-DLLK_LAYOUT_PADS"] + [
+        f"-DLLK_PAD_{k}={p}" for k, p in enumerate(pads)
+    ], shifts
+
+
+LAYOUT_FLAGS, LAYOUT_SHIFTS = _layout(LLK_LAYOUT_SEED)
 
 
 class TestConfig:
@@ -1533,6 +1557,8 @@ class TestConfig:
             else []
         )
         parts = temp_str + ["<<search-dirs>>"] + search_dirs + build_modes
+        if LLK_LAYOUT_SEED is not None:
+            parts += [f"<<layout>>{LLK_LAYOUT_SEED}"]
         self.unshifted_variant_id = sha256(str(" | ".join(parts)).encode()).hexdigest()
         self.variant_id = (
             sha256(
@@ -2267,6 +2293,7 @@ class TestConfig:
                     local_options_compile,
                     optional_kernel_flags,
                     f"-DLLK_TRISC_{trisc_define}",
+                    LAYOUT_FLAGS,
                     device_print_flags,
                     TestConfig.OPTIONS_LINK,
                     coverage_args,
@@ -2276,8 +2303,10 @@ class TestConfig:
                         f"-T{TestConfig.LINKER_SCRIPTS / 'sections.ld'}",
                     ],
                     (
-                        [f"{CODE_SHIFT_FLAG}{TestConfig.CODE_SHIFT}"]
-                        if TestConfig.CODE_SHIFT
+                        [
+                            f"{CODE_SHIFT_FLAG}{TestConfig.CODE_SHIFT + LAYOUT_SHIFTS.get(name, 0)}"
+                        ]
+                        if TestConfig.CODE_SHIFT + LAYOUT_SHIFTS.get(name, 0)
                         else []
                     ),
                     # -lgcc pulls in libgcc soft-float/integer helpers (e.g. __mulsf3)
