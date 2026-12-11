@@ -66,6 +66,9 @@ that calls `xrun` when `xrun mode` says `login`, so the usual commands also work
   and node-local caches (`/tmp/$USER/{ccache,cpmcache,tmp}`, `XRUN_NODE_LOCAL`): CMake's dependency fetch into a
   checkout on the shared filesystem took over 50 minutes. It takes the checkout lock exclusively: it waits for running tests of the same
   checkout, and they wait for it. `xrun build --no-wait` runs it in the background with a log in `$XRUN_LOGS`.
+  After a successful build, `xrun mirror-cpm` copies the CPM package versions the login node lacks to the same
+  `/tmp/$USER/cpmcache` path there: the compile database names that path, and login-node tools that read it (the
+  native-migrate clang-tidy gate) fail with `fmt/core.h` not found without it. Run it by hand after a manual node build.
 - `XRUN_BUILDER=buildnode` sends the build to a build node instead: `xrun build` (waits), or
   `scripts/exabox/build-metal` (prints a job id) and then `scripts/exabox/build-wait <jobid>` in the background
   (exit 0 = built, `BUILD_OK`).

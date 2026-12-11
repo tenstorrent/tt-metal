@@ -4,6 +4,7 @@
 #   xrun test  <run_safe_pytest.sh args...>             run a device test
 #   xrun run   "<command>"                              run any other command that needs the devices
 #   xrun mode                                           print where calls go: login | local
+#   xrun mirror-cpm                                     copy the node build's CPM packages this host lacks (login node)
 # Where it runs is decided on every call:
 #   Slurm login node: opted in (XRUN_CLUSTER=1, or the file ~/.config/xrun/cluster exists) AND sbatch present, no
 #   /dev/tenstorrent, not inside a Slurm job:
@@ -37,6 +38,7 @@ if [ "$MODE" = local ]; then
   export XRUN_BYPASS=1   # the real scripts carry a login-node guard that would call back into xrun
   case "$CMD" in
     build) cd "$REPO" && do_run ./build_metal.sh "$@"; exit $? ;;
+    mirror-cpm) exit 0 ;;
     test)  do_run "$REPO/scripts/run_safe_pytest.sh" "$@"; exit $? ;;
     run)   do_run bash -c "$*"; exit $? ;;
   esac
@@ -47,6 +49,20 @@ REPO="$XRUN_REPO"
 # Commands run on the node in the caller's directory when the node sees the same path (the shared filesystem).
 CALLER_CWD="$PWD"
 case "$CMD" in
+  mirror-cpm)
+    # Login-node tools that read a node build's compile database (clang-tidy in the native-migrate gates) need the CPM
+    # headers at the node-local path the build recorded: copy the package versions this host lacks (~4 GB the first
+    # time, then only what a configure added).
+    CACHE="${XRUN_NODE_CPM_CACHE:-${XRUN_NODE_LOCAL:-/tmp/$USER}/cpmcache}"
+    mkdir -p "$CACHE" || exit 0
+    export XRUN_REPO_LOCK=none
+    want="$("$HERE/on-node" "cd $CACHE 2>/dev/null && find . -mindepth 2 -maxdepth 2 -type d | sort" 2>/dev/null)"
+    have="$(cd "$CACHE" && find . -mindepth 2 -maxdepth 2 -type d | sort)"
+    missing="$(comm -13 <(echo "$have") <(echo "$want") | grep . | tr '\n' ' ')"
+    [ -z "$missing" ] && exit 0
+    echo "[xrun] copying $(echo $missing | wc -w) CPM package version(s) from the node to $CACHE (login-node clang-tidy reads them)"
+    "$HERE/on-node" "cd $CACHE && tar -cf - $missing" | tar -C "$CACHE" -xf -
+    exit "${PIPESTATUS[0]}" ;;
   build)
     WAIT=1; [ "${1:-}" = "--no-wait" ] && { WAIT=0; shift; }
     case "${XRUN_BUILDER:-node}" in node|buildnode|sbatch) ;;
@@ -66,12 +82,14 @@ case "$CMD" in
       if [ $WAIT = 0 ]; then
         LOG="$XRUN_LOGS/node-build-$(date +%Y%m%d-%H%M%S)-$$.log"
         if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] $HERE/on-node \"$INNER\" > $LOG (background)"; exit 0; fi
-        nohup bash -c "$(printf %q "$HERE/on-node") $(printf %q "$INNER"); echo \"XRUN_BUILD_EXIT \$?\"" > "$LOG" 2>&1 &
+        nohup bash -c "$(printf %q "$HERE/on-node") $(printf %q "$INNER"); rc=\$?; [ \$rc = 0 ] && $(printf %q "$HERE/xrun") mirror-cpm; echo \"XRUN_BUILD_EXIT \$rc\"" > "$LOG" 2>&1 &
         echo "[xrun] build running in the background (pid $!); log $LOG ends with XRUN_BUILD_EXIT <status>"
         exit 0
       fi
       if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] $HERE/on-node \"$INNER\""; exit 0; fi
-      exec "$HERE/on-node" "$INNER"
+      "$HERE/on-node" "$INNER"; rc=$?
+      [ $rc = 0 ] && "$HERE/xrun" mirror-cpm
+      exit $rc
     fi
     echo "[xrun] Slurm login node: submitting the build to a build node (not building here)"
     if [ -n "${XRUN_DRY_RUN:-}" ]; then echo "[xrun:$MODE] BUILD_ARGS=\"$*\" $HERE/build-metal"; [ $WAIT = 1 ] && echo "[xrun:$MODE] $HERE/build-wait <jobid>"; exit 0; fi
