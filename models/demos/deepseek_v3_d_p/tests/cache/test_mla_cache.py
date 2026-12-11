@@ -11,9 +11,11 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import profiler
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD, direct_q_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, report_and_clear
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
@@ -88,15 +90,10 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
     (a non-gated cache must fail the gated check, or a K3 layer could load a cache with no gate in
     it and silently run ungated)."""
     config = config_only
-    layer_idx = 0
     seq_len = 1024
-    sp_axis = 0
-    tp_axis = 1
 
     # Set max_seq_len on config (required by MLA)
     config.max_seq_len = seq_len
-
-    mesh_shape = list(mesh_device.shape)
 
     # Create random weights matching MLA architecture
     torch.manual_seed(42)
@@ -147,6 +144,45 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
             * std
         ).to(torch.bfloat16)
 
+    _check_cold_warm_cache(mesh_device, config, state_dict)
+
+
+# One 4x4 prefill stage as Mistral Large 4 lays it out (see test_mla.py::test_mla_direct_q_chunked_prefill).
+@pytest.mark.uncollect_if(pred=_ci_unsupported_param_combos)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=_ML4_FABRIC_PAYLOAD),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("layer_idx", [pytest.param(0, id="rope-layer"), pytest.param(3, id="nope-layer")])
+def test_mla_direct_q_weights_cold_warm_cache(mesh_device, device_params, layer_idx):
+    """The same contract for a direct-Q layer (``q_lora_rank`` None): the cache holds ``q_proj`` in place of the
+    q_lora weights, and each kind of cache fails the other kind's completeness check. The NoPE layer (no_rope_layers)
+    caches its q_proj and kv_a_proj_with_mqa padded with zero rope columns, under the same names."""
+    config, state_dict = direct_q_config_weights("reduced", layer_idx)
+    config.max_seq_len = 1024
+    config.has_indexer = False  # a dense layer; the sparse direct-Q query is tested elsewhere
+    torch.manual_seed(42)
+    _check_cold_warm_cache(
+        mesh_device, config, state_dict, per_axis_topology(device_params["fabric_config"]), layer_idx=layer_idx
+    )
+
+
+def _check_cold_warm_cache(mesh_device, config, state_dict, topology=ttnn.Topology.Linear, layer_idx=0):
+    seq_len = config.max_seq_len
+    sp_axis = 0
+    tp_axis = 1
+    mesh_shape = list(mesh_device.shape)
+    has_output_gate = "g_proj.weight" in state_dict
+    direct_q = config.q_lora_rank is None
+
     # Create input (full tensor - mesh_mapper will shard automatically)
     # Following pattern from test_mla.py: create full tensor, let TTNN shard it
     x = torch.randn(1, 1, seq_len, config.hidden_size, dtype=torch.float32)
@@ -196,15 +232,21 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
         seq_len=seq_len,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
+        topology=topology,
         weight_cache_path=None,
     )
     output1_tt = mla_from_weights.forward(x_tt, rope_tensors, tt_kvpe_cache)
     output1 = to_torch_concat(output1_tt)
 
     # === Path 2: Cold Cache ===
+    kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(config)  # the dtype the build writes kv_a_proj_with_mqa at (bf16 for ML4)
     init_checker(CACHE_DIR)
     assert not ttMLA.check_cache_complete(
-        CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=has_output_gate
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
     ), "Cache should be empty before build"
 
     profiler.clear()
@@ -223,19 +265,40 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
 
     init_checker(CACHE_DIR)
     assert ttMLA.check_cache_complete(
-        CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=has_output_gate
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
     ), "Cache should be complete after build"
+    # The q weights are alternatives, not additive: neither kind of cache may pass the other's check,
+    # or a direct-Q layer could load a cache with no q_proj in it (and the reverse).
+    assert not ttMLA.check_cache_complete(
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=not direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
+    ), "cache must not satisfy the other q path's check"
     if has_output_gate:
         # A gated cache must satisfy the non-gated check too (g_proj is additive, so the
         # non-gated name set is a strict subset)...
         assert ttMLA.check_cache_complete(
-            CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=False
+            CACHE_DIR,
+            f"layer_{layer_idx}.mla",
+            has_output_gate=False,
+            direct_q=direct_q,
+            kv_a_proj_dtype=kv_a_proj_dtype,
         ), "gated cache should also satisfy the non-gated check"
     else:
         # ...and conversely a non-gated cache must NOT pass the gated check, or a K3 layer could
         # silently load a cache with no g_proj in it.
         assert not ttMLA.check_cache_complete(
-            CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=True
+            CACHE_DIR,
+            f"layer_{layer_idx}.mla",
+            has_output_gate=True,
+            direct_q=direct_q,
+            kv_a_proj_dtype=kv_a_proj_dtype,
         ), "non-gated cache must not satisfy the gated check"
 
     profiler.start("cold_load")
@@ -247,6 +310,7 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
         seq_len=seq_len,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
+        topology=topology,
         weight_cache_path=CACHE_DIR,
     )
     profiler.end("cold_load")
@@ -263,6 +327,7 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
         seq_len=seq_len,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
+        topology=topology,
         weight_cache_path=CACHE_DIR,
     )
     profiler.end("warm_load")

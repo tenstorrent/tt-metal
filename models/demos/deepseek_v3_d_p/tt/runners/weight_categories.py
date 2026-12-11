@@ -70,16 +70,32 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
 
     # Sparse (DSA) attention is a property of the model; a `shared` layer is still sparse (it replicates wkv_b1) but
     # owns no indexer weights, so only the indexer files depend on the layer's own type.
-    sparse = hf_config is not None and resolve_has_indexer(hf_config)
+    sparse = resolve_has_indexer(hf_config)
     owns_indexer = sparse and not indexer_layer_is_reused(hf_config, layer_idx)
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
+    # kv_a_proj_with_mqa is pinned to the dtype it loads at: a file at the other dtype is not this weight.
+    suffixes = {"kv_a_proj_with_mqa": ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))["kv_a_proj_with_mqa"]}
     for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))):
         stems = [f"{prefix}.mla.{name}"]
         if replicated and name == "wkv_b1":
             stems.insert(0, f"{prefix}.mla_repl.{name}")
-        if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
+        suffix = suffixes.get(name, "*.tensorbin")
+        if not any(pattern_exists(f"{stem}{suffix}", "MLA") for stem in stems):
             return False
     return not owns_indexer or TtIndexer.check_cache_complete(cache_path, f"{prefix}.mla")
+
+
+def _unsupported_mla_features(hf_config) -> list[str]:
+    """The MLA features of ``hf_config`` whose cache files this module's checks do not know (Mistral Large 4's)."""
+    from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax
+
+    features = {
+        "direct Q (q_lora_rank None)": getattr(hf_config, "q_lora_rank", 0) is None,
+        "SSMax": has_ssmax(hf_config),
+        "KV sharing (kv_source_layers)": kv_sharing.kv_shared_source(hf_config) is not None,
+    }
+    return [name for name, used in features.items() if used]
 
 
 def missing_trunk_categories(
@@ -94,14 +110,23 @@ def missing_trunk_categories(
     is_last_rank: bool,
     mtp_levels: int,
     kv_only_last_layer: bool,
-    hf_config=None,
+    hf_config,
     tp_factor: int = 1,
 ) -> dict[str, list[int]]:
     """``{category: [global layer idx, ...]}`` for every trunk cache piece this rank is missing.
 
     ``embedding`` / ``lm_head`` carry ``[-1]``. Uses the same per-component checks as
-    ``TtPrefillTransformer.check_cache_complete``, one category at a time.
+    ``TtPrefillTransformer.check_cache_complete``, one category at a time, for the q_lora MLA layout with a KV branch
+    in every layer and no SSMax weight. A model with other MLA features must be cache-only
+    (``builds_missing_weight_cache = False``); asking for it raises ``ValueError``.
     """
+    unsupported = _unsupported_mla_features(hf_config)
+    if unsupported:
+        raise ValueError(
+            f"Building a missing weight cache does not support {', '.join(unsupported)}: this check would name the "
+            "wrong cache files. Keep the model cache-only (builds_missing_weight_cache = False)."
+        )
+    from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill, gate_bias_centered
     from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
     from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
@@ -129,6 +154,8 @@ def missing_trunk_categories(
             miss(EMBEDDING, -1)
 
     first_k_dense = model_cfg.NUM_DENSE_LAYERS
+    # The KV branch's files, kv_a_proj_with_mqa at the dtype the model loads it at (ttMLA.kv_a_proj_dtype).
+    kv_suffixes = ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))
     last_layer_idx = first_layer_idx + num_layers - 1
     for layer_idx in range(first_layer_idx, first_layer_idx + num_layers):
         prefix = f"layer_{layer_idx}"
@@ -139,10 +166,7 @@ def missing_trunk_categories(
                 miss(NORMS, layer_idx)
             if not (
                 exists
-                and all(
-                    pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
-                    for name in ("kv_a_layernorm", "kv_a_proj_with_mqa")
-                )
+                and all(pattern_exists(f"{prefix}.mla.{name}{suffix}", "MLA") for name, suffix in kv_suffixes.items())
             ):
                 miss(MLA, layer_idx)
             continue

@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 19 are used.
+      # workflow_dispatch allows at most 25 inputs; 20 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -54,6 +54,10 @@ on:
         type: boolean
         default: false
         description: "Mistral4: every Mistral4 leg (also pulls kv_cache_table)"
+      mistral_large_4:
+        type: boolean
+        default: false
+        description: "Mistral Large 4: 2x[4,4] disaggregated prefill KV accuracy"
       llama31:
         type: boolean
         default: false

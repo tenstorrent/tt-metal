@@ -359,7 +359,7 @@ def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkey
     monkeypatch.setattr(runner, "d2d_worker_cores", lambda dev: None)
     monkeypatch.setattr(runner, "activation_global_spec", lambda *a: None)
     monkeypatch.setattr(runner, "D2D_METADATA_SIZE_BYTES", 16)
-    tail = (("idx", runner.INDEX_MAPPER_CONFIG),)
+    tail = (("idx", runner.TAIL_MAPPER_CONFIG),)
     runner.build_d2d_pipeline_endpoints(
         None, StageLayout.single_host(3), 1, 32, 64, extra_specs=("ids",), inbound_tail=tail, outbound_tail=()
     )
@@ -606,9 +606,10 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
     assert [w for _, w in sent] == words
 
 
-def test_packed_forward_takes_the_upstream_indexer_indices(monkeypatch):
-    """A rank starting on a GLM-5.3 "shared" layer gets the upstream rank's indices for every chunk of the forward
-    in one packed tensor, through prefill_forward; a rank that receives none gets no keyword at all."""
+def test_packed_forward_takes_the_upstream_boundary_tails(monkeypatch):
+    """A rank that takes boundary tails (a GLM-5.3 "shared" first layer's indices, a KV-sharing record) gets the
+    upstream rank's, one packed tensor each for every chunk of the forward, through prefill_forward; a rank that
+    receives none gets no keyword at all."""
     _configure(monkeypatch, supports_packed_forward=True)
     seen = []
 
@@ -619,10 +620,10 @@ def test_packed_forward_takes_the_upstream_indexer_indices(monkeypatch):
     runtime = _Downstream()
     meta = runner._meta_from_words(forward_metadata_words(pad_chunks(FORWARDS[0], F), F))
     sockets = runner.SocketBuffers(metadata=None)
-    indices = _Tensor()
-    runner._compute_and_send(runtime, None, 1, 0, _Tensor(), meta, runner.D2DBoundary(), sockets, indices=indices)
+    tails = [_Tensor(), _Tensor()]
+    runner._compute_and_send(runtime, None, 1, 0, _Tensor(), meta, runner.D2DBoundary(), sockets, tails=tails)
     runner._compute_and_send(runtime, None, 1, 1, _Tensor(), meta, runner.D2DBoundary(), sockets)
-    assert seen == [{"indexer_indices": indices}, {}]
+    assert seen == [{"tails": tails}, {}]
 
 
 def _configure_mtp(monkeypatch, forward_chunks, levels=2):

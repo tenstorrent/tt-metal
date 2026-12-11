@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 HARNESS = Path(__file__).with_name("run_multirank_pcc.sh")
 REPO = HARNESS.resolve().parents[6]
 MANIFESTS = "models/demos/deepseek_v3_d_p/tt/runners/manifests"
+KV_BARS = "models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
 STUB = r"""
 import json
 import os
@@ -245,6 +246,22 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
             elif mode == "nan":
                 verdict["min_pcc"] = float("nan")
                 verdict["per_cache"]["kvpe"] = float("nan")
+        bars = os.environ.get("PREFILL_KV_ERROR_BARS")
+        kv_mode = os.environ.get("TEST_KV_BARS", "met")
+        if bars:
+            # Each rank scores its share of the bar file's layers, as the real producer does.
+            layers = sorted(int(layer) for layer in json.load(open(bars))["layers"])
+            share = layers[rank * len(layers) // num_ranks:(rank + 1) * len(layers) // num_ranks]
+            if rank == last and kv_mode == "short":
+                share = share[:-1]
+            verdict["kv_error_bars"] = {"file": bars, "layers": share, "failures": []}
+            if rank == last and kv_mode == "breached":
+                verdict["ok"] = False
+                verdict["kv_error_bars"]["failures"] = ["layer 66 nope NRMSE 0.25000 > 0.2473 (gain 0.98000)"]
+            elif rank == last and kv_mode == "other_file":
+                verdict["kv_error_bars"]["file"] = "/elsewhere.json"
+            elif rank == last and kv_mode == "absent":
+                del verdict["kv_error_bars"]
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
     (root / "producer_done").touch()
@@ -328,8 +345,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
+        kv_bars = metal / KV_BARS
+        kv_bars.parent.mkdir(parents=True)
+        shutil.copyfile(REPO / KV_BARS, kv_bars)
         checkpoint = root / "checkpoint"
         checkpoint.mkdir()
         (checkpoint / "config.json").write_text("{}")
@@ -340,14 +361,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
         cache = root / "cache"
         if not missing_cache:
             (cache / "mistral_small_4_bh_8dev/8x1").mkdir(parents=True)
-            # Only the caches for SP on mesh axis 0: the Kimi ones under the checkpoint, at TP axis 1; GLM's by mesh
-            # key. A launch that probed the other axis's directory would find none.
+            # Only the caches for SP on mesh axis 0: the Kimi ones under the checkpoint, at TP axis 1; GLM's and
+            # Mistral-Large-4's by mesh key. A launch that probed the other axis's directory would find none.
             for kimi in ("kimi_k3", "kimi_k3_1"):
                 kimi_cache = cache / f"{kimi}_bh_16dev" / checkpoint_cache_key(checkpoint, (4, 4), 1)
                 kimi_cache.mkdir(parents=True)
                 (kimi_cache / "layer_0.tensorbin").touch()
             (cache / "glm_5_3_bh_16dev" / "4x4").mkdir(parents=True)
             (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
+            (cache / "mistral_large_4_bh_16dev/4x4").mkdir(parents=True)
+            (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
         golden = root / "golden"
         (golden / "kv_cache").mkdir(parents=True)
         for layer in range(36):
@@ -355,7 +378,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         harness = metal / "run_multirank_pcc.sh"
         shutil.copyfile(HARNESS, harness)
         perf_gate = metal / "models/demos/common/prefill/runners/ci/perf_gate.py"
-        perf_gate.parent.mkdir(parents=True)
+        perf_gate.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(HARNESS.with_name("perf_gate.py"), perf_gate)
         shutil.copyfile(HARNESS.with_name("summarize_ci_run.py"), perf_gate.with_name("summarize_ci_run.py"))
         ci_failure = metal / "models/common/ci_failure.py"
@@ -452,6 +475,61 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertTrue(runner["PREFILL_MIGRATION_DEVICE_MAP_PATH"].endswith("device_map.json"))
         self.assertEqual(runner["PREFILL_MIGRATION_DEVICE_MAP_PATH"], producer["PREFILL_MIGRATION_DEVICE_MAP_PATH"])
         self.assertIn("PCC GATE PASS", result.stdout)
+
+    def test_ml4_gates_every_layers_kv_error_bars_and_no_other_leg_sets_them(self):
+        result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_KV_ERROR_BARS"], f"{self.root}/metal/{KV_BARS}")
+        self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.97")
+        self.assertIn(
+            "PCC GATE PASS: 2/2 ranks ok, all caches >= threshold, KV error bars met on 72 layers", result.stdout
+        )
+        # Every other leg resolves no bars, so its producer and its gate (whose PASS line is unchanged) gate PCC alone.
+        for model, config, hosts in (
+            ("mistral4", None, None),
+            ("kimi27", "sc4", None),
+            ("glm53", "sc4", None),
+            ("glm53", "sc1_4x4", self.SC4_HOSTS[:1]),
+            ("kimi_k3", "sc1", self.SC4_HOSTS[:1]),
+            ("kimi_k3_1", "sc1", self.SC4_HOSTS[:1]),
+        ):
+            with self.subTest(model=model, config=config):
+                result, records = self.run_harness(model, config=config, hosts=hosts)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("PREFILL_KV_ERROR_BARS", self.one_record(records, "producer")["env"])
+                self.assertRegex(result.stdout, r"PCC GATE PASS: \d+/\d+ ranks ok, all caches >= threshold\n")
+
+    def test_ml4_bf16_kv_fallback_reaches_every_runner_rank(self):
+        """The on-demand check of the bf16 KV fallback is this leg run with
+        PREFILL_SCALED_FP8_KV_CACHE=0: tt-run forwards no PREFILL_*, so the launch must export it to each rank."""
+        result, records = self.run_harness(
+            "mistral_large_4",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # (the harness's ranks inherit the caller's env; tt-run's do not: the launch is what must carry it)
+        launch = " ".join(self.one_record(records, "runner_launch")["args"])
+        self.assertIn("export PREFILL_SCALED_FP8_KV_CACHE=0;", launch)
+
+    def test_ml4_kv_error_bars_fail_the_gate_when_breached_unechoed_or_short(self):
+        reasons = {
+            "breached": "KV error bars breached: ['layer 66 nope NRMSE 0.25000 > 0.2473 (gain 0.98000)']",
+            "other_file": "kv_error_bars does not echo",
+            "absent": "kv_error_bars does not echo",
+            "short": "the ranks scored KV error bars on layers",
+        }
+        for mode, reason in reasons.items():
+            with self.subTest(mode=mode):
+                result, _ = self.run_harness(
+                    "mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1], extra_env={"TEST_KV_BARS": mode}
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("PCC GATE FAIL", output)
+                self.assertIn(reason, output)
 
     def test_existing_models_use_discovery_and_four_hosts(self):
         for model, config in (("kimi27", "sc4"), ("glm53", "sc4")):
@@ -731,7 +809,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_a_leg_without_a_baseline_fails_after_reporting_it(self):
-        """K3's, K3.1's and GLM-5.3's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
+        """K3's, K3.1's, GLM-5.3's and ML4's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
         baseline for <config><variant> the run fails, naming the key, after printing what it measured; other models
         still report ungated."""
         cases = (
@@ -742,6 +820,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 "kimi_k3 sc1_packed",
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
+            ("mistral_large_4", dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4"),
             (
                 "glm53",
                 dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1], args=["--variant", "mtp_kv_share"]),

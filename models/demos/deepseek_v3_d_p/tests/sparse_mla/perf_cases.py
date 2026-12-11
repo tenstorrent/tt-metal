@@ -31,6 +31,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import pretrained_mla_weights
 from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import rms_norm
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     STAGE_4X4_TOPOLOGY,
     fabric2d_device_params,
@@ -62,12 +63,26 @@ WARM_CACHE_TOKENS = 51200
 LONG_CACHE_TOKENS = 512000
 SCENARIO_CACHE_TOKENS = {"warm": WARM_CACHE_TOKENS, "long": LONG_CACHE_TOKENS}
 # Gate cases: (variant, shared_layer). GLM-5.3 also gates a shared layer, which reuses a full layer's top-k and runs
-# no indexer.
+# no indexer. Mistral Large 4 gates one full-indexer RoPE layer, on its own stage only (ML4_GATE_BOXES).
 GATE_CASES = {
     "kimi_k3_1": ("kimi_k3_1", False),
     "glm_5_3": ("glm_5_3", False),
     "glm_5_3-no_indexer": ("glm_5_3", True),
+    "mistral_large_4": ("mistral_large_4", False),
 }
+# Mistral Large 4 runs prefill on a 4x4 [LINE, RING] tray half with SP on the axis-0 line and TP on the ring
+# (manifests/mistral_large_4_4x4.json), not the box's SP axis; its stage opens L1_SMALL at the model's size (sparse
+# SDPA plans its KV staging from the free L1). ML4_PERF_LAYER: a full-indexer RoPE layer that owns its KV, followed by
+# shared layers (16 -> 17, the indexer test's ML4 window), in a stage from the previous full layer (15), as GLM-5.3's.
+ML4_GATE_BOXES = ("Galaxy 4x4",)
+ML4_SP_AXIS = 0
+ML4_PERF_LAYER = 16
+
+
+def case_sp_axis(case_name: str) -> int:
+    """The SP axis a gate case runs at on this box."""
+    return ML4_SP_AXIS if GATE_CASES[case_name][0] == "mistral_large_4" else BOX.sp_axis
+
 
 # Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
 # [0, 517120); shorter caches read a prefix. GLM-5.3: from a Galaxy prefill's LayerOutputCapture
@@ -339,7 +354,12 @@ def build_sparse_perf_case(
         assert len(full_layer_indices) == full_indexer_layers
         # GLM-5.3: a full layer (real_data's, else the last) in a stage from the previous full layer to its successor,
         # so the ring score reads a real index-K slot (1 of 2) and the layer sends its successor's prefix.
-        pos = full_layer_indices.index(real_data.layer) if real_data else len(full_layer_indices) - 1
+        if real_data:
+            pos = full_layer_indices.index(real_data.layer)
+        elif variant.name == "mistral_large_4":
+            pos = full_layer_indices.index(ML4_PERF_LAYER)
+        else:
+            pos = len(full_layer_indices) - 1
         assert pos > 0, f"full layer {full_layer_indices[pos]} has no earlier full layer to start its stage"
         first_layer_idx, mla_layer_idx = full_layer_indices[pos - 1 : pos + 1]
         cache_layer_idx = mla_layer_idx - first_layer_idx
@@ -351,9 +371,20 @@ def build_sparse_perf_case(
         cache_layer_idx = variant.model_config.mla_kv_slot(mla_layer_idx)
         index_cache_layers = mla_layer_num
 
+    if variant.name == "mistral_large_4":
+        assert not shared_layer and real_data is None and not fill_synthetic_prefix, "ML4: the full layer only"
+        # ML4's attention at the model's width with synthetic weights (test_mistral_large_4_indexer's ML4 case);
+        # imported here so that importing this module does not import a test module.
+        from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_indexer import ml4_layer_config_weights
+
+        ml4_config, weights = ml4_layer_config_weights(mla_layer_idx)
+        ml4_config.max_seq_len = total
+        config = ml4_config
+    else:
+        weights = real_data.weights(config) if real_data else random_mla_weights(config)
     mla = ttMLA(
         config,
-        dict(real_data.weights(config) if real_data else random_mla_weights(config)),
+        dict(weights),
         mesh_device,
         topology=topology,
         layer_idx=mla_layer_idx,
@@ -533,9 +564,16 @@ def gate_params():
             )
         ]
     # The model's L1_SMALL: ops keep their carried semaphores there, else they pin general L1 below the layer's tensors.
-    l1_small = {"kimi_k3_1": KimiK31Adapter.l1_small_size, "glm_5_3": GLM53Adapter.l1_small_size}
+    l1_small = {
+        "kimi_k3_1": KimiK31Adapter.l1_small_size,
+        "glm_5_3": GLM53Adapter.l1_small_size,
+        "mistral_large_4": MistralLarge4Config.L1_SMALL_SIZE,
+    }
     params = []
     for case, (variant, _) in GATE_CASES.items():
+        ml4 = variant == "mistral_large_4"
+        if ml4 and BOX.name not in ML4_GATE_BOXES:
+            continue
         dp = BOX.device_params(
             fabric_payload_size=model_fabric_payload(variant),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,

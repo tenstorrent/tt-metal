@@ -262,6 +262,7 @@ def packed_forward_refusals(
     use_trace: bool = False,
     d2h_acks: bool = False,
     indexer_indices: bool = False,
+    kv_record: bool = False,
     traced_forward: bool = False,
     forward_d2h_acks: bool = False,
     forward_indexer_indices: bool = False,
@@ -277,7 +278,7 @@ def packed_forward_refusals(
       KV-writing layer.
     - ``forward_indexer_indices`` (supports_packed_forward_indexer_indices): it takes and leaves a pipeline
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
-      indexer_indices_shape().
+      tail_spec("indexer_indices").
     - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
       provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``)."""
     if forward_chunks == 1:
@@ -296,6 +297,8 @@ def packed_forward_refusals(
             "a multi-rank runtime passes indexer indices between ranks, which this adapter's packed forward does not "
             "carry"
         )
+    if kv_record:
+        reasons.append("a multi-rank runtime passes a KV-sharing record between ranks, which no packed forward carries")
     return reasons
 
 

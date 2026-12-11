@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
+import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -358,3 +360,123 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
         re.escape(f"slab holds (24, 128, 128) per layer but the geometry stores ({stored_heads}, 128, 128)"),
     ):
         build(stored_heads=24)
+
+
+@pytest.mark.parametrize(
+    "scaled_fp8_kv_cache, row_bytes",
+    [
+        # The default (manifest PREFILL_SCALED_FP8_KV_CACHE=1): FP8 latent, scales and bf16 RoPE, 656 B padded to 704.
+        pytest.param("1", 704, id="scaled-fp8"),
+        # The bf16 row-major fallback (=0): 576 bf16 values. Supported, not validated on device.
+        pytest.param("0", 1152, id="bf16-fallback"),
+    ],
+)
+def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypatch, scaled_fp8_kv_cache, row_bytes):
+    """Mistral Large 4's KV table, from the runner's cache-format switch to the
+    table its runtime builds over the two 4x4 stages of its manifest's cut: PREFILL_SCALED_FP8_KV_CACHE picks the
+    format the runner hands the adapter, the adapter allocates its KVPE cache in it, and config 00 publishes that
+    cache as it stores it (scaled FP8: 32 x 704 B rows, the 22,528 B chunk decode's scaled-FP8 cache holds; the bf16
+    fallback: 32 x 1152 B, 36,864 B chunks) on 72 rows, one per layer. A KV-sharing consumer is published at its own
+    slot, the mirror of layer 35's KV it writes (decode's mirror_shared_kv), on its own stage's chips. Only the DRAM
+    allocation is faked: a row-major page is its row's bytes padded to Blackhole's 64 B DRAM alignment."""
+    from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+    from models.demos.common.prefill.runners import prefill_runner as runner
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
+    from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+    from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
+
+    hf_config = mistral_large_4_hf_config()
+    manifest = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
+    cut, _ = (int(c) for c in json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"].split(","))
+    stage = SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560)
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)  # ML4 TP-dedups its caches
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+
+    element_bytes = {ttnn.fp8_e4m3: 1, ttnn.bfloat16: 2, ttnn.bfloat8_b: 1}
+    kvpe_base, index_base = 0x1000_0000, 0x2000_0000
+
+    def init_kvpe_cache(*, kvpe_cache_head_dim, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, **_):
+        base = index_base if dtype == ttnn.bfloat8_b else kvpe_base  # the indexer-key cache is the only bfp8 one
+        return SimpleNamespace(
+            shape=(1, 1, 32, kvpe_cache_head_dim),
+            dtype=dtype,
+            layout=layout,
+            buffer_aligned_page_size=lambda: -(-kvpe_cache_head_dim * element_bytes[dtype] // 64) * 64,
+            buffer_address=lambda: base,
+        )
+
+    monkeypatch.setattr(kv_cache_utils, "init_kvpe_cache", init_kvpe_cache)
+    monkeypatch.setenv("PREFILL_SCALED_FP8_KV_CACHE", scaled_fp8_kv_cache)
+    adapter = get_adapter("mistral_large_4")
+    monkeypatch.setattr(runner, "ADAPTER", adapter)
+    params = PrefillRunParams(
+        mesh_shape=stage.mesh,
+        num_layers=cut,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=False,
+        max_seq_len=stage.chunk,
+        chunk_size=stage.chunk,
+        num_users=1,
+        capacity_factor=8,
+        num_links=2,
+        gate_mode_name="GPT_DEVICE",
+        kv_only_last_layer=False,
+        weight_cache_path=None,
+        sp_axis=stage.sp_axis,
+        tp_axis=1 - stage.sp_axis,
+        tp_shard_kv=True,
+        sparse_kv_cache_format=runner._sparse_kv_cache_format(),
+    )
+    caches = adapter.allocate_kv_cache(mesh_device=None, hf_config=hf_config, params=params)
+    assert caches.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
+
+    full = [full_indexer_rank(hf_config, layer) for layer in (0, cut, 72)]
+    stage_layouts = [
+        [_k31_stage(stage, 0, 0, cut, kvpe_base), _k31_stage(stage, 1, cut, 72 - cut, 0x1800_0000)],
+        [
+            _k31_stage(stage, 0, full[0], full[1] - full[0], index_base),
+            _k31_stage(stage, 1, full[1], full[2] - full[1], 0x2800_0000),
+        ],
+    ]
+    runtime = SimpleNamespace(
+        mesh_device=None,
+        hf_config=hf_config,
+        config=SimpleNamespace(
+            first_layer_idx=0,
+            num_layers=cut,
+            max_seq_len=stage.chunk,
+            mesh_shape=stage.mesh,
+            sp_axis=0,
+            tp_axis=1,
+            num_users=1,
+            cache_num_users=1,
+            chunk_size=stage.chunk,
+            mtp_levels=0,
+            mtp_ack_levels=0,
+            is_last_rank=False,
+            dflash_enabled=False,
+        ),
+        kv_table_layer_rows=lambda _: None,
+    )
+    runtime._dflash_table_args = lambda *a: TtPrefillRuntime._dflash_table_args(runtime, *a)
+    path = TtPrefillRuntime.build_kv_chunk_table(runtime, caches, str(tmp_path / "ml4.pb"), stage_layouts=stage_layouts)
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
+
+    assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
+    cfg = table.config(0)
+    assert (cfg.num_layers, cfg.chunk_n_tokens, cfg.chunk_size_bytes) == (72, 32, 32 * row_bytes)
+    _, rows = _config_contents(table, 0)
+    runs = stage.chunk // 32
+    assert any(not kv_sharing.owns_kv(hf_config, layer) for layer in range(72))
+    published = set()
+    for layer in range(72):
+        locs = rows[(layer, 0)]
+        assert len(locs) == runs and all(size == 32 * row_bytes for _, size, _ in locs), layer
+        assert not set(locs) & published, f"layer {layer} shares a chunk with another layer"
+        published |= set(locs)
+        # Every layer, consumers included, on its own stage's chips (mesh id = stage rank).
+        assert all(chips[0][0].startswith(f"FabricNodeId(M{int(layer >= cut)},") for _, _, chips in locs), layer

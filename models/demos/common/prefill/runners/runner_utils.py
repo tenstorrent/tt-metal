@@ -250,13 +250,15 @@ def d2d_activation_width(hidden_size: int, *, dflash: bool = False) -> int:
     return hidden_size * (2 if dflash else 1)
 
 
-def indexer_indices_global_spec(per_chip_shape, mesh_shape) -> ttnn.TensorSpec:
-    _, _, rows, k = per_chip_shape
+def boundary_tail_global_spec(per_chip_spec, mesh_shape) -> ttnn.TensorSpec:
+    """Global D2D spec of a boundary tail (a runtime's tail_spec: per-chip shape, dtype, layout) whose every chip
+    sends its own per-chip tensor: rows (dim 2) stacked over SP and the last dim over TP (TAIL_MAPPER_CONFIG)."""
+    (_, _, rows, width), dtype, layout = per_chip_spec
     sp, tp = mesh_shape
     return ttnn.TensorSpec(
-        shape=ttnn.Shape([1, 1, sp * rows, tp * k]),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
+        shape=ttnn.Shape([1, 1, sp * rows, tp * width]),
+        dtype=dtype,
+        layout=layout,
         buffer_type=ttnn.BufferType.DRAM,
     )
 

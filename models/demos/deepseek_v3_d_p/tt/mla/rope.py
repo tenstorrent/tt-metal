@@ -13,6 +13,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     create_balanced_chunk_order,
     llama4_scale_host,
     reorder_tensor_chunks,
+    rotated_chip_positions,
 )
 
 
@@ -25,11 +26,31 @@ def get_rot_transformation_mat():
     return rot_emb_matrix
 
 
+def lerope_alpha(hf_config) -> torch.Tensor | None:
+    """LeRoPE's learned log-scale of the RoPE inverse frequencies, float32 ``[qk_rope_head_dim / 2]``; None for a
+    model without LeRoPE.
+
+    It is one tensor for the whole model (HF ``model.rotary_emb.alpha``, checkpoint ``lerope.alpha``), read by
+    everything that builds a rope table, so it travels on the config as ``lerope_alpha``: whoever loads the
+    checkpoint sets it. A config that states ``lerope`` without it is refused, since alpha = 0 would build plain
+    YaRN tables without an error.
+    """
+    if not getattr(hf_config, "lerope", False):
+        return None
+    alpha = getattr(hf_config, "lerope_alpha", None)
+    if alpha is None:
+        raise ValueError("config.lerope is set but config.lerope_alpha (the checkpoint's lerope.alpha) is missing")
+    alpha = torch.as_tensor(alpha).to(torch.float32)
+    pairs = hf_config.qk_rope_head_dim // 2
+    if alpha.shape != (pairs,):
+        raise ValueError(f"config.lerope_alpha has shape {tuple(alpha.shape)}, expected ({pairs},)")
+    return alpha
+
+
 def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | None = None):
     """Get cos and sin matrices for rotary positional embeddings.
 
-    HuggingFace returns cos/sin in [max_seq_len, dim] with dim = [t1,..,td//2, t1,..,td//2].
-    Returns cos, sin as [1, 1, num_positions or max_seq_len, dim].
+    Returns cos, sin as [1, 1, num_positions or max_seq_len, dim], float32.
 
     ``num_positions`` overrides how many positions the table covers (default hf_config.max_seq_len).
     It is a table LENGTH, not a rope parameter: YaRN's frequencies do not depend on it.
@@ -41,34 +62,35 @@ def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | 
         False -> rotate_half / half-split [t1,..,td//2, t1,..,td//2]; pairs (i, i+dim/2)
                  consumed by ``rotary_embedding_hf`` (no trans_mat) — the DeepSeek indexer.
 
-    Tables are always pure rotations (unit modulus): ``_mscale = m(mscale)/m(mscale_all_dim)``
-    is forced to 1. The YaRN mscale amplitude is applied elsewhere (the attention softmax
-    scale); for every shipped config the baked factor is 1, so this is exact.
+    Frequencies are YaRN's, times ``exp(alpha)`` for a LeRoPE model (Mistral Large 4, see ``lerope_alpha``).
+
+    The angle ``position * frequency`` is formed in float32, as the HF implementations form it, and so are the
+    frequencies: these rounded values are the model's. Near position 1e6 a float32 angle is a multiple of 1/16
+    rad, up to 0.03 rad from the exact product, and one ulp of a frequency moves it by 0.06 rad; a table built in
+    float64 would differ from the reference by that much on the fastest pairs.
+
+    Tables are always pure rotations (unit modulus): the YaRN mscale amplitude is applied elsewhere (the
+    attention softmax scale), never in cos/sin.
     """
-    args = {
-        "dim": hf_config.qk_rope_head_dim,
-        "max_position_embeddings": num_positions if num_positions is not None else hf_config.max_seq_len,
-        "base": hf_config.rope_theta * 1.0,
-        "device": "cpu",
-        "scaling_factor": hf_config.rope_scaling["factor"],
-        "original_max_position_embeddings": hf_config.rope_scaling["original_max_position_embeddings"],
-        "beta_fast": hf_config.rope_scaling["beta_fast"],
-        "beta_slow": hf_config.rope_scaling["beta_slow"],
-        "mscale": hf_config.rope_scaling["mscale"],
-        "mscale_all_dim": hf_config.rope_scaling["mscale_all_dim"],
-    }
-    # Force _mscale = m(mscale)/m(mscale_all_dim) = 1 → pure rotations (no amplitude in
-    # cos/sin). The mscale amplitude is applied in the attention softmax scale instead.
-    args["mscale_all_dim"] = args["mscale"]
+    rope_scaling = hf_config.rope_scaling
+    # Built for its YaRN-blended inverse frequencies alone (one position; mscale does not enter them).
+    inv_freq = DeepseekV3YarnRotaryEmbedding(
+        dim=hf_config.qk_rope_head_dim,
+        max_position_embeddings=1,
+        base=hf_config.rope_theta * 1.0,
+        device="cpu",
+        scaling_factor=rope_scaling["factor"],
+        original_max_position_embeddings=rope_scaling["original_max_position_embeddings"],
+        beta_fast=rope_scaling["beta_fast"],
+        beta_slow=rope_scaling["beta_slow"],
+    ).inv_freq
+    alpha = lerope_alpha(hf_config)
+    if alpha is not None:
+        inv_freq = inv_freq * alpha.exp()
 
-    reference_rope = DeepseekV3YarnRotaryEmbedding(**args)
-
-    cos = reference_rope.cos_cached
-    sin = reference_rope.sin_cached
-
-    # HF stores [t1,..,td//2, t1,..,td//2]; take one half, then lay out per `interleave`.
-    cos = cos[:, : cos.shape[1] // 2]
-    sin = sin[:, : sin.shape[1] // 2]
+    num_positions = num_positions if num_positions is not None else hf_config.max_seq_len
+    freqs = torch.outer(torch.arange(num_positions, dtype=torch.float32), inv_freq)  # [positions, dim // 2]
+    cos, sin = freqs.cos(), freqs.sin()
     if interleave:
         cos = torch.stack((cos, cos), dim=-1).flatten(-2)  # [t1,t1,t2,t2,..]
         sin = torch.stack((sin, sin), dim=-1).flatten(-2)
@@ -131,9 +153,11 @@ class ChunkMetadata(NamedTuple):
     Fields 0-2 are the original contract and must stay in position: the chunked ops index them, so a
     plain 3-tuple is still a valid metadata argument and every non-Mistral variant keeps passing one.
 
-    ``llama4_scale`` is Mistral's query-temperature buffer, here because it shares that lifetime --
-    allocated once, refreshed per chunk, read by a replay at a captured address. Advance all of it
-    with write_chunk_metadata. Field 3 is persistent while 0-2 are per-chunk, so iterating or
+    ``llama4_scale`` is the model's per-position query-scale buffer, here because it shares that lifetime --
+    allocated once, refreshed per chunk, read by a replay at a captured address. It holds Mistral Small 4's
+    query temperature, or for an SSMax model (Mistral Large 4) the position terms ``[ln(pos + 1), 1]`` that each
+    layer combines with its own per-head scale and bias (the field keeps its first user's name). Advance all of
+    it with write_chunk_metadata. Field 3 is persistent while 0-2 are per-chunk, so iterating or
     deallocating the whole tuple frees a buffer every later chunk still reads: reach for
     ``.scalars`` whenever you mean "the per-chunk state".
     """
@@ -163,7 +187,9 @@ def write_chunk_metadata(
     One function because both are per-chunk state a captured trace reads from fixed addresses, and the
     scale is silent when stale: the buffer is initialised to ones, so a missed refresh applies no
     temperature rather than failing, and the traced reference gate cannot see the difference: measured,
-    it moves that gate's asserted layers from 0.989719 to 0.981986, still clear of its 0.96 bar.
+    it moves that gate's asserted layers from 0.989719 to 0.981986, still clear of its 0.96 bar. That is
+    the llama4 scale; a stale SSMax buffer is not a no-op (ones are the terms of position e - 1 for every
+    row, or of the previous chunk), so SSMax depends on this refresh before every read.
     ``values`` is (slot_id, actual_start, actual_end).
     """
     assert len(values) == 3, f"expected 3 values, got {len(values)}"
@@ -183,18 +209,51 @@ def write_chunk_metadata(
     )
 
 
+def has_ssmax(hf_config) -> bool:
+    """True for a model whose queries are scaled per head by ``scale * ln(pos + 1) + bias`` (HF
+    MistralLarge4TextSoftmaxScaling). Not Mistral Small 4's ``llama_4_scaling_beta``, which is one multiplier per
+    position for every head and layer."""
+    return bool(getattr(hf_config, "ssmax_scaling", False))
+
+
+def ssmax_position_terms_host(kv_actual_isl: int, sp: int, chunk_local: int) -> torch.Tensor:
+    """SSMax's position terms for one chunk: bf16 [1, 1, sp * chunk_local, 2], each row ``[ln(pos + 1), 1]``.
+
+    ``pos`` is the row's GLOBAL token position: the chunk's offset plus the row's place in the SP-sharded slab
+    (``rotated_chip_positions``, chip-major to match an SP shard over dim 2), as for the llama4 scale. The terms
+    are the same for every layer and head; a layer's ``[scale; bias]`` weight turns them into its multiplier with
+    one matmul (ttMLA._ssmax_scale). ln is taken in float32 and rounded to bf16, where HF rounds it (it casts
+    ``log_pos`` to the query dtype).
+    """
+    positions = rotated_chip_positions(kv_actual_isl, sp, chunk_local)
+    flat = torch.tensor([positions[c][r] for c in range(sp) for r in range(chunk_local)], dtype=torch.int64)
+    log_pos = (flat + 1).to(torch.float32).log()
+    return torch.stack((log_pos, torch.ones_like(log_pos)), dim=-1).to(torch.bfloat16).view(1, 1, -1, 2)
+
+
+def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """A layer's SSMax weight [1, 1, 2, heads * head_dim] from its per-head ``softmax_scaling.scale`` and ``.bias``
+    ([heads] each): row 0 is the scale and row 1 the bias of the head that owns each query column (head h owns
+    columns [h * head_dim, (h + 1) * head_dim), the projection's output layout). Against a row ``[ln(pos + 1), 1]``
+    (ssmax_position_terms_host) one matmul gives every column its head's ``scale * ln(pos + 1) + bias``. Used for
+    the attention queries (ttMLA, head_dim = qk_head_dim) and the indexer queries (TtIndexer, index_head_dim)."""
+    assert scale.shape == bias.shape and scale.ndim == 1, f"SSMax scale {tuple(scale.shape)}, bias {tuple(bias.shape)}"
+    return torch.stack((scale, bias)).repeat_interleave(head_dim, dim=-1).reshape(1, 1, 2, -1)
+
+
 def _llama4_scale_geometry(hf_config: PretrainedConfig, mesh_device: ttnn.MeshDevice, sp_axis: int):
     """(heads, width, shard_dims) for the query-scale buffer.
 
     The allocator and the per-chunk writer below must agree exactly -- a mismatch surfaces only as a
     copy_host_to_device_tensor failure at runtime -- so the shape contract is stated once.
 
-    The buffer is [1, 1, S, q_lora_rank]: ttMLA applies the scale to the q_a latent after its norm,
+    Mistral Small 4: [1, 1, S, q_lora_rank]. ttMLA applies the scale to the q_a latent after its norm,
     not to Q (see ttMLA._q_stem), so it has one head and the latent's width, which is TP-replicated.
+    SSMax: [1, 1, S, 2], the position terms (ssmax_position_terms_host), also TP-replicated.
     """
-    del mesh_device  # the q_a latent is TP-replicated, so no dimension depends on the TP split
+    del mesh_device  # both contents are TP-replicated, so no dimension depends on the TP split
     heads_local = 1
-    width = hf_config.q_lora_rank
+    width = 2 if has_ssmax(hf_config) else hf_config.q_lora_rank
     shard_dims = [None, None]
     shard_dims[sp_axis] = 2
     return heads_local, width, shard_dims
@@ -222,6 +281,8 @@ def _llama4_scale_host_for(
     sp = mesh_device.shape[sp_axis]
     heads_local, width, _ = _llama4_scale_geometry(hf_config, mesh_device, sp_axis)
     assert chunk_size_global % sp == 0, f"sp ({sp}) must divide chunk_size_global ({chunk_size_global})"
+    if has_ssmax(hf_config):
+        return ssmax_position_terms_host(kv_actual_isl, sp, chunk_size_global // sp)
     return (
         llama4_scale_host(
             kv_actual_isl,
@@ -317,18 +378,20 @@ class RotarySetup:
     def make_llama4_scale_buffer(
         self, chunk_size_global: int, kv_actual_isl: Optional[int] = None
     ) -> Optional[ttnn.Tensor]:
-        """Allocate Mistral's persistent query-scale buffer, or None for other variants.
+        """Allocate the persistent query-scale buffer of a model that has one (Mistral Small 4's llama4 scale,
+        or an SSMax model's position terms), or None for other variants.
 
         Here because it is the same kind of object as cos/sin -- position-derived, SP-sharded on the
         same axis -- but NOT returned in the rope_tensors dict: everything in there is build-once
-        static and this is rewritten every chunk. It belongs to ChunkMetadata. Ones-initialised so an
-        unrefreshed buffer is a no-op rather than garbage.
+        static and this is rewritten every chunk. It belongs to ChunkMetadata. Ones-initialised, which makes
+        an unrefreshed buffer a no-op for the llama4 scale only: SSMax terms of [1, 1] give every position the
+        factor scale_h + bias_h, so an SSMax buffer must be refreshed before every read.
 
         ``kv_actual_isl`` returns the buffer already carrying that offset's scale, in one host build
         rather than ones-then-refresh. Used for the per-offset set the traced path pre-builds (#55126).
         """
         rope_scaling = getattr(self.hf_config, "rope_scaling", None) or {}
-        if rope_scaling.get("llama_4_scaling_beta") is None:
+        if rope_scaling.get("llama_4_scaling_beta") is None and not has_ssmax(self.hf_config):
             return None
         heads_local, width, shard_dims = _llama4_scale_geometry(self.hf_config, self.mesh_device, self.sp_axis)
         host = (

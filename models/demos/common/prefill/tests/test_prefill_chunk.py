@@ -271,6 +271,12 @@ def test_packed_forward_refusals():
         4, supports_packed_forward=False, indexer_indices=True, forward_indexer_indices=True
     )
     assert "indexer indices" in reason
+    # A KV-sharing record between ranks: refused at F > 1 whatever the adapter's packed forward carries.
+    assert packed_forward_refusals(1, supports_packed_forward=False, kv_record=True) == []
+    (reason,) = packed_forward_refusals(4, kv_record=True, **lifted)
+    assert "KV-sharing record" in reason
+    reasons = packed_forward_refusals(4, supports_packed_forward=True, indexer_indices=True, kv_record=True)
+    assert len(reasons) == 2
 
 
 def test_packed_forward_mtp_refusal():

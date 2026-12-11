@@ -22,13 +22,13 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_spec.hpp"
 
-// Helpers shared verbatim by the H2D (socket_services.cpp) and D2D
-// (d2d_stream_service.cpp) stream-service implementations. Both translation
-// units live in ttnn/core/tensor and open `namespace tt::tt_metal`, so they pull
-// these in with `using namespace stream_service_common;` inside their local
-// (anonymous / CMAKE_UNIQUE_NAMESPACE) namespace. Keeping a single copy avoids
-// the two services drifting on the socket wire-format (chunk plan) or on which
-// dtypes they accept.
+// Helpers of the D2D stream service (d2d_stream_service.cpp), its only user,
+// which reaches them qualified as stream_service_common::. The H2D and D2H
+// socket services (ttnn/core/services/{h2d,d2h}_socket_service.cpp) use their
+// own copy in ttnn/core/services/socket_service_common.hpp, so the two copies can
+// differ, and do: this one carries FP8_E4M3 through a UINT8 placeholder
+// (make_zero_host_tensor + with_placeholder_dtype), while
+// socket_service_common.hpp's make_zero_host_tensor rejects FP8_E4M3.
 namespace tt::tt_metal::stream_service_common {
 
 // Build a single-shard host tensor with zero-initialised data of size `spec`.
@@ -70,12 +70,45 @@ inline ttnn::Tensor make_zero_host_tensor(const tt::tt_metal::TensorSpec& spec) 
             return ttnn::Tensor::from_vector<float>(std::vector<float>(spec.logical_shape().volume()), spec);
         case DataType::UINT32:
             return ttnn::Tensor::from_vector<uint32_t>(std::vector<uint32_t>(bytes / sizeof(uint32_t)), spec);
-        // FP8_E4M3 ingestion is not supported on the streaming path (mirrors the
-        // TensorToMesh / aggregate_tensor restriction); reject it explicitly.
-        case DataType::FP8_E4M3: TT_THROW("StreamService: FP8_E4M3 global_spec data type is not supported");
+        // The mesh mapper does not take FP8_E4M3 host tensors (the TensorToMesh / aggregate_tensor
+        // restriction). The placeholder's bytes are never read: the mapper only needs its shape, layout
+        // and memory config to derive the topology and per-shard shape. So build it as UINT8, which has
+        // the same one-byte element and so the same pages; with_placeholder_dtype() puts FP8_E4M3 back
+        // on the per-shard spec, so backings and wire stay FP8_E4M3.
+        case DataType::FP8_E4M3: {
+            const TensorSpec placeholder(
+                spec.logical_shape(), TensorLayout(DataType::UINT8, spec.page_config(), spec.memory_config()));
+            return ttnn::Tensor::from_vector<uint8_t>(
+                std::vector<uint8_t>(placeholder.compute_packed_buffer_size_bytes()), placeholder);
+        }
         case DataType::INVALID: TT_THROW("StreamService: invalid global_spec data type");
     }
     TT_THROW("Unreachable");
+}
+
+// The per-shard spec of a mapped make_zero_host_tensor(global_spec): the placeholder's, with global_spec's
+// dtype where the placeholder stood in with another one (FP8_E4M3 as UINT8). The stand-in must give the
+// same pages, so the restored spec is checked to have the placeholder's padded shape and byte size.
+inline tt::tt_metal::TensorSpec with_placeholder_dtype(
+    const tt::tt_metal::TensorSpec& per_shard, const tt::tt_metal::TensorSpec& global_spec) {
+    if (per_shard.data_type() == global_spec.data_type()) {
+        return per_shard;
+    }
+    TensorSpec restored(
+        per_shard.logical_shape(),
+        TensorLayout(global_spec.data_type(), per_shard.page_config(), per_shard.memory_config()));
+    TT_FATAL(
+        restored.padded_shape() == per_shard.padded_shape() &&
+            restored.compute_packed_buffer_size_bytes() == per_shard.compute_packed_buffer_size_bytes(),
+        "StreamService: a {} per-shard spec (padded {}, {} B) differs in pages from its {} placeholder's (padded {}, "
+        "{} B)",
+        global_spec.data_type(),
+        restored.padded_shape(),
+        restored.compute_packed_buffer_size_bytes(),
+        per_shard.data_type(),
+        per_shard.padded_shape(),
+        per_shard.compute_packed_buffer_size_bytes());
+    return restored;
 }
 
 // Picks the largest `pages_per_chunk` (and therefore largest `socket_page_size`)

@@ -46,7 +46,11 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, allocate_dflash_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    MlaKvCacheFormat,
+    allocate_dflash_kv_cache,
+    fp8_zeros_on_device,
+)
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
 from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_real_rows
@@ -61,6 +65,13 @@ def _same_buffer(a: Optional[ttnn.Tensor], b: Optional[ttnn.Tensor]) -> bool:
     if a is None or b is None or not (a.is_allocated() and b.is_allocated()):
         return False
     return a.buffer_address() == b.buffer_address()
+
+
+# What a pipeline boundary carries after the activation (and MTP's ids) when a rank needs it, in segment order:
+# GLM-5.3's indexer top-k and a KV-sharing record (tt/mla/kv_sharing.py). For each name the model declares
+# receives_<name> / forwards_<name>, takes seed_<name> in forward (forward_packed: the indices only; a model with KV
+# sharing runs one chunk a forward) and leaves last_<name> for the next rank.
+BOUNDARY_TAILS = ("indexer_indices", "kv_record")
 
 
 @dataclass
@@ -267,8 +278,10 @@ class TtPrefillRuntime:
         self._trace_mtp_geometry = None  # MTP, last rank: per-chunk level geometry the replay reads
         self._packed_mtp_geometries = None  # the same for a traced packed forward, one per chunk position
         self._send_warmup_activation = None
-        self._trace_indices_in = None
-        self._trace_indices_out = None
+        # Persistent homes of the boundary tails (BOUNDARY_TAILS) by name: received ones the traced forward seeds
+        # from, and the outgoing ones its capture leaves (the traced D2D send reads them).
+        self._trace_tails_in = {}
+        self._trace_tails_out = {}
         self._trace_captured = False
         self._kv_cache = None
         #   _llama4_scale_by_offset — Mistral only: one pre-built query-scale buffer per chunk offset,
@@ -286,7 +299,7 @@ class TtPrefillRuntime:
         # refreshed from host before every forward and sent by each layer for every running position.
         self._packed_ack_records = None
         # Traced packed forward: {n: controller of the capture for n real chunks} for n < forward_chunks (the capture
-        # for a full forward stays in _controller). Every capture writes the same _trace_output / _trace_indices_out.
+        # for a full forward stays in _controller). Every capture writes the same _trace_output / _trace_tails_out.
         self._controllers_by_real_count = {}
         # The captures replayed for forwards with a chunk at or past the dispatch planner's full_layers_from (their full
         # layers' gated path): (controller, packed captures by real-chunk count); None when there are none.
@@ -332,6 +345,8 @@ class TtPrefillRuntime:
                 # reports complete and the placeholder is loaded as the weights.
                 routed_expert_weights_dtype=self.config.routed_expert_weights_dtype,
                 mtp_levels=self.config.mtp_levels,
+                # What follows from the config's per-layer schedules (KV and indexer ownership).
+                hf_config=self.hf_config,
             ):
                 logger.info(f"TTNN weight cache complete at {self.config.weight_cache_path}; loading from disk")
             elif not state_dict:
@@ -854,35 +869,76 @@ class TtPrefillRuntime:
         return num_mtp_tokens(self.config.mtp_levels)
 
     @property
-    def receives_indexer_indices(self) -> bool:
-        return getattr(self.model, "receives_indexer_indices", False)
+    def inbound_tails(self) -> list:
+        """The boundary tails (BOUNDARY_TAILS) this rank takes from the rank before it, in segment order."""
+        return [name for name in BOUNDARY_TAILS if getattr(self.model, f"receives_{name}", False)]
 
     @property
-    def forwards_indexer_indices(self) -> bool:
-        return getattr(self.model, "forwards_indexer_indices", False)
+    def outbound_tails(self) -> list:
+        """The boundary tails this rank hands to the rank after it, in segment order."""
+        return [name for name in BOUNDARY_TAILS if getattr(self.model, f"forwards_{name}", False)]
 
-    def indexer_indices_shape(self) -> tuple:
-        return self.model.indexer_indices_shape()
+    def tail_spec(self, name: str) -> tuple:
+        """(per-chip shape, dtype, layout) of boundary tail ``name`` across one forward's chunks."""
+        if name == "indexer_indices":
+            return self.model.indexer_indices_shape(), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
+        assert name == "kv_record", f"unknown boundary tail {name!r}"
+        return self.model.kv_record_spec()
 
-    def make_placeholder_indices(self) -> ttnn.Tensor:
+    def make_placeholder_tail(self, name: str) -> ttnn.Tensor:
+        """A zero boundary tail ``name`` on every chip, for warm passes and as a persistent seed."""
+        shape, dtype, layout = self.tail_spec(name)
+        if dtype == ttnn.fp8_e4m3:
+            return fp8_zeros_on_device(shape, layout, self.mesh_device)
         return ttnn.from_torch(
-            torch.zeros(self.indexer_indices_shape(), dtype=torch.int64),
+            torch.zeros(shape, dtype=torch.int64 if dtype == ttnn.uint32 else torch.float32),
             device=self.mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=dtype,
+            layout=layout,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
+    def _placeholder_tails(self) -> list:
+        return [self.make_placeholder_tail(name) for name in self.inbound_tails]
+
+    def _inbound_tail_map(self, tails) -> dict:
+        """``tails`` (one per inbound tail, in order) by name; refuses a list that does not match inbound_tails."""
+        names = self.inbound_tails
+        assert len(tails) == len(
+            names
+        ), f"{len(tails)} boundary tails passed; this rank takes {names} from the rank before it"
+        return dict(zip(names, tails))
+
     @staticmethod
-    def _seed_kwargs(indices: Optional[ttnn.Tensor]) -> dict:
-        return {} if indices is None else {"seed_indexer_indices": indices}
+    def _seed_kwargs(tails: dict) -> dict:
+        return {f"seed_{name}": t for name, t in tails.items()}
+
+    def _release_inbound_tails(self, tails: dict) -> None:
+        """Free an eager forward's received tails, except one the model passes on as its outgoing tail."""
+        for name, t in tails.items():
+            if t is not getattr(self.model, f"last_{name}", None):
+                ttnn.deallocate(t)
+
+    def _stage_tails(self, tails: dict) -> None:
+        """Copy received tails into their persistent seeds; a claimed one (claim_persistent_extras) is the seed
+        itself, which the drain filled."""
+        for name, t in tails.items():
+            seed = self._trace_tails_in[name]
+            if not (self._extras_are_caller_filled and _same_buffer(t, seed)):
+                ttnn.copy(t, seed)
+                ttnn.deallocate(t)
+
+    def _keep_outbound_tails(self) -> None:
+        """After a capture: the outgoing tails it left are the persistent buffers the traced send reads."""
+        self._trace_tails_out = {name: getattr(self.model, f"last_{name}") for name in self.outbound_tails}
 
     @property
-    def outbound_indexer_indices(self) -> Optional[ttnn.Tensor]:
-        if not self.forwards_indexer_indices:
-            return None
-        return self._trace_indices_out if self._trace_captured else self.model.last_indexer_indices
+    def outbound_tail_tensors(self) -> list:
+        """This rank's outgoing boundary tails of the last forward, in outbound_tails order (persistent when traced)."""
+        if self._trace_captured:
+            return [self._trace_tails_out[name] for name in self.outbound_tails]
+        return [getattr(self.model, f"last_{name}") for name in self.outbound_tails]
 
     def claim_persistent_input(self) -> ttnn.Tensor | None:
         """Hand the traced forward's input buffer to the caller, which then fills it directly.
@@ -901,8 +957,8 @@ class TtPrefillRuntime:
 
     def claim_persistent_extras(self, backings: list) -> list | None:
         """The :meth:`claim_persistent_input` counterpart for a non-first rank's inbound D2D extra
-        segments: the persistent MTP ids, then the indexer top-k, in segment order. None when they do
-        not match ``backings`` one for one, since the drain writes them page for page."""
+        segments: the persistent MTP ids, then the boundary tails (inbound_tails), in segment order. None when they
+        do not match ``backings`` one for one, since the drain writes them page for page."""
         buffers = self._persistent_extras()
         if (
             self.config.is_first_rank
@@ -918,8 +974,7 @@ class TtPrefillRuntime:
         buffers = []
         if self.config.mtp_levels:
             buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
-        if self.receives_indexer_indices:
-            buffers.append(self._trace_indices_in)
+        buffers += [self._trace_tails_in.get(name) for name in self.inbound_tails]
         return buffers
 
     def make_chunk_input(self, token_ids: list[int]) -> ttnn.Tensor:
@@ -1044,7 +1099,7 @@ class TtPrefillRuntime:
                         actual_start=start,
                         actual_end=start + chunk,
                         mtp_tokens=self.make_mtp_tokens_input(stream) if n_mtp and self.config.is_first_rank else None,
-                        indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+                        tails=self._placeholder_tails(),
                         mtp_id_segments=self._mtp_zero_ids() if n_mtp and not self.config.is_first_rank else (),
                         **self._warm_chunk_kwargs(),
                     )
@@ -1106,7 +1161,7 @@ class TtPrefillRuntime:
                     self._packed_warm_input(chunks),
                     kv_caches,
                     chunks,
-                    indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+                    tails=self._placeholder_tails(),
                     **mtp,
                 )
                 # (an MTP forward returns a list: the activation and its chunk / lookahead ids)
@@ -1161,7 +1216,7 @@ class TtPrefillRuntime:
         full_bytes = controller.trace_bytes() - region_before
         # Non-last rank: the persistent output activation the replay refreshes each chunk.
         self._trace_output = out if not self.config.is_last_rank else None
-        self._trace_indices_out = getattr(self.model, "last_indexer_indices", None)
+        self._keep_outbound_tails()
         self._trace_captured = True
         logger.info(
             f"[trace] captured {self.config.num_layers}-layer chunk forward = {controller.num_segments} segments, "
@@ -1190,7 +1245,7 @@ class TtPrefillRuntime:
         full_bytes = controller.trace_bytes() - region_before
         self.capture_new_programs = {n: self.mesh_device.num_program_cache_entries() - programs_before}
         self._trace_output = out if not self.config.is_last_rank else None
-        self._trace_indices_out = getattr(self.model, "last_indexer_indices", None)
+        self._keep_outbound_tails()
         self._trace_captured = True
         logger.info(
             f"[trace] captured {self.config.num_layers}-layer packed forward ({n} chunks) = "
@@ -1286,6 +1341,47 @@ class TtPrefillRuntime:
         """Drop a staged record that no prefill_chunk will consume (a sentinel), so the next chunk restages."""
         self._metadata_staged = False
 
+    def _stage_chunk(
+        self,
+        input_tensor: ttnn.Tensor,
+        metadata_msg: ttnn.Tensor,
+        mtp_tokens: Optional[ttnn.Tensor],
+        mtp_id_segments: tuple,
+        tails: dict,
+        actual_start: Optional[int],
+    ) -> None:
+        """Every copy a traced one-chunk prefill_chunk runs before its replay: the chunk offset's pre-built query-scale
+        buffer, the inputs (_stage_trace_inputs) and the received tails. _prepare_trace runs the same with chunk 0's
+        placeholders, so a staging op added here is warmed before the capture (a program compiled after the capture
+        can land on trace memory)."""
+        if self._trace_metadata.llama4_scale is not None:
+            # actual_start selects a pre-built buffer, since a capture cannot build one. Copy and
+            # replay are both on cq 0, so it is ordered ahead of every layer's read.
+            #
+            # Raises rather than asserts: `python -O` strips asserts, and stripping this one
+            # silently re-enables the wrong-temperature path the PCC gate cannot see.
+            if actual_start is None:
+                raise RuntimeError(
+                    "use_trace: the llama4 query scale needs this chunk's actual_start on host to "
+                    "pick its pre-built buffer. The traced path reads the SCALARS on-device, but "
+                    "the caller still passes the offset (prefill_runner does); a None here means a "
+                    "caller that does not, and replaying with a stale buffer would silently apply "
+                    "the previous chunk's temperature"
+                )
+            src = self._llama4_scale_by_offset.get(actual_start)
+            if src is None:
+                raise RuntimeError(
+                    f"no pre-built llama4 query-scale buffer for actual_start={actual_start}. "
+                    f"Offsets are pre-built at compile() for k * {self.config.chunk_size} up to "
+                    f"max_seq_len={self.config.max_seq_len}; this offset is off that grid or past "
+                    f"the end. Raising rather than falling back to a host refresh on purpose: the "
+                    f"fallback is what regresses long context 3x (see "
+                    f"_prepare_llama4_scale_offsets)."
+                )
+            ttnn.copy(src, self._trace_metadata.llama4_scale)
+        self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
+        self._stage_tails(tails)
+
     def _stage_trace_inputs(
         self,
         input_tensor: ttnn.Tensor,
@@ -1380,11 +1476,12 @@ class TtPrefillRuntime:
         self._outputs_into_persistent(self._forward_traced_packed(kv_caches, active_chunks=real), capture)
 
     def _outputs_into_persistent(self, out, capture: bool) -> None:
-        """Copies a traced forward's output `out` and top-k into the first capture's persistent buffers, so the
-        traced D2D send (captured once on those buffers) serves every capture. ``capture`` False is a warm pass: the
-        copies then go to throwaway clones, which compiles the same copy programs."""
-        idx = getattr(self.model, "last_indexer_indices", None)
-        for src, dst in ((out, self._trace_output), (idx, self._trace_indices_out)):
+        """Copies a traced forward's output `out` and outbound boundary tails into the first capture's persistent
+        buffers, so the traced D2D send (captured once on those buffers) serves every capture. ``capture`` False is a
+        warm pass: the copies then go to throwaway clones, which compiles the same copy programs."""
+        tails = {name: getattr(self.model, f"last_{name}") for name in self.outbound_tails}
+        pairs = [(out, self._trace_output)] + [(t, self._trace_tails_out.get(name)) for name, t in tails.items()]
+        for src, dst in pairs:
             if src is None or (capture and dst is None):
                 continue
             if src is dst:
@@ -1394,8 +1491,8 @@ class TtPrefillRuntime:
             ttnn.deallocate(src)
             if not capture:
                 ttnn.deallocate(target)
-        if idx is not None:
-            self.model.last_indexer_indices = self._trace_indices_out if capture else None
+        for name in tails:
+            setattr(self.model, f"last_{name}", self._trace_tails_out.get(name) if capture else None)
 
     def _full_layers_planner(self):
         """The sparse KV dispatch planner when its full layers dispatch from a cache-length cutoff a whole chunk of this
@@ -1433,7 +1530,7 @@ class TtPrefillRuntime:
         # Its copies into the first capture's outputs must not follow the MTP predictor's variant region, which ends a
         # capture: the predictor runs on the last rank, which has no outputs.
         assert self.mtp_predictor is None or (
-            self._trace_output is None and self._trace_indices_out is None
+            self._trace_output is None and not self.outbound_tails
         ), "an MTP predictor rank with outputs cannot take the dispatching capture"
         free = self._trace_room()
         need = 1.25 * full_bytes
@@ -1543,7 +1640,7 @@ class TtPrefillRuntime:
             index_kv_cache=kv_caches.index,
             metadata=self._packed_metadata,
             padding_config=self._packed_padding,
-            seed_indexer_indices=self._trace_indices_in,
+            **self._seed_kwargs(self._trace_tails_in),
             zero_pad=True,
             d2h_service=self._trace_d2h_service,
             ack_records=self._packed_ack_records if self._trace_d2h_service is not None else None,
@@ -1651,7 +1748,7 @@ class TtPrefillRuntime:
         input_tensor: ttnn.Tensor,
         chunks: list,
         metadata_msg: Optional[ttnn.Tensor] = None,
-        indexer_indices: Optional[ttnn.Tensor] = None,
+        tails: Optional[dict] = None,
         mtp_tokens: Optional[ttnn.Tensor] = None,
         provided_levels=None,
         mtp_id_segments: tuple = (),
@@ -1664,7 +1761,7 @@ class TtPrefillRuntime:
         likewise the first rank's MTP lookahead blocks (claim_persistent_overhang) and a downstream rank's MTP id
         segments (claim_persistent_extras). ``metadata_msg`` (the forward's
         socket record) is kept at a fixed address for the D2D send that forwards it (trace_metadata_msg), and
-        ``indexer_indices`` (packed) land in the persistent seed.
+        the received boundary ``tails`` (by name, packed) land in their persistent seeds.
 
         MTP, last rank: writes each position's level geometry and returns the replay variant ("generate" if any
         chunk generates a level, else "provided"; None without MTP)."""
@@ -1686,12 +1783,7 @@ class TtPrefillRuntime:
                     ttnn.deallocate(src)
         if metadata_msg is not None and metadata_msg is not self._trace_metadata_msg:
             ttnn.copy(metadata_msg, self._trace_metadata_msg)
-        # A claimed top-k (claim_persistent_extras) is the persistent seed itself, which the drain filled.
-        if indexer_indices is not None and not (
-            self._extras_are_caller_filled and _same_buffer(indexer_indices, self._trace_indices_in)
-        ):
-            ttnn.copy(indexer_indices, self._trace_indices_in)
-            ttnn.deallocate(indexer_indices)
+        self._stage_tails(tails or {})
         scratch = (cfg.num_users, 0, cfg.chunk_size)
         for meta, c in zip(self._packed_metadata, chunks):
             write_chunk_metadata(
@@ -1749,7 +1841,7 @@ class TtPrefillRuntime:
         ), "a traced packed forward has no per-chunk llama4 query scale yet"
         empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
         self._trace_input = self._packed_warm_input([empty] * n)
-        self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
+        self._trace_tails_in = dict(zip(self.inbound_tails, self._placeholder_tails()))
         self._input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         warm_blocks = [torch.zeros(cfg.sp_factor, self._num_mtp_tokens(), dtype=torch.int64)] * n
@@ -1799,7 +1891,7 @@ class TtPrefillRuntime:
             self._packed_warm_input([empty] * n),
             [empty] * n,
             metadata_msg=warm_md,
-            indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+            tails=dict(zip(self.inbound_tails, self._placeholder_tails())),
             mtp_tokens=self.make_forward_mtp_tokens(warm_blocks) if mtp_first else None,
             mtp_id_segments=self._mtp_zero_packed_ids() if cfg.mtp_levels and not mtp_first else (),
         )
@@ -1863,7 +1955,7 @@ class TtPrefillRuntime:
             actual_end=None,
             cache_user_id=0,
             metadata=self._trace_metadata,
-            **self._seed_kwargs(self._trace_indices_in),
+            **self._seed_kwargs(self._trace_tails_in),
             on_layer_hidden=self._on_layer_hidden,
             mtp_union=union if self.mtp_predictor is not None else None,
             mtp_geometry=self._trace_mtp_geometry,
@@ -1957,7 +2049,7 @@ class TtPrefillRuntime:
                 num_mtp_tokens=self._num_mtp_tokens(),
                 num_levels=self.config.mtp_levels,
             )
-        self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
+        self._trace_tails_in = dict(zip(self.inbound_tails, self._placeholder_tails()))
         self._input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
@@ -1995,8 +2087,14 @@ class TtPrefillRuntime:
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
         warm_metadata_msg = self._meta_words_dev(words)
-        self._stage_trace_inputs(
-            self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
+        # Chunk 0's: the warm forward then reads offset 0's real query-scale terms.
+        self._stage_chunk(
+            self.make_chunk_input([0] * chunk),
+            warm_metadata_msg,
+            warm_mtp_tokens,
+            warm_mtp_id_segments,
+            dict(zip(self.inbound_tails, self._placeholder_tails())),
+            actual_start=0,
         )
         ttnn.deallocate(warm_metadata_msg)
         self._warm_dispatching(kv_caches)
@@ -2024,7 +2122,7 @@ class TtPrefillRuntime:
         d2h_service=None,
         *,
         metadata_msg: Optional[ttnn.Tensor] = None,
-        indexer_indices: Optional[ttnn.Tensor] = None,
+        tails: tuple = (),
         mtp_tokens: Optional[ttnn.Tensor] = None,
         provided_levels=None,
         mtp_id_segments: tuple = (),
@@ -2039,9 +2137,9 @@ class TtPrefillRuntime:
         Pipeline ranks: the first rank takes the forward's tokens, every other rank the upstream rank's packed
         activation (every chunk's rows back to back per SP chip, make_placeholder_activation's shape). A
         non-last rank returns its own packed activation for the runner to send on; the last rank returns None.
-        GLM-5.3's indexer indices cross a boundary packed (indexer_indices_shape(), chunk-major): a rank that
-        starts on a "shared" layer takes ``indexer_indices``, a rank whose successor does leaves them in
-        outbound_indexer_indices.
+        Boundary tails (BOUNDARY_TAILS: GLM-5.3's indexer indices, a KV-sharing record) cross a boundary packed
+        (tail_spec(), chunk-major): a rank takes its inbound_tails as ``tails`` and leaves its outbound_tails in
+        outbound_tail_tensors.
 
         Layer completions, one per non-empty chunk per KV-writing layer of this rank, each naming its chunk's
         (slot, start, end):
@@ -2062,8 +2160,8 @@ class TtPrefillRuntime:
                 set_d2h_ack_service(). Acks are built from ``chunks``, so metadata_msg is not needed for them.
             metadata_msg: the forward's raw socket metadata (PrefillBatchMetadata). Traced: copied to the
                 persistent trace_metadata_msg the D2D send forwards. Eager: unused.
-            indexer_indices: the upstream rank's packed GLM-5.3 indices, exactly when receives_indexer_indices.
-                Deallocated here.
+            tails: the upstream rank's packed boundary tails, one per inbound_tails entry in that order.
+                Deallocated here, except one passed on as this rank's outgoing tail.
             mtp_tokens: with MTP, the first rank's lookahead ids, one num_mtp_tokens block per chunk
                 (make_forward_mtp_tokens or the H2D row's tail). Deallocated here.
             provided_levels: with MTP, per chunk, how many leading levels have their lookahead token
@@ -2075,10 +2173,7 @@ class TtPrefillRuntime:
         """
         cfg = self.config
         assert self.model_built, "build the model before prefill_forward()"
-        assert (indexer_indices is not None) == self.receives_indexer_indices, (
-            f"indexer_indices must be passed exactly when this rank starts on a shared indexer layer "
-            f"(receives_indexer_indices={self.receives_indexer_indices})"
-        )
+        tails = self._inbound_tail_map(tails)
         validate_chunks(
             chunks,
             chunk_size=cfg.chunk_size,
@@ -2100,7 +2195,7 @@ class TtPrefillRuntime:
                 input_tensor,
                 chunks,
                 metadata_msg=metadata_msg,
-                indexer_indices=indexer_indices,
+                tails=tails,
                 mtp_tokens=mtp_tokens if cfg.is_first_rank else None,
                 provided_levels=provided_levels,
                 mtp_id_segments=mtp_id_segments,
@@ -2153,7 +2248,7 @@ class TtPrefillRuntime:
             on_layer_complete=on_layer_complete,
             d2h_service=d2h_service,
             ack_records=self._packed_ack_records if d2h_service is not None else None,
-            **self._seed_kwargs(indexer_indices),
+            **self._seed_kwargs(tails),
             mtp_unions=mtp_unions if self.mtp_predictor is not None else None,
             provided_levels=levels,
             # With MTP the first rank's input is the unions' trunks, already embedded.
@@ -2163,8 +2258,7 @@ class TtPrefillRuntime:
         if mtp_unions is not None:
             for union in mtp_unions:
                 union.deallocate()
-        if indexer_indices is not None and indexer_indices is not getattr(self.model, "last_indexer_indices", None):
-            ttnn.deallocate(indexer_indices)
+        self._release_inbound_tails(tails)
         if cfg.is_last_rank:
             return None
         return [out, *mtp_ids_fwd] if mtp_ids_fwd is not None else out
@@ -2182,7 +2276,7 @@ class TtPrefillRuntime:
         mtp_tokens: Optional[ttnn.Tensor] = None,
         on_mtp_complete=None,
         provided_levels: int = 0,
-        indexer_indices: Optional[ttnn.Tensor] = None,
+        tails: tuple = (),
         mtp_id_segments: tuple = (),
     ) -> Union[None, ttnn.Tensor, list]:
         """Prefill ONE chunk into user `slot_id`'s slice of the engine-owned `kv_caches`.
@@ -2235,9 +2329,9 @@ class TtPrefillRuntime:
             on_mtp_complete: tap fired once with (MTPPredictorOutput, generated_tokens).
             provided_levels: how many of the K levels already have their lookahead token in the ids
                 that arrived; the levels above that generate one on device. Ignored with MTP off.
-            indexer_indices: the upstream rank's last ``full`` layer top-k indices, required exactly when
-                receives_indexer_indices (this rank starts on a GLM-5.3 ``shared`` layer). Deallocated here.
-                When forwards_indexer_indices, read outbound_indexer_indices after this call.
+            tails: the upstream rank's boundary tails, one per inbound_tails entry in that order (GLM-5.3's
+                last ``full`` layer top-k when this rank starts on a ``shared`` layer; a KV-sharing record).
+                Deallocated here, except one passed on. Read outbound_tail_tensors after this call.
             mtp_id_segments: a non-first rank's ``(chunk ids, lookahead ids)``, received as D2D segments
                 with the activation. Deallocated here. Non-first ranks only, when MTP is on.
 
@@ -2271,10 +2365,7 @@ class TtPrefillRuntime:
             # valid prefix, and the indexer bounds kv_len / top-k by the populated prefix instead. That uniformity
             # matters — the inference server sizes the cache without knowing which model it is talking to.
 
-        assert (indexer_indices is not None) == self.receives_indexer_indices, (
-            f"indexer_indices must be passed exactly when this rank starts on a shared indexer layer "
-            f"(receives_indexer_indices={self.receives_indexer_indices})"
-        )
+        tails = self._inbound_tail_map(tails)
         if self.config.use_trace:
             # Traced path: update the persistent input + per-element metadata IN PLACE, then replay the
             # captured segmented forward. The metadata (slot_id, actual_start, actual_end) drives every
@@ -2327,40 +2418,7 @@ class TtPrefillRuntime:
                 mtp_variant = None
             # The scalars are consumed on-device from metadata_msg; the host ints are not read for
             # the softmax bound.
-            if self._trace_metadata.llama4_scale is not None:
-                # actual_start selects a pre-built buffer, since a capture cannot build one. Copy and
-                # replay are both on cq 0, so it is ordered ahead of every layer's read.
-                #
-                # Raises rather than asserts: `python -O` strips asserts, and stripping this one
-                # silently re-enables the wrong-temperature path the PCC gate cannot see.
-                if actual_start is None:
-                    raise RuntimeError(
-                        "use_trace: the llama4 query scale needs this chunk's actual_start on host to "
-                        "pick its pre-built buffer. The traced path reads the SCALARS on-device, but "
-                        "the caller still passes the offset (prefill_runner does); a None here means a "
-                        "caller that does not, and replaying with a stale buffer would silently apply "
-                        "the previous chunk's temperature"
-                    )
-                src = self._llama4_scale_by_offset.get(actual_start)
-                if src is None:
-                    raise RuntimeError(
-                        f"no pre-built llama4 query-scale buffer for actual_start={actual_start}. "
-                        f"Offsets are pre-built at compile() for k * {self.config.chunk_size} up to "
-                        f"max_seq_len={self.config.max_seq_len}; this offset is off that grid or past "
-                        f"the end. Raising rather than falling back to a host refresh on purpose: the "
-                        f"fallback is what regresses long context 3x (see "
-                        f"_prepare_llama4_scale_offsets)."
-                    )
-                ttnn.copy(src, self._trace_metadata.llama4_scale)
-            self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
-            if indexer_indices is not None:
-                if self._extras_are_caller_filled:
-                    assert (
-                        indexer_indices is self._trace_indices_in
-                    ), "claimed indexer top-k must be the persistent buffer the drain writes"
-                else:
-                    ttnn.copy(indexer_indices, self._trace_indices_in)
-                    ttnn.deallocate(indexer_indices)
+            self._stage_chunk(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, tails, actual_start)
             dispatching = self._dispatch_captures is not None and self._dispatches_at(actual_start)
             (self._dispatch_captures[0] if dispatching else self._controller).replay(variant=mtp_variant)
 
@@ -2401,7 +2459,7 @@ class TtPrefillRuntime:
             actual_end=actual_end,
             cache_user_id=slot_id,
             index_kv_cache=kv_caches.index,
-            **self._seed_kwargs(indexer_indices),
+            **self._seed_kwargs(tails),
             mtp_union=mtp_union if self.mtp_predictor is not None else None,
             provided_levels=provided_levels,
             on_mtp_complete=on_mtp_complete,
@@ -2409,8 +2467,7 @@ class TtPrefillRuntime:
         )
         if not mtp_owns_input:
             ttnn.deallocate(model_input)
-        if indexer_indices is not None and indexer_indices is not getattr(self.model, "last_indexer_indices", None):
-            ttnn.deallocate(indexer_indices)
+        self._release_inbound_tails(tails)
 
         if self.config.dflash_enabled:
             if self.config.is_last_rank:

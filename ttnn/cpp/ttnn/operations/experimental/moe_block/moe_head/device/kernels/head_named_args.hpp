@@ -18,7 +18,7 @@
 //     table (head_program.cpp chip_values), so that the mesh runs one program - a compile-time value would give every
 //     chip its own;
 //   * the list-valued ROUTE_WORDS_*_INIT defines (router_common.hpp); ROUTER_SQRTSOFTPLUS (it selects the SFPU headers
-//     router_compute includes) with the LLK's INP_FLOAT32; the tt-metal build macros.
+//     router_compute includes) with the LLK's INP_FLOAT32, and ROUTER_SOFTMAX (the same); the tt-metal build macros.
 #pragma once
 
 namespace moe_head_named_args {

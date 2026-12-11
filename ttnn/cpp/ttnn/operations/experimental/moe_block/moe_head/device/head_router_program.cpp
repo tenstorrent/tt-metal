@@ -457,11 +457,12 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         routing_accessors(input_feeder);
         auto router_compute = kernel("compute/router_compute.cpp", router_core_set, compute_config);
         router_named_values(router_compute);
-        if (model.config.sqrt_softplus) {  // (defines: the SFPU headers it includes, and the LLK's own INP_FLOAT32)
+        // (defines: they select the SFPU headers it includes; sqrt(softplus) with the LLK's own INP_FLOAT32. Sigmoid:
+        // none)
+        if (model.config.score_func == RouterScoreFunc::SqrtSoftplus) {
             define(router_compute, "ROUTER_SQRTSOFTPLUS");
             define(router_compute, "INP_FLOAT32", "1");
-        }
-        if (model.config.softmax) {
+        } else if (model.config.score_func == RouterScoreFunc::Softmax) {
             define(router_compute, "ROUTER_SOFTMAX");
         }
         // (padded: its row tiles of padding only: no sums, top-K, rows or route words - router_compute.cpp)
