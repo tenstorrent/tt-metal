@@ -9,14 +9,12 @@
 #include "api/compute/bcast.h"
 #include "api/compute/softmax.h"
 #include "api/compute/reduce.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #ifdef EXACT_FP32_SOFTMAX
 #include "api/compute/binary_max_min.h"
-#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/pack.h"
-#include "api/compute/sfpu_binary_bcast.h"
-#ifdef MASK_PADDED_DATA
-#include "api/compute/eltwise_binary_sfpu.h"
-#endif
 #endif
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
@@ -27,6 +25,17 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 
 namespace ckl = compute_kernel_lib;
+
+#ifdef FP32_SFPU_PRE_EXP
+constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+#ifdef FP32_SFPU_POST_EXP
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
+#endif
 
 // for scale+mask+softmax:
 // bcast HW (mul by 1 tile)  example: (  [2,1,1024,64] * [1,1,32,32]  )
@@ -239,13 +248,46 @@ void calc_numeric_stable(
         dfb_max_scaler,
         dfb_max,
         compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
-        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
-        dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
+        max_fp32_mode>(dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
     // calculate x-max(x)
 #ifdef ARCH_QUASAR
     pack_init(dfb_out);  // Quasar: retarget the packer from dfb_max back to the exps ring (see above)
 #endif
+#ifdef FP32_SFPU_PRE_EXP
+    // x and max unpack straight to Dest and are subtracted on the SFPU, so neither is truncated to TF32.
+    constexpr std::uint32_t max_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+    dfb_max_obj.wait_front(1);
+    for (std::uint32_t wt = 0; wt < Wt; wt += max_dst) {
+        const std::uint32_t n = std::min(max_dst, Wt - wt);
+        tile_regs_acquire();
+        copy_init(dfb_in);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_tile(dfb_in, wt + i, i);
+        }
+        copy_init(dfb_max);
+        copy_tile(dfb_max, 0, max_dst);
+        sfpu_bcast_col_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            sfpu_sub_bcast_col(i, max_dst);
+        }
+        exp_tile_init<EXP_APPROX>();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            exp_tile<EXP_APPROX>(i);
+        }
+        tile_regs_commit();
+        dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
+        tile_regs_wait();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dfb_out);
+        }
+        tile_regs_release();
+        dfb_out_obj.push_back(static_cast<uint16_t>(n));
+    }
+    dfb_in_obj.pop_front(static_cast<uint16_t>(Wt));
+    dfb_max_obj.pop_front(1);
+#else
     ckl::eltwise_chain(
         ckl::IterationShape::tiles(Wt).block_size(ndst),
         ckl::BinaryFpu<
@@ -265,6 +307,7 @@ void calc_numeric_stable(
             ckl::ReservePolicy::PerBlockSize,
             ckl::PushPolicy::PerBlockSize,
             ckl::DataFormatReconfig::Disabled)>{dfb_out_obj});
+#endif
     dfb_out_obj.wait_front(static_cast<uint16_t>(Wt));
 }
 #endif
@@ -407,6 +450,102 @@ void kernel_main() {
 #else
         const std::uint32_t Wt_unpadded_tiles = Wt;
 #endif
+#ifdef FP32_SFPU_PRE_EXP
+        // x * scale, then + mask, on the SFPU from operands unpacked to Dest. Two passes, since the reader pushes
+        // the whole in0 row before the mask; reads stay inside one block, so none crosses the end of a ring.
+        constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+        // The scale stays parked in an SFPU register until exp_tile_init clobbers it, so load it once per row.
+        tile_regs_acquire();
+        reconfig_data_format_srca(dfb_fused_scale);
+        copy_init(dfb_fused_scale);
+        copy_tile(dfb_fused_scale, 0, 0);
+        sfpu_bcast_scalar_init();
+        sfpu_bcast_scalar_load(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        tile_regs_release();
+        reconfig_data_format_srca(dfb_fused_scale, dfb_in0);
+        pack_reconfig_data_format(dfb_scale_mask);
+        for (std::uint32_t blk = 0; blk < Wt; blk += ndst) {
+            const std::uint32_t bs = std::min(ndst, Wt - blk);
+            dfb_in0_obj.wait_front(static_cast<uint16_t>(bs));
+            for (std::uint32_t sub = 0; sub < bs; sub += aux_dst) {
+                const std::uint32_t n = std::min(aux_dst, bs - sub);
+                tile_regs_acquire();
+                copy_init(dfb_in0);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    copy_tile(dfb_in0, sub + i, i);
+                    sfpu_mul_bcast_scalar(i);
+                }
+#ifdef MASK_PADDED_DATA
+                // The user mask does not cover the tile padding, so the last tile also gets the -inf padding mask.
+                if (blk + sub + n == Wt) {
+                    dfb_mask_padded_obj.wait_front(1);
+                    reconfig_data_format_srca(dfb_in0, dfb_mask_padded);
+                    copy_init(dfb_mask_padded);
+                    copy_tile(dfb_mask_padded, 0, aux_dst);
+                    sfpu_bcast_row_init();
+                    sfpu_add_bcast_row(n - 1, aux_dst);
+                    reconfig_data_format_srca(dfb_mask_padded, dfb_in0);
+                }
+#endif
+                tile_regs_commit();
+                dfb_scale_mask_obj.reserve_back(static_cast<uint16_t>(n));
+                tile_regs_wait();
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    pack_tile(i, dfb_scale_mask);
+                }
+                tile_regs_release();
+                dfb_scale_mask_obj.push_back(static_cast<uint16_t>(n));
+            }
+            dfb_in0_obj.pop_front(static_cast<uint16_t>(bs));
+        }
+        reconfig_data_format_srca(dfb_in0, dfb_scale_mask);
+        pack_reconfig_data_format(dfb_x);
+        for (std::uint32_t blk = 0; blk < Wt; blk += ndst) {
+            const std::uint32_t bs = std::min(ndst, Wt - blk);
+            dfb_scale_mask_obj.wait_front(static_cast<uint16_t>(bs));
+            // A causal mask streams per row; a row mask was waited whole on the first row of its group and stays.
+            dfb_fused_attn_obj.wait_front(static_cast<uint16_t>(blk + bs));
+            for (std::uint32_t sub = 0; sub < bs; sub += aux_dst) {
+                const std::uint32_t n = std::min(aux_dst, bs - sub);
+                tile_regs_acquire();
+                copy_init(dfb_scale_mask);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    copy_tile(dfb_scale_mask, sub + i, i);
+                }
+                reconfig_data_format_srca(dfb_scale_mask, dfb_fused_attn);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    copy_init(dfb_fused_attn);
+                    copy_tile(dfb_fused_attn, blk + sub + i, aux_dst);
+                    if constexpr (causal_mask) {
+                        add_binary_tile_init();
+                        add_binary_tile(i, aux_dst, i);
+                    } else {
+                        sfpu_bcast_row_init();
+                        sfpu_add_bcast_row(i, aux_dst);
+                    }
+                }
+                reconfig_data_format_srca(dfb_fused_attn, dfb_scale_mask);
+                // Without NUMERIC_STABLE dfb_x is dfb_exps: exp here, with no max to subtract.
+                if constexpr (!numeric_stable) {
+                    exp_tile_init<EXP_APPROX>();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        exp_tile<EXP_APPROX>(i);
+                    }
+                }
+                tile_regs_commit();
+                dfb_x_obj.reserve_back(static_cast<uint16_t>(n));
+                tile_regs_wait();
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    pack_tile(i, dfb_x);
+                }
+                tile_regs_release();
+                dfb_x_obj.push_back(static_cast<uint16_t>(n));
+            }
+            dfb_scale_mask_obj.pop_front(static_cast<uint16_t>(bs));
+        }
+#else
         // apply fused scale [*= 1/sqrt(...)]
 #ifdef ARCH_QUASAR
         pack_init(dfb_scale_mask);  // Quasar: retarget the packer to the scale-mask ring (see calc_numeric_stable)
@@ -467,6 +606,7 @@ void kernel_main() {
                 ckl::ReservePolicy::PerBlockSize,
                 ckl::PushPolicy::PerBlockSize,
                 ckl::DataFormatReconfig::Disabled)>{dfb_x_obj});
+#endif  // FP32_SFPU_PRE_EXP
 
 // add numeric_stable
 // fuse exp with sub tiles
@@ -575,6 +715,31 @@ void kernel_main() {
             }
 
             // last tile of the row gets the -inf padding mask
+#ifdef FP32_SFPU_PRE_EXP
+            // in0 unpacks to Dest, so the FPU cannot read it: add the mask's row 0 on the SFPU.
+            dfb_in0_obj.wait_front(1);
+            dfb_mask_padded_obj.wait_front(1);
+            tile_regs_acquire();
+            copy_init(dfb_in0);
+            copy_tile(dfb_in0, 0, 0);
+            reconfig_data_format_srca(dfb_in0, dfb_mask_padded);
+            copy_init(dfb_mask_padded);
+            copy_tile(dfb_mask_padded, 0, 1);
+            reconfig_data_format_srca(dfb_mask_padded, dfb_in0);
+            sfpu_bcast_row_init();
+            sfpu_add_bcast_row(0, 1);
+            if constexpr (!numeric_stable) {
+                exp_tile_init<EXP_APPROX>();
+                exp_tile<EXP_APPROX>(0);
+            }
+            tile_regs_commit();
+            dfb_x_obj.reserve_back(1);
+            tile_regs_wait();
+            pack_tile(0, dfb_x);
+            tile_regs_release();
+            dfb_x_obj.push_back(1);
+            dfb_in0_obj.pop_front(1);
+#else
             ckl::eltwise_chain(
                 ckl::IterationShape::one_tile(),
                 ckl::BinaryFpu<
@@ -588,6 +753,7 @@ void kernel_main() {
                 ckl::PackTile<ckl::output(
                     dfb_x, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>{
                     dfb_x_obj});
+#endif
 
 // add numeric_stable
 // fuse exp with sub tiles
@@ -642,7 +808,9 @@ void kernel_main() {
             dfb_exps,
             dfb_sum_scaler,
             dfb_recipsumexps,
-            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
+            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
+            compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            sum_fp32_mode>(
             dfb_exps_obj,
             dfb_sum_scaler_obj,
             dfb_recipsumexps_obj,
@@ -664,11 +832,49 @@ void kernel_main() {
 #ifdef ARCH_QUASAR
         pack_init(dfb_out0);  // Quasar: retarget the packer to the output (see calc_numeric_stable)
 #endif
+#ifdef FP32_SFPU_POST_EXP
+        // exps * (1/sum) on the SFPU from operands unpacked to Dest; output groups stay inside the writer's blocks.
+        {
+            constexpr std::uint32_t recip_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+            dfb_exps_obj.wait_front(static_cast<uint16_t>(Wt));
+            dfb_recipsumexps_obj.wait_front(1);
+            reconfig_data_format_srca(dfb_exps);
+            pack_reconfig_data_format(dfb_out0);
+            for (std::uint32_t blk = 0; blk < Wt; blk += ndst) {
+                const std::uint32_t bs = std::min(ndst, Wt - blk);
+                for (std::uint32_t sub = 0; sub < bs; sub += recip_dst) {
+                    const std::uint32_t n = std::min(recip_dst, bs - sub);
+                    tile_regs_acquire();
+                    copy_init(dfb_exps);
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        copy_tile(dfb_exps, blk + sub + i, i);
+                    }
+                    copy_init(dfb_recipsumexps);
+                    copy_tile(dfb_recipsumexps, 0, recip_dst);
+                    sfpu_bcast_col_init();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        sfpu_mul_bcast_col(i, recip_dst);
+                    }
+                    tile_regs_commit();
+                    dfb_out0_obj.reserve_back(static_cast<uint16_t>(n));
+                    tile_regs_wait();
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        pack_tile(i, dfb_out0);
+                    }
+                    tile_regs_release();
+                    dfb_out0_obj.push_back(static_cast<uint16_t>(n));
+                }
+            }
+            dfb_exps_obj.pop_front(static_cast<uint16_t>(Wt));
+            dfb_recipsumexps_obj.pop_front(1);
+        }
+#else
         ckl::mul<
             ckl::input(dfb_exps, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
             ckl::input(dfb_recipsumexps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
             ckl::output(dfb_out0, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
             ckl::IterationShape::tiles(Wt).block_size(ndst), dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj);
+#endif
 #endif  // EXACT_FP32_SOFTMAX
 
         // Realign CBs before the next row when Wt does not fill them exactly.
