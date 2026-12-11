@@ -61,7 +61,7 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
-template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false>
+template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false, std::uint32_t row_num_datums = TILE_C_DIM, bool row_ends_stream = true>
 inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
@@ -93,28 +93,57 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     tile block_ct_dim-1: row 64*(block_ct_dim-1), row 64*(block_ct_dim-1)+16
     This processes is repeated for each row of the block in dest.
     */
-    ckernel::ckernel_template tmp(
-        MOP_OUTER_LOOP,
-        MOP_INNER_LOOP,
-        TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0), // w cnt points to the next tile
-        TT_OP_PACR(
+    auto pacr = [](const std::uint32_t addr_mod, const std::uint32_t intf_sel, const std::uint32_t last)
+    {
+        return TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
             p_pacr::DST_ACCESS_STRIDED_MODE,
-            ADDR_MOD_0,
+            addr_mod,
             p_pacr::ADDR_CNT_CTXT_0,
             0,
-            PACK_INTF_SEL,
+            intf_sel,
             0,
             0,
             p_pacr::NO_CTXT_CTRL,
             0,
-            0));
+            last);
+    };
+    /*
+    ops[0] packs a row of a tile, ops[1] closes the row (ADDR_MOD_1 advances y_src to the next face-row),
+    ops[2] closes the face-row pass. Last ends the L1 stream; rows contiguous in L1 share one stream per pass.
+    A packer interface reads x_end + 1 consecutive datums, so a narrow row wider than a face reads 16 datums
+    of the left face on interface 0, then the rest of the right face on interface 1.
+    */
+    const std::uint32_t addr_mods[3] = {ADDR_MOD_0, ADDR_MOD_1, ADDR_MOD_1};
+    const std::uint32_t lasts[3]     = {0, row_ends_stream, 1};
+    std::uint32_t ops[3];
+    for (std::uint32_t i = 0; i < 3; i++)
+    {
+        if constexpr (narrow_row && (row_num_datums > FACE_C_DIM))
+        {
+            const std::uint32_t seq_start = ckernel::packer::replay_buf_offset + 2 + 4 * i;
+            load_replay_buf(
+                seq_start,
+                4,
+                [&]
+                {
+                    TT_INSN(pacr(ADDR_MOD_0, p_pacr::SINGLE_INTF_ACTIVE, 0));
+                    TTI_SETADCXX(p_setadc::PAC, row_num_datums - FACE_C_DIM - 1, 0x0);
+                    TT_INSN(pacr(addr_mods[i], 0b0010, lasts[i]));
+                    TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
+                });
+            ops[i] = TT_OP_REPLAY(seq_start, 4, 0, 0);
+        }
+        else
+        {
+            ops[i] = pacr(addr_mods[i], PACK_INTF_SEL, lasts[i]);
+        }
+    }
+
+    ckernel::ckernel_template tmp(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0), ops[0]); // w cnt points to the next tile
 
     /*
-    Since there are two inner loop operations, the instruction set by set_last_inner_loop_instr
-    will replace the second inner loop operation (in the last iteration, call the PACR instruction
-    with the Last bit set to 1 instead of 0 to close the row).
     The W counter CR shadow (W_Cr) is established by TT_SETADC(...SET_W...) in _llk_pack_untilize_
     before run() is called; the SETADCZW there only initializes Z.
     ADDRCRZW with increment 0 resets W to the stored W_Cr value at the start of each outer loop
@@ -137,31 +166,14 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
         });
 
     // After the inner loop finishes, update L1 address. The "advance Dst face-row" is folded
-    // into the row-closing PACR's AddrMod (ADDR_MOD_1, set below), so no INCADCXY end_op is needed.
-    tmp.set_end_op(TT_OP_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 0));
+    // into the row-closing PACR's AddrMod (ADDR_MOD_1), so no INCADCXY end_op is needed.
+    if constexpr (row_ends_stream)
+    {
+        tmp.set_end_op(TT_OP_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 0));
+    }
 
-    /*
-    Close the row in the block by setting the Last bit to 1 in the last inner loop instruction.
-    Use ADDR_MOD_1 so the packer auto-advances y_src by 1 (next row in face) post-PACR.
-    Revisit after #22820 to convert last_loop_op to constexpr.
-    */
-    std::uint32_t last_loop_op = TT_OP_PACR(
-        p_pacr::CFG_CTXT_0,
-        p_pacr::NO_ROW_PAD_ZERO,
-        p_pacr::DST_ACCESS_STRIDED_MODE,
-        ADDR_MOD_1,
-        p_pacr::ADDR_CNT_CTXT_0,
-        0,
-        PACK_INTF_SEL,
-        0,
-        0,
-        p_pacr::NO_CTXT_CTRL,
-        0,
-        1);
-
-    tmp.set_last_inner_loop_instr(last_loop_op);
-
-    tmp.set_last_outer_loop_instr(last_loop_op);
+    tmp.set_last_inner_loop_instr(ops[1]);
+    tmp.set_last_outer_loop_instr(ops[2]);
 
     tmp.program();
 }
@@ -208,7 +220,9 @@ inline void _llk_pack_untilize_init_(
 
     _llk_pack_untilize_configure_addrmod_();
 
-    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces);
+    // Narrow rows of a full-width block are contiguous in L1: one stream per pass, as a stream starts on a 16-byte boundary.
+    constexpr bool row_ends_stream = !narrow_row || (full_ct_dim != block_ct_dim);
+    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense, row_num_datums, row_ends_stream>(face_r_dim, num_faces);
 
     // Set CH0 Zstride = 2x16x16 faces, .z_src = {.incr = 1} jumps 2 faces
     std::uint32_t x_stride       = datum_size_in_bytes(pack_src_format);
@@ -226,12 +240,18 @@ inline void _llk_pack_untilize_init_(
         output_addr_offset = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * ((num_faces == 1) ? 1 : 2) * FACE_C_DIM);
     }
 
-    // Store 16B aligned row offset into a scratch cfg slot so the MOP replay buf can use
-    // CFGSHIFTMASK to do `THCON_SEC0_REG1_L1_Dest_addr += SCRATCH` per row.
+    LLK_ASSERT(
+        !narrow_row || !row_ends_stream || (SCALE_DATUM_SIZE(pack_dst_format, block_ct_dim * row_num_datums) % 16 == 0),
+        "narrow rows split into blocks must be whole 16-byte units");
+    LLK_ASSERT(!narrow_row || (row_num_datums <= FACE_C_DIM) || (num_faces > 1), "a narrow row wider than a face needs the right faces");
+
+    // Store the 16B aligned L1 step (per row, or per pass when rows share a stream) into a scratch cfg slot so
+    // CFGSHIFTMASK can do `THCON_SEC0_REG1_L1_Dest_addr += SCRATCH`.
     // ScratchIndex=0b11 in the CFGSHIFTMASK selects SCRATCH_SEC[CurrentThread]; pack thread
     // is TRISC2, so this slot is SCRATCH_SEC2.
-    TT_SETDMAREG(0, LOWER_HALFWORD(output_addr_offset / 16), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
-    TT_SETDMAREG(0, UPPER_HALFWORD(output_addr_offset / 16), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+    const std::uint32_t l1_step = (row_ends_stream ? 1 : face_r_dim) * output_addr_offset / 16;
+    TT_SETDMAREG(0, LOWER_HALFWORD(l1_step), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
+    TT_SETDMAREG(0, UPPER_HALFWORD(l1_step), 0, HI_16(p_gpr_pack::OUTPUT_ADDR_OFFSET));
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
     TTI_WRCFG(p_gpr_pack::OUTPUT_ADDR_OFFSET, 0, SCRATCH_SEC2_val_ADDR32);
     TTI_NOP;
@@ -240,7 +260,7 @@ inline void _llk_pack_untilize_init_(
     // Program packer to pack out the correct number of datums per row
     if constexpr (narrow_row)
     {
-        TTI_SETADCXX(p_setadc::PAC, row_num_datums - 1, 0x0);
+        TTI_SETADCXX(p_setadc::PAC, (row_num_datums > FACE_C_DIM ? FACE_C_DIM : row_num_datums) - 1, 0x0);
     }
     else
     {
@@ -303,6 +323,10 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     for (std::uint32_t face = 0; face < num_faces_per_rdim_tile; face++)
     {
         ckernel::ckernel_template::run();
+        if constexpr (narrow_row && (full_ct_dim == block_ct_dim))
+        {
+            TTI_REPLAY(ckernel::packer::replay_buf_offset, 2, 0, 0); // next pass starts a new stream
+        }
 
         TTI_INCADCZW(p_setadc::PAC, 0, 0, 0, 1);         // z cnt increments by 2xface_r_dimxFACE_C_DIM
         TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b0010); // reset ch0_y counters

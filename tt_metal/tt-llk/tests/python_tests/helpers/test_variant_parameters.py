@@ -2556,6 +2556,14 @@ class EMA_INTERLEAVED_INIT(TemplateParameter):
 
 
 @dataclass
+class PACK_UNTILIZE_ROW_DATUMS(TemplateParameter):
+    row_datums: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define PACK_UNTILIZE_ROW_DATUMS {self.row_datums}"
+
+
+@dataclass
 class TILE_DST_CT_OFFSET(TemplateParameter):
     tile_dst_ct_offset: int = 0
 

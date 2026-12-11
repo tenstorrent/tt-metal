@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from conftest import skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
@@ -32,6 +33,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    PACK_UNTILIZE_ROW_DATUMS,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
     generate_input_dim,
@@ -70,6 +72,7 @@ def test_pack_untilize(
     block_ct_dim=None,
     compile_time_formats=False,
     benchmark=PackUntilizeBenchmark.Functional,
+    row_datums=32,
 ):
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
@@ -146,6 +149,10 @@ def test_pack_untilize(
     generate_golden = get_golden_generator(UntilizeGolden)
 
     golden_tensor = generate_golden(src_A, formats.output_format, input_dimensions)
+    if row_datums < 32:
+        golden_tensor = golden_tensor.reshape(
+            input_dimensions[0], input_dimensions[1] // 32, 32
+        )[:, :, :row_datums].flatten()
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
@@ -176,6 +183,7 @@ def test_pack_untilize(
             NUM_FACES(4),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
+            *([PACK_UNTILIZE_ROW_DATUMS(row_datums)] if row_datums < 32 else []),
         ],
         "runtimes": [],
         "variant_stimuli": StimuliConfig(
@@ -209,10 +217,33 @@ def test_pack_untilize(
         configuration.run(perf_report)
         return
 
-    res_from_L1 = configuration.run().result
+    res_from_L1 = configuration.run().result[: len(golden_tensor)]
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# Each case fails on main (#59752): rows over 16 datums, rows not of whole 16-byte units, or both.
+@skip_for_wormhole
+@pytest.mark.parametrize(
+    "fmt, input_dimensions, row_datums",
+    [
+        (DataFormat.Float16_b, [32, 32], 12),
+        (DataFormat.Float16_b, [32, 32], 20),
+        (DataFormat.Float16_b, [32, 64], 24),
+        (DataFormat.Float16_b, [64, 64], 31),
+        (DataFormat.Fp8_e4m3, [32, 64], 20),
+    ],
+)
+def test_pack_untilize_narrow_row(fmt, input_dimensions, row_datums):
+    test_pack_untilize(
+        input_output_formats([fmt], same=True)[0],
+        DestAccumulation.No,
+        input_dimensions,
+        DestSync.Half,
+        0,
+        row_datums=row_datums,
+    )
