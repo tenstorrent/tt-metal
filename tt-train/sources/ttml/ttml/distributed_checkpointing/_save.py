@@ -54,6 +54,8 @@ from ._state_dict import (
     check_threads,
     collect_model,
     collect_optimizer,
+    filter_trainable_scalars,
+    frozen_param_names,
     is_structural_scalar,
     logical_bytes,
     only_trainable,
@@ -342,6 +344,7 @@ def save(
     # every rank before any rank reshards, or the ranks would go on with different modules gathered and, on a mesh
     # they share, different device allocations.
     ckpt_dir, user_header, train_state = group.phase("checking the arguments", check)
+    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
 
     def collect():
         reshard_fsdp_modules(model)
@@ -352,7 +355,9 @@ def save(
             state_live, scalars = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
         if trainable_only:
+            excluded = frozen_param_names(live_model)
             live = only_trainable(live)
+            scalars = filter_trainable_scalars(scalars, excluded)
         record = RankRecord.from_json(rank_record(rank, world_rank))
         hashes = [
             state_hash({k: v for k, v in train_state.items() if k == name}) for name in ("scheduler", "dataloader")
@@ -370,7 +375,6 @@ def save(
     stats["collect_s"] = time.perf_counter() - t0
     group.agree("the checkpoint directory", crc31(ckpt_dir), shown=ckpt_dir)
     group.agree("overwrite", int(bool(overwrite)), shown=bool(overwrite))
-    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
     # The index holds one copy of the optimizer's scalars, rank 0's; a rank whose optimizer differs (or that has none)
     # would load rank 0's steps and learning rates without a word. A param group's member list is per rank (a rank of
     # a multi-mesh world holds its own parameters) and is merged instead.

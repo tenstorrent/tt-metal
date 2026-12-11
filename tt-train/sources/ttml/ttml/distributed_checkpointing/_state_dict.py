@@ -248,6 +248,31 @@ def collect_model(model) -> list[LiveTensor]:
     return live
 
 
+def frozen_param_names(live: list[LiveTensor]) -> set[str]:
+    """The bare FQNs (without ``MODEL_PREFIX``, including tied aliases) of parameters in ``live`` that do not require
+    a gradient."""
+    names: set[str] = set()
+    for lt in live:
+        if lt.info.role == "param" and not lt.tensor.get_requires_grad():
+            for key in (lt.key, *lt.info.live_keys):
+                if key.startswith(MODEL_PREFIX):
+                    names.add(key[len(MODEL_PREFIX) :])
+    return names
+
+
+def filter_trainable_scalars(scalars: dict[str, Any], excluded: set[str]) -> dict[str, Any]:
+    """Drop ``excluded`` parameter names from structural param-group member lists in ``scalars``."""
+    if not excluded:
+        return scalars
+    filtered: dict[str, Any] = {}
+    for key, value in scalars.items():
+        if is_structural_scalar(key) and isinstance(value, str):
+            filtered[key] = "\n".join(n for n in value.split("\n") if n and n not in excluded)
+        else:
+            filtered[key] = value
+    return filtered
+
+
 def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
     """The parameters in ``live`` that require a gradient, every buffer, and the optimizer state of those parameters:
     what a run that freezes some parameters (a LoRA run's base) changes, so all that ``save`` and ``load`` need with
@@ -408,13 +433,14 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
         )
 
 
-def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None:
+def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool, *, excluded: set[str] = frozenset()) -> None:
     """The live optimizer's param groups must fit the checkpoint's: the same number of groups, and every live member
-    of a group among the checkpoint's members of that group. The checkpoint records each group's members over every
-    rank of the saving world (a rank of a multi-mesh world holds only its own), so one rank's optimizer may hold fewer
-    (under ``strict``, ``check_member_union`` then requires the ranks to hold every one between them), while a param
-    in another group, or one the checkpoint never saw, is refused. Checked before any tensor is placed, so a mismatch
-    leaves the model and optimizer untouched.
+    of a group (excluding ``excluded``, e.g. frozen parameters under ``trainable_only``) among the checkpoint's members
+    of that group. The checkpoint records each group's members over every rank of the saving world (a rank of a
+    multi-mesh world holds only its own), so one rank's optimizer may hold fewer (under ``strict``,
+    ``check_member_union`` then requires the ranks to hold every one between them), while a param in another group, or
+    one the checkpoint never saw, is refused. Checked before any tensor is placed, so a mismatch leaves the model and
+    optimizer untouched.
 
     A checkpoint without optimizer scalars was saved without an optimizer. A strict load refuses it when the live
     optimizer records param groups: an optimizer whose state is scalars only (SGD without momentum, say) would
@@ -449,7 +475,7 @@ def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None
             )
             continue
         saved_set = {n for n in saved.split("\n") if n}
-        live_set = {n for n in live_members.split("\n") if n}
+        live_set = {n for n in live_members.split("\n") if n and n not in excluded}
         extra = live_set - saved_set
         if extra:
             raise CheckpointError(
@@ -458,15 +484,15 @@ def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None
             )
 
 
-def live_group_members(optimizer) -> dict[str, list[str]]:
-    """The live optimizer's members per param group (the group's index as a string), for ``check_member_union``; a
-    group without a member list is left out."""
+def live_group_members(optimizer, *, excluded: set[str] = frozenset()) -> dict[str, list[str]]:
+    """The live optimizer's members per param group (the group's index as a string), excluding ``excluded``, for
+    ``check_member_union``; a group without a member list is left out."""
     state = optimizer.get_state_dict()
     members: dict[str, list[str]] = {}
     for group in range(int(state.get("num_param_groups") or 0)):
         names = state.get(f"param_groups.{group}.params")
         if names is not None:
-            members[str(group)] = sorted(n for n in names.split("\n") if n)
+            members[str(group)] = sorted(n for n in names.split("\n") if n and n not in excluded)
     return members
 
 

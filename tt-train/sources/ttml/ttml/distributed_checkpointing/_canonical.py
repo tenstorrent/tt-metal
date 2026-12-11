@@ -96,9 +96,14 @@ _DEFAULT_ROLE = _DefaultRole()
 def _validate_names(names: Iterable[str] | None) -> set[str] | None:
     if names is None:
         return None
-    if isinstance(names, (str, bytes)):
+    if isinstance(names, (str, bytes, bytearray)):
         raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    return set(names)
+    result: set[str] = set()
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"names must contain only str parameter names, not {type(name).__name__}")
+        result.add(name)
+    return result
 
 
 def _param_name_map(params: list[LiveTensor]) -> dict[str, LiveTensor]:
@@ -221,12 +226,12 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order.
 
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
-    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and copying
-    for each alias after the first so callers can edit yielded arrays independently). Each parameter is read to the
-    host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this rank holds every
-    parameter whole all work and a replicated weight is read once; then its declared layout puts it in canonical order.
-    One parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a pure read (any
-    subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
+    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
+    independent copies when multiple aliases are requested so callers can edit yielded arrays in place). Each parameter
+    is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this
+    rank holds every parameter whole all work and a replicated weight is read once; then its declared layout puts it in
+    canonical order. One parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a
+    pure read (any subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
     wanted = _validate_names(names)
     check_fsdp_resharded(model)
     params = [live for live in collect_model(model) if live.info.role == "param"]
@@ -241,8 +246,9 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
         canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
+        last = len(req_names) - 1
         for index_in_req, name in enumerate(req_names):
-            yield (name, canonical if index_in_req == 0 else canonical.copy())
+            yield (name, canonical if index_in_req == last else canonical.copy())
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -278,7 +284,7 @@ def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.nda
         supported = ", ".join(sorted(LOGICAL_DTYPES))
         raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {target_dtype}")
     target = np.dtype(LOGICAL_DTYPES[target_dtype])
-    native = arr.dtype.newbyteorder("=")
+    native = arr.dtype if arr.dtype.byteorder in ("=", "|") else arr.dtype.newbyteorder("=")
     if target_dtype in _FLOAT_DTYPES:
         if native not in _FLOAT_INPUT_DTYPES:
             if np.issubdtype(native, np.floating):
@@ -296,7 +302,7 @@ def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.nda
                 f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
             )
         return typed
-    if not np.issubdtype(native, np.integer):
+    if native.kind not in ("i", "u"):
         raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
     if native != target and arr.size > 0:
         bounds = np.iinfo(target)
@@ -312,12 +318,14 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them, or any tied alias
     recorded in ``live_keys``) into the live ``model``: the inverse of ``canonical_parameters``. Each array is laid out
     for its parameter's parallelism (a fused weight's segments interleaved per TP shard, a padded vocab with zero
-    padding rows) and distributed as the parameter is, every device getting its own piece. Supports every checkpointable
-    parameter dtype (``NUMPY_CARRIERS``): floating parameters (``BF16``, ``F32``) accept ``bfloat16``, ``float16`` and
-    ``float32`` arrays and refuse ``float64`` downcasts, integer/bool arrays, non-finite inputs, and conversions that
-    overflow to non-finite values; integer parameters accept integer arrays whose values fit in the target range. Every
-    array is checked before any parameter is written, so each rank holds every array, whole, in host memory until the
-    call returns; to bound that for a full model, assign the parameters in batches (each call is a collective).
+    padding rows) and distributed as the parameter is, every device getting its own piece. Lower-rank arrays with
+    omitted leading size-1 dimensions (e.g. ``(out, in)`` for a ``[1, 1, out, in]`` weight) are reshaped to the
+    parameter's canonical shape. Supports every checkpointable parameter dtype (``NUMPY_CARRIERS``): floating
+    parameters (``BF16``, ``F32``) accept ``bfloat16``, ``float16`` and ``float32`` arrays and refuse ``float64``
+    downcasts, integer/bool arrays, non-finite inputs, and conversions that overflow to non-finite values; integer
+    parameters accept integer arrays whose values fit in the target range. Every array is checked before any parameter
+    is written, so each rank holds every array, whole, in host memory until the call returns; to bound that for a full
+    model, assign the parameters in batches (each call is a collective).
 
     Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
     arrays and equal values in the same order; ranks agree on a hash of that list (including a CRC32 of each array's
@@ -330,6 +338,8 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
         converted: dict[str, np.ndarray] = {}
         signature: list[tuple] = []
         for name, array in arrays.items():
+            if not isinstance(name, str):
+                raise TypeError(f"parameter names must be str, not {type(name).__name__}")
             arr = np.asarray(array)
             converted[name] = arr
             # Bytes through a uint8 view: ml_dtypes' bfloat16 has no buffer protocol.
@@ -480,16 +490,16 @@ def iter_canonical(
     ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role.
     Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
     ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
-    including tied aliases recorded in ``live_keys``, reading the entry once and copying for each alias after the first)
-    keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before anything is read. The index is
-    read once; each entry's bytes are read only when it is reached, and entries left out are never read. One array is
-    held at a time."""
+    including tied aliases recorded in ``live_keys``, reading the entry once and yielding independent copies when
+    multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before
+    anything is read. The index is read once; each entry's bytes are read only when it is reached, and entries left out
+    are never read. One array is held at a time."""
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
         default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
         effective_role: str | None = None if names is not None else default_role
     else:
-        if role is not None and role not in _VALID_ROLES:
+        if role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
             raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
         effective_role = role
     wanted = _validate_names(names)
@@ -519,8 +529,9 @@ def iter_canonical(
             canonical = to_canonical(
                 _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
             )
+            last = len(req_names) - 1
             for index_in_req, name in enumerate(req_names):
-                yield (name, canonical if index_in_req == 0 else canonical.copy())
+                yield (name, canonical if index_in_req == last else canonical.copy())
     finally:
         for fd, _, _ in files.values():
             os.close(fd)
