@@ -29,9 +29,19 @@ void kernel_main() {
 #else
     constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
 #endif
-    DataflowBuffer cb_post_lhs(cb_post_lhs_id);
-    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+    DataflowBuffer cb_pre_lhs(cb_pre_lhs_id);
+    DataflowBuffer cb_pre_rhs(cb_pre_rhs_id);
     DataflowBuffer cb_out(dfb::out);
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer cb_post_lhs(cb_post_lhs_id);
+#else
+    auto& cb_post_lhs = cb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+#else
+    auto& cb_post_rhs = cb_pre_rhs;
+#endif
 
     // FPU operands are unpacked from these CBs straight into srcA/srcB, so the swapped
     // order has to hold for the format setup and the LLK init too, not just the op call.
@@ -61,12 +71,12 @@ void kernel_main() {
     binary_tiles_init<true, BINARY_OP_TYPE>(cb_op_a.get_id(), cb_op_b.get_id());
 #endif
 
-    PREPROCESS(RHS, DataflowBuffer(cb_pre_rhs_id), cb_post_rhs, cb_out, 1);
+    PREPROCESS(RHS, cb_pre_rhs, cb_post_rhs, cb_out, 1);
     cb_post_rhs.wait_front(1);
 
     // Inline lambda to process n tiles with the scalar value
     auto process_tiles = [&](uint32_t n) {
-        PREPROCESS(LHS, DataflowBuffer(cb_pre_lhs_id), cb_post_lhs, cb_out, n);
+        PREPROCESS(LHS, cb_pre_lhs, cb_post_lhs, cb_out, n);
         cb_post_lhs.wait_front(n);
 
         cb_out.reserve_back(n);
