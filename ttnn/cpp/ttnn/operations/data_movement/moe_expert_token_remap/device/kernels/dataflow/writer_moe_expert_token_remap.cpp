@@ -35,8 +35,8 @@ void kernel_main() {
     DataflowBuffer local_experts_dfb(dfb::local_experts);
     DataflowBuffer metadata_dfb(dfb::metadata);
     DataflowBuffer data_dfb(dfb::data);
-    Scratchpad<uint8_t> output_mapping_sp(scratch::output_mapping);
-    Scratchpad<uint8_t> output_reduced_sp(scratch::output_reduced);
+    Scratchpad<data_addr_t> output_mapping_sp(scratch::output_mapping);
+    Scratchpad<uint16_t> output_reduced_sp(scratch::output_reduced);
 
     // scratch space for mapping
     const uint32_t output_l1_addr =
@@ -45,7 +45,12 @@ void kernel_main() {
     // scratch space for reduction
     const uint32_t reduced_l1_addr =
         static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_reduced_sp.local_mem()));
-    tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+    // On Quasar DM, CPU stores to the scratchpads are cached: releasing each lock below writes them to L1
+    // before the NoC scatters into the scratchpad or writes it out.
+    {
+        const auto reduced_lock = output_reduced_sp.scoped_lock(0, num_local_experts);
+        tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+    }
     auto reduced_l1_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(reduced_l1_addr);
 
     local_experts_dfb.wait_front(1);
@@ -58,7 +63,10 @@ void kernel_main() {
         const uint32_t metadata_l1_addr = metadata_dfb.get_read_ptr();
         auto metadata_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(metadata_l1_addr);
 
-        tt::data_movement::common::fill_with_val<data_addr_t>(output_l1_addr, num_local_experts, 0);
+        {
+            const auto output_mapping_lock = output_mapping_sp.scoped_lock(0, num_local_experts);
+            tt::data_movement::common::fill_with_val<data_addr_t>(output_l1_addr, num_local_experts, 0);
+        }
 
         bool found = false;
         for (uint32_t e = 0; e < num_local_experts; ++e) {
@@ -75,6 +83,7 @@ void kernel_main() {
                 tt::data_movement::common::tt_memmove<false, false, false, datum_size_bytes>(
                     noc, output_l1_element_addr, topk_l1_addr, datum_size_bytes);
 
+                const auto reduced_lock = output_reduced_sp.scoped_lock(e, 1);
                 reduced_l1_ptr[e] = 1;
             }
         }
@@ -107,7 +116,10 @@ void kernel_main() {
             // WAR on reduced_l1_addr, same as the mapping path: flush (source read) is enough here,
             // final landing is drained after the loop.
             noc.async_writes_flushed();
-            tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+            {
+                const auto reduced_lock = output_reduced_sp.scoped_lock(0, num_local_experts);
+                tt::data_movement::common::fill_with_val<uint16_t>(reduced_l1_addr, num_local_experts, 0u);
+            }
             reduction_count = 0;
         }
 
