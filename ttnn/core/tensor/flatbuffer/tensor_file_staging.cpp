@@ -205,6 +205,10 @@ struct ReadChunk {
 std::optional<Tensor> load_tensor_file_staged(
     int fd, size_t file_size, std::string_view file_name, tt::tt_metal::distributed::MeshDevice* device) {
     TT_FATAL(device != nullptr, "Staged tensor loads need a device");
+    // A host with no devices in the mesh uploads nothing, so reading the file ahead of the upload would be wasted.
+    if (device->is_remote_only()) {
+        return std::nullopt;
+    }
     const auto params = tt::tt_metal::experimental::GetMemoryPinningParameters(*device);
     if (params.max_pins == 0 || !params.can_map_to_noc) {
         return std::nullopt;
@@ -225,9 +229,8 @@ std::optional<Tensor> load_tensor_file_staged(
     const uint64_t data_size = file_size - data_offset;
     const auto extents = shard_extents(fb_tensor, data_size);
     // A file that holds other hosts' shards keeps the mapped path, which reads only the shards this host uploads.
-    // A single shard is replicated to every device, so it is always needed.
-    // Locality comes from the per-device view because the local coordinate range throws on a host with no devices
-    // in the mesh and covers remote devices when the local ones do not form a rectangle.
+    // A single shard is replicated to every device, so it is always needed. Locality is checked per coordinate, as
+    // host buffers created from the device view do, because the local devices need not form a rectangle.
     if (extents.size() > 1) {
         const auto& view = device->get_view();
         const auto locality = tt::tt_metal::DistributedHostBuffer::create(view);
