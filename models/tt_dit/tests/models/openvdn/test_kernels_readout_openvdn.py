@@ -257,6 +257,27 @@ def test_readout_fused_kernel(mesh_device):
         except AssertionError as e:
             failures.append(str(e))
 
+    # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
+    # ungated kernel's fp32 readout times the gate, rounded once.
+    fs, slots, row0s, totals = 24, 96, 128, 2560
+    q_s = _to_device(torch.randn(1, 1, totals, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16)
+    st_s = _to_device(torch.randn(fs, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    g_s_t = torch.sigmoid(torch.randn(1, 1, totals, h * HEAD_DIM, generator=gen)).bfloat16()
+    g_s = _to_device(g_s_t, mesh_device, ttnn.bfloat16)
+    o32 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_s, st_s, w_tt, o32, row0=row0s, frame_stride=slots)
+    emu_s = (ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)).bfloat16()
+    for gate_mode, gate_pass in ((3, False), (2, False), (1, True)):
+        o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        kernels.readout_fused(
+            q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s, gate_mode=gate_mode, gate_pass=gate_pass
+        )
+        got = ttnn.to_torch(o16).reshape(totals, -1)
+        bad = int((got != emu_s).sum())
+        logger.info(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} of {got.numel()} differ")
+        if bad:
+            failures.append(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} differ")
+
     # Timing probes (results not checked): the time each part adds, by leaving it out.
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
         probe_ms = _traced_ms(mesh_device, fused(skip=skip))
