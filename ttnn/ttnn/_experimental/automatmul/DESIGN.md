@@ -6133,6 +6133,12 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     three dt_up m1024 strips 11 x 10 3 / 13 -> 12 x 8 4 / 11, l70_wo_p1k and l70_ff2_p4k both layouts, q27_down_p256,
     q27_o_p512 and q27_gateup_p4k strips, trb_n2k_m32. Device check: 273557 (QB2) / 273558 (Galaxy), pwr vs WRDOOR=0
     (il0's pricing) vs tt, AMM_CKC=1; the change lands only if no changed pick is slower than its il0 pick.
+  - **Held (2026-12-11).** 273557 d0 (QB2 p03t06, in place, a / b means): two changed picks are slower than il0's:
+    notra_m128_k4096 BANDS -> 2D 1 / 3 ibw 16 22.50 vs 18.43 us (+22 %; priced 19.25 vs 19.24), w32_m1024 2D 6 / 16 1 x 3
+    vs 6 / 8 1 x 2 97.50 vs 89.19 (+9 %, and 1.09 of tt; priced as a tie). The door form is probe-confirmed but held: its
+    higher 2 KB cost turns near-ties toward deep blocks (ibw 16) that the model under-prices in every layout (il_q27
+    m128 2 / 16 priced 55.4, measured 60.3; il_head 18 / 16 on the Galaxy chip). It lands together with that deep-block
+    term (round 17). The release candidate stays il0.
   - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
