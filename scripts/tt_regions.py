@@ -13,6 +13,7 @@ eval_test_runner.sh call then leases ONE free region, runs on it, and frees it o
       "description": "LoudBox as two 1x4 rings",          # optional, free text
       "mesh_graph_desc": "lb_1x4_ring.textproto",          # optional default for every region
       "reset": "boards",                                   # optional default: boards | host (see below)
+      "machine_reset": "tt-smi -glx_reset",               # optional: whole-machine recovery at safe points (below)
       "env": {"SOME_VAR": "1"},                            # optional env for every region
       "regions": [
         {"name": "lb0", "devices": [0, 1, 2, 3], "mesh_shape": [1, 4]},
@@ -32,12 +33,17 @@ reset: "boards" resets only the region's boards (tt-smi -r <ids>; LoudBox / Quie
 boards only reset as a whole: a reset waits until every other region is idle and resets the host. "none" (a Galaxy:
 agents must not reset it; recovery is the site's recover-hosts): never reset; a clean run releases the region as it
 is, and a hang quarantines it (leasing skips it while its dirty flag exists).
+machine_reset (opt-in, a machine the infra may recover itself, e.g. a Galaxy whose owner allows "tt-smi -glx_reset"):
+the command that resets the WHOLE machine. eval_test_runner.sh runs it at the start of a golden run when a region is
+quarantined: new leases hold off, it waits for every running region job, resets, checks every chip came back, and
+clears the quarantine flags (tt-device-lock.sh tt_device_machine_reset_if_quarantined). Never mid-test.
 
 Commands:
     tt_regions.py check <file>                   validate; print the regions
     tt_regions.py shell <file> [name[,name...]]  one tab-separated line per region for tt-device-lock.sh:
                                                  name, devices (csv), reset, shell export statements
     tt_regions.py count <file> [names]           number of regions (what a caller can run in parallel)
+    tt_regions.py machine-reset <file>           the machine_reset command (empty when the file has none)
     tt_regions.py gen --shape RxC [--mesh-graph-desc P] [--system-mesh-graph-desc P] [--fabric F] [--out F]
                                                  carve the whole machine into RxC submeshes on the device and
                                                  write a regions file (needs ttnn and an idle machine; the
@@ -137,8 +143,32 @@ def overlaps(regions):
     return out
 
 
+def machine_reset_of(path):
+    """The regions file's machine_reset command, or None."""
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise RegionsError(f"cannot read regions file {path}: {e}")
+    cmd = doc.get("machine_reset") if isinstance(doc, dict) else None
+    if cmd is None:
+        return None
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise RegionsError(f"{path}: 'machine_reset' must be a non-empty command string")
+    return cmd.strip()
+
+
+def cmd_machine_reset(args):
+    cmd = machine_reset_of(args.file)
+    if cmd:
+        print(cmd)
+    return 0
+
+
 def cmd_check(args):
     regions = load(args.file, args.names)
+    mr = machine_reset_of(args.file)
+    if mr:
+        print(f"machine_reset: {mr} (at the start of a golden run, when a region is quarantined)")
     for r in regions:
         mgd = r["env"].get("TT_MESH_GRAPH_DESC_PATH", "(system default)")
         print(
@@ -211,6 +241,8 @@ def cmd_gen(args):
     }
     if args.mesh_graph_desc:
         doc["mesh_graph_desc"] = str(_resolve_path(args.mesh_graph_desc, Path.cwd()))
+    if args.machine_reset:
+        doc["machine_reset"] = args.machine_reset
     text = json.dumps(doc, indent=2) + "\n"
     if args.out:
         Path(args.out).write_text(text)
@@ -228,6 +260,9 @@ def main(argv=None):
         s.add_argument("file")
         s.add_argument("names", nargs="?", default="")
         s.set_defaults(fn=fn)
+    m = sub.add_parser("machine-reset")
+    m.add_argument("file")
+    m.set_defaults(fn=cmd_machine_reset)
     g = sub.add_parser("gen")
     g.add_argument("--shape", required=True, help="submesh shape RxC, e.g. 1x4")
     g.add_argument("--mesh-graph-desc", help="descriptor each region opens with (e.g. a 1x4 ring)")
@@ -244,6 +279,8 @@ def main(argv=None):
         choices=RESET_SCOPES,
         help="default: none for more than 8 chips (a Galaxy: no agent reset), else boards",
     )
+    g.add_argument("--machine-reset", help="whole-machine reset command the infra may run at safe points "
+                   "(e.g. 'tt-smi -glx_reset'); omitted = never")
     g.add_argument("--prefix", default="r")
     g.add_argument("--out")
     g.set_defaults(fn=cmd_gen)

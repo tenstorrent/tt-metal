@@ -24,6 +24,12 @@
 # Galaxy: no agent may reset it; recovery is the site's recover-hosts) is never reset: a clean run releases it as it
 # is, and a run that left it dirty (a hang) QUARANTINES it -- leasing skips it until it is recovered (its
 # /tmp/tt-device.dirty.<chips> flag removed), and fails once every region of the pool is quarantined.
+#
+# tt_device_machine_reset_if_quarantined   opt-in recovery: a regions file with "machine_reset": "<command>" (a Galaxy
+#                        whose owner allows "tt-smi -glx_reset") lets the caller reset the whole machine at a safe
+#                        point (eval_test_runner.sh: the start of a golden run, before any lease) when a region is
+#                        quarantined. New leases hold off, it waits for every running region job (exclusive host
+#                        lock), runs the command, checks every chip came back, and clears the quarantine flags.
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -189,6 +195,56 @@ tt_device_lock_chips() {
         fi
         fd=$((fd + 1))
     done
+}
+
+# Quarantine flags (left-over dirty flags: no run holds any of their chips), one per line.
+_tt_device_leftover_flags() {
+    local f c
+    for f in /tmp/tt-device.dirty.*; do
+        [[ -e "$f" ]] || continue
+        if ( for c in $(tr '-' ' ' <<< "${f#/tmp/tt-device.dirty.}"); do
+                 [[ "$c" =~ ^[0-9]+$ ]] || exit 1
+                 exec {fd}<"/tmp/tt-device.lock.chip$c" 2>/dev/null || exit 1
+                 flock -n "$fd" || exit 1
+             done ); then
+            echo "$f"
+        fi
+    done
+}
+
+tt_device_machine_reset_if_quarantined() {
+    [[ -n "${TT_DEVICE_REGIONS:-}" ]] || return 0
+    local helper cmd n0 n1 rc=0 fd
+    helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/tt_regions.py"
+    cmd="$(python3 -I "$helper" machine-reset "$TT_DEVICE_REGIONS" 2>/dev/null)" || return 0
+    [[ -n "$cmd" ]] || return 0
+    [[ -n "$(_tt_device_leftover_flags)" ]] || return 0
+    echo "tt-device-lock: quarantined: $(_tt_device_leftover_flags | sed 's|/tmp/tt-device.dirty.||' | paste -sd' '); waiting for the running region jobs, then '$cmd'" >&2
+    (umask 000 && echo $$ > "$TT_DEVICE_RESET_PENDING") 2>/dev/null
+    [[ -e /tmp/tt-device.lock ]] || (umask 000 && : >> /tmp/tt-device.lock) 2>/dev/null
+    exec {fd}</tmp/tt-device.lock
+    flock -x "$fd"
+    # Holding the host lock exclusively, no region job runs: every dirty flag left is a quarantine.
+    if compgen -G "/tmp/tt-device.dirty.*" > /dev/null; then
+        n0=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
+        local t0=$SECONDS
+        bash -c "$cmd" >&2; rc=$?
+        n1=$(ls /dev/tenstorrent 2>/dev/null | wc -l)
+        if [[ $rc -eq 0 && $n1 -ge $n0 ]]; then
+            rm -f /tmp/tt-device.dirty.*
+            echo "tt-device-lock: machine reset done in $((SECONDS - t0)) s ($n1 devices); quarantine cleared" >&2
+            if [[ -n "${TT_DEVICE_TIMING_LOG:-}" ]]; then
+                printf '{"event":"machine_reset","at_ms":%s,"seconds":%d,"devices":%d}\n' "$(date +%s%3N)" "$((SECONDS - t0))" "$n1" \
+                    >> "$TT_DEVICE_TIMING_LOG" 2>/dev/null || true
+            fi
+        else
+            echo "tt-device-lock: machine reset FAILED (exit $rc, devices $n0 -> $n1): the quarantine stays" >&2
+            rc=1
+        fi
+    fi
+    flock -u "$fd"; exec {fd}<&-
+    rm -f "$TT_DEVICE_RESET_PENDING"
+    return $rc
 }
 
 # reset=none: this machine is never reset by an agent (tt_device_reset refuses; a clean run is released as it is).
