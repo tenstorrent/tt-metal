@@ -142,7 +142,6 @@ def _config(case):
     config, _ = ssmax_lerope_config_weights(weights_case)
     chunk = _DIRECT_Q_CASES[weights_case][2]
     config.case = case
-    config.num_key_value_heads = config.num_attention_heads  # the oracle's MHA check; ttMLA does not read it
     config.index_topk = topk
     config.max_seq_len = _CHUNKS * chunk
     return config, chunk
