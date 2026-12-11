@@ -6578,6 +6578,17 @@ balanced sequence, a prefetch every few blocks: lam is the mix's, not the always
   cycle's root is <= lam*, so lam rises through them to lam* in finitely many steps. Before this the terms were read at
   a non-steady window period (a period-4 case: lam 1.359 against the simulated 1.4306, now 1.4306). Check: the
   free-policy inconsistent cases without prefetch fell from 141k to 98 calls; consistent cases' span rms 0.23 %.
+- Open, mechanism 4 (the in0 prefetch's limit cycle), not closed. With in0 the bottleneck the choices are not a mix
+  of two per-block costs: a rate balance (the prefetch fraction where in0's rate meets compute's) gives the
+  always-policy's lam, which is low. Case (Mt 16, Kt 128, Nt 64, pcm 2, pcn 6, ibw 8, fp32 in0, f 1.35): t_blk 2.448,
+  the in0 stream n tp 2.368 per block. While it prefetches, in0's stream outruns compute, and its check time's margin
+  over the slot-free time Cs_end[k-2] falls by t_blk - n tp = 0.080 per block. Once it is negative the kernel's
+  one-instant check fails. It does not wait: it skips the prefetch, so the next iteration reads two blocks serially
+  (busy 4.74), compute stalls by 1.52 and the margin is restored. The orbit: prefetch 1,1,1,0, block
+  intervals 2.448 x 3 then 3.97, lam = t_blk + stall / q = 2.83 (q = 4) against 2.448 always-prefetch. Its closed form
+  is the orbit length of this margin map, q = 1 + ceil(margin after the catch-up / (t_blk - n tp)), with the stall and
+  the restored margin from the catch-up iteration's equations: not yet derived. These cases (the dt_dn / dt_up fp32
+  m1024 shapes, pcm 2 pcn 6 ibw 8) carry the estimate-level misses (top-10 rms up to 1.7 %).
 
 ## 3. Rejected or removed: do not retry
 
