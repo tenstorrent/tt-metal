@@ -215,4 +215,7 @@ void kernel_main() {
             pack_untilize_uninit(dfb::output_e4m3);
         }
     }
+    // The scaler tile is waited once and reused for every block; pop it so the buffer is left balanced
+    // (Quasar's kernel exit waits for every bound DFB to drain).
+    dfb_scaler.pop_front(1);
 }

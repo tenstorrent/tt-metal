@@ -141,4 +141,19 @@ void kernel_main() {
             cb_normalized_scores);
         blocks::scale(cb_normalized_scores, cb_route_scale_scalar, cb_out_weights);
     }
+
+    // The writer pushes the scalars, and on the grouped path the index templates, once; pop them so every DFB
+    // is left balanced (Quasar's kernel exit waits for every bound DFB to drain).
+    cb_reduce_ones_scalar.wait_front(1);
+    cb_reduce_ones_scalar.pop_front(1);
+    cb_epsilon_scalar.wait_front(1);
+    cb_epsilon_scalar.pop_front(1);
+    cb_route_scale_scalar.wait_front(1);
+    cb_route_scale_scalar.pop_front(1);
+    if constexpr (n_groups != 1) {
+        cb_expert_index_template.wait_front(width_tiles);
+        cb_expert_index_template.pop_front(width_tiles);
+        cb_group_index_template.wait_front(1);
+        cb_group_index_template.pop_front(1);
+    }
 }
