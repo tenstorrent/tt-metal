@@ -296,6 +296,7 @@ std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t bloc
     }
 }
 
+template <bool next_block_follows>
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
     _llk_pack_untilize_wrapper_<
@@ -307,7 +308,8 @@ inline void untilize_block(std::uint32_t output_address, std::uint32_t output_fo
         TILE_DST_CT_OFFSET,
         false /* dense */,
         PACK_UNTILIZE_SRC_DATUM_SIZE,
-        PACK_UNTILIZE_DST_DATUM_SIZE>(output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+        PACK_UNTILIZE_DST_DATUM_SIZE,
+        next_block_follows>(output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -352,7 +354,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        untilize_block(pack_address(params, rt, block, num_faces, formats.pack_dst), formats.pack_dst, num_faces);
+                        const std::uint32_t pack_addr = pack_address(params, rt, block, num_faces, formats.pack_dst);
+                        if (!PACK_UNTILIZE_IS_PERF && block + 1 < pack_untilize_blocks_per_row())
+                        {
+                            untilize_block<true>(pack_addr, formats.pack_dst, num_faces);
+                        }
+                        else
+                        {
+                            untilize_block<false>(pack_addr, formats.pack_dst, num_faces);
+                        }
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
