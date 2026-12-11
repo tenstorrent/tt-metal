@@ -249,7 +249,7 @@ def delta_solve(
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
     key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None,
-           _solve_skip(), _solve_one_init(), _solve_group_seed())
+           _solve_skip(), *(_solve_flag(n) for n in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")))
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
@@ -285,14 +285,11 @@ def _solve_skip() -> int:
     return int(os.environ.get("OPENVDN_SOLVE_SKIP", "0"))
 
 
-def _solve_group_seed() -> bool:
-    """`OPENVDN_SOLVE_GROUP_SEED=1`: a half block's DST seed copies grouped by buffer (one copy init per group)."""
-    return os.environ.get("OPENVDN_SOLVE_GROUP_SEED", "0") == "1"
-
-
-def _solve_one_init() -> bool:
-    """`OPENVDN_SOLVE_ONE_INIT=1`: one matmul init per half block for its three split products."""
-    return os.environ.get("OPENVDN_SOLVE_ONE_INIT", "0") == "1"
+def _solve_flag(name: str) -> bool:
+    """`OPENVDN_SOLVE_<name>=0/1` for the delta solve's options (see delta_solve_compute.cpp): ONE_INIT (one matmul
+    init per half block), GROUP_SEED (seed copies grouped by buffer), FAST_ONCE (the once-per-matrix splits in DST),
+    EYE_MM (E's identity by a matmul instead of seed copies). Default off."""
+    return os.environ.get(f"OPENVDN_SOLVE_{name}", "0") == "1"
 
 
 #: delta-solve programs by shape and options; the device is held so its id is not reused.
@@ -316,6 +313,7 @@ def _delta_solve_program(
         _cb(3, f32, 3, cores),  # constants
         _cb(4, f32, 1, cores),  # reader scratch
         _cb(5, f32, 1, cores),  # the residual's sums of squares (stop)
+        _cb(23, bf16, 3, cores),  # [I, 0, I] (EYE_MM)
         _cb(6, f32, 16, cores),  # fp32 staging
         _cb(8, bf16, 16, cores),  # M hi
         _cb(9, bf16, 16, cores),  # M lo
@@ -354,7 +352,8 @@ def _delta_solve_program(
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place
-            + [int(dst_split), int(stop), _solve_skip(), int(_solve_one_init()), int(_solve_group_seed())],
+            + [int(dst_split), int(stop), _solve_skip()]
+            + [int(_solve_flag(name)) for name in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")],
             runtime_args=ttnn.RuntimeArgs(),
             config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),
