@@ -401,7 +401,7 @@ def test_decoder_block_dynamic_length(mesh_device, capacity, expect_error):
         return block
 
     line_rs = CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Ring)
-    line_rs.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear)
+    line_rs.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
     default, dynamic = build(ctx), build(dataclasses.replace(ctx, ccl_manager=line_rs, dynamic_length=True))
     added = []
     # Rows per chip: long, short (the K rotation's second program: its rows no longer exceed head_dim), then both
