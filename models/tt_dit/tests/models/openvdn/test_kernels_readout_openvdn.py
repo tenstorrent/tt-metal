@@ -209,7 +209,8 @@ def test_readout_fused_kernel(mesh_device):
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     fused()()
     ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
-    emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
+    product = ungated * gate_t.float().reshape(total, -1)
+    emulated, emulated_away = product.bfloat16(), _bf16_away(product)
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
     def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0, gate_mode: int = 2):
@@ -242,7 +243,7 @@ def test_readout_fused_kernel(mesh_device):
         fused_gated(gate_pass)()
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        mismatches = int((gated != emulated).sum())
+        mismatches = min(int((gated != emulated).sum()), int((gated != emulated_away).sum()))
         gated_ms = _traced_ms(mesh_device, fused_gated(gate_pass))
         logger.info(
             f"readout fused gated (gate_pass={gate_pass}): {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs "
@@ -277,21 +278,21 @@ def test_readout_fused_kernel(mesh_device):
 
     gate_chain_tt = chain_gate()
     ref_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt)
+    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt, fast=False)
     in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gate_rows():
-        return kernels.readout_fused(
-            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+    def fused_gate_rows(fast: bool = True):
+        return lambda: kernels.readout_fused(
+            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt), fast=fast
         )
 
-    fused_gate_rows()
+    fused_gate_rows(False)()
     ttnn.synchronize_device(mesh_device)
     ref = ttnn.to_torch(ref_tt).reshape(total, -1)
     got = ttnn.to_torch(in_tt).reshape(total, -1)
     bad = int((got != ref).sum())
     chain_ms = _traced_ms(mesh_device, lambda: kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=chain_gate()))
-    in_ms = _traced_ms(mesh_device, fused_gate_rows)
+    in_ms = _traced_ms(mesh_device, fused_gate_rows(False))
     logger.info(
         f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch, vs gate ops + kernel "
         f"{chain_ms * 1e3:.1f} us; {bad} of {got.numel()} differ from the TTNN chain's gate"
@@ -300,6 +301,84 @@ def test_readout_fused_kernel(mesh_device):
         d = (got.float() - ref.float()).abs()
         logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
         failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
+
+    # The fast SFPU routines (vdn_sfpu.h): against float64 (q features rounded to bf16, gate_up output rounded to
+    # bf16 as the reference's bf16 linear, sigmoid exact), beside the library path.
+    gate_ref = torch.sigmoid((down_t.double() @ wg_t.double() + bg_t.double()).bfloat16().double()).reshape(total, -1)
+    gated_ref = expected * gate_ref
+    fused_gate_rows(True)()
+    ttnn.synchronize_device(mesh_device)
+    fast_out = ttnn.to_torch(in_tt).reshape(total, -1)
+    fast_ms = _traced_ms(mesh_device, fused_gate_rows(True))
+    pcc_slow, rmse_slow = _metrics(got.double(), gated_ref)
+    pcc_fast, rmse_fast = _metrics(fast_out.double(), gated_ref)
+    logger.info(
+        f"readout, gate in kernel, fast SFPU: {fast_ms * 1e3:.1f} us traced per launch (library {in_ms * 1e3:.1f} us); "
+        f"vs float64: fast PCC {pcc_fast:.7f} RMSE/std {rmse_fast:.3e}, library PCC {pcc_slow:.7f} RMSE/std "
+        f"{rmse_slow:.3e}; {int((fast_out != got).sum())} of {got.numel()} differ from the library path"
+    )
+    try:
+        _check("readout_fused_kernel[gate in kernel, fast]", fast_out.double(), gated_ref, pcc=0.9999, rmse=0.01)
+    except AssertionError as e:
+        failures.append(str(e))
+
+    # The low-precision options of the readout (OPENVDN_LOW_PRECISION), one at a time and together: reported only.
+    saved = os.environ.get("OPENVDN_LOW_PRECISION")
+    try:
+        for opts in ("pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout", "lofi_readout",
+                     "pack_round.sfpu_deg3.sfpu_no_newton.fid_readout"):  # fmt: skip
+            os.environ["OPENVDN_LOW_PRECISION"] = opts
+            fused_gate_rows(True)()
+            ttnn.synchronize_device(mesh_device)
+            lp_out = ttnn.to_torch(in_tt).reshape(total, -1)
+            lp_ms = _traced_ms(mesh_device, fused_gate_rows(True))
+            pcc_lp, rmse_lp = _metrics(lp_out.double(), gated_ref)
+            logger.info(
+                f"readout low precision [{opts}]: {lp_ms * 1e3:.1f} us traced per launch (lossless fast "
+                f"{fast_ms * 1e3:.1f} us); vs float64 PCC {pcc_lp:.7f} RMSE/std {rmse_lp:.3e} (lossless {rmse_fast:.3e})"
+            )
+    finally:
+        if saved is None:
+            os.environ.pop("OPENVDN_LOW_PRECISION", None)
+        else:
+            os.environ["OPENVDN_LOW_PRECISION"] = saved
+
+    # The state from state_gather, fp32 and split=True (its bf16 hi / lo): the readouts must match bitwise.
+    from models.tt_dit.models.transformers.openvdn import reference_openvdn as vdn_ref
+
+    bounds_g = [(lo - 1, hi - 1) for lo, hi in vdn_ref.window_bounds(f + 2, 1, 5)[1:-1]]
+    prefix_g = _to_device(torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    suffix_g = _to_device(torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    la = torch.zeros(2 * 32, h * HEAD_DIM)
+    la[1 : 1 + f] = torch.log(0.8 + 0.2 * torch.rand(f, h * HEAD_DIM, generator=gen))
+    parts, rest = [], la
+    for _ in range(3):
+        parts.append(rest.bfloat16())
+        rest = rest - parts[-1].float()
+    la_g = _to_device(torch.stack(parts).unsqueeze(0), mesh_device, ttnn.bfloat16)
+    state_g = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1)
+    hi_tt, lo_tt = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1, split=True)
+    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_tt, state_g, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt))
+    got = ttnn.to_torch(in_tt).reshape(total, -1)
+    split_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused_split():
+        return kernels.readout_fused(
+            q_tt, (hi_tt, lo_tt), w_tt, split_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+        )
+
+    fused_split()
+    ttnn.synchronize_device(mesh_device)
+    got_split = ttnn.to_torch(split_tt).reshape(total, -1)
+    bad_split = int((got_split != got).sum())
+    split_ms = _traced_ms(mesh_device, fused_split)
+    logger.info(
+        f"readout with the state pre-split: {split_ms * 1e3:.1f} us traced per launch (in-kernel split "
+        f"{in_ms * 1e3:.1f} us); {bad_split} of {got.numel()} differ from the in-kernel split"
+    )
+    if bad_split:
+        failures.append(f"pre-split state: {bad_split} elements differ from the in-kernel split")
 
     # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
     # ungated kernel's fp32 readout times the gate, rounded once.
@@ -310,14 +389,15 @@ def test_readout_fused_kernel(mesh_device):
     g_s = _to_device(g_s_t, mesh_device, ttnn.bfloat16)
     o32 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     kernels.readout_fused(q_s, st_s, w_tt, o32, row0=row0s, frame_stride=slots)
-    emu_s = (ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)).bfloat16()
+    prod_s = ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)
+    emu_s, emu_s_away = prod_s.bfloat16(), _bf16_away(prod_s)
     for gate_mode, gate_pass in ((3, False), (2, False), (1, True)):
         o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
         kernels.readout_fused(
             q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s, gate_mode=gate_mode, gate_pass=gate_pass
         )
         got = ttnn.to_torch(o16).reshape(totals, -1)
-        bad = int((got != emu_s).sum())
+        bad = min(int((got != emu_s).sum()), int((got != emu_s_away).sum()))
         logger.info(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} of {got.numel()} differ")
         if bad:
             failures.append(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} differ")
@@ -326,4 +406,111 @@ def test_readout_fused_kernel(mesh_device):
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
         probe_ms = _traced_ms(mesh_device, fused(skip=skip))
         logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
+    assert not failures, "; ".join(failures)
+
+
+def _bf16_away(x: torch.Tensor) -> torch.Tensor:
+    """fp32 -> bf16 to nearest, ties away from zero (SFPSTOCHRND's rounding), as bf16."""
+    bits = x.float().contiguous().view(torch.int32)
+    return ((bits + 0x8000) & ~0xFFFF).view(torch.float32).bfloat16()
+
+
+def _bf16_ulp(y: torch.Tensor) -> torch.Tensor:
+    """The bf16 unit in the last place at |y| (normal range)."""
+    e = torch.floor(torch.log2(y.abs().clamp(min=1e-38)))
+    return torch.pow(2.0, e - 7)
+
+
+def _near_tie(exact: torch.Tensor, frac: float = 1 / 16) -> torch.Tensor:
+    """Whether `exact` lies within `frac` bf16 ulp of a rounding midpoint between two bf16 values."""
+    ulp = _bf16_ulp(exact)
+    pos = (exact.abs() / ulp) % 1.0  # position within the bf16 step, midpoint 0.5
+    return (pos - 0.5).abs() < frac
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_sfpu_exhaustive(mesh_device):
+    """vdn_sfpu.h's fast SiLU and sigmoid over all 65,536 bf16 inputs (the finite ones): max error vs float64 at most
+    1/16 bf16 ulp before rounding, and the bf16-rounded outputs equal the library's except at near-ties (counted);
+    the gate multiply bf16(a g) vs mul_binary_tile + typecast_tile on random operands."""
+    from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()
+    x = bits[torch.isfinite(bits)]
+    x = x[(x == 0) | (x.abs() >= 2.0**-126)]  # no subnormals (flushed on the SFPU)
+    n = x.numel()
+    pad = (-n) % 1024
+    xp = torch.cat([x, torch.zeros(pad)]).reshape(1, 1, -1, 32)
+    x_tt = _to_device(xp, mesh_device)
+    xd = x.double()
+    failures = []
+
+    def run(mode, b=None):
+        return ttnn.to_torch(kernels.sfpu_probe(x_tt, b, mode)).float().reshape(-1)[:n]
+
+    for name, mode_lib, mode_fast, mode_raw, exact in (
+        ("silu", 0, 1, 1, xd * torch.sigmoid(xd)),
+        ("sigmoid", 2, 3, 6, torch.sigmoid(xd)),
+    ):
+        lib, fast, raw = run(mode_lib), run(mode_fast), run(mode_raw)
+        ok = exact.abs() >= 2.0**-100  # below, the SFPU's flushed subnormals dominate (|silu| < 1e-30 there)
+        err = (raw.double() - exact).abs() / _bf16_ulp(exact)
+        err_lib = (lib.double() - exact).abs() / _bf16_ulp(exact)
+        worst, worst_lib = err[ok].max().item(), err_lib[ok].max().item()
+        idx = torch.topk(torch.where(ok, err, torch.zeros_like(err)), 3).indices
+        exact_b = exact.float().bfloat16().float()  # correctly rounded (to nearest even)
+        fast_b, lib_b = fast.bfloat16().float(), lib.bfloat16().float()
+        ties = _near_tie(exact)
+        off = (fast_b != exact_b) & ok
+        off_lib = (lib_b != exact_b) & ok
+        logger.info(
+            f"{name} over {int(ok.sum())} bf16 inputs (|exact| >= 2^-100): max error {worst:.4f} bf16 ulp before rounding "
+            f"(library {worst_lib:.4f}); rounded outputs not the correctly rounded value at {int(off.sum())} inputs, "
+            f"{int((off & ~ties).sum())} of them away from ties (library: {int(off_lib.sum())}, {int((off_lib & ~ties).sum())}); "
+            f"differ from the library's rounded outputs at {int(((fast_b != lib_b) & ok).sum())}; "
+            f"worst inputs {[(x[k].item(), exact[k].item(), raw[k].item()) for k in idx]}; "
+            f"outside: max |error| {(raw.double() - exact).abs()[~ok].max().item():.2e} at {int((~ok).sum())} inputs"
+        )
+        if worst > 1 / 16:
+            failures.append(f"{name}: max error {worst:.4f} bf16 ulp")
+        if int((off & ~ties).sum()):
+            failures.append(f"{name}: {int((off & ~ties).sum())} rounded outputs off away from ties")
+
+    # The low-precision variants (OPENVDN_LOW_PRECISION, LITE 1 degree-3 2^f, 2 no Newton step): reported; the
+    # degree-3 one alone still within 1/16 ulp.
+    for lite in (1, 2, 3):
+        for name, mode, exact in (("silu", 1, xd * torch.sigmoid(xd)), ("sigmoid", 6, torch.sigmoid(xd))):
+            got = ttnn.to_torch(kernels.sfpu_probe(x_tt, None, mode, lite)).float().reshape(-1)[:n]
+            ok = exact.abs() >= 2.0**-100
+            err = ((got.double() - exact).abs() / _bf16_ulp(exact))[ok]
+            off = int(((got.bfloat16().float() != exact.float().bfloat16().float()) & ok).sum())
+            logger.info(
+                f"low precision LITE {lite} {name}: max error {err.max().item():.4f} bf16 ulp, mean {err.mean().item():.4f}; "
+                f"{off} rounded outputs not the correctly rounded value"
+            )
+            if lite == 1 and err.max().item() > 1 / 16:
+                failures.append(f"LITE {lite} {name}: max error {err.max().item():.3f} bf16 ulp")
+
+    gen = torch.Generator().manual_seed(5)
+    a = torch.randn(1, 1, 256, 256, generator=gen)
+    g = torch.sigmoid(torch.randn(1, 1, 256, 256, generator=gen)).bfloat16().float()
+    a_tt, g_tt = _to_device(a, mesh_device), _to_device(g, mesh_device)
+    mine = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt, 4)).float()
+    lib = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt, 5)).float()
+    prod = a.double() * g.double()
+    differ = mine != lib
+    flat = [v.reshape(-1)[:6].tolist() for v in (a, g, prod, mine, lib)]
+    logger.info(f"gate multiply examples (a, g, a g, mine, library): {flat}")
+    logger.info(
+        f"gate multiply over {a.numel()}: {int(differ.sum())} differ from mul_binary_tile + typecast_tile, "
+        f"{int((differ & ~_near_tie(prod, 1 / 1024)).sum())} of them away from exact ties"
+    )
+    if int((differ & ~_near_tie(prod, 1 / 1024)).sum()):
+        failures.append("gate multiply differs away from ties")
+    for mode, want in ((7, g), (8, 2 * a), (9, a * a), (10, a * g), (11, a.bfloat16().float())):
+        got_m = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt if mode in (7, 10) else None, mode)).float()
+        logger.info(
+            f"probe mode {mode}: max |got - want| {(got_m - want).abs().max().item():.3e}, "
+            f"examples {[got_m.reshape(-1)[:4].tolist(), want.reshape(-1)[:4].tolist()]}"
+        )
     assert not failures, "; ".join(failures)

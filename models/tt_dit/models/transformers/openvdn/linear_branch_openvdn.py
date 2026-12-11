@@ -923,7 +923,11 @@ class OpenVDNLinearBranch(Module):
             prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
         if fused_alpha:
-            state = kernels.state_gather(prefix, suffix, log_alpha, bounds, first=first, text_state=text_state)
+            # For the fused readout the state comes as its bf16 hi / lo parts (the readout's operands), not fp32.
+            split_state = fused_readout and os.environ.get("OPENVDN_STATE_SPLIT", "1") != "0"
+            state = kernels.state_gather(
+                prefix, suffix, log_alpha, bounds, first=first, text_state=text_state, split=split_state
+            )
         else:
             state = ops.gather_linear_state(
                 prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config

@@ -37,9 +37,17 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
 
+// Profiler zones only when built with VDN_ZONES (OPENVDN_READOUT_PROFILE=1): in-loop zones slow the kernel in the block.
+#ifdef VDN_ZONES
+#define VDN_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define VDN_ZONE(name)
+#endif
+
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
 #include "experimental/llk_sfpu/ckernel_sfpu_row_common.h"
+#include "vdn_sfpu.h"  // with every change, bump VDN_SFPU_TAG (kernels_openvdn.py)
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
 
@@ -92,7 +100,7 @@ sfpi_inline void norm_rows(const int g) {
                     // dst_reg is advanced by 2 g vectors: undo it for the w face.
                     x = x * sfpi::dst_reg[W_SLOT * TILE_VECS + 4 * t + 2 * fc + p - 2 * g];
                 } else {
-                    x = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+                    x = vdn::round_bf16(x);  // gaps first: a rounding right behind the MAD read a stale value
                 }
                 sfpi::dst_reg[vec(t, H, fc, p)] = x;
             }
@@ -116,6 +124,14 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 0>(3);
     norm_rows<RMS, 1>(3);
 }
+
+// LITE (arg 6, low-precision configuration only): see vdn_sfpu.h.
+constexpr int VDN_LITE = get_compile_time_arg_val(6);
+inline void vdn_silu4() { vdn::silu_fast_tiles<4, VDN_LITE>(); }
+inline void vdn_sigmoid4() { vdn::sigmoid_fast_tiles<4, true, VDN_LITE>(); }
+inline void vdn_gate_mul4() { vdn::mul_round_tiles<4, 4>(); }
+inline void vdn_gate_mul4_unrounded() { vdn::mul_round_tiles<4, 4, false>(); }
+inline void vdn_bias_sigmoid4() { vdn::bias_sigmoid_tiles<4, 4, VDN_LITE>(); }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
@@ -200,9 +216,39 @@ FORCE_INLINE void split_state() {
 // operands, HiFi4, fp32 DST, the product packed fp32), plus the bias by a row-broadcast add (the fp32 product
 // through SrcA, as minimal_matmul's add_bias_block), packed bf16; then ttnn.sigmoid on the bf16 values (its
 // 16-bit-DST arithmetic: sigmoid_tile with is_fp32_dest_acc_en false), packed bf16.
+template <bool FAST>
 FORCE_INLINE void gate_chain(uint32_t head) {
+    if constexpr (FAST) {
+        // One pass: the product (FPU) in DST tiles 0..3, the bias row broadcast to 4..7 by the unpacker, the bias
+        // add, the bf16 rounding of gate_up's output and the sigmoid on the SFPU (vdn_sfpu.h).
+        VDN_ZONE("G-FAST");
+        cb_wait_front(cb_d, HEAD_TILES);
+        tile_regs_acquire();
+        reconfig_data_format<SrcOrder::Reverse>(cb_d, cb_wg);
+        matmul_init(cb_d, cb_wg, 0);
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+            for (uint32_t k = 0; k < HEAD_TILES; ++k) {
+                matmul_tiles(cb_d, cb_wg, k, k * 2 * HEAD_TILES + head * HEAD_TILES + c, c);
+            }
+        }
+        reconfig_data_format(cb_bg, cb_bg);
+        unary_bcast_init<BroadcastType::ROW>(cb_bg);
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+            unary_bcast<BroadcastType::ROW>(cb_bg, head * HEAD_TILES + c, 4 + c);
+        }
+        unary_bcast_uninit<BroadcastType::ROW>(cb_bg);
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_bias_sigmoid4, 0, VectorMode::RC_custom)));
+        tile_regs_commit();
+        cb_pop_front(cb_d, HEAD_TILES);
+        tile_regs_wait();
+        pack_tiles(0, HEAD_TILES, cb_g);
+        tile_regs_release();
+        return;
+    }
     {
-    DeviceZoneScopedN("G-MM");
+    VDN_ZONE("G-MM");
     cb_wait_front(cb_d, HEAD_TILES);
     tile_regs_acquire();
     reconfig_data_format<SrcOrder::Reverse>(cb_d, cb_wg);
@@ -218,7 +264,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     pack_tiles(0, HEAD_TILES, cb_up);
     tile_regs_release();
     }
-    DeviceZoneScopedN("G-BIAS-SIG");
+    VDN_ZONE("G-BIAS-SIG");
 
     cb_wait_front(cb_up, HEAD_TILES);
     tile_regs_acquire();
@@ -239,9 +285,19 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
         copy_to(cb_upb, c, c);
     }
-    sigmoid_tile_init<false>();
-    for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-        sigmoid_tile<VectorMode::RC, false, false>(c);
+    {
+        VDN_ZONE("G-SIG");
+        if constexpr (FAST) {
+            // 1 / (1 + 2^t), t = -x log2(e) (vdn_sfpu.h), rounded to bf16 as ttnn.sigmoid's output.
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_sigmoid4, 0, VectorMode::RC_custom)));
+        } else {
+            sigmoid_tile_init<false>();
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                sigmoid_tile<VectorMode::RC, false, false>(c);
+            }
+        }
     }
     tile_regs_commit();
     cb_pop_front(cb_upb, HEAD_TILES);
@@ -265,37 +321,43 @@ void kernel_main() {
     // phase A; 3: folded into phase B, the gate copied (SrcA) straight to DST; 4: as 3, the gate computed here
     // from the gate_down rows (see gate_chain).
     constexpr uint32_t GATE = get_compile_time_arg_val(2);
+    // PRE_SPLIT: the reader brings the state as bf16 hi / lo (state_gather's split): no split here.
+    constexpr bool PRE_SPLIT = get_compile_time_arg_val(3) != 0;
+    // FAST: SiLU, sigmoid and the gate multiply from vdn_sfpu.h instead of the library's (arg 5: VDN_SFPU_TAG).
+    constexpr bool FAST = get_compile_time_arg_val(4) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
 
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
-            DeviceZoneScopedN("C-SPLIT");
-            split_state<(SKIP & 8) != 0>();
+            VDN_ZONE("C-SPLIT");
+            if constexpr (!PRE_SPLIT) {
+                split_state<(SKIP & 8) != 0>();
+            }
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
 
         if constexpr (GATE == 4) {
-            DeviceZoneScopedN("C-GATE");
+            VDN_ZONE("C-GATE");
             if (u == first) {
                 cb_wait_front(cb_wg, 2 * HEAD_TILES * HEAD_TILES);
                 cb_wait_front(cb_bg, 2 * HEAD_TILES);
             }
             const uint32_t g = u / rt_count;
-            gate_chain(head_major ? g / frames : g % heads);
+            gate_chain<FAST>(head_major ? g / frames : g % heads);
         }
 
         // Phase A: q features.
         {
-            DeviceZoneScopedN("C-QWAIT");
+            VDN_ZONE("C-QWAIT");
             cb_wait_front(cb_q, HEAD_TILES);
         }
         {
-        DeviceZoneScopedN("C-A");
+        VDN_ZONE("C-A");
         {
-            DeviceZoneScopedN("M-ACQ-A");
+            VDN_ZONE("M-ACQ-A");
             tile_regs_acquire();
         }
         copy_init_for(cb_q);
@@ -311,19 +373,25 @@ void kernel_main() {
             }
         }
         if constexpr (!(SKIP & 1)) {
-            DeviceZoneScopedN("M-SILU");
-            silu_tile_init();
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                silu_tile(c);
+            VDN_ZONE("M-SILU");
+            if constexpr (FAST) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
+            } else {
+                silu_tile_init();
+                for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                    silu_tile(c);
+                }
             }
         }
         sqrt_consts();
         if constexpr (!(SKIP & 2)) {
-            DeviceZoneScopedN("M-L2");
+            VDN_ZONE("M-L2");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<false>, 0, VectorMode::RC_custom)));
         }
         {
-            DeviceZoneScopedN("M-COMMIT-A");
+            VDN_ZONE("M-COMMIT-A");
             tile_regs_commit();
         }
         cb_pop_front(cb_q, HEAD_TILES);
@@ -339,16 +407,16 @@ void kernel_main() {
         }
 
         // Phase B: q^ state^T, RMSNorm, w.
-        DeviceZoneScopedN("C-B");
+        VDN_ZONE("C-B");
         cb_wait_front(cb_qn, HEAD_TILES);
         {
-            DeviceZoneScopedN("M-ACQ-B");
+            VDN_ZONE("M-ACQ-B");
             tile_regs_acquire();
         }
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
         {
-        DeviceZoneScopedN("M-MM");
+        VDN_ZONE("M-MM");
         for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
                 matmul_tiles(cb_qn, cb_hi, k, c * HEAD_TILES + k, c);
@@ -375,7 +443,7 @@ void kernel_main() {
         copy_to(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (!(SKIP & 2)) {
-            DeviceZoneScopedN("M-RMS");
+            VDN_ZONE("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }
         if constexpr (GATE >= 3) {
@@ -390,7 +458,7 @@ void kernel_main() {
         if constexpr (GATE >= 2) {
             // Times the gate (fp32, unpacked to DST tiles 4..7 over the w face), rounded to bf16 once: the stock
             // mul_binary_tile and typecast_tile (ttnn.typecast's rounding), as the unfused path.
-            DeviceZoneScopedN("M-GATE");
+            VDN_ZONE("M-GATE");
             if constexpr (GATE == 2) {
                 cb_wait_front(cb_gf, HEAD_TILES);
                 copy_init_for(cb_gf);
@@ -398,19 +466,30 @@ void kernel_main() {
                     copy_to(cb_gf, c, 4 + c);
                 }
             }
-            mul_binary_tile_init();
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                mul_binary_tile(c, 4 + c, c);
-            }
-            if constexpr (!(SKIP & 16)) {  // 16 (pack_round): the packer's fp32 -> bf16 instead
-                typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+            if constexpr (FAST && !(SKIP & 16)) {
+                // One pass: the fp32 product rounded to bf16 (vdn_sfpu.h mul_round_tiles).
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul4, 0, VectorMode::RC_custom)));
+            } else if constexpr (FAST) {
+                // pack_round: the fp32 product, rounded by the packer.
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    ckernel::sfpu::vdn_gate_mul4_unrounded, 0, VectorMode::RC_custom)));
+            } else {
+                mul_binary_tile_init();
                 for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                    typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+                    mul_binary_tile(c, 4 + c, c);
+                }
+                if constexpr (!(SKIP & 16)) {  // 16 (pack_round): the packer's fp32 -> bf16 instead
+                    typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+                    for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+                    }
                 }
             }
         }
         {
-            DeviceZoneScopedN("M-COMMIT-B");
+            VDN_ZONE("M-COMMIT-B");
             tile_regs_commit();
         }
         cb_pop_front(cb_qn, HEAD_TILES);
@@ -425,7 +504,7 @@ void kernel_main() {
 
         if constexpr (GATE == 1) {
             // Phase C: times the output gate, bf16. The gate to fp32 in L1, then two tiles at a time.
-            DeviceZoneScopedN("C-GATE");
+            VDN_ZONE("C-GATE");
             cb_wait_front(cb_g, HEAD_TILES);
             tile_regs_acquire();
             copy_init_for(cb_g);
