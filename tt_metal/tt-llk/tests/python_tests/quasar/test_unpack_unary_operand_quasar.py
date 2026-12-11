@@ -293,6 +293,7 @@ def test_unpack_unary_operand_quasar(
         "test_name": "sources/quasar/unpack_unary_operand_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             UNPACKER_ENGINE_SEL(unpacker_sel),
             DATA_COPY_TYPE(
                 DataCopyType.B2D
@@ -316,7 +317,6 @@ def test_unpack_unary_operand_quasar(
             NUM_TILES_IN_BLOCK(tiles_in_block),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

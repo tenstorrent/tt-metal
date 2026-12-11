@@ -208,6 +208,7 @@ def _run_unary_datacopy_test(
         "test_name": "sources/eltwise_unary_datacopy_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(tilize),
         ],
@@ -217,7 +218,6 @@ def _run_unary_datacopy_test(
             NUM_FACES(num_faces),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

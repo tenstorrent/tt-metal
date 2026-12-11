@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const Operand& buffer_A                = params.buffer_A;
@@ -151,7 +150,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -326,7 +324,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res              = params.buffer_Res;

@@ -30,7 +30,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -155,7 +154,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -310,7 +308,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;

@@ -278,6 +278,7 @@ def test_eltwise_unary_datacopy_quasar(
         "test_name": "sources/quasar/eltwise_unary_datacopy_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             DATA_COPY_TYPE(data_copy_type),
             UNPACKER_ENGINE_SEL(
                 UnpackerEngine.UnpB
@@ -295,7 +296,6 @@ def test_eltwise_unary_datacopy_quasar(
             DEST_INDEX(dest_index),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
             ),

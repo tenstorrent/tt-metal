@@ -296,6 +296,7 @@ def test_sfpu_exp_parallel_matmul_quasar(
         "test_name": "sources/quasar/sfpu_exp_parallel_matmul_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(MathFidelity.LoFi),
             ENABLE_2X_FORMAT(False),
             ENABLE_DIRECT_INDEXING(False),
@@ -310,7 +311,6 @@ def test_sfpu_exp_parallel_matmul_quasar(
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             NUM_FACES(num_faces, num_faces, num_faces),
             TILE_COUNT(tile_cnt_exp),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": stimuli,
         "unpack_to_srcs": True,

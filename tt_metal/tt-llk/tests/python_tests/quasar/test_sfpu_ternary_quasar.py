@@ -137,6 +137,7 @@ def _run_where_quasar(
         "test_name": "sources/quasar/sfpu_where_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=MathOperation.SfpuWhere),
             APPROX_MODE(ApproximationMode.No),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -151,7 +152,6 @@ def _run_where_quasar(
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -324,6 +324,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
         "test_name": "sources/quasar/sfpu_where_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(1),
             MATH_OP(mathop=MathOperation.SfpuWhere),
             APPROX_MODE(ApproximationMode.No),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -338,7 +339,6 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(1),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

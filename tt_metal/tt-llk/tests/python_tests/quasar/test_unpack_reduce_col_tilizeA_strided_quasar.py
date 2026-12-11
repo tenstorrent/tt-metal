@@ -289,6 +289,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
         "test_name": "sources/quasar/unpack_reduce_col_tilizeA_strided_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
@@ -302,7 +303,6 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(num_faces),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

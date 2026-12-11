@@ -201,6 +201,7 @@ def test_pack(
         "test_name": "sources/pack_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(),
             DEST_SYNC(dest_sync),
@@ -214,7 +215,6 @@ def test_pack(
             NUM_FACES(num_faces=FACES_PER_TILE),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

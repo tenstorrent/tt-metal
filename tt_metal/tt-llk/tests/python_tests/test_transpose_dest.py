@@ -351,6 +351,7 @@ def _run_transpose_dest(
             formats=formats,
             templates=[
                 # The kernel only syncs Dest in halves.
+                LOOP_FACTOR(loop_factor),
                 DEST_SYNC(DestSync.Half),
                 MATH_TRANSPOSE_FACES(math_transpose_faces),
             ],
@@ -360,7 +361,6 @@ def _run_transpose_dest(
                 NUM_FACES(),
                 NUM_BLOCKS(num_blocks),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
-                LOOP_FACTOR(loop_factor),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,

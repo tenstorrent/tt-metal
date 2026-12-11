@@ -164,6 +164,7 @@ def create_eltwise_bcast_col_custom_config(
         raise ValueError("Bcast-column geometry is incomplete")
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         MATH_FIDELITY(math_fidelity),
         MATH_OP(mathop=mathop),
         BROADCAST_TYPE(broadcast_type),
@@ -178,7 +179,6 @@ def create_eltwise_bcast_col_custom_config(
     ]
     runtimes = [
         TILE_COUNT(tile_count),
-        LOOP_FACTOR(loop_factor),
         NUM_FACES(num_faces, num_faces, num_faces),
         TEST_FACE_DIMS(face_r_dim),
         NUM_BLOCKS(num_blocks),
@@ -221,6 +221,7 @@ def _canonical_bcast_col_config(
         "sources/eltwise_binary_test.cpp",
         formats,
         templates=[
+            LOOP_FACTOR(1),
             MATH_FIDELITY(math_fidelity),
             BROADCAST_TYPE(BroadcastType.Column),
             MATH_OP(mathop=mathop),
@@ -248,7 +249,6 @@ def _canonical_bcast_col_config(
             NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
             TEST_FACE_DIMS(face_r_dim=face_r_dim),
-            LOOP_FACTOR(1),
         ],
         variant_stimuli=StimuliConfig(
             src_A_tilized,

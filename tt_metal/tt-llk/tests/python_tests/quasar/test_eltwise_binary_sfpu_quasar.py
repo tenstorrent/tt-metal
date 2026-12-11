@@ -232,6 +232,7 @@ def _run_sfpu_binary_llk_golden(
         "test_name": _CPP_SOURCE,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -253,7 +254,6 @@ def _run_sfpu_binary_llk_golden(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(loop_factor),
             ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(
@@ -1245,6 +1245,7 @@ def _run_max_min(
         "test_name": _CPP_SOURCE,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
             APPROX_MODE(),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -1267,7 +1268,6 @@ def _run_max_min(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(loop_factor),
             ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(
@@ -1511,6 +1511,7 @@ def _run_quant(
         "test_name": _CPP_SOURCE,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
             APPROX_MODE(),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -1527,7 +1528,6 @@ def _run_quant(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(loop_factor),
             ZERO_POINT(zp_bits),
         ],
         "variant_stimuli": StimuliConfig(
@@ -1721,6 +1721,7 @@ def _run_quant_api_words(
             input_format=DataFormat.Int32, output_format=pack_format
         ),
         "templates": [
+            LOOP_FACTOR(1),
             MATH_OP(mathop=_qapi_mathop(binary_op)),
             APPROX_MODE(),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -1737,7 +1738,6 @@ def _run_quant_api_words(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(1),
             ZERO_POINT(zero_point_bits),
         ],
         "variant_stimuli": StimuliConfig(
@@ -2167,6 +2167,7 @@ def _run_mul_int_sm_shift23(
         "test_name": _CPP_SOURCE,
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=MathOperation.SfpuMulSmShift23),
             APPROX_MODE(),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -2183,7 +2184,6 @@ def _run_mul_int_sm_shift23(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(loop_factor),
             ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(

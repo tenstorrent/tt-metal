@@ -450,6 +450,7 @@ def _run_eltwise_binary_test(
         "test_name": "sources/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             BROADCAST_TYPE(broadcast_type),
             MATH_OP(mathop=mathop),
@@ -483,7 +484,6 @@ def _run_eltwise_binary_test(
             NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim_B),
             NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim_B),
             TEST_FACE_DIMS(face_r_dim=face_r_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             stimuli_A,

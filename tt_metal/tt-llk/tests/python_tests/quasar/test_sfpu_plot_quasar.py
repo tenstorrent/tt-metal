@@ -379,6 +379,7 @@ def run_case(case: Case) -> bool:
             QUASAR_KERNEL,
             formats,
             templates=[
+                LOOP_FACTOR(1),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
                 MATH_OP(mathop=mathop),
                 APPROX_MODE(case.approx_mode),
@@ -394,7 +395,6 @@ def run_case(case: Case) -> bool:
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,
