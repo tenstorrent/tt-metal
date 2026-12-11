@@ -84,8 +84,26 @@ void kernel_main() {
     constexpr auto cb_post_rhs = dfb::in_b;
 #endif
 
-    DataflowBuffer exp_cb_bcast(cb_bcast);
-    DataflowBuffer exp_cb_other(cb_other);
+    // One DataflowBuffer per DFB; the names that stand for the same DFB are references to it.
+    DataflowBuffer exp_cb_in_a(dfb::in_a);
+    DataflowBuffer exp_cb_in_b(dfb::in_b);
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer exp_cb_post_lhs(cb_post_lhs);
+#else
+    auto& exp_cb_post_lhs = exp_cb_in_a;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer exp_cb_post_rhs(cb_post_rhs);
+#else
+    auto& exp_cb_post_rhs = exp_cb_in_b;
+#endif
+#if SRC_BCAST
+    auto& exp_cb_bcast = exp_cb_in_a;
+    auto& exp_cb_other = exp_cb_post_rhs;
+#elif SRC_BCAST_B
+    auto& exp_cb_bcast = exp_cb_in_b;
+    auto& exp_cb_other = exp_cb_post_lhs;
+#endif
 
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
@@ -101,8 +119,8 @@ void kernel_main() {
 #endif
 
     for (uint32_t tile_id = 0; tile_id < num_tiles; ++tile_id) {
-        PREPROCESS(LHS, DataflowBuffer(dfb::in_a), DataflowBuffer(cb_post_lhs), exp_cb_out, num_tiles_per_cycle);
-        PREPROCESS(RHS, DataflowBuffer(dfb::in_b), DataflowBuffer(cb_post_rhs), exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(LHS, exp_cb_in_a, exp_cb_post_lhs, exp_cb_out, num_tiles_per_cycle);
+        PREPROCESS(RHS, exp_cb_in_b, exp_cb_post_rhs, exp_cb_out, num_tiles_per_cycle);
         exp_cb_bcast.wait_front(num_tiles_per_cycle);
         exp_cb_other.wait_front(num_tiles_per_cycle);
 

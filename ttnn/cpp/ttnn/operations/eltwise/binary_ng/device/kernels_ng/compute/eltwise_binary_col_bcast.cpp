@@ -12,95 +12,85 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// The DataflowBuffers are kernel_main's, by reference (each is its own type on Quasar).
+template <
+    typename BcastDfb,
+    typename LlkPostDfb,
+    typename PreLhsDfb,
+    typename PostLhsDfb,
+    typename PreRhsDfb,
+    typename PostRhsDfb,
+    typename OutDfb>
 ALWI void process_tile(
-    uint32_t cb_bcast,
-    uint32_t cb_llk_post,
-    uint32_t cb_pre_lhs,
-    uint32_t cb_post_lhs,
-    uint32_t cb_pre_rhs,
-    uint32_t cb_post_rhs,
-    uint32_t cb_out,
+    BcastDfb& dfb_bcast,
+    LlkPostDfb& dfb_llk_post,
+    PreLhsDfb& dfb_pre_lhs,
+    PostLhsDfb& dfb_post_lhs,
+    PreRhsDfb& dfb_pre_rhs,
+    PostRhsDfb& dfb_post_rhs,
+    OutDfb& dfb_out,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle) {
     using namespace ckernel;
 
 #if BCAST_INPUT
-#define CB_PRE_BCAST cb_pre_rhs
-#define CB_POST_BCAST cb_post_rhs
-#define CB_PRE_OTHER cb_pre_lhs
-#define CB_POST_OTHER cb_post_lhs
-#define EXP_CB_POST_BCAST exp_dfb_post_rhs
-#define EXP_CB_POST_OTHER exp_dfb_post_lhs
+#define DFB_PRE_BCAST dfb_pre_rhs
+#define DFB_POST_BCAST dfb_post_rhs
+#define DFB_PRE_OTHER dfb_pre_lhs
+#define DFB_POST_OTHER dfb_post_lhs
 #else
-#define CB_PRE_BCAST cb_pre_lhs
-#define CB_POST_BCAST cb_post_lhs
-#define CB_PRE_OTHER cb_pre_rhs
-#define CB_POST_OTHER cb_post_rhs
-#define EXP_CB_POST_BCAST exp_dfb_post_lhs
-#define EXP_CB_POST_OTHER exp_dfb_post_rhs
+#define DFB_PRE_BCAST dfb_pre_lhs
+#define DFB_POST_BCAST dfb_post_lhs
+#define DFB_PRE_OTHER dfb_pre_rhs
+#define DFB_POST_OTHER dfb_post_rhs
 #endif
-    DataflowBuffer exp_dfb_bcast(cb_bcast);
-    DataflowBuffer exp_dfb_llk_post(cb_llk_post);
-    DataflowBuffer exp_dfb_post_lhs(cb_post_lhs);
-    DataflowBuffer exp_dfb_post_rhs(cb_post_rhs);
-    DataflowBuffer exp_dfb_out(cb_out);
 
-    exp_dfb_bcast.wait_front(num_tiles_per_cycle);
-    pack_reconfig_data_format(cb_out, cb_llk_post);
-    reconfig_data_format(cb_bcast, cb_bcast);
-    unary_bcast_init<BroadcastType::COL>(cb_bcast);
-    exp_dfb_llk_post.reserve_back(num_tiles_per_cycle);
+    dfb_bcast.wait_front(num_tiles_per_cycle);
+
+    pack_reconfig_data_format(dfb_out.get_id(), dfb_llk_post.get_id());
+    reconfig_data_format(dfb_bcast.get_id(), dfb_bcast.get_id());
+    unary_bcast_init<BroadcastType::COL>(dfb_bcast.get_id());
+    dfb_llk_post.reserve_back(num_tiles_per_cycle);
     tile_regs_acquire();
-    unary_bcast<BroadcastType::COL>(cb_bcast, 0, 0);
+    unary_bcast<BroadcastType::COL>(dfb_bcast.get_id(), 0, 0);
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, cb_llk_post);
-    exp_dfb_llk_post.push_back(num_tiles_per_cycle);
+    pack_tile(0, dfb_llk_post.get_id());
+    dfb_llk_post.push_back(num_tiles_per_cycle);
     tile_regs_release();
+    pack_reconfig_data_format(dfb_llk_post.get_id(), dfb_out.get_id());
 
-    pack_reconfig_data_format(cb_llk_post, cb_out);
-
-    PREPROCESS(
-        BCAST_OP,
-        DataflowBuffer(CB_PRE_BCAST),
-        DataflowBuffer(CB_POST_BCAST),
-        DataflowBuffer(cb_out),
-        num_tiles_per_cycle);
-    EXP_CB_POST_BCAST.wait_front(num_tiles_per_cycle);
+    PREPROCESS(BCAST_OP, DFB_PRE_BCAST, DFB_POST_BCAST, dfb_out, num_tiles_per_cycle);
+    DFB_POST_BCAST.wait_front(num_tiles_per_cycle);
 
 #if not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST))
-    binary_tiles_init<true, BINARY_OP_TYPE>(cb_post_lhs, cb_post_rhs);
+    binary_tiles_init<true, BINARY_OP_TYPE>(dfb_post_lhs.get_id(), dfb_post_rhs.get_id());
 #endif
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        PREPROCESS(
-            OTHER_OP,
-            DataflowBuffer(CB_PRE_OTHER),
-            DataflowBuffer(CB_POST_OTHER),
-            DataflowBuffer(cb_out),
-            num_tiles_per_cycle);
-        EXP_CB_POST_OTHER.wait_front(num_tiles_per_cycle);
+        PREPROCESS(OTHER_OP, DFB_PRE_OTHER, DFB_POST_OTHER, dfb_out, num_tiles_per_cycle);
+        DFB_POST_OTHER.wait_front(num_tiles_per_cycle);
 
-        exp_dfb_out.reserve_back(num_tiles_per_cycle);
+        dfb_out.reserve_back(num_tiles_per_cycle);
 
 #if HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST)
-        binary_tiles_init<true, BINARY_OP_TYPE>(cb_post_lhs, cb_post_rhs);
+        binary_tiles_init<true, BINARY_OP_TYPE>(dfb_post_lhs.get_id(), dfb_post_rhs.get_id());
 #endif
         tile_regs_acquire();
-        BINARY_OP(cb_post_lhs, cb_post_rhs, 0, 0, 0);
+        BINARY_OP(dfb_post_lhs.get_id(), dfb_post_rhs.get_id(), 0, 0, 0);
         PROCESS_POST_ACTIVATIONS(0);
         tile_regs_commit();
 
         tile_regs_wait();
-        pack_tile(0, cb_out);
+        pack_tile(0, dfb_out.get_id());
         tile_regs_release();
 
-        exp_dfb_out.push_back(num_tiles_per_cycle);
-        EXP_CB_POST_OTHER.pop_front(num_tiles_per_cycle);
+        dfb_out.push_back(num_tiles_per_cycle);
+        DFB_POST_OTHER.pop_front(num_tiles_per_cycle);
     }
-    exp_dfb_bcast.pop_front(num_tiles_per_cycle);
-    EXP_CB_POST_BCAST.pop_front(num_tiles_per_cycle);
+    dfb_bcast.pop_front(num_tiles_per_cycle);
+    DFB_POST_BCAST.pop_front(num_tiles_per_cycle);
 }
 
 void kernel_main() {
@@ -149,6 +139,28 @@ void kernel_main() {
 #endif
 #endif
 
+    // One DataflowBuffer per DFB; the pre/post names that stand for the same DFB are references to it.
+    DataflowBuffer dfb_bcast(cb_bcast);
+    DataflowBuffer dfb_llk_post(cb_llk_post);
+    DataflowBuffer dfb_out(cb_out);
+#if SRC_BCAST
+    auto& dfb_pre_lhs = dfb_llk_post;
+    DataflowBuffer dfb_pre_rhs(cb_pre_rhs);
+#elif SRC_BCAST_B
+    DataflowBuffer dfb_pre_lhs(cb_pre_lhs);
+    auto& dfb_pre_rhs = dfb_llk_post;
+#endif
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer dfb_post_lhs(cb_post_lhs);
+#else
+    auto& dfb_post_lhs = dfb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer dfb_post_rhs(cb_post_rhs);
+#else
+    auto& dfb_post_rhs = dfb_pre_rhs;
+#endif
+
     compute_kernel_hw_startup(cb_post_lhs, cb_post_rhs, cb_out);
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::zero());
@@ -163,13 +175,13 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            cb_bcast,
-            cb_llk_post,
-            cb_pre_lhs,
-            cb_post_lhs,
-            cb_pre_rhs,
-            cb_post_rhs,
-            cb_out,
+            dfb_bcast,
+            dfb_llk_post,
+            dfb_pre_lhs,
+            dfb_post_lhs,
+            dfb_pre_rhs,
+            dfb_post_rhs,
+            dfb_out,
             tile_freq,
             tile_start,
             num_tiles_per_cycle);
@@ -177,13 +189,13 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
-            cb_bcast,
-            cb_llk_post,
-            cb_pre_lhs,
-            cb_post_lhs,
-            cb_pre_rhs,
-            cb_post_rhs,
-            cb_out,
+            dfb_bcast,
+            dfb_llk_post,
+            dfb_pre_lhs,
+            dfb_post_lhs,
+            dfb_pre_rhs,
+            dfb_post_rhs,
+            dfb_out,
             remaining_iterations,
             tile_start,
             num_tiles_per_cycle);

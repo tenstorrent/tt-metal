@@ -15,10 +15,15 @@
 // so we can briefly retarget the packer at cb_post and then restore it to cb_out's
 // data format on the way out. SFPU always loads physical LHS first, even for a
 // scalar-first operation; binary chunks restore that format before the next pass.
-// The buffers are DataflowBuffers (a template on Quasar, hence the type parameters).
+// The buffers are the kernel's DataflowBuffers, built once in kernel_main and passed by reference (a template on
+// Quasar, hence the type parameters).
 template <typename PreDfb, typename PostDfb, typename OutDfb, typename ActivationFn>
 ALWI void preprocess_sfpu_impl(
-    PreDfb cb_pre, PostDfb cb_post, OutDfb cb_out, uint32_t per_core_block_size, ActivationFn&& process_activations) {
+    PreDfb& cb_pre,
+    PostDfb& cb_post,
+    OutDfb& cb_out,
+    uint32_t per_core_block_size,
+    ActivationFn&& process_activations) {
     using namespace ckernel;
 
     reconfig_data_format_srca(/*old*/ BINARY_PHYSICAL_LHS_FORMAT_CB, /*new*/ cb_pre.get_id());

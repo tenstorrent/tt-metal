@@ -15,10 +15,15 @@
 // so we can briefly retarget the packer at cb_post and then restore it to cb_out's
 // data format on the way out. Restore the FPU SrcA operand format documented in
 // eltwise_utils_common.hpp (physical RHS for scalar-first operations).
-// The buffers are DataflowBuffers (a template on Quasar, hence the type parameters).
+// The buffers are the kernel's DataflowBuffers, built once in kernel_main and passed by reference (a template on
+// Quasar, hence the type parameters).
 template <typename PreDfb, typename PostDfb, typename OutDfb, typename ActivationFn>
 ALWI void preprocess_fpu_impl(
-    PreDfb cb_pre, PostDfb cb_post, OutDfb cb_out, uint32_t per_core_block_size, ActivationFn&& process_activations) {
+    PreDfb& cb_pre,
+    PostDfb& cb_post,
+    OutDfb& cb_out,
+    uint32_t per_core_block_size,
+    ActivationFn&& process_activations) {
     using namespace ckernel;
 
     // Preserve the FPU operand order; same-format switches are elided.

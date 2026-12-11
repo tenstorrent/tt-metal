@@ -35,65 +35,63 @@
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_sfpu.hpp"
 #include "api/compute/bcast.h"
 
+// The DataflowBuffers are kernel_main's, by reference (each is its own type on Quasar).
+template <typename PreLhsDfb, typename PostLhsDfb, typename PreRhsDfb, typename PostRhsDfb, typename OutDfb>
 ALWI void process_tile(
-    uint32_t cb_pre_lhs,
-    uint32_t cb_post_lhs,
-    uint32_t cb_pre_rhs,
-    uint32_t cb_post_rhs,
-    uint32_t cb_out,
+    PreLhsDfb& dfb_pre_lhs,
+    PostLhsDfb& dfb_post_lhs,
+    PreRhsDfb& dfb_pre_rhs,
+    PostRhsDfb& dfb_post_rhs,
+    OutDfb& dfb_out,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle ISCLOSE_RT_ARG_PARAMS) {
     using namespace ckernel;
-    DataflowBuffer exp_cb_out(cb_out);
 
 #if BCAST_INPUT  // ROW_A_COL_B
 #if HAS_ACTIVATIONS(LHS)
 #error "LLK row broadcast of LHS does not support LHS activations"
 #endif
-#define CB_PRE_COL cb_pre_rhs
-#define CB_POST_COL cb_post_rhs
-    constexpr auto cb_row = dfb::in_a;
+#define DFB_PRE_COL dfb_pre_rhs
+#define DFB_POST_COL dfb_post_rhs
+#define DFB_ROW dfb_pre_lhs
     constexpr uint32_t row_dst_offset = 0;
 #else  // ROW_B_COL_A
 #if HAS_ACTIVATIONS(RHS)
 #error "LLK row broadcast of RHS does not support RHS activations"
 #endif
-#define CB_PRE_COL cb_pre_lhs
-#define CB_POST_COL cb_post_lhs
-    constexpr auto cb_row = dfb::in_b;
+#define DFB_PRE_COL dfb_pre_lhs
+#define DFB_POST_COL dfb_post_lhs
+#define DFB_ROW dfb_pre_rhs
     constexpr uint32_t row_dst_offset = 1;
 #endif
     constexpr uint32_t col_dst_offset = 1 - row_dst_offset;
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
 
-    DataflowBuffer exp_cb_row(cb_row);
-    DataflowBuffer exp_cb_post_col(CB_POST_COL);
-
     // BCAST_OP is the reader's broadcast input, which is the column-held operand here, not the row broadcast.
-    PREPROCESS(BCAST_OP, DataflowBuffer(CB_PRE_COL), exp_cb_post_col, exp_cb_out, num_tiles_per_cycle);
-    exp_cb_post_col.wait_front(num_tiles_per_cycle);
+    PREPROCESS(BCAST_OP, DFB_PRE_COL, DFB_POST_COL, dfb_out, num_tiles_per_cycle);
+    DFB_POST_COL.wait_front(num_tiles_per_cycle);
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        exp_cb_row.wait_front(num_tiles_per_cycle);
-        exp_cb_out.reserve_back(num_tiles_per_cycle);
+        DFB_ROW.wait_front(num_tiles_per_cycle);
+        dfb_out.reserve_back(num_tiles_per_cycle);
 #if (HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
         BINARY_SFPU_INIT
 #endif
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_srca_home, cb_row);
+        reconfig_data_format_srca(cb_srca_home, DFB_ROW.get_id());
         unary_bcast_init<
             BroadcastType::ROW,
             DST_ACCUM_MODE,
             false /*exact_col_bcast*/,
-            !BCAST_FLUSH_ZEROS /*keep_zero_sign*/>(cb_row);
+            !BCAST_FLUSH_ZEROS /*keep_zero_sign*/>(DFB_ROW.get_id());
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            unary_bcast<BroadcastType::ROW>(cb_row, i, i * 2 + row_dst_offset);
+            unary_bcast<BroadcastType::ROW>(DFB_ROW.get_id(), i, i * 2 + row_dst_offset);
         }
-        reconfig_data_format_srca(cb_row, CB_POST_COL);
-        copy_init(CB_POST_COL);
+        reconfig_data_format_srca(DFB_ROW.get_id(), DFB_POST_COL.get_id());
+        copy_init(DFB_POST_COL.get_id());
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            copy_tile(CB_POST_COL, i, i * 2 + col_dst_offset);
+            copy_tile(DFB_POST_COL.get_id(), i, i * 2 + col_dst_offset);
 
 #if HAS_ACTIVATIONS(POST)
             BINARY_SFPU_INIT
@@ -106,17 +104,17 @@ ALWI void process_tile(
             PROCESS_POST_ACTIVATIONS(i * 2);
         }
         tile_regs_commit();
-        reconfig_data_format_srca(CB_POST_COL, cb_srca_home);
+        reconfig_data_format_srca(DFB_POST_COL.get_id(), cb_srca_home);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            pack_tile(i * 2, cb_out);
+            pack_tile(i * 2, dfb_out.get_id());
         }
         tile_regs_release();
-        exp_cb_out.push_back(num_tiles_per_cycle);
-        exp_cb_row.pop_front(num_tiles_per_cycle);
+        dfb_out.push_back(num_tiles_per_cycle);
+        DFB_ROW.pop_front(num_tiles_per_cycle);
     }
-    exp_cb_post_col.pop_front(num_tiles_per_cycle);
+    DFB_POST_COL.pop_front(num_tiles_per_cycle);
 }
 
 void kernel_main() {
@@ -149,6 +147,20 @@ void kernel_main() {
     constexpr auto cb_post_rhs = dfb::in_b;
 #endif
 
+    DataflowBuffer dfb_pre_lhs(cb_pre_lhs);
+    DataflowBuffer dfb_pre_rhs(cb_pre_rhs);
+    DataflowBuffer dfb_out(cb_out);
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer dfb_post_lhs(cb_post_lhs);
+#else
+    auto& dfb_post_lhs = dfb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer dfb_post_rhs(cb_post_rhs);
+#else
+    auto& dfb_post_rhs = dfb_pre_rhs;
+#endif
+
     // One-time hardware startup: must be the first Compute API call and run exactly once.
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
     // SrcB stays on the row operand; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
@@ -167,11 +179,11 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            cb_pre_lhs,
-            cb_post_lhs,
-            cb_pre_rhs,
-            cb_post_rhs,
-            cb_out,
+            dfb_pre_lhs,
+            dfb_post_lhs,
+            dfb_pre_rhs,
+            dfb_post_rhs,
+            dfb_out,
             tile_freq,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);
@@ -179,11 +191,11 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
-            cb_pre_lhs,
-            cb_post_lhs,
-            cb_pre_rhs,
-            cb_post_rhs,
-            cb_out,
+            dfb_pre_lhs,
+            dfb_post_lhs,
+            dfb_pre_rhs,
+            dfb_post_rhs,
+            dfb_out,
             remaining_iterations,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);

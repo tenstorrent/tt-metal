@@ -35,11 +35,13 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// The DataflowBuffers are kernel_main's, by reference (each is its own type on Quasar).
+template <typename BcastDfb, typename PreOtherDfb, typename PostOtherDfb, typename OutDfb>
 ALWI void process_tile(
-    uint32_t cb_bcast,
-    uint32_t cb_pre_other,
-    uint32_t cb_post_other,
-    uint32_t cb_out,
+    BcastDfb& dfb_bcast,
+    PreOtherDfb& dfb_pre_other,
+    PostOtherDfb& dfb_post_other,
+    OutDfb& dfb_out,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle ISCLOSE_RT_ARG_PARAMS) {
@@ -54,40 +56,32 @@ ALWI void process_tile(
     constexpr uint32_t other_dst_offset = 0;
 #endif
     constexpr auto cb_srca_home = BINARY_FPU_SRCA_FORMAT_CB;
-    DataflowBuffer exp_dfb_bcast(cb_bcast);
-    DataflowBuffer exp_dfb_post_other(cb_post_other);
-    DataflowBuffer exp_dfb_out(cb_out);
 
-    exp_dfb_bcast.wait_front(num_tiles_per_cycle);
+    dfb_bcast.wait_front(num_tiles_per_cycle);
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        PREPROCESS(
-            OTHER_OP,
-            DataflowBuffer(cb_pre_other),
-            DataflowBuffer(cb_post_other),
-            DataflowBuffer(cb_out),
-            num_tiles_per_cycle);
-        exp_dfb_post_other.wait_front(num_tiles_per_cycle);
+        PREPROCESS(OTHER_OP, dfb_pre_other, dfb_post_other, dfb_out, num_tiles_per_cycle);
+        dfb_post_other.wait_front(num_tiles_per_cycle);
 
-        exp_dfb_out.reserve_back(num_tiles_per_cycle);
+        dfb_out.reserve_back(num_tiles_per_cycle);
 
 #if (HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
         BINARY_SFPU_INIT
 #endif
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_srca_home, cb_bcast);
+        reconfig_data_format_srca(cb_srca_home, dfb_bcast.get_id());
         unary_bcast_init<
             BroadcastType::COL,
             DST_ACCUM_MODE,
             !BCAST_FLUSH_ZEROS /*exact_col_bcast*/,
-            !BCAST_FLUSH_ZEROS /*keep_zero_sign*/>(cb_bcast);
+            !BCAST_FLUSH_ZEROS /*keep_zero_sign*/>(dfb_bcast.get_id());
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            unary_bcast<BroadcastType::COL>(cb_bcast, i, i * 2 + bcast_dst_offset);
+            unary_bcast<BroadcastType::COL>(dfb_bcast.get_id(), i, i * 2 + bcast_dst_offset);
         }
-        reconfig_data_format_srca(cb_bcast, cb_post_other);
-        copy_init(cb_post_other);
+        reconfig_data_format_srca(dfb_bcast.get_id(), dfb_post_other.get_id());
+        copy_init(dfb_post_other.get_id());
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            copy_tile(cb_post_other, i, i * 2 + other_dst_offset);
+            copy_tile(dfb_post_other.get_id(), i, i * 2 + other_dst_offset);
 
 #if HAS_ACTIVATIONS(POST)
             BINARY_SFPU_INIT
@@ -100,18 +94,18 @@ ALWI void process_tile(
             PROCESS_POST_ACTIVATIONS(i * 2);
         }
         tile_regs_commit();
-        reconfig_data_format_srca(cb_post_other, cb_srca_home);
+        reconfig_data_format_srca(dfb_post_other.get_id(), cb_srca_home);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            pack_tile(i * 2, cb_out);
+            pack_tile(i * 2, dfb_out.get_id());
         }
         tile_regs_release();
 
-        exp_dfb_out.push_back(num_tiles_per_cycle);
-        exp_dfb_post_other.pop_front(num_tiles_per_cycle);
+        dfb_out.push_back(num_tiles_per_cycle);
+        dfb_post_other.pop_front(num_tiles_per_cycle);
     }
-    exp_dfb_bcast.pop_front(num_tiles_per_cycle);
+    dfb_bcast.pop_front(num_tiles_per_cycle);
 }
 
 void kernel_main() {
@@ -161,6 +155,16 @@ void kernel_main() {
     constexpr auto cb_post_lhs = dfb::in_a;
 #endif
 
+    // One DataflowBuffer per DFB; with no activations on the other operand its pre and post names are one DFB.
+    DataflowBuffer dfb_bcast(cb_bcast);
+    DataflowBuffer dfb_pre_other(cb_pre_other);
+    DataflowBuffer dfb_out(cb_out);
+#if (SRC_BCAST && HAS_ACTIVATIONS(RHS)) || (SRC_BCAST_B && HAS_ACTIVATIONS(LHS))
+    DataflowBuffer dfb_post_other(cb_post_other);
+#else
+    auto& dfb_post_other = dfb_pre_other;
+#endif
+
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
     compute_kernel_hw_startup(cb_post_lhs, cb_out);
     reconfig_data_format_srcb(cb_post_lhs, cb_bcast);
@@ -178,10 +182,10 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            cb_bcast,
-            cb_pre_other,
-            cb_post_other,
-            cb_out,
+            dfb_bcast,
+            dfb_pre_other,
+            dfb_post_other,
+            dfb_out,
             tile_freq,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);
@@ -189,10 +193,10 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
-            cb_bcast,
-            cb_pre_other,
-            cb_post_other,
-            cb_out,
+            dfb_bcast,
+            dfb_pre_other,
+            dfb_post_other,
+            dfb_out,
             remaining_iterations,
             tile_start,
             num_tiles_per_cycle ISCLOSE_RT_ARG_FWD);
