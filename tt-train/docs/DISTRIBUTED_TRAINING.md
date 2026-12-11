@@ -235,8 +235,7 @@ if sequence_parallel:
 Marked parameters:
 
 - `lora_A` of the column-parallel LoRA;
-- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA;
-- in the Qwen3 example: the per-head QK norms.
+- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA.
 
 Only `ttml.sync_gradients` sums these gradients, so any training loop with a TP axis must call it every step, even
 without data parallelism:
@@ -644,7 +643,7 @@ python tt-train/sources/examples/train/train.py \
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models, ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
