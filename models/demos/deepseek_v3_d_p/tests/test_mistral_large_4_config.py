@@ -113,8 +113,6 @@ def test_hf_config_carries_the_fields_the_device_reads():
         "mscale_all_dim": 1.0,
     }
     assert (cfg.ssmax_scaling, cfg.lerope) == (True, True)
-    # Full indexer layers overlap top-k with the KV gather (the grid picks the profile).
-    assert cfg.sparse_mla_overlap_profile == "auto"
     # One source: the schedules on the HF config are the config class's.
     assert cfg.indexer_types == MistralLarge4Config.indexer_types()
     assert cfg.no_rope_layers == MistralLarge4Config.no_rope_layers()

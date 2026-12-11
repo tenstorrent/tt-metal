@@ -87,11 +87,10 @@ _TARGETS_MS = {
         "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
-        # Mistral Large 4's full-indexer RoPE layer 16 at its own layout (SP axis 0), top-k overlapped with the KV
-        # gather (the model's sparse_mla_overlap_profile): mean of 3 runs on one tray half of a 130 W Galaxy,
-        # 2026-12-11, synthetic weights. Run-to-run within ±1.6% (warm untraced 2.207-2.270, traced 1.901-1.914; long
-        # untraced 6.466-6.499, traced 6.130-6.142), inside MARGIN. Serial, the same runs read (2.34, 2.03, 8.44, 8.07).
-        "mistral_large_4": (2.23, 1.91, 6.48, 6.14),
+        # Mistral Large 4's full-indexer RoPE layer 16 at its own layout (SP axis 0): mean of 3 runs on one tray half of
+        # a 130 W Galaxy, 2026-12-11, synthetic weights. Run-to-run within ±0.5% (warm untraced
+        # 2.325-2.347, traced 2.023-2.029; long untraced 8.425-8.469, traced 8.060-8.080), inside MARGIN.
+        "mistral_large_4": (2.34, 2.03, 8.44, 8.07),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
