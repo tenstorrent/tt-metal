@@ -7941,21 +7941,25 @@ def test_ring_joint_attention_score_bound_accuracy(
 
 
 def score_bound_edge_inputs(case, nh, sq):
-    """(q, k, v, score_bound, sink_range): q, k = +-a in every element give scaled scores +-a^2 sqrt(128) = +-39.77."""
-    a, d = 1.875, 128
-    full = torch.full((1, nh, sq, d), a)
+    """(q, k, v, score_bound, sink_range). q, k = +-2 in their first 112 (q) or n (k) elements: the raw scores 4 n are
+    exact in bf16, and the scaled ones +-0.354 n reach +-39.6."""
+    d, width = 128, 112
     v = torch.randn(1, nh, sq, d)
+
+    def rows(n):
+        return 2.0 * (torch.arange(d) < n).float()
 
     def sign():
         return torch.randint(0, 2, (1, nh, sq, 1)).float() * 2 - 1
 
+    u = rows(width).expand(1, nh, sq, d).contiguous()
     if case == "at_bound":  # every score is +B or -B
-        return sign() * full, sign() * full, v, a * a * d**0.5, (-4.0, 12.0)
-    if case.startswith("near_minus_bound"):  # B = 40; the -a rows' scores are all in [-39.8, -35.8], exp inputs to -80
+        return sign() * u, sign() * u, v, 4 * width * d**-0.5, (-4.0, 12.0)
+    if case.startswith("near_minus_bound"):  # B = 40; the -u rows' scores are all in [-39.6, -35.4], exp inputs to -80
         sink_range = (-34.0, -26.0) if case.endswith("sink") else None  # comparable to those rows' sums
-        return sign() * full, full * (0.9 + 0.1 * torch.rand(1, nh, sq, 1)), v, 40.0, sink_range
-    if case == "sink_above_bound":  # every score is 39.77 and scale * sink = 49 > B: the sink and the keys weigh alike
-        return full, full, torch.randn(1, nh, 1, d).expand_as(v).contiguous(), 40.0, (49.0, 49.0)
+        return sign() * u, rows(torch.randint(100, width + 1, (1, nh, sq, 1))), v, 40.0, sink_range
+    if case == "sink_above_bound":  # every score is 39.6 and scale * sink = 49 > B: the sink and the keys weigh alike
+        return u, u, torch.randn(1, nh, 1, d).expand_as(v).contiguous(), 40.0, (49.0, 49.0)
     q, k, v = (torch.randn(1, nh, sq, 192) for _ in range(3))
     return q, k, v, float(math.ceil(score_bound(q, k))), (-4.0, 12.0)
 
