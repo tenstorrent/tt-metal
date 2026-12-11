@@ -108,12 +108,12 @@ class TtPrefillBlock(LightweightModule):
         same value it will later request -- otherwise a stale cache at another dtype reports
         complete and the empty placeholder is loaded as the weights.
 
-        ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter and
-        ``ttMLA.layer_weight_names`` derive them: output gate, direct Q, ssmax, kv_a_proj's dtype, no KV branch for a layer that attends to
+        ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter derives
+        them: output gate, direct Q, ssmax, kv_a_proj's dtype, no KV branch for a layer that attends to
         another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
         from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
-        layer that reuses another's top-k). Without it the gate, direct-Q and ssmax flags come from ``model_cfg`` and
-        neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
+        layer that reuses another's top-k). Without it only the output gate comes from ``model_cfg``: the q_lora
+        layout with a KV branch and no SSMax is assumed, and neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
         indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
         a stricter check on.)
 

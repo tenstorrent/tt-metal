@@ -18,7 +18,7 @@ What is cached is what the model's device path reads from a cache today:
 
     layer_{i}.attn_norm / ffn_norm            TtDistributedRmsNorm
     layer_{i}.mla.*  (+ mla_repl.*)           ttMLA: q_proj, the KV branch when the layer owns its KV, wkv_b1/2,
-                                              o_proj, the SSMax weight (ttMLA.layer_weight_names)
+                                              o_proj, the SSMax weight (ttMLA.weight_names)
     layer_{i}.mla.indexer_*                   TtIndexer, on a ``full`` indexer layer (TtIndexer.cache_globs)
     layer_{i}.ffn.*                           TtFfn, the dense layer 0
     layer_{i}.routed_expert.local_{le}_*      TtRoutedExpert at bfloat4_b, which the MoE block reads (moe_block_ffn)

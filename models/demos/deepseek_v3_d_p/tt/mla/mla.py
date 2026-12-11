@@ -86,18 +86,6 @@ class ttMLA:
         return names + (["g_proj"] if has_output_gate else []) + (["ssmax"] if ssmax else [])
 
     @staticmethod
-    def layer_weight_names(config, layer_idx: int) -> list[str]:
-        """The stems ``_convert_and_cache_weights`` writes under ``layer_{i}.mla`` for this layer of ``config``
-        (without ``mla_repl.*`` replicas and the indexer), every flag derived from the config as the converter
-        derives it."""
-        return ttMLA.weight_names(
-            bool(getattr(config, "mla_use_output_gate", False)),
-            direct_q=config.q_lora_rank is None,
-            ssmax=has_ssmax(config),
-            owns_kv=ttMLA.owns_kv(config, layer_idx),
-        )
-
-    @staticmethod
     def kv_a_proj_dtype(config) -> ttnn.DataType:
         """The dtype ``kv_a_proj_with_mqa`` is cached and loaded at: bfloat16 when the config sets
         ``mla_kv_a_proj_bf16`` (Mistral Large 4: its kv_a_layernorm weight is near zero except on a few channels, so

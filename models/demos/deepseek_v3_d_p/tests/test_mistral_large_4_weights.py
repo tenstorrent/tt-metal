@@ -72,9 +72,6 @@ def test_a_layer_that_owns_no_kv_has_no_kv_a_stems(expect_error):
     names = ttMLA.weight_names(direct_q=True, owns_kv=False)
     assert names == ["wkv_b1", "wkv_b2", "o_proj", "q_proj"]
     assert ttMLA.weight_names(direct_q=True) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names
-    # The ML4 stems, every flag derived from the config: direct Q, SSMax on every layer, kv_a where the layer owns KV.
-    assert ttMLA.layer_weight_names(CONFIG, 39) == names + ["ssmax"]
-    assert ttMLA.layer_weight_names(CONFIG, 35) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names + ["ssmax"]
     # ssmax and owns_kv are keyword-only: a third positional flag must not reach either.
     with expect_error(TypeError, "positional argument"):
         ttMLA.weight_names(False, True, False)
