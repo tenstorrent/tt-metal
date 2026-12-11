@@ -36,6 +36,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "compressed_tables.hpp"
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
 
@@ -93,6 +94,9 @@ void kernel_main() {
     // 7 this RISC's scratch; the compute gets them in CB 6.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, heads0, schedule_scratch(ScratchOwner::Brisc));
+    if constexpr (flat_options::compressed_weights) {
+        compressed_tables::wait_table();  // (the compute reads the table once it has the schedule)
+    }
     publish_schedule(schedule, tt::CBIndex::c_6);
     const uint32_t total_w = schedule.loads * nk_gu;  // gate/up loads
     const uint32_t num_v = schedule.total_sub_blocks;

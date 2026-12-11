@@ -115,7 +115,8 @@ ttnn::Tensor flat_routed_expert(
     bool down_fp32,
     uint32_t math_fidelity,
     const FlatLayoutOptions& layout,
-    const std::optional<ttnn::Tensor>& output) {
+    const std::optional<ttnn::Tensor>& output,
+    const std::optional<ttnn::Tensor>& weight_tables) {
     using namespace tt::tt_metal;
     TT_FATAL(
         activation <= 3, "flat_routed_expert: activation {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", activation);
@@ -133,6 +134,10 @@ ttnn::Tensor flat_routed_expert(
     cfg.y_row_major = y_row_major;
     cfg.down_fp32 = down_fp32;
     cfg.math_fidelity = math_fidelity;
+    TT_FATAL(
+        layout.compressed_weights == weight_tables.has_value(),
+        "flat_routed_expert: compressed weights (layout.compressed_weights) come with their weight_tables (and only "
+        "then)");
     const auto plan = flat_routed_expert_plan(*device, cfg);
     // (the output: a caller's tensor, e.g. a persistent buffer another program reads at a fixed address; validated)
     const uint32_t y_rows =
@@ -162,7 +167,8 @@ ttnn::Tensor flat_routed_expert(
             .arena = arena,
             .words = words,
             .output = y_output,
-            .token_index = token_index});
+            .token_index = token_index,
+            .weight_tables = weight_tables});
     arena.deallocate(true);
     words.deallocate(true);
     return y;

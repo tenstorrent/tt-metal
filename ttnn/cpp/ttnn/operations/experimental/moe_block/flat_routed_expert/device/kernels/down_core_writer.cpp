@@ -43,6 +43,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
+#include "compressed_tables.hpp"
 #include "expert_schedule.hpp"
 
 // The h exchange's unicast VC (gate/up -> down heads, the down chains): its own, off the default write VC (1)
@@ -85,6 +86,9 @@ void kernel_main() {
     constexpr uint32_t local_experts = flat_options::local_experts;
     ExpertSchedule schedule;
     load_schedule<local_experts>(schedule, 10, schedule_scratch(ScratchOwner::Brisc));
+    if constexpr (flat_options::compressed_weights) {
+        compressed_tables::wait_table();  // (the compute reads the table once it has the schedule)
+    }
     publish_schedule(schedule, tt::CBIndex::c_6);
     const uint32_t num_v = schedule.total_sub_blocks;
     uint32_t y_a = 0, y_s = 0;  // (active expert, sub-block) of output out_done

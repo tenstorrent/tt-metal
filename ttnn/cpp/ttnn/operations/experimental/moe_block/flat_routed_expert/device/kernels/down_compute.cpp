@@ -15,13 +15,21 @@
 // Named compile-time args (flat_options.hpp): row_tiles_per_sub_block, intermediate_tiles (the K tiles),
 // down_k_block_tiles (K tiles per weight block), down_columns (y tile columns of this core), down_block_tiles (tiles
 // per weight block), down_weight_ring_blocks (the in1 ring's blocks)
+// Runtime args: 0 unused; 1 compressed weights (flat_options::compressed_weights): this core's table
+// (compressed_tables.hpp)
+//
+// Compressed weights: a row tile's K loop is one compressed_custom_mm call a weight block (LoFi), reading the block's
+// K tiles of h in place (k-major: in0_k_stride row tiles) at the same ring offsets, every column in one pass; the
+// block's tiles' formats from the core's table (the entry's expert: its load word).
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/experimental/compressed_custom_mm.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
+#include "compressed_tables.hpp"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -49,6 +57,10 @@ constexpr bool reads_per_load = flat_options::down_weights_per_load;
 static_assert(columns <= 16 && k_tiles % k_tiles_per_block == 0 && k_tiles % in0_block_k_tiles == 0);
 static_assert(ring_blocks >= blocks_per_expert);
 static_assert(!reads_per_load || ring_blocks == flat_options::gate_up_ring_regions * blocks_per_expert);
+
+constexpr bool compressed = flat_options::compressed_weights;
+static_assert(!compressed || k_tiles_per_block % 2 == 0, "compressed_custom_mm: an even K block");
+constexpr auto kCompressedLayout = ckernel::CustomMmDestLayout::Default;  // (the layout a [32, 32] in0 takes)
 
 constexpr uint32_t largest_divisor(uint32_t value, uint32_t cap) {
     for (uint32_t divisor = cap < value ? cap : value; divisor > 1; --divisor) {
@@ -82,8 +94,10 @@ void compute_schedule() {
         row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
 
-    constexpr bool batch_two_rows =
-        (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) && (!row_major_y || pass_columns == columns);
+    static_assert(!compressed || pass_columns == columns, "compressed down weights: every column in one pass");
+    // (compressed: one compressed_custom_mm call a row tile and weight block, so no two-row batching)
+    constexpr bool batch_two_rows = !compressed && (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) &&
+                                    (!row_major_y || pass_columns == columns);
 #ifdef ARCH_BLACKHOLE
     // On Blackhole: matmul_block_k<true> (row MOP) with coalesced K runs for single-row passes.
     constexpr bool use_row_mop = !batch_two_rows;
@@ -91,9 +105,20 @@ void compute_schedule() {
     constexpr bool use_row_mop = false;
 #endif
     uint32_t configured_row_batch = batch_two_rows ? 2u : 1u;
+    compressed_tables::Table<flat_options::local_experts * blocks_per_expert, block_tiles> table;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
-    matmul_block_init<use_row_mop>(
-        h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
+    if constexpr (compressed) {
+        table.base = get_arg_val<uint32_t>(1);
+        ckernel::compressed_custom_mm_block_init<
+            false /*transpose*/,
+            kCompressedLayout,
+            DST_ACCUM_MODE,
+            true /*clear_src*/,
+            true /*full_in0*/>(h_cb, weight_cb, out_cb);
+    } else {
+        matmul_block_init<use_row_mop>(
+            h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
+    }
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
@@ -162,7 +187,30 @@ void compute_schedule() {
                 tile_regs_acquire();
                 const bool all_landed = (blocks_landed >= base_block + blocks_per_expert);
                 const bool freeing = frees_weights && last_pass && last_row_batch;
-                if (all_landed && !freeing) {
+                if constexpr (compressed) {
+                    // (one call a weight block: its tiles' formats are the entry's expert's, from the core's table)
+                    const uint32_t expert = schedule_page::load_word_expert(entry_load_word);
+                    for (uint32_t block = 0; block < blocks_per_expert; ++block) {
+                        const uint32_t slot =
+                            reads_per_load ? (region_first_slot + block) : ((base_block + block) % ring_blocks);
+                        wait_weight_block(base_block + block);
+                        ckernel::compressed_custom_mm_block<kCompressedLayout, true /*full_in0*/>(
+                            h_cb,
+                            weight_cb,
+                            table.meta(expert * blocks_per_expert + block),
+                            0 /*dst_index*/,
+                            k_tiles_per_block,
+                            columns,
+                            1 /*rt_dim*/,
+                            row + block * k_tiles_per_block * row_tiles,
+                            slot_tile_offset(slot),
+                            row_tiles /*in0_k_stride: h is k-major*/);
+                        if (freeing) {  // (the block's last use)
+                            cb_pop_front(weight_cb, block_tiles);
+                            ++blocks_freed;
+                        }
+                    }
+                } else if (all_landed && !freeing) {
                     // All weight blocks for this load have landed: coalesce into 1 (or 2 across ring wrap) K-run calls.
                     const uint32_t first_span_blocks =
                         first_slot + blocks_per_expert <= ring_blocks ? blocks_per_expert : (ring_blocks - first_slot);

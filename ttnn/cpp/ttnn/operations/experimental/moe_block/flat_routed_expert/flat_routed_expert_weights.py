@@ -217,7 +217,7 @@ def flat_weight_shapes(H, I, E, lay):
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
-FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16")
+FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "compressed_weights")
 
 # The plan's (as_dict) fields the weights' bank layout is made from (flat_weight_regions / flat_weight_shapes): the
 # gate/up weight slots and their column groups, the down cores' columns, DRAM bank patterns and region bases, the banks.

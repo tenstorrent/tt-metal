@@ -101,6 +101,9 @@ void bind_routed_experts_combine(nb::module_& mod) {
                 None: the op allocates one for the call.
             layout: FlatLayoutOptions.
             combine: CombineConfig.
+            weight_tables: compressed routed experts, with layout.compressed_weights (flat_routed_expert's
+                weight_tables): gate_up_weights / down_weights are then uint8 DRAM tensors of packed bfp4 / bfp2 /
+                zero tiles and this the cores' tables in DRAM (compressed_flat_weights.py); None: bfp4 / bfp8.
 
         Returns:
             y_own [1, 1, S, Hr] bf16 row-major (persistent: one buffer for every call).
@@ -120,7 +123,8 @@ void bind_routed_experts_combine(nb::module_& mod) {
         nb::arg("max_tokens_per_expert"),
         nb::arg("arena") = nb::none(),
         nb::arg("layout") = flat_routed_expert::FlatLayoutOptions{},
-        nb::arg("combine") = CombineConfig{});
+        nb::arg("combine") = CombineConfig{},
+        nb::arg("weight_tables") = nb::none());
 
     mod.def(
         "routed_experts_combine_arena_spec",
