@@ -12,8 +12,8 @@ device holds them), and the route each case names checked on the C++ op's own re
   4. a batched weight (NAT round 3) with a bf16-Dst request: the batched mode keeps its fp32 Dst, so the output equals
      the default (fp32 Dst) call bit for bit.
 
-Every case's route was plan-checked device-free on the int tree (C++ planner through fp_model/int/natcells for the C++-
-only features, _pyref + call_replay for case 3) on the QB2 and Galaxy grids; CASES is a literal so that check reads it.
+Every case's route was plan-checked device-free on the int tree (the C++ planner through fp_model/int/natcells; case 3
+also through the since-removed Python planner) on the QB2 and Galaxy grids; CASES is a literal so that check reads it.
 Small shapes: the file runs in a few minutes on one die."""
 import math
 

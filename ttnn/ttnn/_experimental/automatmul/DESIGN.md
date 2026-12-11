@@ -22,6 +22,12 @@ Paths are relative to `/Users/tcheda/Desktop/claude-better-matmul/`. Citation ke
 | R17, R18, CR | `release_2026-11-17/README.md`, `release_2026-11-18/README.md`, `release_2026-11-17/docs/COMMS_RANKING.md` |
 | BV2 | `qwen38-mm-bw/fp_model/BRIEF_V2.md` |
 
+Keys I .. CC cite the Python implementation's files (`_pyref`, earlier the package itself) as they stood when each
+entry was written. That code was removed on 2026-12-11 (§2.34): read those line citations in git history (the last
+tree with it is 862a97114db, branch tcheda/automatmul-int2). The C++ op carries the same functions (README "Files").
+Names such as `_bands.plan`, `_cost2d.estimate`, `_mode1d.simulate` or `_hw.act_variant` in older entries are the
+Python names of today's C++ `plan_bands`, `cost2d::estimate`, `cost1d::simulate`, `hw::act_variant`, and so on.
+
 Numbering and dating:
 - `DM sN` is a MEAS_dm section. DM has two §10s: `s10A-F` (W4) and `s10.1-10.17` (W3 and later). It also has two §16s: `s16` (W6, mesh) and `s16-W4d2` (in0 prefetch split).
 - Workers in date order: v1-v3 and W1-W4 (11-17); W4b-W7b (11-18); W8-W11 (11-19).
@@ -194,8 +200,9 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
       A kernel whose source calls a broadcast API and is not in that table is refused, which also refuses a fabric
       `NocMulticast` header (today every fabric header is NocUnicast*: the receiving router's local writes are
       unicast, class 0b00 / 0b01, and cannot hold a broadcast VC). Hook `K6=0` turns both off (A/B of a refused plan
-      only). C++ `device/amm_guard.hpp` (header-only), Python `_pyref/_guards.py`; gtest
-      `cpp-op/tests/test_automatmul_guard.cpp` replays 3000 random sets against the Python rule.
+      only). C++ `device/amm_guard.hpp` (header-only); the Python copy (`_pyref/_guards.py`) went with the Python
+      planner (§2.34). Gtest `cpp-op/tests/test_automatmul_guard.cpp` (outside this tree) has the hand-built cases and
+      replayed 3000 random sets against the Python rule while it existed (§4 NPY-2).
       The C++ source scan does not use `std::regex`: its recursive matcher overflowed the stack on the GCL-era fabric
       kernels (segfault in `matmul_reduce_scatter`'s launch on QB2, b73cba7 / c2c4f53; gone with the plain scan).
     - **Hardware (QB2, main 21a3626 + release + GCL merge b87056f45f0 + GRD, tree 7626328896c, p03t08, reset first):**
@@ -208,7 +215,7 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
       price picked the activation on NoC0; with the filter every K-split BANDS variant is dropped, so the gather builds
       its default variant, NoC1). The hazard predates the guard (`K6=0` builds the NoC0 program, which breaks K6 too). The QB2 suite caught it at launch
       (`test_automatmul_epi::test_swiglu_sharded[gather_ks-*]`, 2 failures on febf18b2f2d). Fix (C++ `bands_program`
-      gather path, `_pyref._l1s.program_gather`): when the bands' senders would break K6, every group keeps its
+      gather path, and the Python `_l1s.program_gather` while it existed): when the bands' senders would break K6, every group keeps its
       start-corner sender only (S = 1); an explicit `S=` (s_force) is left as asked and refused at launch. Offline:
       1200 forced gather structures (P 1-3, cs 1-2, ks 1-2 on the L1S signatures, M 1-32) build no violating
       program; no auto pick changes (the auto gather plans never had a violating sender set).
@@ -1182,6 +1189,10 @@ Dispatch rules:
 - **Correctness is judged by accuracy** (PCC ≥ 0.9998 vs fp64; bf4 ~0.993), never by bit-exactness. [BV2 rule 4; R18 Numerics]
 
 ### 2.10 Clock model and per-die calibration (`_clockcal.py`)
+
+- **2026-12-11 (§2.34): the measurement below (`calibrate_clock`, `_clockcal.py`) was Python and was removed with
+  `_pyref`.** The C++ op reads a contour (`die_contour.cpp`: AMM_DIE_CONTOUR, the per-chip cache, the defaults) but
+  cannot measure one; until it can, a die without a cache entry plans on the default contour (§4 NPY-1).
 
 - **Contour measurement:** automatmul's own L1-resident 2D compute (clk_feed / clk_drain / clk_mm2d), randn inputs, sub 1x4, pcm4 × pcn8 × ibw8 × 8 blocks, at 32 / 55 / 88 / 99 / 110 cores × 6 precisions (99 added by CLK: a die whose 110-core point is on the clamp keeps a measured point between 88 cores and it). [CC line 6-12, 39-43, 250]
   - AICLK = Δwall cycles / Δhost between 0.15 s and 0.3 s runs. That matches 1 s / 2 s runs within 0.3 % median (1.2 % worst). It never polls telemetry (K15).
@@ -4382,6 +4393,11 @@ before landing. [M unless marked]
   AMM_BANDS_L1 / _WRES / _PRICE, AMM_ACT_CORNER, AMM_ONERECT, AMM_1D*, AMM_2D_REM and the `_ccl`
   switches. Older sections of this file name switches by their old environment names; for the moved hooks read
   `AMM_X=v` as `AMM_DEBUG=X=v`.
+- **Since §2.34 (2026-12-11):** the hook table holds only the hooks the C++ op or the package reads (ARGTAB, ACT_FAST,
+  ACT_ROWS, AG_PATH, RS_PATH, XRD_PLACE / XRD_NOC / XRD_FIN, CCL_SWAP / CCL_LINE / CCL_MC, K6, SKIPMM, TOUT, 1D_ILQ,
+  1D_ILR, CMO). The Python planner's hooks (MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA, 1D_WVC,
+  1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / XRD_*_DELAY / XRD_DEPTH / XRD_NSP / XRD_DBG*, XRS_*) are refused
+  as unknown, and `_debug.key()` (the Python plan keys) is gone: the C++ op keys its plans and programs itself.
 
 ### 2.20 Vocabulary head: slot-padded weight rings (VOC, 2026-11-26)
 
@@ -6452,6 +6468,37 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   GREEN (1434); cost replay 25665 / 25665 GREEN (25660 at ntp: choose's branch and bound visits 5 more calls); die p01t06
   programs + call path GREEN.
 
+### 2.34 One implementation: the C++ op; the Python planner `_pyref` removed (NPY, 2026-12-11)
+
+- **Decision:** the C++ op (`ttnn/cpp/ttnn/operations/experimental/automatmul`) is the only planner, cost model and
+  program builder. `_pyref/` (17 modules, ~16.6 k lines: the Python port of the planner, the cost models, the
+  program builders, the dispatch, the clock calibration and the K5 / K6 / K7 rule) and the `_hw` shim that re-exported
+  `_pyref._hw` were deleted. Every Python entry point (`prepare_weight`, `matmul`, `linear`, `plan`, `mlp`, the
+  collectives, `_ccl`) calls the C++ bindings (`automatmul_nanobind.cpp`); the package keeps argument checks, the
+  torch-side weight split and the weight objects only.
+- **Why:** the user's call ("the python version should be cleaned up at this point"). The parity gate `_pyref` served
+  (every planner / cost-model change made in both, prices bit-exact, programs identical: cpp-op/PORT_STATUS.md) is
+  retired with it. Context from the record: C++-only features already existed (NAT's trb, L1-bank, sub-device and
+  batched paths), every round was written twice (IBW round 11's request-level il read runs 15-60 s per candidate in
+  Python), and the gate needs the TTOP sandbox (parity not run for CMO rounds 3-4 and IBW rounds 6 and 11). Correctness
+  stays judged on the device by accuracy (PCC / error vs fp32).
+- **What it changes:**
+  - `import ttnn` no longer imports a Python planner: `ttnn/__init__` walks `ttnn._experimental` and used to import
+    `automatmul._pyref` (and with it a live Python `matmul` reachable as `automatmul._pyref.matmul`).
+  - `calibrate_clock` is gone from the API: its probe was Python (§2.10, §4 NPY-1).
+  - `_debug` holds the C++ op's hooks only (§2.19); `_debug.key()` and the `_pyref._dispatch` generation bump are gone.
+  - Three bindings for the activation-key helpers the epilogue tests and the SFPU cycle probes read from `_pyref._hw`
+    before: `automatmul_act_key(activation, dtype=None, variant=False)`, `automatmul_act_half(activation, M, th)`,
+    `automatmul_act_defines(activation, half=0)` (C++ `hw::act_key` / `act_variant` / `act_half` / `act_defines`).
+  - Tests: `test_automatmul_kargs.py` (device-free; it drove `_pyref`'s builders under a fake ttnn) removed: the C++
+    launch keys its program cache on every non-io runtime arg (`LaunchSpec::hash`), so the hazard it checked cannot
+    reach the C++ path through a shared key. `test_automatmul_guard.py` keeps its device cases (plan and launch through
+    the C++ launch check); its device-free rule cases ran against `_pyref/_guards.py` and moved to NPY-2.
+    `test_automatmul_act.py`, `_act_fast.py`, `_epi.py` read the activation keys and defines from the C++ bindings.
+- **Not verified (TTOP sandbox down, 2026-12-11):** the build with the new bindings and the device suite. Local
+  checks only: no `_pyref` import left in the tree, py_compile of the changed files, no CMake / setup reference to a
+  deleted file.
+
 ### 2.36 Fast planning: the planner's own time (PSF, 2026-12-11)
 
 Goal: a whole shape's plan in about 10 ms cold on one thread for every non-il shape of the release suite, each
@@ -7078,6 +7125,7 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | ~~A launch cost per kernel range for 1D's constant 1.2-1.4 us under-price~~ | **Refuted by N16's direct split:** N15's residual (us - priced over 374 records) mixed the span error into it; timed as a 10- and a 40-call trace, the replay boundary E follows the kernel ranges (1D 5 / 8 / 25 ranges: 8.8 / 8.5-11.5 / 19.7-21.5 k cycles per replay at M <= 128) and is the per-call residual at M = 64-128 | §2.18 N15, N16; `fp_model/n15/kr.py`, `fp_model/n16/split.py`, `n16/out/s1`, `n16/out/ab` | Priced per replay (`_mode1d.replay_us`, N16) |
 | Lowering 1D's OVH_A to its own launch gap alone (0.93-1.03 us, N16) | The own span is 0.31-0.77 us above the simulated one at the same points (gdn_out / qsa_qg M=64): OVH_A (1.55-1.63 us) carries both; lowered alone it moves M = 64 picks to 1D (BSM-6's warning) | §2.18 N16; `fp_model/n16/owntl.py`, `n16/period.py` | Kept |
 | Pricing the 10-call trace's replay boundary per call (N16's `replay_us`, E / TRACE_CALLS in 1D's t_us) | A model's trace pays E once per replay of hundreds of ops: measured among other ops (6 other automatmul programs re-sending binaries, tt-metal matmuls, ttnn.add) a call costs its in-replay period P within +-0.3 us at every mode and M; the 10-call ranking differed from P's at 2 of 10 c1 points; N16's share masked BANDS' in-replay over-price at M = 64-128 | §2.18 TRC; `fp_model/trc/out/c1`, `trc/out/rel` | Reported as `terms["replay10"]`, not priced |
+| **A second (Python) implementation kept bit-exact with the C++ op** (`_pyref`, the parity gate) | Not a measurement: the user's call (2026-12-11). It doubled every planner / cost-model change and needed the TTOP sandbox to check; the C++ op had C++-only features since NAT | §2.34; cpp-op/PORT_STATUS.md | Removed (NPY, 2026-12-11) |
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
@@ -8606,7 +8654,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   else the cache `~/.cache/automatmul/contour_<chip id>.json` (`clk::resolve`, checked against the firmware bundle and
   the TDP cap), else on a Galaxy chip `default_contour(tdp)` = GLX_DEFAULT (a08u02's record), else the p03t08 default.
   `calibrate_clock(device)` (Python, `_clockcal.measure_contour`) is opt-in and writes that cache; it never runs on its
-  own. Its cost per chip: Galaxy procedure (1.0 / 2.0 s runs, settle) 9 core counts x 6 precisions in ~4.3 min (exabox
+  own. (Removed with `_pyref` on 2026-12-11, §2.34: nothing in the tree writes the cache now; §4 NPY-1.) Its cost per chip: Galaxy procedure (1.0 / 2.0 s runs, settle) 9 core counts x 6 precisions in ~4.3 min (exabox
   257942, d16 set), both sets ~7 min (257781); QB2 procedure (0.15 / 0.3 s) ~30 points ~1 s each + one compile per
   precision. An uncalibrated Galaxy die therefore plans on a08u02's contour; the die-to-die spread below the floor
   (a09u08 bf8 HiFi2 55 cores 0.949 vs 0.864 GHz) moves picks: q27_o_p512 (96-core pick on the floor vs b87056f's 80-core
@@ -8768,6 +8816,27 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   where no 2D plan fits: qsa_kv / shared_fused M 128 native 2D; on the Galaxy grid the M 128 sharded calls that
   converted to a 1D plan now gather: six signatures). NAT-4's C++ cells: the moves (QB2 5, Galaxy 10, all 2D at M >= 1024) vanish
   with AMM_2D_OUT_LINKS=0. No unexplained move.
+- **NPY-1 (2026-12-11, §2.34): what only the removed Python planner had.** None of it is on the call path; each is
+  a tool or an inspection aid with no C++ equivalent yet:
+  - `calibrate_clock(device)` (`_clockcal`): the per-die contour probe that writes the cache `die_contour.cpp` reads
+    (kernels `clk_feed` / `clk_drain` / `clk_mm2d.cpp`, still in `kernels/`, now unused). Without it a die (or a
+    Galaxy under a cap other than 75 W) plans on the default contour. A C++ probe (program factory + host timing) is
+    the fix; ISR-7c's automatic calibration would build on it.
+  - The device-free planner: `_cost_bands.offline_weight(K, N, dtype, fidelity, anchor).plan(M)` (planning and
+    pricing without a device, used by `handover/estimate_time.py --offline` and the fp_model scripts). C++ plans only
+    on a layout from a device weight.
+  - The price terms of a plan (`plan.terms`: per-term breakdown, the BANDS variant, `replay10`): `automatmul_plan`
+    returns mode, t_us, tile_h, P / cs / ks and blocks; `last_info` reports the configuration that ran.
+  - `_hw.probe_coords` (`kernels/coord_probe.cpp`) and the Python program builders' direct entry points
+    (`w.variants`, `w.estimate5`, `w.run`), which test_automatmul_kargs drove.
+  - Bindings that only the retired parity harness calls (`automatmul_native_descriptor`, `automatmul_launch`,
+    `automatmul_bands` / `_2d` / `_rows` / `_gather`, `AutomatmulLaunchSpec`, ...): kept; remove them in a C++ change
+    if nothing else needs them.
+- **NPY-2 (2026-12-11, §2.34): the device-free checks have no in-tree home.** The K5 / K6 / K7 rule's hand-built
+  cases (formerly the first half of test_automatmul_guard.py, run against `_pyref/_guards.py`) and the BANDS / cost /
+  NoC / CCL gtests live in `cpp-op/tests/` (outside the tree; their parity fixtures were recorded from the Python
+  implementation and stay valid only as recorded values). Move the guard gtest (its hand-built cases at least) into `tests/ttnn/unit_tests/gtests`,
+  or bind `guard::mcast_violations` / `bcast_tree` and restore the Python cases against C++.
 
 ## 5. Contradictions between sources (latest state)
 

@@ -340,7 +340,7 @@ def test_ccl_traced(mesh_device):
 @pytest.mark.timeout(TIMEOUT)
 @pytest.mark.parametrize("mode", ["argtab0", "mixed"])
 def test_ccl_per_core_args(mesh_device, mode, monkeypatch):
-    """X7 (rc7c): the per-die programs' per-core-args launch (_dispatch.MeshLauncher's MeshProgramDescriptor path, taken
+    """X7 (rc7c): the per-die programs' per-core-args launch (the C++ mesh launch's MeshProgramDescriptor path, taken
     when a kernel's table is refused: ARGTAB=0, a full store, or N13's growth chunk under a caller L1 buffer). "argtab0":
     every kernel keeps per-core args; "mixed": every other table placement is refused, so tables and per-core args mix
     in one program. Each path is called three times with its io tensors at new addresses (a DRAM tensor held in between

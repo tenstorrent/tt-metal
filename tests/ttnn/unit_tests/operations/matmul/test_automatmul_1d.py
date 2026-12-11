@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul's 1D activation-multicast mode (_mode1d.py): forced plan "1D" on the shapes where tt-metal's 1D config
-won (L1-interleaved input, M = 64-256), DRAM and L1 I/O, both in0 senders and sender placements, fused activations,
-odd N / M, the plain-ttnn-weight layouts, program reuse, and the planner switch AMM_1D."""
+"""automatmul's 1D activation-multicast mode (C++ device/mode1d, priced by device/model/cost1d.cpp): forced plan "1D"
+on the shapes where tt-metal's 1D config won (L1-interleaved input, M = 64-256), DRAM and L1 I/O, both in0 senders and
+sender placements, fused activations, odd N / M, the plain-ttnn-weight layouts, program reuse, and the planner switch
+AMM_1D."""
 import math
 
 import pytest

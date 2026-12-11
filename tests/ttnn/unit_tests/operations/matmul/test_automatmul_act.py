@@ -203,7 +203,7 @@ def test_act_forms_and_cache(device):
     for M_ in (1, 128, 1024):
         w.act = None
         p0, _ = w.plan(M_)
-        w.act = amm._hw.act_key("gelu")
+        w.act = "gelu"
         p1, _ = w.plan(M_)
         w.act = None
         assert p1.t_us >= p0.t_us * 0.999, (M_, p0.t_us, p1.t_us)
@@ -219,15 +219,14 @@ def test_act_unsupported(device):
 def test_act_sfpu_cycles(device):
     """Measures the SFPU cycles per output tile of the epilogue (kernels/act_probe.cpp: pack-thread SFPU on 8 fp32 Dst
     tiles, RISC wall clock = AICLK cycles, two pass counts differenced), whole tiles and faces 0-1 (AMM_ACT_HALF), and
-    prints them (the source of _hw.ACT_CYC); checks they are plausible."""
-    from ttnn._experimental.automatmul import _hw as H
-
+    prints them (the source of the C++ hw::act_ab table); checks they are plausible."""
+    op = amm._op()
     acts = [None, "silu", "gelu", "gelu_approx", "gelu_tanh", ("GELU_TANH", 1, 0, 0), "tanh", ("TANH", 1, 0, 0),
             "sigmoid", "sigmoid_approx", "relu6", "hardsigmoid", "hardtanh"]
     res = {}
     for act in acts:
         for half in (False, True):
-            if half and not H.act_half(H.act_key(act), 1, 32):
+            if half and not op.automatmul_act_half(amm._act_arg(act), 1, 32):
                 continue
             cyc = [probe_cycles(device, act, R, half) for R in (8, 264)]
             res[(act, half)] = (cyc[1] - cyc[0]) / (256 * 8)
@@ -237,9 +236,13 @@ def test_act_sfpu_cycles(device):
         assert 1 < c < 5000, (act, c)
 
 
-def probe_cycles(device, act, R, half=False):
-    from ttnn._experimental.automatmul import _hw as H
+def act_defines(act, half=False):
+    """the compute-kernel defines of an activation (a name or a key tuple; the C++ op's hw::act_defines); half: True
+    (faces 0-1, 16 rows) or the rows covered"""
+    return amm._op().automatmul_act_defines(amm._act_arg(act), 16 if half is True else int(half))
 
+
+def probe_cycles(device, act, R, half=False):
     torch.manual_seed(0)
     x = ttnn.from_torch(torch.randn(32, 256), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     out = ttnn.from_torch(torch.zeros(1, 512), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
@@ -247,7 +250,7 @@ def probe_cycles(device, act, R, half=False):
     rt = ttnn.RuntimeArgs()
     rt[0][0] = [x.buffer_address(), out.buffer_address()]
     io = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(H.KDIR, "act_probe_io.cpp"),
+        kernel_source=os.path.join(amm.KDIR, "act_probe_io.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core,
         compile_time_args=ttnn.TensorAccessorArgs(x).get_compile_time_args()
@@ -259,11 +262,11 @@ def probe_cycles(device, act, R, half=False):
     cc.math_fidelity, cc.fp32_dest_acc_en, cc.dst_full_sync_en, cc.math_approx_mode = (
         ttnn.MathFidelity.HiFi2, True, True, False)
     ck = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(H.KDIR, "act_probe.cpp"),
+        kernel_source=os.path.join(amm.KDIR, "act_probe.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core,
         compile_time_args=[R],
-        defines=[d for d in H.act_defines(H.act_key(act), half=half) if d[0] != "AMM_PACK_RELU"],
+        defines=[d for d in act_defines(act, half) if d[0] != "AMM_PACK_RELU"],
         runtime_args=ttnn.RuntimeArgs(),
         config=cc,
     )

@@ -21,8 +21,8 @@
 The op is C++ (ttnn/cpp/ttnn/operations/experimental/automatmul, bound as ttnn.experimental.automatmul_*): program
 configs and factories for every mode, the planner and its cost models, the clock contour, the weight preparation, the
 argument tables and the fused collectives. This package is the Python face of it: argument checks, the torch-side
-weight split, and the weight objects. The Python implementation it replaces stays in _pyref as the parity reference
-(cpp-op/parity: prices bit-exact, programs identical, outputs bit-identical). See README.md.
+weight split, and the weight objects. The C++ op is the only implementation (the Python planner _pyref was removed,
+DESIGN.md §2.34). See README.md.
 """
 import collections
 import os
@@ -55,8 +55,8 @@ _debug._NATIVE[0] = _N
 if _N is not None and _debug._CUR:
     _debug._push()  # AMM_DEBUG hooks of this process
 
-__all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "calibrate_clock", "prepare_mlp",
-           "mlp", "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
+__all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
+           "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
            "CollectiveWeight"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
@@ -114,7 +114,7 @@ def _f32_bits(x):
 def _act_arg(activation):
     """None, an activation string, ttnn.UnaryOpType, ttnn.UnaryWithParam or a key tuple (op, p0, p1, p2) -> the C++
     op's activation argument: the name, or "KEY:op:p0:p1:p2" for a parameterised form (tt-metal's
-    get_activation_params, as _hw.act_key)."""
+    get_activation_params, as the C++ hw::act_key)."""
     if activation is None:
         return None
     if isinstance(activation, str):
@@ -175,7 +175,7 @@ def _num_devices(device):
 class _Plan(types.SimpleNamespace):
     """A planner result: mode ("BANDS" | "2D" | "1D" | "ROWS"), t_us (the model's time), tile_h, P / cs / ks (BANDS)."""
 
-    terms = None  # (the Python planner's price terms; the C++ planner reports mode and t_us)
+    terms = None  # (no price terms: the C++ planner reports mode and t_us)
 
 
 class AutoMatmulWeight:
@@ -485,7 +485,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
            dtype=None, bias=None, transpose_a=False, transpose_b=False, program_config=None,
            compute_kernel_config=None, core_grid=None, output_tile=None, optional_output_tensor=None, global_cb=None,
            sub_device_id=None):
-    """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by automatmul (no tuning).
+    """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by the C++ op (no tuning).
 
     a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32 (bf16
        also 8/16-row tiles for M <= 32), DRAM or L1 interleaved, or L1 width/height/block sharded (ROW_MAJOR or
@@ -562,10 +562,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
             if list(output_tile.tile_shape) != [th, 32]:
                 raise ValueError(f"output_tile {list(output_tile.tile_shape)} unsupported: the output takes the "
                                  f"input's tile height ([{th}, 32])")
-        y = _N.automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
-                                 output_tensor=output_tensor, plan=None if plan is None else str(plan),
-                                 kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
-                                 transpose_a=bool(transpose_a), sub_device_id=sub_device_id)
+        y = _op().automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
+                                    output_tensor=output_tensor, plan=None if plan is None else str(plan),
+                                    kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
+                                    transpose_a=bool(transpose_a), sub_device_id=sub_device_id)
     finally:
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
@@ -690,18 +690,9 @@ def matmul_reduce_scatter(x, w, *, path=None):
                                                   kernel_dir=KDIR)
 
 
-# ------------------------------------------------------------------------------------------------ measurement tools
-def calibrate_clock(*args, **kwargs):
-    """The per-die clock probe that writes the contour cache the C++ planner reads (a measurement tool of the Python
-    reference: _pyref._clockcal.calibrate_clock)."""
-    from ._pyref._clockcal import calibrate_clock as f
-
-    return f(*args, **kwargs)
-
-
 def __getattr__(name):
-    """amm._hw / amm._ccl / amm._pyref on first use (the Python implementation is imported only when asked for)."""
-    if name in ("_hw", "_ccl", "_pyref"):
+    """amm._ccl on first use."""
+    if name == "_ccl":
         import importlib
 
         return importlib.import_module(f"{__name__}.{name}")

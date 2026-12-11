@@ -286,12 +286,10 @@ def test_epi_unsupported(device):
 def test_epi_priced(device):
     """the planners price the epilogues: SwiGLU never cheaper than the same paired weight without it (more SFPU work,
     half the output bytes: at least not below the no-output bound), fp32 output never cheaper than bf16"""
-    from ttnn._experimental.automatmul import _hw as H
-
     _, _, wp = gate_up(device, 2560, 2080, "bf8", "HiFi2")
     _, w = plain(device, 2560, 4160, "bf8", "HiFi2")
     for M in (1, 32, 128, 1024):
-        wp.act = H.act_key("swiglu")
+        wp.act = "swiglu"
         ps, _ = wp.plan(M)
         wp.act = None
         w.odt = "fp32"
@@ -304,7 +302,7 @@ def test_epi_priced(device):
 
 def test_swiglu_sfpu_cycles(device):
     """SFPU cycles per computed tile of the SwiGLU epilogue (act_probe.cpp with AMM_SWIGLU: 4 gate / up pairs per
-    pass), whole tiles and faces 0-1: the source of _hw.ACT_CYC["SWIGLU"] / ACT_CYC_HALF["SWIGLU"]"""
+    pass), whole tiles and faces 0-1: the source of the C++ hw::act_ab["SWIGLU"]"""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_amm_act_tests", os.path.join(os.path.dirname(__file__),
