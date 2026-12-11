@@ -83,7 +83,6 @@ template <bool ENABLED>
 struct PendingAtomicsTable {};
 template <>
 struct PendingAtomicsTable<true> {
-    uint32_t poll_skip = 0;  // alternating pass toggle for multi-VC active-VC0 rate limiting
     PendingAtomic slots[MAX_NUM_VCS + 1]{};
 };
 inline PendingAtomicsTable<enable_nonblocking_atomic_flush> pending_atomics{};

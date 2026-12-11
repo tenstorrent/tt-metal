@@ -923,7 +923,7 @@ __attribute__((noinline, cold, optimize("Os"))) Flags issue_settled_atomics(uint
 }
 
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
-__attribute__((noinline, cold, optimize("Os"))) Flags poll_pending_atomics_once(Flags flags) {
+__attribute__((noinline, cold, optimize("Os"))) Flags settle_pending_atomics(Flags flags) {
     const uint32_t f = static_cast<uint32_t>(flags);
     constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
     // On single-VC routers with global write-ACK tracking, 1 global counter read is exact and sufficient (no other VC
@@ -969,27 +969,9 @@ __attribute__((noinline, cold, optimize("Os"))) Flags poll_pending_atomics_once(
 }
 
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
-__attribute__((noinline, cold, optimize("Os"))) Flags settle_pending_atomics(Flags flags) {
-    constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
-    if constexpr (multi_channel) {
-        // Rate-limit polling to every 2nd pass while VC0 is active (not itself pending) so NIU MMIO latency does not
-        // slow active VC0 packets during another VC's DRAM flush; when VC0 is pending, poll every pass.
-        if (!pass_flags::channel_pending<0>(flags)) {
-            auto& tbl = pending_atomics_table<ENABLED>();
-            const uint32_t skip = tbl.poll_skip;
-            tbl.poll_skip = skip ^ 1u;
-            if (skip != 0) {
-                return flags;
-            }
-        }
-    }
-    return poll_pending_atomics_once<Flags, ENABLED>(flags);
-}
-
-template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
 __attribute__((noinline, cold, optimize("Os"))) Flags drain_pending_atomics(Flags flags) {
     while (pass_flags::any_pending(flags)) {
-        flags = poll_pending_atomics_once<Flags, ENABLED>(flags);
+        flags = settle_pending_atomics<Flags, ENABLED>(flags);
     }
     return flags;
 }
