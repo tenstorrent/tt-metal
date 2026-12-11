@@ -96,7 +96,7 @@ enum class PhaseMajorPath : std::uint8_t
 {
     PLAIN,  ///< two operands from L1, a pass is the whole four-face tile
     REUSE,  ///< one operand from dest, a pass is one face (two row groups)
-    SCALAR, ///< scalar broadcast, a pass is the whole tile (4 or 8 row groups)
+    SCALAR, ///< scalar broadcast, a pass is the whole tile (2, 4 or 8 row groups)
     ROW,    ///< row broadcast, a pass is one face (two row groups)
     COL     ///< column broadcast, a pass is one face (two row groups)
 };
@@ -125,8 +125,10 @@ constexpr std::uint32_t ELTWISE_BINARY_MUL_GROUPS = NUM_FACES * (MAX_FACE_R_DIM 
  * (MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS), so four-row builds keep the plain MOP. Run time: more than one phase and full 16-row faces, plus
  * - PLAIN: four faces.
  * - REUSE: no acc_to_dest (it keeps the plain MOP).
- * - SCALAR: 2 or 4 faces (4 or 8 row groups), so a dependent phase issues at least 4 instructions behind its producer.
- * - ROW/COL: 2 or more faces, or more than two phases. One-face HiFi2 stays on the plain MOP; no measurement backs that exclusion.
+ * - SCALAR: 1, 2 or 4 faces (2, 4 or 8 row groups).
+ * - ROW/COL: any number of faces.
+ * One-face tiles take the phase-major schedule too: on the Quasar emulator it is 15 % fewer math cycles at HiFi2 (row, column, scalar) and 44 to 46 % fewer
+ * for one-face scalar at HiFi3 and HiFi4, and no one-face id is slower.
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam BROADCAST_TYPE: values = <NONE/COL/ROW/SCALAR>
@@ -173,11 +175,11 @@ inline bool _llk_math_eltwise_binary_phase_major_selected_(
         else if constexpr (PATH == PhaseMajorPath::SCALAR)
         {
             const std::uint32_t groups = tensor_shape.total_num_faces() * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS);
-            return tensor_shape.face_r_dim == MAX_FACE_R_DIM && (groups == 4 || groups == 8);
+            return tensor_shape.face_r_dim == MAX_FACE_R_DIM && (groups == 2 || groups == 4 || groups == 8);
         }
         else
         {
-            return tensor_shape.face_r_dim == MAX_FACE_R_DIM && (fidelity.phase_count > 2 || tensor_shape.total_num_faces() > 1);
+            return tensor_shape.face_r_dim == MAX_FACE_R_DIM;
         }
     }
 }
@@ -281,7 +283,7 @@ inline void _llk_math_eltwise_binary_phase_major_issue_phase0_()
  *
  * - PLAIN: phase_count - 1 passes of one instruction per row group, or phase_count with acc_to_dest; phase 0 is issued by execute.
  * - REUSE: one face, phase_count - 1 phases of two row groups; phase 0 is issued by execute.
- * - SCALAR: like PLAIN over 4 or 8 row groups, but a non-accumulating phase 0 is replayed from replay slots [0, GROUPS), and with three or more phases
+ * - SCALAR: like PLAIN over 2, 4 or 8 row groups, but a non-accumulating phase 0 is replayed from replay slots [0, GROUPS), and with three or more phases
  *   slots [GROUPS, 2 * GROUPS - 1) hold the step ops of a later phase.
  * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from replay slots 0 and 1.
  * The broadcast paths keep the replay buffer as main's HiFi broadcast already does: their execute has no formats or acc_to_dest to issue phase 0 from.
@@ -374,6 +376,10 @@ inline void _llk_math_eltwise_binary_phase_major_mop_(
         else if (tensor_shape.total_num_faces() * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS) == 8)
         {
             program_tile(std::integral_constant<std::uint32_t, 8> {});
+        }
+        else if (tensor_shape.total_num_faces() * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS) == 2)
+        {
+            program_tile(std::integral_constant<std::uint32_t, 2> {});
         }
         else
         {
