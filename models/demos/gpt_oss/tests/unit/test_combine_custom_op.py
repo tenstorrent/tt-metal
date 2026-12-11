@@ -23,10 +23,7 @@ import torch
 
 import ttnn
 
-from ..test_factory import parametrize_mesh_with_fabric, skip_on_single_device
-
-
-pytestmark = skip_on_single_device
+from ..test_factory import parametrize_mesh_with_fabric
 
 H = 2880  # gpt-oss-20b hidden size
 TOP_K = 4
