@@ -64,8 +64,12 @@ ALWI void recip_tile_init() {
 // clang-format on
 template <
     ReciprocalDestAcc dest_acc = DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16,
-    ReciprocalApproxMode approximation = ReciprocalApproxMode::Default>
+    ReciprocalApproxMode approximation = ReciprocalApproxMode::Default,
+    int ITERATIONS = 8>
 ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef ARCH_QUASAR
+    static_assert(ITERATIONS == 8, "recip_tile: ITERATIONS is fixed at 8 on Quasar");
+#endif
     [[maybe_unused]] constexpr bool is_fp32_dest_acc_en = dest_acc == ReciprocalDestAcc::FP32;
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -73,7 +77,7 @@ ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
         calculate_reciprocal,
         (approximation == ReciprocalApproxMode::Default ? APPROX : approximation == ReciprocalApproxMode::Approximate,
          is_fp32_dest_acc_en,
-         8 /*ITERATIONS*/),
+         ITERATIONS),
         idst,
         vector_mode));
 }

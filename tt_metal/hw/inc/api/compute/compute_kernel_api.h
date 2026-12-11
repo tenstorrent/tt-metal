@@ -359,13 +359,16 @@ ALWI void log_tile_init() {
  * | vector_mode     | Specifies the vector mode for computation (e.g., Row, Column). (default: VectorMode::RC) | VectorMode | Subject to specific hardware/kernel limits | False |
  */
 // clang-format on
-template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool fast_and_approx = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void log_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef ARCH_QUASAR
+    static_assert(ITERATIONS == 8, "log_tile: ITERATIONS is fixed at 8 on Quasar");
+#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_log,
-        (APPROX, fast_and_approx, false /* HAS_BASE_SCALING */, is_fp32_dest_acc_en),
+        (APPROX, fast_and_approx, false /* HAS_BASE_SCALING */, is_fp32_dest_acc_en, ITERATIONS),
         idst,
         vector_mode,
         0));
