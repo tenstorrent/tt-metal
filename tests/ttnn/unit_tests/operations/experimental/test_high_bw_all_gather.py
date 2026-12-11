@@ -1729,20 +1729,21 @@ def test_high_bw_all_gather_selected_batch_prefix(mesh_device, ag_traced):
 
 
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_LINE_DEVICE_PARAMS], indirect=True)
-@run_for_blackhole("high_bw_all_gather gathered_active_below coverage requires Blackhole")
-def test_high_bw_all_gather_active_below_traced(mesh_device):
-    """gathered_active_below: one captured gather, replayed with the chunk start crossing the cutoff both ways. Below it
-    the replay gathers exactly what an ungated eager gather of the same extent does; at or past it, it writes
-    nothing."""
+@run_for_blackhole("high_bw_all_gather bounded output coverage requires Blackhole")
+def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
+    """A bounded output (fewer rows than the worst case, rank r's at r * rows / ranks): eager gathers of host extents up
+    to the bound, and one captured gather replayed with chunk starts below the bound and past it (clipped to the
+    bound), each against the rows the ranks hold; the input as its own output is refused."""
     rank_line, cluster_axis = _rank_line_mesh(mesh_device)
     axis_size = rank_line.shape[cluster_axis]
     local_rows, slab_rows, width = 1024, 128, 576
     slab_global = slab_rows * axis_size
-    cutoff = 3 * slab_global
+    bound_local = 3 * slab_rows
     torch.manual_seed(0)
+    host_input = torch.rand((1, 1, local_rows * axis_size, width), dtype=torch.bfloat16)
     device_input = _make_tensor(
         rank_line,
-        torch.rand((1, 1, local_rows * axis_size, width), dtype=torch.bfloat16),
+        host_input,
         ttnn.bfloat16,
         ttnn.ROW_MAJOR_LAYOUT,
         ttnn.ShardTensor2dMesh(
@@ -1751,17 +1752,24 @@ def test_high_bw_all_gather_active_below_traced(mesh_device):
             mesh_shape=tuple(rank_line.shape),
         ),
     )
-    poison_host = torch.full((1, 1, local_rows * axis_size, width), 3.0, dtype=torch.bfloat16)
+    rank_rows = [ttnn.to_torch(shard)[:1] for shard in ttnn.get_device_tensors(device_input)]
+    poison_host = torch.full((1, 1, bound_local * axis_size, width), 3.0, dtype=torch.bfloat16)
+    poison = _make_tensor(
+        rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
+    )
+    output = _make_tensor(
+        rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
+    )
 
-    def buffer():
-        return _make_tensor(
-            rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
-        )
+    def check(rows, what):
+        """Every chip holds each rank's first `rows` rows at that rank's bounded offset, and the poison after them."""
+        expected = poison_host.clone()
+        for rank, shard in enumerate(rank_rows):
+            expected[:, :, rank * bound_local : rank * bound_local + rows, :] = shard[:, :, :rows, :]
+        for chip, actual in enumerate(ttnn.get_device_tensors(output)):
+            assert torch.equal(ttnn.to_torch(actual), expected), f"{what}: chip {chip}"
 
-    poison, traced_output, eager_output = buffer(), buffer(), buffer()
-    prefix_meta = _meta_scalar(rank_line, 0)
-
-    def gather(output):
+    def gather(**extent):
         ttnn.experimental.high_bw_all_gather(
             device_input,
             dim=2,
@@ -1769,42 +1777,42 @@ def test_high_bw_all_gather_active_below_traced(mesh_device):
             cluster_axis=cluster_axis,
             num_links=_NUM_LINKS,
             input_batch_index=0,
-            gathered_prefix_tensor=prefix_meta,
-            gathered_slab_global=slab_global,
-            gathered_active_below=cutoff,
+            **extent,
         )
 
-    gather(traced_output)  # a capture records already-built programs; it cannot compile them
+    for rows in (slab_rows, bound_local):
+        ttnn.copy(poison, output)
+        gather(gathered_dim_size=rows * axis_size)
+        ttnn.synchronize_device(rank_line)
+        check(rows, f"eager, {rows} rows a rank")
+    with expect_error(RuntimeError, "gathered_dim_size"):
+        gather(gathered_dim_size=(bound_local + slab_rows) * axis_size)
+    with expect_error(RuntimeError, "must not overlap"):  # a bounded output can be as small as the input
+        ttnn.experimental.high_bw_all_gather(
+            device_input,
+            dim=2,
+            output_tensor=device_input,
+            cluster_axis=cluster_axis,
+            num_links=_NUM_LINKS,
+            input_batch_index=0,
+            gathered_dim_size=local_rows,
+        )
+
+    prefix_meta = _meta_scalar(rank_line, 0)
+    traced = dict(gathered_prefix_tensor=prefix_meta, gathered_slab_global=slab_global)
+    gather(**traced)  # a capture records already-built programs; it cannot compile them
     ttnn.synchronize_device(rank_line)
     trace_id = ttnn.begin_trace_capture(rank_line, cq_id=0)
-    gather(traced_output)
+    gather(**traced)
     ttnn.end_trace_capture(rank_line, trace_id, cq_id=0)
     try:
-        # active, skipped, active, skipped, active: every replay after the first follows a call on the other side
-        for start in (0, cutoff, cutoff - slab_global, cutoff + slab_global, slab_global):
+        # (a start gathers whole slabs past it: the bound's last slab, then two starts past the bound)
+        for start in (0, slab_global, 2 * slab_global, 3 * slab_global, 5 * slab_global):
             _write_meta_scalar(prefix_meta, start)
-            ttnn.copy(poison, traced_output)
+            ttnn.copy(poison, output)
             ttnn.execute_trace(rank_line, trace_id, cq_id=0, blocking=True)
-            if start < cutoff:  # (the extent the prefix start gives: whole slabs past it)
-                ttnn.copy(poison, eager_output)
-                ttnn.experimental.high_bw_all_gather(
-                    device_input,
-                    dim=2,
-                    output_tensor=eager_output,
-                    cluster_axis=cluster_axis,
-                    num_links=_NUM_LINKS,
-                    input_batch_index=0,
-                    gathered_dim_size=min((start // slab_global + 1) * slab_global, local_rows * axis_size),
-                )
             ttnn.synchronize_device(rank_line)
-            for chip, actual in enumerate(ttnn.get_device_tensors(traced_output)):
-                actual = ttnn.to_torch(actual)
-                if start < cutoff:
-                    expected = ttnn.to_torch(ttnn.get_device_tensors(eager_output)[chip])
-                    assert not torch.equal(expected, poison_host), f"start {start}: the eager gather wrote nothing"
-                else:
-                    expected = poison_host
-                assert torch.equal(actual, expected), f"start {start} (cutoff {cutoff}) chip {chip}"
+            check(min((start // slab_global + 1) * slab_rows, bound_local), f"traced, chunk start {start}")
     finally:
         ttnn.release_trace(rank_line, trace_id)
 
@@ -2234,30 +2242,27 @@ def test_high_bw_all_gather_external_semaphore_validation(mesh_device, expect_er
         foreign_pair = _make_l1_small_semaphore_pair(foreign_mesh, full_grid)
         ttnn.synchronize_device(foreign_mesh)
 
-    # gathered_active_below reads the chunk start from gathered_prefix_tensor, which must be on the input's mesh
-    def gated(**kw):
+    # the gather reads the chunk start from gathered_prefix_tensor, which must be on the input's mesh
+    def prefixed(**kw):
         return ttnn.experimental.high_bw_all_gather(
             device_input,
             dim=2,
             output_tensor=persistent_output,
             cluster_axis=cluster_axis,
             num_links=_NUM_LINKS,
-            gathered_active_below=1,
             **kw,
         )
 
-    with expect_error(RuntimeError, "only meaningful with gathered_prefix_tensor"):
-        gated()
     if foreign_mesh is not None:
         slab = dict(gathered_slab_global=128 * rank_line.shape[cluster_axis])  # (the tensors above: 128 rows a rank)
         foreign = _meta_scalar(foreign_mesh, 0)
         # refused on a program cache miss, and on a hit (after the same call with a prefix tensor on the input's mesh)
         for warm in (False, True):
             if warm:
-                gated(gathered_prefix_tensor=_meta_scalar(rank_line, 0), **slab)
+                prefixed(gathered_prefix_tensor=_meta_scalar(rank_line, 0), **slab)
                 ttnn.synchronize_device(rank_line)
             with expect_error(RuntimeError, "gathered_prefix_tensor must be on the input's mesh"):
-                gated(gathered_prefix_tensor=foreign, **slab)
+                prefixed(gathered_prefix_tensor=foreign, **slab)
 
     gather_grid, gather_subdevice_id, manager = _load_external_semaphore_test_subdevices(rank_line)
     valid_pair = _make_l1_small_semaphore_pair(rank_line, gather_grid)

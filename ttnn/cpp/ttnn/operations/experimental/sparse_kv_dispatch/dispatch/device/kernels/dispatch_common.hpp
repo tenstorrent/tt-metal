@@ -43,8 +43,7 @@ struct DispatchRuntimeArgs {
         plan_table,
         rank_table,
         replay_buffer,
-        replay_generation,
-        chunk_start  // the chunk start tensor's address (active_from), else 0
+        replay_generation
     };
 };
 
@@ -242,8 +241,6 @@ struct WorkerControl {
     uint32_t arrived_packets[kMaxClasses];
     uint32_t freed_forward_slots[kMeshDirections][kMaxClasses];
     uint32_t freed_origin_slots[kMeshDirections * kMaxLinks];
-    // The chunk starts before active_from: the worker released its TRISCs only to return (zeroed with the block).
-    uint32_t inactive;
 };
 
 // The worker stages aligned plan summaries and requester masks immediately after its counters.
@@ -331,8 +328,6 @@ constexpr uint32_t kReaderQueueCapacity = 16;
 constexpr uint32_t kReaderQueueHeaderWords = 32;
 constexpr uint32_t kReaderCommandsProduced = 0;
 constexpr uint32_t kReaderCommandsConsumed = 16;
-// Non-zero: the chunk starts before active_from, and the reader released the slot chooser only to return.
-constexpr uint32_t kReaderInactive = 8;
 constexpr uint32_t reader_queue_bytes() {
     return kReaderQueueHeaderWords * sizeof(uint32_t) + kReaderQueueCapacity * sizeof(ReaderCommand);
 }

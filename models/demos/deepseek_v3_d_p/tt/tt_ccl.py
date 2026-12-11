@@ -164,9 +164,12 @@ class TT_CCL:
         # MLA, keyed by shape signature. See get_mla_chunked_kv_buffer.
         self.mla_chunked_kv_buffers: dict[tuple, "ttnn.Tensor"] = {}
 
-        # Persistent full-capacity sparse-MLA KV-prefix gather buffers shared by every layer's MLA.
-        # See get_mla_sparse_kv_gather_buffer.
+        # Persistent sparse-MLA KV-prefix gather buffers shared by every layer's MLA, and the rows each must hold (the
+        # most any layer reserved). See get_mla_sparse_kv_gather_buffer.
         self.mla_sparse_kv_gather_buffers: dict[tuple, "ttnn.Tensor"] = {}
+        self.mla_sparse_kv_gather_rows: dict[tuple, int] = {}
+        # Gather buffers a larger reservation replaced, kept for the traces captured with them.
+        self.mla_sparse_kv_gather_outgrown: list["ttnn.Tensor"] = []
 
         # Persistent TP high-bandwidth all-gather outputs shared by MLA layers.  Their sequence
         # capacity is the fixed prefill chunk length, not the growing KV-cache length.
@@ -564,20 +567,41 @@ class TT_CCL:
             )
         return self.sparse_kv_dispatch_planner
 
-    def get_mla_sparse_kv_gather_buffer(self, *, seq_len, row_width, dtype, layout):
-        """Return the full-capacity output scratch for sparse MLA's SP KV-prefix gather.
+    @staticmethod
+    def sparse_kv_gather_key(*, seq_len, row_width, dtype, layout):
+        """The sparse KV gather buffer's key: its cache representation."""
+        return (seq_len, row_width, dtype, layout)
 
-        The sparse cache has a fixed maximum sequence length. Each layer gathers one selected cache slot
-        into this replicated batch-1 scratch, overwriting it before sparse SDPA consumes the selected
-        indices. Layers run serially, so one stable-address buffer per cache representation is sufficient
-        for the model and avoids per-prefix allocations.
+    def reserve_mla_sparse_kv_gather_rows(self, *, rows, **spec):
+        """Reserve `rows` rows of the sparse KV gather buffer for the cache representation `spec` (seq_len = the cache's
+        rows, row_width, dtype, layout). Every layer reserves its worst case at construction and the buffer holds the
+        most any of them reserved. A larger reservation after the buffer is allocated makes the next get allocate a
+        larger one; the smaller one stays allocated, since a trace captured with it keeps its address."""
+        key = self.sparse_kv_gather_key(**spec)
+        assert 0 < rows <= key[0], f"a gather buffer of {rows} rows for a cache of {key[0]}"
+        if rows <= self.mla_sparse_kv_gather_rows.get(key, 0):
+            return
+        self.mla_sparse_kv_gather_rows[key] = rows
+        buffer = self.mla_sparse_kv_gather_buffers.pop(key, None)
+        if buffer is not None:
+            self.mla_sparse_kv_gather_outgrown.append(buffer)
+
+    def get_mla_sparse_kv_gather_buffer(self, *, seq_len, row_width, dtype, layout):
+        """Return the output scratch for sparse MLA's SP KV-prefix gather, allocated on first use with the rows
+        reserved for it (reserve_mla_sparse_kv_gather_rows).
+
+        Each layer gathers one selected cache slot's prefix into this replicated batch-1 scratch (or dispatches
+        compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
+        stable-address buffer per cache representation is sufficient for the model.
         """
         import torch
 
-        key = (seq_len, row_width, dtype, layout)
+        key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
+            rows = self.mla_sparse_kv_gather_rows.get(key)
+            assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
             self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
-                torch.zeros(1, 1, seq_len, row_width),
+                torch.zeros(1, 1, rows, row_width),
                 device=self.mesh_device,
                 layout=layout,
                 dtype=dtype,

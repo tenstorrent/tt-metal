@@ -28,6 +28,14 @@ class TtGlm54LoopMLA(ttMLA):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
 
+    def _sparse_kv_gather_rows(self) -> int:
+        """ttMLA's rows, and pass 2's compact buffer (window ids beside the top-k), which the dense buffer holds as one
+        of pass 2's two parities (_pass2_buffer)."""
+        _, _, query_rows, topk = self.indexer_indices_shape()
+        pass2_rows = query_rows * (int(self.config.loop_window_size) + topk)
+        slab = self.active_seq_len
+        return min(self.max_seq_len, max(super()._sparse_kv_gather_rows(), -(-pass2_rows // slab) * slab))
+
     def _build_two_bank_index(self):
         """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its ring placement."""
         if not (self._has_indexer and self.is_chunked and not self.kv_only):
@@ -191,12 +199,15 @@ class TtGlm54LoopMLA(ttMLA):
         return out
 
     def _pass2_buffer(self, parity):
-        """The compact buffer pass 2 reads or fills at ``parity``: None, the idle dense gather buffer (which holds any
-        compact buffer: _build_two_bank_index); 0, a compact buffer at pass 2's geometry, which a layer's pre-send
+        """The compact buffer pass 2 reads or fills at ``parity``: None, the idle dense gather buffer (which holds pass
+        2's compact buffer: _sparse_kv_gather_rows); 0, a compact buffer at pass 2's geometry, which a layer's pre-send
         fills while that layer reads the dense one (consecutive layers of a top-k set alternate the two)."""
+        dense = self._sparse_kv_gather_buffer
         if parity is None:
-            return self._sparse_kv_gather_buffer
-        return self._dispatch.compact_buffer(parity, self._sparse_kv_gather_buffer, **self._pass2_dispatch_geometry)
+            needed = min(self._pass2_dispatch_geometry["distinct_rows"], self.max_seq_len)
+            assert dense.shape[2] >= needed, f"{dense.shape[2]} gather rows, pass 2 needs {needed}"
+            return dense
+        return self._dispatch.compact_buffer(parity, dense, **self._pass2_dispatch_geometry)
 
     def _pass2_presend(self, next_step, plan, parity, *, kvpe_cache, cache_user_id, cache_layer_idx, metadata):
         """The pre-send for the next pass-2 layer when the caller says it runs on this chunk with this layer's top-k set
