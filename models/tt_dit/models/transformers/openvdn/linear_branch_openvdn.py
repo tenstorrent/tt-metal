@@ -436,6 +436,28 @@ class OpenVDNLinearBranch(Module):
         delta = ttnn.add(delta, self.alpha_dt_bias.data)
         return ttnn.exp(ttnn.neg(ttnn.multiply(softplus(delta), self.alpha_scale.data)))
 
+    def statistics(self, key: ttnn.Tensor, value: ttnn.Tensor, beta: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`ops.frame_statistics`, as the fused `frame_statistics` kernel unless OPENVDN_KERNELS leaves out "stats"."""
+        if kernels.enabled("stats"):
+            return kernels.frame_statistics(key, value, beta)
+        return ops.frame_statistics(key, value, beta, config=self.config)
+
+    def statistics_from_rows(
+        self, key: ttnn.Tensor, value: ttnn.Tensor, beta_rows: ttnn.Tensor, row0: int, frame_stride: int
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`statistics` for this device's heads of the head split, beta given as token rows `[1, 1, R, H]` (all
+        heads; frame f from row `row0 + f frame_stride`, multiples of 32): the kernel reads its heads' columns in
+        place, without the `heads_column` re-layout and head partition."""
+        frames, per_frame = key.shape[0], key.shape[2]
+        if kernels.enabled("stats"):
+            split = (self.frame_split[0], key.shape[1])
+            return kernels.frame_statistics(
+                key, value, beta_rows, beta_rows=(row0, frame_stride), head_split=split
+            )
+        local = self._head_split()[0]
+        beta = rows_slice(beta_rows, row0, row0 + frames * frame_stride)
+        return self.statistics(key, value, local(heads_column(beta, frames, per_frame)))
+
     def factor_apply(
         self, alpha: ttnn.Tensor | None, a: ttnn.Tensor, b: ttnn.Tensor, *, max_eig: float
     ) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
@@ -483,8 +505,12 @@ class OpenVDNLinearBranch(Module):
         else:
             key = self.features(local_channels(text_k_raw), "k", 1, None)
             value = self.features(local_channels(text_v_raw), "v", 1, None)
-        beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
-        a, b = ops.frame_statistics(key, value, local(beta), config=self.config)
+        if head_split and text_beta is not None:
+            stride = -(-length // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+            a, b = self.statistics_from_rows(key, value, text_beta, 0, stride)
+        else:
+            beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
+            a, b = self.statistics(key, value, local(beta))
         _, injection = self.factor_apply(None, a, b, max_eig=1.0 + length)
         return ttnn.multiply(injection, self.TEXT_STATE_SCALE)
 
@@ -541,7 +567,7 @@ class OpenVDNLinearBranch(Module):
         value = self.features(v_raw, "v", num_frames, frame_size, partition=partition)
         mark("v features (conv)")
 
-        a, b = ops.frame_statistics(key, value, local(self.beta(xv, num_frames)), config=self.config)
+        a, b = self.statistics(key, value, local(self.beta(xv, num_frames)))
         alpha_rows = self.alpha(xv, num_frames)
         alpha = local(ops.rows_to_heads(alpha_rows, num_frames, self.num_local_heads, self.head_dim))
         mark("frame statistics and alpha")
@@ -618,7 +644,7 @@ class OpenVDNLinearBranch(Module):
         mark("q, k, v features (conv)")
 
         beta = self.beta(xv, num_frames) if rows is None else heads_column(rows.beta, num_frames)
-        a, b = ops.frame_statistics(key, value, local(beta), config=self.config)
+        a, b = self.statistics(key, value, local(beta))
         alpha_rows = self.alpha(xv, num_frames) if rows is None else self.alpha_from_mean(rows.frame_mean)
         alpha_rows = local_channels(alpha_rows)
         alpha = ops.rows_to_heads(alpha_rows, num_frames, local_heads, self.head_dim)
@@ -747,7 +773,6 @@ class OpenVDNLinearBranch(Module):
         and q . state is computed on whole frame slots, so the readout lands in the aligned rows without a re-layout.
         """
         mark = lambda name: ops.mark(self.mesh_device, f"linear branch: {name}")  # noqa: E731
-        local, _, _ = self._head_split()
         factor = self.frame_split[1]
         local_heads = -(-self.num_local_heads // factor)
         per_frame = frame_size[0] * frame_size[1]
@@ -771,9 +796,14 @@ class OpenVDNLinearBranch(Module):
             bounds = [(lo - 1, hi - 1) for lo, hi in bounds[1 : num_frames - 1]]
         row0 = video_row + first * frame_stride
         place = dict(row0=row0, frame_stride=frame_stride)
-        # q has no conv: the feature kernel reads its whole frame slots in place (so q . state covers the slots' pad
-        # rows too, which the attention zeroes at the end).
-        query = kernels.conv_temporal_features(q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride))
+        # q has no conv: its features are computed in the fused readout (or, without it, by the feature kernel), from
+        # whole frame slots read in place (so q . state covers the slots' pad rows too, which the attention zeroes at
+        # the end).
+        fused_readout = kernels.enabled("readout")
+        if not fused_readout:
+            query = kernels.conv_temporal_features(
+                q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride)
+            )
         if kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"}:
             key, value = kernels.conv_kv_features(
                 k_heads,
@@ -789,28 +819,48 @@ class OpenVDNLinearBranch(Module):
             value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
 
-        beta = rows_slice(rows.beta, first * frame_stride, (first + frames) * frame_stride)
-        a, b = ops.frame_statistics(key, value, local(heads_column(beta, frames, per_frame)), config=self.config)
-        mean = rows.frame_mean
-        if skip_ends:
-            mean = rows_slice(mean, 1, num_frames - 1)
-        alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
-        alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
+        a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride)
+        # alpha and its logs for the state gather straight from all frames' means, in the delta solve's layout, as one
+        # kernel unless OPENVDN_KERNELS leaves out "alpha" (which also covers the state gather).
+        fused_alpha = kernels.enabled("alpha")
+        if fused_alpha:
+            alpha, log_alpha = kernels.frame_alpha(
+                rows.frame_mean,
+                self.alpha_down.data,
+                self.alpha_up.data,
+                self.alpha_dt_bias.data,
+                self.alpha_scale.data,
+                first=first,
+                frames=frames,
+                heads=local_heads,
+                axis=self.frame_split[0],
+            )
+        else:
+            mean = rows.frame_mean
+            if skip_ends:
+                mean = rows_slice(mean, 1, num_frames - 1)
+            alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
+            alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
         transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         mark("inverse")
         prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
-        state = ops.gather_linear_state(prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config)
+        if fused_alpha:
+            state = kernels.state_gather(prefix, suffix, log_alpha, bounds, first=first, text_state=text_state)
+        else:
+            state = ops.gather_linear_state(
+                prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config
+            )
         mark("state gather")
 
         total = q_heads.shape[-2]
-        if kernels.enabled("readout"):
-            # One kernel from q and the state to the token-major rows; the rows outside the frames stay zero in a
-            # buffer kept for the purpose (each call overwrites the same frame rows).
-            state_t = ops.split_bf16(ttnn.transpose(state, -2, -1), 2)
-            out = self._readout_rows(total, query.shape[1] * self.head_dim)
-            kernels.readout(query, state_t, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
+        if fused_readout:
+            # One kernel from the raw q rows and the fp32 state to the token-major rows (q features, the state's
+            # hi / lo split and transpose, q . state^T, RMSNorm); the rows outside the frames stay zero in a buffer
+            # kept for the purpose (each call overwrites the same frame rows).
+            out = self._readout_rows(total, q_heads.shape[-1])
+            kernels.readout_fused(q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
             mark("readout")
             return out
 

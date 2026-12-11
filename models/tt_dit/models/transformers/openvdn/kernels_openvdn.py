@@ -13,6 +13,7 @@ accumulated in fp32 DST at HiFi4; sums and scalings in fp32 on the SFPU; fp32 ti
 
 from __future__ import annotations
 
+import collections
 import math
 import os
 
@@ -31,7 +32,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,convkv,readout")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,convkv,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -70,10 +71,10 @@ def _cb(index: int, dtype: ttnn.DataType, tiles: int, cores: ttnn.CoreRangeSet) 
     )
 
 
-def _compute_config(unpack_to_dest: list[int]) -> ttnn.ComputeConfigDescriptor:
-    config = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-    )
+def _compute_config(
+    unpack_to_dest: list[int], fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
+) -> ttnn.ComputeConfigDescriptor:
+    config = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=True)
     modes = [ttnn.UnpackToDestMode.Default] * MAX_CBS
     for i in unpack_to_dest:
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -206,6 +207,491 @@ def delta_solve(
     io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
     ttnn.generic_op(io, program)
     return (transition if has_alpha else None), injection
+
+
+# ---------------------------------------------------------------------------------------------- frame statistics
+
+STATS_CHUNK = 4  # row tiles per chunk (the unit dealt to cores); the reader keeps two chunks of key ahead
+
+
+def frame_statistics(
+    key: ttnn.Tensor,
+    value: ttnn.Tensor,
+    beta: ttnn.Tensor,
+    *,
+    beta_rows: tuple[int, int] | None = None,
+    head0: int = 0,
+    head_split: tuple[int, int] | None = None,
+    chunk: int = STATS_CHUNK,
+    row_mop: bool = False,
+    reader_noc0: bool = True,
+    read_batch: int = 1,
+    spread: bool = False,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
+
+    key, value: `[F, H, S, 128]` bf16 tiled. beta, bf16 tiled, either `[F, H, S, 1]` (`ops.frame_statistics`' layout)
+    or, with `beta_rows = (row0, frame_stride)`, the token rows `[1, 1, R, heads]` as the branch's `RowInputs` hold
+    them: frame f's S tokens at rows `row0 + f frame_stride ..` (multiples of 32), head h of key at column
+    `head0 + h`; columns past the last head give zero statistics (padded heads). `head_split = (axis, h)`: on a mesh,
+    the devices at position p along `axis` take columns from `p h` (one program per position, as `_head_split`'s
+    `local` partitions heads). Rows past S are ignored. Returns `[F, H, 128, 128]` fp32 twice.
+
+    Work: the units' rows in chunks of `chunk` row tiles, dealt to the cores in order (`_frame_stats_plan`). Without
+    `spread`, whole units per core when there are at most as many units as cores; with it, all cores, a unit's rows
+    then split over up to three cores with a reduction. At the production shape both are DRAM-bound and the whole
+    units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail)."""
+    device = key.device()
+    frames, heads, rows, d = key.shape
+    assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, value {value.shape}"
+    assert key.dtype == value.dtype == beta.dtype == ttnn.bfloat16
+    rt = math.ceil(rows / TILE)
+    # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
+    chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
+    # The reader's row tiles per barrier: 1 measured fastest (138 us against 152 for 4 at the production shape).
+    batch = max(b for b in (1, 2, 4) if chunk % b == 0 and b <= read_batch)
+    if beta_rows is None:
+        assert head_split is None and head0 == 0
+        assert list(beta.shape) == [frames, heads, rows, 1], f"frame_statistics: beta {beta.shape}"
+        # [F, H, S, 1] as F H frames of one column: (row_tile0, stride_tiles, width, units_per_frame, heads)
+        beta_layout = (0, rt, 1, 1, 1)
+    else:
+        row0, stride = beta_rows
+        assert row0 % TILE == 0 and stride % TILE == 0 and stride >= rows and list(beta.shape)[:2] == [1, 1]
+        assert row0 + (frames - 1) * stride + rows <= beta.shape[-2], f"frame_statistics: beta {beta.shape} too short"
+        beta_layout = (row0 // TILE, stride // TILE, math.ceil(beta.shape[-1] / TILE), heads, beta.shape[-1])
+    a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
+
+    # The programs depend only on shapes and options; buffer addresses go in as common runtime args, set per call, so
+    # an eager call does not rebuild one descriptor per head-split position.
+    cache_key = (
+        id(device),
+        tuple(key.shape),
+        tuple(beta.shape),
+        beta_layout,
+        head0,
+        head_split,
+        chunk,
+        batch,
+        row_mop,
+        reader_noc0,
+        spread,
+    )
+    if cache_key not in _frame_stats_programs:
+        _frame_stats_programs[cache_key] = (
+            device,
+            _frame_stats_mesh_program(
+                key,
+                value,
+                beta,
+                a,
+                b,
+                rt,
+                rows,
+                beta_layout,
+                head0,
+                head_split,
+                chunk,
+                batch,
+                row_mop,
+                reader_noc0,
+                spread,
+            ),
+        )
+    mesh = _frame_stats_programs[cache_key][1]
+    reader_common = [key.buffer_address(), value.buffer_address(), beta.buffer_address()]
+    writer_common = [a.buffer_address(), b.buffer_address()]
+    for _, prog in mesh:
+        prog.kernels[0].common_runtime_args = reader_common
+        prog.kernels[1].common_runtime_args = writer_common
+    ttnn.generic_op([key, value, beta, a, b], mesh)
+    return a, b
+
+
+#: frame-statistics mesh programs by shape and options; the device is held so its id is not reused.
+_frame_stats_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.MeshProgramDescriptor]] = {}
+
+
+def _frame_stats_mesh_program(
+    key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0, spread
+) -> ttnn.MeshProgramDescriptor:
+    """One program per head-split position (the whole mesh without `head_split`)."""
+    device = key.device()
+    frames, heads = key.shape[0], key.shape[1]
+    plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
+    _, cores = _cores(device, len(plan))
+    row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
+    noc_xy = [device.worker_core_from_logical_core(core) for core, _ in plan]
+
+    def program(first_head: int) -> ttnn.ProgramDescriptor:
+        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for core, segments in plan:
+            reader = [rows, rt, row_tile0, stride_tiles, width, units_per_frame, first_head, beta_heads, batch]
+            reader.append(len(segments))
+            writer, compute = [len(segments)], [len(segments)]
+            for unit, c0, nc, finisher, slot, partials in segments:
+                finish = int(finisher is None)
+                reader += [unit, c0 * chunk, nc * chunk, finish, partials]
+                xy = (0, 0) if finish else (noc_xy[finisher].x, noc_xy[finisher].y)
+                writer += [unit, finish, *xy, slot]
+                compute += [nc, finish, partials]
+            reader_rt[core.x][core.y] = reader
+            writer_rt[core.x][core.y] = writer
+            compute_rt[core.x][core.y] = compute
+        prog = _frame_stats_program(
+            key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0
+        )
+        prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+        return prog
+
+    shape = list(device.shape)
+    mesh = ttnn.MeshProgramDescriptor()
+    if head_split is None:
+        whole = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))
+        mesh[whole] = program(head0)
+        return mesh
+    axis, per_position = head_split
+    for p in range(shape[axis]):
+        lo, hi = [0, 0], [shape[0] - 1, shape[1] - 1]
+        lo[axis] = hi[axis] = p
+        where = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*lo), ttnn.MeshCoordinate(*hi))
+        mesh[where] = program(head0 + p * per_position)
+    return mesh
+
+
+def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0):
+    """The frame-statistics program for the given runtime args (see `frame_statistics`)."""
+
+    f32, bf16 = ttnn.float32, ttnn.bfloat16
+    cbs = [
+        _cb(0, bf16, 2 * chunk * 4, cores),  # key, two chunks
+        _cb(1, bf16, 2 * chunk * 4, cores),  # value
+        _cb(2, bf16, 2 * chunk, cores),  # beta^T row tiles
+        _cb(3, bf16, 1, cores),  # zeros
+        _cb(4, bf16, 2, cores),  # reader scratch (beta faces of 4 row tiles)
+        _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
+        _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
+        _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
+        _cb(16, f32, 32, cores),  # out: a whole unit, so the compute never waits on the writes
+        _cb(24, f32, 26, cores),  # accumulators of a unit this core finishes
+        _cb(25, f32, 26, cores),  # partial sums sent to the finishing core
+        _cb(26, f32, 26, cores),  # partial sums received, two senders at most
+        _cb(27, f32, 26, cores),
+    ]
+    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)]
+    # DRAM reads from cores spread over the grid are much faster on NoC 0 than on NoC 1 (one endpoint per channel
+    # there): 138 against 231 us for this kernel at the production shape. So the reader takes NoC 0, the writer NoC 1.
+    read_noc, write_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if reader_noc0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=_accessor_args(key, value, beta),
+            runtime_args=reader_rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=_accessor_args(a, b),
+            runtime_args=writer_rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[chunk, int(row_mop)],
+            runtime_args=compute_rt,
+            config=_compute_config([24, 26, 27]),
+        ),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+
+
+def _frame_stats_plan(device: ttnn.MeshDevice, units: int, chunks_per_unit: int, spread: bool = True) -> list[tuple]:
+    """Deals the units' chunks (row-tile runs) evenly to the cores, in order. Per core `(core, segments)`, each segment
+    `(unit, first chunk, chunks, finisher, slot, partials)`: `finisher` None when this core holds the unit's last
+    chunk and writes A and B (`partials`: how many other cores send it partial sums), else the index into the plan of
+    the core that does, which receives this core's sums in inbox `slot`. A core's sending segment (it can only be its
+    last run) is moved first, so its sums are on their way early."""
+    grid = device.compute_with_storage_grid_size()
+    total = units * chunks_per_unit
+    # At least (C - 1) / 2 chunks a core, so a unit of C chunks spans three cores at most (two inboxes).
+    least = max(1, math.ceil((chunks_per_unit - 1) / 2))
+    count = max(1, min(total // least, grid.x * grid.y))
+    if not spread:  # whole units per core where there are enough of them
+        count = min(count, max(units, 1))
+    cores, _ = _cores(device, count)
+    base, extra = divmod(total, count)
+    ranges, start = [], 0
+    for i in range(count):
+        n = base + (1 if i < extra else 0)
+        ranges.append((start, start + n))
+        start += n
+    owner = {}  # unit -> index of the core holding its last chunk
+    for i, (lo, hi) in enumerate(ranges):
+        for unit in range(lo // chunks_per_unit, (hi - 1) // chunks_per_unit + 1):
+            if (unit + 1) * chunks_per_unit <= hi:
+                owner[unit] = i
+    received = collections.Counter()
+    plan = []
+    for i, (lo, hi) in enumerate(ranges):
+        segments = []
+        for unit in range(lo // chunks_per_unit, (hi - 1) // chunks_per_unit + 1):
+            c0 = max(lo, unit * chunks_per_unit)
+            c1 = min(hi, (unit + 1) * chunks_per_unit)
+            if owner[unit] == i:
+                segments.append([unit, c0 - unit * chunks_per_unit, c1 - c0, None, 0, 0])
+            else:
+                slot = received[unit]
+                received[unit] += 1
+                assert slot < 2, "frame_statistics: a unit spread over more than three cores"
+                segments.append([unit, c0 - unit * chunks_per_unit, c1 - c0, owner[unit], slot, 0])
+        segments.sort(key=lambda s: s[3] is None)  # the sending segment first
+        plan.append((cores[i], segments))
+    for _, segments in plan:
+        for s in segments:
+            if s[3] is None:
+                s[5] = received[s[0]]
+    return [(core, [tuple(s) for s in segments]) for core, segments in plan]
+
+
+# ---------------------------------------------------------------------------------------------- alpha, state gather
+
+ALPHA_COLUMNS = 8  # the column cores: this device's 256 channels (2 heads) in 32-wide tiles
+
+
+def _mesh_positions(device: ttnn.MeshDevice, axis: int | None):
+    """`(position, MeshCoordinateRange)` per position along `axis` (the whole mesh as position 0 without one)."""
+    shape = list(device.shape)
+    if axis is None:
+        yield 0, ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))
+        return
+    for p in range(shape[axis]):
+        lo, hi = [0, 0], [shape[0] - 1, shape[1] - 1]
+        lo[axis] = hi[axis] = p
+        yield p, ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*lo), ttnn.MeshCoordinate(*hi))
+
+
+_alpha_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.MeshProgramDescriptor]] = {}
+
+
+def frame_alpha(
+    mean: ttnn.Tensor,
+    down: ttnn.Tensor,
+    up: ttnn.Tensor,
+    dt_bias: ttnn.Tensor,
+    scale: ttnn.Tensor,
+    *,
+    first: int,
+    frames: int,
+    heads: int,
+    axis: int | None = None,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """`alpha_from_mean` + the head split's channel partition + `ops.rows_to_heads`, fused, for frames
+    `first .. first + frames - 1` of the per-frame means `[1, 1, Fm, hidden]` fp32 (Fm <= 64). down `[hidden, 128]`,
+    up `[128, C]` bf16; dt_bias, scale `[1, 1, 1, C]` fp32. With `axis`, the devices at position p along it take
+    channels `p heads 128 ..` (as `_head_split`); channels past C (padded heads) get zero weights.
+
+    Returns `(alpha, la_parts)`: alpha `[frames, heads, 1, 128]` fp32 (row 0 of each tile, as the delta solve reads
+    it; the other rows are not written) and `log(max(alpha, 1e-12))` as three bf16 parts `[1, 3, 64, heads 128]`,
+    rows = mean rows, for `state_gather`."""
+    device = mean.device()
+    rows, hidden = mean.shape[-2], mean.shape[-1]
+    channels = up.shape[-1]
+    assert heads * 128 == ALPHA_COLUMNS * TILE and rows <= 2 * TILE and first + frames <= rows
+    assert list(down.shape) == [hidden, 128] and up.shape[-2] == 128 and hidden % TILE == 0
+    assert mean.dtype == dt_bias.dtype == scale.dtype == ttnn.float32
+    kt = hidden // TILE
+    senders = max(g for g in range(1, 25) if kt % g == 0)
+    kg = kt // senders
+    alpha = ttnn.empty([frames, heads, 1, 128], ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    la = ttnn.empty([1, 3, 2 * TILE, heads * 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+
+    key = (id(device), tuple(mean.shape), tuple(up.shape), first, frames, heads, axis)
+    if key not in _alpha_programs:
+        cores, core_set = _cores(device, senders + ALPHA_COLUMNS)
+        xy = []
+        for core in cores[senders:]:
+            w = device.worker_core_from_logical_core(core)
+            xy += [w.x, w.y]
+        mesh = ttnn.MeshProgramDescriptor()
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        for p, where in _mesh_positions(device, axis):
+            reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for i, core in enumerate(cores):
+                if i < senders:
+                    reader_rt[core.x][core.y] = [0, i * kg, kg, kt, math.ceil(rows / TILE), rows]
+                    writer_rt[core.x][core.y] = [0, i, *xy]
+                    compute_rt[core.x][core.y] = [0]
+                else:
+                    j = i - senders
+                    jg = p * ALPHA_COLUMNS + j
+                    pad = int(jg * TILE >= channels)
+                    reader_rt[core.x][core.y] = [1, jg, pad, math.ceil(channels / TILE), senders]
+                    writer_rt[core.x][core.y] = [1, j, *xy, frames, first, heads]
+                    compute_rt[core.x][core.y] = [1]
+            cbs = [
+                _cb(0, f32, 2 * kg, core_set),  # mean
+                _cb(1, bf16, 4 * kg, core_set),  # down
+                _cb(3, bf16, 1, core_set),  # zeros
+                _cb(4, bf16, 4, core_set),  # up
+                _cb(5, f32, 1, core_set),  # dt_bias rows
+                _cb(6, f32, 1, core_set),  # scale rows
+                _cb(8, bf16, max(2 * kg, ALPHA_COLUMNS), core_set),  # split hi
+                _cb(9, bf16, max(2 * kg, ALPHA_COLUMNS), core_set),  # split lo
+                _cb(10, bf16, 2, core_set),  # la parts
+                _cb(11, bf16, 2, core_set),
+                _cb(12, bf16, 2, core_set),
+                _cb(16, f32, ALPHA_COLUMNS, core_set),  # partial sums of delta1 (sender)
+                _cb(17, f32, 1, core_set),  # delta1 tile j
+                _cb(18, f32, 2, core_set),  # la
+                _cb(19, f32, 2, core_set),  # alpha
+                _cb(24, f32, senders, core_set),  # inbox: the senders' partial sums
+                _cb(25, f32, ALPHA_COLUMNS, core_set),  # inbox: delta1
+            ]
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KERNEL_DIR}/frame_alpha_reader.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=core_set,
+                    compile_time_args=_accessor_args(mean, down, up, dt_bias, scale),
+                    runtime_args=reader_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KERNEL_DIR}/frame_alpha_writer.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=core_set,
+                    compile_time_args=_accessor_args(alpha, la),
+                    runtime_args=writer_rt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KERNEL_DIR}/frame_alpha_compute.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=core_set,
+                    compile_time_args=[kg, senders],
+                    runtime_args=compute_rt,
+                    config=_compute_config([0, 5, 6, 17, 18, 24, 25], ttnn.MathFidelity.HiFi3),
+                ),
+            ]
+            semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(2)]
+            prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+            prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+            mesh[where] = prog
+        _alpha_programs[key] = (device, mesh)
+    mesh = _alpha_programs[key][1]
+    for _, prog in mesh:
+        prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (mean, down, up, dt_bias, scale)]
+        prog.kernels[1].common_runtime_args = [alpha.buffer_address(), la.buffer_address()]
+    ttnn.generic_op([mean, down, up, dt_bias, scale, alpha, la], mesh)
+    return alpha, la
+
+
+def _bridge_selectors(device: ttnn.MeshDevice, bounds, frames: int, first: int) -> ttnn.Tensor:
+    """`[frames 4, 1, 32, 32]` bf16, tile (t, side, r): every row the 0/1 indicator over mean rows 32 r .. of the
+    frames u (mean row u + first) in t's bridge range (`ops.bridge_matrices`; side 0 before, 1 after)."""
+
+    def make():
+        before, after = ops.bridge_matrices(bounds, frames)
+        sel = torch.zeros(frames, 2, 2 * TILE)
+        sel[:, 0, first : first + frames] = before
+        sel[:, 1, first : first + frames] = after
+        sel = sel.reshape(frames, 2, 2, 1, TILE).expand(frames, 2, 2, TILE, TILE)
+        return sel.reshape(frames * 4, 1, TILE, TILE).contiguous()
+
+    return ops._constant(device, ("bridge_sel", tuple(bounds), frames, first), make, ttnn.bfloat16)
+
+
+_gather_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
+
+
+def state_gather(
+    prefix: ttnn.Tensor,
+    suffix: ttnn.Tensor,
+    la_parts: ttnn.Tensor,
+    bounds,
+    *,
+    first: int,
+    text_state: ttnn.Tensor | None = None,
+) -> ttnn.Tensor:
+    """`ops.gather_linear_state` (bridge "alpha") fused: per query frame t and head, the prefix state just before t's
+    window and the suffix state just after it (or the text state / zeros outside), each scaled along the key
+    channels by its bridge `exp(sum of la over the bridge frames)`. prefix, suffix: `[F, h, 128, 128]` fp32;
+    la_parts from `frame_alpha` (mean row u + first is frame u). Returns `[F, h, 128, 128]` fp32."""
+    device = prefix.device()
+    frames, heads = prefix.shape[0], prefix.shape[1]
+    units = frames * heads
+    grid = device.compute_with_storage_grid_size()
+    assert units <= grid.x * grid.y and list(suffix.shape) == list(prefix.shape)
+    sel = _bridge_selectors(device, bounds, frames, first)
+    text = text_state if text_state is not None else prefix
+    state = _empty(device, [frames, heads, 128, 128])
+
+    key = (id(device), tuple(prefix.shape), tuple(bounds), first, text_state is not None)
+    if key not in _gather_programs:
+        idx = ops.gather_indices(bounds, frames)
+        outside = 1 if text_state is not None else 2
+        cores, core_set = _cores(device, units)
+        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for u, core in enumerate(cores):
+            t, h = divmod(u, heads)
+            before = (0, idx["before_idx"][t]) if idx["has_before"][t] else (outside, 0)
+            after = (0, idx["after_idx"][t]) if idx["has_after"][t] else (outside, 0)
+            reader_rt[core.x][core.y] = [t, h, heads, *before, *after]
+            writer_rt[core.x][core.y] = [u]
+            compute_rt[core.x][core.y] = []
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        cbs = [
+            _cb(0, bf16, 4, core_set),  # bridge selectors
+            _cb(1, bf16, 24, core_set),  # la parts
+            _cb(2, f32, 4, core_set),  # state tiles, before and after
+            _cb(3, f32, 8, core_set),  # bridges
+            _cb(16, f32, 4, core_set),  # out
+        ]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/state_gather_reader.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=_accessor_args(sel, la_parts, prefix, suffix, text),
+                runtime_args=reader_rt,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/state_gather_writer.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=_accessor_args(state),
+                runtime_args=writer_rt,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/state_gather_compute.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[],
+                runtime_args=compute_rt,
+                config=_compute_config([2, 3]),
+            ),
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+        _gather_programs[key] = (device, prog)
+    prog = _gather_programs[key][1]
+    prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (sel, la_parts, prefix, suffix, text)]
+    prog.kernels[1].common_runtime_args = [state.buffer_address()]
+    io = [sel, la_parts, prefix, suffix] + ([text_state] if text_state is not None else []) + [state]
+    ttnn.generic_op(io, prog)
+    return state
 
 
 # ---------------------------------------------------------------------------------------------- frame scan
@@ -639,6 +1125,99 @@ def readout(
         ),
     ]
     io = [query, hi, lo, weight_rows, ones, out]
+    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
+def readout_fused(
+    q_rows: ttnn.Tensor,
+    state: ttnn.Tensor,
+    weight_rows: ttnn.Tensor,
+    out: ttnn.Tensor,
+    *,
+    row0: int,
+    frame_stride: int,
+    lofi_lo: bool = False,
+    skip: int = 0,
+    q_batch: int = 1,
+    w_batch: int = 1,
+) -> ttnn.Tensor:
+    """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
+    `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
+
+    q_rows: `[1, 1, R, h 128]` bf16 tiled, frame f's `frame_stride` rows from `row0 + f frame_stride` (whole slots,
+    read in place). state: `[F, h, 128, 128]` fp32 tiled (split into bf16 hi / lo and transposed in the kernel).
+    weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
+    lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
+    skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
+    q_batch, w_batch: units per read barrier and per write flush."""
+    device = q_rows.device()
+    frames, heads = state.shape[0], state.shape[1]
+    assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
+    assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
+    assert out.dtype == ttnn.float32 and list(out.shape)[-2:] == list(q_rows.shape)[-2:]
+    assert row0 % TILE == 0 and frame_stride % TILE == 0 and 1 <= q_batch <= frame_stride // TILE
+    assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
+    rt = frame_stride // TILE
+
+    work = _split_work(device, frames * heads * rt)
+    _, core_set = _cores(device, len(work))
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for core, first, n in work:
+        reader_rt[core.x][core.y] = [
+            q_rows.buffer_address(),
+            state.buffer_address(),
+            weight_rows.buffer_address(),
+            first,
+            n,
+            heads,
+            rt,
+            row0 // TILE,
+            frame_stride // TILE,
+        ]
+        writer_rt[core.x][core.y] = [out.buffer_address(), first, n, heads, rt, row0 // TILE, frame_stride // TILE]
+        compute_rt[core.x][core.y] = [n, first, rt]
+
+    f32, bf16 = ttnn.float32, ttnn.bfloat16
+    cbs = [
+        _cb(0, bf16, 8 * q_batch, core_set),  # raw q, 2 read batches
+        _cb(1, f32, 16, core_set),  # state, fp32
+        _cb(2, f32, 1, core_set),  # w face
+        _cb(3, bf16, 16, core_set),  # state hi
+        _cb(4, bf16, 16, core_set),  # state lo
+        _cb(5, bf16, 4, core_set),  # q features
+        _cb(6, f32, 4, core_set),  # norm weight rows (reader scratch)
+        _cb(16, f32, 8 * w_batch, core_set),  # out, 2 write batches
+    ]
+    config = _compute_config([1, 2])
+    config.dst_full_sync_en = True
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[q_batch] + _accessor_args(q_rows, state, weight_rows),
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/readout_fused_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[w_batch] + _accessor_args(out),
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[int(lofi_lo), skip],
+            runtime_args=compute_rt,
+            config=config,
+        ),
+    ]
+    io = [q_rows, state, weight_rows, out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
