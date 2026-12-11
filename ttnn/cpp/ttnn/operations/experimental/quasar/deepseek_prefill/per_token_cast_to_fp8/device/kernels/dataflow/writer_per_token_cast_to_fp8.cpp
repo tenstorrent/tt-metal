@@ -77,7 +77,8 @@ void kernel_main() {
     DataflowBuffer dfb_scale_tiles(dfb::scale_tiles);
     Scratchpad<volatile uint32_t> scale_scratch(scratch::scale_scratch);
 
-    // Persistent scale scratch (writer-private), reused across blocks / row-tiles.
+    // Persistent scale scratch (writer-private), reused across blocks / row-tiles. On Quasar DM the stores go
+    // through the data cache; releasing each scoped_lock below writes them back to L1 before the NoC reads them.
     CoreLocalMem<volatile uint32_t> tok = scale_scratch.local_mem();
 
     uint32_t block_scales[tile_h];  // tile_h is compile-time constant
@@ -136,7 +137,9 @@ void kernel_main() {
                 output_e4m3_block_bytes,
                 {.offset_bytes = row_in_tile * output_e4m3_block_bytes},
                 {.page_id = output_row_base + row_in_tile, .offset_bytes = col_byte_offset});
-            tok[row_in_tile * scale_page_words + col_block] = block_scales[row_in_tile];
+            const uint32_t scale_idx = row_in_tile * scale_page_words + col_block;
+            const auto scale_lock = scale_scratch.scoped_lock(scale_idx, 1);
+            tok[scale_idx] = block_scales[row_in_tile];
         }
         noc.async_write_barrier();  // drain e4m3 writes before the CB page is reused
         dfb_output_e4m3.pop_front(tiles_per_block);
@@ -180,8 +183,11 @@ void kernel_main() {
                 {.offset_bytes = br * output_e4m3_block_bytes},
                 {.page_id = current_row, .offset_bytes = current_col});
             // scale: stage this run's per-block scales into the token's scratch row.
-            for (uint32_t g = 0; g < run; ++g) {
-                tok[block_idx_in_row + g] = block_scales[br + g];
+            {
+                const auto scale_lock = scale_scratch.scoped_lock(block_idx_in_row, run);
+                for (uint32_t g = 0; g < run; ++g) {
+                    tok[block_idx_in_row + g] = block_scales[br + g];
+                }
             }
             br += run;
             current_col += run * block_w;

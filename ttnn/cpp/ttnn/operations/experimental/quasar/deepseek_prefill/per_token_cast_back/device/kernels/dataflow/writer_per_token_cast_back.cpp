@@ -66,13 +66,19 @@ void kernel_main() {
     // Valid prefix length = max over local expert slots of (region_ptr[g] + ceil_tile(counts_ptr[g])),
     // where g = table_ptr[local_slot].
     uint32_t total_valid_rows = 0;
-    for (uint32_t local_slot = 0; local_slot < experts_per_chip; ++local_slot) {
-        const uint32_t global_expert_id = table_ptr[local_slot];
-        const uint32_t token_count = counts_ptr[global_expert_id];
-        const uint32_t token_count_ceil = ((token_count + tile_h - 1) / tile_h) * tile_h;
-        const uint32_t region_end = region_ptr[global_expert_id] + token_count_ceil;
-        if (region_end > total_valid_rows) {
-            total_valid_rows = region_end;
+    {
+        // On Quasar DM the scratchpads are read through the data cache; the locks invalidate it after the NoC read.
+        const auto region_lock = region_ptr.scoped_lock(0, region_ptr.size());
+        const auto counts_lock = counts_ptr.scoped_lock(0, counts_ptr.size());
+        const auto table_lock = table_ptr.scoped_lock(0, table_ptr.size());
+        for (uint32_t local_slot = 0; local_slot < experts_per_chip; ++local_slot) {
+            const uint32_t global_expert_id = table_ptr[local_slot];
+            const uint32_t token_count = counts_ptr[global_expert_id];
+            const uint32_t token_count_ceil = ((token_count + tile_h - 1) / tile_h) * tile_h;
+            const uint32_t region_end = region_ptr[global_expert_id] + token_count_ceil;
+            if (region_end > total_valid_rows) {
+                total_valid_rows = region_end;
+            }
         }
     }
 
