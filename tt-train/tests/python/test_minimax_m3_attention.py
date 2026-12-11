@@ -223,16 +223,22 @@ def test_attention_matches_reference(hidden_size, batch, seq_len, explicit_mask)
 
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
-    "positions, theta, rotary_dim",
+    "positions, theta, rotary_dim, scaling_factor",
     [
-        pytest.param(32, 10_000_000.0, None, id="whole-head"),
-        pytest.param(32, 10_000.0, 64, id="default-theta"),
-        pytest.param(64, 10_000_000.0, 64, id="other-length"),
+        pytest.param(32, 10_000_000.0, None, 1.0, id="whole-head"),
+        pytest.param(32, 10_000.0, 64, 1.0, id="default-theta"),
+        pytest.param(64, 10_000_000.0, 64, 1.0, id="other-length"),
+        pytest.param(32, 10_000_000.0, 64, 8.0, id="scaled"),
     ],
 )
-def test_rope_params_must_match_the_config(positions, theta, rotary_dim, expect_error):
+def test_rope_params_must_match_the_config(positions, theta, rotary_dim, scaling_factor, expect_error):
     cfg = MiniMaxM3Config(max_position_embeddings=32)
     assert (cfg.rope_theta, cfg.rotary_dim) == (10_000_000.0, 64)
-    tables = ttml.ops.rope.build_rope_params(positions, cfg.head_dim, theta, rotary_dim=rotary_dim)
+    scaling = ttml.ops.rope.RopeScalingParams()
+    # Scaling needs distinct low and high frequency factors (low is 1).
+    scaling.scaling_factor, scaling.high_freq_factor = scaling_factor, 4.0
+    tables = ttml.ops.rope.build_rope_params(
+        positions, cfg.head_dim, theta, rope_scaling_params=scaling, rotary_dim=rotary_dim
+    )
     with expect_error(ValueError, "build_rope_params_from_config"):
         MiniMaxM3Attention(cfg, layer_idx=0, rope_params=tables)
