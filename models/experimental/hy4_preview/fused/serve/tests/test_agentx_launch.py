@@ -345,7 +345,7 @@ def test_the_hy4_serve_script(tmp_path):
     packs) by default, the plain form without drafts; 6 layers without shared layers."""
     envs, cmd, engine, cfg = dry_hy4(tmp_path)
     hy4_switches = switch_file("hy4.env")
-    assert len(hy4_switches) == 16 and all(envs[k] == v for k, v in hy4_switches.items())
+    assert len(hy4_switches) == 20 and all(envs[k] == v for k, v in hy4_switches.items())
     assert envs["HY4_FAMILY"] == "hy4" and envs["HY4_HF_MODEL"] == f"{tmp_path}/models/Hy4"
     assert envs["HY4_MOE_STREAMS"] == f"{tmp_path}/w/moe" and envs["HY4_SHARED_STREAMS"] == f"{tmp_path}/w/moe_shared"
     assert (
