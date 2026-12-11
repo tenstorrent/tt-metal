@@ -9,7 +9,7 @@
 #include "hostdevcommon/fabric_common.h"
 #include "hostdevcommon/fabric_router_shape.h"
 
-#include "tt_metal/fabric/hw/inc/edm_fabric/compile_time_arg_tmp.hpp"
+#include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
@@ -220,7 +220,7 @@ constexpr size_t VC2_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG_OR("VC2_DOWNSTREAM_EDM_S
 // SENDER_CHANNEL_<p>_FREE_SLOTS_STREAM_ID: the table is the same on every router, so a router can name a downstream
 // router's register).
 constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> sender_free_slots_streams =
-    named_ct_arg_array<uint32_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CHANNEL_", "_FREE_SLOTS_STREAM_ID");
+    tt::tt_fabric::named_ct_arg_array<uint32_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CHANNEL_", "_FREE_SLOTS_STREAM_ID");
 
 // Downstream entries per VC in the host's tables: one per direction a downstream router can be in.
 constexpr size_t NUM_DOWNSTREAM_ENTRIES_PER_VC = tt::tt_fabric::num_downstream_free_slots_names_per_vc;
@@ -239,19 +239,19 @@ constexpr std::array<bool, NUM_DOWNSTREAM_ENTRIES_PER_VC> all_downstream_entries
 // emits VC2's only when VC2 forwards; k_unused_stream_id otherwise.
 constexpr std::array<std::array<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>, MAX_NUM_VCS> local_downstream_credit_streams =
     {{
-        named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
             "VC0_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_",
             "_STREAM_ID",
             all_downstream_entries(true),
             tt::tt_fabric::k_unused_stream_id,
             /*index_offset=*/1),
-        named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
             "VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_",
             "_STREAM_ID",
             all_downstream_entries(true),
             tt::tt_fabric::k_unused_stream_id,
             /*index_offset=*/1),
-        named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
+        tt::tt_fabric::named_ct_arg_array_if<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>(
             "VC2_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_",
             "_STREAM_ID",
             all_downstream_entries(vc2_forwards),
@@ -282,7 +282,7 @@ constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> REMOTE_RECEIVER_TO_ENTRY_IDX
 
 // Slots in each VC's downstream sender channel (on the next router), one per receiver channel
 constexpr std::array<size_t, MAX_NUM_RECEIVER_CHANNELS> DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY =
-    named_ct_arg_array<size_t, MAX_NUM_RECEIVER_CHANNELS>("VC", "_DOWNSTREAM_SENDER_NUM_BUFFERS");
+    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_RECEIVER_CHANNELS>("VC", "_DOWNSTREAM_SENDER_NUM_BUFFERS");
 
 // ============================================================================
 // Sender channel connection info addresses (named args)
@@ -290,11 +290,12 @@ constexpr std::array<size_t, MAX_NUM_RECEIVER_CHANNELS> DOWNSTREAM_SENDER_NUM_BU
 // Each sender channel's connection info (its worker's location, the read counter a disconnected worker's credits go
 // to), in L1 at compile-time addresses (LOCAL_SENDER_CH_<c>_CONN_INFO_ADDR).
 constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> sender_connection_info_addrs =
-    named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>("LOCAL_SENDER_CH_", "_CONN_INFO_ADDR");
+    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>("LOCAL_SENDER_CH_", "_CONN_INFO_ADDR");
 // Each worker channel's connection semaphore (0 for any other channel), at a compile-time address: the router reads it
 // every pass (SENDER_CH_<c>_WORKER_CONNECTION_SEMAPHORE_ADDR).
 constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> worker_connection_semaphore_addrs =
-    named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CH_", "_WORKER_CONNECTION_SEMAPHORE_ADDR");
+    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>(
+        "SENDER_CH_", "_WORKER_CONNECTION_SEMAPHORE_ADDR");
 
 // ============================================================================
 // Status pointers
@@ -317,12 +318,12 @@ constexpr uint32_t notify_worker_of_read_counter_update_src_address =
 // Whether a sender channel position takes a worker: the first sender channel of each VC whose routing mode has a worker
 // (SENDER_CH_<i>_IS_WORKER_CHANNEL; erisc_datamover_builder.cpp), whether or not trimming services it.
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> is_sender_channel_worker =
-    named_ct_arg_array<bool, MAX_NUM_SENDER_CHANNELS>("SENDER_CH_", "_IS_WORKER_CHANNEL");
+    tt::tt_fabric::named_ct_arg_array<bool, MAX_NUM_SENDER_CHANNELS>("SENDER_CH_", "_IS_WORKER_CHANNEL");
 // Whether this ERISC services the channel (IS_SENDER_CHANNEL_<c>_SERVICED, IS_RECEIVER_CHANNEL_<c>_SERVICED).
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> is_sender_channel_serviced =
-    named_ct_arg_array<bool, MAX_NUM_SENDER_CHANNELS>("IS_SENDER_CHANNEL_", "_SERVICED");
+    tt::tt_fabric::named_ct_arg_array<bool, MAX_NUM_SENDER_CHANNELS>("IS_SENDER_CHANNEL_", "_SERVICED");
 constexpr std::array<bool, MAX_NUM_RECEIVER_CHANNELS> is_receiver_channel_serviced =
-    named_ct_arg_array<bool, MAX_NUM_RECEIVER_CHANNELS>("IS_RECEIVER_CHANNEL_", "_SERVICED");
+    tt::tt_fabric::named_ct_arg_array<bool, MAX_NUM_RECEIVER_CHANNELS>("IS_RECEIVER_CHANNEL_", "_SERVICED");
 constexpr bool any_sender_channel_serviced = []() {
     for (bool serviced : is_sender_channel_serviced) {
         if (serviced) {
@@ -480,7 +481,7 @@ static_assert(
 // The landing intercept is keyed per receiver channel, not per kernel: a boundary-facing router's
 // intrachip channels carry intramesh egress traffic that must not be re-encoded.
 constexpr std::array<bool, MAX_NUM_RECEIVER_CHANNELS> receiver_channel_is_intermesh_ingress =
-    named_ct_arg_array<bool, MAX_NUM_RECEIVER_CHANNELS>("IS_RECEIVER_CHANNEL_", "_INTERMESH_INGRESS");
+    tt::tt_fabric::named_ct_arg_array<bool, MAX_NUM_RECEIVER_CHANNELS>("IS_RECEIVER_CHANNEL_", "_INTERMESH_INGRESS");
 
 // VC2 over the domain's mesh: this chip's place in it, and the router on this chip facing each domain direction
 constexpr bool vc2_domain = has_named_ct_arg("VC2_DOMAIN_Y_SIZE");
@@ -519,39 +520,39 @@ constexpr bool vc2_domain = false;
 // Sender channel per-channel arrays (SENDER_CH_<c>_<feature>, one per sender channel)
 // ============================================================================
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_ch_live_check_skip =
-    named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_LIVE_CHECK_SKIP");
+    tt::tt_fabric::named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_LIVE_CHECK_SKIP");
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_ch_wait_static_connection =
-    named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_WAIT_STATIC_CONNECTION");
+    tt::tt_fabric::named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_WAIT_STATIC_CONNECTION");
 
 // A channel is a "traffic injection channel" if it is a sender channel that is adding *new*
 // traffic to this dimension/ring. Examples include channels service worker traffic and
 // sender channels that receive traffic from a "turn" (e.g. an EAST channel receiving traffic from NORTH)
 // This attribute is necessary to support bubble flow control.
 constexpr std::array<bool, NUM_SENDER_CHANNELS> sender_channel_is_traffic_injection_channel =
-    named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_IS_INJECTION");
+    tt::tt_fabric::named_ct_arg_array<bool, NUM_SENDER_CHANNELS>("SENDER_CH_", "_IS_INJECTION");
 // Bubble flow control, per VC (VC0, VC1): free far-receiver slots an injection channel needs before it sends.
 constexpr std::array<size_t, 2> BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS = {
     enable_deadlock_avoidance ? NAMED_CT_ARG("BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC0") : 0,
     enable_deadlock_avoidance ? NAMED_CT_ARG("BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC1") : 0};
 
 constexpr std::array<size_t, NUM_SENDER_CHANNELS> sender_channel_ack_noc_ids =
-    named_ct_arg_array<size_t, NUM_SENDER_CHANNELS>("SENDER_CH_", "_ACK_NOC_ID");
+    tt::tt_fabric::named_ct_arg_array<size_t, NUM_SENDER_CHANNELS>("SENDER_CH_", "_ACK_NOC_ID");
 constexpr std::array<uint8_t, NUM_SENDER_CHANNELS> sender_channel_ack_cmd_buf_ids =
-    named_ct_arg_array<uint8_t, NUM_SENDER_CHANNELS>("SENDER_CH_", "_ACK_CMD_BUF_ID");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, NUM_SENDER_CHANNELS>("SENDER_CH_", "_ACK_CMD_BUF_ID");
 
 // ============================================================================
 // Receiver channel per-channel arrays
 // ============================================================================
 constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> receiver_channel_forwarding_noc_ids =
-    named_ct_arg_array<size_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_NOC_ID");
+    tt::tt_fabric::named_ct_arg_array<size_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_NOC_ID");
 constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS> receiver_channel_forwarding_data_cmd_buf_ids =
-    named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_DATA_CMD_BUF_ID");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_DATA_CMD_BUF_ID");
 constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS> receiver_channel_forwarding_sync_cmd_buf_ids =
-    named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_SYNC_CMD_BUF_ID");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_FWD_SYNC_CMD_BUF_ID");
 constexpr std::array<size_t, NUM_RECEIVER_CHANNELS> receiver_channel_local_write_noc_ids =
-    named_ct_arg_array<size_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_LOCAL_WRITE_NOC_ID");
+    tt::tt_fabric::named_ct_arg_array<size_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_LOCAL_WRITE_NOC_ID");
 constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS> receiver_channel_local_write_cmd_buf_ids =
-    named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_LOCAL_WRITE_CMD_BUF_ID");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, NUM_RECEIVER_CHANNELS>("RX_CH_", "_LOCAL_WRITE_CMD_BUF_ID");
 
 // ============================================================================
 // Telemetry
@@ -662,11 +663,11 @@ constexpr size_t receiver_channel_base_id = NUM_SENDER_CHANNELS;
 // completion group, the number of transaction IDs and the first ID. All receiver channels of a router run on one ERISC
 // and share that NoC's IDs. A channel with fewer IDs than completion groups shares them by mask.
 constexpr std::array<uint8_t, MAX_NUM_RECEIVER_CHANNELS> RX_CH_COMPLETION_GROUP_SIZE =
-    named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_COMPLETION_GROUP_SIZE");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_COMPLETION_GROUP_SIZE");
 constexpr std::array<uint8_t, MAX_NUM_RECEIVER_CHANNELS> RX_CH_NUM_TRIDS =
-    named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_NUM_TRIDS");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_NUM_TRIDS");
 constexpr std::array<uint8_t, MAX_NUM_RECEIVER_CHANNELS> RX_CH_TRID_STARTS =
-    named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_TRID_START");
+    tt::tt_fabric::named_ct_arg_array<uint8_t, MAX_NUM_RECEIVER_CHANNELS>("RX_CH_", "_TRID_START");
 // Every channel the router runs: a group size of 1, 2 or 4, at least one ID, and the ranges one after another within
 // the NoC's IDs.
 constexpr bool receiver_trid_ranges_valid = [] {
@@ -690,7 +691,7 @@ static_assert(
 // table by channel too -- an entry left unassigned here is a stream nobody increments and the receiver polls forever,
 // with the packets already delivered.
 constexpr std::array<uint32_t, MAX_NUM_RECEIVER_CHANNELS> to_receiver_packets_sent_streams =
-    named_ct_arg_array<uint32_t, MAX_NUM_RECEIVER_CHANNELS>("TO_RECEIVER_", "_PKTS_SENT_ID");
+    tt::tt_fabric::named_ct_arg_array<uint32_t, MAX_NUM_RECEIVER_CHANNELS>("TO_RECEIVER_", "_PKTS_SENT_ID");
 
 // The stream-register credit path's first-level-ack and completion registers, by the link peer's sender position (a
 // receiver credits the peer sender named by the packet's src_id). They are indexed by the peer's positions, not this
@@ -704,13 +705,13 @@ constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> sender_positions_below(size_
     return present;
 }
 constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> to_sender_packets_acked_streams =
-    named_ct_arg_array_if<uint32_t, MAX_NUM_SENDER_CHANNELS>(
+    tt::tt_fabric::named_ct_arg_array_if<uint32_t, MAX_NUM_SENDER_CHANNELS>(
         "TO_SENDER_",
         "_PKTS_ACKED_ID",
         sender_positions_below(tt::tt_fabric::num_pkts_acked_names),
         tt::tt_fabric::k_unused_stream_id);
 constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> to_sender_packets_completed_streams =
-    named_ct_arg_array_if<uint32_t, MAX_NUM_SENDER_CHANNELS>(
+    tt::tt_fabric::named_ct_arg_array_if<uint32_t, MAX_NUM_SENDER_CHANNELS>(
         "TO_SENDER_",
         "_PKTS_COMPLETED_ID",
         sender_positions_below(tt::tt_fabric::num_pkts_completed_names),

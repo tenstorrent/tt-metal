@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "api/compile_time_args.h"
+#include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
 
 // The names of one block of channel allocations in the named compile-time args. The host emits, for a block whose
 // names are given by Names:
@@ -40,9 +41,9 @@ template <typename Names, size_t NumSenderChannels, size_t NumReceiverChannels>
 struct ChannelAllocations {
     static constexpr size_t num_entries = get_named_ct_arg(Names::num_entries);
     static constexpr std::array<size_t, num_entries> base_addresses =
-        named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_BASE");
+        tt::tt_fabric::named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_BASE");
     static constexpr std::array<size_t, num_entries> slot_counts =
-        named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_SLOTS");
+        tt::tt_fabric::named_ct_arg_array<size_t, num_entries>(Names::entry_prefix, "_SLOTS");
 
     template <size_t EntryIdx>
     struct Entry {
@@ -52,7 +53,7 @@ struct ChannelAllocations {
     };
 
     static constexpr std::array<size_t, NumSenderChannels> sender_channel_to_entry_index =
-        named_ct_arg_array<size_t, NumSenderChannels>(Names::sender_prefix, Names::channel_suffix);
+        tt::tt_fabric::named_ct_arg_array<size_t, NumSenderChannels>(Names::sender_prefix, Names::channel_suffix);
     static constexpr std::array<size_t, NumReceiverChannels> receiver_channel_to_entry_index =
-        named_ct_arg_array<size_t, NumReceiverChannels>(Names::receiver_prefix, Names::channel_suffix);
+        tt::tt_fabric::named_ct_arg_array<size_t, NumReceiverChannels>(Names::receiver_prefix, Names::channel_suffix);
 };
