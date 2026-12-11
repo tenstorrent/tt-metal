@@ -322,6 +322,27 @@ def test_readout_fused_kernel(mesh_device):
     except AssertionError as e:
         failures.append(str(e))
 
+    # The low-precision options of the readout (OPENVDN_LOW_PRECISION), one at a time and together: reported only.
+    saved = os.environ.get("OPENVDN_LOW_PRECISION")
+    try:
+        for opts in ("pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout", "lofi_readout",
+                     "pack_round.sfpu_deg3.sfpu_no_newton.fid_readout"):  # fmt: skip
+            os.environ["OPENVDN_LOW_PRECISION"] = opts
+            fused_gate_rows(True)()
+            ttnn.synchronize_device(mesh_device)
+            lp_out = ttnn.to_torch(in_tt).reshape(total, -1)
+            lp_ms = _traced_ms(mesh_device, fused_gate_rows(True))
+            pcc_lp, rmse_lp = _metrics(lp_out.double(), gated_ref)
+            logger.info(
+                f"readout low precision [{opts}]: {lp_ms * 1e3:.1f} us traced per launch (lossless fast "
+                f"{fast_ms * 1e3:.1f} us); vs float64 PCC {pcc_lp:.7f} RMSE/std {rmse_lp:.3e} (lossless {rmse_fast:.3e})"
+            )
+    finally:
+        if saved is None:
+            os.environ.pop("OPENVDN_LOW_PRECISION", None)
+        else:
+            os.environ["OPENVDN_LOW_PRECISION"] = saved
+
     # The state from state_gather, fp32 and split=True (its bf16 hi / lo): the readouts must match bitwise.
     from models.tt_dit.models.transformers.openvdn import reference_openvdn as vdn_ref
 
@@ -454,6 +475,21 @@ def test_sfpu_exhaustive(mesh_device):
             failures.append(f"{name}: max error {worst:.4f} bf16 ulp")
         if int((off & ~ties).sum()):
             failures.append(f"{name}: {int((off & ~ties).sum())} rounded outputs off away from ties")
+
+    # The low-precision variants (OPENVDN_LOW_PRECISION, LITE 1 degree-3 2^f, 2 no Newton step): reported; the
+    # degree-3 one alone still within 1/16 ulp.
+    for lite in (1, 2, 3):
+        for name, mode, exact in (("silu", 1, xd * torch.sigmoid(xd)), ("sigmoid", 6, torch.sigmoid(xd))):
+            got = ttnn.to_torch(kernels.sfpu_probe(x_tt, None, mode, lite)).float().reshape(-1)[:n]
+            ok = exact.abs() >= 2.0**-100
+            err = ((got.double() - exact).abs() / _bf16_ulp(exact))[ok]
+            off = int(((got.bfloat16().float() != exact.float().bfloat16().float()) & ok).sum())
+            logger.info(
+                f"low precision LITE {lite} {name}: max error {err.max().item():.4f} bf16 ulp, mean {err.mean().item():.4f}; "
+                f"{off} rounded outputs not the correctly rounded value"
+            )
+            if lite == 1 and err.max().item() > 1 / 16:
+                failures.append(f"LITE {lite} {name}: max error {err.max().item():.3f} bf16 ulp")
 
     gen = torch.Generator().manual_seed(5)
     a = torch.randn(1, 1, 256, 256, generator=gen)

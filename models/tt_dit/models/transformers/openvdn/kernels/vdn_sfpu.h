@@ -20,6 +20,9 @@ constexpr int TILE_VECS = 32;
 constexpr float NEG_LOG2E = -1.4426950408889634f;
 constexpr float ROUND = 12583039.0f;  // 1.5 * 2^23 + 127
 constexpr float P1 = 0.693123996257782f, P2 = 0.240241140127182f, P3 = 0.055908203125f, P4 = 0.00958251953125f;
+// LITE (low-precision configuration only), a bit mask: 1 degree-3 2^f (relative minimax, max rel. error 1.0e-4, about
+// 1/40 bf16 ulp), 2 no Newton step after SFPARECIP.
+constexpr float L1 = 0.693282961845398f, L2 = 0.24221117794513702f, L3 = 0.05500884726643562f;
 
 // bf16(y) for a y computed just before: two SFPNOPs first, so the rounding reads the finished value.
 sfpi_inline sfpi::vFloat round_bf16(const sfpi::vFloat y) {
@@ -58,7 +61,8 @@ sfpi_inline sfpi::vFloat recip_d(const sfpi::vFloat d) {
 
 // Two rows (DST vectors 0 and 1) at a time, statement by statement, so one row's MAD fills the other's MAD latency
 // (an SFPMAD result is ready after 2 cycles), as a1's conv SiLU. d = 1 + 2^t, t = -x log2(e), into da / db.
-#define VDN_TWO_ROWS_D(a, b, da, db)                                                      \
+#define VDN_TWO_ROWS_D(a, b, da, db) VDN_TWO_ROWS_D_LITE(a, b, da, db, 0)
+#define VDN_TWO_ROWS_D_LITE(a, b, da, db, LITE)                                            \
     a = sfpi::clamp(a, -86.0f, 86.0f);                                                     \
     b = sfpi::clamp(b, -86.0f, 86.0f);                                                     \
     sfpi::vFloat da = a * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;                 \
@@ -69,38 +73,49 @@ sfpi_inline sfpi::vFloat recip_d(const sfpi::vFloat d) {
     db = db - sfpi::vConstFloatPrgm1;                                                      \
     a = a * sfpi::vConstFloatPrgm0 - da; /* f */                                           \
     b = b * sfpi::vConstFloatPrgm0 - db;                                                   \
-    da = a * P4 + P3;                                                                      \
-    db = b * P4 + P3;                                                                      \
-    da = da * a + sfpi::vConstFloatPrgm2;                                                  \
-    db = db * b + sfpi::vConstFloatPrgm2;                                                  \
-    da = da * a + P1;                                                                      \
-    db = db * b + P1;                                                                      \
+    if constexpr ((LITE) & 1) {                                                            \
+        da = a * L3 + L2;                                                                  \
+        db = b * L3 + L2;                                                                  \
+        da = da * a + L1;                                                                  \
+        db = db * b + L1;                                                                  \
+    } else {                                                                               \
+        da = a * P4 + P3;                                                                  \
+        db = b * P4 + P3;                                                                  \
+        da = da * a + sfpi::vConstFloatPrgm2;                                              \
+        db = db * b + sfpi::vConstFloatPrgm2;                                              \
+        da = da * a + P1;                                                                  \
+        db = db * b + P1;                                                                  \
+    }                                                                                      \
     da = da * a + 1.0f; /* 2^f */                                                          \
     db = db * b + 1.0f;                                                                    \
     da = da * ka + 1.0f; /* d */                                                           \
     db = db * kb + 1.0f;                                                                   \
     ka = sfpi::approx_recip(da); /* r */                                                   \
     kb = sfpi::approx_recip(db);                                                           \
-    da = 1.0f - da * ka; /* e */                                                           \
-    db = 1.0f - db * kb;
+    if constexpr (!((LITE) & 2)) {                                                         \
+        da = 1.0f - da * ka; /* e */                                                       \
+        db = 1.0f - db * kb;                                                               \
+    }
 
 // silu of DST tiles [0, TILES) in place, fp32 (no rounding: the q features round after the L2 norm). x is reloaded for
 // the product, clamped below so x < -86 gives a value under 4e-36 (exact: below 1e-35 there).
-template <int TILES>
+template <int TILES, int LITE = 0>
 inline void silu_fast_tiles() {
 #pragma GCC unroll 2
     for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::vFloat b = sfpi::dst_reg[1];
-        VDN_TWO_ROWS_D(a, b, da, db)
+        VDN_TWO_ROWS_D_LITE(a, b, da, db, LITE)
         a = sfpi::dst_reg[0];
         b = sfpi::dst_reg[1];
         a = sfpi::clamp(a, -86.0f, 3.4e38f);
         b = sfpi::clamp(b, -86.0f, 3.4e38f);
         a = a * ka;  // u = x r
         b = b * kb;
-        a = a * da + a;  // u + u e
-        b = b * db + b;
+        if constexpr (!(LITE & 2)) {
+            a = a * da + a;  // u + u e
+            b = b * db + b;
+        }
         sfpi::dst_reg[0] = a;
         sfpi::dst_reg[1] = b;
         sfpi::dst_reg += 2;
@@ -108,15 +123,20 @@ inline void silu_fast_tiles() {
 }
 
 // sigmoid of DST tiles [0, TILES) in place, rounded to bf16 values (as ttnn.sigmoid's bf16 output) when ROUND.
-template <int TILES, bool ROUND = true>
+template <int TILES, bool ROUND = true, int LITE = 0>
 inline void sigmoid_fast_tiles() {
 #pragma GCC unroll 2
     for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::vFloat b = sfpi::dst_reg[1];
-        VDN_TWO_ROWS_D(a, b, da, db)
-        a = ka * da + ka;  // r + r e
-        b = kb * db + kb;
+        VDN_TWO_ROWS_D_LITE(a, b, da, db, LITE)
+        if constexpr (LITE & 2) {
+            a = ka;
+            b = kb;
+        } else {
+            a = ka * da + ka;  // r + r e
+            b = kb * db + kb;
+        }
         if constexpr (ROUND) {
             TTI_SFPNOP;  // the rounding right behind a MAD reads a stale value
             a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
@@ -131,7 +151,7 @@ inline void sigmoid_fast_tiles() {
 // Gate from its gate_up product: DST tiles [0, TILES) hold the product (fp32), tiles [B0, B0 + TILES) the bias
 // broadcast over the rows. y = bf16(product + bias) (the bf16 gate_up output), then sigmoid(y) rounded to bf16, into
 // tiles [0, TILES).
-template <int TILES, int B0>
+template <int TILES, int B0, int LITE = 0>
 inline void bias_sigmoid_tiles() {
 #pragma GCC unroll 1
     for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
@@ -144,9 +164,14 @@ inline void bias_sigmoid_tiles() {
         TTI_SFPNOP;  // the rounding right behind a MAD reads a stale value
         a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
         b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
-        VDN_TWO_ROWS_D(a, b, da, db)
-        a = ka * da + ka;
-        b = kb * db + kb;
+        VDN_TWO_ROWS_D_LITE(a, b, da, db, LITE)
+        if constexpr (LITE & 2) {
+            a = ka;
+            b = kb;
+        } else {
+            a = ka * da + ka;
+            b = kb * db + kb;
+        }
         TTI_SFPNOP;
         a = sfpi::convert<sfpi::vFloat16b>(a, sfpi::RoundMode::Nearest);
         b = sfpi::convert<sfpi::vFloat16b>(b, sfpi::RoundMode::Nearest);
@@ -157,7 +182,7 @@ inline void bias_sigmoid_tiles() {
 }
 
 // DST tile t <- bf16(tile t * tile G0 + t) for t in [0, TILES).
-template <int TILES, int G0>
+template <int TILES, int G0, bool ROUND = true>
 inline void mul_round_tiles() {
 #pragma GCC unroll 1
     for (int v = 0; v < TILE_VECS; ++v) {
@@ -166,7 +191,11 @@ inline void mul_round_tiles() {
             const sfpi::vFloat a = sfpi::dst_reg[t * TILE_VECS];
             const sfpi::vFloat g = sfpi::dst_reg[(G0 + t) * TILE_VECS];
             const sfpi::vFloat x = a * g;
-            sfpi::dst_reg[t * TILE_VECS] = round_bf16(x);
+            if constexpr (ROUND) {
+                sfpi::dst_reg[t * TILE_VECS] = round_bf16(x);
+            } else {
+                sfpi::dst_reg[t * TILE_VECS] = x;
+            }
         }
         sfpi::dst_reg++;
     }

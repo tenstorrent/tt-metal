@@ -5,7 +5,7 @@
 // Test kernel for vdn_sfpu.h: per tile, A (and B) fp32 unpacked to DST tiles 0 (and 1), one routine, packed fp32.
 // MODE: 0 library SiLU (fp32 DST), 1 vdn SiLU, 2 library sigmoid (bf16 arithmetic, as ttnn.sigmoid on bf16),
 // 3 vdn sigmoid, 4 vdn bf16(A B), 5 library mul_binary_tile + typecast_tile to bf16, 6 vdn sigmoid unrounded.
-// Compile-time args: MODE. Runtime args: tiles.
+// Compile-time args: MODE, VDN_SFPU_TAG, LITE. Runtime args: tiles.
 
 #include <cstdint>
 
@@ -27,9 +27,11 @@
 #include "vdn_sfpu.h"
 
 namespace ckernel::sfpu {
-inline void probe_silu() { vdn::silu_fast_tiles<1>(); }
-inline void probe_sigmoid() { vdn::sigmoid_fast_tiles<1>(); }
-inline void probe_sigmoid_fp32() { vdn::sigmoid_fast_tiles<1, false>(); }
+// LITE (arg 2): the low-precision variants (vdn_sfpu.h).
+constexpr int PROBE_LITE = get_compile_time_arg_val(2);
+inline void probe_silu() { vdn::silu_fast_tiles<1, PROBE_LITE>(); }
+inline void probe_sigmoid() { vdn::sigmoid_fast_tiles<1, true, PROBE_LITE>(); }
+inline void probe_sigmoid_fp32() { vdn::sigmoid_fast_tiles<1, false, PROBE_LITE>(); }
 inline void probe_mul() { vdn::mul_round_tiles<1, 1>(); }
 // Bisection: 7 tile 0 <- tile 1; 8 tile 0 <- tile 0 * 2; 9 tile 0 <- tile 0 * tile 0; 10 tile 0 <- tile 0 * tile 1
 // (no rounding); 11 tile 0 <- bf16(tile 0) (convert only).
