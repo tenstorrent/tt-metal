@@ -226,6 +226,7 @@ def frame_statistics(
     row_mop: bool = False,
     reader_noc0: bool = True,
     read_batch: int = 1,
+    spread: bool = False,
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
 
@@ -234,8 +235,12 @@ def frame_statistics(
     them: frame f's S tokens at rows `row0 + f frame_stride ..` (multiples of 32), head h of key at column
     `head0 + h`; columns past the last head give zero statistics (padded heads). `head_split = (axis, h)`: on a mesh,
     the devices at position p along `axis` take columns from `p h` (one program per position, as `_head_split`'s
-    `local` partitions heads). Rows past S are ignored. Returns `[F, H, 128, 128]` fp32 twice. One (frame, head) unit
-    per core."""
+    `local` partitions heads). Rows past S are ignored. Returns `[F, H, 128, 128]` fp32 twice.
+
+    Work: the units' rows in chunks of `chunk` row tiles, dealt to the cores in order (`_frame_stats_plan`). Without
+    `spread`, whole units per core when there are at most as many units as cores; with it, all cores, a unit's rows
+    then split over up to three cores with a reduction. At the production shape both are DRAM-bound and the whole
+    units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail)."""
     device = key.device()
     frames, heads, rows, d = key.shape
     assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, value {value.shape}"
@@ -270,12 +275,27 @@ def frame_statistics(
         batch,
         row_mop,
         reader_noc0,
+        spread,
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
             device,
             _frame_stats_mesh_program(
-                key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0
+                key,
+                value,
+                beta,
+                a,
+                b,
+                rt,
+                rows,
+                beta_layout,
+                head0,
+                head_split,
+                chunk,
+                batch,
+                row_mop,
+                reader_noc0,
+                spread,
             ),
         )
     mesh = _frame_stats_programs[cache_key][1]
@@ -293,12 +313,12 @@ _frame_stats_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.MeshProgramDescri
 
 
 def _frame_stats_mesh_program(
-    key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0
+    key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0, spread
 ) -> ttnn.MeshProgramDescriptor:
     """One program per head-split position (the whole mesh without `head_split`)."""
     device = key.device()
     frames, heads = key.shape[0], key.shape[1]
-    plan = _frame_stats_plan(device, frames * heads, rt // chunk)
+    plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
     _, cores = _cores(device, len(plan))
     row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
     noc_xy = [device.worker_core_from_logical_core(core) for core, _ in plan]
@@ -391,7 +411,7 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
 
 
-def _frame_stats_plan(device: ttnn.MeshDevice, units: int, chunks_per_unit: int) -> list[tuple]:
+def _frame_stats_plan(device: ttnn.MeshDevice, units: int, chunks_per_unit: int, spread: bool = True) -> list[tuple]:
     """Deals the units' chunks (row-tile runs) evenly to the cores, in order. Per core `(core, segments)`, each segment
     `(unit, first chunk, chunks, finisher, slot, partials)`: `finisher` None when this core holds the unit's last
     chunk and writes A and B (`partials`: how many other cores send it partial sums), else the index into the plan of
@@ -402,6 +422,8 @@ def _frame_stats_plan(device: ttnn.MeshDevice, units: int, chunks_per_unit: int)
     # At least (C - 1) / 2 chunks a core, so a unit of C chunks spans three cores at most (two inboxes).
     least = max(1, math.ceil((chunks_per_unit - 1) / 2))
     count = max(1, min(total // least, grid.x * grid.y))
+    if not spread:  # whole units per core where there are enough of them
+        count = min(count, max(units, 1))
     cores, _ = _cores(device, count)
     base, extra = divmod(total, count)
     ranges, start = [], 0

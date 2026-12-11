@@ -124,11 +124,18 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
     assert bool((ttnn.to_torch(a2).double() == a_out).all()) and bool((ttnn.to_torch(b2).double() == b_out).all()), (
         "row MOP differs"
     )
-    # Timed in this order (the profiler's op list follows it): kernel, composite. Measured on device (job 271737):
-    # reader on NoC 1 instead of 0: 231 vs 138 us; 4 row tiles per read barrier instead of 1: 152 vs 138 us.
+    # All cores, units split over cores with the cross-core reduction.
+    a_s, b_s = kernels.frame_statistics(k_tt, v_tt, beta_tt, spread=True)
+    _check(f"frame_stats_kernel_spread_A[{tag}]", ttnn.to_torch(a_s).double(), a_ref, shape=tag)
+    _check(f"frame_stats_kernel_spread_B[{tag}]", ttnn.to_torch(b_s).double(), b_ref, shape=tag)
+
+    # Timed in this order (the profiler's op list follows it). Measured on device (job 271737): reader on NoC 1
+    # instead of 0: 231 vs 138 us; 4 row tiles per read barrier instead of 1: 152 vs 138 us.
     for name, fn in (
         ("kernel", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt)),
         ("composite", lambda: ops.frame_statistics(k_tt, v_tt, beta_tt, config=config)),
+        ("kernel_spread", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt, spread=True)),
+        ("kernel_chunk8", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt, chunk=8)),
     ):
         reps = 20
         ttnn.synchronize_device(mesh_device)
