@@ -27,6 +27,8 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The child prints it before each case: the parent keeps only the running case's output.
 _START = "[op test] "
+# The tt-metal checkout, cut from the paths in error messages.
+_ROOT = os.path.abspath(os.path.join(HERE, *[".."] * 6)) + os.sep
 
 
 class _Results:
@@ -41,10 +43,10 @@ class _Results:
         self.platform = platform
         self.pytest_args = pytest_args
         self.state = os.path.join(HERE, f"STATUS_{platform}.json")
-        self.cases = {}
-        if os.path.exists(self.state):
-            with open(self.state) as stream:
-                self.cases = {nodeid: tuple(case) for nodeid, case in json.load(stream).items()}
+        self.cases = self._saved()
+        # The cases this process ran: a save writes only these over what is on disk then, so
+        # runs of other cases at the same time keep their results.
+        self.updates = {}
         self.collected = set()
         self.not_passed = set()
         self.ran = set()
@@ -54,6 +56,15 @@ class _Results:
                 self.ran = set(stream.read().split())
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=HERE)
         self.commit = commit.stdout.strip() or "?"
+
+    def _saved(self):
+        if not os.path.exists(self.state):
+            return {}
+        with open(self.state) as stream:
+            return {nodeid: tuple(case) for nodeid, case in json.load(stream).items()}
+
+    def record(self, nodeid, case):
+        self.cases[nodeid] = self.updates[nodeid] = case
 
     def pytest_itemcollected(self, item):
         self.collected.add(item.nodeid)
@@ -77,12 +88,12 @@ class _Results:
             outcome, why = "skipped", report.longrepr[2] if isinstance(report.longrepr, tuple) else ""
         elif report.failed:
             crash = getattr(report.longrepr, "reprcrash", None)
-            outcome, why = "failed", crash.message if crash is not None else str(report.longrepr)
+            outcome, why = "failed", _why(crash.message if crash is not None else str(report.longrepr))
         else:
             outcome, why = "passed", ""
         # The first result that is not a pass: a teardown error must not hide the call's failure.
         if report.nodeid not in self.not_passed:
-            self.cases[report.nodeid] = (outcome, why)
+            self.record(report.nodeid, (outcome, why))
         if outcome != "passed":
             self.not_passed.add(report.nodeid)
         self.ran.add(report.nodeid)
@@ -92,7 +103,8 @@ class _Results:
         self.save()
 
     def save(self, report=True):
-        self.cases = {nodeid: case for nodeid, case in self.cases.items() if _generated(nodeid)}
+        cases = {**self._saved(), **self.updates}
+        self.cases = {nodeid: case for nodeid, case in cases.items() if _generated(nodeid)}
         with open(self.state, "w") as stream:
             json.dump(self.cases, stream, indent=0, sort_keys=True)
             stream.write("\n")
@@ -119,9 +131,15 @@ def _case(nodeid):
     return (match.group(1), match.group(2)) if match else (nodeid, "")
 
 
+def _why(message):
+    """A device error without its backtrace, which runs to kilobytes, and with paths from the
+    checkout: what failed and its info line."""
+    return message.split("\nbacktrace:")[0].replace(_ROOT, "").strip()
+
+
 def _cell(text):
     text = " ".join(str(text).split()).replace("|", "\\|")
-    return text if len(text) <= 160 else text[:157] + "..."
+    return text if len(text) <= 300 else text[:297] + "..."
 
 
 def _report(results):
@@ -219,7 +237,7 @@ def main(pytest_args):
             print(f"{nodeid} killed the process: {why}; going on with the cases after it", flush=True)
             # The next child writes the report: it sees the whole collection.
             results = _Results(platform, pytest_args)
-            results.cases[nodeid] = ("failed", f"killed the process: {why}")
+            results.record(nodeid, ("failed", f"killed the process: {why}"))
             results.save(report=False)
             os.remove(running)
             with open(done, "a") as stream:
