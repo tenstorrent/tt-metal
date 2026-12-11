@@ -6894,6 +6894,7 @@ headers (the Mac's load moves them by about 5 %).
 | a1 door_kresp per layout, portfair_finish dense | 5.8 / 68 / 116 (7) | 7.4 / 13.5 / 109 (27) | 5.4 / 16.0 / 74 (41) | 6.4 / 15.8 / 116 (75) | bit-identical, 310 + 22 runs |
 | a2 1D strip closed form | 5.8 / 63 / 113 (7) | 7.4 / 13.5 / 107 (29) | 5.3 / 15.7 / 75 (41) | 6.6 / 15.7 / 113 (77) | 1 of 310 non-il picks moves (qb2 tra_m32, +0.15 %); il bit-identical |
 | b1 BANDS setup (write phase, rule R prep, plan caches, layout by pointer) | 5.9 / 37 / 74 (7) | 5.9 / 10.3 / 97 (14) | 5.6 / 15.1 / 66 (45) | 5.7 / 14.5 / 97 (66) | bit-identical, 310 + 22 runs |
+| c1 2D: the closed form's own clocked bound | 5.6 / 37 / 74 (7) | 6.3 / 11.2 / 89 (14) | 4.6 / 14.4 / 64 (32) | 5.5 / 14.2 / 89 (53) | bit-identical, 310 + 22 runs |
 
 **Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
@@ -6987,6 +6988,36 @@ in proportion to its flows' arriving rates, so once a link throttles, a flow's r
 the cap (rational, not piecewise linear; it would be piecewise linear under max-min filling). A walk per distinct cap
 remains, now about 5x cheaper. Times (min of 15 cold plans, one at a time): glx bias_m32 prep 13.6 -> 9.8 ms, glx
 il_head_m32 prep 25.8 -> 13.4 ms, qb2 bias_silu_m32 inplace 10.4 -> 8.6 ms.
+
+**Step c1, the large-M 2D shapes: what limits the branch and bound, and the closed form's own bound (exact).** Count
+of the 2D chooser's estimates (lab patch, one run each): glx l70_ff1_p2k prep 2896 estimates of which 2697 came out at
+or above the threshold best x (1 + TIE) when priced (wasted), glx g31_up_p1k prep 1057 of 1210, glx l8_down_p1k
+inplace 342 of 362, qb2 q27_gateup_p4k inplace 497 of 598; 1618 / 759 / 1924 grids expanded. The wasted ones' prices
+are mostly 10-25 % above their clocked bound: the bound (lb_span, from the simulation era) has compute, the read
+streams and the output, but not the first block's delivery (its multicast and flag), the writer's tail after the last
+block's compute, the slot loops, nor the sender chains' per-block periods, which the closed form (2.37) has. An earlier
+incumbent cannot be used exactly: the walk's order decides the tie band's preference, so a config may be dropped only
+when it provably cannot be picked from where the walk is.
+- `simple_lb` (cost2d.cpp): a lower bound of `simple_span` at any rho, from its own terms: C_last >= the fill + every
+  block's compute + reload, with the fill >= block 0's in0 issue, read at the rows' all-reading rate, multicast and
+  flag, or its in1 read, multicast and flag; C_last >= each sender's first block + (nbt - 2) of its stream period (at
+  rho 0: the all-reading page rate, the least the estimate can use; the in1 block) + 2 blocks' compute; the four slot
+  loops at their rho-0 means, as simple_span applies them; span >= C_last + the writer's tail (the last subblock's
+  activation pass and write; every subblock's write from the first subblock; the output door from the first). Every
+  term is monotone in the page time, which rises with rho, so rho = 0 bounds every rho.
+- `simple_lb_clocked`: its fixed point T = T_lb(clock(busy / T)) (busy as simple_at's), bisected from below as
+  lb_clocked does (h(T) falls with T; the estimate's solve returns T(f) >= T_lb(f) at an f with clock(busy / T) >= f,
+  so it lies at or above the fixed point). Its F_MAX value first, and h(thr) > thr already decides a skip.
+- In `choose_state`: after the old clocked bound passes, a configuration not yet estimated gets this bound (kept on its
+  entry with the threshold it was decided against); at or above the threshold it is not priced.
+Checks: picks and prices bit-identical on all 310 non-il and 22 il runs. A check build that prices every skipped
+configuration anyway (56028 skips over the 332 runs): none priced below the threshold, none below its bound. Times
+(min of 7 cold plans, one at a time): glx l70_ff1_p2k prep 22.4 -> 14.2 ms, glx g31_up_p1k prep 9.1 -> 7.4, glx
+l8_down_p1k inplace 5.7 -> 4.9, qb2 q27_gateup_p4k inplace 12.8 -> 11.5 ms. What still limits these shapes: the grid
+expansions (every configuration of a grid bounded when its bound reaches the front: 30-40 % of the 2D time) and the
+remaining estimates, whose prices still exceed this bound where the period is set by a term the bound takes at its
+floor (the in0 multicast's slowdown by the next block's pages, PF4's m and the RX_S cross terms, the prefetch issue
+paced by the request queue, the rho the estimate converges to).
 
 ## 3. Rejected or removed: do not retry
 

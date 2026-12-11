@@ -2579,6 +2579,49 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
 }
 }  // namespace
 namespace {
+// P8 (DESIGN.md 2.39): a lower bound of simple_span at any rho, from its own terms: compute's chain from the fill
+// (C_last >= fill + nbt t_blk + reload), the fill from block 0's equations without its waits (in0: the issue, the
+// first read at the rows' all-reading rate, the multicast and flag; in1: the first read, multicast and flag), and the
+// writer's tail after the last block (the last subblock's activation pass and write, or every subblock's write from
+// the first, or the output door from the first subblock). None of these terms depends on rho.
+double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
+    const double fk = b.fk;
+    const double n = double(b.n0), c0 = b.din ? C::C_ISS0_BLK / fk : 0.0, ipg = b.iss0pg / fk;
+    const double A0 = c0 + b.L0 + n * std::max(b.tpg_first, ipg) + b.mc0 + b.fl0;
+    const double B0 = b.L1 + b.rd1 + b.mc1 + b.fl1;
+    const double tb = b.t_blk, rl = b.reload, nbt = double(b.nbt);
+    const double fill = std::max(A0, B0);
+    double c_last = fill + nbt * tb + rl;
+    if (b.nbt > 1) {
+        // each sender's chain at its stream (at any rho at least the all-reading rate's), its last interval at least
+        // a block's compute
+        const double tp = b.tpg_;
+        const bool ra = b.nslot1 > 2;
+        const double cl1 = n * tp, cl2 = ra ? b.rd1 : std::max(b.iss1, b.L1 + b.rd1) + b.mc1;
+        c_last = std::max({c_last, A0 + (nbt - 2.0) * cl1 + 2.0 * tb + rl, B0 + (nbt - 2.0) * cl2 + 2.0 * tb + rl});
+        // the slot loops (simple_span's, each term at least its rho-free or all-reading value)
+        const double ns0 = double(b.nslot0), ns1 = double(b.nslot1);
+        const std::array<std::pair<double, int64_t>, 4> loops{
+            std::pair{(tb + std::max(c0 + b.L0 + n * tp, C::C_ISS0_BLK / fk + n * ipg) + b.mc0) / ns0, b.nslot0},
+            std::pair{(tb + b.sem + b.mc0 + b.fl0) / ns0, b.nslot0},
+            std::pair{(tb + b.L1 + (ra ? b.rd1_own : b.rd1) + b.mc1 + b.fl1) / ns1, b.nslot1},
+            std::pair{(tb + b.sem + b.mc1 + b.fl1) / ns1, b.nslot1}};
+        for (const auto& [mu, sl] : loops) {
+            const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, sl));
+            c_last = std::max(c_last, fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + rl);
+        }
+    }
+    const double ns = double(b.nsub), per_sub = (tb + rl) / ns;
+    const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
+    double tail = std::max(pa + b.w, per_sub + pa + ns * b.w - tb - rl);
+    if (b.out_door > 0.0) {
+        tail = std::max(tail, per_sub + b.tiles * act_cyc / fk + b.out_door - tb - rl);
+    }
+    return c_last + std::max(0.0, tail);
+}
+}  // namespace
+
+namespace {
 // P6: the price of one configuration at AICLK f: the closed form at the in0 read duty rho it implies (IN0_CONC:
 // rho = the duty the price gives, a few rounds of the closed form)
 std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::string& fid, const Cfg& cfg, double f,
@@ -2616,6 +2659,48 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
     tm.out_tail = o.span - o.c_last;
     tm.busy = busy;
     return {o.span, tm};
+}
+}  // namespace
+
+namespace {
+// P8: simple_lb at the clock it implies: the fixed point T = T_lb(clock(busy / T)) (busy as simple_at's: neither rho nor
+// the clock enters it). T_lb falls with f and clock(busy / T) rises with T, so h(T) = T_lb(clock(busy / T)) falls and
+// the estimate's T (its solve's T(f) >= T_lb(f) at an f with clock(busy / T) >= f) is at or above the fixed point;
+// bisected from below as lb_clocked does. The F_MAX value first (a lower bound of it).
+double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dtype, const std::string& fid,
+                         const Cfg& cfg, double act_cyc, double thr) {
+    const Blk b = blk_at(pre, C::F_MAX, 0.0);
+    const uint32_t cores = uint32_t(b.cores);
+    const double T0 = period(simple_lb(b, cfg, act_cyc), cores);
+    if (T0 >= thr) {
+        return T0;
+    }
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
+    const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
+    const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
+    const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
+                             (b.dout ? 0.0 : O_bytes);
+    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    auto h = [&](double T) {
+        const double f = clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16);
+        return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores);
+    };
+    double lo = T0, hi = h(T0);
+    if (hi > T0) {
+        if (h(thr) > thr) {  // the fixed point is above thr: enough to skip
+            return thr;
+        }
+        for (int i = 0; i < 12; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            if (h(mid) > mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    return lo;
 }
 }  // namespace
 
@@ -3385,6 +3470,8 @@ struct ChunkState {
         std::optional<std::pair<double, double>> lbc;
         std::optional<std::pair<double, Terms>> est;
         double est_act = 0.0;
+        // P8: the closed form's own clocked bound, once at or above some threshold (it only needs to decide skips)
+        double lbs = 0.0, lbs_act = -1.0;
     };
     int64_t Mt, Kt, Nt, Nt_full, nt0;
     std::string dtype, fid, dt_eff;  // dt_eff: the dtype the price uses (tb_name when none)
@@ -3604,6 +3691,21 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             continue;
         }
         if (!em->est || em->est_act != act_cyc) {
+            // P8 (DESIGN.md 2.39): the closed form's own bound (the first block, every block's compute, the sender
+            // chains and slot loops at the all-reading rate, the writer's tail), clocked: an estimate it puts at or
+            // above thr is not priced (it could not be picked)
+            if (em->lbs_act != act_cyc || em->lbs < thr) {
+                if (em->lbs_act != act_cyc || em->lbs < thr) {
+                    const Cfg fc = st.full_cfg(c);
+                    const BlkPre pre = blk_pre(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.w_tb, st.fid, fc,
+                                               st.io, st.dtype);
+                    em->lbs = simple_lb_clocked(pre, st.w_tb, st.dtype, st.fid, fc, act_cyc, thr);
+                    em->lbs_act = act_cyc;
+                }
+            }
+            if (em->lbs >= thr) {
+                continue;
+            }
             em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, st.full_cfg(c), st.io,
                                st.w_tb, f_lo, act_cyc);
             em->est_act = act_cyc;
