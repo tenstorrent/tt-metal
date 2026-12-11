@@ -36,6 +36,8 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_router_builder.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
@@ -60,6 +62,13 @@ struct RouterDescribeContext {
     // What create_kernel built each RISC's kernel with, read by name.
     RouterArgs& args;
 };
+
+// Whether the cable on `chan` of `node` leaves this host, judged by the physical system descriptor.
+bool describe_cross_host(const ControlPlane& control_plane, FabricNodeId node, chan_id_t chan) {
+    const auto& physical_system_descriptor = control_plane.get_physical_system_descriptor();
+    const auto address = control_plane.get_topology_mapper().get_physical_node_id_from_fabric_node_id(node);
+    return physical_system_descriptor.is_cross_host_eth_link(physical_system_descriptor.get_asic_id(address), chan);
+}
 
 // The router on `peer_chan`, or nullopt when the peer's builder built none there.
 std::optional<manifest::RouterRef> find_peer_router(
@@ -232,8 +241,7 @@ manifest::EthLink describe_link(const RouterDescribeContext& router_ctx) {
     return {
         .edge_capability = *capability,
         .peer = peer.has_value() ? find_peer_router(control_plane, peer->first, peer->second) : std::nullopt,
-        .cross_host =
-            control_plane.is_cross_host_eth_link(control_plane.get_physical_chip_id_from_fabric_node_id(node), chan),
+        .cross_host = describe_cross_host(control_plane, node, chan),
         .wrap = is_wrap_link(
             manifest::describe_mesh_torus(mesh_graph, node.mesh_id),
             mesh_graph,
