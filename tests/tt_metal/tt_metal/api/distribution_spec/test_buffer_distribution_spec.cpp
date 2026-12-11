@@ -293,7 +293,7 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
 
     // Clear out command queue. Drain it first: commands the device has not fetched yet (e.g. from device init) would
     // be zeroed under it.
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
     {
         uint16_t channel =
             tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(local_device->id());
@@ -318,8 +318,8 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
 
     if (cq_write) {
         log_info(tt::LogTest, "Writing with: FDMeshCommandQueue EnqueueWriteMeshBuffer");
-        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), mesh_buffer, src, /*blocking=*/false);
-        Finish(mesh_device_->mesh_command_queue());
+        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), mesh_buffer, src, /*blocking=*/false);
+        Finish(mesh_device_->mesh_command_queue(0));
     } else {
         log_info(tt::LogTest, "Writing with: WriteToBuffer (equivalent to SDMeshCommandQueue enqueue_write_shards)");
         tt::tt_metal::slow_dispatch::WriteToBuffer(*shard_view, src);
@@ -381,12 +381,12 @@ TEST_P(MeshBufferReadWriteTests, WriteReadLoopback) {
     if (cq_read) {
         log_info(tt::LogTest, "Reading with: FDMeshCommandQueue ReadShard");
         ReadShard(
-            mesh_device_->mesh_command_queue(),
+            mesh_device_->mesh_command_queue(0),
             dst,
             mesh_buffer,
             tt::tt_metal::distributed::MeshCoordinate{0, 0},
             /*blocking=*/false);
-        Finish(mesh_device_->mesh_command_queue());
+        Finish(mesh_device_->mesh_command_queue(0));
     } else {
         log_info(tt::LogTest, "Reading with: ReadFromBuffer (equivalent to SDMeshCommandQueue enqueue_read_shards)");
         tt::tt_metal::slow_dispatch::ReadFromBuffer(*shard_view, dst);
