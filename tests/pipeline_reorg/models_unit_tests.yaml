@@ -2031,7 +2031,7 @@
   model_family: BEVFormer
   skus:
     bh_p150b_civ2:
-      timeout: 36
+      timeout: 48
       tier: 3
   owner_id: U08E1JCMAJF # Marko Bezulj
   team: shield
