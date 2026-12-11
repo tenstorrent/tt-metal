@@ -143,10 +143,14 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
     const bool vc0_packed = arg("VC0_PACKED_CHANNEL") != 0;
     const bool vc1_packed = arg("VC1_PACKED_CHANNEL") != 0;
     const bool vc2_packed = arg("VC2_PACKED_CHANNEL") != 0;
+    const bool inter_domain_router = named_args.contains("INTER_DOMAIN_ROUTER") && arg("INTER_DOMAIN_ROUTER") != 0;
     TT_FATAL(!vc1_packed && !vc2_packed, "PackedChannels is only supported on VC0");
     TT_FATAL(
         !vc0_packed || (arch == tt::ARCH::BLACKHOLE && num_active_eriscs == 2 && is_2d && !udm_mode && !tensix_mux_mode),
         "PackedChannels on VC0 requires Blackhole 2-ERISC 2D routers without UDM or Tensix mux");
+    TT_FATAL(
+        !vc0_packed || !inter_domain_router,
+        "PackedChannels on inter-domain routers (INTER_DOMAIN_ROUTER) is deferred to Phase 4");
 }
 
 // No two credit or bookkeeping regions of a router may overlap, nor the far receivers it writes into, nor two roles
