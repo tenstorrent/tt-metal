@@ -790,7 +790,50 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
             builder_config::bubble_flow_control_enabled_on_vc(static_cast<uint32_t>(vc), topology);
     }
 
-    const sa::Allocation allocation = sa::allocate_slots(shape);
+    sa::Allocation allocation = sa::allocate_slots(shape);
+    // MEASUREMENT ONLY (fabric_domains_perf exp 16, must never ship): TT_FDP_SLOTS="vc0w=5,vc0f=6,vc0r=4,vc2f=2,vc2r=2"
+    // sets the slots of every channel of a kind (v<vc><w|f|r>: worker, forwarding, receiver) directly, in place of the
+    // allocator's split, for the slot frontier sweep. Kinds not named keep the allocator's count; the total must fit.
+    if (const char* env = std::getenv("TT_FDP_SLOTS");
+        env != nullptr && *env != '\0' && !allocation.error.has_value()) {
+        std::string spec(env);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            const size_t end = std::min(spec.find(',', pos), spec.size());
+            const std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            const size_t eq = item.find('=');
+            TT_FATAL(eq == 4 && item.rfind("vc", 0) == 0, "TT_FDP_SLOTS item '{}' is not vc<0-2><w|f|r>=<slots>", item);
+            const size_t vc = static_cast<size_t>(item[2] - '0');
+            const char k = item[3];
+            const auto kind = k == 'w'   ? sa::ChannelKind::Worker
+                              : k == 'f' ? sa::ChannelKind::Forwarding
+                                         : sa::ChannelKind::Receiver;
+            TT_FATAL(vc < 3 && (k == 'w' || k == 'f' || k == 'r'), "TT_FDP_SLOTS item '{}': bad VC or kind", item);
+            const size_t slots = std::stoul(item.substr(eq + 1));
+            bool found = false;
+            for (auto& c : allocation.channels) {
+                if (c.vc == vc && c.kind == kind) {
+                    c.slots = slots;
+                    c.stage = 9;  // 9 = set by TT_FDP_SLOTS
+                    found = true;
+                }
+            }
+            TT_FATAL(found, "TT_FDP_SLOTS item '{}': this router shape has no such channel", item);
+        }
+        size_t used = 0;
+        for (const auto& c : allocation.channels) {
+            TT_FATAL(c.slots >= 1, "TT_FDP_SLOTS: a channel with no slot");
+            used += c.slots;
+        }
+        TT_FATAL(
+            used <= allocation.total_slots,
+            "TT_FDP_SLOTS '{}' uses {} slots, the router has {}",
+            spec,
+            used,
+            allocation.total_slots);
+        allocation.unused_slots = allocation.total_slots - used;
+    }
     TT_FATAL(
         !allocation.error.has_value(),
         "Fabric channel slots ({} B slots, {} B of channel buffers): {}",
