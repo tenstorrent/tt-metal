@@ -344,6 +344,10 @@ void init_unary_sfpu_operation_quasar()
     {
         if constexpr (kComputeApiKernels && (OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu))
         {
+            // signbit's init overwrites macro sequence 0 with a sequence the sigmoid / silu macro cannot work from (and rewrites the
+            // macro control register). The test therefore fails unless the overload init below programs the macro itself, whatever
+            // ran before it in the module.
+            init_signbit();
             // The init-function overload, with sigmoid_init as init_func: it programs the SFPLOADMACRO sequence (sigmoid_silu_macro_init) before init_func.
             ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>([] { ckernel::sfpu::sigmoid_init<false>(); });
         }
