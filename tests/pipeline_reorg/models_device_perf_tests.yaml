@@ -28,7 +28,7 @@
     unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3
     export TT_LLK2_TRACE_DIR=$PWD/generated/llk2_trace_devperf
-    export TT_LLK2_TRACE_PARTS='text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**'
+    export TT_LLK2_TRACE_PARTS="text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**"
     export PYTHONPATH=$PWD/tools/llk2_regen:$PYTHONPATH
     P=generated/profiler/wan-llk1-stock
     OUT=generated/test_reports/llk2_devperf
