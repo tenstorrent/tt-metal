@@ -34,9 +34,9 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 //
 // Optional `rope`: fuse TILE BF16 latent + RoPE packing/untilization into a ROW_MAJOR BF16 cache
 // write. Inputs are interleaved [1,1,chunk_local,width], with matching leading shapes and tile-aligned
-// widths summing to the cache width. With optional `scales`, accept ROW_MAJOR FP8 latent, FP32
-// scales and BF16 RoPE (ROW_MAJOR or TILE), and write the mixed-field scaled-FP8 cache format
-// directly. Tiled RoPE is untilized with LLK inside the cache update.
+// widths summing to the cache width. With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows), the
+// TILE BF16 latent (512 values) is quantized inside the cache update instead, per token and 128-value
+// block with power-of-two scales, as per_token_cast_to_fp8 + pack_scaled_fp8_kv_cache would.
 // No packed intermediate is allocated.
 //
 // In-place: returns a handle to `cache`. Two call forms (identical results):
@@ -62,7 +62,6 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<ttnn::Tensor>& scales = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 // (2) Per-element-tensor form (traceable): `slot_idx`/`kv_actual_global` are read on-device by the
@@ -82,7 +81,6 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<ttnn::Tensor>& scales = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);

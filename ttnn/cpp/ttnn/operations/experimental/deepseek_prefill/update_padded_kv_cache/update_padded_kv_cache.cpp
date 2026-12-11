@@ -22,7 +22,6 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global,
     std::optional<uint32_t> tp_axis,
     const std::optional<ttnn::Tensor>& rope,
-    const std::optional<ttnn::Tensor>& scales,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     return ttnn::prim::update_padded_kv_cache(
         cache,
@@ -38,7 +37,6 @@ ttnn::Tensor update_padded_kv_cache(
         valid_global,
         tp_axis,
         rope,
-        scales,
         /*input_row_offset=*/0,
         /*input_rows=*/std::nullopt,
         sub_core_grids);
@@ -57,7 +55,6 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& valid_global,
     std::optional<uint32_t> tp_axis,
     const std::optional<ttnn::Tensor>& rope,
-    const std::optional<ttnn::Tensor>& scales,
     uint32_t input_row_offset,
     std::optional<uint32_t> input_rows,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
@@ -75,7 +72,6 @@ ttnn::Tensor update_padded_kv_cache(
         /*valid_global=*/std::nullopt,
         tp_axis,
         rope,
-        scales,
         input_row_offset,
         input_rows,
         sub_core_grids);

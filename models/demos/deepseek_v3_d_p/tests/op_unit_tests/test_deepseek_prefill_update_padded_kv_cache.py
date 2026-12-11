@@ -25,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK,
@@ -1831,23 +1832,23 @@ def test_update_padded_kv_cache_on_offset_submesh(mesh_device, dtype, layout):
 @pytest.mark.parametrize("use_metadata", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("tp_dedup", [False, True], ids=["sp", "sp_tp"])
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("cache_format", ["bf16", "fp8_rm", "fp8_tile"])
+@pytest.mark.parametrize("cache_format", ["bf16", "scaled_fp8"])
 @pytest.mark.parametrize("use_valid", [False, True], ids=["full", "clamped"])
 def test_update_padded_kv_cache_split_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid):
     _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid)
 
 
 def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid, chunk_local=None):
-    """Fused tiled-input writes match the packed path across slots, rotated starts and partial chunks.
+    """Fused tiled-input writes match the packed path across slots, rotated starts and partial chunks. A scaled-FP8
+    cache is written by the quantizing path, against per_token_cast_to_fp8 + pack_scaled_fp8_kv_cache.
 
     Two calls use different buffers and scalar/metadata bindings with the same cached program.
     The metadata variant additionally replays a trace after replacing its start/slot/end values.
     """
-    scaled_fp8 = cache_format != "bf16"
+    scaled_fp8 = cache_format == "scaled_fp8"
     if scaled_fp8 and not is_blackhole():
         pytest.skip("scaled FP8 cache requires Blackhole")
     sp, tp = mesh_device.shape
-    # FP8 copies assign several rows per core, exercising CB wraparound.
     chunk_local = chunk_local or (256 if scaled_fp8 else 64) * tp
     stripe = chunk_local // tp if tp_dedup else chunk_local
     cache_local = stripe * 4
@@ -1877,25 +1878,8 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
             source = torch.randn(1, 1, sp * chunk_local, 576, dtype=torch.bfloat16)
             latent = _make_input(source[..., :512].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
             rope = _make_input(source[..., 512:].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
-            scales = None
             if scaled_fp8:
-                latent_tile, rope_tile = latent, rope
-                latent_rm = ttnn.to_layout(latent, ttnn.ROW_MAJOR_LAYOUT)
-                latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-                    latent_rm, round_scale_to_power_of_two=True
-                )
-                rope = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
-                packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent, scales, rope)
-                if cache_format == "fp8_tile":
-                    direct_latent, direct_scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-                        latent_tile, round_scale_to_power_of_two=True
-                    )
-                    for direct, baseline in [(direct_latent, latent), (direct_scales, scales)]:
-                        assert torch.equal(
-                            ttnn.to_torch(direct, mesh_composer=composer).view(torch.uint8),
-                            ttnn.to_torch(baseline, mesh_composer=composer).view(torch.uint8),
-                        )
-                    latent, scales, rope = direct_latent, direct_scales, rope_tile
+                packed = _packed_scaled_fp8(latent, rope)
             else:
                 packed = _make_input(source, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh_device, mapper)
             kwargs = dict(layer_idx=1, num_layers=num_layers, cluster_axis=0, tp_axis=1 if tp_dedup else None)
@@ -1918,7 +1902,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     start_t,
                     valid_global=valid_t if use_valid else None,
                     rope=rope,
-                    scales=scales,
                     **kwargs,
                 )
             else:
@@ -1929,7 +1912,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     kv_actual_global=start,
                     valid_global=valid if use_valid else None,
                     rope=rope,
-                    scales=scales,
                     **kwargs,
                 )
             assert torch.equal(
@@ -1945,7 +1927,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                 start_t,
                 valid_global=valid_t if use_valid else None,
                 rope=rope,
-                scales=scales,
                 **kwargs,
             )
             ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
@@ -1976,12 +1957,12 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 1048576}], indirect=True)
 @pytest.mark.timeout(0)
 def test_update_padded_kv_cache_tiled_fp8_wraparound(mesh_device):
-    """Assign three 32-token blocks per core so both staging and untilize CBs wrap."""
+    """Assign three 32-token tile rows (twelve quantize units) per core so the staging CBs wrap."""
     if not is_blackhole():
         pytest.skip("scaled FP8 cache requires Blackhole")
     grid = mesh_device.compute_with_storage_grid_size()
     chunk_local = 32 * 3 * grid.x * grid.y * mesh_device.shape[1]
-    _check_split_cache_inputs(mesh_device, True, True, "fp8_tile", True, chunk_local)
+    _check_split_cache_inputs(mesh_device, True, True, "scaled_fp8", True, chunk_local)
 
 
 @pytest.mark.parametrize("mesh_device", [pytest.param((2, 2), id="2x2")], indirect=True)
@@ -2005,11 +1986,6 @@ def test_update_padded_kv_cache_split_rejects_transposed_tiles(mesh_device, scal
         return ttnn.to_device(tensor, mesh_device)
 
     latent, rope = upload(512), upload(64)
-    scales = None
-    if scaled_fp8:
-        latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-            latent, round_scale_to_power_of_two=True
-        )
     cache = init_kvpe_cache(
         kvpe_cache_head_dim=656 if scaled_fp8 else 576,
         mesh_device=mesh_device,
@@ -2020,14 +1996,29 @@ def test_update_padded_kv_cache_split_rejects_transposed_tiles(mesh_device, scal
         dtype=ttnn.fp8_e4m3 if scaled_fp8 else ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
-    kwargs = dict(slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=0, scales=scales)
+    kwargs = dict(slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=0)
     # Warm the normal tile program first: a transpose must be rejected on cache hits too.
     ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, latent, rope=rope, **kwargs)
     with expect_error(RuntimeError, "ordinary face order"):
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, latent, rope=upload(64, True), **kwargs)
-    if not scaled_fp8:
-        with expect_error(RuntimeError, "ordinary face order"):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, upload(512, True), rope=rope, **kwargs)
+    with expect_error(RuntimeError, "ordinary face order"):
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, upload(512, True), rope=rope, **kwargs)
+
+
+def _packed_scaled_fp8(latent, rope):
+    """Scaled-FP8 cache rows for TILE BF16 latent and RoPE, the unfused way: per_token_cast_to_fp8 with power-of-two
+    scales, then pack_scaled_fp8_kv_cache (DRAM, ROW_MAJOR), for a plain page copy into the cache."""
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+        ttnn.to_layout(latent, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram),
+        memory_config=dram,
+        round_scale_to_power_of_two=True,
+    )
+    rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent_fp8, scales, rope_rm)
+    for t in (latent_fp8, scales, rope_rm):
+        ttnn.deallocate(t)
+    return packed
 
 
 def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
@@ -2063,14 +2054,22 @@ def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
 @pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
 @pytest.mark.parametrize("path", ["scalar", "metadata"])
 @pytest.mark.parametrize("clamp", [False, True], ids=["full", "clamped"])
+# dispatch: MLA's dispatch sub-device (the top rows), where cores that split a row each write 4-byte fields into its
+# shared scale field.
+@pytest.mark.parametrize("cores", ["all", "dispatch"])
 @pytest.mark.timeout(0)
-def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_axis, tp_axis, chunk_local, path, clamp):
+def test_update_padded_kv_cache_quantizing_write_matches_cast(
+    mesh_device, sp_axis, tp_axis, chunk_local, path, clamp, cores
+):
     """A BF16 latent written into a scaled-FP8 cache is quantized by the op itself. Its cache rows must equal,
-    byte for byte, per_token_cast_to_fp8(round_scale_to_power_of_two=True) followed by the scaled split write,
-    over consecutive chunks at aligned and unaligned starts, on the scalar and metadata paths, with and
-    without a valid_global clamp."""
+    byte for byte, per_token_cast_to_fp8(round_scale_to_power_of_two=True) + pack_scaled_fp8_kv_cache written
+    by a plain page copy, over consecutive chunks at aligned and unaligned starts, on the scalar and metadata
+    paths, with and without a valid_global clamp, on every worker core or on MLA's dispatch cores."""
     if not is_blackhole():
         pytest.skip("FP8_E4M3 is Blackhole-only")
+    sub_core_grids = (
+        dispatch_grids(mesh_device.compute_with_storage_grid_size(), chunk_local)[1] if cores == "dispatch" else None
+    )
     input_memory_config = ttnn.DRAM_MEMORY_CONFIG if chunk_local > 640 else ttnn.L1_MEMORY_CONFIG
     sp = mesh_device.shape[sp_axis]
     tp = 1 if tp_axis is None else mesh_device.shape[tp_axis]
@@ -2135,16 +2134,14 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_ax
                     position = dict(slot_idx=user, kv_actual_global=start, valid_global=valid)
                 common = dict(layer_idx=layer, num_layers=num_layers, cluster_axis=sp_axis, tp_axis=tp_axis)
 
-                latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-                    tt_latent, round_scale_to_power_of_two=True
+                packed = _packed_scaled_fp8(tt_latent, tt_rope)
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    reference_cache, packed, *meta, **position, **common
                 )
                 ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                    reference_cache, latent_fp8, *meta, **position, **common, rope=tt_rope, scales=scales
+                    fused_cache, tt_latent, *meta, **position, **common, rope=tt_rope, sub_core_grids=sub_core_grids
                 )
-                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                    fused_cache, tt_latent, *meta, **position, **common, rope=tt_rope
-                )
-                for t in (latent_fp8, scales, tt_latent, tt_rope):
+                for t in (packed, tt_latent, tt_rope):
                     ttnn.deallocate(t)
     ttnn.synchronize_device(mesh_device)
 
@@ -2153,7 +2150,7 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(mesh_device, sp_ax
     assert torch.count_nonzero(expected) > 0
     mismatched_rows = (got != expected).any(dim=-1).nonzero()
     assert mismatched_rows.numel() == 0, (
-        f"{mismatched_rows.shape[0]} cache rows differ from the cast + scaled write; first at "
+        f"{mismatched_rows.shape[0]} cache rows differ from the cast + pack write; first at "
         f"(slot, row) {mismatched_rows[0].tolist()}, byte columns "
         f"{(got != expected)[tuple(mismatched_rows[0].tolist())].nonzero().flatten()[:16].tolist()}"
     )

@@ -70,8 +70,6 @@ struct UpdatePaddedKvCacheDeviceOperation {
         std::optional<Tensor> valid_global;
         // Optional tiled BF16 RoPE input: fuse packing and untilization into the row-major cache write.
         std::optional<Tensor> rope;
-        // Optional FP32 scales: selects mixed-field ROW_MAJOR FP8 packing.
-        std::optional<Tensor> scales;
     };
 
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -148,7 +146,6 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<ttnn::Tensor>& scales = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
