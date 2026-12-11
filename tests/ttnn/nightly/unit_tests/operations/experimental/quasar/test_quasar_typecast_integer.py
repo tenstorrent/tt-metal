@@ -112,19 +112,7 @@ def test_typecast_uint8(device, src_dtype, dst_dtype):
 
 
 @pytest.mark.parametrize("src_dtype, dst_dtype", [(ttnn.bfloat16, ttnn.int8), (ttnn.int8, ttnn.bfloat16)])
-@pytest.mark.parametrize(
-    "low",
-    [
-        0,
-        pytest.param(
-            -128,
-            marks=pytest.mark.xfail(
-                reason="Quasar typecast reads / writes Int8 as sign-magnitude, ttnn INT8 is two's complement"
-            ),
-        ),
-    ],
-    ids=["non_negative", "negative"],
-)
+@pytest.mark.parametrize("low", [0, -128], ids=["non_negative", "negative"])
 def test_typecast_int8(device, src_dtype, dst_dtype, low):
     torch_dtype = torch.int8 if src_dtype == ttnn.int8 else torch.bfloat16
     _cast_twice(
@@ -134,3 +122,58 @@ def test_typecast_int8(device, src_dtype, dst_dtype, low):
         lambda: torch.randint(low, 128, _shape(device)).to(torch_dtype),
         lambda x: x.to(torch.int64),
     )
+
+
+# ttnn INT8 is two's complement and covers [-128, 127], including -128. The first elements of the input are the
+# edge values of that range, the rest is random over all of it; both directions and the 32-bit endpoints.
+_INT8_EDGES = [-128, -127, -126, -65, -64, -2, -1, 0, 1, 2, 63, 64, 126, 127]
+
+
+def _int8_edge_input(device, torch_dtype):
+    x = torch.randint(-128, 128, _shape(device))
+    x.view(-1)[: len(_INT8_EDGES)] = torch.tensor(_INT8_EDGES)
+    return x.to(torch_dtype)
+
+
+@pytest.mark.parametrize(
+    "other_dtype, torch_other",
+    [(ttnn.bfloat16, torch.bfloat16), (ttnn.float32, torch.float32), (ttnn.int32, torch.int32)],
+    ids=["bfloat16", "float32", "int32"],
+)
+def test_typecast_int8_full_range(device, other_dtype, torch_other):
+    x = _int8_edge_input(device, torch.int8)
+    src = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    widened = ttnn.typecast(src, other_dtype)
+    assert widened.dtype == other_dtype
+    got = ttnn.to_torch(widened).to(torch.int64)
+    assert torch.equal(
+        got, x.to(torch.int64)
+    ), f"int8 -> {other_dtype}: {(got != x.to(torch.int64)).sum().item()} differ"
+
+    # And back: the widened values are exactly the int8 range, so the round trip is the identity.
+    src = ttnn.from_torch(x.to(torch_other), dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    narrowed = ttnn.typecast(src, ttnn.int8)
+    assert narrowed.dtype == ttnn.int8
+    got = ttnn.to_torch(narrowed).to(torch.int64)
+    assert torch.equal(
+        got, x.to(torch.int64)
+    ), f"{other_dtype} -> int8: {(got != x.to(torch.int64)).sum().item()} differ"
+
+
+@pytest.mark.parametrize(
+    "src_dtype, torch_src",
+    [(ttnn.bfloat16, torch.bfloat16), (ttnn.float32, torch.float32), (ttnn.int32, torch.int32)],
+    ids=["bfloat16", "float32", "int32"],
+)
+def test_typecast_to_int8_saturates(device, src_dtype, torch_src):
+    # A value outside [-128, 127] saturates to the nearest end of the range.
+    values = [-300, -200, -129, -128, -127, 127, 128, 129, 200, 300]
+    x = torch.randint(-300, 301, _shape(device))
+    x.view(-1)[: len(values)] = torch.tensor(values)
+    x = x.to(torch_src)
+    src = ttnn.from_torch(x, dtype=src_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.typecast(src, ttnn.int8)
+    assert out.dtype == ttnn.int8
+    got = ttnn.to_torch(out).to(torch.int64)
+    ref = x.to(torch.int64).clamp(-128, 127)
+    assert torch.equal(got, ref), f"{(got != ref).sum().item()}/{ref.numel()} elements differ"
