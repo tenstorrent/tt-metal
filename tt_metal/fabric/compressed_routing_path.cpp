@@ -4,7 +4,7 @@
 
 #include <cstring>
 #include "compressed_routing_path.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 
 namespace tt::tt_fabric {
