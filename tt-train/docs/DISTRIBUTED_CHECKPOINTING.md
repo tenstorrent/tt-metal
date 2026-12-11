@@ -437,7 +437,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | Field | Contents |
 |---|---|
 | `format`, `version` | `ttml-dcp`, 1. Readers refuse a newer version and ignore unknown fields, and refuse an index that lacks a field every save writes. A field readers require, or one that changes how the rest is read, bumps the version. The file is compact JSON. |
-| `world` | The saving group: its size and, per rank in group order, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. A record only; load never requires the loading group to match it. |
+| `world` | The saving group: its size and, per rank in group order, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. Load reads the group size, to warn when the loading group's differs ([rank numbers](#rank-numbers)), and never requires the loading group to match the record. |
 | `files` | Every data file with its byte size and writer (world rank, mesh id, coordinate). Load checks each file's size before placing anything. |
 | `labels` | Every distinct topology label the writer trusted, once each: a model's keys share a handful, and each lists every device's mesh coordinate. |
 | `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, and `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into. |
