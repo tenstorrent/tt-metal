@@ -19,7 +19,8 @@ land closer to that fp32 reference than bfp8 ones; that comparison runs at HiFi3
 the top 7 mantissa bits of the activation operand, which a bfp8 tile already fits and a bf16 one exceeds by a bit.
 Dispatch drops the tokens past its buffer but keeps the routed counts, so one test cuts the buffer two tiles into the
 last expert's region: the rows that fit must match and the tensor allocated right after the op's output must not
-change. A last test checks that the gate list must match the activation.
+change. One test runs every count set with a ROW_MAJOR bf16 output, which the op untilizes itself. A last test
+checks that the gate list must match the activation.
 """
 
 import pytest
@@ -126,7 +127,16 @@ def _ergo_experts(mesh_device, counts, x_layout, x_dtype, rows=None):
 
 
 def _relu_squared_moe(
-    mesh_device, counts, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype
+    mesh_device,
+    counts,
+    dispatched,
+    ups,
+    downs,
+    offsets,
+    max_tokens,
+    math_fidelity,
+    intermediate_dtype,
+    output_row_major=False,
 ):
     """The op's output on host for the given experts, with no gate weights passed."""
     out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
@@ -141,6 +151,7 @@ def _relu_squared_moe(
         compute_kernel_config=_expert_compute(mesh_device, math_fidelity),
         activation=ttnn.RoutedExpertActivation.ReluSquared,
         intermediate_dtype=intermediate_dtype,
+        output_row_major=output_row_major,
     )
     return _to_torch(mesh_device, out)
 
@@ -169,6 +180,39 @@ def test_relu_squared_routed_expert(
         assert torch.isfinite(region).all(), f"expert {e}: non-finite output"
         passing, pcc = comp_pcc(expected[e], region, PCC)
         logger.info(f"relu^2 expert {e} ({count} tokens): PCC {pcc}")
+        assert passing, f"expert {e} ({count} tokens): PCC {pcc} < {PCC}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("counts", COUNT_SETS)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_relu_squared_routed_expert_row_major_output(mesh_device, device_params, counts):
+    """With a ROW_MAJOR bf16 output, every expert's rows match the reference."""
+    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(
+        mesh_device, counts, ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16
+    )
+    out_torch = _relu_squared_moe(
+        mesh_device,
+        counts,
+        dispatched,
+        ups,
+        downs,
+        offsets,
+        max_tokens,
+        ttnn.MathFidelity.LoFi,
+        ttnn.bfloat8_b,
+        output_row_major=True,
+    )
+
+    for e, count in enumerate(counts):
+        if count == 0:
+            continue
+        region = out_torch[offsets[e] : offsets[e] + count]
+        assert torch.isfinite(region).all(), f"expert {e}: non-finite output"
+        passing, pcc = comp_pcc(expected[e], region, PCC)
+        logger.info(f"relu^2 row-major expert {e} ({count} tokens): PCC {pcc}")
         assert passing, f"expert {e} ({count} tokens): PCC {pcc} < {PCC}"
 
 
