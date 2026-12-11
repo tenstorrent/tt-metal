@@ -127,23 +127,25 @@ tt::tt_metal::distributed::MeshShape AutoContext::get_mesh_shape() const {
 }
 
 std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> AutoContext::get_distributed_context() const {
-    if (!m_distributed_context) {
+    // The current world, whether this AutoContext or ttnn.init_distributed_context() initialized it.
+    using tt::tt_metal::distributed::multihost::DistributedContext;
+    if (!DistributedContext::is_initialized()) {
         throw std::runtime_error("DistributedContext is not initialized.");
     }
-    return m_distributed_context;
+    return DistributedContext::get_current_world();
 }
 
 void AutoContext::initialize_distributed_context(int argc, char** argv) {
-    if (m_distributed_context) {
+    if (m_initialized_distributed_context) {
         throw std::runtime_error("MPIContext is already initialized.");
     }
 
     tt::tt_metal::distributed::multihost::DistributedContext::create(argc, argv);
-    m_distributed_context = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
+    m_initialized_distributed_context = true;
 }
 
 bool AutoContext::is_distributed_context_initialized() const {
-    return m_distributed_context != nullptr;
+    return tt::tt_metal::distributed::multihost::DistributedContext::is_initialized();
 }
 
 core::TTProfiler& AutoContext::get_profiler() {

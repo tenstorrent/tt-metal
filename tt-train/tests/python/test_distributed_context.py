@@ -33,6 +33,13 @@ def test_current_world_is_ttnns(world):
     assert world.size() == int(ttnn.distributed_context_get_size())
 
 
+def test_autocontext_returns_the_current_world(world):
+    """AutoContext reaches the world however it was initialized; the fixture initializes it through ttnn."""
+    ctx = ttml.autograd.AutoContext.get_instance().get_distributed_context()
+    assert (ctx.rank(), ctx.size()) == (world.rank(), world.size())
+    assert ctx.all_gather_int(5) == [5] * world.size()
+
+
 def test_all_gather_int_returns_every_ranks_value_in_rank_order(world, expect_error):
     assert world.all_gather_int(world.rank() + 7) == [rank + 7 for rank in range(world.size())]
     for value in (-(2**63), 2**63 - 1):
