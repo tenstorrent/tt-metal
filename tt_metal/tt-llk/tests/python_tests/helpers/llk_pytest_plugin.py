@@ -54,6 +54,8 @@ from ttsim_error import parse_ttsim_error
 # is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
 _SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
+# A --forked child tears the module fixtures down after its one test: name its CSVs apart from its siblings'.
+_WORKER_PID = os.getpid()
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
@@ -1431,6 +1433,10 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     post.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.post.csv")
 
 
+def _report_id(worker_id: str) -> str:
+    return worker_id if os.getpid() == _WORKER_PID else f"{worker_id}-{os.getpid()}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def counter_report(request, worker_id):
     """Separate report for raw hardware counter CSV data (--dump-perf-counters)."""
@@ -1456,6 +1462,7 @@ def counter_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     merged = _module_report(
         f"{test_module}.{worker_id}.counters",
         temp_report,
@@ -1485,6 +1492,7 @@ def perf_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     _dump_perf_report(test_module, worker_id, temp_report)
     for shift, report in PerfConfig.SHIFT_REPORTS.items():
         with _shift_output(shift):
