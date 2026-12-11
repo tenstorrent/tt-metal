@@ -86,7 +86,7 @@ def test_system_turn_boundary():
 
 
 def test_gdn_masks():
-    from models.demos.blackhole.qwen36.tt.runners.runtime import gdn_masks_torch
+    from models.demos.blackhole.qwen36.tt.column_prefill import gdn_masks_torch
 
     bg, sel = gdn_masks_torch(128, 100)
     assert tuple(bg.shape) == (1, 128, 1) and bg.sum() == 100 and bg[0, 99, 0] == 1 and bg[0, 100, 0] == 0

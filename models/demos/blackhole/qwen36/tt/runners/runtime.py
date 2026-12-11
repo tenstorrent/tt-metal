@@ -5,7 +5,7 @@
 
 One (1, 4) column, one rank (first and last), one slot. The model is Qwen3.5-9B with the column prefill profile
 (``Qwen36Model.from_pretrained(prefill_profile="column")``) and the request's tail runs as that profile's resumed bucket
-row (``test_prefill_column.py``'s ``ColumnPrefill``): GDN layers through ``TPGatedDeltaNet.forward_prefill_group`` from
+row (``tt/column_prefill.py``, shared with ``test_prefill_column.py``): GDN layers through ``TPGatedDeltaNet.forward_prefill_group`` from
 a prefix state (``gdn_resume``), full attention as a paged prefill chunk at the tail's start. Around it:
 
 1. **System-turn snapshot.** PUP's system turn is the same for every request of a task (553-640 tokens). The first
@@ -48,12 +48,12 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import column_prefill as cp
+from models.demos.blackhole.qwen36.tt.column_prefill import BucketInputs
 from models.demos.blackhole.qwen36.tt.runners import gdn_state, kv_table
 from models.demos.blackhole.qwen36.tt.runners import media as pup_media
 from models.demos.blackhole.qwen36.tt.runners.config import PupPrefillConfig
 
-#: Conv history rows the resumed row carries (GDN conv kernel 4 - 1).
-_N_HIST = 3
 #: The runner's PAD in the H2D MTP tail (``runner_utils.MTP_PAD_TOKEN_ID``): no lookahead token there.
 MTP_PAD_TOKEN_ID = 0xFFFFFFFF
 #: Ids of the H2D MTP tail (``runner_utils.num_mtp_tokens(1)``).
@@ -85,8 +85,7 @@ class _Prefix:
     """One system-turn snapshot (device buffers preallocated before any capture)."""
 
     index: int
-    rec: list  # per GDN layer [1, Nv, Dk, Dv] fp32
-    hist: list  # per GDN layer [1, K-1, C] bf16 RM
+    gdn: dict  # cp.gdn_zero_state form: per GDN layer {"rec": [1, Nv, Dk, Dv] fp32, "hist": [1, K-1, C] bf16 RM}
     k: list  # per K / V row (attention layers, then the MTP layer) [1, 1, prefix_max, hd] (cache dtype)
     v: list
     tokens: torch.Tensor | None = None  # [P + mtp levels] int32 (the key); None = free
@@ -96,37 +95,13 @@ class _Prefix:
 
 
 @dataclass
-class _Bucket:
-    """Persistent inputs of one traced bucket (``ColumnPrefill.add_bucket``'s, plus the image staging)."""
+class _Bucket(BucketInputs):
+    """A bucket's persistent inputs (``column_prefill.BucketInputs``) + the MTP tokens and its segment traces."""
 
-    Tb: int
-    tok: object  # [1, Tb] uint32 RM
-    csi: object  # [1] int32 RM: the tail's start P
-    full_pt: object  # [1, buf_blocks] int32 RM
-    chunk_pt: object  # [1, Tb / block] int32 RM
-    cos: object  # [1, 1, Tb, rd] bf16
-    sin: object
-    bg: object  # [1, Tb, 1] fp32: 1 for the real rows
-    qkv: object  # the same in bf16
-    conv_sel: object  # [1, K-1, Tb] bf16: one-hot of the last K-1 real rows
-    vis_rm: object  # [1, 1, Tb, dim] bf16 RM, hidden dim sharded over the column
-    vmask: object  # [1, 1, Tb, 1] bf16: 1 at image rows
     mtp_tok: object = None  # [1, Tb] uint32 RM: row i's MTP token, prompt[P + i + 1] (None: no MTP)
     export_rows: int = 0
     traces: list = field(default_factory=list)  # [(trace id, layer start, layer end)]
     outs: list = field(default_factory=list)  # segment outputs kept alive (the next segment's input)
-    host_keys: dict = field(default_factory=dict)  # what each staged buffer holds now
-
-
-def gdn_masks_torch(Tb: int, n: int, n_hist: int = _N_HIST):
-    """(bg [1, Tb, 1] 1 for t < n, conv_sel [1, n_hist, Tb] one-hot of rows n - n_hist .. n - 1)."""
-    assert n_hist <= n <= Tb, (n_hist, n, Tb)
-    bg = torch.zeros(1, Tb, 1)
-    bg[:, :n, :] = 1.0
-    conv_sel = torch.zeros(1, n_hist, Tb)
-    for j in range(n_hist):
-        conv_sel[0, j, n - n_hist + j] = 1.0
-    return bg, conv_sel
 
 
 def mtp_token_row(ids, lookahead, P: int, n: int, Tb: int):
@@ -163,7 +138,7 @@ def prefix_len(ids, *, end_token, align: int, max_len: int, image_token) -> int:
     L = int(ids.shape[1])
     hit = (ids[0] == int(end_token)).nonzero()
     end = int(hit[0, 0]) + 1 if hit.numel() else L
-    P = min(end, L - _N_HIST) // align * align
+    P = min(end, L - cp.N_HIST) // align * align
     if P < align or P > max_len:
         return 0
     if image_token is not None and bool((ids[0, :P] == image_token).any()):
@@ -200,7 +175,9 @@ class TtQwen35PupPrefillRuntime:
         self.seg_bounds = [(s, min(n, s + per)) for s in range(0, n, per)]
         self.mtp_levels = int(pc.mtp_levels)
         self.mtp = getattr(model, "mtp", None) if self.mtp_levels else None
-        assert (self.mtp is not None) == bool(self.mtp_levels), "mtp_levels=1 needs the model's MTP layer (and only then)"
+        assert (self.mtp is not None) == bool(
+            self.mtp_levels
+        ), "mtp_levels=1 needs the model's MTP layer (and only then)"
         #: Layers on the table's layer axis and the acks: the trunk's, then the MTP row (id n)
         self.num_model_layers = n + self.mtp_levels
         #: The K / V rows the publish / snapshot / restore copy: (row id, attention module), the MTP layer's last
@@ -273,23 +250,9 @@ class TtQwen35PupPrefillRuntime:
         self._kv = kv_caches
         t0 = time.perf_counter()
         self._slot_scalar = self._up(torch.tensor([0], dtype=torch.int64), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        dn0 = self.dn_list[0]
-        C, K = dn0.qkv_dim_tp, dn0.K
-        assert K - 1 == _N_HIST, K
-
-        def gdn_state():
-            return {
-                id(dn): {
-                    "rec": self._up(torch.zeros(1, dn.Nv, dn.Dk, dn.Dv), ttnn.float32, ttnn.TILE_LAYOUT),
-                    "hist": self._up(
-                        torch.zeros(1, K - 1, C, dtype=torch.bfloat16), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT
-                    ),
-                }
-                for dn in self.dn_list
-            }
-
-        self.init = gdn_state()  # the bound GDN init the traces read
-        self.zero_init = gdn_state()
+        assert self.dn_list[0].K - 1 == cp.N_HIST, self.dn_list[0].K
+        self.init = cp.gdn_zero_state(dev, self.dn_list)  # the bound GDN init the traces read
+        self.zero_init = cp.gdn_zero_state(dev, self.dn_list)
         # the row's final GDN state (forward_prefill_group writes it in place): what the publish and snapshot read
         self.scratch = {id(dn): dn.alloc_group_scratch(1) for dn in self.dn_list}
         att0 = m.layers[self.attn_layer_ids[0]].attention
@@ -308,8 +271,7 @@ class TtQwen35PupPrefillRuntime:
             self._prefixes.append(
                 _Prefix(
                     index=i,
-                    rec=[ttnn.clone(self.zero_init[id(dn)]["rec"]) for dn in self.dn_list],
-                    hist=[ttnn.clone(self.zero_init[id(dn)]["hist"]) for dn in self.dn_list],
+                    gdn=cp.gdn_zero_state(dev, self.dn_list),
                     k=[kv_rows() for _ in self.kv_rows],
                     v=[kv_rows() for _ in self.kv_rows],
                 )
@@ -351,30 +313,18 @@ class TtQwen35PupPrefillRuntime:
         return ttnn.from_torch(t, dtype=dtype, layout=layout, device=self.mesh_device, mesh_mapper=mapper, **kw)
 
     def _alloc_bucket(self, Tb) -> _Bucket:
-        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
-        cos, sin = self.model._rope_tp_cos_sin_torch(0, Tb)
-        bg, conv_sel = gdn_masks_torch(Tb, Tb)
-        shard = ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -1), mesh_shape=self.args.cluster_shape)
-        return _Bucket(
-            Tb=Tb,
-            tok=self._up(torch.zeros(1, Tb, dtype=torch.int32), ttnn.uint32, rm),
-            csi=self._up(torch.zeros(1, dtype=torch.int32), ttnn.int32, rm),
-            full_pt=self._up(torch.zeros(1, self.buf_blocks, dtype=torch.int32), ttnn.int32, rm),
-            chunk_pt=self._up(torch.zeros(1, Tb // self.block, dtype=torch.int32), ttnn.int32, rm),
-            cos=self._up(cos, ttnn.bfloat16, tile),
-            sin=self._up(sin, ttnn.bfloat16, tile),
-            bg=self._up(bg, ttnn.float32, tile),
-            qkv=self._up(bg, ttnn.bfloat16, tile),
-            conv_sel=self._up(conv_sel, ttnn.bfloat16, tile),
-            vis_rm=self._up(
-                torch.zeros(1, 1, Tb, self.args.dim, dtype=torch.bfloat16),
-                ttnn.bfloat16,
-                rm,
-                mapper=shard,
-                mc=ttnn.DRAM_MEMORY_CONFIG,
+        return cp.alloc_bucket(
+            self.model,
+            self.mesh_device,
+            Tb,
+            pt_blocks=self.buf_blocks,
+            block=self.block,
+            cls=_Bucket,
+            mtp_tok=(
+                self._up(torch.zeros(1, Tb, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                if self.mtp is not None
+                else None
             ),
-            vmask=self._up(torch.zeros(1, 1, Tb, 1, dtype=torch.bfloat16), ttnn.bfloat16, tile),
-            mtp_tok=self._up(torch.zeros(1, Tb, dtype=torch.int32), ttnn.uint32, rm) if self.mtp is not None else None,
             export_rows=min(self.config.max_seq_len, _next_pow2(self.prefix_max + Tb)),
         )
 
@@ -409,36 +359,12 @@ class TtQwen35PupPrefillRuntime:
     def _segment(self, b, x, s, l0, l1):
         """Layers [l0, l1) of the resumed bucket row + the publish of those layers. Segment 0 embeds the tokens and
         splices the image rows."""
-        m, Tb = self.model, b.Tb
+        m = self.model
         if s == 0:
-            x = m.embd(b.tok)
-            x = ttnn.to_memory_config(ttnn.reshape(x, (1, 1, Tb, x.shape[-1])), ttnn.DRAM_MEMORY_CONFIG)
-            vis = ttnn.to_layout(b.vis_rm, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            x2 = ttnn.where(b.vmask, vis, x)
-            ttnn.deallocate(vis)
-            ttnn.deallocate(x)
-            x = x2
-        resume = dict(
-            Tb=Tb,
-            gdn_masks={"bg": b.bg, "qkv": b.qkv, "conv_sel": b.conv_sel},
-            gdn_scratch=self.scratch,
-            gdn_init=self.init,
-        )
-        for li in range(l0, l1):
-            xn = m.layers[li].forward(
-                x,
-                cos=b.cos,
-                sin=b.sin,
-                mode="prefill",
-                page_table=b.full_pt,
-                chunk_page_table=b.chunk_pt,
-                chunk_start_idx=0,
-                chunk_start_idx_tensor=b.csi,
-                gdn_resume=resume,
-            )
-            if not (s > 0 and li == l0):  # the previous segment's output is a kept trace output: never freed
-                ttnn.deallocate(x)
-            x = xn
+            x = cp.embed(m, b)
+        x = cp.resumed_layers(
+            m, x, b, range(l0, l1), gdn_scratch=self.scratch, gdn_init=self.init, free_input=s == 0
+        )  # a later segment's input is the previous segment's kept trace output: never freed
         self._publish_layers(b, l0, l1)
         if l1 == len(m.layers):
             if self.mtp is not None:
@@ -517,15 +443,15 @@ class TtQwen35PupPrefillRuntime:
         """The row's GDN state (group scratch: after its last real row) + K / V rows [0, prefix_max) of the slot's
         blocks -> snap's buffers."""
         m = self.model
-        for i, dn in enumerate(self.dn_list):
-            gs = self.scratch[id(dn)]
+        for dn in self.dn_list:
+            gs, dst = self.scratch[id(dn)], snap.gdn[id(dn)]
             rec = gs.rec if gs.rec.dtype == ttnn.float32 else ttnn.typecast(gs.rec, ttnn.float32)
-            ttnn.copy(rec, snap.rec[i])
+            ttnn.copy(rec, dst["rec"])
             if rec is not gs.rec:
                 ttnn.deallocate(rec)
             h = ttnn.concat([gs.conv[k] for k in range(1, dn.K)], dim=1)
             hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.copy(hr, snap.hist[i])
+            ttnn.copy(hr, dst["hist"])
             ttnn.deallocate(h)
             ttnn.deallocate(hr)
         pb = self.prefix_max // self.block
@@ -547,14 +473,7 @@ class TtQwen35PupPrefillRuntime:
 
     def _load_init(self, snap):
         """The traces' bound GDN init <- the snapshot's state (or zeros for a request prefilled from 0)."""
-        for i, dn in enumerate(self.dn_list):
-            dst = self.init[id(dn)]
-            if snap is None:
-                src_r, src_h = self.zero_init[id(dn)]["rec"], self.zero_init[id(dn)]["hist"]
-            else:
-                src_r, src_h = snap.rec[i], snap.hist[i]
-            ttnn.copy(src_r, dst["rec"])
-            ttnn.copy(src_h, dst["hist"])
+        cp.copy_gdn_state(self.zero_init if snap is None else snap.gdn, self.init)
         self._init_prefix = snap if snap is not None else 0
 
     # ------------------------------------------------------------------------------------------------- staging --
@@ -582,34 +501,8 @@ class TtQwen35PupPrefillRuntime:
         """Host -> device copies of one request's tail [P, P + n) on bucket b. vis: None or [(position in the tail,
         rows [k, dim] bf16 as uint16)]. mtp_row: the MTP tokens (``mtp_token_row``; with MTP only). Returns the host
         tensors the copies read (kept until the replay is enqueued)."""
-        Tb, rep = b.Tb, ttnn.ReplicateTensorToMesh(self.mesh_device)
-        keep = []
-
-        def put(t, dtype, layout, dst, mapper=rep):
-            h = ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=mapper)
-            keep.append(h)
-            ttnn.copy_host_to_device_tensor(h, dst)
-
-        tok = torch.zeros(1, Tb, dtype=torch.int32)
-        tok[0, :n] = tail_ids[0, :n].to(torch.int32)
-        put(tok, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, b.tok)
-        if b.mtp_tok is not None:
-            put(mtp_row.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, b.mtp_tok)
-        if b.host_keys.get("pt") != (P, n):
-            full, chunk = self._row_table(P, n, Tb)
-            put(full, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, b.full_pt)
-            put(chunk, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, b.chunk_pt)
-            put(torch.tensor([P], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, b.csi)
-            b.host_keys["pt"] = (P, n)
-        cos, sin = self.model._rope_tp_cos_sin_torch(P, Tb)
-        put(cos, ttnn.bfloat16, ttnn.TILE_LAYOUT, b.cos)
-        put(sin, ttnn.bfloat16, ttnn.TILE_LAYOUT, b.sin)
-        if b.host_keys.get("n") != n:
-            bg, conv_sel = gdn_masks_torch(Tb, n)
-            put(bg, ttnn.float32, ttnn.TILE_LAYOUT, b.bg)
-            put(bg, ttnn.bfloat16, ttnn.TILE_LAYOUT, b.qkv)
-            put(conv_sel, ttnn.bfloat16, ttnn.TILE_LAYOUT, b.conv_sel)
-            b.host_keys["n"] = n
+        Tb = b.Tb
+        rows = None
         if vis is not None:
             rows = torch.zeros(1, 1, Tb, self.args.dim, dtype=torch.bfloat16)
             mask = torch.zeros(1, 1, Tb, 1, dtype=torch.bfloat16)
@@ -617,13 +510,21 @@ class TtQwen35PupPrefillRuntime:
                 k = int(r.shape[0])
                 rows[0, 0, s0 : s0 + k] = torch.from_numpy(np.ascontiguousarray(r).view(np.int16)).view(torch.bfloat16)
                 mask[0, 0, s0 : s0 + k, 0] = 1.0
-            shard = ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -1), mesh_shape=self.args.cluster_shape)
-            put(rows, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, b.vis_rm, mapper=shard)
-            put(mask, ttnn.bfloat16, ttnn.TILE_LAYOUT, b.vmask)
-            b.host_keys["vis"] = True
-        elif b.host_keys.get("vis", True):
-            put(torch.zeros(1, 1, Tb, 1, dtype=torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, b.vmask)
-            b.host_keys["vis"] = False
+            rows = (rows, mask)
+        keep = cp.stage(
+            self.model,
+            self.mesh_device,
+            b,
+            tail_ids,
+            P=P,
+            n=n,
+            page_tables=lambda: self._row_table(P, n, Tb),
+            vis=rows,
+        )
+        if b.mtp_tok is not None:
+            h = ttnn.from_torch(mtp_row.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            keep.append(h)
+            ttnn.copy_host_to_device_tensor(h, b.mtp_tok)
         return keep
 
     def _run(self, b, slot_id, actual_start, actual_end, report):
@@ -637,7 +538,9 @@ class TtQwen35PupPrefillRuntime:
             ttnn.event_synchronize(ev)
             if report and self._sink is not None:
                 # the last group carries the MTP row (layer n), published inside it
-                self._sink.layers_completed(l0, self.num_model_layers if l1 == n else l1, slot_id, actual_start, actual_end)
+                self._sink.layers_completed(
+                    l0, self.num_model_layers if l1 == n else l1, slot_id, actual_start, actual_end
+                )
 
     # ------------------------------------------------------------------------------------------------ the request --
     def _ids_for(self, input_tensor, n):
@@ -754,7 +657,7 @@ class TtQwen35PupPrefillRuntime:
             self.stats["hits"] += 1
         n = L - P
         b = self._bucket_for(n)
-        if b is None or n < _N_HIST:
+        if b is None or n < cp.N_HIST:
             raise NotImplementedError(f"qwen35_9b_pup: tail of {n} tokens (P={P}) has no bucket {self.buckets_rows}")
         # restore: the slot's K / V prefix rows and the traces' GDN init
         tr = time.perf_counter()

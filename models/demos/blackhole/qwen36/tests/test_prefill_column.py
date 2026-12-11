@@ -23,13 +23,13 @@ import json
 import statistics
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.blackhole.qwen36.tt import column_prefill as cp
 from models.demos.blackhole.qwen36.tests.test_factory import parametrize_mesh_tp
 
 BLOCK = 64
@@ -111,8 +111,7 @@ def hf_reference(ckpt_dir, cache_dir, name):
 
 class ColumnPrefill:
     """One request at a time: prefix (system turn) prefilled once, the tail as one traced bucket row resumed from the
-    prefix state (GDN: TPGatedDeltaNet.forward_prefill_group, full attention: a paged prefill chunk at the tail's
-    start)."""
+    prefix state (``tt/column_prefill.py``, the PUP prefill runtime's core)."""
 
     def __init__(self, model, mesh):
         self.model, self.mesh, self.a = model, mesh, model.args
@@ -123,21 +122,11 @@ class ColumnPrefill:
         model.allocate_kv_caches(
             [self.nb, self.a.n_local_kv_heads, BLOCK, self.a.head_dim], ttnn.bfloat8_b, batch_size=1
         )
-        self.pt = torch.arange(self.nb, dtype=torch.int32).reshape(1, -1)
         self.gdn = [l.attention for l in model.layers if not l.is_full_attention]
-        self.cfgs, self.traces = {}, {}
-        self.init = {
-            id(dn): {
-                "rec": self._dev(torch.zeros(1, dn.Nv, dn.Dk, dn.Dv), ttnn.float32),
-                "hist": self._dev(torch.zeros(1, 3, dn.qkv_dim_tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
-            }
-            for dn in self.gdn
-        }
+        self.cfgs, self.sel, self.traces, self._keep = {}, {}, {}, []
+        self.init = cp.gdn_zero_state(mesh, self.gdn)
         # the prefix state of each task (system turn), copied into self.init before a request of that task
-        self.snap = {
-            task: {id(dn): {k: ttnn.clone(v) for k, v in self.init[id(dn)].items()} for dn in self.gdn}
-            for task in ("t2i", "i2i")
-        }
+        self.snap = {task: cp.gdn_zero_state(mesh, self.gdn) for task in ("t2i", "i2i")}
         # the row's final GDN state (forward_prefill_group writes it in place)
         self.scratch = {id(dn): dn.alloc_group_scratch(1) for dn in self.gdn}
 
@@ -154,75 +143,23 @@ class ColumnPrefill:
         return t
 
     @staticmethod
-    def _masks_torch(Tb, n, n_hist=3):
-        """(bg [1,Tb,1] 1 for t < n, conv_sel [1,n_hist,Tb] one-hot of rows n-n_hist..n-1, sel [1,1,1,Tb] one-hot of
-        row n-1)."""
-        bg = torch.zeros(1, Tb, 1)
-        bg[:, :n, :] = 1.0
-        conv_sel = torch.zeros(1, n_hist, Tb)
-        for j in range(n_hist):
-            conv_sel[0, j, n - n_hist + j] = 1.0
+    def _last_row_sel(Tb, n):
+        """[1, 1, 1, Tb]: one-hot of row n - 1, the row whose logits are compared."""
         sel = torch.zeros(1, 1, 1, Tb)
         sel[0, 0, 0, n - 1] = 1.0
-        return bg, conv_sel, sel
+        return sel
 
     def add_bucket(self, Tb):
         """Persistent inputs of one bucket (all allocated before any trace is captured)."""
-        a, rep_rm = self.a, ttnn.ROW_MAJOR_LAYOUT
-        cfg = SimpleNamespace(Tb=Tb)
-        cfg.tok = self._dev(torch.zeros(1, Tb, dtype=torch.int32), ttnn.uint32, rep_rm)
-        cfg.csi = self._dev(torch.zeros(1, dtype=torch.int32), ttnn.int32, rep_rm)
-        cfg.full_pt = self._dev(torch.zeros(1, 64, dtype=torch.int32), ttnn.int32, rep_rm)
-        cfg.chunk_pt = self._dev(torch.zeros(1, Tb // BLOCK, dtype=torch.int32), ttnn.int32, rep_rm)
-        cos, sin = self.model._rope_tp_cos_sin_torch(0, Tb)
-        cfg.cos, cfg.sin = self._dev(cos, ttnn.bfloat16), self._dev(sin, ttnn.bfloat16)
-        bg, conv_sel, sel = self._masks_torch(Tb, Tb)
-        cfg.bg, cfg.qkv, cfg.conv_sel, cfg.sel = (
-            self._dev(bg, ttnn.float32),
-            self._dev(bg, ttnn.bfloat16),
-            self._dev(conv_sel, ttnn.bfloat16),
-            self._dev(sel, ttnn.bfloat16),
-        )
-        shard = ttnn.ShardTensor2dMesh(self.mesh, dims=(None, -1), mesh_shape=a.cluster_shape)
-        cfg.vis = ttnn.from_torch(
-            torch.zeros(1, 1, Tb, a.dim),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=shard,
-        )
-        cfg.vmask = self._dev(torch.zeros(1, 1, Tb, 1), ttnn.bfloat16)
-        self.cfgs[Tb] = cfg
+        self.cfgs[Tb] = cp.alloc_bucket(self.model, self.mesh, Tb, pt_blocks=64, block=BLOCK)
+        self.sel[Tb] = self._dev(self._last_row_sel(Tb, Tb), ttnn.bfloat16)
 
     def body(self, Tb):
-        m, cfg = self.model, self.cfgs[Tb]
-        x = m.embd(cfg.tok)
-        x = ttnn.to_memory_config(ttnn.reshape(x, (1, 1, Tb, x.shape[-1])), ttnn.DRAM_MEMORY_CONFIG)
-        x2 = ttnn.where(cfg.vmask, cfg.vis, x)
-        ttnn.deallocate(x)
-        x = x2
-        resume = dict(
-            Tb=Tb,
-            gdn_masks={"bg": cfg.bg, "qkv": cfg.qkv, "conv_sel": cfg.conv_sel},
-            gdn_scratch=self.scratch,
-            gdn_init=self.init,
-        )
-        for layer in m.layers:
-            xn = layer.forward(
-                x,
-                cos=cfg.cos,
-                sin=cfg.sin,
-                mode="prefill",
-                page_table=cfg.full_pt,
-                chunk_page_table=cfg.chunk_pt,
-                chunk_start_idx=0,
-                chunk_start_idx_tensor=cfg.csi,
-                gdn_resume=resume,
-            )
-            ttnn.deallocate(x)
-            x = xn
+        m = self.model
+        x = cp.embed(m, self.cfgs[Tb])
+        x = cp.resumed_layers(m, x, self.cfgs[Tb], range(len(m.layers)), gdn_scratch=self.scratch, gdn_init=self.init)
         hidden = ttnn.reshape(x, (1, 1, Tb, x.shape[-1]))
-        sel = cfg.sel if cfg.sel.dtype == hidden.dtype else ttnn.typecast(cfg.sel, hidden.dtype)
+        sel = self.sel[Tb] if self.sel[Tb].dtype == hidden.dtype else ttnn.typecast(self.sel[Tb], hidden.dtype)
         x_last = ttnn.to_memory_config(ttnn.matmul(sel, hidden), ttnn.DRAM_MEMORY_CONFIG)
         from models.tt_transformers.tt.common import Mode
 
@@ -254,47 +191,37 @@ class ColumnPrefill:
         ttnn.synchronize_device(self.mesh)
 
     def load_prefix(self, task):
-        for dn in self.gdn:
-            for k, v in self.snap[task][id(dn)].items():
-                ttnn.copy(v, self.init[id(dn)][k])
+        cp.copy_gdn_state(self.snap[task], self.init)
 
     def stage(self, Tb, task, ref, P):
         """Host staging of one request's tail [P, L): tokens, page tables, rope rows, image rows, masks."""
-        m, a, cfg = self.model, self.a, self.cfgs[Tb]
+        m, a = self.model, self.a
         ids = ref["enc"]["input_ids"]
         n = ids.shape[1] - P
         assert 3 <= n <= Tb, (n, Tb)
-        tok = torch.zeros(1, Tb, dtype=torch.int32)
-        tok[0, :n] = ids[0, P:].to(torch.int32)
-        row = self._row_table(task, P)
         nreal, cb0 = -(-ids.shape[1] // BLOCK), P // BLOCK
-        row[0, nreal : cb0 + Tb // BLOCK] = self.trash
-        grid = ref["enc"].get("image_grid_thw")
-        m.rope.build_request_rope(ids, image_grid_thw=grid, video_grid_thw=None)
-        cos, sin = m._rope_tp_cos_sin_torch(P, Tb)
-        vis = torch.zeros(1, 1, Tb, a.dim)
-        vmask = torch.zeros(1, 1, Tb, 1)
+
+        def page_tables():
+            row = self._row_table(task, P)
+            row[0, nreal : cb0 + Tb // BLOCK] = self.trash
+            return row[:, :64].contiguous(), row[:, cb0 : cb0 + Tb // BLOCK].contiguous()
+
+        m.rope.build_request_rope(ids, image_grid_thw=ref["enc"].get("image_grid_thw"), video_grid_thw=None)
+        vis = None
         if ref["vision"] is not None:
+            rows, mask = torch.zeros(1, 1, Tb, a.dim), torch.zeros(1, 1, Tb, 1)
             pos = torch.nonzero(m._vision_placeholder_mask(ids[0, P:])).reshape(-1)
-            vis[0, 0, pos] = ref["vision"].reshape(-1, a.dim)[: pos.numel()]
-            vmask[0, 0, pos, 0] = 1.0
-        bg, conv_sel, sel = self._masks_torch(Tb, n)
-        shard = ttnn.ShardTensor2dMesh(self.mesh, dims=(None, -1), mesh_shape=a.cluster_shape)
-        for t, dt, lay, dst, mapper in (
-            (tok, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, cfg.tok, self.rep),
-            (row[:, :64].contiguous(), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, cfg.full_pt, self.rep),
-            (row[:, cb0 : cb0 + Tb // BLOCK].contiguous(), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, cfg.chunk_pt, self.rep),
-            (cos, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.cos, self.rep),
-            (sin, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.sin, self.rep),
-            (bg, ttnn.float32, ttnn.TILE_LAYOUT, cfg.bg, self.rep),
-            (bg, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.qkv, self.rep),
-            (conv_sel, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.conv_sel, self.rep),
-            (sel, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.sel, self.rep),
-            (torch.tensor([P], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, cfg.csi, self.rep),
-            (vmask, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.vmask, self.rep),
-            (vis, ttnn.bfloat16, ttnn.TILE_LAYOUT, cfg.vis, shard),
-        ):
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=dt, layout=lay, mesh_mapper=mapper), dst)
+            rows[0, 0, pos] = ref["vision"].reshape(-1, a.dim)[: pos.numel()]
+            mask[0, 0, pos, 0] = 1.0
+            vis = (rows, mask)
+        self._keep = cp.stage(
+            m, self.mesh, self.cfgs[Tb], ids[:, P:], P=P, n=n, page_tables=page_tables, pt_key=(task, P, n), vis=vis
+        )
+        sel = ttnn.from_torch(
+            self._last_row_sel(Tb, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep
+        )
+        ttnn.copy_host_to_device_tensor(sel, self.sel[Tb])
+        self._keep.append(sel)
 
     def warm(self, Tb):
         for _ in range(2):  # compile; every allocation of the body happens here, before any trace exists
