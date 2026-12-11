@@ -497,11 +497,25 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         self._steps["verify" if spec_mode is not None else "ordinary"] += 1
         if spec_mode is None:
             return self._ordinary_step(args, kwargs, page_tables_per_layer, tokens, start_pos, rows, live)
-        return self._verify_step(kwargs, tokens, start_pos, rows, live, num_valid)
+        return self._verify_step(args, kwargs, page_tables_per_layer, tokens, start_pos, rows, live, num_valid)
 
     def _plain(self, args, kwargs, page_tables_per_layer):
         self._steps["plain"] += 1
         return super().decode_forward(*args, page_tables_per_layer=page_tables_per_layer, **kwargs)
+
+    def _plain_first_column(self, args, kwargs, page_tables_per_layer, tokens, start_pos, rows):
+        """The plain decode of a verify step's first column (each row's committed token at its position), as an ordinary
+        step's inputs: tokens [rows, 1], start_pos [rows]. Returns its [rows] token ids."""
+        first_tokens = torch.as_tensor(tokens).reshape(rows, -1)[:, :1].contiguous()
+        first_pos = torch.as_tensor(start_pos).reshape(rows, -1)[:, 0].contiguous()
+        args = list(args)
+        kwargs = dict(kwargs)
+        for i, (name, value) in enumerate((("tokens", first_tokens), ("start_pos", first_pos))):
+            if name in kwargs or len(args) <= i:
+                kwargs[name] = value
+            else:
+                args[i] = value
+        return self._plain(tuple(args), kwargs, page_tables_per_layer).reshape(-1)
 
     def _ordinary_step(self, args, kwargs, page_tables_per_layer, tokens, start_pos, rows, live):
         if len(live) != 1:
@@ -548,7 +562,7 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         self._retained.consumed = True
         return self._retained.posterior[0]
 
-    def _verify_step(self, kwargs, tokens, start_pos, rows, live, num_valid):
+    def _verify_step(self, args, kwargs, page_tables_per_layer, tokens, start_pos, rows, live, num_valid):
         from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, VerifyOutput
 
         width = K + 1
@@ -563,9 +577,14 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         if n == 0:
             # a verify without drafts (it resolves the previous step's multi-token commit): one token, column 0
             token = self._step_token(block[0], pos, row)
-            if token is None:
-                raise RuntimeError(f"gpt-oss DFlash: no round can answer the undrafted verify at {pos}")
             ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            if token is None:
+                # no round answers it (e.g. the session ended because a round would pass max_seq_len): the plain decode
+                # of column 0 (it also runs the device sampler, so the sampling state is current)
+                ids[row, 0] = int(
+                    self._plain_first_column(args, kwargs, page_tables_per_layer, tokens, start_pos, rows)[row]
+                )
+                return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
             ids[row, 0] = int(token)
             self._prepare_sampling_state(kwargs, start_pos, rows)
             return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
@@ -646,3 +665,4 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
             self._stats = [0, 0]
             self._steps = dict.fromkeys(self._steps, 0)
             self._end_session("request released")
+        super().release_request(slot)  # the generator's per-slot state (the request's sampling seed)
