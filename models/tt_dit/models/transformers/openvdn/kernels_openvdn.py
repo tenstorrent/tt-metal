@@ -30,7 +30,7 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 8
+VDN_SFPU_TAG = 9
 
 
 def enabled(name: str) -> bool:
@@ -1454,6 +1454,8 @@ def readout_fused(
         writer_config = ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
         )
+    # Profiler zones only for OPENVDN_READOUT_PROFILE=1 (in-loop zones slow the kernel in the block).
+    zone_defines = [("VDN_ZONES", "1")] if os.environ.get("OPENVDN_READOUT_PROFILE") == "1" else []
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
@@ -1464,6 +1466,7 @@ def readout_fused(
             + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:]))
             + _accessor_args(state_lo),
             runtime_args=reader_rt,
+            defines=zone_defines,
             config=reader_config,
         ),
         ttnn.KernelDescriptor(
@@ -1472,6 +1475,7 @@ def readout_fused(
             core_ranges=core_set,
             compile_time_args=[w_batch, int(head_major != 0)] + _accessor_args(out),
             runtime_args=writer_rt,
+            defines=zone_defines,
             config=writer_config,
         ),
         ttnn.KernelDescriptor(
@@ -1487,6 +1491,7 @@ def readout_fused(
                 VDN_SFPU_TAG,
             ],
             runtime_args=compute_rt,
+            defines=zone_defines,
             config=config,
         ),
     ]

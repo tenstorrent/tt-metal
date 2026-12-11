@@ -27,6 +27,13 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/kernel_profiler.hpp"
 
+// Profiler zones only when built with VDN_ZONES (OPENVDN_READOUT_PROFILE=1): in-loop zones slow the kernel in the block.
+#ifdef VDN_ZONES
+#define VDN_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define VDN_ZONE(name)
+#endif
+
 namespace {
 constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_s = 1;
@@ -101,20 +108,6 @@ void kernel_main() {
             noc.async_read(bg, bg_buf, q_buf.get_entry_size(), {.page_id = t}, {.offset_bytes = t * q_buf.get_entry_size()});
         }
         noc.async_read_barrier();
-        // The bias tiles hold the bias in row 0: copy it to every row (the row-broadcast add reads row 0 only; the
-        // fast gate adds the tiles as they are). Faces 0, 1 hold rows 0-15, faces 2, 3 rows 16-31, 16 x 16 bf16 each.
-        for (uint32_t t = 0; t < 2 * HEAD_TILES; ++t) {
-            auto* tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bg_buf.get_write_ptr() + t * q_buf.get_entry_size());
-            for (uint32_t fc = 0; fc < 2; ++fc) {
-                for (uint32_t f = fc; f < 4; f += 2) {
-                    for (uint32_t r = (f == fc ? 1 : 0); r < 16; ++r) {
-                        for (uint32_t j = 0; j < 16; ++j) {
-                            tile[f * 256 + r * 16 + j] = tile[fc * 256 + j];
-                        }
-                    }
-                }
-            }
-        }
         wg_buf.push_back(n_w);
         bg_buf.push_back(2 * HEAD_TILES);
     }
@@ -126,7 +119,7 @@ void kernel_main() {
     // The w face, first: the compute needs it only after its first split and q features. cb_wrows is scratch
     // (reserved, never pushed).
     {
-    DeviceZoneScopedN("RD-W");
+    VDN_ZONE("RD-W");
     wrows_buf.reserve_back(HEAD_TILES);
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
         noc.async_read(w, wrows_buf, w_buf.get_entry_size(), {.page_id = c}, {.offset_bytes = c * w_buf.get_entry_size()});
@@ -164,7 +157,7 @@ void kernel_main() {
         const uint32_t n = (first + count - u0) < Q_BATCH ? (first + count - u0) : Q_BATCH;
         for (uint32_t u = u0; u < u0 + n; ++u) {
             if (u == first || u % rt_count == 0) {
-                DeviceZoneScopedN("RD-S");
+                VDN_ZONE("RD-S");
                 const uint32_t g = u / rt_count;
                 const uint32_t group = HEAD_MAJOR ? (g % frames) * heads + g / frames : g;
                 if constexpr (PRE_SPLIT) {
@@ -193,13 +186,13 @@ void kernel_main() {
             }
         }
         {
-            DeviceZoneScopedN("RD-QWAIT");
+            VDN_ZONE("RD-QWAIT");
             q_buf.reserve_back(n * HEAD_TILES);
             if constexpr (GATE) {
                 g_buf.reserve_back(n * HEAD_TILES);
             }
         }
-        DeviceZoneScopedN("RD-Q");
+        VDN_ZONE("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
             const uint32_t g = u / rt_count;
