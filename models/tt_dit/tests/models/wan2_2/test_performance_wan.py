@@ -191,7 +191,8 @@ def test_pipeline_performance(
     ]
 
     num_frames = 81
-    num_inference_steps = 40
+    # CI-ONLY (LLK 2.0 regen trace branch): WAN_PERF_STEPS lets the device-perf job profile fewer steps; default 40.
+    num_inference_steps = int(os.environ.get("WAN_PERF_STEPS", "40"))
 
     print(f"Parameters: {height}x{width}, {num_frames} frames, {num_inference_steps} steps")
 

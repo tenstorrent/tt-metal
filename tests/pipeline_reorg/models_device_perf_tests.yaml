@@ -13,6 +13,46 @@
 
 # For max allowed timeout refer to .github/time_budget.yaml
 
+- name: CI-ONLY Wan2.2-T2V-A14B 480p op profile with LLK 2.0 trace (1.0, stock compiler)
+  # CI EXPERIMENT BRANCH ONLY (LLK 2.0 regen trace branch, not for merge): device time per op of the 480p T2V perf
+  # test on the 2x2 mesh, 1.0 kernels, LLK 2.0 switch off, trace hook on so trace_to_kernels.py can join this run's ops
+  # report with its own trace (--ops-report CSV --report-trace DIR). WAN_PERF_STEPS=3 instead of 40: the device
+  # profiler keeps every program's markers in DRAM until the mesh closes (Wan never reads it mid-run), so 40 steps
+  # (an estimated 170k programs per chip) would overflow it and swamp tracy's post-processing. 3 steps (an estimated
+  # 20k programs; --op-support-count 40000, about 1.5 GB of DRAM per chip) still run both experts (timesteps 999 and
+  # 909 on the high-noise expert, 714 on the low-noise one) and every UniPC order (predictor and corrector at orders
+  # 1 and 2, the last-step taper); each step launches the same kernels, so per-launch device time times the 40-step
+  # launch counts from the e2e trace job gives the 40-step share. The perf test's timing band fails at 3 steps by
+  # design: tracy runs without --check-exit-code, so the report is still written.
+  cmd: |
+    unset HF_HUB_OFFLINE
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3
+    export TT_LLK2_TRACE_DIR=$PWD/generated/llk2_trace_devperf
+    export TT_LLK2_TRACE_PARTS='text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**'
+    export PYTHONPATH=$PWD/tools/llk2_regen:$PYTHONPATH
+    P=generated/profiler/wan-llk1-stock
+    OUT=generated/test_reports/llk2_devperf
+    T=models/tt_dit/tests/models/wan2_2/test_performance_wan.py
+    K="resolution_480p and t2v"
+    mkdir -p "$TT_LLK2_TRACE_DIR" "$OUT"
+    # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+    echo "REGEN_LEG" "llk1-stock"
+    # tracy joins its arguments and runs them through a shell: pytest goes in one -m string with -k quoted inside.
+    python -m tracy -r -v --no-op-info-cache --no-web-server --op-support-count 40000 -o "$P" \
+      -m "pytest -p llk2_trace_parts --timeout 5400 $T -k \"$K\"" || exit $?
+    # The profiled 3-step timings are not model numbers: keep them out of the benchmark upload.
+    rm -rf generated/benchmark_data
+    tar -czf "$OUT/llk2_trace_devperf.tar.gz" -C "$TT_LLK2_TRACE_DIR" . || exit $?
+    python3 tools/llk2_regen/trace_pack.py pack "$TT_LLK2_TRACE_DIR" || exit $?
+    python3 models/tt_dit/tests/models/wan2_2/ci_op_profile_summary.py "$P" llk1-stock --copy-to "$OUT" || exit $?
+  model: wan-2.2-t2v
+  skus:
+    bh_quietbox_2:
+      timeout: 150
+  owner_id: "" # CI experiment: no owner, and this branch's impl workflow has no Slack report
+  team: ttnn
+  budget_type: device_perf
+
 - name: Llama 3.1-8B device perf tests
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
