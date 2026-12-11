@@ -35,7 +35,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_A          = params.buffer_A;
 #endif
-    static constexpr bool is_perf = LOOP_FACTOR > 1;
     LLK_ASSERT(BLOCK_RT_DIM * BLOCK_CT_DIM == TILE_CNT, "BLOCK_RT_DIM * BLOCK_CT_DIM must be equal to TILE_CNT");
 
     {
@@ -58,7 +57,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 std::uint32_t read_offset = 0;
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; ++i)
                 {
-                    const std::uint32_t tile_row_addr = is_perf ? L1_ADDRESS(PERF_INPUT_A + (i % 8) * 0x1000) : L1_ADDRESS(buffer_A[read_offset]);
+                    const std::uint32_t tile_row_addr = L1_ADDRESS(buffer_A[read_offset]);
                     for (std::uint32_t j = 0; j < BLOCK_CT_DIM; ++j)
                     {
                         _llk_unpack_tilize_wrapper_(
@@ -194,7 +193,6 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
     [[maybe_unused]] static constexpr std::uint32_t perf_tile_cnt = TILE_CNT;
 #endif
     static constexpr bool UNTILIZE = false;
-    static constexpr bool is_perf  = LOOP_FACTOR > 1;
     LLK_ASSERT(
         NUM_BLOCKS > 0 && NUM_BLOCKS * NUM_TILES_IN_BLOCK >= TILE_CNT && (NUM_BLOCKS - 1) * NUM_TILES_IN_BLOCK < TILE_CNT,
         "Block configuration must cover TILE_CNT with one partial-or-full final block");
@@ -230,7 +228,7 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < perf_tile_cnt; ++tile)
                 {
                     const std::uint32_t tile_index = tile % max_tiles_dest;
-                    _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile_index, PERF_ADDRESS(PERF_OUTPUT, tile_index));
+                    _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile_index, L1_ADDRESS(buffer_Res[tile_index]));
                 }
             }
         }
@@ -248,16 +246,7 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
                         LLK_ASSERT(
                             (tile < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
-                        std::uint32_t output_address;
-                        if constexpr (is_perf)
-                        {
-                            output_address = PERF_ADDRESS(PERF_OUTPUT, tile);
-                        }
-                        else
-                        {
-                            output_address = L1_ADDRESS(buffer_Res[block_start + tile]);
-                        }
-                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile, output_address);
+                        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile, L1_ADDRESS(buffer_Res[block_start + tile]));
                     }
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }

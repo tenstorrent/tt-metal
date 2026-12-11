@@ -13,20 +13,13 @@
 
 // === L1 layout for perf tests ===
 //
-// Stimuli generator buffers and the perf-counter region are kept in this header
-// so that the disjoint ranges are visible side-by-side and any future allocation
-// has to be reconciled against both. The perf-counter macros are only defined when perf
-// counters are compiled (the counter machinery in counters.h is gated by the same flag).
-
-// FIXME: this shouldn't be statically allocated
-constexpr std::uint32_t PERF_RING_TILES = 16;
-constexpr std::uint32_t PERF_INPUT_A    = 0x21000;
-constexpr std::uint32_t PERF_INPUT_B    = PERF_INPUT_A + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_INPUT_C    = PERF_INPUT_B + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
+// Stimuli buffers are addressed through the generated buffer_A/B/Res operands (StimuliConfig.STIMULI_L1_ADDRESS_PERF
+// is the first one), the same way as in the functional tests. The perf-counter region below must stay disjoint
+// from them; the Python sweeps skip shapes that do not fit (matmul_fits_l1). The perf-counter macros are only
+// defined when perf counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
-// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
+// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers; both builds use it.
 // The Tensix inventory must fit the config and data words (counters.h asserts it). The RISC-V monitor keeps one block per
 // thread in each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare);
 // the tile counters keep one block per launch (counters.h lays them out).
@@ -38,12 +31,6 @@ constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
 #define PERF_COUNTERS_RISCV_THREAD_WORDS 8
 #define PERF_COUNTERS_TILE_VALUE_WORDS   32
 #define PERF_COUNTERS_LAUNCH_BLOCK_WORDS (4 + 2 * PERF_COUNTERS_TILE_VALUE_WORDS)
-
-constexpr std::uint32_t PERF_ADDRESS(std::uint32_t buffer, std::uint32_t tile)
-{
-    std::uint32_t address = buffer + (tile % PERF_RING_TILES) * 4096; // Loop every 16 tiles, to prevent escaping memory
-    return address / 16 - 1;                                          // Correct the L1 Address for Tensix
-}
 
 enum class PerfRunType
 {
