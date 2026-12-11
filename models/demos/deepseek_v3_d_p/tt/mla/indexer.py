@@ -1020,12 +1020,17 @@ class TtIndexerBase:
         else:
             end_pos = start_pos + seq_len * self.sp_factor
             slot, kv, valid = int(cache_user_id), int(start_pos), int(end_pos if actual_end is None else actual_end)
-        # The op takes DRAM-interleaved hidden_states and qr only. From ttMLA, qr always arrives so (_q_a_norm_rows
-        # writes DRAM, TP-local: qr_tp_local=True), so the mesh_partition below is dead there, as in _chain_stem.
-        # hidden_states does not on GLM-5.3's chunked builds, whose attn_norm writes L1 (tt_prefill_block.py): there
-        # the copy to DRAM is one extra program per layer per chunk (640 x 1536 bf16 per chip). Kimi-K3.1's is DRAM.
+        # The op takes hidden_states interleaved in DRAM or L1 (GLM-5.3's chunked attn_norm writes L1, Kimi-K3.1's
+        # DRAM: both go in as they are) and qr DRAM interleaved. From ttMLA, qr always arrives so (_q_a_norm_rows
+        # writes DRAM, TP-local: qr_tp_local=True), so the mesh_partition below is dead there, as in _chain_stem. The
+        # conversions only serve other callers (e.g. a sharded input).
         dram = ttnn.DRAM_MEMORY_CONFIG
-        h = hidden_states if hidden_states.memory_config() == dram else ttnn.to_memory_config(hidden_states, dram)
+        h_mc = hidden_states.memory_config()
+        h_as_is = h_mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and h_mc.buffer_type in (
+            ttnn.BufferType.DRAM,
+            ttnn.BufferType.L1,
+        )
+        h = hidden_states if h_as_is else ttnn.to_memory_config(hidden_states, dram)
         q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
         if q_in.memory_config() != dram:
             q_in = ttnn.to_memory_config(q_in, dram)
