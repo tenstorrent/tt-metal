@@ -231,8 +231,9 @@ void wait_for_go_message() {
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
 FORCE_INLINE
 void zero_semaphore_regions() {
-    // Discard before zeroing: a dirty line at boot could otherwise write back over the zeros.
-    invalidate_l2_cache_range(MEM_SEM_REGIONS_BASE, MEM_SEM_REGIONS_SIZE);
+    // Discard before zeroing: a dirty line at boot could otherwise write back over the zeros. The cached view of
+    // this core's own SRAM starts at ETH_CCE_LOCAL_BASE (0 except on an ethernet CCE1).
+    invalidate_l2_cache_range(ETH_CCE_LOCAL_BASE + MEM_SEM_REGIONS_BASE, MEM_SEM_REGIONS_SIZE);
     volatile uint32_t* sem_words = reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + MEM_SEM_REGIONS_BASE);
     for (uint32_t w = 0; w < MEM_SEM_REGIONS_SIZE / sizeof(uint32_t); w++) {
         sem_words[w] = 0;

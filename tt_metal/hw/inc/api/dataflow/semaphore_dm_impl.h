@@ -131,7 +131,8 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
 #if defined(NOC_API_V1)
         // v1 has no NOC CAS. Only this node's DM cores take the lock, so a RISC-V atomic does; the fences order the
         // NOC accesses made under it.
-        auto* lock_word = reinterpret_cast<std::uint32_t*>(external_lock_l1_offset<core_type>(l1_offset));
+        auto* lock_word = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uintptr_t>(ETH_CCE_LOCAL_BASE) + external_lock_l1_offset<core_type>(l1_offset));
         const auto try_lock = [&]() -> bool {
             if (__atomic_exchange_n(lock_word, 1u, __ATOMIC_ACQUIRE) != 0) {
                 return false;

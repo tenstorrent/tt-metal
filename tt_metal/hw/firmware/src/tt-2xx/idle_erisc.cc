@@ -107,6 +107,8 @@ extern "C" uint32_t _start1() {
         extern uint32_t __ldm_data_start[];
         do_crt1(__ldm_data_start);
         WATCHER_RING_BUFFER_INIT();
+        // Must precede the ready flag below, which releases the other harts.
+        zero_semaphore_regions();
         DEVICE_PRINT_INITIALIZE_LOCK();
         mailboxes->fw_shared_globals_ready[hartid] = SHARED_GLOBALS_READY_GO;
     }
