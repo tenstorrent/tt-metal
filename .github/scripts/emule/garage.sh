@@ -24,12 +24,26 @@ set -euo pipefail
 ENDPOINT="${GARAGE_ENDPOINT:-http://garage.garage.svc.cluster.local:3900}"
 PART_BYTES=$((1024 * 1024 * 1024))
 
+# Credentials go to curl in a private config file, never on the command line.
+CONF=$(mktemp)
+trap 'rm -f "$CONF"' EXIT
+chmod 600 "$CONF"
+printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" > "$CONF"
+
 s3() {
-    # Credentials go to curl on stdin, never on the command line.
+    # On an HTTP error, print the S3 error code and message (no credentials in them).
     local method=$1 key=$2; shift 2
-    printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" |
-        curl -fsS --retry 5 --retry-all-errors --retry-delay 5 -K - --aws-sigv4 "aws:amz:garage:s3" \
-            -X "$method" "$@" "$ENDPOINT/$GARAGE_BUCKET/$key"
+    local body code
+    body=$(mktemp)
+    code=$(curl -sS --retry 5 --retry-delay 5 -K "$CONF" --aws-sigv4 "aws:amz:garage:s3" \
+        -X "$method" "$@" -w '%{http_code}' -o "$body" "$ENDPOINT/$GARAGE_BUCKET/$key") || code=000
+    if [ "${code:0:1}" != 2 ]; then
+        echo "Garage $method $key: HTTP $code $(grep -oE '<(Code|Message)>[^<]*' "$body" | tr '\n' ' ')" >&2
+        rm -f "$body"
+        return 1
+    fi
+    cat "$body"
+    rm -f "$body"
 }
 
 case "${1:-}" in
@@ -40,10 +54,10 @@ case "${1:-}" in
         : > "$dir/list"
         for p in "$dir"/part.*; do
             name="$key.${p##*/}"
-            s3 PUT "$name" -T "$p" -o /dev/null
+            s3 PUT "$name" -T "$p" > /dev/null
             echo "${p##*/}" >> "$dir/list"
         done
-        s3 PUT "$key.parts" -T "$dir/list" -o /dev/null
+        s3 PUT "$key.parts" -T "$dir/list" > /dev/null
         echo "uploaded $(wc -l < "$dir/list") part(s), $(stat -c %s "$file") bytes, to $GARAGE_BUCKET/$key"
         rm -r "$dir"
         ;;
@@ -58,15 +72,16 @@ case "${1:-}" in
     rm)
         key=$2
         parts=$(s3 GET "$key.parts" 2>/dev/null || true)
-        for p in $parts; do s3 DELETE "$key.$p" -o /dev/null || true; done
-        s3 DELETE "$key.parts" -o /dev/null || true
+        for p in $parts; do s3 DELETE "$key.$p" > /dev/null || true; done
+        s3 DELETE "$key.parts" > /dev/null || true
         echo "deleted $GARAGE_BUCKET/$key"
         ;;
     probe)
         key=$2
-        echo ok | s3 PUT "$key" --data-binary @- -o /dev/null
+        echo "proxy for $ENDPOINT: ${HTTP_PROXY:-${http_proxy:-none}}; NO_PROXY: ${NO_PROXY:-${no_proxy:-none}}"
+        s3 PUT "$key" --data-binary ok > /dev/null
         [ "$(s3 GET "$key")" = ok ]
-        s3 DELETE "$key" -o /dev/null
+        s3 DELETE "$key" > /dev/null
         echo "Garage $ENDPOINT/$GARAGE_BUCKET: write, read back and delete OK"
         ;;
     *)
