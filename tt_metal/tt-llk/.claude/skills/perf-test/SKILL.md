@@ -77,7 +77,7 @@ alone: it reads only `@parametrize`. Values set inside the test body
 | Runtimes | perf omits a runtime functional emits (`NUM_FACES`, `NUM_BLOCKS`), or passes a different value |
 | Run types | perf measures a subset (for example only `PACK_ISOLATE`), or a `static_assert` forbids one |
 | INIT | a different init order, `PackMode`, tensor shape or literal (`num_faces = 4`) per run type; "prefill" work in isolate INIT |
-| Addresses | any run type uses the `PERF_ADDRESS` ring or hard-coded L1 addresses instead of `buffer_A` / `buffer_Res` |
+| Addresses | any run type uses hard-coded L1 addresses instead of `buffer_A` / `buffer_Res` |
 | Loop shape | isolates iterate differently from `L1_TO_L1`: other block sizes, `MAX_TILES_DEST` chunks instead of `NUM_BLOCKS × NUM_TILES_IN_BLOCK`, a hard-coded dst index |
 | Parameters | the kernel picks values by build kind, such as `#ifdef LLK_PROFILER` stand-in zeros |
 | Build kinds | normal and speed-of-light builds assign different semantic values to the same point, or distinct sweep points collapse to one generated build |
@@ -204,7 +204,7 @@ wait for it (see the architecture reference).
 
 **Buffers.** Every run type, `L1_TO_L1` included, reads `buffer_A` (and
 `buffer_B`) and writes `buffer_Res`, with the functional tile indexing. Do
-not use `PERF_ADDRESS` or hard-coded L1 addresses; they change the L1
+not use hard-coded L1 addresses or a wrapped tile ring; they change the L1
 traffic you measure.
 
 **Loop bodies.** Put each thread's per-block work in a helper (identical
