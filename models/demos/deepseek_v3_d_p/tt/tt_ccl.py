@@ -271,9 +271,14 @@ class TT_CCL:
 
     def get_indexer_fused_semaphore(self):
         """ttnn.experimental.indexer_fused's ready_semaphore for this mesh, made on first use (when the first indexer
-        layer is built) and shared by every layer: their calls run one after another and each returns it to zero. Its
-        own, never another op's: a neighbour's ready may land while this chip still runs an earlier op. In L1_SMALL when
-        the mesh has one, like the other model-wide semaphores."""
+        layer is built) and shared by every layer: their calls run one after another and each returns it to zero. In
+        L1_SMALL when the mesh has one, like the other model-wide semaphores.
+
+        Dedicated to indexer_fused: do not hand indexer_fused_semaphore to any other op. The op relies on it being back
+        at zero after every call, and a neighbour's ready may land while this chip still runs an earlier op.
+        It lives on sub_device_crs, which must cover the worker grid's row 0 (the op's ports); the op refuses it
+        otherwise, so keep that in mind when changing the sub-device layout. One semaphore serves one (sp_axis,
+        num_links): every indexer layer of a model uses the same."""
         if self.indexer_fused_semaphore is None:
             l1_small_view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL)
             buffer_type = ttnn.BufferType.L1_SMALL if l1_small_view.total_bytes_per_bank > 0 else ttnn.BufferType.L1

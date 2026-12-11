@@ -526,10 +526,13 @@ class TtIndexerBase:
         self._q_hadamard_per_call = self._index_hadamard is not None and self._index_rope_dim != 0
         if self._index_hadamard is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
             self._idx_wq_b = self._fold_q_hadamard(self._idx_wq_b)
-        # Fixed per layer: the stem (write_k, the q projection / heads / RoPE / Hadamard, the head weights) runs as
-        # ttnn.experimental.indexer_fused or as the TTNN chain (_chain_stem). The op takes a Blackhole TP group, the
-        # NoPE stem without rotation (Kimi-K3.1) and interleaved RoPE + Hadamard (GLM-5.3); DS-V3.2's half-split RoPE
-        # takes the chain. Same weights as the chain: no extra memory.
+        # Fixed per layer: the stem (write_k, the q projection / heads / RoPE / Hadamard, the head weights). Where the
+        # op covers the configuration, ttnn.experimental.indexer_fused (_fused_stem) is the only stem: a Blackhole TP
+        # group (tp_factor > 1), the NoPE stem without rotation (Kimi-K3.1) and interleaved RoPE + Hadamard (GLM-5.3).
+        # The TTNN chain (_chain_stem) stays only for what the op does not take: non-Blackhole, TP = 1, key-only
+        # layers (the MTP kv-only layers write k and nothing else), DS-V3.2's half-split RoPE (_rope_perm), RoPE
+        # without the Hadamard rotation, or a Hadamard without RoPE. Do not add callers or features to the chain for
+        # Kimi / GLM; once the op covers the rest, the chain goes. Same weights as the chain: no extra memory.
         rope = self._index_rope_dim != 0
         self._use_fused_stem = (
             self._is_blackhole
@@ -539,6 +542,15 @@ class TtIndexerBase:
             and rope == (self._index_hadamard is not None)
         )
         if self._use_fused_stem:
+            # The op's shape limits a layer fixes at build, so a configuration that breaks them fails here rather than on
+            # its first forward (no fallback by design). S: the TP-local tile-row check above (the runners pad every
+            # chunk to the full slab, so S is the same on every call). H: up to 64 heads (NoPE) / 128 (RoPE), whole
+            # tiles. L1: the op picks the row blocks itself.
+            heads = self.index_args.index_n_heads
+            assert heads % ttnn.TILE_SIZE == 0 and heads <= (128 if rope else 64), (
+                f"indexer_fused takes index_n_heads <= {128 if rope else 64} in whole tiles ({'RoPE' if rope else 'NoPE'})"
+                f", got {heads}"
+            )
             # The ready_semaphore (kept for the model's life and shared by every layer) is made here: made on a first
             # call mid-forward it would land in a gap below the live tensors.
             self._fused_args = dict(
@@ -899,7 +911,9 @@ class TtIndexerBase:
         actual_end,
         metadata,
     ):
-        """The unfused stem: write_k, then the q projection / heads / RoPE / Hadamard, then the head weights."""
+        """The unfused stem: write_k, then the q projection / heads / RoPE / Hadamard, then the head weights. Kept only
+        for the configurations indexer_fused does not take (see _use_fused_stem in __init__); Kimi-K3.1 and GLM-5.3
+        run _fused_stem."""
         a = self.index_args
         self.write_k(
             hidden_states,
@@ -998,7 +1012,7 @@ class TtIndexerBase:
         actual_end,
         metadata,
     ):
-        cache_layer_idx = self._cache_slot(cache_layer_idx)
+        # cache_layer_idx arrives mapped (score() applies _cache_slot).
         # Positions: the runtime's persistent metadata tensors (read on device, rewritten between trace replays), else
         # host ints, which allocate nothing and are baked into a trace at capture, as the chain's are.
         if metadata is not None:
@@ -1006,6 +1020,10 @@ class TtIndexerBase:
         else:
             end_pos = start_pos + seq_len * self.sp_factor
             slot, kv, valid = int(cache_user_id), int(start_pos), int(end_pos if actual_end is None else actual_end)
+        # The op takes DRAM-interleaved hidden_states and qr only. From ttMLA, qr always arrives so (_q_a_norm_rows
+        # writes DRAM, TP-local: qr_tp_local=True), so the mesh_partition below is dead there, as in _chain_stem.
+        # hidden_states does not on GLM-5.3's chunked builds, whose attn_norm writes L1 (tt_prefill_block.py): there
+        # the copy to DRAM is one extra program per layer per chunk (640 x 1536 bf16 per chip). Kimi-K3.1's is DRAM.
         dram = ttnn.DRAM_MEMORY_CONFIG
         h = hidden_states if hidden_states.memory_config() == dram else ttnn.to_memory_config(hidden_states, dram)
         q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
