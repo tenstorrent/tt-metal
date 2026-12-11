@@ -6,16 +6,16 @@
 // the L1 output, kernels/conv_kv_writer.cpp) instead of from DRAM: same CBs, beta handling, segments and partial-sum
 // inboxes, so the statistics compute and writer are unchanged.
 //
-// Where a feature tile is (conv_kv_features' work split): conv cores in a list (index i, NoC x, y). A stream
-// (head h, column tile c) has P cores first + (h 4 + c) P + j, core j the rows from first_j, n_j = base + (j < extra),
-// tile row s of frame f at tile f n_j + s - first_j; v streams start at core v_first, k streams (stream layout) at
-// 0 with their own split (kP, k_base, k_extra). Row layout k: core h RT + s holds tile row s of head h, its 4 tiles
-// of frame f at tile f 4 + c. Tile t is at the buffer address + t 2048 on its core.
+// Where a feature tile is (conv_kv_features' work split, kernels_openvdn.ConvKVLayout): conv cores in a list (index
+// i, NoC x, y). k: core h RT + s holds tile row s of head h, its 4 tiles of frame f at tile f 4 + c. v: stream h 4 + c
+// (head h, column tile c) has P cores k_units + (h 4 + c) P + j, core j the rows from first_j, n_j = base +
+// (j < extra), tile row s of frame f at tile f n_j + s - first_j. Tile t is at the buffer address + t 2048 on its
+// core.
 //
 // Compile-time args: the tensor accessor args of beta, then SKIP (timing probes: 1 reads no features, 2 no beta),
 // DEPTH, ORDER.
-// Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra,
-// v_first, k_streams, kP, k_base, k_extra, and the conv cores' NoC coordinates (x | y << 16), in list order.
+// Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra, and
+// the conv cores' NoC coordinates (x | y << 16), in list order.
 // Runtime args: as frame_stats_reader.cpp.
 
 #include <stdint.h>
@@ -25,6 +25,13 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+
+// Profiler zones only when built with VDN_ZONES: in-loop zones slow the kernel.
+#ifdef VDN_ZONES
+#define VDN_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define VDN_ZONE(name)
+#endif
 
 namespace {
 constexpr uint32_t cb_k = 0;
@@ -42,7 +49,7 @@ constexpr uint32_t ACC_TILES = 26;
 constexpr uint32_t LAYOUT = 3;  // first layout common arg
 
 inline uint64_t core_addr(uint32_t i, uint32_t addr, uint8_t noc = noc_index) {
-    const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 10 + i);
+    const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 5 + i);
     return get_noc_addr(xy & 0xFFFF, xy >> 16, addr, noc);
 }
 }  // namespace
@@ -55,11 +62,6 @@ void kernel_main() {
     const uint32_t P = get_common_arg_val<uint32_t>(LAYOUT + 2);
     const uint32_t base = get_common_arg_val<uint32_t>(LAYOUT + 3);
     const uint32_t extra = get_common_arg_val<uint32_t>(LAYOUT + 4);
-    const uint32_t v_first = get_common_arg_val<uint32_t>(LAYOUT + 5);
-    const bool k_streams = get_common_arg_val<uint32_t>(LAYOUT + 6) != 0;
-    const uint32_t kP = get_common_arg_val<uint32_t>(LAYOUT + 7);  // k streams: cores, rows split
-    const uint32_t k_base = get_common_arg_val<uint32_t>(LAYOUT + 8);
-    const uint32_t k_extra = get_common_arg_val<uint32_t>(LAYOUT + 9);
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t rt = get_arg_val<uint32_t>(1);
     const uint32_t row_tile0 = get_arg_val<uint32_t>(2);
@@ -130,28 +132,16 @@ void kernel_main() {
         const uint32_t h = u % units_per_frame;
         // Row s's feature reads into the buffers at `k_l1` / `v_l1`.
         const auto read_row = [&](uint32_t s, uint32_t k_l1, uint32_t v_l1) {
-            // The core of a stream's row block holding row s.
+            // k: the row's 4 contiguous tiles.
+            noc_async_read(
+                core_addr(h * RT + s, feat_addr + f * HEAD_TILES * TILE_BYTES), k_l1, HEAD_TILES * TILE_BYTES);
+            // v: the core of the stream's row block holding row s.
             const uint32_t big = extra * (base + 1);  // rows of the first `extra` cores
             const uint32_t jc = s < big ? s / (base + 1) : extra + (s - big) / base;
             const uint32_t nj = base + (jc < extra ? 1 : 0);
             const uint32_t first = jc < extra ? jc * (base + 1) : big + (jc - extra) * base;
-            if (k_streams) {
-                const uint32_t kbig = k_extra * (k_base + 1);
-                const uint32_t kj = s < kbig ? s / (k_base + 1) : k_extra + (s - kbig) / k_base;
-                const uint32_t knj = k_base + (kj < k_extra ? 1 : 0);
-                const uint32_t kfirst = kj < k_extra ? kj * (k_base + 1) : kbig + (kj - k_extra) * k_base;
-                for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                    noc_async_read(
-                        core_addr((h * HEAD_TILES + c) * kP + kj, feat_addr + (f * knj + s - kfirst) * TILE_BYTES),
-                        k_l1 + c * tile_bytes,
-                        TILE_BYTES);
-                }
-            } else {  // row layout: the row's 4 contiguous tiles
-                noc_async_read(
-                    core_addr(h * RT + s, feat_addr + f * HEAD_TILES * TILE_BYTES), k_l1, HEAD_TILES * TILE_BYTES);
-            }
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                const uint32_t core = v_first + (h * HEAD_TILES + c) * P + jc;
+                const uint32_t core = k_units + (h * HEAD_TILES + c) * P + jc;
                 noc_async_read(
                     core_addr(core, feat_addr + (f * nj + s - first) * TILE_BYTES, v_noc),
                     v_l1 + c * tile_bytes,
@@ -241,7 +231,7 @@ void kernel_main() {
         for (uint32_t s0 = s_first; s0 < s_end && DEPTH == 0; s0 += BATCH) {
             const uint32_t n = s_end - s0 < BATCH ? s_end - s0 : BATCH;
             {
-                DeviceZoneScopedN("SR-RESERVE");
+                VDN_ZONE("SR-RESERVE");
                 k_buf.reserve_back(n * HEAD_TILES);
                 v_buf.reserve_back(n * HEAD_TILES);
                 bt_buf.reserve_back(n);
@@ -270,7 +260,7 @@ void kernel_main() {
                 }
             }
             {
-                DeviceZoneScopedN("SR-BARRIER");
+                VDN_ZONE("SR-BARRIER");
                 noc.async_read_barrier();
             }
 
