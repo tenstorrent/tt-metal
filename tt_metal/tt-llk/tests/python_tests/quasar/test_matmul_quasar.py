@@ -409,24 +409,15 @@ def test_matmul(
 
     stimuli_spec_A = matmul_stimuli_spec(formats.input_format)
     stimuli_spec_B = matmul_stimuli_spec(formats.input_format_B)
-    src_A, tile_cnt_A, _, _ = generate_stimuli(
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_A_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_A_dimensions,
-        spec_A=stimuli_spec_A,
-        spec_B=stimuli_spec_A,
-        tile_dimensions=input_A_tile_dimensions,
-        output_format=formats.output_format,
-    )
-    src_B, tile_cnt_B, _, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format_B,
-        input_dimensions_A=input_B_dimensions,
         stimuli_format_B=formats.input_format_B,
         input_dimensions_B=input_B_dimensions,
-        spec_A=stimuli_spec_B,
+        spec_A=stimuli_spec_A,
         spec_B=stimuli_spec_B,
-        tile_dimensions=input_B_tile_dimensions,
+        tile_dimensions=input_A_tile_dimensions,
+        tile_dimensions_B=input_B_tile_dimensions,
         output_format=formats.output_format,
     )
     tilized_A = tilize_block(

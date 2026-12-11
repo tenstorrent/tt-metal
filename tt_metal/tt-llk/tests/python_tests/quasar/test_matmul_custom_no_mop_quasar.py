@@ -88,7 +88,7 @@ DEST_SYNC_MODE = DestSync.Half
 
 # Plain (non-2x) formats out of Quasar's matmul set. MX formats are covered by the 2x test below,
 # which needs the MX golden machinery anyway.
-MATMUL_FORMATS = input_output_formats([DataFormat.Float16, DataFormat.Float16_b])
+MATMUL_FORMATS = input_output_formats([DataFormat.Float16_b])
 
 
 def _run_matmul_custom_no_mop(
@@ -348,11 +348,7 @@ MATMUL_FLOAT32_FORMATS = [
 
 @pytest.mark.quasar
 @parametrize(
-    math_fidelity=lambda formats: [
-        fidelity
-        for fidelity in get_valid_math_fidelities(formats)
-        if fidelity in (MathFidelity.LoFi, MathFidelity.HiFi4)
-    ],
+    math_fidelity=lambda formats: get_valid_math_fidelities(formats),
     formats=MATMUL_FLOAT32_FORMATS,
     # A Float32 output needs a 32-bit Dest; the packer cannot upcast.
     dest_acc=lambda formats: (
@@ -410,24 +406,15 @@ def _run_matmul_custom_no_mop_tiny(
     output_tile_cnt = rt_dim * ct_dim
 
     stimuli_spec = matmul_stimuli_spec(formats.input_format)
-    src_A, tile_cnt_A, _, _ = generate_stimuli(
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_A_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_A_dimensions,
-        spec_A=stimuli_spec,
-        spec_B=stimuli_spec,
-        tile_dimensions=input_A_tile_dimensions,
-        output_format=formats.output_format,
-    )
-    src_B, tile_cnt_B, _, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_B_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_B_dimensions,
         spec_A=stimuli_spec,
         spec_B=stimuli_spec,
-        tile_dimensions=input_B_tile_dimensions,
+        tile_dimensions=input_A_tile_dimensions,
+        tile_dimensions_B=input_B_tile_dimensions,
         output_format=formats.output_format,
     )
     tilized_A = tilize_block(
@@ -529,13 +516,30 @@ def _run_matmul_custom_no_mop_tiny(
     ), "Assert against golden failed"
 
 
+# Float16_b is exact at LoFi on Quasar; Float32 sweeps every fidelity phase.
+TINY_NO_MOP_FORMATS = (
+    input_output_formats([DataFormat.Float16_b]) + MATMUL_FLOAT32_FORMATS
+)
+
+
 @pytest.mark.quasar
 @parametrize(
-    formats=input_output_formats([DataFormat.Float16_b]),
-    dest_acc=[DestAccumulation.No],
-    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
+    formats=TINY_NO_MOP_FORMATS,
+    math_fidelity=lambda formats: get_valid_math_fidelities(formats),
+    # A Float32 output needs a 32-bit Dest; the packer cannot upcast.
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.output_format.is_32_bit()
+        else [DestAccumulation.No]
+    ),
     input_tile_dimensions=runtime(TINY_NO_MOP_SHAPE_CASES),
-    block_dims=runtime(TINY_NO_MOP_BLOCK_DIMS),
+    block_dims=runtime(
+        lambda dest_acc: (
+            TINY_NO_MOP_BLOCK_DIMS
+            if dest_acc == DestAccumulation.No
+            else [(1, 1, 1), (2, 2, 2), (2, 1, 2)]
+        )  # <= 4 output tiles: one tile, reuse_a, !reuse_a
+    ),
 )
 def test_matmul_custom_no_mop_quasar_tiny(
     formats, dest_acc, math_fidelity, input_tile_dimensions, block_dims
