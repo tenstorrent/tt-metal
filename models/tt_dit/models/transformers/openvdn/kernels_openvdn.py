@@ -437,7 +437,7 @@ def _stats_l1_order() -> int:
 def _stats_skip() -> int:
     """`OPENVDN_STATS_SKIP` (timing probes only, wrong results): 1 no matmuls, 2 no prep arithmetic, 4 the L1 reader
     reads no features (pushes its buffers as they are), 8 no beta, 16 the writer writes no outputs, 32 no prep packs,
-    64 no emit work, 128 no partial-sum adds."""
+    64 no emit work, 128 no partial-sum adds, 256 no accumulator packs, 512 every kernel returns at once."""
     return int(os.environ.get("OPENVDN_STATS_SKIP", "0"))
 
 
@@ -558,7 +558,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=_accessor_args(beta) + [(_stats_skip() >> 2) & 3, _stats_l1_depth(), _stats_l1_order()] if l1 else place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) + [((_stats_skip() >> 2) & 3) | ((_stats_skip() >> 7) & 4), _stats_l1_depth(), _stats_l1_order()] if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
@@ -566,7 +566,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=place + [(_stats_skip() >> 4) & 1] + _accessor_args(a, b),
+            compile_time_args=place + [2 if _stats_skip() & 512 else (_stats_skip() >> 4) & 1] + _accessor_args(a, b),
             runtime_args=writer_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
         ),
@@ -574,7 +574,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 0xE3],
+            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 0x3E3],
             runtime_args=compute_rt,
             config=_compute_config([24, 26, 27]),
         ),

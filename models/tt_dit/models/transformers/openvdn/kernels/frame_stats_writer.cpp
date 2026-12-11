@@ -29,6 +29,9 @@ constexpr uint32_t ACC_TILES = 26;
 }  // namespace
 
 void kernel_main() {
+    if constexpr (get_compile_time_arg_val(2) == 2) {  // timing probe: launch only
+        return;
+    }
     const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
     constexpr bool uniform = get_compile_time_arg_val(0) != 0;

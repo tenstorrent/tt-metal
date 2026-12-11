@@ -262,7 +262,11 @@ ALWI void prep_row(uint32_t s) {
 // The chunk's contribution to the 26 accumulators in `acc` (overwriting them for the first chunk).
 ALWI void accumulate_chunk(uint32_t n, bool first, uint32_t acc) {
     DeviceZoneScopedN("STATS-MM");
-    const auto pack_acc = [acc](uint32_t d, uint32_t index) { pack_tile<true>(d, acc, index); };
+    const auto pack_acc = [acc](uint32_t d, uint32_t index) {
+        if constexpr ((SKIP & 256) == 0) {
+            pack_tile<true>(d, acc, index);
+        }
+    };
     cb_wait_front(cb_lo, n * NT);
     cb_wait_front(cb_vb, n * NT);
     pack_reconfig_data_format(acc);
@@ -401,6 +405,9 @@ ALWI void add_partials(uint32_t in) {
 // processing order) its chunks, whether this core finishes the unit (1) or sends its partial sums to the core that
 // does (0), and (finishing) how many partials it receives.
 void kernel_main() {
+    if constexpr ((SKIP & 512) != 0) {
+        return;
+    }
     constexpr uint32_t CHUNK = get_compile_time_arg_val(0);
     constexpr bool uniform = get_compile_time_arg_val(2) != 0;
     constexpr uint32_t unit_chunks = get_compile_time_arg_val(3);

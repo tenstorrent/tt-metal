@@ -65,6 +65,9 @@ void kernel_main() {
     const uint32_t segments = get_arg_val<uint32_t>(9);
 
     constexpr auto beta_args = TensorAccessorArgs<0>();
+    if constexpr ((get_compile_time_arg_val(beta_args.next_compile_time_args_offset()) & 4) != 0) {
+        return;  // timing probe: launch only
+    }
     // Timing probes only (wrong results): 1 reads no features, 2 no beta; the buffers are pushed as they are.
     constexpr uint32_t SKIP = get_compile_time_arg_val(beta_args.next_compile_time_args_offset());
     // DEPTH > 0: up to DEPTH rows' feature reads in flight (one transaction id each), the segment's beta read once at
