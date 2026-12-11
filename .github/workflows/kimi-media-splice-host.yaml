@@ -10,11 +10,8 @@ name: Kimi media splice host
 # fabric-cpu-only-tests-impl.yaml: that impl downloads a built tt-metal wheel,
 # and this test never enters the device.
 #
-# A failure on main pages the owner. .github/actions/slack-report posts only
-# when github.ref is refs/heads/main; the same action and
-# SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT webhook the runtime unit impls use.
-# Owner is the Kimi-K3.1 media splice unit leg in
-# tests/pipeline_reorg/models_unit_tests.yaml.
+# A failure on main alerts the PR author, who owns this workflow.
+# .github/actions/slack-report posts only when github.ref is refs/heads/main.
 
 on:
   workflow_dispatch:
@@ -85,4 +82,4 @@ jobs:
         uses: ./.github/actions/slack-report
         with:
           slack_webhook_url: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
-          owner: U0C6T5R03FD # Bogdan Burlacu
+          owner: U0C6T5R03FD # PR author; owner of this workflow
