@@ -6844,6 +6844,40 @@ aside (22.08; its prep run picks aside in both and measures 21.67), glx t5120_m1
 98.84, not measured). (* The 1D rows of this and later steps moved with load on the shared Mac, not with the code:
 the 1D path is unchanged by step 2.)
 
+**Step 3, the 1D strip simulation: not done.** `cost1d::simulate` (the per-block strip / in0 / writer recurrence and
+its strip_hol_cyc / readahead_steal terms) is still in the 1D estimate's clock solve. Steps 2 and 4 took the session.
+
+**Step 4, door_kresp: its origin, and a deterministic price behind a hook (the Monte Carlo stays the default).**
+- Origin: the K_RESP door (two responses in flight per door) came with N14 (DESIGN 2.18, "the in-program door"; the
+  release commit d26741c9c8c carries it into C++; `git log -S K_RESP` finds nothing earlier in this tree). Its
+  measurements: N14 stamps per-door steady block time (`fp_model/n14/door_an.py`, `fluidb2.py`; k cycles): sq4k M=128
+  blind doors 0 / 4 4.10 / 3.63 measured, K=2 3.62 / 3.60, fluid 3.26, serial 4.35 / 4.15; gdn_inproj M=256 blind door
+  0 8.4 measured, K=2 7.62, fluid 7.38, serial 8.42; near / rows layouts at the channel rate. "Active flows drawn by
+  bytes, 32 states" is a stationary stand-in for the queue order, and K=2 is 9-12 % light on blind's gating door (open,
+  N14-2). N15 moved it to the program's clock (KRESP_F_STEP grid) and to port-fair on reduced constraints.
+- The deterministic form (`AMM_DEBUG KRESP=rr`, `door_kresp_impl`): the readers issue their strip rows in turn, so each
+  door's queue round-robins over its readers in reader order and serves K_RESP at a time; with all doors fed by the
+  same issue sweep, the doors' active responses at sweep phase s are the first K_RESP queued flows of readers >= s
+  (cyclic). Each distinct active set is solved once by rule R (the channel pseudo-link first); a flow's door time is
+  its bytes over its rate averaged over the phases it is active in. No random draws, no passes.
+- Judged: the hrv_glx 1D picks (n 10): Monte Carlo mean -0.0030 rms 0.0798, round robin +0.0017 / 0.0802 (no better);
+  7 suite picks move (glx / qb2 sub84_m32 +4-5 %, glx t5120_m128 +6.7 %, tra_m32 +-1.5 %, sub86o_m32 +1.2 %;
+  none of them measured on device), and it is not faster (the sweep has as many phases as readers: rule R solves for
+  each distinct set). Missing to decide it: device stamps of the coupled doors in a form the C++ planner can price
+  (N14's per-door block times were taken on Python-era configurations; no C++-priced record of those layouts exists
+  in `isr7` / `pf`), and the held slots (DOOR_RD = 8 read slots per door, each held until its response's tail leaves:
+  a flow cut downstream holds its door's slots longer, which neither form prices). So the Monte Carlo stays the price.
+
+**Where planning time stands after P7, and the next step.** Non-il, one thread, cold: median 6.7 ms, p90 16.4 ms,
+77 of 310 runs over 10 ms. Above 10 ms: (a) the p128-p512 prefill shapes, whatever their pick, spend most of their
+time in the 1D planner, door_kresp about half and the strip simulation the rest (q27_down_p256 / q27_o_p512 /
+ttt8_ff1_p512 prep 64-121 ms on Galaxy); (b) the large-M 2D prefill shapes (l70_ff1_p2k 30-41 ms, l70_ff2_p4k /
+q27_gateup_p4k / q27_down_p4k 16-25 ms: about 1000 grid expansions and 2000 closed-form estimates each); (c) BANDS
+decode shapes at 12-18 ms, in the channel rates (rule R per clock iteration, standing requests, door VCs) and the plan
+builds and bounds. Next, in order: the 1D strip estimate as a closed form (step 3) and door_kresp evaluated once per
+layout instead of per clock grid point; the BANDS channel rates as a function of the channel cap (one rule R walk per
+plan, not per clock); the lazy BANDS build from the layout summary.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

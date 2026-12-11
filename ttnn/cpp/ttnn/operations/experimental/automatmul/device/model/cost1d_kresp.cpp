@@ -10,6 +10,7 @@
 #include "cost1d.hpp"
 #include "clock.hpp"
 #include "plan_bands.hpp"  // py_round
+#include "../amm_debug.hpp"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -25,6 +26,17 @@
 namespace ttnn::experimental::prim::automatmul::cost1d {
 
 namespace {
+
+// P7: AMM_DEBUG KRESP=rr prices the doors by the round-robin order (door_kresp_impl); default: the Monte Carlo
+bool kresp_rr() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("KRESP", "") == "rr";
+        gen = g;
+    }
+    return on;
+}
 
 // CPython's Mersenne Twister (Modules/_randommodule.c)
 class PyRandom {
@@ -121,6 +133,7 @@ struct Flow {
     int bank;
     XY core;
     int64_t bytes;
+    int reader = 0;  // P7: the reader (holder) index: the order its requests reach the doors
 };
 
 // _kresp_flows: every (core, segment) strip read of one K row, its NoC0 response route, the banks whose responses
@@ -136,7 +149,7 @@ void kresp_flows(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Se
         for (const auto& [c0, wd, b] : segs) {
             const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + wd);
             if (lo < hi) {
-                flows.push_back(Flow{int(b), geo.phys(lay->holder[i]), (hi - lo) * w_tb});
+                flows.push_back(Flow{int(b), geo.phys(lay->holder[i]), (hi - lo) * w_tb, int(i)});
             }
         }
     }
@@ -369,6 +382,65 @@ std::vector<std::pair<int, double>> door_kresp_impl(
     std::vector<size_t> all_ks;
     for (const auto& [b, ks] : by_bank) {
         all_ks.insert(all_ks.end(), ks.begin(), ks.end());
+    }
+    if (kresp_rr()) {
+        // P7 (DESIGN.md 2.38): the order the requests reach the doors. The readers issue their strip rows in turn, so
+        // each door's queue round-robins over its readers in reader order and serves K_RESP of them at a time; with
+        // every door fed by the same issue sweep, the doors' active responses at sweep phase s are the first K_RESP
+        // queued flows of readers >= s (cyclically). The phases are the readers; each distinct active set is solved
+        // once by rule R (the channel pseudo-link first, LINK_B on every link), and a flow's door time is its bytes
+        // over its rate averaged over the phases it is active in (each phase one turn of the sweep)
+        int nrd = 0;
+        for (const auto& fl : flows) {
+            nrd = std::max(nrd, fl.reader + 1);
+        }
+        std::vector<double> inv(flows.size(), 0.0);
+        std::vector<int64_t> cnt(flows.size(), 0);
+        std::map<std::vector<size_t>, std::vector<double>> solved;
+        for (int s0 = 0; s0 < nrd; ++s0) {
+            std::vector<size_t> act;
+            for (const auto& [b, ks] : by_bank) {
+                // ks is in reader order (flows are built reader by reader); the queue from phase s0 on
+                std::vector<size_t> q;
+                for (size_t k : ks) {
+                    if (flows[k].reader >= s0) {
+                        q.push_back(k);
+                    }
+                }
+                for (size_t k : ks) {
+                    if (flows[k].reader < s0) {
+                        q.push_back(k);
+                    }
+                }
+                for (size_t i = 0; i < std::min<size_t>(K_RESP, q.size()); ++i) {
+                    act.push_back(q[i]);
+                }
+            }
+            std::sort(act.begin(), act.end());
+            auto it = solved.find(act);
+            if (it == solved.end()) {
+                noc::Flows fl;
+                for (size_t k : act) {
+                    noc::Route rt{noc::Link::ch(flows[k].bank)};
+                    rt.insert(rt.end(), paths[k].begin(), paths[k].end());
+                    fl.emplace_back(std::move(rt), 1e9);
+                }
+                it = solved.emplace(act, noc::rule_r(fl, caps)).first;
+            }
+            for (size_t i = 0; i < act.size(); ++i) {
+                inv[act[i]] += 1.0 / it->second[i];
+                cnt[act[i]] += 1;
+            }
+        }
+        std::vector<std::pair<int, double>> out;
+        for (const auto& [b, ks] : by_bank) {
+            double sm = 0.0;
+            for (size_t k : ks) {
+                sm += double(flows[k].bytes) * (cnt[k] ? inv[k] / double(cnt[k]) : 1.0 / cap[flows[k].bank]);
+            }
+            out.emplace_back(b, std::max(1.0, sm / double(std::min<size_t>(K_RESP, ks.size())) / t[b]));
+        }
+        return out;
     }
     const auto cons = kresp_constraints(paths, flows, all_ks, caps);
     PyRandom rnd(1);
