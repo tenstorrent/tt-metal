@@ -50,6 +50,7 @@ from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.models.llama.transformer import compute_swiglu_intermediate_size
 from ttml.common.utils import set_seed
+from ttml.distributed_checkpointing._ranks import context_rank_and_size
 from ttml.distributed_checkpointing._state_dict import label_of, local_coords
 from ttml.distributed_checkpointing._topology import Label, chunk_boxes, global_shape
 from ttml.distributed_checkpointing._train_state import capture_process_rng, restore_process_rng
@@ -244,13 +245,6 @@ def gather(tensor) -> np.ndarray:
     return np.asarray(Sharding.from_tensor(tensor).gather(tensor)).astype(np.float32)
 
 
-def world_group() -> tuple[int, int]:
-    """``(rank, size)`` of the ranks this process runs with: ``(0, 1)`` outside tt-run."""
-    if ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1:
-        return int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
-    return 0, 1
-
-
 def agree(ok: bool) -> bool:
     """Whether every rank succeeded so far; an allgather, so a rank that failed never leaves another blocked."""
     if ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1:
@@ -360,7 +354,7 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
         )
     )
     tag = f"w{rank:03d}"
-    one_process = world_group()[1] == 1
+    one_process = context_rank_and_size()[1] == 1
 
     def dump(kind: str, cname: str, tensor) -> None:
         out[f"label:{kind}:{cname}"] = np.asarray(label_json(tensor))
@@ -724,7 +718,7 @@ def main(argv=None) -> int:
         if opened:
             ttml.close_device_mesh()
         return MESH_OPEN_FAILED
-    rank, size = world_group()
+    rank, size = context_rank_and_size()
 
     def mark(what: str) -> None:
         """Progress markers: when a world is killed for running too long, the last one says which phase hung."""

@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ranks of the current context that take part in a save or load: this process's rank, and the group a ``ranks=``
-list names. ``_coordinator`` forms the group's communicator from them, and ``_train_state`` numbers per-rank state by
-the position in that group."""
+"""The ranks of the current context that take part in a save or load: this process's rank and world rank, and the
+group a ``ranks=`` list names. ``_coordinator`` forms the group's communicator from them, and ``_train_state`` numbers
+per-rank state by the position in that group."""
 
 from __future__ import annotations
 
@@ -24,6 +24,20 @@ def context_rank_and_size() -> tuple[int, int]:
     if not ttnn.distributed_context_is_initialized():
         return 0, 1
     return int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
+
+
+def this_world_rank() -> int:
+    """This process's rank in the MPI world; 0 when no distributed context is initialized."""
+    if ttnn.distributed_context_is_initialized():
+        return int(ttnn.distributed_context_world_rank())
+    return 0
+
+
+def this_group(ranks: Sequence[int] | None) -> tuple[tuple[int, ...], int, int]:
+    """``(members, rank, size)``: this process's group in its current context, as ``group_members`` checks ``ranks``
+    into it, this process's rank in the context and the context's size."""
+    rank, size = context_rank_and_size()
+    return group_members(ranks, rank, size), rank, size
 
 
 def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[int, ...]:

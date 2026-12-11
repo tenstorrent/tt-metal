@@ -50,7 +50,7 @@ from ttml.distributed_checkpointing._state_dict import (
     restore_scalars,
 )
 from ttml.distributed_checkpointing._topology import Label, Placement, dist_coords
-from ttml.distributed_checkpointing._train_state import this_world_rank
+from ttml.distributed_checkpointing._ranks import this_world_rank
 
 
 def _label(placements, shape):
@@ -722,16 +722,16 @@ def test_a_group_makes_its_own_communicator_once(monkeypatch):
     names. A group of some ranks of the context is a subset, which ranks=None and the full list are not, alike on
     every member."""
     made = _current_context(monkeypatch, rank=1, size=3, world_rank=5)
-    whole = _coordinator.current_transport()
-    assert whole is _coordinator.current_transport() is _coordinator.current_transport([0, 1, 2])
+    whole = _coordinator.current_group().transport
+    assert whole is _coordinator.current_group().transport is _coordinator.current_group([0, 1, 2]).transport
     assert (whole.rank, whole.size, whole.world_rank) == (1, 3, 5)
     monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
-    pair = _coordinator.current_transport([1, 2])
+    pair = _coordinator.current_group([1, 2]).transport
     assert (pair.rank, pair.size, pair.world_rank) == (0, 2, 5)
     assert made == ["duplicate", [1, 2]], "one communicator per group, made once"
-    assert _coordinator.current_transport([1]) is None and made == ["duplicate", [1, 2]], "a group of one needs none"
     group = _coordinator.current_group([1])
     assert isinstance(group.transport, LoopbackTransport) and (group.rank, group.size, group.world_rank) == (0, 1, 5)
+    assert made == ["duplicate", [1, 2]], "a group of one needs none"
     assert group.subset and _coordinator.current_group([1, 2]).subset
     assert not _coordinator.current_group().subset and not _coordinator.current_group([0, 1, 2]).subset
 

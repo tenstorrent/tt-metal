@@ -69,10 +69,10 @@ from ._errors import CheckpointError, CheckpointFatalError
 from ._index import FORMAT, VERSION, Entry, FileRecord, Index, _entry_from_json, _entry_to_json, _gc_paused
 from ._layouts import transform_from_json
 from ._planner import TensorInfo, _checked_groups
-from ._ranks import context_rank_and_size, group_members
+from ._ranks import this_group, this_world_rank
 from ._state_dict import is_structural_scalar
 from ._topology import Chunk, Label, crc31
-from ._train_state import DATALOADER_RANKS, RNG_FORMAT, this_world_rank
+from ._train_state import DATALOADER_RANKS, RNG_FORMAT
 
 # The largest payload one transfer can carry: MPI_Send / MPI_Recv take an int count (tt-metal's MPI context throws
 # past INT_MAX). Its length travels through all_gather_int, which carries 64-bit values.
@@ -212,12 +212,6 @@ def _transport(members: tuple[int, ...], rank: int, size: int) -> Transport | No
             raise CheckpointFatalError(_FATAL) from err
         _TRANSPORTS[key] = MpiTransport(context, this_world_rank())
     return _TRANSPORTS[key]
-
-
-def current_transport(ranks: Sequence[int] | None = None) -> Transport | None:
-    """The transport of this process's group (``group_members``), as ``_transport`` makes it."""
-    rank, size = context_rank_and_size()
-    return _transport(group_members(ranks, rank, size), rank, size)
 
 
 class LoopbackTransport:
@@ -417,9 +411,8 @@ def current_group(ranks: Sequence[int] | None = None) -> Group:
             f"an exchange between the ranks already failed in this process ({_FATAL}); no further exchange is "
             "attempted"
         )
-    rank, size = context_rank_and_size()
     try:
-        members = group_members(ranks, rank, size)
+        members, rank, size = this_group(ranks)
     except (TypeError, ValueError) as err:
         raise CheckpointError(f"checking the arguments failed: {describe_error(err)}") from err
     transport = _transport(members, rank, size) or LoopbackTransport(this_world_rank())

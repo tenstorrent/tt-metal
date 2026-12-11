@@ -45,13 +45,12 @@ import warnings
 from typing import Any
 
 import numpy as np
-import ttnn
 
 import ttml
 
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, VersionError
 from ._index import HEADER_NAME, check_json, read_checked_header
-from ._ranks import context_rank_and_size, group_members
+from ._ranks import this_group
 
 TRAIN_STATE_KEY = "train_state"
 RNG_FORMAT = 1
@@ -68,19 +67,12 @@ def _u32_from_hex(text: str) -> np.ndarray:
     return np.frombuffer(bytes.fromhex(text), dtype="<u4")
 
 
-def this_world_rank() -> int:
-    """This process's rank in the MPI world; 0 when no distributed context is initialized."""
-    if ttnn.distributed_context_is_initialized():
-        return int(ttnn.distributed_context_world_rank())
-    return 0
-
-
 def this_position(ranks=None) -> int:
     """This process's position in the group ``ranks`` lists, as ``save`` and ``load`` number it: its index in
     ``ranks`` (ranks of its current context), or its rank in the current context when ``ranks`` is ``None``; 0 without
     a distributed context. A ``ranks`` without this process is a ``ValueError``."""
-    rank, size = context_rank_and_size()
-    return group_members(ranks, rank, size).index(rank)
+    members, rank, _ = this_group(ranks)
+    return members.index(rank)
 
 
 def _mt19937_text_tokens() -> int:
