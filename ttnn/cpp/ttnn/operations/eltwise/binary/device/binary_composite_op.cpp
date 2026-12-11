@@ -10,10 +10,11 @@
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/eltwise/unary/device/pow_int_device_operation.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/operations/eltwise/binary/binary_composite.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -27,7 +28,7 @@
 #include "ttnn/operations/data_movement/unsqueeze/unsqueeze.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include <variant>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 namespace ttnn {
 
@@ -105,6 +106,35 @@ PromotedScalarInput promote_int32_scalar_input(
     auto operation_mem_config =
         operation_input.layout() != input.layout() ? operation_input.memory_config() : output_mem_config;
     return {std::move(operation_input), std::move(operation_sub_core_grids), std::move(operation_mem_config)};
+}
+
+// The float32 quotient lives in the destination's memory layout, because the narrowing typecast requires its
+// input and output layouts to match.
+std::optional<MemoryConfig> rounded_quotient_mem_config(
+    const std::optional<MemoryConfig>& output_mem_config, const std::optional<Tensor>& output_tensor) {
+    if (output_mem_config.has_value() || !output_tensor.has_value()) {
+        return output_mem_config;
+    }
+    return output_tensor->memory_config();
+}
+
+Tensor narrow_rounded_quotient(
+    const Tensor& rounded,
+    DataType dtype,
+    const std::optional<MemoryConfig>& output_mem_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    // Standalone typecast rejects a row-major tensor on a restricted grid; unary TYPECAST stages it in full tiles.
+    if (rounded.layout() == Layout::ROW_MAJOR && sub_core_grids.has_value()) {
+        return unary::detail::unary_impl(
+            rounded,
+            {unary::EltwiseUnaryWithParam{
+                unary::UnaryOpType::TYPECAST, {static_cast<float>(rounded.dtype()), static_cast<float>(dtype)}}},
+            output_mem_config,
+            output_tensor,
+            sub_core_grids);
+    }
+    return ttnn::typecast(rounded, dtype, output_mem_config, output_tensor, sub_core_grids);
 }
 
 Tensor restore_scalar_output_layout(
@@ -397,7 +427,6 @@ Tensor div_scalar_impl(
     // tests/ttnn/unit_tests/operations/eltwise/test_binary_fp32.py. Remove this
     // workaround when #43209 is fixed.
     const bool suppress_fap = fast_and_approximate_mode && input.dtype() == DataType::BFLOAT16;
-    const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
     // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
     // have to agree before either can decide how the quotient is rounded.
@@ -407,13 +436,21 @@ Tensor div_scalar_impl(
     const std::optional<const DataType> requested_dtype =
         output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
 
-    // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
-    // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
-    // integer destination is therefore filled by a typecast after the rounding step.
-    const bool cast_after_rounding = requested_dtype.has_value() && !tt::tt_metal::is_floating_point(*requested_dtype);
+    // The quotient has to stay in float32 until it is rounded. Narrowing it first changes the result: an
+    // integer dtype truncates toward zero, turning floor(-3.5) into -3 instead of -4, and bfloat16 rounds a
+    // quotient just below an integer up onto it, turning floor(386 / 3) into 129 instead of 128. Any other
+    // destination is therefore filled by a typecast after the rounding step.
+    const DataType result_dtype = requested_dtype.value_or(input.dtype());
+    const bool cast_after_rounding = result_dtype != DataType::FLOAT32 &&
+                                     (requested_dtype.has_value() || tt::tt_metal::is_floating_point(input.dtype()));
+    // The FPU x * recip(y) quotient can land just past an integer, which floor/trunc then keep; the quotient that
+    // gets rounded and narrowed must be the exact one, whatever the input dtype.
+    const bool effective_fap = fast_and_approximate_mode && !suppress_fap && !cast_after_rounding;
     const std::optional<const DataType> quotient_dtype =
-        cast_after_rounding ? std::optional<const DataType>{} : output_dtype;
+        cast_after_rounding ? std::optional<const DataType>{DataType::FLOAT32} : output_dtype;
     const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;
+    const std::optional<MemoryConfig> quotient_mem_config =
+        cast_after_rounding ? rounded_quotient_mem_config(output_mem_config, output_tensor) : output_mem_config;
 
     // ttnn::divide's tensor-scalar overload takes no scalar_is_lhs, so go straight to the
     // primitive here to forward it.
@@ -422,7 +459,7 @@ Tensor div_scalar_impl(
         value,
         binary::BinaryOpType::DIV,
         quotient_dtype,
-        output_mem_config,
+        quotient_mem_config,
         quotient_output,
         post_activations,
         lhs_activations,
@@ -433,12 +470,14 @@ Tensor div_scalar_impl(
         scalar_is_lhs);
 
     Tensor rounded = (rounding_mode == "trunc")
-                         ? ttnn::trunc(divided.value(), output_mem_config, quotient_output, sub_core_grids)
-                         : ttnn::floor(divided.value(), output_mem_config, quotient_output, sub_core_grids);
+                         ? ttnn::trunc(divided.value(), quotient_mem_config, quotient_output, sub_core_grids)
+                         : ttnn::floor(divided.value(), quotient_mem_config, quotient_output, sub_core_grids);
     if (!cast_after_rounding) {
         return rounded;
     }
-    return ttnn::typecast(rounded, *requested_dtype, output_mem_config, output_tensor, sub_core_grids);
+    // Release the FLOAT32 quotient before allocating the narrowed output, so only two tensors are live at once.
+    divided.reset();
+    return narrow_rounded_quotient(rounded, result_dtype, output_mem_config, output_tensor, sub_core_grids);
 }
 
 }  // namespace
@@ -604,7 +643,6 @@ Tensor div(
     // tests/ttnn/unit_tests/operations/eltwise/test_binary_fp32.py. Remove this
     // workaround when #43209 is fixed.
     const bool suppress_fap = fast_and_approximate_mode && input_dtype == DataType::BFLOAT16;
-    const bool effective_fap = suppress_fap ? false : fast_and_approximate_mode;
 
     // A preallocated output pins the result dtype exactly like an explicit dtype does, so the two
     // have to agree before either can decide how the quotient is rounded.
@@ -614,19 +652,27 @@ Tensor div(
     const std::optional<const DataType> requested_dtype =
         output_tensor.has_value() ? std::optional<const DataType>{output_tensor->dtype()} : output_dtype;
 
-    // The quotient has to stay in floating point until it is rounded: narrowing it to an integer
-    // dtype first truncates toward zero, which would turn floor(-3.5) into -3 instead of -4. An
-    // integer destination is therefore filled by a typecast after the rounding step.
-    const bool cast_after_rounding = requested_dtype.has_value() && !tt::tt_metal::is_floating_point(*requested_dtype);
+    // The quotient has to stay in float32 until it is rounded. Narrowing it first changes the result: an
+    // integer dtype truncates toward zero, turning floor(-3.5) into -3 instead of -4, and bfloat16 rounds a
+    // quotient just below an integer up onto it, turning floor(386 / 3) into 129 instead of 128. Any other
+    // destination is therefore filled by a typecast after the rounding step.
+    const DataType result_dtype = requested_dtype.value_or(input_a.dtype());
+    const bool cast_after_rounding = result_dtype != DataType::FLOAT32 &&
+                                     (requested_dtype.has_value() || tt::tt_metal::is_floating_point(input_a.dtype()));
+    // The FPU x * recip(y) quotient can land just past an integer, which floor/trunc then keep; the quotient that
+    // gets rounded and narrowed must be the exact one, whatever the input dtype.
+    const bool effective_fap = fast_and_approximate_mode && !suppress_fap && !cast_after_rounding;
     const std::optional<const DataType> quotient_dtype =
-        cast_after_rounding ? std::optional<const DataType>{} : output_dtype;
+        cast_after_rounding ? std::optional<const DataType>{DataType::FLOAT32} : output_dtype;
     const std::optional<Tensor> quotient_output = cast_after_rounding ? std::optional<Tensor>{} : output_tensor;
+    const std::optional<MemoryConfig> quotient_mem_config =
+        cast_after_rounding ? rounded_quotient_mem_config(output_mem_config, output_tensor) : output_mem_config;
 
     std::optional<Tensor> divided = ttnn::divide(
         input_a,
         input_b,
         quotient_dtype,
-        output_mem_config,
+        quotient_mem_config,
         quotient_output,
         post_activations,
         lhs_activations,
@@ -636,12 +682,14 @@ Tensor div(
         sub_device_id);
 
     Tensor rounded = (rounding_mode == "trunc")
-                         ? ttnn::trunc(divided.value(), output_mem_config, quotient_output, sub_core_grids)
-                         : ttnn::floor(divided.value(), output_mem_config, quotient_output, sub_core_grids);
+                         ? ttnn::trunc(divided.value(), quotient_mem_config, quotient_output, sub_core_grids)
+                         : ttnn::floor(divided.value(), quotient_mem_config, quotient_output, sub_core_grids);
     if (!cast_after_rounding) {
         return rounded;
     }
-    return ttnn::typecast(rounded, *requested_dtype, output_mem_config, output_tensor, sub_core_grids);
+    // Release the FLOAT32 quotient before allocating the narrowed output, so only two tensors are live at once.
+    divided.reset();
+    return narrow_rounded_quotient(rounded, result_dtype, output_mem_config, output_tensor, sub_core_grids);
 }
 
 Tensor div_no_nan(
@@ -1062,9 +1110,8 @@ Tensor pow(
     float exponent,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& output_tensor) {
-    float exponent_floor = std::floor(exponent);
-    if (static_cast<std::int32_t>(exponent_floor) == exponent) {
-        std::int32_t exp = exponent;
+    if (ttnn::operations::unary::utils::is_int32_integer(exponent)) {
+        const auto exp = static_cast<std::int32_t>(exponent);
         return pow(input_a, exp, output_mem_config, output_tensor);
     }
     TT_FATAL(
@@ -1302,7 +1349,7 @@ static bool situ_glu_intermediates_fit_l1(const Tensor& gate) {
     const auto& allocator = gate.device()->allocator();
     const uint64_t l1_total = static_cast<uint64_t>(allocator->get_bank_size(tt::tt_metal::BufferType::L1)) *
                               allocator->get_num_banks(tt::tt_metal::BufferType::L1);
-    const uint64_t peak = SITU_GLU_L1_PEAK_INTERMEDIATES * gate.buffer()->size();
+    const uint64_t peak = SITU_GLU_L1_PEAK_INTERMEDIATES * gate.mesh_buffer().device_local_size();
     return peak * SITU_GLU_L1_BUDGET_DEN <= l1_total * SITU_GLU_L1_BUDGET_NUM;
 }
 

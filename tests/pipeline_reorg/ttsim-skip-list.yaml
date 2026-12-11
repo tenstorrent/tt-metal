@@ -13,32 +13,42 @@
 
 wormhole_b0:
   # Job-level timeouts -- can be cut down still
-  - tests/ttnn/unit_tests/base_functionality/test_graph_report.py::test_resnet50_e2e_graph_capture
+  - tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py::test_resnet50_e2e_graph_capture
   - tests/ttnn/unit_tests/operations/conv/test_conv2d.py
-  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
-  - tests/ttnn/unit_tests/operations/eltwise/test_unary_dram_reads.py
   - tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
   - tests/ttnn/unit_tests/operations/pool/test_mpwi.py
   - tests/ttnn/unit_tests/operations/reduce/test_argmax.py
   - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
   - tests/ttnn/unit_tests/operations/reduce/test_topk.py
-  - tests/ttnn/unit_tests/operations/sdpa/test_mla_prefill.py
-  - tests/ttnn/unit_tests/operations/sdpa/test_mla_prefill_v_embedding_space.py
+
+  # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
+  # columns with one NOC read whose source and destination overlap in the same L1.
+  # Issue: https://github.com/tenstorrent/tt-metal/issues/64557
+  # exit: #64557's fix lands; then the file moves back to the timeouts above (it also
+  # takes over 40 minutes on the simulator).
+  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
+
+  # GDN chunk prefill and decode long test cases
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC3]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC4]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC3]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC4]
 
 blackhole:
   # Job-level timeouts
   - tests/ttnn/unit_tests/operations/conv/test_conv2d.py
-  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
-  - tests/ttnn/unit_tests/operations/conv/test_conv_transpose2d.py
-  - tests/ttnn/unit_tests/operations/conv/test_prepare_conv_weights.py
-  - tests/ttnn/unit_tests/operations/eltwise/test_unary_dram_reads.py
   - tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
   - tests/ttnn/unit_tests/operations/pool/test_mpwi.py
   - tests/ttnn/unit_tests/operations/reduce/test_argmax.py
   - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
   - tests/ttnn/unit_tests/operations/reduce/test_topk.py
-  - tests/ttnn/unit_tests/operations/sdpa/test_mla_prefill.py
-  - tests/ttnn/unit_tests/operations/sdpa/test_mla_prefill_v_embedding_space.py
+
+  # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
+  # columns with one NOC read whose source and destination overlap in the same L1.
+  # Issue: https://github.com/tenstorrent/tt-metal/issues/64557
+  # exit: #64557's fix lands; then the file moves back to the timeouts above (it also
+  # takes over 40 minutes on the simulator).
+  - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
 
   # fp8 operands in tensix_elw_op (e.g. src_a_fmt=4 src_b_fmt=10) are not modeled by ttsim
   - tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py
@@ -47,6 +57,71 @@ blackhole:
   # ZEROACC failures
   # https://github.com/tenstorrent/ttsim-private/issues/326
   - tests/ttnn/unit_tests/operations/eltwise/test_broadcast_to.py
+
+  # GDN chunk prefill and decode long test cases
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T128-batch16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T128-batch8]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T256-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T32-batch16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T32-batch8]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=rand-T128-batch16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=rand-T128-batch8]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=rand-T256-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=rand-T32-batch16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=rand-T32-batch8]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference_qwen_family[s0=0-T128-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference_qwen_family[s0=0-T256-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference_qwen_family[s0=rand-T128-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference_qwen_family[s0=rand-T256-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC3]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC4]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC3]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC4]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_scan_mcast_bit_exact[with_initial_state=False-nv1_plain]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_scan_mcast_bit_exact[with_initial_state=True-nv1_plain]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_scan_mcast_repeats
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B1-HV32-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B1-HV40-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B1-HV48-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B1-HV6-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B2-HV32-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B2-HV48-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_gates_vs_golden[B2-HV6-g_bf16]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_key_heads_k_ne_v[path=fused]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_flat_gates.py::test_flat_key_heads_k_ne_v[path=phased]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh120-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh16-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh192-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh4-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh48-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_dispatch[bh64-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_default_geometry_repeats
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_bit_exact_vs_phased[4-5-64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_posted_bit_exact[nv=2-np_producers=7-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_repeats
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_row_local_placement_bit_exact[nv=2-np_producers=7-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_row_major_placement_bit_exact[4-12-2-7-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_transport_bit_exact[nv=2-np_producers=7-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_nv_transport_bit_exact[nv=4-np_producers=5-nc=64-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_above_grid_bit_exact_per_row
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_bit_exact_vs_phased[bh48-plan-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_fused_waves_bit_exact_vs_phased[bh96-plan-NC64]
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_fused.py::test_phased_repeats
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_handoff_checks.py::test_fused_handoff_checks_bit_exact[bh12-auto-
+  - tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_handoff_checks.py::test_fused_handoff_checks_launch_stress
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_bf16_inputs_match_the_golden[bf16_gates-zero_state]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_bf16_inputs_match_the_golden[norm-
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_bf16_inputs_match_the_golden[s0]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_output_tensor_in_q_or_k_buffer[shared=k]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_program_cache_grows_only_with_the_program
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_qk_l2norm_in_kernel_matches_host_norm[shape=kimi_k3_sp8tp4]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_qk_l2norm_in_kernel_matches_host_norm[shape=qwen27b_tp8]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_qk_l2norm_in_kernel_matches_host_norm[shape=qwen35b_a3b_tp4]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_qk_l2norm_in_kernel_matches_host_norm[shape=qwen9b_tp1]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[inplace-
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[ring-
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[zero-
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py::test_every_device_runs_its_own_rows
 
 quasar:
   # ttsim: rv32_v_alu baby-RISC V extension is out of scope.
@@ -63,6 +138,3 @@ quasar:
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_quasar[mathop_formats_dest_acc_sync_input_dims:(<MathOperation.Dropout:"
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_dropout_
-
-  # --- Sanity ttnn sim_quasar tests ---
-  - models/experimental/ops/quasar/tests/yolo_ops/test_softmax.py::test_softmax[l_s-640-dfl-ttnn_mesh_device0]  # #62095: check_fidelity_phase, HiFi4 default with bf16 operands

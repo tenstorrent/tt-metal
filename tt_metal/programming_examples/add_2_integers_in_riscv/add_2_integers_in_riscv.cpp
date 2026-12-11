@@ -4,9 +4,9 @@
 
 #include <cstdint>
 #include <memory>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -31,13 +31,13 @@ int main() {
     // In Metalium, submitting operations to the device is done through a command queue. This includes
     // uploading/downloading data to/from the device, and executing programs.
     // A MeshCommandQueue is a software concept that allows developers to submit operations to a MeshDevice.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // A MeshWorkload is a collection of programs that are executed on a MeshDevice.
     // The specific physical devices that the workload is executed on are determined by the MeshCoordinateRange.
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
     // A Program contains kernels that perform computations or data movement.
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device);
     // We will only be using one Tensix core for this particular example. As Tenstorrent processors are a 2D grid of
     // cores we can specify the core coordinates as (0, 0).
     constexpr CoreCoord core = {0, 0};

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "shape.hpp"
+#include "tt-metalium/vocabulary/shape.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
@@ -107,8 +107,8 @@ std::string ttsl::fmt_detail::to_string(const tt::tt_metal::Shape& shape) {
 }
 
 nlohmann::json ttsl::json::to_json_t<tt::tt_metal::Shape>::operator()(const tt::tt_metal::Shape& shape) const {
-    // view() is a span, which has no to_json overload; serialize an owning container.
-    return ttsl::json::to_json(tt::tt_metal::ShapeBase::Container(shape.view().begin(), shape.view().end()));
+    // An array, as from_json reads: the view is a span, which has no JSON conversion.
+    return ttsl::json::to_json(tt::tt_metal::ShapeBase::Container(shape.cbegin(), shape.cend()));
 }
 
 tt::tt_metal::Shape ttsl::json::from_json_t<tt::tt_metal::Shape>::operator()(const nlohmann::json& json_object) const {

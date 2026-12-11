@@ -6,8 +6,9 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -54,6 +55,10 @@ TransposedShapes transposed_shapes(const Tensor& input_tensor, TransposeOpDim di
         case TransposeOpDim::WH:
             std::swap(output_shape[2], output_shape[3]);
             std::swap(output_padded_shape[2], output_padded_shape[3]);
+            if (input_tensor.layout() == Layout::ROW_MAJOR) {
+                // The kernels stride by logical rows, so the swapped-in column padding must not become row padding.
+                output_padded_shape[2] = output_shape[2];
+            }
             break;
         default: TT_THROW("Unsupported transpose dim"); break;
     }
@@ -169,7 +174,7 @@ NdShardSpec nd_shard_spec_from_legacy(
 
 // Synthesize a shard_spec when the user asks for sharded output without one, so downstream
 // (select_program_factory, compute_output_specs) sees a fully-specified config. Falls back to a
-// fresh full-grid spec when input shard can't be scaled exactly.
+// freshly synthesized spec when input shard can't be scaled exactly.
 MemoryConfig derive_effective_output_memory_config(
     const TransposeDeviceOperation::operation_attributes_t& operation_attributes,
     const TransposeDeviceOperation::tensor_args_t& tensor_args) {
@@ -245,12 +250,11 @@ MemoryConfig derive_effective_output_memory_config(
     const TensorMemoryLayout synthesis_memory_layout =
         preserve_nd_provenance ? input_tensor.memory_config().memory_layout() : output_mem_config.memory_layout();
 
-    // adjust_shard_spec_to_shape preserves the sharding style — only reuse input geometry when
-    // requested output layout matches input's; otherwise generate_transpose_shard_spec builds
-    // fresh. Skipped when preserving ND provenance: this branch requires a legacy shard_spec on
-    // the (ND-only) output_mem_config, which it doesn't have.
+    // Reuse input geometry only when layout and buffer type both match; a buffer-type change (e.g.
+    // L1 input → DRAM output) must synthesize fresh so shards land on the output's grid.
     if (!preserve_nd_provenance && input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+        input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
         auto adjusted = adjust_shard_spec_to_shape(
             input_tensor.shard_spec().value(), input_tensor.padded_shape(), output_padded_shape);
         if (adjusted.has_value()) {
@@ -280,7 +284,11 @@ MemoryConfig derive_effective_output_memory_config(
     // Device-op fallback: use tile-inflated synth so the downstream interleaved factory sees a
     // tensor-width-divisor shard (RM synth can produce a shard_w that doesn't divide tensor_w).
     auto shard_spec = generate_transpose_shard_spec(
-        input_tensor, output_padded_shape, synthesis_memory_layout, synthesis_orientation_hint, OutputTiling::Default);
+        input_tensor,
+        output_padded_shape,
+        synthesis_memory_layout,
+        output_mem_config.buffer_type(),
+        synthesis_orientation_hint);
     if (preserve_nd_provenance) {
         const auto original_strategy = output_mem_config.nd_shard_spec()->shard_distribution_strategy;
         auto rewrapped_config = MemoryConfig(
@@ -317,8 +325,8 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
 
     bool input_height_sharded = native && input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
                                 input_tensor.shard_spec()->shape[1] == input_padded_shape[-1];
-    bool input_width_and_height_fully_in_shard =
-        input_height_sharded && input_tensor.shard_spec()->shape[0] % input_padded_shape[-2] == 0;
+    bool input_width_and_height_fully_in_shard = input_height_sharded && input_padded_shape[-2] > 0 &&
+                                                 input_tensor.shard_spec()->shape[0] % input_padded_shape[-2] == 0;
     bool output_height_sharded = native && output_memory_config.is_sharded() &&
                                  output_memory_config.shard_spec().has_value() &&
                                  output_memory_config.shard_spec()->shape[1] == output_width;
@@ -326,14 +334,25 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
                                 output_memory_config.shard_spec().has_value() &&
                                 output_memory_config.shard_spec()->shape[0] == output_height;
     bool output_width_and_height_fully_in_shard =
-        output_height_sharded && output_memory_config.shard_spec()->shape[0] % output_height == 0;
+        output_height_sharded && output_height > 0 && output_memory_config.shard_spec()->shape[0] % output_height == 0;
     // Second disjunct is TILE-only; the RM branch below dispatches on use_sharded_wh_rm, not use_sharded_wh.
     bool use_sharded_wh =
         native && ((input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard) ||
                    (N == 1 && C == 1 && input_height_sharded && output_width_sharded));
-    // RM factory hardcodes num_hw_blocks_per_core = shard_height/H, so RM demands the fully-in-shard subset.
-    bool use_sharded_wh_rm = native && input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard;
-    bool use_sharded_hc = native && input_height_sharded && output_height_sharded && is_row_major;
+    // RM factory hardcodes num_hw_blocks_per_core = shard_height/H and writes each core's output shard from its own
+    // input shard, so RM demands the fully-in-shard subset with both shards assigned to cores in the same order. Its
+    // reader steps by logical row bytes, so a padded input row pitch must take the interleaved factory.
+    bool use_sharded_wh_rm = native && input_width_and_height_fully_in_shard &&
+                             output_width_and_height_fully_in_shard &&
+                             input_tensor.shard_spec()->orientation == output_memory_config.shard_spec()->orientation &&
+                             input_tensor.logical_shape()[-1] == input_padded_shape[-1];
+    // The HC sharded factory writes output shard i on the core that holds input shard i, so it needs the output
+    // sharded like the input: native already requires the same grid, and this adds shard shape and orientation.
+    bool output_shards_match_input =
+        input_height_sharded && output_height_sharded &&
+        output_memory_config.shard_spec()->shape == input_tensor.shard_spec()->shape &&
+        output_memory_config.shard_spec()->orientation == input_tensor.shard_spec()->orientation;
+    bool use_sharded_hc = output_shards_match_input && is_row_major;
 
     auto parallelization_strategy = get_parallelization_strategy(operation_attributes, tensor_args);
 
@@ -381,6 +400,7 @@ void TransposeDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to transpose need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to transpose need to be allocated in buffers on device!");
+    operations::data_movement::validate_default_tile(input_tensor, "Transpose");
     TT_FATAL(
         !(dim != TransposeOpDim::HC && pad_value != 0.0f),
         "Non-zero padding {} is not supported for any transpose other than HC.",
@@ -393,6 +413,12 @@ void TransposeDeviceOperation::validate_on_program_cache_miss(
     const auto& shape = input_tensor.padded_shape();
     bool row_major = input_tensor.layout() == Layout::ROW_MAJOR;
     uint32_t W = shape[3], H = shape[2];
+    const bool any_sharded = input_tensor.is_sharded() ||
+                             derive_effective_output_memory_config(operation_attributes, tensor_args).is_sharded();
+    TT_FATAL(
+        !(any_sharded && dim == TransposeOpDim::WH) || (H > 0 && W > 0),
+        "Sharded WH transpose requires non-zero H and W, got shape {}",
+        shape);
 
     if (!row_major) {
         TT_FATAL(
@@ -418,7 +444,7 @@ tt::tt_metal::TensorSpec TransposeDeviceOperation::compute_output_specs(
 
     return tt::tt_metal::TensorSpec(
         output_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             input_tensor.dtype(),
             PageConfig(input_tensor.layout()),
             output_mem_config,
@@ -449,15 +475,27 @@ ttnn::Tensor transpose(
     float pad_value,
     bool output_mem_config_is_explicit) {
     using OperationType = ttnn::prim::TransposeDeviceOperation;
-    return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{
+    const auto attributes = [&](const tt::tt_metal::MemoryConfig& mem_config, bool is_explicit) {
+        return OperationType::operation_attributes_t{
             .dim = dim,
-            .output_mem_config = output_mem_config,
+            .output_mem_config = mem_config,
             .pad_value = pad_value,
-            .output_mem_config_is_explicit = output_mem_config_is_explicit,
+            .output_mem_config_is_explicit = is_explicit,
+        };
+    };
+    return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
+        input_tensor,
+        output_mem_config,
+        std::nullopt,
+        [&] {
+            return OperationType::compute_output_specs(
+                attributes(output_mem_config, output_mem_config_is_explicit), TransposeInputs{.input = input_tensor});
         },
-        TransposeInputs{
-            .input = input_tensor,
+        [&](const Tensor& input, const std::optional<tt::tt_metal::MemoryConfig>& explicit_mem_config) {
+            return ttnn::device_operation::launch<OperationType>(
+                explicit_mem_config.has_value() ? attributes(*explicit_mem_config, true)
+                                                : attributes(output_mem_config, output_mem_config_is_explicit),
+                TransposeInputs{.input = input});
         });
 }
 }  // namespace ttnn::prim

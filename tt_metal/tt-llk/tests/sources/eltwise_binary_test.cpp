@@ -21,20 +21,22 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-template <bool Produce, ckernel::BroadcastType BType>
-inline void perf_binary_source_handshakes(
-    const std::uint32_t loop_factor, const std::uint32_t num_tiles, const std::uint32_t num_faces_r, const std::uint32_t num_faces_c)
+template <bool Produce, ckernel::BroadcastType BType, PerfRunType RUN_TYPE>
+inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_t num_tiles, const std::uint32_t num_faces_r, const std::uint32_t num_faces_c)
 {
     const std::uint32_t num_faces = num_faces_r * num_faces_c;
 
+    if constexpr (perf_mock_mop<RUN_TYPE>()) // Wormhole isolate mocks: the handshakes below as one MOP stream (perf.h)
+    {
+        return _perf_mock_binary_<Produce, BType>(loop_factor * num_tiles, num_faces_r, num_faces_c);
+    }
     for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
     {
         for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
         {
             if constexpr (BType == ckernel::BroadcastType::COL)
             {
-                // The COL MOP loads B once per face row, then consumes A once
-                // per face column while retaining B until the row completes.
+                // The COL MOP loads B once per face row, then consumes A once per face column while retaining B until the row completes.
                 for (std::uint32_t face_r = 0; face_r < num_faces_r; ++face_r)
                 {
                     if constexpr (Produce)
@@ -49,9 +51,8 @@ inline void perf_binary_source_handshakes(
                     }
                 }
             }
-            else if constexpr (BType == ckernel::BroadcastType::SCALAR)
+            else if constexpr (BType == ckernel::BroadcastType::SCALAR) // Scalar B remains valid while all A faces are consumed.
             {
-                // Scalar B remains valid while all A faces are consumed.
                 if constexpr (Produce)
                 {
                     _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1);
@@ -63,9 +64,8 @@ inline void perf_binary_source_handshakes(
                     _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1);
                 }
             }
-            else
+            else // NONE and ROW load and clear both sources once per face.
             {
-                // NONE and ROW load and clear both sources once per face.
                 if constexpr (Produce)
                 {
                     _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(num_faces);
@@ -81,6 +81,7 @@ inline void perf_binary_source_handshakes(
 
 #ifdef LLK_TRISC_UNPACK
 
+#include "llk_unpack_A.h"
 #include "llk_unpack_AB.h"
 #include "llk_unpack_common.h"
 #include "params.h"
@@ -101,6 +102,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::Transpose transpose  = UNPACK_TRANSPOSE_FACES ? (UNPACK_TRANSPOSE_WITHIN_FACE ? ckernel::Transpose::Both : ckernel::Transpose::InterFace)
                                                                      : (UNPACK_TRANSPOSE_WITHIN_FACE ? ckernel::Transpose::IntraFace : ckernel::Transpose::None);
     constexpr std::uint32_t num_total_tiles = INPUT_NUM_TILES_IN_BLOCK * INPUT_NUM_BLOCKS;
+#ifdef EN_DEST_REUSE
+    constexpr std::uint32_t output_tiles_in_block = OUTPUT_NUM_TILES_IN_BLOCK;
+#endif
 #else
 #ifdef RUNTIME_FORMATS
     const FormatConfig& formats = params.formats;
@@ -136,6 +140,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::Transpose transpose  = UNPACK_TRANSPOSE_FACES ? (UNPACK_TRANSPOSE_WITHIN_FACE ? ckernel::Transpose::Both : ckernel::Transpose::InterFace)
                                                                  : (UNPACK_TRANSPOSE_WITHIN_FACE ? ckernel::Transpose::IntraFace : ckernel::Transpose::None);
     const std::uint32_t num_total_tiles = INPUT_NUM_TILES_IN_BLOCK * INPUT_NUM_BLOCKS;
+#ifdef EN_DEST_REUSE
+    const std::uint32_t output_tiles_in_block = params.OUTPUT_NUM_TILES_IN_BLOCK;
+#endif
 #endif
 
     {
@@ -164,8 +171,44 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            perf_binary_source_handshakes<true, BROADCAST_TYPE>(LOOP_FACTOR, num_total_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+            perf_binary_mock<true, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_total_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
         }
+#ifdef EN_DEST_REUSE
+        else
+        {
+            // Mirror binary_reuse_dest_tiles: each block seeds its output tiles with a two-operand unpack, then
+            // folds the remaining tiles by unpacking one operand with acc_to_dest while the other source comes from Dest.
+            // DEST_TO_SRCA keeps B in L1 and DEST_TO_SRCB keeps A.
+            static_assert(BROADCAST_TYPE == BroadcastType::NONE, "The dest-reuse fold unpacks without broadcast");
+            LLK_ASSERT(transpose == ckernel::Transpose::None, "The dest-reuse fold unpacks without transpose");
+            constexpr bool acc_to_dest               = true;
+            const std::uint32_t input_tiles_in_block = INPUT_NUM_TILES_IN_BLOCK;
+            const std::uint32_t num_input_blocks     = INPUT_NUM_BLOCKS;
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t block = 0; block < num_input_blocks; ++block)
+                {
+                    const std::uint32_t first = block * input_tiles_in_block;
+                    _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+                    for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
+                    {
+                        _llk_unpack_AB_<BROADCAST_TYPE>(L1_ADDRESS(buffer_A[first + tile]), L1_ADDRESS(buffer_B[first + tile]));
+                    }
+                    // DEST_TO_SRCA folds operand B, so it unpacks with B's formats and shape.
+                    constexpr bool fold_is_b = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA;
+                    const auto fold_src      = fold_is_b ? formats.unpack_B_src : formats.unpack_A_src;
+                    const auto fold_dst      = fold_is_b ? formats.unpack_B_dst : formats.unpack_A_dst;
+                    _llk_unpack_A_init_<BroadcastType::NONE, acc_to_dest, REUSE_DEST_TYPE>(
+                        false /* transpose_of_faces */, false /* transpose_within_face */, fold_is_b ? tensor_shape_b : tensor_shape, fold_src, fold_dst);
+                    for (std::uint32_t tile = output_tiles_in_block; tile < input_tiles_in_block; ++tile)
+                    {
+                        const std::uint32_t address = L1_ADDRESS(fold_is_b ? buffer_B[first + tile] : buffer_A[first + tile]);
+                        _llk_unpack_A_<BroadcastType::NONE, acc_to_dest, REUSE_DEST_TYPE>(address, fold_src, fold_dst);
+                    }
+                }
+            }
+        }
+#else
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
@@ -176,6 +219,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
+#endif
         PROFILER_SYNC();
     }
 }
@@ -247,7 +291,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            perf_binary_source_handshakes<false, BROADCAST_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+            perf_binary_mock<false, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
         }
         else
         {
@@ -287,7 +331,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                                 "Block tile index exceeds maximum destination tiles");
                             _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, BROADCAST_TYPE, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY, REUSE_DEST_TYPE>(
-                                tensor_shape, tile, false /* clear_fp32_dst_acc */);
+                                tensor_shape, tile, true /* clear_fp32_dst_acc */);
                         }
                     }
 
@@ -308,7 +352,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            perf_binary_source_handshakes<false, BROADCAST_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+            perf_binary_mock<false, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
         }
         else
         {
@@ -425,7 +469,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             "Block tile index exceeds maximum destination tiles");
                         _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
                     }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    // Wormhole: every run type that packs releases the dest section as production's tile_regs_release does
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                     {
                         _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }

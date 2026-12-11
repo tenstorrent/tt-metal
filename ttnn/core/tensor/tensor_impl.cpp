@@ -9,8 +9,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "tt-metalium/tensor/host_tensor.hpp"
-#include "tt-metalium/tensor/tensor_apis.hpp"
+#include "tt-metalium/memory/tensor/host_tensor.hpp"
+#include "tt-metalium/memory/tensor/tensor_apis.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
@@ -20,18 +20,19 @@
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
 
-#include "tt-metalium/shape.hpp"
-#include "tt-metalium/math.hpp"
-#include "tt-metalium/distributed_host_buffer.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/memory_pin.hpp"
-#include "tt-metalium/mesh_buffer.hpp"
-#include "tt-metalium/mesh_coord.hpp"
-#include "tt-metalium/mesh_device.hpp"
-#include "tt-metalium/mesh_command_queue.hpp"
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt-metalium/float8.hpp>
+#include "tt-metalium/vocabulary/shape.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/memory/buffer/distributed_host_buffer.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/memory/utils/memory_pin.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
+#include "tt-metalium/execution/mesh_command_queue.hpp"
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/span.hpp>
@@ -40,6 +41,7 @@
 #include <tracy/Tracy.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <internal/mesh_device.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::tensor_impl {
 
@@ -321,10 +323,9 @@ std::string to_string_impl(const ttnn::Tensor& tensor) {
     }
 
     const auto& mesh_device = storage.get_mesh_tensor().device();
-    // TODO: Uncomment after the distributed tensors migration to tt-metal is complete.
-    // if (mesh_device->num_devices() == 1) {
-    //     return to_string<T>(ttnn::distributed::get_device_tensors(cpu_tensor).at(0));
-    // }
+    if (mesh_device.num_devices() == 1) {
+        return to_string_impl<T>(cpu_tensor);
+    }
 
     const ttnn::Tensor row_major_tensor = get_row_major_tensor(cpu_tensor);
     const auto strides = row_major_tensor.tensor_spec().compute_strides();
@@ -420,8 +421,8 @@ tt::tt_metal::HostTensor view(
             ttsl::SmallVector<uint32_t> new_shard_shape =
                 old_rank == 0 ? ttsl::SmallVector<uint32_t>{1, 1}
                               : ttsl::SmallVector<uint32_t>{1, old_nd_spec.shard_shape[-1]};
-            output_memory_config = MemoryConfig(
-                input_memory_config.buffer_type(), old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
+            output_memory_config = input_memory_config.with_nd_shard_spec(
+                old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
         }
     } else {
         bool is_row_major = tensor.layout() == tt::tt_metal::Layout::ROW_MAJOR;
@@ -439,16 +440,19 @@ tt::tt_metal::HostTensor view(
         if (is_row_major && input_memory_config.is_sharded() && changing_last_dim) {
             auto shard_spec = input_memory_config.shard_spec().value();
             auto shard_volume = shard_spec.numel();
+            TT_FATAL(
+                new_padded_shape[-1] > 0,
+                "Cannot reshape a sharded tensor to a zero last dimension, new shape: {}",
+                new_padded_shape);
             shard_spec.shape[1] = new_padded_shape[-1];
             shard_spec.shape[0] = shard_volume / shard_spec.shape[1];
-            output_memory_config =
-                MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
+            output_memory_config = input_memory_config.with_shard_spec(shard_spec);
         }
     }
 
     auto new_spec = tt::tt_metal::TensorSpec(
         new_logical_shape,
-        tt::tt_metal::TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             tensor.dtype(),
             tensor.tensor_spec().page_config(),
             output_memory_config,

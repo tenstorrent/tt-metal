@@ -18,33 +18,38 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import KDAConfig
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric_1d_plain_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     build_layer,
+    kda_device_params,
     mla_row_permutation,
     random_weights,
     read_slab_layer,
     reconstruct_sp_tp_tensor,
     to_sp_input,
 )
-from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import fill_slabs_with_noise, run_kda_chunk, zero_state_like
+from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import fill_slabs_with_noise, run_kda_chunk
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
-    allocate_native_state,
     deallocate_state,
     device_scalar,
 )
+from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import TtK3KdaAttention
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    all_zero_bits,
-    assert_bit_identical,
-    make_actual_start,
-)
 
 pytestmark = run_for_blackhole()
 
+
+def _all_zero_bits(tensor: torch.Tensor) -> bool:
+    """Whether every byte is zero; unlike a value check, ``-0.0`` fails it."""
+    return not torch.any(tensor.detach().contiguous().view(torch.uint8))
+
+
 LAYER = 1
+# A second slab layer ahead of LAYER, so LAYER sits at position 1 of 2: the ops address slot * 2 + 1.
+OTHER_LAYER = 0
 NUM_SLOTS = 2
 # (slot, actual_start, length): users A (slot 0) and B (slot 1) alternate, each continuing its own carry; then
 # user C starts a new request on slot 0, over A's carry.
@@ -58,16 +63,25 @@ def _host(tensor: ttnn.Tensor) -> list[torch.Tensor]:
 @pytest.mark.parametrize(
     "mesh_device,sp_axis,tp_axis,device_params",
     [
-        pytest.param((1, 8), 0, 1, fabric_1d_plain_device_params(), id="sp1tp8"),
-        pytest.param((2, 4), 0, 1, fabric_1d_plain_device_params(), id="sp2tp4"),
+        pytest.param((2, 4), 0, 1, kda_device_params((2, 4)), id="sp2tp4"),
         # Galaxy runs only the production 8x4 TorusXY mesh.
         pytest.param(
             (8, 4),
             0,
             1,
-            torus_xy_device_params(),
+            kda_device_params((8, 4)),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="sp8tp4-torus-xy",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP=4 on the axis-0 line, TP=4 on
+        # the axis-1 ring.
+        pytest.param(
+            (4, 4),
+            0,
+            1,
+            kda_device_params((4, 4)),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -77,14 +91,26 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
     sp = mesh_shape[sp_axis]
     local_rows = 256
     capacity = sp * local_rows
-    # head_dim 128, as Kimi-K3's, so the migration slabs' segment geometry applies and every commit exports.
-    config = KDAConfig(hidden_size=256, num_heads=8, head_k_dim=128, head_v_dim=128, conv_kernel_size=4, norm_eps=1e-5)
+    # head_dim 128, as Kimi-K3's, so the migration slabs' segment geometry applies and every commit exports. One head
+    # per chip: the slabs store each head once on the mesh, so the head count must divide over SP x TP.
+    num_heads = mesh_shape[sp_axis] * mesh_shape[tp_axis]
+    config = KDAConfig(
+        hidden_size=256, num_heads=num_heads, head_k_dim=128, head_v_dim=128, conv_kernel_size=4, norm_eps=1e-5
+    )
     weights = random_weights(config)
-    layer = build_layer(mesh_device, config, weights, sp_axis, tp_axis, active_seq_len=capacity, summary_group_chunks=2)
+    layer = build_layer(
+        mesh_device,
+        config,
+        weights,
+        sp_axis,
+        tp_axis,
+        active_seq_len=capacity,
+        summary_group_chunks=2,
+        convolution_page_channels=KDA_CONVOLUTION_PAGE_CHANNELS,
+    )
     geometry = KdaContractGeometry.from_kda_config(config, mesh_shape=mesh_shape, sp_axis=sp_axis, tp_axis=tp_axis)
-    slabs = KdaStates.allocate(mesh_device, geometry, layer_ids=(LAYER,), num_slots=NUM_SLOTS)
-    scratch = allocate_native_state(mesh_device, geometry)
-    attention = TtK3KdaAttention(layer, LAYER, tp_axis, 1, ttnn.Topology.Linear, scratch)
+    slabs = KdaStates.allocate(mesh_device, geometry, layer_ids=(OTHER_LAYER, LAYER), num_slots=NUM_SLOTS)
+    attention = TtK3KdaAttention(layer, LAYER, tp_axis, 1, ttnn.Topology.Linear)
     dims = [None, None]
     dims[sp_axis], dims[tp_axis] = 2, 3
 
@@ -101,10 +127,10 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
         hidden = torch.randn(1, capacity, config.hidden_size, generator=torch.Generator().manual_seed(300 + index))
         return hidden.bfloat16()[:, mla_row_permutation(start, sp, local_rows)]
 
-    def carries():
+    def carries(layer_idx=LAYER):
         snapshots = []
         for slot in range(NUM_SLOTS):
-            state = read_slab_layer(mesh_device, slabs, slot, LAYER)
+            state = read_slab_layer(mesh_device, slabs, slot, layer_idx)
             snapshots.append(_host(state.recurrent) + _host(state.convolution))
             deallocate_state(state)
         return snapshots
@@ -117,7 +143,7 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
     def fresh_head(index, start, length):
         """The head chunk run by ttKDA itself from a zero carry: what a never-used slot would produce."""
         hidden = to_sp_input(chunk_input(index, start), mesh_device, sp_axis)
-        zero = zero_state_like(scratch)
+        zero = layer.allocate_state()
         bounds = [make_actual_start(mesh_device, value) for value in (start, start + length)]
         output, state = layer.forward(hidden, zero, *bounds)
         result = [valid_output(output, start, length)] + _host(state.recurrent) + _host(state.convolution)
@@ -145,18 +171,19 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
     def check_chunk(label, index, slot, start, before, after):
         other = 1 - slot
         for got, want in zip(after[other], before[other], strict=True):
-            assert_bit_identical(want, got, name=f"{label} chunk {index}: slot {other} must be untouched")
+            assert_equal(want, got, name=f"{label} chunk {index}: slot {other} must be untouched", bitwise=True)
         assert any(
             not torch.equal(got, want) for got, want in zip(after[slot], before[slot], strict=True)
         ), f"{label} chunk {index}: slot {slot} did not advance"
         if start == 0:
             # Nothing reset the slot, so a head that matches the zero-carry run cannot have read it.
             assert not all(
-                all_zero_bits(shard) for shard in before[slot]
+                _all_zero_bits(shard) for shard in before[slot]
             ), f"{label} chunk {index}: head slot {slot} was already zero, so the test cannot see a stale read"
 
     # A stale slot must not pass for a zeroed one: noise in every slot before any request starts.
     fill_slabs_with_noise(mesh_device, slabs, seed=17)
+    other_layer = carries(OTHER_LAYER)
     trace = None
     traced_output = None
     try:
@@ -173,7 +200,9 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
             check_chunk("eager", index, slot, start, before, after)
             if start == 0:
                 for shard, (want, got) in enumerate(zip(fresh_head(index, start, length), observed, strict=True)):
-                    assert_bit_identical(want, got, name=f"eager head chunk {index} slot {slot} vs zero carry {shard}")
+                    assert_equal(
+                        want, got, name=f"eager head chunk {index} slot {slot} vs zero carry {shard}", bitwise=True
+                    )
             eager.append(observed)
 
         # One capture, recorded on slot 0 at a request head. Warm until program and resource state settle
@@ -194,13 +223,24 @@ def test_one_capture_serves_every_slot(mesh_device, sp_axis, tp_axis, device_par
             observed = [valid_output(traced_output, start, length)] + after[slot]
             check_chunk("traced", index, slot, start, before, after)
             for shard, (want, got) in enumerate(zip(eager[index], observed, strict=True)):
-                assert_bit_identical(want, got, name=f"traced chunk {index} slot {slot} shard {shard}")
+                assert_equal(want, got, name=f"traced chunk {index} slot {slot} shard {shard}", bitwise=True)
+
+        # A slot past the slabs (mid-request, so the carry would be read) reads and writes no slab byte.
+        before = carries()
+        stage(0, NUM_SLOTS, capacity, capacity)
+        ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)
+        for slot, (got_slot, want_slot) in enumerate(zip(carries(), before, strict=True)):
+            for got, want in zip(got_slot, want_slot, strict=True):
+                assert_equal(want, got, name=f"out-of-range slot wrote slot {slot}", bitwise=True)
+        # No chunk touched the other layer's entries.
+        for slot, (got_slot, want_slot) in enumerate(zip(carries(OTHER_LAYER), other_layer, strict=True)):
+            for got, want in zip(got_slot, want_slot, strict=True):
+                assert_equal(want, got, name=f"layer {OTHER_LAYER} slot {slot} was written", bitwise=True)
     finally:
         if trace is not None:
             ttnn.release_trace(mesh_device, trace)
         if traced_output is not None:
             ttnn.deallocate(traced_output)
-        deallocate_state(scratch)
         slabs.deallocate()
         for tensor in (input_tt, *metadata):
             ttnn.deallocate(tensor)

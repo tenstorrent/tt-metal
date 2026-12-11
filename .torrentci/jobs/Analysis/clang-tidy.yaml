@@ -1,0 +1,69 @@
+---
+jobs:
+  - id: clang-tidy
+    name: Clang Tidy (Full)
+    description: Full clang-tidy scan of tt-metal (all targets and header sets), warnings as errors
+    timeout: 4h
+    compiler-cache: ccache
+    analysis-cache: ctcache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          # Sized for 16 parallel jobs with a cold ccache.
+          requests:
+            cpu: '16'
+            memory: 20Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 24Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+      CTCACHE_BIN: /opt/venv/bin/clang-tidy-cache
+    # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
+    # a restore only ever found a stale main entry, and a save was never read back (#5428).
+    steps:
+      - id: ctcache
+        kind: shell
+        shell:
+          run:
+            # Not on PyPI; pinned by commit (tag 1.2.0).
+            - uv pip install --quiet "ctcache @ git+https://github.com/matus-chochlik/ctcache.git@e33c063ca6e52b48bcefbc45d46d8c150ffa81ca"
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - mkdir -p .build/clang-tidy/fixes
+            - >-
+              cmake --preset clang-tidy-fix-parallel
+              -DCMAKE_CXX_CLANG_TIDY="$PWD/cmake/clang-tidy-export-fixes-wrapper.sh;$PWD/.build/clang-tidy/fixes;--warnings-as-errors=*"
+              -DCMAKE_C_CLANG_TIDY="$PWD/cmake/clang-tidy-export-fixes-wrapper.sh;$PWD/.build/clang-tidy/fixes;--warnings-as-errors=*"
+              -DTT_USE_SYSTEM_SFPI=ON
+      - id: analyze
+        kind: shell
+        shell:
+          run:
+            # Violations fail compile edges but still export their fixes; the counts below decide the verdict.
+            - ccache -z
+            - build_exit=0; cmake --build --preset clang-tidy-fix-parallel || build_exit=$?
+            - echo "cmake --build exited with $build_exit"
+            - ccache -s
+            # Lookup counters; diagnostic only.
+            - if [ "${CTCACHE_S3_OK:-0}" = 1 ]; then "$CTCACHE_BIN" --print-stats || true; fi
+            - uv pip install --quiet PyYAML
+            - >-
+              violations=$(python3 .github/scripts/clang_tidy_report.py .build/clang-tidy/fixes
+              --format count --repo-root "$PWD")
+            - python3 .github/scripts/clang_tidy_report.py .build/clang-tidy/fixes --format list --repo-root "$PWD"
+            - if [ "$violations" -gt 0 ]; then echo "clang-tidy found $violations violation(s)"; exit 1; fi
+            - if [ "$build_exit" -ne 0 ]; then echo "clang-tidy build failed (exit $build_exit) with no violations"; exit 1; fi
+            - echo "clang-tidy found no violations"

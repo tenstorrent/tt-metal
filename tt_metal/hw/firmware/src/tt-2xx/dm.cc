@@ -18,7 +18,10 @@
 #include "hostdev/dev_msgs.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "api/kernel_thread_globals.h"
+#include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
 // The TensorAccessor address-generator path (internal/tensor/generated_noc_addr.h) only exists with the ATT backend,
 // and ttsim doesn't model the address generators.
@@ -82,6 +85,7 @@ bank_noc_xy_t dram_bank_to_noc_xy[NUM_NOCS][NUM_DRAM_BANKS] __attribute__((used)
 bank_noc_xy_t l1_bank_to_noc_xy[NUM_NOCS][NUM_L1_BANKS] __attribute__((used));
 int32_t bank_to_dram_offset[NUM_DRAM_BANKS] __attribute__((used));
 int32_t bank_to_l1_offset[NUM_L1_BANKS] __attribute__((used));
+uint32_t tensor_prefetcher_signal_noc_xy[NUM_DRAM_BANKS] __attribute__((used));
 
 tt_l1_ptr mailboxes_t* const mailboxes = (tt_l1_ptr mailboxes_t*)(UNCACHED_MEM_MAILBOX_BASE);
 tt_l1_ptr subordinate_map_t* const subordinate_sync = (subordinate_map_t*)mailboxes->subordinate_sync.map;
@@ -157,7 +161,8 @@ overlay::RemapperAPI g_remapper_configurator __attribute__((used));
 volatile TxnDFBDescriptor g_txn_dfb_descriptor[32] __attribute__((used));
 volatile KernelBarrier g_kernel_barrier[NUM_KERNEL_BARRIERS] __attribute__((used));
 thread_local DFBImplicitProgress g_dfb_progress[dfb::NUM_DFBS] __attribute__((used));
-uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
+// Accessed only through the uncached alias, so it must not share a 64B cache line with cached data.
+alignas(64) uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
 
 void device_setup() {
     // instn_buf
@@ -333,6 +338,9 @@ extern "C" uint32_t _start1() {
         } while (READ_REG(NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_TRISC_RESET_PC_OVERRIDE_REG_ADDR) != 0b1111);
         extern uint32_t __ldm_data_start[];
         do_crt1(__ldm_data_start);
+        // do_crt1 cleared the records through the cache. Flush those lines now, so a later eviction cannot
+        // write the zeros over the NONE values stored below.
+        flush_l2_cache_range(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]), sizeof(g_dfb_exit_record));
         volatile uint32_t* const exit_records =
             dfb_l1_uncached_u32_ptr(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]));
         for (uint32_t i = 0; i < dfb::NUM_KERNEL_DM_HARTS * NUM_DFB_POOL_TXN_IDS; i++) {
@@ -370,14 +378,22 @@ extern "C" uint32_t _start1() {
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;
 
     device_setup();
-    // NoC command-buffer state is private to each DM and persists across kernel launches.
     overlay_cmd_buff_init(MEM_NOC_ATOMIC_RET_VAL_ADDR);
     if (hartid > 0) {
         signal_subordinate_completion();
     } else {  // This is DM0
         risc_init();
         noc_bank_table_init(MEM_BANK_TO_NOC_SCRATCH);
+        tensor_prefetcher_signal_table_init(MEM_BANK_TO_NOC_SCRATCH);
         thread_sync_init();
+
+        // Reset all remapper pairs, in case they are in some invalid sticky state left from previous
+        // program runs.
+        for (uint32_t pair = 0; pair < REMAP_NUM_PAIRS; pair++) {
+            WRITE_REG32(REMAP_CLIENT_L_CONFIG_REG_ADDR32(pair), 0u);
+        }
+        // The writes are posted, read back the last one so every clear has fully completed.
+        (void)READ_REG32(REMAP_CLIENT_L_CONFIG_REG_ADDR32(REMAP_NUM_PAIRS - 1));
 
         // Initialize wait for trisc FW
         for (uint32_t i = MaxDMProcessorsPerCoreType; i < MaxNumKernels; i++) {
@@ -386,6 +402,10 @@ extern "C" uint32_t _start1() {
         deassert_trisc();
         DPRINT("DM0-FW: deasserted TRISC\n");
         wait_subordinates();
+#ifdef FDS_SIGNALLING
+        // FDS go groups are the only PLIC sources, and builds without FDS leave the PLIC untouched.
+        init_machine_external_interrupts();
+#endif
         init_go_signalling(mailboxes);
         trigger_sync_register_init();
 #if WATCHER_ASSERT_ENABLED
@@ -397,6 +417,10 @@ extern "C" uint32_t _start1() {
 
         DeviceProfilerInit();
         while (1) {
+            // The next launch does not rewrite these fields, and the previous completion atomic may still be
+            // outstanding.
+            while (!ncrisc_noc_nonposted_atomics_flushed(noc_index));
+            overlay_cmd_buff_restore_launch_state(MEM_NOC_ATOMIC_RET_VAL_ADDR);
             WAYPOINT("GW");
             uint8_t go_message_signal = RUN_MSG_DONE;
             // kernel_configs.preload is last in the launch message. so other data is
@@ -468,8 +492,13 @@ extern "C" uint32_t _start1() {
                     mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
                 }
 
+                // The NoC window opens first so its register reads fall in neither the Tensix counter window nor the
+                // RISC-V monitor window.
+                TileCountersBegin();
+                TileCountersReserve();
                 // The counter window runs from here to StopPerfCounters after wait_subordinates.
                 StartPerfCounters();
+                RiscvPmcBegin();
                 run_triscs(enables);
 
                 // noc_index = launch_msg_address->kernel_config.brisc_noc_id;
@@ -513,6 +542,8 @@ extern "C" uint32_t _start1() {
                         prepare_worker_completion_signal(mailboxes, launch_msg_address, /*wait_for_go=*/true);
                 }
                 wait_subordinates_and_finish_dfbs(implicit_sync_txn_ids);
+                RiscvPmcEnd();
+                TileCountersEnd();
 
                 // Every TRISC is done: the window spans the whole kernel and the TRISC profiler buffers are final.
                 StopPerfCounters();
@@ -523,8 +554,23 @@ extern "C" uint32_t _start1() {
                 // Need to ensure that Remapper state is cleared for next kernel launch
                 // Remapper initialization by DM1 tracks which pairs were configured. This will clear valid bits for all
                 // configured remappings.
-                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw();
+                // Once a pair is off, reset counters 0-15 of each of its ends so the DM and Neo copies agree again.
+                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw(
+                    [](uint32_t client_id, uint32_t counter) {
+                        if (counter < dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
+                            overlay::fast_llk_intf_reset(client_id % overlay::NEO_0, counter);
+                        }
+                    });
+                // Land the resets before DONE is reported.
+                asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
+#if defined(NOC_API_V1)
+                // Plain reads/writes reuse whatever trid is left on the cmd buf. v1 has no per-launch cmd buf restore
+                // (overlay_cmd_buff_restore_launch_state is a stub), and its cmd bufs are shared by all DMs, so reset
+                // here once everyone is done. Doing it at one kernel's exit hangs the DMs still running.
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
+#endif
             }
 
             // Signal host/dispatcher completion after the DM0-FW zone above has finalized, so DM0's markers
@@ -560,6 +606,9 @@ extern "C" uint32_t _start1() {
             }
             asm("nop; nop; nop; nop; nop");
         }
+        // The next read, write, and atomic leave these fields as the previous kernel set them.
+        while (!ncrisc_noc_nonposted_atomics_flushed(noc_index));
+        overlay_cmd_buff_restore_launch_state(MEM_NOC_ATOMIC_RET_VAL_ADDR);
         uint32_t launch_msg_rd_ptr = mailboxes->launch_msg_rd_ptr;
         launch_msg_t* launch_msg = &(mailboxes->launch[launch_msg_rd_ptr]);
 

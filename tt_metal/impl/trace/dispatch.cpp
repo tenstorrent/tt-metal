@@ -5,18 +5,19 @@
 #include <algorithm>
 
 #include <tt_stl/assert.hpp>
-#include "device.hpp"
-#include "mesh_device.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "dispatch/kernels/cq_commands.hpp"
 #include "llrt/hal.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "dispatch/launch_message_ring_buffer_state.hpp"
 #include <tt_stl/strong_type.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include "trace_buffer.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
 #include "dispatch/worker_config_buffer.hpp"
@@ -25,68 +26,14 @@
 
 namespace tt::tt_metal::trace_dispatch {
 
-void reset_host_dispatch_state_for_trace(
-    uint32_t num_sub_devices,
-    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
-    DispatchArray<uint32_t>& expected_num_workers_completed,
-    DispatchArray<WorkerConfigBufferMgr>& config_buffer_mgr,
-    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state_reset,
-    DispatchArray<uint32_t>& expected_num_workers_completed_reset,
-    DispatchArray<WorkerConfigBufferMgr>& config_buffer_mgr_reset) {
-    // Record the original value of expected_num_workers_completed, and reset it to 0.
-    std::copy(
-        expected_num_workers_completed.begin(),
-        expected_num_workers_completed.begin() + num_sub_devices,
-        expected_num_workers_completed_reset.begin());
-    std::fill(expected_num_workers_completed.begin(), expected_num_workers_completed.begin() + num_sub_devices, 0);
-
-    // Record original value of launch msg buffer
-    std::copy(
-        worker_launch_message_buffer_state.begin(),
-        worker_launch_message_buffer_state.begin() + num_sub_devices,
-        worker_launch_message_buffer_state_reset.begin());
-    for (uint32_t i = 0; i < num_sub_devices; ++i) {
-        // Set launch msg wptr to 0. Every time trace runs on device, it will ensure that the workers
-        // reset their rptr to be in sync with device.
-        worker_launch_message_buffer_state[i].reset();
-    }
-    // Record original value of config buffer manager
-    std::copy(config_buffer_mgr.begin(), config_buffer_mgr.begin() + num_sub_devices, config_buffer_mgr_reset.begin());
-    for (uint32_t i = 0; i < num_sub_devices; ++i) {
-        // Sync values in the trace need to match up with the counter starting at 0 again.
-        config_buffer_mgr[i].mark_completely_full(expected_num_workers_completed[i]);
-    }
-}
-
-void load_host_dispatch_state(
-    uint32_t num_sub_devices,
-    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
-    DispatchArray<uint32_t>& expected_num_workers_completed,
-    DispatchArray<WorkerConfigBufferMgr>& config_buffer_mgr,
-    DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state_reset,
-    DispatchArray<uint32_t>& expected_num_workers_completed_reset,
-    DispatchArray<WorkerConfigBufferMgr>& config_buffer_mgr_reset) {
-    std::copy(
-        expected_num_workers_completed_reset.begin(),
-        expected_num_workers_completed_reset.begin() + num_sub_devices,
-        expected_num_workers_completed.begin());
-    std::copy(
-        worker_launch_message_buffer_state_reset.begin(),
-        worker_launch_message_buffer_state_reset.begin() + num_sub_devices,
-        worker_launch_message_buffer_state.begin());
-    std::copy(
-        config_buffer_mgr_reset.begin(), config_buffer_mgr_reset.begin() + num_sub_devices, config_buffer_mgr.begin());
-}
-
 void issue_trace_commands(
     distributed::MeshDevice* mesh_device,
-    SystemMemoryManager& sysmem_manager,
+    HostCq& cq,
     const TraceDispatchMetadata& dispatch_md,
-    uint8_t cq_id,
     const DispatchArray<uint32_t>& expected_num_workers_completed,
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state) {
-    MetalContext& metal_ctx = MetalContext::instance(sysmem_manager.get_context_id());
-    void* cmd_region = sysmem_manager.issue_queue_reserve(dispatch_md.cmd_sequence_sizeB, cq_id);
+    MetalContext& metal_ctx = cq.backing().context();
+    void* cmd_region = cq.issue_queue_reserve(dispatch_md.cmd_sequence_sizeB);
 
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, dispatch_md.cmd_sequence_sizeB);
 
@@ -106,7 +53,7 @@ void issue_trace_commands(
         // Wait to ensure that all kernels have completed. Then send the reset_rd_ptr go_signal.
         command_sequence.add_dispatch_go_signal_mcast(
             expected_num_workers_completed[index],
-            metal_ctx.hal().make_go_msg_u32(
+            cq.backing().env().get_hal().make_go_msg_u32(
                 dev_msgs::RUN_MSG_REPLAY_TRACE, metal_ctx.dispatch_mem_map().get_dispatch_message_update_offset(index)),
             metal_ctx.dispatch_mem_map().get_dispatch_stream_index(index),
             desc.num_traced_programs_needing_go_signal_multicast && mesh_device->impl().has_noc_mcast_txns(id)
@@ -149,12 +96,7 @@ void issue_trace_commands(
     command_sequence.add_prefetch_exec_buf(
         dispatch_md.trace_buffer_address, page_size_log2, dispatch_md.trace_buffer_num_pages);
 
-    sysmem_manager.issue_queue_push_back(dispatch_md.cmd_sequence_sizeB, cq_id);
-
-    sysmem_manager.fetch_queue_reserve_back(cq_id);
-
-    const bool stall_prefetcher = true;
-    sysmem_manager.fetch_queue_write(dispatch_md.cmd_sequence_sizeB, cq_id, stall_prefetcher);
+    cq.publish(dispatch_md.cmd_sequence_sizeB, /*stall_prefetcher=*/true);
 }
 
 uint32_t compute_trace_cmd_size(ContextId context_id, uint32_t num_sub_devices) {

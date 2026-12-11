@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from fast_untilize_common import FAST_UNTILIZE_EXTENDED_CT_DIMS, FAST_UNTILIZE_RT_DIMS
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import get_valid_dest_accumulation_modes
-from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
+from helpers.data_format_inference import (
+    effective_dest_acc,
+    infer_data_formats,
+    unpacks_to_dest,
+)
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
@@ -12,15 +17,14 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
-    BlocksCalculationAlgorithm,
     DestAccumulation,
     DestSync,
     PackUntilizeBenchmark,
     PerfRunType,
 )
 from helpers.param_config import (
-    get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
@@ -32,10 +36,26 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    TILE_COUNT,
     TILE_DST_CT_OFFSET,
     generate_input_dim,
 )
 from helpers.utils import passed_test, result_tensor
+
+# Rows wider than one Dest section, as production untilizes them (up to 16 tiles), at
+# the row counts fast untilize sweeps. Shared with perf_pack_untilize.py.
+PACK_UNTILIZE_WIDE_RT_DIMS = FAST_UNTILIZE_RT_DIMS
+PACK_UNTILIZE_WIDE_CT_DIMS = FAST_UNTILIZE_EXTENDED_CT_DIMS
+# _llk_pack_untilize_init_ static_asserts block_ct_dim <= 8.
+PACK_UNTILIZE_MAX_BLOCK_CT_DIM = 8
+
+
+def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSync.Half):
+    """Largest block that divides the row and fits one Dest section at the Dest
+    width the kernel runs with (the kernel static_asserts both)."""
+    dest_acc = effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+    cap = min(max_dest_tiles(dest_acc, dest_sync), PACK_UNTILIZE_MAX_BLOCK_CT_DIM)
+    return max(d for d in range(1, min(full_ct_dim, cap) + 1) if full_ct_dim % d == 0)
 
 
 @parametrize(
@@ -49,7 +69,12 @@ from helpers.utils import passed_test, result_tensor
         ]  # Pack Untilize doesn't work for block float formats (Bfp8_b); we only include as input format in our test
     ),
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
-    input_dimensions=[[64, 64], [32, 128], [128, 128], [32, 64]],
+    input_dimensions=[[64, 64], [32, 128], [128, 128], [32, 64]]
+    + [
+        [rt * 32, ct * 32]
+        for rt in PACK_UNTILIZE_WIDE_RT_DIMS
+        for ct in PACK_UNTILIZE_WIDE_CT_DIMS
+    ],
     #  TODO add DestSync::Full tests when we have a solution for the static_assert in _llk_pack_untilize_init_ that requires block_ct_dim to be less or equal to 8,
     #  which is currently a limitation for testing DestSync::Full with the Untilize blocks calculation algorithm.
     dest_sync=[DestSync.Half],
@@ -81,9 +106,16 @@ def test_pack_untilize(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
-    if TestConfig.WITH_COVERAGE and input_dimensions == [64, 512]:
+    full_ct_dim = input_dimensions[1] // TILE_DIMENSIONS[1]
+    if block_ct_dim is None:
+        block_ct_dim = pack_untilize_block_ct_dim(
+            formats, dest_acc, full_ct_dim, dest_sync
+        )
+    multi_block_row = block_ct_dim < full_ct_dim
+
+    if TestConfig.WITH_COVERAGE and multi_block_row:
         pytest.skip(
-            "Skipping large dimension test in coverage mode, check issue: #1063 on TT-LLK repo"
+            "Skipping multi-block rows in coverage mode, check issue: #1063 on TT-LLK repo"
         )
 
     if get_chip_architecture() != ChipArchitecture.BLACKHOLE and (
@@ -121,16 +153,28 @@ def test_pack_untilize(
             "Due to hardware limitation, cannot convert 8-bit exponent datums to Float16 without storing them as intermediate Float32 in dest register. Therefore using dest_acc=No is not supported in this case."
         )
 
-    # TODO: Checkout issue #1405 on tt-llk.
+    # TODO: Checkout issue #1405 on tt-llk. It fails on rows split into blocks of 6 or
+    # 8 tiles (first seen at [64, 512]); blocks of up to 4 tiles pass.
     if (
         get_chip_architecture() == ChipArchitecture.WORMHOLE
         and formats.input_format
         in (DataFormat.Float16_b, DataFormat.Float16, DataFormat.Bfp8_b)
         and formats.output_format == DataFormat.Float32
         and dest_acc == DestAccumulation.No
-        and input_dimensions == [64, 512]
+        and multi_block_row
+        and block_ct_dim > 4
     ):
-        pytest.skip("Wormhole pack_untilize does not support this format combination.")
+        pytest.skip(
+            "Wormhole pack_untilize does not support this format combination on rows split into blocks of more than 4 tiles."
+        )
+
+    # TODO: Checkout issue #59140. Blackhole pads each block row slice to 64 B, so an
+    # odd block of Fp8_e4m3 tiles zeroes the first tile of the next row.
+    block_row_bytes = block_ct_dim * TILE_DIMENSIONS[1] * formats.output_format.size
+    if multi_block_row and block_row_bytes % 64 != 0:
+        pytest.skip(
+            "Blackhole pack_untilize overwrites the next row when a block's row slice is not a multiple of 64 B."
+        )
 
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -148,18 +192,6 @@ def test_pack_untilize(
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
-    # _llk_pack_untilize_init_ has a static_assert that checks if block_ct_dim is less or equal to 8.
-    # TODO: Update this logic to accept more than 8 tiles per block if the static_assert changes in the future.
-    if block_ct_dim is None:
-        _, block_ct_dim = get_num_blocks_and_num_tiles_in_block(
-            dest_sync,
-            dest_acc,
-            formats,
-            input_dimensions,
-            TILE_DIMENSIONS,
-            BlocksCalculationAlgorithm.Untilize,
-        )
-
     test_config_kwargs = {
         "test_name": "sources/pack_untilize_test.cpp",
         "formats": formats,
@@ -173,6 +205,7 @@ def test_pack_untilize(
             TILE_DST_CT_OFFSET(tile_dst_ct_offset),
             PACK_UNTILIZE_BENCHMARK(benchmark),
             NUM_FACES(4),
+            TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [],

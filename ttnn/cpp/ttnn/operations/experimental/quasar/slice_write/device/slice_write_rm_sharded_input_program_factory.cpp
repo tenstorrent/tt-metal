@@ -6,24 +6,24 @@
 
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "slice_write_device_operation_types.hpp"
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
 
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 namespace {
 
@@ -34,7 +34,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
     const ttnn::Shape& output_tensor_end,
     const std::vector<CoreCoord>& cores,
     uint32_t max_read_size) {
-    auto* output_buffer = output_tensor.buffer();
+    const auto* output_buffer = &output_tensor.mesh_buffer();
     auto input_shape = input_tensor.logical_shape();
     for (uint32_t i = 0; i < input_shape.rank(); i++) {
         input_shape[i] = output_tensor_end[i] - output_tensor_start[i];
@@ -103,10 +103,8 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
     log_debug(tt::LogOp, "Slice Write Padded Sticks: {}", padded_sticks_str);
     log_debug(tt::LogOp, "Accumulated Input : {}", accumulated_input_total_per_dim);
 
-    using namespace tt::tt_metal::experimental;
-    auto src_buffer_alignment = input_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? hal::get_dram_alignment()
-                                    : hal::get_l1_alignment();
+    using namespace tt::tt_metal;
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
     uint32_t input_row_size_bytes_offset = tt::round_up(input_row_size_bytes, src_buffer_alignment);
     TT_FATAL(
         output_tensor_start[-1] == 0,
@@ -199,7 +197,10 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
         writer_kernel_args[addr_offset] = num_read_per_barrier;
         writer_kernel_args.insert(writer_kernel_args.end(), id_per_dim.begin(), id_per_dim.end());
 
-        ReaderKernelArgs reader_kernel_args = {num_sticks_per_core};
+        // The writer pops whole batches of num_read_per_barrier sticks until it has written num_sticks_this_core.
+        // Push exactly that many: on Quasar a producer waits at kernel end until every pushed entry is popped, so
+        // pushing the full shard hangs on a core whose last rows fall past the slice end.
+        ReaderKernelArgs reader_kernel_args = {tt::round_up(num_sticks_this_core, num_read_per_barrier)};
         ret_val[core_index] = {reader_kernel_args, writer_kernel_args};
         core_index++;
     }
@@ -236,9 +237,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
 
     const uint32_t num_input_sticks_per_core = shard_spec.shape[0];
     const uint32_t input_row_size_bytes = shard_spec.shape[1] * input.element_size();
-    const auto src_buffer_alignment = input.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                          ? ::hal::get_dram_alignment()
-                                          : ::hal::get_l1_alignment();
+    const auto src_buffer_alignment = input.mesh_buffer().alignment();
     const uint32_t input_row_size_bytes_offset = tt::round_up(input_row_size_bytes, src_buffer_alignment);
     const uint32_t max_read_size = 4096;
     const uint32_t num_dims = static_cast<uint32_t>(input_shape.rank());
@@ -306,14 +305,14 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
     // ---- Per-core runtime args ----
     auto per_core = get_slice_write_runtime_args_rm_sharded_input(
         input, output, output_tensor_start, output_tensor_end, iter_cores, max_read_size);
-    const uint32_t out_addr = output.buffer()->address();
+    const uint32_t out_addr = output.mesh_buffer().address();
 
     ProgramRunArgs run_args;
     KernelRunArgs reader_run{.kernel = SW_READER};
     KernelRunArgs writer_run{.kernel = SW_WRITER};
     uint32_t i = 0;
     for (const auto& core : iter_cores) {
-        const auto& r = per_core[i].first;   // {num_sticks_per_core}
+        const auto& r = per_core[i].first;   // {sticks the writer pops}
         const auto& w = per_core[i].second;  // writer args
         KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
         KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;

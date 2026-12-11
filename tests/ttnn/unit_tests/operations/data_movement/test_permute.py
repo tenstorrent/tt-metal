@@ -3,14 +3,37 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
+import re
 import math
 
 import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar, run_for_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    _core_grid,
+    _nd_shards,
+    _ramp_bf16,
+    assert_exact,
+    assert_output_memory_config,
+    bfloat16_with_special_bits,
+    block_shards,
+    contiguous_1d_shards,
+    full_range_input,
+    int8_with_min_value,
+    one_exponent_input,
+    run_padded_width_height_sharded,
+    run_prim_path_permute,
+    run_ragged_nd_shard_transpose,
+)
 
 
 def random_torch_tensor(dtype, shape):
@@ -664,6 +687,26 @@ def test_transpose_wh_tiled_uint32(device, shape):
     assert_equal(t.permute(0, 1, 3, 2), ttnn.to_torch(out))
 
 
+# Output (n, n, 1, 5) tile-pads to (n, n, 32, 32): exactly 2^32 elements at n=2048.
+# The element count is dtype independent: bfloat16 (~8.6 GB output) fits Wormhole n150, fp32 (~16 GB) needs Blackhole.
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(ttnn.bfloat16, id="bfloat16"),
+        pytest.param(ttnn.float32, id="float32", marks=run_for_blackhole("needs ~16 GB DRAM for 2^32 padded elements")),
+    ],
+)
+@pytest.mark.parametrize("n", [2047, 2048])
+def test_permute_tiled_padded_volume_uint32_overflow(device, n, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(n, 5, n, 1)
+    if dtype == ttnn.bfloat16:
+        x = x.to(torch.bfloat16)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    y = ttnn.to_torch(ttnn.permute(t, [2, 0, 3, 1]))
+    assert torch.equal(y, x.permute(2, 0, 3, 1))
+
+
 # TODO: Fix sharded permute bugs for width and block shard strategies
 @pytest.mark.parametrize("shape", [[16, 8, 224, 224]])
 @pytest.mark.parametrize("perm", [[0, 2, 3, 1], [0, 3, 2, 1], [1, 2, 3, 0], [1, 3, 2, 0]])
@@ -821,3 +864,407 @@ def test_permute_cache_miss_different_factory_row_major(device, isolate_program_
     assert_with_pcc(ref2, out2, 0.9999)
 
     assert device.cache_entries_counter.total == 2
+
+
+@pytest.mark.parametrize("shape", [(1, 16, 160, 400), (1, 16, 64, 96), (1, 48, 40, 72), (2, 24, 20, 33)])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32])
+@pytest.mark.parametrize("memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+def test_permute_row_major_channels_last_exact(device, shape, dtype, memory_config):
+    torch.manual_seed(0)
+    torch_input = random_torch_tensor(dtype, shape)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+    output_tensor = ttnn.permute(input_tensor, (0, 2, 3, 1))
+    assert_equal(torch.permute(torch_input, (0, 2, 3, 1)), ttnn.to_torch(output_tensor))
+
+
+def _height_sharded_l1(shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+# A zero-height height-sharded input took `% 0` while choosing the transpose factory and `Hts / Ht` in it.
+def test_transpose_empty_height_sharded(device, expect_error):
+    x = ttnn.from_torch(
+        torch.zeros(1, 1, 0, 32).bfloat16(),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=_height_sharded_l1((32, 32)),
+    )
+    with expect_error(RuntimeError, "Sharded WH transpose requires non-zero H and W"):
+        ttnn.transpose(x, -2, -1)
+
+
+# A sharded output config on an interleaved input reaches the same sharded-transpose shape math.
+def test_transpose_empty_to_sharded_output(device, expect_error):
+    x = ttnn.from_torch(torch.zeros(1, 1, 0, 32).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (32, 32), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    with expect_error(RuntimeError, "Sharded WH transpose requires non-zero H and W"):
+        ttnn.transpose(x, -2, -1, memory_config=mem)
+
+
+_BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+def _docstring_pad_value_dtypes():
+    """Dtypes the ``pad_value`` line of the ttnn.permute docstring says it fills."""
+    line = next(line for line in ttnn.permute.__doc__.splitlines() if line.strip().startswith("pad_value ("))
+    return {getattr(ttnn.DataType, name) for name in re.findall(r"``(\w+)``", line)}
+
+
+@pytest.mark.parametrize("dims", [(2, 1, 0, 3), (0, 2, 3, 1)])
+def test_permute_bfloat4_round_trip(device, dims):
+    """bfloat4_b permutes that reach the primitive go through bfloat16 and come back as bfloat4_b."""
+    input_tensor = ttnn.from_torch(
+        one_exponent_input((2, 3, 32, 64)),
+        dtype=ttnn.bfloat4_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    expected = ttnn.to_torch(input_tensor).permute(dims).contiguous()
+    output_tensor = ttnn.permute(input_tensor, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert output_tensor.dtype == ttnn.bfloat4_b, f"Unexpected dtype: {output_tensor.dtype}"
+    output = ttnn.to_torch(output_tensor)
+    assert output.shape == expected.shape, f"Expected {expected.shape}, got {output.shape}"
+    assert_equal(expected, output)
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.permute))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.permute))
+def test_permute_docstring_supported_inputs(dtype, layout, buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.permute docstring lists.
+
+    Each one also permutes with negative dims and with a permutation that moves the last dimension, and checks
+    ``pad_value``: a TILE output fills the tile padding the permute exposes for the dtypes the docstring's
+    ``pad_value`` line names, and a ROW_MAJOR output has no padding.
+    """
+    check_readable(dtype, layout, buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input((2, 3, 32, 64), dtype), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    # (0, 2, 1, 3) keeps the last dimension in place, so block-float values come back unchanged.
+    expected = ttnn.to_torch(input_tensor).permute(0, 2, 1, 3)
+    output = ttnn.permute(input_tensor, (0, 2, 1, 3), memory_config=memory_config)
+
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config().buffer_type == buffer_type
+    assert_exact(expected, ttnn.to_torch(output))
+
+    assert_exact(expected, ttnn.to_torch(ttnn.permute(input_tensor, (0, -2, 1, -1), memory_config=memory_config)))
+
+    # The output's second-to-last dim is 3, so a TILE output has 29 rows of tile padding to fill.
+    output = ttnn.permute(input_tensor, (0, 2, 1, 3), memory_config=memory_config, pad_value=7.0)
+    assert_exact(expected, ttnn.to_torch(output))
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        assert list(output.padded_shape) == list(output.shape)
+    elif dtype in _docstring_pad_value_dtypes():
+        padded = ttnn.from_device(output).to_torch_with_padded_shape()
+        assert torch.all(padded[..., 3:, :] == 7)
+
+    # (0, 1, 3, 2) moves the last dimension, so values move into new blocks: block floats get values with one exponent.
+    # Quasar keeps BFLOAT16 on SrcA there, so its BFLOAT16 input leaves out NaN and its zeros are compared by value.
+    quasar_bfloat16 = dtype == ttnn.bfloat16 and is_quasar()
+    if dtype in _BLOCK_FLOATS:
+        x = one_exponent_input((2, 3, 32, 64))
+    else:
+        x = full_range_input((2, 3, 32, 64), dtype, nan=not quasar_bfloat16)
+    input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    output = ttnn.permute(input_tensor, (0, 1, 3, 2), memory_config=memory_config)
+    expected = ttnn.to_torch(input_tensor).permute(0, 1, 3, 2)
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not quasar_bfloat16)
+
+
+# Row-major tensors whose rows span several shards, with a shard row that is not a multiple of the buffer alignment
+# (L1: 16 B; DRAM: 32 B on Wormhole, 64 B on Blackhole). The sharded reads and writes cannot split such rows, so
+# permute stages these tensors through interleaved memory.
+def _width_shards(buffer_type, num_shards, shard_shape):
+    # Shards in rows of 8 cores, or on DRAM banks 0 .. num_shards - 1.
+    if buffer_type == ttnn.BufferType.L1 and num_shards > 8:
+        cores = _core_grid(((0, 0), (7, num_shards // 8 - 1)))
+    else:
+        cores = _core_grid(((0, 0), (num_shards - 1, 0)))
+    spec = ttnn.ShardSpec(cores, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, buffer_type, spec)
+
+
+def _assert_subaligned_nd_rows(memory_config):
+    # The case only covers the staging if the derived output's ND shard rows are not 16-byte aligned.
+    nd_spec = memory_config.nd_shard_spec
+    assert nd_spec is not None and (nd_spec.shard_shape[-1] * 2) % 16 != 0, memory_config
+
+
+def test_permute_rm_nd_sharded_subaligned_output_rows(device):
+    x = _ramp_bf16([1, 1, 24, 160])
+    config = _nd_shards([1, 1, 2, 80], _core_grid(((0, 0), (6, 5)), ((0, 6), (5, 6))))
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=config)
+
+    output = ttnn.permute(t, [0, 1, 3, 2])
+
+    _assert_subaligned_nd_rows(output.memory_config())
+    assert_equal(x.permute(0, 1, 3, 2), ttnn.to_torch(output))
+
+
+def test_permute_rm_nd_height_input_subaligned_output_rows(device):
+    # The ND input is HEIGHT sharding ([2, 8] shards of 8-value rows); permute reindexes its ND shard shape into
+    # [8, 2] shards of the output, whose 4-byte rows are split.
+    x = _ramp_bf16([1, 1, 4, 8])
+    t = ttnn.from_torch(
+        x,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=_nd_shards([1, 1, 2, 8], _core_grid(((0, 0), (1, 0)))),
+    )
+
+    output = ttnn.permute(t, (1, 0, 3, 2), memory_config=t.memory_config())
+
+    _assert_subaligned_nd_rows(output.memory_config())
+    assert_equal(x.permute(1, 0, 3, 2), ttnn.to_torch(output))
+
+
+def test_permute_rm_width_sharded_subaligned_input(device):
+    x = _ramp_bf16([2, 2, 32, 64])
+    t = ttnn.from_torch(
+        x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=_width_shards(ttnn.BufferType.L1, 16, [128, 4])
+    )
+
+    output = ttnn.permute(t, (2, 0, 1, 3))
+
+    assert_equal(x.permute(2, 0, 1, 3), ttnn.to_torch(output))
+
+
+def test_permute_rm_subaligned_input_into_aligned_width_shards(device):
+    # The input moves to interleaved memory; the output keeps its sharded config, with aligned 32-byte shard rows.
+    x = _ramp_bf16([1, 2, 32, 64])
+    t = ttnn.from_torch(
+        x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=_width_shards(ttnn.BufferType.L1, 16, [64, 4])
+    )
+    out_config = _width_shards(ttnn.BufferType.L1, 4, [64, 16])
+
+    output = ttnn.permute(t, (1, 0, 2, 3), memory_config=out_config)
+
+    assert output.memory_config() == out_config
+    assert_equal(x.permute(1, 0, 2, 3), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1", "dram"])
+def test_permute_rm_into_width_shards_with_subaligned_rows(device, buffer_type):
+    # 8-byte L1 shard rows, or DRAM shard rows that are 16-byte multiples but not multiples of the DRAM alignment.
+    # ttnn.permute used to reject the L1 config before the device operation could stage it.
+    if buffer_type == ttnn.BufferType.L1:
+        x, dims = _ramp_bf16([1, 2, 32, 64]), (1, 0, 2, 3)
+        out_config = _width_shards(ttnn.BufferType.L1, 16, [64, 4])
+    else:
+        e = 8 if device.arch() == ttnn.device.Arch.WORMHOLE_B0 else 16
+        x, dims = _ramp_bf16([1, 1, 64, 33]).permute(3, 0, 1, 2).contiguous(), (1, 2, 3, 0)
+        out_config = _width_shards(ttnn.BufferType.DRAM, -(-33 // e), [64, e])
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    output = ttnn.permute(t, dims, memory_config=out_config)
+
+    assert output.memory_config() == out_config
+    assert_equal(x.permute(*dims), ttnn.to_torch(output))
+
+
+def test_permute_rm_into_height_shards_with_unaligned_rows(device):
+    # A HEIGHT-sharded output never splits a row, so 8-byte rows are fine; ttnn.permute used to reject them.
+    config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(_core_grid(((0, 0), (3, 0))), [16, 4], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    x = _ramp_bf16([1, 2, 32, 4])
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    output = ttnn.permute(t, (1, 0, 2, 3), memory_config=config)
+
+    assert output.memory_config() == config
+    assert_equal(x.permute(1, 0, 2, 3), ttnn.to_torch(output))
+
+
+def _quasar_bfloat16(dtype):
+    """Quasar keeps BFLOAT16 on SrcA in these kernels, which loses NaN and -0.0 (#67719)."""
+    return dtype == ttnn.bfloat16 and is_quasar()
+
+
+# ROW_MAJOR block shards one row high on two or more shard columns: transpose stages them through interleaved memory
+# (#67023).
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("shard_cols", [2, 4])
+@pytest.mark.parametrize("rows", [2, 3, 4])
+@pytest.mark.parametrize("shard_h", [1, 2], ids=["one_row_shard", "two_row_shard"])
+def test_transpose_wh_rm_into_block_shard_rows(device, shard_h, rows, shard_cols, dtype):
+    special = not _quasar_bfloat16(dtype)
+    out_rows = rows * shard_h
+    x = full_range_input([1, 1, 16 * shard_cols, out_rows], dtype, nan=special)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.transpose(t, -2, -1, memory_config=block_shards((shard_h, 16), rows, shard_cols))
+
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=special)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+def test_transpose_wh_rm_into_folded_nd_shard_rows(device, dtype):
+    special = not _quasar_bfloat16(dtype)
+    # [1, 1, 1, 16] ND shards of 64-wide rows fold the same way as a one-row BLOCK shard.
+    config = contiguous_1d_shards([1, 1, 1, 16], num_cores=4)
+    x = full_range_input([1, 1, 64, 16], dtype, nan=special)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.transpose(t, -2, -1, memory_config=config)
+
+    assert output.memory_config() == config, "transpose changed the requested output configuration"
+    assert_exact(x.transpose(-2, -1), ttnn.to_torch(output), signed_zeros=special)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+def test_permute_rm_from_folded_nd_shard_rows(device, dtype):
+    special = not _quasar_bfloat16(dtype)
+    x = full_range_input([1, 1, 16, 64], dtype, nan=special)
+    t = ttnn.from_torch(
+        x,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=contiguous_1d_shards([1, 1, 1, 16], num_cores=4),
+    )
+
+    output = ttnn.permute(t, (0, 1, 3, 2), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_exact(x.permute(0, 1, 3, 2), ttnn.to_torch(output), signed_zeros=special)
+
+
+# ROW_MAJOR ND shards that don't divide the tensor leave padded rows or columns in the input; with more than one
+# batch the transposed output must not inherit them. A sharded (0, 1, 3, 2) permute is decomposed into
+# ttnn::transpose, so the "permute" case runs the transpose path. This is the smoke subset; the full matrix is in
+# tests/ttnn/nightly/unit_tests/operations/data_movement/test_permute_rm_ragged_nd_shards.py.
+@pytest.mark.parametrize("op", ["transpose", "permute"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("out_config", [None], ids=["default"])
+@pytest.mark.parametrize(
+    "shape, shard_shape, grid",
+    [
+        ([2, 1, 64, 50], [1, 1, 64, 16], ((0, 0), (0, 0))),
+        ([2, 2, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0))),
+        ([2, 2, 70, 50], [1, 1, 8, 16], ((0, 0), (2, 1))),
+        ([2, 2, 64, 48], [1, 1, 64, 16], ((0, 0), (0, 0))),
+    ],
+    ids=["w_ragged", "h_ragged_full_width", "both_ragged_grid", "even"],
+)
+def test_transpose_permute_rm_ragged_nd_shards(device, op, dtype, out_config, shape, shard_shape, grid):
+    run_ragged_nd_shard_transpose(device, op, dtype, out_config, shape, shard_shape, grid)
+
+
+# Sharded permutes that ttnn::permute does not decompose into transposes reach prim::permute, whose readers and
+# writers use noc_async_*_sharded and so depend on the same staging gate.
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("out_config", [None], ids=["default"])
+@pytest.mark.parametrize("dims", [(1, 0, 3, 2), (2, 1, 0, 3), (3, 2, 1, 0)])
+@pytest.mark.parametrize(
+    "shape, shard_shape, grid",
+    [([2, 2, 70, 50], [1, 1, 8, 50], ((0, 0), (0, 0)))],
+    ids=["h_ragged_full_width"],
+)
+def test_permute_rm_ragged_nd_shards_prim_path(device, dims, dtype, out_config, shape, shard_shape, grid):
+    run_prim_path_permute(device, dims, dtype, out_config, shape, shard_shape, grid)
+
+
+# A legacy HEIGHT_SHARDED input whose rows are padded to the shard width, with an output shard whose height divides
+# the logical output height, must not take the native sharded RM factory: its reader steps by logical row bytes.
+@pytest.mark.parametrize("op, dtype", [("transpose", ttnn.bfloat16)])
+@pytest.mark.parametrize("explicit_output_shard", [True, False], ids=["output_shard", "default_output"])
+@pytest.mark.parametrize("shape, in_shard, out_shard", [([2, 1, 64, 48], [128, 64], [96, 64])], ids=["b2_h64"])
+def test_transpose_rm_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard):
+    run_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard)
+
+
+# The output, not the input, is the ragged ND tensor.
+def test_transpose_rm_interleaved_to_ragged_nd_output(device):
+    shape = [2, 2, 70, 50]
+    x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
+    t = ttnn.from_torch(x, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    out_config = _nd_shards([1, 1, 50, 8], _core_grid(((0, 0), (0, 0))))
+    output = ttnn.transpose(t, -2, -1, memory_config=out_config)
+
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
+
+
+# Permutations that reach each compute kernel of permute.
+# Tile routing (interleaved): the last-two swap (0,1,3,2) goes to ttnn::transpose, which reaches
+# TransposeWHProgramFactory; the other tile cases reach prim::permute.
+#   (0,3,1,2) moves one tile dim, so it selects MultiCoreTileRowInvariant with its transpose_wh compute kernel.
+#   (3,2,1,0) moves both, so it selects MultiCoreTiledGeneric (transpose_xw_tiled compute kernel).
+#   A rank 5 last-two swap is not decomposed to transpose, so it reaches MultiCoreTileInvariant with swap_hw
+#   (transpose_wh).
+# Row-major routing (interleaved): (0,1,3,2) and the 2D swap go through ttnn::transpose -> prim::permute ->
+# MultiCoreBlockedGeneric on Wormhole and Blackhole. Blackhole stages 8-bit row-major input through UINT32 only when
+# it is sharded (#61827), so these interleaved cases run the factory itself on both architectures. The 50x70 cases
+# leave partial 32x32 blocks in both dims.
+_COMPUTE_KERNEL_ROUTES = [
+    pytest.param(ttnn.TILE_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2), id="tile_wh"),
+    pytest.param(ttnn.TILE_LAYOUT, [1, 2, 2, 64, 64], (0, 1, 2, 4, 3), id="tile_invariant_rank5"),
+    pytest.param(ttnn.TILE_LAYOUT, [2, 32, 64, 64], (0, 3, 1, 2), id="tile_row_invariant"),
+    pytest.param(ttnn.TILE_LAYOUT, [32, 32, 32, 32], (3, 2, 1, 0), id="tile_generic"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [1, 1, 64, 64], (0, 1, 3, 2), id="row_major_4d"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [64, 64], (1, 0), id="row_major_2d"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [2, 3, 50, 70], (0, 1, 3, 2), id="row_major_4d_partial_blocks"),
+    pytest.param(ttnn.ROW_MAJOR_LAYOUT, [50, 70], (1, 0), id="row_major_2d_partial_blocks"),
+]
+
+
+# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
+@pytest.mark.parametrize("layout, shape, dims", _COMPUTE_KERNEL_ROUTES)
+def test_permute_int8_min_value(device, layout, shape, dims):
+    x = int8_with_min_value(shape)
+    t = ttnn.from_torch(x, dtype=ttnn.int8, layout=layout, device=device)
+
+    got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))
+
+    assert torch.equal(got, x.permute(*dims))
+
+
+# The bh_8bit staging path defaulted the intermediate transpose's DRAM output onto compute cores,
+# landing a height shard on a core with no DRAM bank.
+@run_for_blackhole("bh_8bit RM sharded transpose staging is Blackhole-only")
+def test_permute_rm_dram_height_sharded_uint8(device):
+    shape, dims, num_cores = (2, 64, 32), (2, 1, 0), 4
+    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), True)
+    rows = shape[0] * shape[1]
+    spec = ttnn.ShardSpec(shard_grid, (-(-rows // num_cores), shape[-1]), ttnn.ShardOrientation.ROW_MAJOR)
+    in_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, spec)
+    x = torch.randint(0, 256, shape, dtype=torch.uint8)
+    t = ttnn.from_torch(x, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_config)
+
+    out = ttnn.permute(t, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    assert_equal(x.permute(*dims), ttnn.to_torch(out))
+
+
+# BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
+# is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)"
+)
+@pytest.mark.parametrize("layout, shape, dims", _COMPUTE_KERNEL_ROUTES)
+def test_permute_bfloat16_keeps_bits(device, layout, shape, dims):
+    x = bfloat16_with_special_bits(shape)
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device)
+
+    got = ttnn.to_torch(ttnn.from_device(ttnn.permute(t, dims)).to(ttnn.ROW_MAJOR_LAYOUT))
+
+    assert torch.equal(got.view(torch.int16), x.permute(*dims).contiguous().view(torch.int16))

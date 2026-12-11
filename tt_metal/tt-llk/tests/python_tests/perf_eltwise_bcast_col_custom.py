@@ -4,26 +4,41 @@
 import pytest
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     BroadcastType,
     DestAccumulation,
-    MathFidelity,
     MathOperation,
 )
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import flat_axes, input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
-from helpers.stimuli_config import StimuliConfig
-from test_eltwise_bcast_col_custom import create_eltwise_bcast_col_custom_config
+from test_eltwise_bcast_col_custom import (
+    BCAST_COL_CUSTOM_TILE_DIMENSIONS,
+    _run_eltwise_bcast_col_custom,
+    get_bcast_col_custom_block_shapes,
+)
 
 
 @pytest.mark.perf
 @parametrize(
-    formats=input_output_formats([DataFormat.Float16_b]),
-    mathop=[MathOperation.Elwsub],
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+        ]
+    ),
+    mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    # Narrowed to dest_acc=No, which measures every ct_dim; the functional dest_acc=Yes points
+    # (ct_dim <= 4, and (4, 4)) are correctness coverage only.
     dest_acc=[DestAccumulation.No],
-    math_fidelity=[MathFidelity.LoFi],
+    math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
-    ct_dim=[1, 8],
-    loop_factor=[64],
+    tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
+    **flat_axes(
+        ("ct_dim", "num_blocks"),
+        get_bcast_col_custom_block_shapes(DestAccumulation.No),
+    ),
+    run_types=[ALL_PERF_RUN_TYPES],
+    loop_factor=[32],
+    is_perf=[True],
 )
 def test_perf_eltwise_bcast_col_custom(
     perf_report,
@@ -32,30 +47,24 @@ def test_perf_eltwise_bcast_col_custom(
     dest_acc,
     math_fidelity,
     broadcast_type,
+    tile_dimensions,
     ct_dim,
+    num_blocks,
+    run_types,
     loop_factor,
+    is_perf,
 ):
-    configuration = create_eltwise_bcast_col_custom_config(
+    _run_eltwise_bcast_col_custom(
         formats,
         mathop,
         dest_acc,
         math_fidelity,
         broadcast_type,
+        tile_dimensions,
         ct_dim,
-        ct_dim,
-        StimuliConfig(
-            None,
-            formats.input_format,
-            None,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=ct_dim,
-            tile_count_B=1,
-            tile_count_res=ct_dim,
-        ),
+        num_blocks,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
         loop_factor=loop_factor,
-        is_perf=True,
-        run_types=ALL_PERF_RUN_TYPES,
     )
-
-    configuration.run(perf_report)

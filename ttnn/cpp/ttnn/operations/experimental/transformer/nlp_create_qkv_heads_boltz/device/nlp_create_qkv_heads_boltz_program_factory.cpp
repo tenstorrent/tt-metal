@@ -2,18 +2,21 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "nlp_create_qkv_heads_boltz_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::transformer {
 using namespace tt::constants;
@@ -22,12 +25,8 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// Single source of truth for the Interleaved factory's per-core layout: the work split, the cores in
-// the exact order create_descriptor() emplaces runtime args, and the reader/writer kernel indices
-// (the transpose_wh compute kernels are pushed FIRST, so they shift those indices).
-// create_descriptor() builds from this and override_runtime_arguments() patches from it, so the
-// patched arg slots cannot drift from the baked ones.  Everything here derives from hashed inputs
-// (padded shape, grid, transpose_k_heads), so a cache hit reproduces it identically.
+// The Interleaved factory's per-core layout: the work split and the cores in the exact order
+// create_program_artifacts() emits runtime args.
 struct InterleavedWorkSplit {
     CoreRangeSet all_cores;
     CoreRangeSet core_group_1;
@@ -35,12 +34,10 @@ struct InterleavedWorkSplit {
     uint32_t num_blocks_per_core_group_1 = 0;
     uint32_t num_blocks_per_core_group_2 = 0;
     std::vector<CoreCoord> cores;
-    uint32_t reader_kernel_idx = 0;
-    uint32_t writer_kernel_idx = 1;
 };
 
 InterleavedWorkSplit interleaved_work_split(
-    const NlpCreateHeadsBoltzDeviceOperation::operation_attributes_t& operation_attributes,
+    const NlpCreateHeadsBoltzDeviceOperation::operation_attributes_t& /*operation_attributes*/,
     const NlpCreateHeadsBoltzDeviceOperation::tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor_q;
     const auto& input_shape = input_tensor.padded_shape();
@@ -61,20 +58,28 @@ InterleavedWorkSplit interleaved_work_split(
     for (uint32_t i = 0; i < num_cores; ++i) {
         split.cores.push_back({i / grid_size.y, i % grid_size.y});
     }
-    // One transpose_wh compute kernel per non-empty work group, pushed ahead of reader/writer.
-    const uint32_t num_compute_kernels =
-        operation_attributes.transpose_k_heads ? (split.core_group_2.num_cores() > 0 ? 2u : 1u) : 0u;
-    split.reader_kernel_idx = num_compute_kernels;
-    split.writer_kernel_idx = num_compute_kernels + 1;
     return split;
 }
 
 }  // namespace
 
-ProgramDescriptor NlpCreateHeadsBoltzDeviceOperation::Interleaved::create_descriptor(
+ttnn::device_operation::ProgramArtifacts NlpCreateHeadsBoltzDeviceOperation::Interleaved::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE_1{"compute_1"};
+    const KernelSpecName COMPUTE_2{"compute_2"};
+    const DFBSpecName QV{"qv"};
+    const DFBSpecName K_IN{"k_in"};
+    const DFBSpecName K_OUT{"k_out"};
+    const TensorParamName INPUT_Q{"input_q"};
+    const TensorParamName INPUT_KV{"input_kv"};
+    const TensorParamName Q{"q"};
+    const TensorParamName K{"k"};
+    const TensorParamName V{"v"};
+
     const Tensor& input_tensor = tensor_args.input_tensor_q;
     std::optional<const Tensor> input_tensor_kv = tensor_args.input_tensor_kv;
     const uint32_t num_q_heads = operation_attributes.num_q_heads;
@@ -140,126 +145,229 @@ ProgramDescriptor NlpCreateHeadsBoltzDeviceOperation::Interleaved::create_descri
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor desc;
+    ProgramSpec spec;
+    spec.name = "nlp_create_qkv_heads_boltz_interleaved";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_Q, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = Q, .spec = q.tensor_spec()},
+        TensorParameter{.unique_id = K, .spec = k.tensor_spec()},
+        TensorParameter{.unique_id = V, .spec = v.tensor_spec()},
+    };
+    if (read_from_input_tensor_kv) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = INPUT_KV, .spec = input_tensor_kv.value().tensor_spec()});
+    }
 
     // Compile-time args must match kernel expectations exactly.
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)q_num_tiles,
-        (std::uint32_t)kv_num_tiles,
+    KernelSpec::CompileTimeArgs reader_compile_time_args = {
+        {"q_num_tiles", (std::uint32_t)q_num_tiles},
+        {"kv_num_tiles", (std::uint32_t)kv_num_tiles},
     };
-    tt::tt_metal::TensorAccessorArgs(in0_buffer).append_to(reader_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(read_from_input_tensor_kv ? in1_buffer : nullptr)
-        .append_to(reader_compile_time_args);
 
-    std::vector<uint32_t> writer_compile_time_args = {
-        (std::uint32_t)q_out_h_tiles,
-        (std::uint32_t)q_out_w_tiles,
-        (std::uint32_t)q_out_HtWt,
-        (std::uint32_t)num_q_heads,  // q_out_c
+    KernelSpec::CompileTimeArgs writer_compile_time_args = {
+        {"q_out_h_tiles", (std::uint32_t)q_out_h_tiles},
+        {"q_out_w_tiles", (std::uint32_t)q_out_w_tiles},
+        {"q_out_HtWt", (std::uint32_t)q_out_HtWt},
+        {"q_out_c", (std::uint32_t)num_q_heads},
+        {"kv_out_c", (std::uint32_t)num_kv_heads},
     };
-    tt::tt_metal::TensorAccessorArgs(q_buffer).append_to(writer_compile_time_args);
-    writer_compile_time_args.push_back((std::uint32_t)num_kv_heads);  // kv_out_c placed after q accessor
-    tt::tt_metal::TensorAccessorArgs(k_buffer).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(v_buffer).append_to(writer_compile_time_args);
 
-    KernelDescriptor::Defines reader_defines;
-    KernelDescriptor::Defines writer_defines;
+    WorkUnitSpec work_unit_1{
+        .name = "core_group_1",
+        .kernels = {READER, WRITER},
+        .target_nodes = split.core_group_1,
+    };
+    WorkUnitSpec work_unit_2{
+        .name = "core_group_2",
+        .kernels = {READER, WRITER},
+        .target_nodes = split.core_group_2,
+    };
+
+    KernelSpec::CompilerOptions::Defines reader_defines;
+    KernelSpec::CompilerOptions::Defines writer_defines;
     if (transpose_k_heads) {
-        std::vector<uint32_t> compute_args_core_group_1 = {split.num_blocks_per_core_group_1 * kv_num_tiles};
-        KernelDescriptor compute_desc_1;
-        compute_desc_1.kernel_source = "ttnn/cpp/ttnn/kernel/compute/transpose_wh.cpp";
-        compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc_1.core_ranges = split.core_group_1;
-        compute_desc_1.compile_time_args = std::move(compute_args_core_group_1);
-        compute_desc_1.config = ComputeConfigDescriptor{};
-        desc.kernels.push_back(std::move(compute_desc_1));
+        const bool fp32_dest_acc_en = input_tensor.dtype() == DataType::FLOAT32;
+        ComputeHardwareConfig compute_hw{.enable_32_bit_dest = fp32_dest_acc_en};
+        if (fp32_dest_acc_en) {
+            // A Float32 DFB consumed with 32-bit Dest needs an explicit mode; UnpackToSrc is the legacy default.
+            compute_hw.unpack_modes.emplace(K_IN, UnpackMode::UnpackToSrc);
+        }
+        KernelSpec::CompileTimeArgs compute_args_core_group_1 = {
+            {"NHtWt", split.num_blocks_per_core_group_1 * kv_num_tiles}};
+        KernelSpec compute_1{
+            .unique_id = COMPUTE_1,
+            .source = "ttnn/cpp/ttnn/kernel/compute/transpose_wh_metal2.cpp",
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = K_IN,
+                        .accessor_name = "in",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                    DFBBinding{
+                        .dfb_spec_name = K_OUT,
+                        .accessor_name = "out",
+                        .endpoint_type = DFBEndpointType::PRODUCER,
+                    },
+                },
+            .compile_time_args = std::move(compute_args_core_group_1),
+            .hw_config = compute_hw,
+        };
+        spec.kernels.push_back(std::move(compute_1));
+        work_unit_1.kernels.push_back(COMPUTE_1);
 
         if (split.core_group_2.num_cores() > 0) {
-            std::vector<uint32_t> compute_args_core_group_2 = {split.num_blocks_per_core_group_2 * kv_num_tiles};
-            KernelDescriptor compute_desc_2;
-            compute_desc_2.kernel_source = "ttnn/cpp/ttnn/kernel/compute/transpose_wh.cpp";
-            compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
-            compute_desc_2.core_ranges = split.core_group_2;
-            compute_desc_2.compile_time_args = std::move(compute_args_core_group_2);
-            compute_desc_2.config = ComputeConfigDescriptor{};
-            desc.kernels.push_back(std::move(compute_desc_2));
+            KernelSpec::CompileTimeArgs compute_args_core_group_2 = {
+                {"NHtWt", split.num_blocks_per_core_group_2 * kv_num_tiles}};
+            KernelSpec compute_2{
+                .unique_id = COMPUTE_2,
+                .source = "ttnn/cpp/ttnn/kernel/compute/transpose_wh_metal2.cpp",
+                .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+                .dfb_bindings =
+                    {
+                        DFBBinding{
+                            .dfb_spec_name = K_IN,
+                            .accessor_name = "in",
+                            .endpoint_type = DFBEndpointType::CONSUMER,
+                        },
+                        DFBBinding{
+                            .dfb_spec_name = K_OUT,
+                            .accessor_name = "out",
+                            .endpoint_type = DFBEndpointType::PRODUCER,
+                        },
+                    },
+                .compile_time_args = std::move(compute_args_core_group_2),
+                .hw_config = compute_hw,
+            };
+            spec.kernels.push_back(std::move(compute_2));
+            work_unit_2.kernels.push_back(COMPUTE_2);
         }
 
-        reader_defines.emplace_back("TRANSPOSE_K_HEADS", "1");
-        writer_defines.emplace_back("TRANSPOSE_K_HEADS", "1");
+        reader_defines.emplace("TRANSPOSE_K_HEADS", "1");
+        writer_defines.emplace("TRANSPOSE_K_HEADS", "1");
     }
     if (read_from_input_tensor_kv) {
-        reader_defines.emplace_back("READ_FROM_INPUT_TENSOR_KV", "1");
+        reader_defines.emplace("READ_FROM_INPUT_TENSOR_KV", "1");
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_create_qkv_heads_boltz.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = split.all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.defines = std::move(reader_defines);
-    reader_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
+            "reader_tm_tile_layout_nlp_create_qkv_heads_boltz.cpp",
+        .compiler_options = {.defines = std::move(reader_defines)},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = QV,
+                    .accessor_name = "qv",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = INPUT_Q,
+                    .accessor_name = "input_q",
+                },
+            },
+        .compile_time_args = std::move(reader_compile_time_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks", "in0_tensor_tile_id", "in1_tensor_tile_id"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    if (read_from_input_tensor_kv) {
+        reader.tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = INPUT_KV,
+            .accessor_name = "input_kv",
+        });
+    }
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
-        "writer_tm_tile_layout_nlp_create_qkv_heads_boltz.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = split.all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.defines = std::move(writer_defines);
-    writer_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
+            "writer_tm_tile_layout_nlp_create_qkv_heads_boltz.cpp",
+        .compiler_options = {.defines = std::move(writer_defines)},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = QV,
+                    .accessor_name = "qv",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = Q,
+                    .accessor_name = "q",
+                },
+                TensorBinding{
+                    .tensor_parameter_name = K,
+                    .accessor_name = "k",
+                },
+                TensorBinding{
+                    .tensor_parameter_name = V,
+                    .accessor_name = "v",
+                },
+            },
+        .compile_time_args = std::move(writer_compile_time_args),
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"num_blocks", "q_out_h_dim", "q_out_tensor_tile_id", "k_out_tensor_tile_id", "v_out_tensor_tile_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    // Create circular buffers
+    // Create dataflow buffers
     uint32_t micro_block_size = 1;                 // Num tiles to read/wait for in reader and writer
     uint32_t cb_num_tiles = micro_block_size * 4;  // Quadruple buffer everything
 
     // TODO: Investigate perf allocating full in0_w_tiles with double buffer
     // uint32_t cb1_num_tiles = in0_w_tiles * 2; // double buffer; this runs out of space for generic shapes
-    uint32_t src1_cb_index = 1;  // cb0 is needed for compute if we want to use generic transpose_wh compute kernel
     uint32_t cb1_num_tiles = cb_num_tiles;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = cb1_num_tiles * single_tile_size,
-        .core_ranges = split.all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(src1_cb_index),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = QV,
+        .entry_size = single_tile_size,
+        .num_entries = cb1_num_tiles,
+        .data_format_metadata = cb_data_format,
     });
 
     // If we transpose_k_heads:
-    // - reader will write to cb0, instead of cb1
-    // - compute will wait on cb0 and write to cb16
-    // - writer will wait on cb 16, instead of cb1
+    // - reader will write to k_in, instead of qv
+    // - compute will wait on k_in and write to k_out
+    // - writer will wait on k_out, instead of qv
     if (transpose_k_heads) {
-        uint32_t src0_cb_index = 0;
         uint32_t cb0_num_tiles = cb_num_tiles;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = cb0_num_tiles * single_tile_size,
-            .core_ranges = split.all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(src0_cb_index),
-                .data_format = cb_data_format,
-                .page_size = single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = K_IN,
+            .entry_size = single_tile_size,
+            .num_entries = cb0_num_tiles,
+            .data_format_metadata = cb_data_format,
         });
 
-        uint32_t out_cb_index = 16;
         uint32_t out_cb_num_tiles = cb_num_tiles;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = out_cb_num_tiles * single_tile_size,
-            .core_ranges = split.all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(out_cb_index),
-                .data_format = cb_data_format,
-                .page_size = single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = K_OUT,
+            .entry_size = single_tile_size,
+            .num_entries = out_cb_num_tiles,
+            .data_format_metadata = cb_data_format,
+        });
+
+        reader.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = K_IN,
+            .accessor_name = "k",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+        writer.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = K_OUT,
+            .accessor_name = "k",
+            .endpoint_type = DFBEndpointType::CONSUMER,
         });
     }
 
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t num_blocks_written = 0;
     for (const CoreCoord& core : split.cores) {
         uint32_t num_blocks_per_core = 0;
@@ -280,40 +388,52 @@ ProgramDescriptor NlpCreateHeadsBoltzDeviceOperation::Interleaved::create_descri
                                             ? (num_blocks_written / q_out_h_tiles * kv_out_CHtWt) + q_out_h_dim
                                             : v_out_tensor_tile_id;
 
-        KernelDescriptor::RTArgList reader_rt;
-        reader_rt.reserve(5);
-        reader_rt.push_back(in0_buffer);
-        if (in1_buffer != nullptr) {
-            reader_rt.push_back(in1_buffer);
-        } else {
-            reader_rt.push_back(uint32_t{0});
-        }
-        reader_rt.push_back(num_blocks_per_core);
-        reader_rt.push_back(num_blocks_written * in0_w_tiles);
-        reader_rt.push_back(num_blocks_written * in1_w_tiles);
-        reader_desc.emplace_runtime_args(core, reader_rt);
-
-        writer_desc.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
             core,
             {
-                q_buffer,              // q_tensor_addr
-                k_buffer,              // k_tensor_addr
-                v_buffer,              // v_tensor_addr
-                num_blocks_per_core,   // num_blocks
-                q_out_h_dim,           // q_out_h_dim
-                q_out_tensor_tile_id,  // q_out_tensor_tile_id
-                k_out_tensor_tile_id,  // k_out_tensor_tile_id
-                v_out_tensor_tile_id,  // v_out_tensor_tile_id
+                {"num_blocks", num_blocks_per_core},
+                {"in0_tensor_tile_id", num_blocks_written * in0_w_tiles},
+                {"in1_tensor_tile_id", num_blocks_written * in1_w_tiles},
+            });
+
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"num_blocks", num_blocks_per_core},
+                {"q_out_h_dim", q_out_h_dim},
+                {"q_out_tensor_tile_id", q_out_tensor_tile_id},
+                {"k_out_tensor_tile_id", k_out_tensor_tile_id},
+                {"v_out_tensor_tile_id", v_out_tensor_tile_id},
             });
 
         num_blocks_written += num_blocks_per_core;
     }
 
-    // Pushed after any transpose_wh compute kernel(s), hence split.reader_kernel_idx/writer_kernel_idx.
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.work_units.push_back(std::move(work_unit_1));
+    if (split.core_group_2.num_cores() > 0) {
+        spec.work_units.push_back(std::move(work_unit_2));
+    }
 
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT_Q, tensor_args.input_tensor_q.mesh_tensor()},
+        {Q, q.mesh_tensor()},
+        {K, k.mesh_tensor()},
+        {V, v.mesh_tensor()},
+    };
+    if (read_from_input_tensor_kv) {
+        run_args.tensor_args.emplace(INPUT_KV, tensor_args.input_tensor_kv->mesh_tensor());
+    }
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 namespace {
@@ -375,29 +495,61 @@ std::vector<ShardedCoreArgs> build_sharded_core_args(
         num_kv_heads / (read_from_input_tensor_kv ? input_tensor_kv.value().shard_spec().value().num_cores()
                                                   : input_tensor.shard_spec().value().num_cores());
 
-    uint32_t q_base_addr = input_tensor.buffer()->address();
+    uint32_t q_base_addr = input_tensor.mesh_buffer().address();
     uint32_t k_base_addr = 0;
     if (read_from_input_tensor_kv) {
-        k_base_addr = input_tensor_kv.value().buffer()->address();
+        k_base_addr = input_tensor_kv.value().mesh_buffer().address();
     } else {
         k_base_addr = q_base_addr + per_core_in_q_heads * head_tiles * single_tile_size;
     }
     uint32_t v_base_addr = k_base_addr + (per_core_in_kv_heads * head_tiles * single_tile_size);
 
+    // K/V output cores are a row-major prefix of the Q output grid, so runtime args follow that order.
+    // grid_to_cores() always starts at logical (0, 0) and would miss an offset output grid.
     uint32_t num_cores = std::max(q_cores.num_cores(), k_cores.num_cores());
-    auto core_grid = q_cores.bounding_box();
-    uint32_t num_cores_x = core_grid.end_coord.x + 1, num_cores_y = core_grid.end_coord.y + 1;
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, true);
+    const auto cores = corerange_to_cores(q_cores, num_cores, /*row_wise=*/true);
+    TT_FATAL(
+        cores.size() == num_cores,
+        "Q shard grid must hold {} cores so K/V cores stay a row-major prefix (found {})",
+        num_cores,
+        cores.size());
+
+    // q_x/q_y/kv_x/kv_y index the input cores the kernel remote-reads, so the coordinate tables
+    // describe the input grid: local 0 is its bounding box origin and the kernel wraps rows at its
+    // width. The output grid has no say here: an input narrower than the output (e.g. 2x2 input
+    // feeding an 8x1 output) would otherwise map source shard 2 to (2, 0) instead of (0, 1).
+    const auto& input_grid = input_tensor.shard_spec().value().grid;
+    const auto input_bbox = input_grid.bounding_box();
+    const CoreCoord noc_table_origin = input_bbox.start_coord;
+    const auto input_extent = input_bbox.grid_size();
+    const uint32_t num_cores_x = input_extent.x;
+    const uint32_t num_cores_y = input_extent.y;
+    // The kernel walks source shards in row-major order over that rectangle, so shard i must sit
+    // at (i % width, i / width) from the origin: a row-major fill of the bounding box.
+    {
+        const auto input_cores = corerange_to_cores(input_grid, std::nullopt, /*row_wise=*/true);
+        for (uint32_t i = 0; i < input_cores.size(); ++i) {
+            const CoreCoord expected{noc_table_origin.x + (i % num_cores_x), noc_table_origin.y + (i / num_cores_x)};
+            TT_FATAL(
+                input_cores[i] == expected,
+                "Sharded input grid {} must fill its bounding box in row-major order: shard {} is on {} but the "
+                "remote reads expect {}",
+                input_grid,
+                i,
+                input_cores[i],
+                expected);
+        }
+    }
 
     std::vector<uint32_t> noc_x_coords;
     noc_x_coords.reserve(num_cores_x);
     for (uint32_t x = 0; x < num_cores_x; ++x) {
-        noc_x_coords.push_back(device->worker_core_from_logical_core({x, 0}).x);
+        noc_x_coords.push_back(device->worker_core_from_logical_core({noc_table_origin.x + x, noc_table_origin.y}).x);
     }
     std::vector<uint32_t> noc_y_coords;
     noc_y_coords.reserve(num_cores_y);
     for (uint32_t y = 0; y < num_cores_y; ++y) {
-        noc_y_coords.push_back(device->worker_core_from_logical_core({0, y}).y);
+        noc_y_coords.push_back(device->worker_core_from_logical_core({noc_table_origin.x, noc_table_origin.y + y}).y);
     }
 
     uint32_t remote_q_head_start_idx = 0;
@@ -583,7 +735,7 @@ ProgramDescriptor NlpCreateHeadsBoltzDeviceOperation::Sharded::create_descriptor
     return desc;
 }
 
-// Both overrides run on EVERY program-cache hit, so they patch the cached program in place instead of
+// This override runs on EVERY program-cache hit, so it patches the cached program in place instead of
 // rebuilding the descriptor (a rebuild would pay the cache-MISS host cost — work split, kernel sources,
 // TensorAccessorArgs, a fresh per-core arg vector for every core — on every hit).
 //
@@ -625,34 +777,30 @@ void NlpCreateHeadsBoltzDeviceOperation::Sharded::override_runtime_arguments(
     tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cbs[2]->id(), *std::get<2>(tensor_return_value).buffer());
 }
 
-// The input/output addresses are the leading reader/writer runtime args (emplaced as Buffer* by
-// create_descriptor); every other slot derives from hashed shapes and the work split.  The Interleaved
-// CBs are program-local scratch — none is tensor-pinned, so there is nothing to re-point.
-void NlpCreateHeadsBoltzDeviceOperation::Interleaved::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const operation_attributes_t& operation_attributes,
+// The input/output addresses ride the tensor bindings; every runtime arg derives from hashed shapes and the work
+// split.  The Interleaved DFBs are program-local scratch — none is borrowed, so there is nothing to re-point.
+ProgramRunArgs NlpCreateHeadsBoltzDeviceOperation::Interleaved::override_runtime_arguments(
+    const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    const auto split = interleaved_work_split(operation_attributes, tensor_args);
-    const uint32_t in0_addr = tensor_args.input_tensor_q.buffer()->address();
-    // 0 when there is no kv tensor, matching the literal create_descriptor() bakes into that slot.
-    const uint32_t in1_addr =
-        tensor_args.input_tensor_kv.has_value() ? tensor_args.input_tensor_kv->buffer()->address() : 0;
-    const uint32_t q_addr = std::get<0>(tensor_return_value).buffer()->address();
-    const uint32_t k_addr = std::get<1>(tensor_return_value).buffer()->address();
-    const uint32_t v_addr = std::get<2>(tensor_return_value).buffer()->address();
+    const TensorParamName INPUT_Q{"input_q"};
+    const TensorParamName INPUT_KV{"input_kv"};
+    const TensorParamName Q{"q"};
+    const TensorParamName K{"k"};
+    const TensorParamName V{"v"};
 
-    for (const CoreCoord& core : split.cores) {
-        auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, split.reader_kernel_idx, core);
-        reader_args[0] = in0_addr;  // in0_tensor_addr
-        reader_args[1] = in1_addr;  // in1_tensor_addr
-
-        auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, split.writer_kernel_idx, core);
-        writer_args[0] = q_addr;  // q_tensor_addr
-        writer_args[1] = k_addr;  // k_tensor_addr
-        writer_args[2] = v_addr;  // v_tensor_addr
+    ProgramRunArgs params;
+    params.tensor_args = {
+        {INPUT_Q, tensor_args.input_tensor_q.mesh_tensor()},
+        {Q, std::get<0>(tensor_return_value).mesh_tensor()},
+        {K, std::get<1>(tensor_return_value).mesh_tensor()},
+        {V, std::get<2>(tensor_return_value).mesh_tensor()},
+    };
+    if (tensor_args.input_tensor_kv.has_value()) {
+        params.tensor_args.emplace(INPUT_KV, tensor_args.input_tensor_kv->mesh_tensor());
     }
+    return params;
 }
 
 }  // namespace ttnn::operations::experimental::transformer
