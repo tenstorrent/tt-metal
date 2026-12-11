@@ -713,8 +713,7 @@ void kernel_main() {
                 logical_lt,
                 /*q_base_tiles=*/0,
                 rotated_slots,
-                ksplit_k_range.begin,
-                ksplit_k_range.end,
+                ksplit_k_range,
                 ksplit_active ? ksplit_idx : 0,
                 ksplit_active ? ksplit_count : 1,
                 packed_sources ? packed_source_ids : nullptr,
@@ -874,7 +873,7 @@ void kernel_main() {
                 CircularBuffer(cb_signal).reserve_back(1);
                 CircularBuffer(cb_signal).push_back(1);
             } else {
-                // Reducer: its slice holds the diagonal chunk, so its own state always exists.
+                // Reducer: owns chunk 0, so its state exists.
                 ASSERT(seen_active_iter);
                 constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
                 const AccumulatorHalf incoming = {ksplit_cb_sum_in, cb_max_in, cb_prev_out};

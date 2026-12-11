@@ -2096,8 +2096,7 @@ void sdpa_ring_v2(
     // Rotated Q split only: fixed base range plus this iteration's remainder unit.
     [[maybe_unused]] const RotatedQSlots& rotated_slots = {},
     // K split only: the local K chunks this core attends to (the reader skips the same).
-    const uint32_t k_split_begin = 0,
-    const uint32_t k_split_end = 0xFFFFFFFFu,
+    const ring_joint::KSplitRange k_split = ring_joint::kKSplitAll,
     // Sliding K split only: this core's band of the work plan (ring_joint_ksplit.hpp).
     const uint32_t sliding_split_idx = 0,
     const uint32_t sliding_split_count = 1,
@@ -2236,7 +2235,7 @@ void sdpa_ring_v2(
             }
             return false;
         }
-        if (k_chunk < k_split_begin || k_chunk >= k_split_end) {
+        if (!k_split.contains(k_chunk)) {
             return true;
         }
         if constexpr (chunked_enabled && !has_sliding_window && causal_k_skip) {
