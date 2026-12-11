@@ -57,7 +57,7 @@ on:
       mistral_large_4:
         type: boolean
         default: false
-        description: "Mistral Large 4: 2x[4,4] disaggregated prefill KV accuracy"
+        description: "Mistral Large 4: 2x[4,4] disaggregated prefill KV accuracy + 1M perf"
       llama31:
         type: boolean
         default: false

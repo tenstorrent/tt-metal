@@ -820,7 +820,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 "kimi_k3 sc1_packed",
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
-            ("mistral_large_4", dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4"),
+            ("mistral_large_4", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4_perf"),
             (
                 "glm53",
                 dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1], args=["--variant", "mtp_kv_share"]),
@@ -840,6 +840,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("reporting, not gating", result.stdout)
+        # Mistral-Large-4's accuracy leg is not a perf leg: it passes with no baseline.
+        result, _ = self.run_harness(
+            "mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1], extra_env={"PREFILL_REQUIRE_BASELINE": None}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("has no baseline", result.stdout + result.stderr)
 
     def test_a_stage_split_and_an_eager_run_reach_the_runner_only(self):
         """Stage balancing runs a config with its own split and untraced: both knobs reach every runner rank (tt-run
@@ -1284,6 +1290,32 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f"{model} does not support config '{config}'", result.stderr)
                 self.assertFalse(records)
+
+    def test_ml4_perf_is_a_perf_only_1m_run_of_its_two_4x4_stages_at_glm53s_probes(self):
+        result, records = self.run_harness(
+            "mistral_large_4",
+            config="sc1_4x4_perf",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"TEST_TPS": "1000", "TEST_READY_RANKS": "2"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/mistral_large_4_4x4.json"))
+        # One stock producer process: it feeds the 1M request and drains the acks, no PCC, no KV bars.
+        producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
+        self.assertEqual(producer_mpi[0]["args"][producer_mpi[0]["args"].index("-np") + 1], "1")
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
+        self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 2560))
+        self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/ml4-glm53-1m-text-perf"))
+        self.assertNotIn("PREFILL_KV_ERROR_BARS", producer)
+        self.assertIn("PCC GATE SKIPPED", result.stdout)
+        probes = self.one_record(records, "summary")["args"]
+        probes = probes[probes.index("--probe-chunks") + 1]
+        _, glm_records = self.run_harness("glm53", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
+        glm = self.one_record(glm_records, "summary")["args"]
+        self.assertEqual(probes, glm[glm.index("--probe-chunks") + 1])
 
     def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
         result, records = self.run_harness("glm54")

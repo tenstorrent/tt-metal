@@ -1831,13 +1831,16 @@
 
 
 # Mistral Large 4, launched as the GLM-5.3 SC1 job above: all 72 layers as two 4x4 stages (35 + 37 layers at the
-# default cut), one per tray half (the only layout the adapter accepts). One launch, batch 1, against the serving
-# golden: 7680 tokens (three 2,560-token chunks), every layer's KV held to its own PCC and NRMSE bars;
-# chunk time, TTFT and tok/s at @8k held to the perf_baselines.json 14kw band (two-sided), so the job runs on the
-# high-power pool like GLM-5.3's, and a missing baseline fails the job. No 1M request.
-# Reads the prepared 4x4 weight cache and the serving golden under /mnt/weka/model-cache/scratch/mistralai/
-# Mistral-Large-4-Cache and the checkpoint at /mnt/models/mistralai/Mistral-Large-4-1T-A52B (config, LeRoPE alpha).
-- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy + perf 7.5k@2.5k, batch 1, SC1"
+# default cut), one per tray half (the only layout the adapter accepts). Two launches. [1/2] accuracy (sc1_4x4), batch
+# 1, against the serving golden: 7680 tokens (three 2,560-token chunks), every layer's KV held to its own PCC and NRMSE
+# bars; no perf gate. [2/2] perf only (sc1_4x4_perf), as GLM-5.4's legs: a 1M request of real text (the golden's 8192
+# prompt tokens, then GLM-5.3's 1M CI text re-tokenized for this model), timed at GLM-5.3 sc1_4x4's probes and gated
+# two-sided on perf_baselines.json mistral_large_4/sc1_4x4_perf (14kw), so the job runs on the high-power pool, and a
+# missing baseline fails it. [2/2] is skipped when [1/2] fails.
+# Reads the prepared 4x4 weight cache, the serving golden and the 1M perf text under /mnt/weka/model-cache/scratch/
+# mistralai/Mistral-Large-4-Cache and the checkpoint at /mnt/models/mistralai/Mistral-Large-4-1T-A52B (config, LeRoPE
+# alpha).
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k + perf 1M@2.5k, batch 1, SC1"
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1846,16 +1849,20 @@
     fi
     cd "${TT_METAL_HOME}"
     export TABLE_WAIT_SECS=1500
-    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 30 * 60 ))  # the bh_sc1_high_power timeout below
-    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 55 * 60 ))  # the bh_sc1_high_power timeout below
+    echo "===== [1/2] (Mistral-Large-4) 2x[4,4] KV accuracy 7.5k@2.5k ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4 || exit $?
+    echo "===== [2/2] (Mistral-Large-4) 2x[4,4] perf 1M@2.5k ====="
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4_perf
   test_type: ml4_prefill_runner
   test_tags: [mistral_large_4, runner, kv_cache]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
-      # 8.8 min of device lock locally (a 130 W Galaxy, weights in the page cache, tt-smi -r included);
-      # 30 leaves room for a cold read of the 593 GB weight cache from Weka (each rank reads its 35 or 37 layers).
-      timeout: 30
+      # Locally (a 130 W Galaxy, weights in the page cache, tt-smi -r included) [1/2] holds the device ~9 min and [2/2]
+      # ~12-13 min. 55 leaves room for a cold read of the 593 GB weight cache from Weka in [1/2] (each rank reads its
+      # 35 or 37 layers); [2/2] reads it warm.
+      timeout: 55
       tier: 1
       release_ready: false
   owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic

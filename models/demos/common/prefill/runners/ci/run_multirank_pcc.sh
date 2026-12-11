@@ -23,10 +23,10 @@ RUN_NAME="${MODEL}${VARIANT}"
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
 # Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
-# galaxy (its manifest: cut 35).
+# galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
-  mistral_large_4)     MODEL_CONFIGS="sc1_4x4" ;;
+  mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -412,22 +412,35 @@ case "${MODEL}" in
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
-    # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
-    # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
-    # read the same minima with bit-identical KV dumps. So no run-to-run or host spread was seen at 4 digits; 0.97
-    # leaves ~0.01 below rank 1's minimum for one.
-    PCC_THRESHOLD=0.97
-    # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
-    # held to their own PCC and NRMSE, measured on clean runs of this leg.
-    KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
-    # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
-    REQUEST_LEN=7680
     CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
     PP_4X4_HOSTS=1
     PP_RANKS=2
     ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
     PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
     RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
+    if [ "${CONFIG}" = sc1_4x4_perf ]; then
+      # Perf only, as GLM-5.4's legs: a 1,044,480-token request of real text and real weights, timed at the probes
+      # GLM-5.3's sc1_4x4 gates (the same request length and 2560-token chunks) and gated two-sided on
+      # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is the
+      # serving golden's 8192 prompt tokens followed by GLM-5.3's 1M CI text re-tokenized for this model
+      # (ml4-glm53-1m-text-perf/README.md); the producer reads only its token ids.
+      PERF_ONLY=1
+      READY_RANKS=2
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+      PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/ml4-glm53-1m-text-perf;"
+      REQUEST_LEN=1044480
+    else
+      # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
+      # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
+      # read the same minima with bit-identical KV dumps. So no run-to-run or host spread was seen at 4 digits; 0.97
+      # leaves ~0.01 below rank 1's minimum for one.
+      PCC_THRESHOLD=0.97
+      # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
+      # held to their own PCC and NRMSE, measured on clean runs of this leg.
+      KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
+      # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
+      REQUEST_LEN=7680
+    fi
     # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
     # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
     # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
@@ -482,10 +495,11 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's, GLM-5.3's and Mistral-Large-4's legs are all perf legs: one with no baseline fails (after
-# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
-case "${MODEL}" in
-  kimi_k3|kimi_k3_1|glm53|mistral_large_4) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
+# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
+# sc1_4x4 checks accuracy only.
+case "${MODEL}/${CONFIG}" in
+  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
