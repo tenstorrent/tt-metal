@@ -42,6 +42,10 @@ ALWI void reduce_partial_statistics(
         // Publish the sum identity without asking the reduction helper to read zero rows.
         output.reserve_back(1);
         fill_tile_init();
+#ifdef ARCH_QUASAR
+        // Raw pack_tile below; Quasar's pack_tile writes to the DFB the last pack init set up.
+        pack_init(output_id);
+#endif
         tile_regs_acquire();
         fill_tile(0, 0.0f);
         tile_regs_commit();
@@ -498,6 +502,11 @@ void kernel_main() {
                 } else {
                     mul_bcast_rows_init(dfb_input_id, dfb_input_mask_id);
                 }
+#ifdef ARCH_QUASAR
+                // The packs below are raw pack_tile calls, and Quasar's pack_tile writes to the DFB the last
+                // pack init set up (the previous out-block's reduce set it to dfb_ex_partial).
+                pack_init(dfb_x_id);
+#endif
                 dfb_x.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                 for (std::uint32_t i = 0; i < out_block_h_actual; ++i) {
                     // Row-masked set on the batch's final row-tile, so the padding contributes
@@ -648,6 +657,10 @@ void kernel_main() {
                 } else {
                     mul_bcast_rows_init(dfb_xmm_id, dfb_input_mask_id);
                 }
+#ifdef ARCH_QUASAR
+                // Raw pack_tile calls below; the sub above left the packer set up for dfb_xmm.
+                pack_init(dfb_x_id);
+#endif
                 dfb_x.reserve_back(static_cast<uint16_t>(out_block_hw_normal));
                 dfb_xmm.wait_front(static_cast<uint16_t>(out_block_hw_normal));
                 for (std::uint32_t i = 0; i < out_block_h_actual; i++) {
