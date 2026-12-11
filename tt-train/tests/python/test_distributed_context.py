@@ -82,7 +82,14 @@ def test_current_world_refuses_before_initialization(release_metal_env):
         "print('initialized after:', ttnn.distributed_context_is_initialized())\n"
     )
     # Well inside pytest's own 300 s limit, so a hung child reports its output here.
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+    try:
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+    except subprocess.TimeoutExpired as err:
+        # run() killed the child; what it wrote comes back as bytes even with text=True.
+        output = "".join(
+            s.decode(errors="replace") if isinstance(s, bytes) else s or "" for s in (err.stdout, err.stderr)
+        )
+        pytest.fail(f"the child hung for {err.timeout} s; its output:\n{output}")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "refused: the distributed context is not initialized" in proc.stdout, proc.stdout + proc.stderr
     assert "initialized after: False" in proc.stdout, proc.stdout + proc.stderr
