@@ -21,6 +21,7 @@
 #include <mutex>
 #include <tuple>
 #include <numeric>
+#include <unordered_map>
 #include <set>
 #include <stdexcept>
 
@@ -1390,65 +1391,190 @@ std::vector<std::pair<double, Cfg>> bounded_candidates(
 }  // namespace
 
 // ISR-7d (_cost2d.out_write_loads): (busiest door's pages, (eject, pass-through) pages of every NoC link)
+namespace {
+// PSF step 1 (DESIGN.md 2.36): the loads are a function of small integers and the die's column map. The column map is
+// interned once per thread (a geometry id: a short linear search over the maps this thread has seen), the key packed
+// into two words, and the memo thread-local: no lock and no vector compare on the hot path.
+struct OwKey {
+    uint64_t a, b;
+    bool operator==(const OwKey&) const = default;
+};
+struct OwHash {
+    static uint64_t mix(uint64_t x) {  // splitmix64's finalizer: every key bit reaches the low (bucket) bits
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9ull;
+        x ^= x >> 27;
+        x *= 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    }
+    size_t operator()(const OwKey& k) const noexcept { return size_t(mix(k.a ^ mix(k.b))); }
+};
+uint32_t geometry_id(const std::vector<int>& phys_x) {
+    thread_local std::vector<std::vector<int>> seen;
+    thread_local int last = -1;
+    if (last >= 0 && seen[size_t(last)] == phys_x) {
+        return uint32_t(last);
+    }
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] == phys_x) {
+            last = int(i);
+            return uint32_t(i);
+        }
+    }
+    seen.push_back(phys_x);
+    last = int(seen.size() - 1);
+    return uint32_t(last);
+}
+using OwVal = std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>;
+OwVal out_write_loads_uncached(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x);
+}  // namespace
+
 const std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>& out_write_loads(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
-    using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t, uint32_t, std::vector<int>>;
-    using Val = std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>;
-    static std::map<Key, Val> cache;
-    static std::mutex mu;
-    const Key key{Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x};
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        if (auto it = cache.find(key); it != cache.end()) {
-            return it->second;
-        }
+    thread_local std::unordered_map<OwKey, OwVal, OwHash> cache;
+    const uint64_t g = geometry_id(phys_x);
+    // 16 bits each (tile counts < 65536): (Mt, Nt, pcm, pcn) and (nt0, Nt_out, perm, geometry id | tr)
+    const OwKey key{uint64_t(Mt) | uint64_t(Nt) << 16 | uint64_t(pcm) << 32 | uint64_t(pcn) << 48,
+                    uint64_t(nt0) | uint64_t(Nt_out) << 16 | uint64_t(perm) << 32 | (g << 1 | uint64_t(tr)) << 48};
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
     }
-    std::map<noc::Link, int64_t> door, ej, ps;
+    if ((Mt | Nt | pcm | pcn | nt0 | Nt_out | perm) >> 16 || g >= (1u << 15)) {
+        throw std::invalid_argument("out_write_loads: a tile count above 65535");
+    }
+    return cache.emplace(key, out_write_loads_uncached(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x)).first->second;
+}
+
+namespace {
+// PSF step 1: the same loads from dense arrays. A block's page counts per bank are the product of its rows' and columns'
+// residues mod 8 (page m Nt_out + c); a route is a run of x hops on the source row and a run of y hops on the door's
+// column (NoC0 +x then +y, NoC1 -y then -x, both on the torus), added to per-row / per-column cyclic difference arrays;
+// its last hop ends at the door (an eject page), the others are pass-through. Integer counts: the same loads exactly.
+OwVal out_write_loads_uncached(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    constexpr int GX = noc::GX, GY = noc::GY;
+    // [noc][dir 0 = x hop from (x, y), 1 = y hop from (x, y)]: per row y a difference array over x (x hops), per
+    // column x one over y (y hops); eject counts per hop link
+    std::array<std::array<int64_t, GY * (GX + 1)>, 2> dx{};
+    std::array<std::array<int64_t, GX * (GY + 1)>, 2> dy{};
+    std::array<std::array<int64_t, GX * GY>, 4> ejx{};  // [noc * 2 + dir][x * GY + y]
+    std::array<int64_t, 16> door{};
+    auto pm = [](int a, int m) { return ((a % m) + m) % m; };
+    auto run_add = [](int64_t* d, int G, int a, int len, int64_t w) {  // cyclic run of len hops starting at a
+        if (len <= 0) {
+            return;
+        }
+        if (a + len <= G) {
+            d[a] += w;
+            d[a + len] -= w;
+        } else {
+            d[a] += w;
+            d[G] -= w;
+            d[0] += w;
+            d[a + len - G] -= w;
+        }
+    };
     const uint32_t nbx = uint32_t(cdiv(Nt, pcn)), nby = uint32_t(cdiv(Mt, pcm));
     for (uint32_t by = 0; by < nby; ++by) {
+        std::array<int64_t, 8> rows{};
+        for (uint32_t m = by * pcm; m < std::min(Mt, (by + 1) * pcm); ++m) {
+            rows[(int64_t(m) * Nt_out) % 8] += 1;
+        }
         for (uint32_t bx = 0; bx < nbx; ++bx) {
+            std::array<int64_t, 8> cols{};
+            for (uint32_t n = nt0 + bx * pcn; n < nt0 + std::min(Nt, (bx + 1) * pcn); ++n) {
+                cols[(perm ? n / perm : n) % 8] += 1;
+            }
+            std::array<int64_t, 8> hist{};
+            for (int r = 0; r < 8; ++r) {
+                if (rows[r]) {
+                    for (int c = 0; c < 8; ++c) {
+                        hist[(r + c) % 8] += rows[r] * cols[c];
+                    }
+                }
+            }
             const noc::XY src = tr ? noc::XY{phys_x.at(by), int(bx) + 2} : noc::XY{phys_x.at(bx), int(by) + 2};
             const int nc = tr ? 1 : ((bx == 0 || by == 0) ? 0 : 1);
             const auto& EP = nc == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
-            std::array<int64_t, 8> hist{};
-            for (uint32_t m = by * pcm; m < std::min(Mt, (by + 1) * pcm); ++m) {
-                const int64_t base = int64_t(m) * Nt_out;
-                for (uint32_t n = nt0 + bx * pcn; n < nt0 + std::min(Nt, (bx + 1) * pcn); ++n) {
-                    hist[(base + (perm ? n / perm : n)) % 8] += 1;
-                }
-            }
             for (int b = 0; b < 8; ++b) {
-                if (!hist[b]) {
+                const int64_t h = hist[b];
+                if (!h) {
                     continue;
                 }
                 const noc::XY d = EP[b];
-                door[noc::Link::ej(nc, d)] += hist[b];
-                for (const auto& l : noc::route(nc, src, d)) {
-                    if (l.kind == noc::Link::Hop && l.noc == nc) {
-                        (l.b == d ? ej : ps)[l] += hist[b];  // the link ends at the page's door node: an eject page
+                door[size_t(nc * 8 + b)] += h;
+                const auto [sx, sy] = src;
+                const auto [ex, ey] = d;
+                if (nc == 0) {  // +x on row sy, then +y on column ex
+                    const int lx = pm(ex - sx, GX), ly = pm(ey - sy, GY);
+                    run_add(&dx[0][size_t(sy * (GX + 1))], GX, sx, lx, h);
+                    run_add(&dy[0][size_t(ex * (GY + 1))], GY, sy, ly, h);
+                    if (ly > 0) {
+                        ejx[1][size_t(ex * GY + pm(ey - 1, GY))] += h;
+                    } else if (lx > 0) {
+                        ejx[0][size_t(pm(ex - 1, GX) * GY + sy)] += h;
+                    }
+                } else {  // -y on column sx, then -x on row ey: a run of hops from a node toward lower indices
+                    const int ly = pm(sy - ey, GY), lx = pm(sx - ex, GX);
+                    // the y hops leave nodes sy, sy - 1, .., ey + 1: the run starts at ey + 1
+                    run_add(&dy[1][size_t(sx * (GY + 1))], GY, pm(ey + 1, GY), ly, h);
+                    run_add(&dx[1][size_t(ey * (GX + 1))], GX, pm(ex + 1, GX), lx, h);
+                    if (lx > 0) {
+                        ejx[2][size_t(pm(ex + 1, GX) * GY + ey)] += h;
+                    } else if (ly > 0) {
+                        ejx[3][size_t(sx * GY + pm(ey + 1, GY))] += h;
                     }
                 }
             }
         }
     }
-    Val v{0, {}};
-    for (const auto& [l, n] : door) {
+    OwVal v{0, {}};
+    for (const int64_t n : door) {
         v.first = std::max(v.first, n);
     }
-    std::map<noc::Link, std::pair<int64_t, int64_t>> lk_;
-    for (const auto& [l, n] : ej) {
-        lk_[l].first = n;
+    // per hop link (Link order: noc, from node, to node) its (eject, pass-through) pages
+    struct E {
+        int nc, ax, ay, bx, by;
+        int64_t e, p;
+    };
+    std::vector<E> es;
+    for (int nc = 0; nc < 2; ++nc) {
+        for (int y = 0; y < GY; ++y) {  // x hops from (x, y)
+            int64_t run = 0;
+            for (int x = 0; x < GX; ++x) {
+                run += dx[nc][size_t(y * (GX + 1) + x)];
+                if (run) {
+                    const int64_t e = ejx[nc * 2][size_t(x * GY + y)];
+                    const int nx = nc == 0 ? pm(x + 1, GX) : pm(x - 1, GX);
+                    es.push_back({nc, x, y, nx, y, e, run - e});
+                }
+            }
+        }
+        for (int x = 0; x < GX; ++x) {  // y hops from (x, y)
+            int64_t run = 0;
+            for (int y = 0; y < GY; ++y) {
+                run += dy[nc][size_t(x * (GY + 1) + y)];
+                if (run) {
+                    const int64_t e = ejx[nc * 2 + 1][size_t(x * GY + y)];
+                    const int ny = nc == 0 ? pm(y + 1, GY) : pm(y - 1, GY);
+                    es.push_back({nc, x, y, x, ny, e, run - e});
+                }
+            }
+        }
     }
-    for (const auto& [l, n] : ps) {
-        lk_[l].second = n;
+    std::sort(es.begin(), es.end(), [](const E& a, const E& b) {
+        return std::tie(a.nc, a.ax, a.ay, a.bx, a.by) < std::tie(b.nc, b.ax, b.ay, b.bx, b.by);
+    });
+    for (const auto& e : es) {
+        v.second.emplace_back(e.e, e.p);
     }
-    for (const auto& [l, p] : lk_) {
-        v.second.push_back(p);
-    }
-    std::lock_guard<std::mutex> lk(mu);
-    return cache.emplace(key, std::move(v)).first->second;
+    return v;
 }
+}  // namespace
 
 int64_t out_write_pages(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,

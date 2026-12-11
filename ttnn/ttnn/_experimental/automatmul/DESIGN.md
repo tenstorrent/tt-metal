@@ -6409,6 +6409,32 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   GREEN (1434); cost replay 25665 / 25665 GREEN (25660 at ntp: choose's branch and bound visits 5 more calls); die p01t06
   programs + call path GREEN.
 
+### 2.36 Fast planning: the planner's own time (PSF, 2026-12-11)
+
+Goal: a whole shape's plan in about 10 ms cold on one thread for every non-il shape of the release suite, each
+candidate still priced from first principles. Measured offline (no device): the planner's model files built on a Mac
+against stub headers and timed over the suite's 332 runs (`cost::plan_call` / `l1s_choice`, cold = the first call in
+the process; QB2 p03t06 d0 and Galaxy geometries; 10 runs in parallel, one thread each). Harness:
+`scratchpad/psf` of the PSF session (`pharn.cpp`, `run.sh`, `cmp.py`; the audit's `psa` copied). Every step's check:
+each run's pick printed in full (mode, P / cs / ks / variant, every 2D chunk's configuration, the 1D configuration) with
+its price and every chunk's price and clock as exact hex floats, compared with the step before. "il" below = the 22
+runs whose 1D il read prices run (`il_applies()`: il weights and in-place weights with Nt % 8 == 0); out of scope here
+(il_req.hpp, the il path of cost1d.cpp and the il clock belong to the ILFAST work).
+
+| step | non-il median / p90 / max (ms) | il median / p90 / max (ms) | picks and prices |
+|---|---|---|---|
+| base (ILFAST 8280e9a) | 232 / 1395 / 5027 | 6549 / 33131 / 146678 | - |
+| 1 out_write_loads | 193 / 873 / 3021 | (not rerun) | bit-identical, 310 non-il runs |
+
+**Step 1, `cost2d::out_write_loads` (exact).** It was a static `std::map` keyed by a tuple holding the die's column
+vector, under a mutex. Most of its time was not the lookup but its misses: one per (chunk shape, pcm, pcn), each
+walking every output tile and building `noc::route` vectors into `std::map<Link, ...>` (about 100 us on a 4k-row
+shape; 15k misses on l70_ff2_p4k). Now: the key is two packed words (16-bit tile counts and a per-thread geometry id
+for the column map), the memo thread-local (no lock), and a miss is computed from dense arrays: a block's pages per
+bank are its rows' residues x its columns' residues mod 8, each route is one run of x hops and one run of y hops added
+to cyclic difference arrays, the last hop being the eject page. Integer counts, so the loads are the same exactly
+(checked against the map version on 13k random keys, and the suite's picks bit-identical).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
