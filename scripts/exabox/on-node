@@ -62,4 +62,15 @@ esac
 # user on the node: one ttnn process is ~250 threads, so two sessions sharing a node starve JIT compiles
 # ("posix_spawnp: Operation not permitted"). Lift the soft limit to the node's hard limit inside the step, with the
 # builtin value "hard": $(ulimit -Hu) forks first, and past the limit that fork fails and the step never starts.
-exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -S -u hard 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"
+STEP="ulimit -S -u hard 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"
+
+# A machine that cannot be reset (its regions file says "reset": "none": a Galaxy) quarantines a region whose run was
+# killed halfway, and srun cancels the whole step on the SIGTERM a caller's `timeout` (or kill) sends it. There srun
+# runs in its own session under this TERM-ignoring shell: the step ends at its own end or at the runner's own hang
+# detection, and the caller's timeout only returns late (124). SIGKILL of srun, or scancel, still stop it.
+if [ -n "${TT_DEVICE_REGIONS:-}" ] && grep -qE '"reset"[[:space:]]*:[[:space:]]*"none"' "$TT_DEVICE_REGIONS" 2>/dev/null; then
+  trap '' TERM
+  setsid -w srun --jobid="$JOB" --overlap -N1 bash -c "$STEP"
+  exit $?
+fi
+exec srun --jobid="$JOB" --overlap -N1 bash -c "$STEP"
