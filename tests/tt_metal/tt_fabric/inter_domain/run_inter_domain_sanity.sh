@@ -11,6 +11,7 @@
 #   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
 #   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
 #   relaying routers (routing plane mismatch): TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=2,3 TEST=RelayingPlanes
+#     (planes counted per end: both ends agree only on order-preserving wiring, not a cross-wired P300 QuietBox)
 #     its scatter check needs bandwidth telemetry (it skips without, and the full set overflows the router binary):
 #     TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH".
 #     One domain on fewer planes: tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto as
