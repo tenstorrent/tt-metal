@@ -772,6 +772,9 @@ constexpr uint32_t kRelayBytes = kRelayPackets * kRelayPacketSize;
 constexpr uint32_t kRelaySrcOffset = 4096;
 constexpr uint32_t kRelayDstOffset = kRelaySrcOffset + kRelayBytes;
 constexpr uint32_t kRelayMaxSlots = 120;
+// after the slots, a semaphore per slot (16 B apart), for fused writes
+constexpr uint32_t kRelaySemOffset = kRelayMaxSlots * kRelayBytes;
+constexpr uint32_t kRelayRegionBytes = kRelaySemOffset + kRelayMaxSlots * 16;
 
 struct RoutedPort {
     uint64_t asic = 0;
@@ -896,6 +899,8 @@ TEST(InterDomain, RelayingPlanes) {
     if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
         router_config.max_packet_payload_size_bytes = *payload;
     }
+    // TT_INTER_DOMAIN_FUSED=1: each packet's write fused with an increment of its slot's semaphore
+    const bool fused = env_u32("TT_INTER_DOMAIN_FUSED").value_or(0) != 0;
     SetFabricConfig(
         FabricConfig::FABRIC_2D,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
@@ -1264,6 +1269,7 @@ TEST(InterDomain, RelayingPlanes) {
             base + kHeaderOffset,
             kRelayPackets,
             relay_packet,
+            fused ? 1u : 0u,
             0,  // straight out of its chip
             0,
             0,
@@ -1273,7 +1279,8 @@ TEST(InterDomain, RelayingPlanes) {
             to.y,
             to.addr + slot * kRelayBytes,
             to.mesh,
-            to.chip};
+            to.chip,
+            to.addr + kRelaySemOffset + slot * 16};
         append_inter_domain_connection_rt_args(*it, program, core, args);
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
@@ -1283,20 +1290,29 @@ TEST(InterDomain, RelayingPlanes) {
     auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
         // its bytes land first: then the landing chip has forwarded every packet
         uint32_t bad = 0;
+        uint32_t increments = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         do {
             std::vector<uint32_t> got;
+            std::vector<uint32_t> sem;
+            const uint32_t base = rx.at(pr.to_asic).addr;
             tt::tt_metal::detail::ReadFromDeviceL1(
-                device_of.at(pr.to_asic), kCore, rx.at(pr.to_asic).addr + slot * kRelayBytes, peer_relay_bytes, got);
+                device_of.at(pr.to_asic), kCore, base + slot * kRelayBytes, peer_relay_bytes, got);
+            tt::tt_metal::detail::ReadFromDeviceL1(
+                device_of.at(pr.to_asic), kCore, base + kRelaySemOffset + slot * 16, 4, sem);
             bad = 0;
             for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                 bad += got[w] != relay_pattern(*peer_domain, slot, probe_round, w);
             }
-        } while (bad != 0 && std::chrono::steady_clock::now() < deadline);
+            increments = sem[0];
+        } while ((bad != 0 || (fused && increments != kRelayPackets)) && std::chrono::steady_clock::now() < deadline);
         const auto& landing = node_of.at(pr.landing_asic);
         const auto& to = node_of.at(pr.to_asic);
         EXPECT_EQ(bad, 0u) << "probe from asic " << pr.from_asic << " chan " << pr.from_chan << " into " << to
                            << " via " << landing << ": " << bad << " bad words";
+        if (fused) {
+            EXPECT_EQ(increments, kRelayPackets) << "probe into " << to << ": semaphore increments, one a packet sent";
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const auto after = packets_sent_by_asic(*mesh, {{pr.landing_asic, landing}});
         const auto delta = [&](uint32_t chan) -> std::optional<uint64_t> {
@@ -1363,7 +1379,7 @@ TEST(InterDomain, RelayingPlanes) {
             wait_all(std::to_string(round) + ".relay." + what);
         };
         for (const auto& [asic, dev] : device_of) {
-            std::vector<uint32_t> zeros(kRelayMaxSlots * kRelayBytes / 4, 0);
+            std::vector<uint32_t> zeros(kRelayRegionBytes / 4, 0);
             tt::tt_metal::detail::WriteToDeviceL1(dev, kCore, rx.at(asic).addr, zeros);
         }
         step("ready");
@@ -1425,6 +1441,7 @@ TEST(InterDomain, RelayingPlanes) {
                     base + kHeaderOffset,
                     kRelayPackets,
                     relay_packet,
+                    fused ? 1u : 0u,
                     behind.has_value(),
                     behind ? behind->chip_id : 0,
                     behind ? *behind->mesh_id : 0,
@@ -1434,7 +1451,8 @@ TEST(InterDomain, RelayingPlanes) {
                     to.y,
                     to.addr + slot * kRelayBytes,
                     to.mesh,
-                    to.chip};
+                    to.chip,
+                    to.addr + kRelaySemOffset + slot * 16};
                 connect(program, core, args);
                 SetRuntimeArgs(program, kernel, core, args);
                 streams.push_back(Stream{to_asic, slot});
@@ -1533,18 +1551,22 @@ TEST(InterDomain, RelayingPlanes) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (const auto& [asic, slots] : expected) {
             std::map<uint32_t, uint32_t> bad;
+            std::map<uint32_t, uint32_t> increments;
             while (true) {
                 std::vector<uint32_t> got;
                 tt::tt_metal::detail::ReadFromDeviceL1(
-                    device_of.at(asic), kCore, rx.at(asic).addr, kRelayMaxSlots * kRelayBytes, got);
+                    device_of.at(asic), kCore, rx.at(asic).addr, kRelayRegionBytes, got);
                 bad.clear();
                 for (uint32_t slot : slots) {
                     for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                         bad[slot] += got[slot * kRelayBytes / 4 + w] != relay_pattern(*peer_domain, slot, round, w);
                     }
+                    increments[slot] = got[(kRelaySemOffset + slot * 16) / 4];
                 }
-                if (std::all_of(bad.begin(), bad.end(), [](const auto& b) { return b.second == 0; }) ||
-                    std::chrono::steady_clock::now() > deadline) {
+                const bool done = std::all_of(slots.begin(), slots.end(), [&](uint32_t slot) {
+                    return bad[slot] == 0 && (!fused || increments[slot] == kRelayPackets);
+                });
+                if (done || std::chrono::steady_clock::now() > deadline) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1552,6 +1574,10 @@ TEST(InterDomain, RelayingPlanes) {
             for (uint32_t slot : slots) {
                 EXPECT_EQ(bad[slot], 0u) << "round " << round << " asic " << asic << " slot " << slot << ": "
                                          << bad[slot] << " bad words";
+                if (fused) {
+                    EXPECT_EQ(increments[slot], kRelayPackets) << "round " << round << " asic " << asic << " slot "
+                                                               << slot << ": semaphore increments, one a packet sent";
+                }
                 ++checked;
             }
         }

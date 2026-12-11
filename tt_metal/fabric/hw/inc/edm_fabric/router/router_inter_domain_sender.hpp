@@ -67,8 +67,8 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
         if (txq_busy(read_txq_status(sender_txq_id))) {
             send_yielded = true;
         } else {
-            // an inter-domain router's packet too large for a peer slot goes as pieces (split_send::send), each with
-            // its packets-received update; none when the peer lacks the slots for them
+            // an inter-domain router's packet too large for a peer slot goes as pieces (split_send::send), one
+            // packets-received update for them all; none when the peer lacks the slots for them
             bool sent = true;
             bool split = false;
             if constexpr (is_inter_domain_router) {

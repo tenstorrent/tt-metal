@@ -607,7 +607,7 @@ FORCE_INLINE bool send(
         channel_trimming_usage_recorder.update_sender_channel_packet_size(CH, static_cast<uint16_t>(size));
     }
 
-    // an inter-domain router's packet too large for a peer slot goes as pieces, each with its packets-received update
+    // an inter-domain router's packet too large for a peer slot goes as pieces, one packets-received update for all
     bool split = false;
     if constexpr (is_inter_domain_router) {
         if (payload_size > split_send::peer_payload) {

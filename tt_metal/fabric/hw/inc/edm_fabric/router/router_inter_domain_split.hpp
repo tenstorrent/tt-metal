@@ -5,12 +5,15 @@
 #pragma once
 
 // An inter-domain router whose peer domain has smaller packets than this one: a packet with more payload than a peer
-// slot holds goes out as several packets (pieces) of the peer's size, each into a slot of its own. Included by
-// router_sender.hpp, after the remote progress and channel progress types.
-//   - Pieces: a copy of the header, its payload size the piece's and its NoC address advanced by the bytes before it; a
-//     fused write's atomic increment on the last piece only (the others are plain writes). A piece's header is written
-//     in place over the end of the payload before it (already sent), so a piece is one Ethernet send; the packet's own
-//     header is put back once all are sent.
+// slot holds goes out as several pieces of the peer's size, each into a slot of its own. Included by router_sender.hpp,
+// after the remote progress and channel progress types.
+//   - Pieces: each peer slot gets the packet's header as it is (its payload size still the whole packet's, larger than
+//     the slot: the peer's receiver knows a split by it and rewrites the pieces' headers in its slots,
+//     router_receiver.hpp normalize_split) and its share of the payload. The first piece is one Ethernet send (header
+//     and payload are contiguous in the slot), every other one a send of the header and one of its payload. The slot
+//     is only read, never written: until the peer completes the pieces it is still being read.
+//   - Arrival: one packets-received update for all the pieces, after them on the same TX queue, so the peer finds
+//     every piece in its slot once it sees the first.
 //   - Splittable: unicast writes, fused with an atomic increment or not. Any other packet too large for a peer slot is
 //     dropped and counted (InterDomainRouterControl::oversized_drops).
 //   - Credits: the peer completes pieces, its counts per sender channel. A packet completes once all its pieces have,
@@ -62,7 +65,8 @@ FORCE_INLINE uint32_t set_peer(uint32_t peer_slot_size) {
 // A channel's piece ledger: an entry per packet in flight over the link, by the channel's link-sent count (a power of
 // two at least its slot count: a channel never has more packets in flight than slots, as its producer is credited no
 // more slots than completed and relayed packets). An entry holds the packet's pieces - 1: 0 (as reset) for a packet
-// sent whole, 0xFFFF for one dropped (no pieces). Only split and dropped packets write theirs.
+// sent whole, 0xFF for one dropped (no pieces). Only split and dropped packets write theirs. A byte an entry: the
+// ledgers sit in the ERISC's local memory, beside its stack (the host caps a packet at 255 pieces).
 constexpr uint32_t ledger_size(uint32_t num_slots) {
     uint32_t n = 1;
     while (n < num_slots) {
@@ -73,15 +77,15 @@ constexpr uint32_t ledger_size(uint32_t num_slots) {
 template <size_t CH>
 constexpr uint32_t ledger_slots = is_inter_domain_router ? ledger_size(SenderChannel<CH>::num_slots) : 1;
 template <size_t CH>
-inline uint16_t piece_ledger[ledger_slots<CH>] = {};
+inline uint8_t piece_ledger[ledger_slots<CH>] = {};
 
-constexpr uint16_t dropped = 0xFFFF;
+constexpr uint8_t dropped = 0xFF;
 
 struct Ledger {
-    uint16_t* entries;
+    uint8_t* entries;
     uint32_t mask;
 
-    FORCE_INLINE uint16_t& operator[](uint32_t sent_count) const { return entries[sent_count & mask]; }
+    FORCE_INLINE uint8_t& operator[](uint32_t sent_count) const { return entries[sent_count & mask]; }
 };
 template <size_t CH>
 constexpr Ledger ledger_of() {
@@ -99,12 +103,20 @@ FORCE_INLINE void clear(const Ledger& ledger) {
     }
 }
 
-// Sends the packet in the slot at `slot_addr`, `payload` bytes more than a peer slot holds, as pieces, each with its
-// packets-received update, and notes its pieces in `entry` (its ledger entry). Precondition: the TX queue is free.
+// A send on the TX queue once it is free (eth_send_packet_bytes_unsafe needs a free queue)
+FORCE_INLINE void send_when_free(uint32_t src, uint32_t dst, uint32_t size) {
+    while (internal_::eth_txq_is_busy(sender_txq_id)) {
+    }
+    internal_::eth_send_packet_bytes_unsafe(sender_txq_id, src, dst, size);
+}
+
+// Sends the packet in the slot at `slot_addr`, `payload` bytes more than a peer slot holds, as pieces, then one
+// packets-received update for them, and notes its pieces in `entry` (its ledger entry). Precondition: the TX queue is
+// free.
 // Returns false (nothing sent) when the peer has fewer than its pieces' slots free, beyond the `min_free` - 1 a sender
 // keeps (bubble flow control). A packet that can't be split is dropped, as sent.
 __attribute__((noinline, cold)) bool send(
-    uint32_t slot_addr, uint32_t payload, uint32_t min_free, PeerReceiverChannelProgress& remote, uint16_t& entry) {
+    uint32_t slot_addr, uint32_t payload, uint32_t min_free, PeerReceiverChannelProgress& remote, uint8_t& entry) {
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
     const NocSendType type = header->noc_send_type;
     if (!splittable(type)) {
@@ -116,42 +128,30 @@ __attribute__((noinline, cold)) bool send(
     if (!remote.has_room(pieces + min_free - 1)) {
         return false;
     }
-    entry = static_cast<uint16_t>(pieces - 1);
-    // unicast_write and unicast_seminc_fused share the write's address
-    const uint64_t noc_address = header->command_fields.unicast_write.noc_address;
-    header->payload_size_bytes = static_cast<uint16_t>(peer_payload);
-    header->noc_send_type = NocSendType::NOC_UNICAST_WRITE;
-    for (uint32_t i = 0; i < pieces; i++) {
-        const uint32_t offset = i * peer_payload;
-        const uint32_t piece_addr = slot_addr + offset;
-        const bool last = i + 1 == pieces;
-        if (i != 0) {
-            auto* piece = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(piece_addr);
-            const auto* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_addr);
-            for (uint32_t w = 0; w < header_size / sizeof(uint32_t); w++) {
-                piece[w] = first[w];
-            }
-            auto* piece_header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(piece_addr);
-            piece_header->command_fields.unicast_write.noc_address = noc_address + offset;
-            if (last) {
-                piece_header->payload_size_bytes = static_cast<uint16_t>(payload - offset);
-                piece_header->noc_send_type = type;
-            }
-        } else if (last) {
-            header->noc_send_type = type;
-        }
-        const uint32_t size = header_size + (last ? payload - offset : peer_payload);
-        internal_::eth_send_packet_bytes_unsafe(sender_txq_id, piece_addr, remote.next_slot_addr(), size);
-        remote.take_slot();
-        while (internal_::eth_txq_is_busy(sender_txq_id)) {
-        }
-        // all VCs send into the peer's one VC2 receiver channel
-        remote_update_ptr_val<RemoteReceiverChannel<0>::packets_received_stream, sender_txq_id>(1);
-        while (internal_::eth_txq_is_busy(sender_txq_id)) {
-        }
+    entry = static_cast<uint8_t>(pieces - 1);
+    // the first piece: header and payload, contiguous here
+    internal_::eth_send_packet_bytes_unsafe(
+        sender_txq_id, slot_addr, remote.next_slot_addr(), header_size + peer_payload);
+    remote.take_slot();
+    // the other pieces' headers, then their payloads, into the same peer slots in turn
+    PeerReceiverChannelProgress headers = remote;
+    for (uint32_t i = 1; i < pieces; i++) {
+        send_when_free(slot_addr, headers.next_slot_addr(), header_size);
+        headers.take_slot();
     }
-    header->payload_size_bytes = static_cast<uint16_t>(payload);
-    header->noc_send_type = type;
+    for (uint32_t i = 1; i < pieces; i++) {
+        const uint32_t offset = i * peer_payload;
+        const uint32_t size = i + 1 == pieces ? payload - offset : peer_payload;
+        send_when_free(slot_addr + header_size + offset, remote.next_slot_addr() + header_size, size);
+        remote.take_slot();
+    }
+    while (internal_::eth_txq_is_busy(sender_txq_id)) {
+    }
+    // all VCs send into the peer's one VC2 receiver channel
+    remote_update_ptr_val<RemoteReceiverChannel<0>::packets_received_stream, sender_txq_id>(
+        static_cast<int32_t>(pieces));
+    while (internal_::eth_txq_is_busy(sender_txq_id)) {
+    }
     return true;
 }
 
@@ -169,8 +169,8 @@ __attribute__((noinline, cold)) uint32_t settle(
     uint32_t available = reported - pieces_completed;
     uint32_t packets = 0;
     while (packets < in_flight) {
-        uint16_t& entry = ledger[completed + packets];
-        const uint32_t pieces = static_cast<uint16_t>(entry + 1);
+        uint8_t& entry = ledger[completed + packets];
+        const uint32_t pieces = static_cast<uint8_t>(entry + 1);
         if (pieces > available) {
             break;
         }

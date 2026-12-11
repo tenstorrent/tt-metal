@@ -230,6 +230,16 @@ void connect_inter_domain(
             peer.vc2_receiver_channel_slots,
             peer.max_packet_size_bytes,
             slot_size);
+        // a router's piece ledger holds a packet's pieces - 1 in a byte, 0xFF marking a dropped packet
+        TT_FATAL(
+            most_pieces <= 255,
+            "inter-domain: {} eth channel {}: one {} B packet would go as {} of domain {}'s {} B packets, over 255",
+            port.node,
+            port.eth_chan,
+            slot_size,
+            most_pieces,
+            peer.domain_id,
+            peer.max_packet_size_bytes);
         log_info(
             tt::LogFabric,
             "inter-domain: {} eth channel {}: domain {}'s packets are {} B, this domain's {} B: unicast writes over "
