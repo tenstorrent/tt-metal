@@ -123,7 +123,6 @@ def _check(
     route_unit="auto",
     q_dtype=ttnn.bfloat16,
     kv_dtype=ttnn.bfloat16,
-    stream_k=None,
 ):
     S = geo.shards
     q, k, v = _quantize(q, q_dtype), _quantize(k, kv_dtype), _quantize(v, kv_dtype)
@@ -141,7 +140,6 @@ def _check(
         sp_axis=sp_axis,
         tau=tau,
         route_unit=route_unit,
-        stream_k=stream_k,
     )
     pre.prepare(geo, sink_tokens, scale)
 
@@ -175,8 +173,7 @@ def _check(
     dens_dev = dev_mask[:, :, : geo.nb][..., cols].mean().item()
     dens_ref = ref_mask[:, :, : geo.nb][..., cols].mean().item()
     logger.info(
-        f"mask vs mirror ({pre.route_units[0]} route units, units_per_shard {pre.route_units[1]}, "
-        f"K streamed {pre.route_k_streamed}): agreement all "
+        f"mask vs mirror ({pre.route_units[0]} route units, units_per_shard {pre.route_units[1]}): agreement all "
         f"{agree_all:.5f} real {agree_real:.5f}; density dev {dens_dev:.4f} ref {dens_ref:.4f} (reported {pre.last_density:.4f})"
     )
     dump = os.environ.get("SOL_FUSED_DUMP")
@@ -210,8 +207,7 @@ def _check(
     [(1184, 9000), (1184, 9472), (1184, 7000)],
     ids=["mid_shard_cut", "no_cut", "two_padding_shards"],
 )
-# head_q_tile_stream: (head, Q-block tile) units with the pooled K streamed (forced; automatic only past the L1 budget).
-@pytest.mark.parametrize("route_unit", ["head_shard", "head_q_tile", "head_q_tile_stream"])
+@pytest.mark.parametrize("route_unit", ["head_shard", "head_q_tile"])
 def test_sol_prepass(
     mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, rows, logical_n, route_unit, reset_seeds
 ):
@@ -235,8 +231,7 @@ def test_sol_prepass(
         q=q,
         k=k,
         v=v,
-        route_unit="head_q_tile" if route_unit == "head_q_tile_stream" else route_unit,
-        stream_k=True if route_unit == "head_q_tile_stream" else None,
+        route_unit=route_unit,
     )
     # bf16 scores flip blocks near the threshold: the bar is 98.5 % agreement with the fp32 mirror on the real cells.
     assert r["agree_real"] >= 0.985, r
@@ -297,8 +292,8 @@ def _rows_for_shards(rows_8: int, shards: int) -> int:
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("rows", "logical_n"),
-    # t2va working points, then the two longest ref2va rungs, as the 8-shard local length; past the L1 budget on
-    # Wormhole's 72 cores the route program streams the pooled K.
+    # t2va working points, then the two longest ref2va rungs, as the 8-shard local length; the long rungs exercise
+    # Wormhole's 72 cores, where (head, Q-block tile) units stream the pooled K one shard at a time.
     [(4736, 37800), (9184, 73425), (13664, 109101), (30080, 236000), (40832, 322000)],
     ids=["5s", "10s", "15s", "ref2va_240640", "ref2va_326656"],
 )
