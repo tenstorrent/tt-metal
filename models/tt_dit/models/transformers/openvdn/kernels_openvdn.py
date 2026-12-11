@@ -1145,7 +1145,7 @@ def readout_fused(
     gate_pass: bool = False,
     swap_nocs: bool = False,
     head_major: int = 0,
-    gate_mode: int = 2,
+    gate_mode: int = 3,
     pack_round: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
