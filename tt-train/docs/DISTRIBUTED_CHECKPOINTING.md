@@ -96,7 +96,7 @@ if latest is not None:
 | `read_header(ckpt_dir)` | The `header=` dict passed to `save`, without a device. |
 | `read_index(ckpt_dir)` | The checkpoint's index, without a device. |
 | `read_train_state(ckpt_dir)` | The stored scheduler, dataloader and RNG state, without a device. |
-| `capture_rng(position=None, *, ranks=None)` / `restore_rng(state, position=None, *, ranks=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load, under the entry of `position`; by default the process's position in the group `ranks` lists, as `save` and `load` number it. |
+| `capture_rng(position=None)` / `restore_rng(state, position=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load, under the entry of `position`; by default the process's rank in its current context, its position when every rank saves. |
 | `CheckpointError` | Base class of every checkpoint failure. |
 | `CheckpointFatalError` | An exchange between the ranks failed; end the job (section 4). |
 | `IncompleteCheckpointError` | A staging directory, or a missing, truncated or malformed `index.json` or `header.json`. |
@@ -483,8 +483,8 @@ sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `
 state under positions 0 to 3. So does a rank listed alone with `ranks=`: rank 5 stores its state under position 0. A
 load restores to each rank the state stored at its position, and the index lists every file by exact name, so
 a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
-`dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's position in the
-group their `ranks=` lists, as `save` and `load` number it.
+`dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's rank in its
+current context, its position when every rank saves; a rank listed alone in `ranks=` is position 0.
 
 A group of another size than the saving one still loads every tensor, but a rank's per-rank state then comes from the
 rank that held its position under another layout. A smaller group leaves the state stored for the positions past its

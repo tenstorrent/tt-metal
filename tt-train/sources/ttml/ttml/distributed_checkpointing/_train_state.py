@@ -50,7 +50,7 @@ import ttml
 
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, VersionError
 from ._index import HEADER_NAME, check_json, read_checked_header
-from ._ranks import this_group
+from ._ranks import context_rank_and_size
 
 TRAIN_STATE_KEY = "train_state"
 RNG_FORMAT = 1
@@ -67,12 +67,19 @@ def _u32_from_hex(text: str) -> np.ndarray:
     return np.frombuffer(bytes.fromhex(text), dtype="<u4")
 
 
-def this_position(ranks=None) -> int:
-    """This process's position in the group ``ranks`` lists, as ``save`` and ``load`` number it: its index in
-    ``ranks`` (ranks of its current context), or its rank in the current context when ``ranks`` is ``None``; 0 without
-    a distributed context. A ``ranks`` without this process is a ``ValueError``."""
-    members, rank, _ = this_group(ranks)
-    return members.index(rank)
+def this_position() -> int:
+    """This process's position in the group of every rank of its current context, as ``save`` and ``load`` number it
+    without ``ranks=``: its rank in the context; 0 without a distributed context."""
+    return context_rank_and_size()[0]
+
+
+def _position(position: int | None) -> int:
+    """``position`` checked, or this process's position (``this_position``) when it is ``None``."""
+    if position is None:
+        return this_position()
+    if int(position) < 0:
+        raise ValueError(f"position {position} is not a rank's position in its group: positions start at 0")
+    return int(position)
 
 
 def _mt19937_text_tokens() -> int:
@@ -80,13 +87,13 @@ def _mt19937_text_tokens() -> int:
     return len(ttml.autograd.AutoContext.get_instance().get_generator_state().split())
 
 
-def capture_rng(position: int | None = None, *, ranks=None) -> dict:
+def capture_rng(position: int | None = None) -> dict:
     """The state of every generator this process draws from, as JSON, under the entry of ``position``: ttml, python,
     numpy, ttml.init and torch when it is imported. A multi-rank save merges every rank's entry into one block, keyed
-    by the ranks' positions in the saving group. By default ``position`` is this process's position in the group
-    ``ranks`` lists, as ``save(ranks=...)`` numbers it (every rank of the current context when ``ranks`` is None)."""
-    position = this_position(ranks) if position is None else int(position)
-    return {"format": RNG_FORMAT, "ranks": {str(position): capture_process_rng()}}
+    by the ranks' positions in the saving group. By default ``position`` is this process's rank in its current
+    context, its position when every rank saves; a rank listed alone in ``ranks=`` is position 0. A negative
+    ``position`` is a ``ValueError``."""
+    return {"format": RNG_FORMAT, "ranks": {str(_position(position)): capture_process_rng()}}
 
 
 def capture_process_rng() -> dict:
@@ -154,12 +161,12 @@ def _is_position(key) -> bool:
     return isinstance(key, str) and key.isascii() and key.isdigit()
 
 
-def restore_rng(state: dict, position: int | None = None, *, ranks=None) -> list[str]:
-    """Restore the generators ``capture_rng`` recorded for ``position`` (by default this process's position in the
-    group ``ranks`` lists, as ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``,
-    ``rng.numpy``, ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning;
-    torch's is restored only when torch is imported."""
-    position = this_position(ranks) if position is None else int(position)
+def restore_rng(state: dict, position: int | None = None) -> list[str]:
+    """Restore the generators ``capture_rng`` recorded for ``position`` (by default this process's position, as
+    ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``, ``rng.numpy``,
+    ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning; torch's is
+    restored only when torch is imported. A negative ``position`` is a ``ValueError``."""
+    position = _position(position)
     _check_rng_format(state)
     entries = state["ranks"]
     own = entries.get(str(position))

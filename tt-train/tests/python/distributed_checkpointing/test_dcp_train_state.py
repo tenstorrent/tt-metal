@@ -32,7 +32,7 @@ from dcp_oracle import (
 
 import ttml
 from ttml.common.schedulers import CosineAnnealingScheduler, LinearScheduler, SequentialScheduler, StepScheduler
-from ttml.distributed_checkpointing import _ranks, _train_state
+from ttml.distributed_checkpointing import _train_state
 from ttml.distributed_checkpointing._errors import CheckpointError, IncompleteCheckpointError, VersionError
 from ttml.distributed_checkpointing._index import read_header_json, write_header
 from ttml.distributed_checkpointing._train_state import (
@@ -120,10 +120,9 @@ def test_generator_without_stored_state_warns(monkeypatch):
 
 
 def test_capture_and_restore_default_to_this_process_position(monkeypatch, expect_error):
-    """Without a position, both take this process's position in the group ``ranks=`` lists, as save and load number
-    it: its rank in its current context with ranks=None (0 without a distributed context, here 3 under a faked one, so
-    a default hard-coded to 0 fails), its index in a list (1 in [1, 3]). Never its MPI world rank, 7 here, which differs
-    in a split launch. A list without this process is refused."""
+    """Without a position, both take this process's position as save and load number it without ranks=: its rank in
+    its current context (0 without a distributed context, here 3 under a faked one, so a default hard-coded to 0
+    fails), never its MPI world rank, 7 here, which differs in a split launch. A negative position is refused."""
     assert this_position() == 0 and list(capture_rng()["ranks"]) == ["0"]
     for name, value in (
         ("distributed_context_is_initialized", True),
@@ -132,16 +131,15 @@ def test_capture_and_restore_default_to_this_process_position(monkeypatch, expec
         ("distributed_context_world_rank", 7),
     ):
         monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
-    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
-    assert this_position() == 3 and this_position([1, 3]) == 1
+    assert this_position() == 3
     state = capture_rng()
-    assert list(state["ranks"]) == ["3"] and list(capture_rng(ranks=[1, 3])["ranks"]) == ["1"]
+    assert list(state["ranks"]) == ["3"]
     assert restore_rng(state)[0] == "rng.ttml"
     with pytest.warns(UserWarning, match=r"no RNG state for position 3 \(it has positions \['0'\]\)"):
         assert restore_rng(capture_rng(position=0)) == []
-    assert restore_rng(capture_rng(position=1), ranks=[1, 3])[0] == "rng.ttml"
-    with expect_error(ValueError, r"rank 3 is not in ranks \[0, 1\]"):
-        capture_rng(ranks=[0, 1])
+    for call in (lambda: capture_rng(position=-1), lambda: restore_rng(state, position=-1)):
+        with expect_error(ValueError, r"^position -1 is not a rank's position in its group: positions start at 0$"):
+            call()
 
 
 def test_a_rank_restores_only_its_own_entry():
