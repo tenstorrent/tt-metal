@@ -415,6 +415,17 @@ def test_sfpu_exhaustive(mesh_device):
             f"from the library's at {int(differ.sum())} inputs, {int((differ & ~ties).sum())} of them not within 1/16 "
             f"ulp of a tie; library's own max error {((lib.double() - exact).abs() / _bf16_ulp(exact))[ok].max().item():.4f} ulp"
         )
+        e_all = (raw.double() - exact).abs() / _bf16_ulp(exact)
+        e_all[~ok] = 0
+        idx = torch.topk(e_all, 5).indices
+        logger.info(
+            f"{name} worst inputs: {[(x[i].item(), exact[i].item(), raw[i].item(), lib[i].item()) for i in idx]}"
+        )
+        mid = ok & (x.abs() <= 16)
+        logger.info(
+            f"{name} for |x| <= 16: max error {e_all[mid].max().item():.4f} ulp, rounded outputs differing from the "
+            f"library's {int((differ & mid).sum())}, away from ties {int((differ & mid & ~ties).sum())}"
+        )
         if worst > 1 / 16:
             failures.append(f"{name}: max error {worst:.4f} bf16 ulp")
         if int((differ & ~ties).sum()):
@@ -428,6 +439,8 @@ def test_sfpu_exhaustive(mesh_device):
     lib = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt, 5)).float()
     prod = a.double() * g.double()
     differ = mine != lib
+    flat = [v.reshape(-1)[:6].tolist() for v in (a, g, prod, mine, lib)]
+    logger.info(f"gate multiply examples (a, g, a g, mine, library): {flat}")
     logger.info(
         f"gate multiply over {a.numel()}: {int(differ.sum())} differ from mul_binary_tile + typecast_tile, "
         f"{int((differ & ~_near_tie(prod, 1 / 1024)).sum())} of them away from exact ties"

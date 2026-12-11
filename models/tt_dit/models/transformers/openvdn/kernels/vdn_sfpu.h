@@ -53,9 +53,11 @@ template <int TILES>
 inline void silu_fast_tiles() {
 #pragma GCC unroll 1
     for (int v = 0; v < TILES * TILE_VECS; ++v) {
-        const sfpi::vFloat x = sfpi::dst_reg[0];
-        const sfpi::vFloat d = one_plus_exp_neg(x);
-        sfpi::dst_reg[0] = x * recip_d(d);
+        const sfpi::vFloat d = one_plus_exp_neg(sfpi::dst_reg[0]);
+        const sfpi::vFloat r = sfpi::approx_recip(d);
+        const sfpi::vFloat e = 1.0f - d * r;
+        const sfpi::vFloat u = sfpi::dst_reg[0] * r;  // x reloaded, as a1's: fewer live LRegs
+        sfpi::dst_reg[0] = u * e + u;
         sfpi::dst_reg++;
     }
 }
