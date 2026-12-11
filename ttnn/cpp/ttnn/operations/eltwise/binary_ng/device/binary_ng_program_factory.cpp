@@ -1965,17 +1965,14 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
     const auto arg_names = kernel_arg_names(operation_attributes, a, b, c);
 
     // ---- Writer kernel ----
-    // The writer drains out into the output through dst. A natively sharded output needs no writer: the compute
-    // kernel packs straight into the output's shard and the writer's loop body is compiled out (DST_SHARDED), so
-    // the writer does not bind out. The tile path's scalar writer fills the scalar tile into in_b.
-    Group<DFBBinding> writer_dfb_bindings;
-    if (!c_sharded) {
-        writer_dfb_bindings.push_back(DFBBinding{
-            .dfb_spec_name = OUT_DFB,
-            .accessor_name = OUT_DFB.get(),
-            .endpoint_type = DFBEndpointType::CONSUMER,
-        });
-    }
+    // The writer drains out into the output through dst. A natively sharded output is packed straight into its
+    // shard; the writer still consumes out so that Quasar can pop what the compute kernel pushed (DST_SHARDED).
+    // The tile path's scalar writer fills the scalar tile into in_b.
+    Group<DFBBinding> writer_dfb_bindings = {DFBBinding{
+        .dfb_spec_name = OUT_DFB,
+        .accessor_name = OUT_DFB.get(),
+        .endpoint_type = DFBEndpointType::CONSUMER,
+    }};
     if (writer_kernel == KernelName::WriterScalar) {
         writer_dfb_bindings.push_back(DFBBinding{
             .dfb_spec_name = IN_B_DFB,
@@ -2018,8 +2015,6 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         set_mode(RHS_DFB, has_rhs_dfb, b_to_dest);
         set_mode(BCAST_A_DFB, has_bcast_a_dfb, a_to_dest);
         set_mode(BCAST_B_DFB, has_bcast_b_dfb, b_to_dest);
-        // A natively sharded output's DFB is also bound to the compute kernel as consumer (see below).
-        set_mode(OUT_DFB, c_sharded, false);
     }
 
     compute_kernel_defines["BCAST_INPUT"] = kernel_config.bcast_input_str();
@@ -2064,10 +2059,8 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
     compute_kernel_defines["WHERE_TST"] = (op_type == BinaryOpType::WHERE_TST) ? "1" : "0";
     compute_kernel_defines["SCALAR_IS_LHS"] = operation_attributes.scalar_is_lhs ? "1" : "0";
 
-    // The compute kernel consumes in_a / in_b and produces out. With a natively sharded output nothing drains out:
-    // the packer writes straight into the output's shard, so the compute kernel binds out as both producer and
-    // consumer. It binds the activation (lhs, rhs) and LLK-broadcast staging (bcast_a, bcast_b) DFBs the same way,
-    // since it fills and reads each of them.
+    // The compute kernel consumes in_a / in_b and produces out. It binds the activation (lhs, rhs) and LLK-broadcast
+    // staging (bcast_a, bcast_b) DFBs as both producer and consumer, since it fills and reads each of them.
     Group<DFBBinding> compute_dfb_bindings = {
         DFBBinding{
             .dfb_spec_name = IN_A_DFB, .accessor_name = IN_A_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER},
@@ -2082,10 +2075,6 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
                 DFBBinding{.dfb_spec_name = name, .accessor_name = name.get(), .endpoint_type = endpoint});
         }
     };
-    if (c_sharded) {
-        compute_dfb_bindings.push_back(DFBBinding{
-            .dfb_spec_name = OUT_DFB, .accessor_name = OUT_DFB.get(), .endpoint_type = DFBEndpointType::CONSUMER});
-    }
     if (has_lhs_dfb) {
         bind_both_ends(LHS_DFB);
     }

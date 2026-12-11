@@ -173,6 +173,10 @@ void kernel_main() {
                     src_b, held_b, src_tile_bytes_b, {.page_id = b_page}, {.offset_bytes = walk.k * src_tile_bytes_b});
                 noc.async_read_barrier();
 #if !BCAST_LLK
+                // The fill reads and writes the scratchpad through the CPU: the lock invalidates the NoC-filled range
+                // first and writes the fill back before the NoC copy below (both no-ops where L1 is uncached).
+                const auto held_lock = held_b.scoped_lock(
+                    walk.k * src_tile_bytes_b / sizeof(uint32_t), src_tile_bytes_b / sizeof(uint32_t));
                 FILL_TILE_WITH_FIRST_ROW_B(slot);
 #endif
             }
