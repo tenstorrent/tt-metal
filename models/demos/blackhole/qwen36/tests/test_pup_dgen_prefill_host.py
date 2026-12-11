@@ -11,13 +11,16 @@ import numpy as np
 import pytest
 import torch
 
+import ttnn
 from models.demos.blackhole.qwen36.tt.runners import gdn_state as gs
 from models.demos.blackhole.qwen36.tt.runners import kv_table
 from models.demos.blackhole.qwen36.tt.runners import media as pm
 from models.demos.blackhole.qwen36.tt.runners.config import DEFAULT_CONFIG, PupPrefillConfig
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import assemble_convolution, convolution_segment_to_torch
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens, kda_segment_bytes, kda_window
 
-G = gs.GdnGeometry()  # Qwen3.5-9B's native GDN layout on a (1, 4) column
-R = gs.GdnGeometry(conv_per_value_head=True)  # the decode ring's form: what the table publishes
+R = gs.gdn_geometry()  # the decode ring's form on a (1, 4) column: what the table publishes
+HK, HV, D = 16, 32, 128  # Qwen3.5-9B's GDN key / value heads and head dim
 
 
 # --- config -------------------------------------------------------------------------------------------------------
@@ -109,99 +112,18 @@ def test_row_table():
     assert chunk[0].tolist() == [0, 1, 64, 64, 64, 64]
 
 
-# --- GDN Snapshot geometry ----------------------------------------------------------------------------------------
-
-
-def test_geometry_counts():
-    assert G.recurrent_shape == (1, 8, 128, 128)
-    assert G.convolution_channels == 2048  # q 512 | k 512 | v 1024 per chip
-    assert G.recurrent_segments_per_layer == 128 and G.convolution_segments_per_layer == 128
-    assert G.recurrent_shards_per_layer == 32 and G.convolution_shards_per_layer == 32
-    assert G.recurrent_segment_bytes == 16384 and G.convolution_segment_bytes == 384
-    assert G.window == 4096
-
-
-@pytest.mark.parametrize("geo", [G, R], ids=["native", "ring"])
-@pytest.mark.parametrize("kind", ["gdn_recurrent", "gdn_convolution"])
-def test_segments_partition_over_columns(geo, kind):
-    seen = {}
-    for c in range(4):
-        shards = set()
-        for seg, shard in geo.local_segments(kind, c):
-            assert seg not in seen, f"segment {seg} on two columns"
-            seen[seg] = c
-            shards.add(shard)
-        assert shards == set(range(geo.shards_per_layer(kind)))
-    assert sorted(seen) == list(range(geo.segments_per_layer(kind)))
-
-
-def test_segment_maps_roundtrip():
-    for geo in (G, R):
-        for c in range(4):
-            for h in range(8):
-                for band in range(4):
-                    assert geo.decompose_recurrent(geo.recurrent_segment(c, h, band)) == (c, h, band)
-            for branch in range(3):
-                for h in range(geo.branch_local_heads(branch)):
-                    for half in range(2):
-                        seg = geo.convolution_segment(branch, c, h, half)
-                        assert geo.decompose_convolution(seg) == (branch, c, h, half)
-
-
-def _hf_conv_layout_channel(branch, g, d):
-    """HF conv channel index of (branch, global head, dim) in [all q | all k | all v]."""
-    return (G.branch_base(branch) + g) * G.head_dim + d
-
-
-def _native_rows(hf, c):
-    """Chip c's native conv row: [q heads 4c..4c+3 | k heads 4c.. | v heads 8c..8c+7] of the HF layout."""
-    parts = []
-    for branch in range(3):
-        n = G.branch_local_heads(branch)
-        a = _hf_conv_layout_channel(branch, c * n, 0)
-        parts.append(hf[:, a : a + n * 128])
-    return torch.cat(parts, dim=1)
-
-
-def test_convolution_native_to_hf_through_the_slab():
-    """Per-chip native [3, 2048] rows -> slab rows -> 384 B segments -> assembled == the HF conv layout."""
-    hf = torch.randn(3, (2 * 16 + 32) * 128).to(torch.bfloat16)
-    segments = {}
-    for c in range(4):
-        slab = gs.native_convolution_to_slab_rows(_native_rows(hf, c), G)
-        assert tuple(slab.shape) == (32, 192)
-        for seg, shard in G.local_segments("gdn_convolution", c):
-            raw = slab[shard].contiguous().view(torch.int16).numpy().tobytes()
-            segments[seg] = gs.convolution_segment_to_torch(raw, G)
-    out = gs.assemble_convolution(segments, G)
-    assert torch.equal(out, hf)
-    st = gs.hf_conv_state(out)
-    assert tuple(st.shape) == (8192, 4) and torch.equal(st[:, 3], hf[2]) and not st[:, 0].any()
-
-
-def test_recurrent_tile_bytes_roundtrip():
-    rec = torch.randn(32, 128, 128)  # HF recurrent_state [heads, Dk, Dv]
-    segments = {}
-    for c in range(4):
-        for h in range(8):
-            for band in range(4):
-                raw = gs.tile_bytes_fp32(rec[c * 8 + h][:, band * 32 : (band + 1) * 32])
-                segments[G.recurrent_segment(c, h, band)] = gs.recurrent_segment_to_torch(raw, G)
-    assert torch.equal(gs.assemble_recurrent(segments, G), rec)
-
-
-# --- the decode ring's forms (tt-blaze blaze_models/qwen35_9b/cache_migration.py) ---------------------------------
+# --- GDN Snapshot: the decode ring's form (tt-blaze blaze_models/qwen35_9b/cache_migration.py) -----------------
 
 
 def test_ring_form_geometry():
-    """The ring runs one q / k head per value head: 192 conv chunks a layer, window lcm(128, 192) * 32 = 12288 with
-    strides 96 / 64, the numbers the ring's table publishes."""
-    assert R.convolution_channels == 3 * 1024 and R.native_convolution_channels == 2048
+    """The ring runs one q / k head per value head: a KDA state of 32 heads, 192 conv chunks a layer, window
+    lcm(128, 192) * 32 = 12288 with strides 96 / 64, the numbers the ring's table publishes."""
+    assert R.recurrent_shape == (1, 8, 128, 128) and R.convolution_width == 3 * 1024
     assert R.recurrent_segments_per_layer == 128 and R.convolution_segments_per_layer == 192
-    assert R.convolution_shards_per_layer == 48
-    assert R.window == 12288
-    assert R.chunk_n_tokens("gdn_recurrent") == 96 and R.chunk_n_tokens("gdn_convolution") == 64
-    assert R.segment_bytes("gdn_recurrent") == 16384 and R.segment_bytes("gdn_convolution") == 384
+    assert R.recurrent_shards_per_layer == 32 and R.convolution_shards_per_layer == 48
+    assert kda_window(R) == 12288
+    assert kda_chunk_n_tokens(R, "kda_recurrent") == 96 and kda_chunk_n_tokens(R, "kda_convolution") == 64
+    assert kda_segment_bytes(R, "kda_recurrent") == 16384 and kda_segment_bytes(R, "kda_convolution") == 384
     # ring numbering: conv segment (branch * 32 + g) * 2 + half, g = 8c + h, in every branch
     for branch in range(3):
         for c in range(4):
@@ -210,25 +132,39 @@ def test_ring_form_geometry():
                     assert R.convolution_segment(branch, c, h, half) == (branch * 32 + 8 * c + h) * 2 + half
 
 
+def _native_rows(hf, c):
+    """Chip c's native conv row: [q heads 4c.. 4c+3 | k heads 4c.. | v heads 8c.. 8c+7] of HF's [q | k | v]."""
+    parts = []
+    for base, n in ((0, 4), (HK, 4), (2 * HK, 8)):
+        a = (base + c * n) * D
+        parts.append(hf[:, a : a + n * D])
+    return torch.cat(parts, dim=1)
+
+
 def test_ring_form_conv_segments_hold_the_key_head_of_each_value_head():
     """Native [3, 2048] rows per chip -> ring-form slab -> segments: q / k of value head g = HF key head g // 2."""
-    hf = torch.randn(3, (2 * 16 + 32) * 128).to(torch.bfloat16)
+    hf = torch.randn(3, (2 * HK + HV) * D).to(torch.bfloat16)
     segments = {}
     for c in range(4):
         slab = gs.native_convolution_to_slab_rows(_native_rows(hf, c), R)
         assert tuple(slab.shape) == (48, 192)
-        for seg, shard in R.local_segments("gdn_convolution", c):
-            raw = slab[shard].contiguous().view(torch.int16).numpy().tobytes()
-            segments[seg] = gs.convolution_segment_to_torch(raw, R)
+        for branch in range(3):
+            for h in range(8):
+                for half in range(2):
+                    raw = slab[R.convolution_stored_page(branch, h, half)].contiguous().view(torch.int16)
+                    seg = R.convolution_segment(branch, c, h, half)
+                    segments[seg] = convolution_segment_to_torch(raw.numpy().tobytes(), R)
     assert len(segments) == 192
     for seg, rect in segments.items():
         branch, c, h, half = R.decompose_convolution(seg)
         g = 8 * c + h
-        src_head = g // 2 if branch < 2 else g
-        a = _hf_conv_layout_channel(branch, src_head, half * 64)
+        src_head = (branch * HK + g // 2) if branch < 2 else (2 * HK + g)
+        a = src_head * D + half * 64
         assert torch.equal(rect, hf[:, a : a + 64]), (branch, g, half)
-    out = gs.per_value_head_to_native(gs.assemble_convolution(segments, R), R)
+    out = gs.per_value_head_to_native(assemble_convolution(segments, R), R, HK)
     assert torch.equal(out, hf)
+    st = gs.hf_conv_state(out)
+    assert tuple(st.shape) == (8192, 4) and torch.equal(st[:, 3], hf[2]) and not st[:, 0].any()
 
 
 def test_k_interleaved_order_is_the_ring_head_perm():
@@ -245,13 +181,12 @@ def test_k_interleaved_order_is_the_ring_head_perm():
 
 
 class _Rec:
-    """A stand-in for ttnn.experimental.disaggregation recording the table."""
+    """A stand-in for ttnn.experimental.disaggregation recording the table (the KDA walk reads ttnn's own)."""
 
-    class KvChunkTensorType:
-        Kv, Snapshot = "Kv", "Snapshot"
+    KvChunkTensorType = ttnn.experimental.disaggregation.KvChunkTensorType
 
     class KvChunkAddressTableConfig:
-        tensor_type = "Kv"
+        tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType.Kv
 
     class KvCacheLocation:
         pass
@@ -273,6 +208,16 @@ class _Rec:
             self.entries[key] = (loc.noc_addr, loc.size_bytes, loc.device_group_index)
 
 
+@pytest.fixture(autouse=True)
+def _fake_location(monkeypatch):
+    """The KDA walk builds ttnn's KvCacheLocation, whose group index must be a real table's (as KDA's own test)."""
+    monkeypatch.setattr(
+        ttnn.experimental.disaggregation,
+        "KvCacheLocation",
+        lambda: types.SimpleNamespace(noc_addr=None, size_bytes=None, device_group_index=None),
+    )
+
+
 def _fid(chip):
     return types.SimpleNamespace(mesh_id=0, chip_id=chip)
 
@@ -283,10 +228,10 @@ BASES = {"k": 1 << 20, "v": 2 << 20, "gdn_recurrent": 3 << 20, "gdn_convolution"
 COUNTS = {"k": 8, "v": 8, "gdn_recurrent": 24, "gdn_convolution": 24}
 
 
-def _build(num_users=2, max_seq_len=256, geometry=R):
+def _build(num_users=2, max_seq_len=256):
     fnids = [[_fid(c) for c in range(4)]]
     layouts = [
-        [dict(first_layer=0, count=COUNTS[k], base_addr=BASES[k], num_banks=8, host_name="lb", fnids=fnids)]
+        [dict(first_layer=0, count=COUNTS[k], base_addr=BASES[k], num_banks=8, host_tag=0x1B, fnids=fnids)]
         for k in kv_table.KINDS
     ]
     return kv_table.build_table(
@@ -298,7 +243,7 @@ def _build(num_users=2, max_seq_len=256, geometry=R):
         attn_layer_ids=ATTN,
         gdn_layer_ids=GDN,
         num_model_layers=32,
-        geometry=geometry,
+        geometry=R,
         disagg=_Rec,
     )
 
@@ -309,10 +254,11 @@ def test_table_configs_are_the_decode_contract():
     09 GDN conv (Snapshot, stride 64, 384 B), one 12288-position window."""
     t = _build()
     assert sorted(t.configs) == [f"{i:02d}" for i in range(10)]
+    kinds = ttnn.experimental.disaggregation.KvChunkTensorType
     for i in range(8):
         cfg = t.configs[f"{i:02d}"]
         assert (cfg.tensor_type, cfg.chunk_n_tokens, cfg.chunk_size_bytes, cfg.max_sequence_length) == (
-            "Kv",
+            kinds.Kv,
             32,
             8704,
             256,
@@ -321,7 +267,7 @@ def test_table_configs_are_the_decode_contract():
     for name, (stride, size) in expect.items():
         cfg = t.configs[name]
         assert (cfg.tensor_type, cfg.chunk_n_tokens, cfg.chunk_size_bytes, cfg.max_sequence_length) == (
-            "Snapshot",
+            kinds.Snapshot,
             stride,
             size,
             12288,
@@ -329,6 +275,7 @@ def test_table_configs_are_the_decode_contract():
     for cfg in t.configs.values():
         assert cfg.num_layers == 32 and cfg.num_slots == 2
     assert {k[0] for k in t.entries} == set(range(10))
+    assert set(t.hosts.values()) == {"host-0000001b"}  # the gathered layout's host tag, as every other model
 
 
 def test_no_slot_record_config():
@@ -342,10 +289,8 @@ def test_no_slot_record_config():
 
 
 def test_table_refuses_what_decode_does_not_publish():
-    with pytest.raises(AssertionError, match="conv_per_value_head"):
-        _build(geometry=G)  # the native conv form: 128 conv chunks, a 4096 window
     fnids = [[_fid(c) for c in range(4)]]
-    five = [[dict(first_layer=0, count=8, base_addr=1, num_banks=8, host_name="lb", fnids=fnids)]] * 5
+    five = [[dict(first_layer=0, count=8, base_addr=1, num_banks=8, host_tag=0x1B, fnids=fnids)]] * 5
     with pytest.raises(AssertionError, match="one layout per kind"):
         kv_table.build_table(
             stage_layouts=five,
@@ -379,13 +324,13 @@ def test_table_gdn_addresses():
     c, h, band = 2, 3, 1
     seg = R.recurrent_segment(c, h, band)
     gdn_pos = 5  # layer GDN[5]
-    s = (1 * 24 + gdn_pos) * 32 + R.recurrent_local_shard(h, band)
+    s = R.recurrent_local_shard(1 * 24 + gdn_pos, h, band)
     addr, size, grp = t.entries[(8, GDN[gdn_pos], seg * 96, 1)]
     assert size == 16384 and addr == ((s % 8) << 32) | (BASES["gdn_recurrent"] + (s // 8) * 16384)
     assert [f.chip_id for f in t.groups[grp]] == [c]
     branch, half = 0, 1  # a q head: one per value head in the ring's form (48 shards a layer per chip)
     seg = R.convolution_segment(branch, c, h, half)
-    s = (0 * 24 + 0) * 48 + R.convolution_local_shard(branch, h, half)
+    s = R.convolution_local_shard(0 * 24 + 0, branch, h, half)
     addr, size, grp = t.entries[(9, GDN[0], seg * 64, 0)]
     assert size == 384 and addr == ((s % 8) << 32) | (BASES["gdn_convolution"] + (s // 8) * 384)
     assert [f.chip_id for f in t.groups[grp]] == [c]
@@ -482,7 +427,7 @@ def test_table_with_the_mtp_row():
     fnids = [[_fid(c) for c in range(4)]]
     counts = {**COUNTS, "k": 9, "v": 9}
     layouts = [
-        [dict(first_layer=0, count=counts[k], base_addr=BASES[k], num_banks=8, host_name="lb", fnids=fnids)]
+        [dict(first_layer=0, count=counts[k], base_addr=BASES[k], num_banks=8, host_tag=0x1B, fnids=fnids)]
         for k in kv_table.KINDS
     ]
     t = kv_table.build_table(
@@ -590,13 +535,16 @@ def test_mtp_k_reference_is_the_mtp_layer():
     with torch.no_grad():
         h = model.model(input_ids=ids).last_hidden_state[0]
         toks = torch.cat([ids[0, 1:], torch.tensor([7])])
-        x = torch.cat(
-            [
-                rms(model.model.embed_tokens(toks), sd["mtp.pre_fc_norm_embedding.weight"]),
-                rms(h, sd["mtp.pre_fc_norm_hidden.weight"]),
-            ],
-            -1,
-        ) @ sd["mtp.fc.weight"].T
+        x = (
+            torch.cat(
+                [
+                    rms(model.model.embed_tokens(toks), sd["mtp.pre_fc_norm_embedding.weight"]),
+                    rms(h, sd["mtp.pre_fc_norm_hidden.weight"]),
+                ],
+                -1,
+            )
+            @ sd["mtp.fc.weight"].T
+        )
         xn = rms(x, sd["mtp.layers.0.input_layernorm.weight"])
         kk = (xn @ sd["mtp.layers.0.self_attn.k_proj.weight"].T).view(12, 1, 64)
         kk = rms(kk, sd["mtp.layers.0.self_attn.k_norm.weight"])

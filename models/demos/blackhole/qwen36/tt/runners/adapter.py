@@ -29,7 +29,6 @@ from types import SimpleNamespace
 from typing import Optional
 
 from models.demos.blackhole.qwen36.tt.runners.config import DEFAULT_CONFIG, PupPrefillConfig
-from models.demos.blackhole.qwen36.tt.runners.gdn_state import GdnGeometry
 from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams
 
 _DEFAULT_CKPT = (
@@ -58,7 +57,9 @@ def load_mtp_weights(path: str) -> dict:
     """The ``mtp.*`` tensors of ``path``: a checkpoint directory (its safetensors, through the index when it has one)
     or one ``.safetensors`` file holding them (decode's ``--mtp-weights``)."""
     if not path:
-        raise ValueError("PREFILL_MTP_LEVELS=1 needs PREFILL_MTP_WEIGHTS: the mtp.* weights decode's --mtp-weights reads")
+        raise ValueError(
+            "PREFILL_MTP_LEVELS=1 needs PREFILL_MTP_WEIGHTS: the mtp.* weights decode's --mtp-weights reads"
+        )
     p = Path(path)
     if p.is_dir():
         from models.demos.blackhole.qwen36.tt.weight_mapping import load_mtp_tensors
@@ -74,18 +75,18 @@ def load_mtp_weights(path: str) -> dict:
     return out
 
 
-def gdn_geometry(hf_config=None, mesh_shape=(1, 4), sp_axis: int = 0, tp_axis: int = 1) -> GdnGeometry:
-    """The published GDN geometry: the decode ring's form (tt-blaze qwen35_9b ``cache_migration``: q / k conv
-    histories per value head), Qwen3.5-9B's head counts unless ``hf_config`` says otherwise."""
+def gdn_geometry(hf_config=None, mesh_shape=(1, 4), sp_axis: int = 0):
+    """The published GDN geometry (``gdn_state.gdn_geometry``: the decode ring's form, a KDA state of the value heads),
+    Qwen3.5-9B's head counts unless ``hf_config`` says otherwise."""
+    from models.demos.blackhole.qwen36.tt.runners.gdn_state import gdn_geometry as _geometry
+
     g = lambda name, default: int(getattr(hf_config, name, default))  # noqa: E731
-    return GdnGeometry(
-        num_k_heads=g("linear_num_key_heads", 16),
+    return _geometry(
         num_v_heads=g("linear_num_value_heads", 32),
         head_dim=g("linear_key_head_dim", 128),
-        conv_history=g("linear_conv_kernel_dim", 4) - 1,
-        sequence_parallel_size=int(mesh_shape[sp_axis]),
-        tensor_parallel_size=int(mesh_shape[tp_axis]),
-        conv_per_value_head=True,
+        conv_kernel=g("linear_conv_kernel_dim", 4),
+        mesh_shape=mesh_shape,
+        sp_axis=sp_axis,
     )
 
 
@@ -158,7 +159,7 @@ class Qwen35PupPrefillAdapter(PrefillModelAdapter):
             mesh_device,
             attn_layer_ids=attn,
             gdn_layer_ids=gdn,
-            geometry=gdn_geometry(hf_config, params.mesh_shape, params.sp_axis, params.tp_axis),
+            geometry=gdn_geometry(hf_config, params.mesh_shape, params.sp_axis),
             num_users=cfg.num_users,
             max_seq_len=cfg.max_seq_len,
             head_dim=int(getattr(hf_config, "head_dim", 256)),

@@ -10,7 +10,8 @@ head h is chip h, exactly M3's head -> TP-column rule. K is post k-norm + M-RoPE
 interleaved-pair RoPE order (:func:`rotate_half_to_interleaved`: device dim 2j = HF dim j, 2j + 1 = HF dim 32 + j over
 the 64 rotary dims, tt-blaze ``blaze.weights.qwen35_9b.rope.head_perm``); V raw.
 
-GDN (24 layers): ``gdn_state.GdnStates``, Kimi-K3's Snapshot contract with Qwen3.5's head counts.
+GDN (24 layers): Kimi-K3's KDA Snapshot contract (``KdaStates`` slabs, ``populate_kv_chunk_address_table_kda``) in
+the decode ring's form, a KDA state of 32 heads (``gdn_state.py``).
 
 Table configs (id order is the prefill <-> decode contract; names are the zero-padded positions, as blaze's decode
 tables and M3 use):
@@ -21,8 +22,8 @@ tables and M3 use):
     08      gdn_recurrent      Snapshot  stride 96, 16384 B                    rows: GDN layers 0-2, 4-6, ..., 28-30
     09      gdn_convolution    Snapshot  stride 64, 384 B
 
-The GDN configs are the decode ring's form (``GdnGeometry(conv_per_value_head=True)``): one 12288-position window per
-layer, the q / k conv histories published per value head (tt-blaze ``blaze_models/qwen35_9b/cache_migration.py``).
+The GDN configs are the decode ring's form: one 12288-position window per layer, the q / k conv histories published per
+value head (tt-blaze ``blaze_models/qwen35_9b/cache_migration.py``).
 
 Nothing else is published. The request's M-RoPE offset and presence penalty are not prefill state: tt-d-gen writes
 them on decode's pages (``request.rope_offset`` / ``request.presence_penalty``).
@@ -39,10 +40,17 @@ token ``prompt[cut]``; decode writes its own rows from ``cut`` on.
 
 from __future__ import annotations
 
-import socket
 from dataclasses import dataclass
 
-from models.demos.blackhole.qwen36.tt.runners.gdn_state import GdnGeometry, GdnStates
+from models.demos.blackhole.qwen36.tt.runners.gdn_state import KDA_KINDS
+from models.demos.common.prefill.runners.stage_layout import chip_host_tag, host_name_of_tag
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    kda_chunk_n_tokens,
+    kda_segment_bytes,
+    kda_window,
+    populate_kv_chunk_address_table_kda,
+)
 
 NUM_BANKS_BH = 8
 CHUNK_TOKENS = 32
@@ -117,7 +125,7 @@ class PupKvCaches:
 
     k: object
     v: object
-    gdn: GdnStates
+    gdn: KdaStates
     num_users: int
     max_seq_len: int
     head_dim: int
@@ -151,7 +159,7 @@ def allocate(
     *,
     attn_layer_ids,
     gdn_layer_ids,
-    geometry: GdnGeometry,
+    geometry: KdaContractGeometry,
     num_users,
     max_seq_len,
     head_dim,
@@ -188,7 +196,7 @@ def allocate(
         return t
 
     k, v = _alloc(), _alloc()
-    gdn = GdnStates.allocate(mesh_device, geometry, layer_ids=tuple(gdn_layer_ids), num_slots=num_users)
+    gdn = KdaStates.allocate(mesh_device, geometry, layer_ids=tuple(gdn_layer_ids), num_slots=num_users)
     return PupKvCaches(
         k=k,
         v=v,
@@ -217,10 +225,11 @@ def migration_stages(caches: PupKvCaches):
 def local_layouts(mesh_device, caches: PupKvCaches, num_banks: int = NUM_BANKS_BH):
     """Single-rank stage layouts (the shape the runner's all-gather returns), one per kind."""
     import ttnn
+    from models.demos.common.prefill.runners.migration import _host_tag_int
 
     rows, cols = tuple(mesh_device.shape)
     fnids = [[mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c)) for c in range(cols)] for r in range(rows)]
-    host = socket.gethostname()
+    host = _host_tag_int()
     out = []
     for stage in migration_stages(caches):
         out.append(
@@ -230,7 +239,7 @@ def local_layouts(mesh_device, caches: PupKvCaches, num_banks: int = NUM_BANKS_B
                     "count": stage.count,
                     "base_addr": stage.base_addr,
                     "num_banks": num_banks,
-                    "host_name": host,
+                    "host_tag": host,
                     "fnids": fnids,
                 }
             ]
@@ -248,7 +257,7 @@ def build_table(
     attn_layer_ids,
     gdn_layer_ids,
     num_model_layers: int,
-    geometry: GdnGeometry,
+    geometry: KdaContractGeometry,
     disagg=None,
 ):
     """The PUP KV chunk address table. ``stage_layouts``: one gathered layout per kind (``local_layouts`` single-rank).
@@ -259,7 +268,6 @@ def build_table(
         disagg = ttnn.experimental.disaggregation
     assert len(stage_layouts) == len(KINDS), f"one layout per kind: {', '.join(KINDS)}"
     assert max_seq_len % CHUNK_TOKENS == 0
-    assert geometry.conv_per_value_head, "decode publishes the GDN state in the ring's form (conv_per_value_head)"
     specs = config_specs(num_kv_heads)
 
     def _cfg(kind):
@@ -271,29 +279,39 @@ def build_table(
             cfg.chunk_n_tokens = CHUNK_TOKENS
             cfg.chunk_size_bytes = kv_chunk_bytes(head_dim)
         else:
-            cfg.max_sequence_length = geometry.window
-            cfg.chunk_n_tokens = geometry.chunk_n_tokens(kind)
-            cfg.chunk_size_bytes = geometry.segment_bytes(kind)
+            cfg.max_sequence_length = kda_window(geometry)
+            cfg.chunk_n_tokens = kda_chunk_n_tokens(geometry, KDA_KINDS[kind])
+            cfg.chunk_size_bytes = kda_segment_bytes(geometry, KDA_KINDS[kind])
             cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
         return cfg
 
-    table = disagg.KvChunkAddressTable({name: _cfg(kind) for name, kind, _, _ in specs})
-    hosts = set()
-
-    def _group(stage, members):
-        idx = table.add_device_group(members)
-        host = stage.get("host_name") or f"host-{stage['host_tag']:08x}"
-        for fid in members:
-            key = (int(fid.mesh_id), int(fid.chip_id)) if hasattr(fid, "chip_id") else id(fid)
-            if key not in hosts:
-                table.set_fabric_node_host(fid, host_name=host)
-                hosts.add(key)
-        return idx
-
+    configs = {name: _cfg(kind) for name, kind, _, _ in specs}
+    table = disagg.KvChunkAddressTable(configs)
     kv_chunk = kv_chunk_bytes(head_dim)
     chunks_per_seq = max_seq_len // CHUNK_TOKENS
-    for config_id, (_, kind, head, _) in enumerate(specs):
-        for stage in stage_layouts[KINDS.index(kind)]:
+    for config_id, (name, kind, head, _) in enumerate(specs):
+        layout = stage_layouts[KINDS.index(kind)]
+        if kind in KDA_KINDS:
+            sp_axis, sp, tp = (
+                geometry.sequence_parallel_axis,
+                geometry.sequence_parallel_size,
+                geometry.tensor_parallel_size,
+            )
+            populate_kv_chunk_address_table_kda(
+                table,
+                configs[name],
+                (sp, tp) if sp_axis == 0 else (tp, sp),
+                sp_axis,
+                1 - sp_axis,
+                geometry,
+                KDA_KINDS[kind],
+                num_users=num_users,
+                config_id=config_id,
+                stage_layout=layout,
+                layer_rows=gdn_layer_ids,
+            )
+            continue
+        for stage in layout:
             count = int(stage["count"])
             if count == 0:
                 continue
@@ -303,44 +321,25 @@ def build_table(
                 int(stage["first_layer"]),
                 stage["fnids"],
             )
-            sp = len(fnids)
-            if kind in ("k", "v"):
-                assert sp == 1, "PUP prefill runs on one (1, TP) column: no sequence parallelism"
-                g = _group(stage, [fnids[0][head]])
-                for slot in range(num_users):
-                    for local in range(count):
-                        layer = attn_layer_ids[first + local]
-                        batch = slot * count + local
-                        for c in range(chunks_per_seq):
-                            s = batch * chunks_per_seq + c
-                            loc = disagg.KvCacheLocation()
-                            loc.noc_addr = ((s % nb) << 32) | (base + (s // nb) * kv_chunk)
-                            loc.size_bytes = kv_chunk
-                            loc.device_group_index = g
-                            table.set(layer, c * CHUNK_TOKENS, slot, loc, config_id)
-            else:
-                seg_bytes = geometry.segment_bytes(kind)
-                spl = geometry.shards_per_layer(kind)
-                stride = geometry.chunk_n_tokens(kind)
-                for tp_col in range(geometry.tensor_parallel_size):
-                    g = _group(stage, [fnids[r][tp_col] for r in range(sp)])
-                    segs = geometry.local_segments(kind, tp_col)
-                    for slot in range(num_users):
-                        for local in range(count):
-                            layer = gdn_layer_ids[first + local]
-                            batch = slot * count + local
-                            for seg, shard_in_layer in segs:
-                                s = batch * spl + shard_in_layer
-                                loc = disagg.KvCacheLocation()
-                                loc.noc_addr = ((s % nb) << 32) | (base + (s // nb) * seg_bytes)
-                                loc.size_bytes = seg_bytes
-                                loc.device_group_index = g
-                                table.set(layer, seg * stride, slot, loc, config_id)
+            assert len(fnids) == 1, "PUP prefill runs on one (1, TP) column: no sequence parallelism"
+            g = table.add_device_group([fnids[0][head]])
+            table.set_fabric_node_host(fnids[0][head], host_name=host_name_of_tag(chip_host_tag(stage, 0, head)))
+            for slot in range(num_users):
+                for local in range(count):
+                    layer = attn_layer_ids[first + local]
+                    batch = slot * count + local
+                    for c in range(chunks_per_seq):
+                        s = batch * chunks_per_seq + c
+                        loc = disagg.KvCacheLocation()
+                        loc.noc_addr = ((s % nb) << 32) | (base + (s // nb) * kv_chunk)
+                        loc.size_bytes = kv_chunk
+                        loc.device_group_index = g
+                        table.set(layer, c * CHUNK_TOKENS, slot, loc, config_id)
     return table
 
 
-def layer_position_range(layer_idx: int, real_len: int, gdn_layer_ids, geometry: GdnGeometry):
+def layer_position_range(layer_idx: int, real_len: int, gdn_layer_ids, geometry: KdaContractGeometry):
     """Positions one /migrate of ``layer_idx`` covers: the tokens for attention, the whole Snapshot window for GDN."""
     if layer_idx in gdn_layer_ids:
-        return 0, geometry.window
+        return 0, kda_window(geometry)
     return 0, real_len

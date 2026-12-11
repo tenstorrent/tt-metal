@@ -102,21 +102,26 @@ def published_state(rt, kv, slot, L):
             "keys": torch.stack([x[b, 0, :L][..., k_hf] for x in k_dev]).to(torch.bfloat16),
             "values": torch.stack([x[b, 0, :L] for x in v_dev]).to(torch.bfloat16),
         }
+    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import assemble_convolution, assemble_recurrent
+
     rec_dev, conv_dev = dev(kv.gdn.recurrent), dev(kv.gdn.convolution)
+    nk = int(rt.dn_list[0].Nk) * geo.tensor_parallel_size
     for pos, li in enumerate(kv.gdn_layer_ids):
         b = slot * kv.gdn.num_layers + pos
         rsegs, csegs = {}, {}
         for c in range(geo.tensor_parallel_size):
             rec = rec_dev[c][b].float()  # [8, D, D]
-            for seg, _ in geo.local_segments("gdn_recurrent", c):
-                _, h, band = geo.decompose_recurrent(seg)
-                rsegs[seg] = rec[h][:, band * 32 : (band + 1) * 32]
             rows = conv_dev[c][b].to(torch.bfloat16)  # [shards, 192]
-            for seg, shard in geo.local_segments("gdn_convolution", c):
-                csegs[seg] = rows[shard].reshape(geo.conv_history, gs.CONVOLUTION_PAGE_CHANNELS)
+            for h in range(geo.local_heads):
+                for band in range(geo.bands):
+                    rsegs[geo.recurrent_segment(c, h, band)] = rec[h][:, band * 32 : (band + 1) * 32]
+                for branch in range(3):
+                    for half in range(geo.halves):
+                        page = rows[geo.convolution_stored_page(branch, h, half)]
+                        csegs[geo.convolution_segment(branch, c, h, half)] = page.reshape(geo.conv_history, -1)
         out[li] = {
-            "recurrent_state": gs.assemble_recurrent(rsegs, geo),
-            "conv_state": gs.hf_conv_state(gs.per_value_head_to_native(gs.assemble_convolution(csegs, geo), geo)),
+            "recurrent_state": assemble_recurrent(rsegs, geo),
+            "conv_state": gs.hf_conv_state(gs.per_value_head_to_native(assemble_convolution(csegs, geo), geo, nk)),
         }
     return out
 
@@ -202,7 +207,9 @@ def main():
         "--prompts", default="", help="JSON list of {id, prompt_ids}: prefill these (text) instead of --names"
     )
     ap.add_argument("--cut", type=int, default=0, help="with --prompts: prefill the first CUT tokens (the P/D cut)")
-    ap.add_argument("--vision", default="", help="dir of <name>_vision.pt to splice instead of --ref's (pup_vision_hw.py)")
+    ap.add_argument(
+        "--vision", default="", help="dir of <name>_vision.pt to splice instead of --ref's (pup_vision_hw.py)"
+    )
     ap.add_argument("--mtp-ref", default="", help="dir of pup_mtp_ref.py's <name>_mtp_ref.pt (MTP row K reference)")
     a = ap.parse_args()
 

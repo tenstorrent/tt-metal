@@ -48,7 +48,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.runners import kv_table
+from models.demos.blackhole.qwen36.tt.runners import gdn_state, kv_table
 from models.demos.blackhole.qwen36.tt.runners import media as pup_media
 from models.demos.blackhole.qwen36.tt.runners.config import PupPrefillConfig
 
@@ -484,7 +484,7 @@ class TtQwen35PupPrefillRuntime:
                 dn = layer.attention
                 gs = self.scratch[id(dn)]
                 conv = ttnn.concat([gs.conv[k] for k in range(1, dn.K)], dim=1)  # [1, K-1, C]
-                kv.gdn.export_layer(gs.rec, conv, self._slot_scalar, li)
+                gdn_state.export_layer(kv.gdn, gs.rec, conv, self._slot_scalar, li)
                 ttnn.deallocate(conv)
 
     def _publish_kv(self, b, pos):
