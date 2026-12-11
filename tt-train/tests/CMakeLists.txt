@@ -8,10 +8,11 @@ set(SOURCES
     core/clip_grad_norm_test.cpp
     core/parameter_dtype_test.cpp
     core/synchronize_tensor_test.cpp
+    core/clip_grad_norm_tp_test.cpp
     core/random_tests.cpp
     core/program_utils_test.cpp
+    core/two_command_queues_test.cpp
     model/linear_regression_ddp_test.cpp
-    model/nano_gpt_test.cpp
     model/model_names_test.cpp
     model/gpt2s_test.cpp
     model/linear_regression_full_test.cpp
@@ -43,9 +44,11 @@ set(SOURCES
     ops/newton_schulz_op_test.cpp
     ops/frobenius_normalize_test.cpp
     ops/k_split_gram_matmul_op_test.cpp
+    ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
+    ops/matmul_op_test.cpp
+    ops/grad_skipping_test.cpp
     optimizers/no_op_test.cpp
-    modules/distributed/linear_test.cpp
     serialization/model_serializer_test.cpp
     serialization/flatbuffer_serializer_test.cpp
     serialization/tensor_serializer_test.cpp
@@ -54,13 +57,15 @@ set(SOURCES
     ops/cross_entropy_fw_op_test.cpp
     ops/select_target_logit_op_test.cpp
     ops/subtract_at_target_op_test.cpp
-    ops/positional_embedding_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
+    ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
     ops/distributed/ring_shift_test.cpp
+    ops/distributed/cp_sharding_test.cpp
     ops/distributed/ring_sdpa_test.cpp
     ops/distributed/ring_sdpa_schedule_test.cpp
     ops/distributed/ring_attention_merge_test.cpp
+    ops/distributed/ring_sdpa_chunk_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
     ops/distributed/moe_ep_mesh_test.cpp
@@ -71,6 +76,7 @@ set(SOURCES
     ops/cross_entropy_bw_op_test.cpp
     ops/rope_test.cpp
     ops/rmsnorm_op_test.cpp
+    ops/rmsnorm_planner_test.cpp
     ops/polynorm_op_test.cpp
     ops/unary_ops_test.cpp
     ops/embedding_op_test.cpp
@@ -78,6 +84,7 @@ set(SOURCES
     ops/softmax_backward_op_test.cpp
     ops/silu_op_test.cpp
     ops/qkv_causal_conv1d_silu_op_test.cpp
+    ops/chunk_gated_delta_rule_fw_composite_test.cpp
     ops/sdpa_fw_op_test.cpp
     ops/sdpa_bw_op_test.cpp
     ops/layernorm_bw_fused_op_test.cpp
@@ -155,23 +162,6 @@ endif()
 add_definitions(-DTEST_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
 add_definitions(-DTEST_LOCAL_DATA_DIR="${CMAKE_SOURCE_DIR}/tt-train/tests/local_data")
 
-# Define the target file location
-set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
-set(SHAKESPEARE_FILE "${CMAKE_CURRENT_BINARY_DIR}/shakespeare.txt")
-
-# Check if the file already exists before downloading
-if(NOT EXISTS "${SHAKESPEARE_FILE}")
-    message(STATUS "Downloading Shakespeare text file to ${SHAKESPEARE_FILE}")
-    file(
-        DOWNLOAD
-            ${SHAKESPEARE_URL}
-            ${SHAKESPEARE_FILE}
-        SHOW_PROGRESS
-    )
-else()
-    message(STATUS "Shakespeare text file already exists at ${SHAKESPEARE_FILE}, skipping download.")
-endif()
-
 include(GoogleTest)
 gtest_discover_tests(ttml_tests)
 
@@ -201,6 +191,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(swiglu_packed_benchmark ttml_pch)
+
+add_executable(ring_attention_benchmark benchmark/ring_attention_benchmark.cpp)
+target_link_libraries(
+    ring_attention_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(ring_attention_benchmark ttml_pch)
 ############################################################################################################################
 # Benchmark tests (using Google Benchmark)
 # Only available when building via tt-metal (Build from tt-train would require adding new dependency)
@@ -214,6 +213,7 @@ if(TARGET benchmark::benchmark)
         benchmark/frobenius_normalize_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
+        benchmark/grad_skipping_benchmark.cpp
         benchmark/gram_matmul_benchmark.cpp
         benchmark/mla_q_rope_benchmark.cpp
         benchmark/mla_kv_assemble_benchmark.cpp

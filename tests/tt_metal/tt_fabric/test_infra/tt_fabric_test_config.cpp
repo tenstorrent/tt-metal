@@ -148,6 +148,10 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
             "vc_id must be 0 or 2, got {}",
             config.vc_id.value());
     }
+    if (pattern_yaml["source"]) {
+        config.source =
+            detail::traffic_source_mapper.from_string(parse_scalar<std::string>(pattern_yaml["source"]), "source");
+    }
 
     return config;
 }
@@ -178,6 +182,10 @@ ParsedSenderConfig YamlConfigParser::parse_sender_config(
             config.vc_id.value() == 0 || config.vc_id.value() == 2,
             "vc_id must be 0 or 2, got {}",
             config.vc_id.value());
+    }
+    if (sender_yaml["source"]) {
+        config.source =
+            detail::traffic_source_mapper.from_string(parse_scalar<std::string>(sender_yaml["source"]), "source");
     }
 
     const auto& patterns_yaml = sender_yaml["patterns"];
@@ -473,6 +481,10 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
 
     if (fabric_setup_yaml["use_vc2"]) {
         fabric_setup.use_vc2 = parse_scalar<bool>(fabric_setup_yaml["use_vc2"]);
+    }
+
+    if (fabric_setup_yaml["host_rdma"]) {
+        fabric_setup.host_rdma = parse_scalar<bool>(fabric_setup_yaml["host_rdma"]);
     }
 
     return fabric_setup;
@@ -1468,6 +1480,7 @@ SenderConfig TestConfigBuilder::resolve_sender_config(const ParsedSenderConfig& 
     resolved_sender.noc_id = parsed_sender.noc_id;
     resolved_sender.link_id = parsed_sender.link_id.value_or(0);
     resolved_sender.vc_id = parsed_sender.vc_id;
+    resolved_sender.source = parsed_sender.source;
 
     resolve_core_config(parsed_sender, resolved_sender);
 
@@ -1671,6 +1684,19 @@ std::vector<TestConfig> TestConfigBuilder::expand_high_level_patterns(ParsedTest
                 for (auto& pattern : sender.patterns) {
                     pattern = merge_patterns(p_config.defaults.value(), pattern);
                 }
+            }
+        }
+
+        // The traffic source is a property of the whole sender: one a pattern (or the test defaults) names applies to
+        // the sender that pattern belongs to.
+        for (auto& sender : iteration_test.senders) {
+            for (const auto& pattern : sender.patterns) {
+                if (!sender.source.has_value() && pattern.source.has_value()) {
+                    sender.source = pattern.source;
+                }
+            }
+            if (!sender.source.has_value() && p_config.defaults.has_value()) {
+                sender.source = p_config.defaults->source;
             }
         }
 
@@ -1932,7 +1958,8 @@ std::vector<ParsedTestConfig> TestConfigBuilder::expand_parametrizations(const P
     return parametrized_configs;
 }
 
-void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, const TestConfig& test) const {
+void TestConfigBuilder::validate_pattern(
+    const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const {
     // 1. Validate destination ambiguity
     TT_FATAL(
         pattern.destination.has_value(),
@@ -1991,8 +2018,10 @@ void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, co
             pattern.atomic_inc_val.value());
     }
 
-    // 3. Validate payload size
-    if (pattern.size.has_value()) {
+    // 3. Validate payload size. The host_rdma service splits a request into packets itself.
+    if (sender.is_host_rdma()) {
+        validate_host_rdma_pattern(pattern, sender, test);
+    } else if (pattern.size.has_value()) {
         const uint32_t max_payload_size = this->device_info_provider_.get_max_payload_size_bytes();
         TT_FATAL(
             pattern.size.value() <= max_payload_size,
@@ -2001,6 +2030,59 @@ void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, co
             pattern.size.value(),
             max_payload_size);
     }
+}
+
+void TestConfigBuilder::validate_host_rdma_pattern(
+    const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const {
+    TT_FATAL(
+        test.fabric_setup.host_rdma,
+        "Test '{}': 'source: host_rdma' on device {} needs 'host_rdma: true' in fabric_setup.",
+        test.name,
+        sender.device);
+    TT_FATAL(
+        pattern.ftype.has_value() && pattern.ftype.value() == ChipSendType::CHIP_UNICAST,
+        "Test '{}': 'source: host_rdma' on device {} supports 'ftype: unicast' only.",
+        test.name,
+        sender.device);
+    // One request is one receiver packet: a write whose completion adds to the receiver's counter.
+    TT_FATAL(
+        pattern.ntype.has_value() && pattern.ntype->type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC,
+        "Test '{}': 'source: host_rdma' on device {} supports 'ntype: fused_atomic_inc' only.",
+        test.name,
+        sender.device);
+    TT_FATAL(
+        pattern.size.has_value() && pattern.size.value() > 0 && pattern.size.value() % 16 == 0,
+        "Test '{}': a host_rdma request size must be a positive multiple of 16 bytes, got {}.",
+        test.name,
+        pattern.size.value_or(0));
+    // 'skip_packet_validation' is supported: it builds the receiver without its payload check and measures nothing.
+    TT_FATAL(
+        test.performance_test_mode == PerformanceTestMode::NONE,
+        "Test '{}': 'source: host_rdma' is not supported in benchmark or latency mode.",
+        test.name);
+    TT_FATAL(
+        !test.global_sync,
+        "Test '{}': 'source: host_rdma' is not supported with 'sync: true'.",
+        test.name);
+    TT_FATAL(
+        !sender.use_vc2(), "Test '{}': 'source: host_rdma' requests travel on VC0, not 'vc_id: 2'.", test.name);
+    // The service picks the router toward a destination itself, so a flow cannot be put on a chosen link.
+    TT_FATAL(
+        test.fabric_setup.num_links == 1 && sender.link_id == 0,
+        "Test '{}': 'source: host_rdma' supports 'num_links: 1' and link 0 only (got num_links {}, link {}).",
+        test.name,
+        test.fabric_setup.num_links,
+        sender.link_id);
+    // The host counts completed requests in the receiver's 32-bit counter, which every request adds atomic_inc_val
+    // to (1 when unset).
+    const uint32_t atomic_inc_val = pattern.atomic_inc_val.value_or(1);
+    const uint64_t total_increment = static_cast<uint64_t>(pattern.num_packets.value_or(0)) * atomic_inc_val;
+    TT_FATAL(
+        total_increment <= std::numeric_limits<uint32_t>::max(),
+        "Test '{}': {} host_rdma requests with 'atomic_inc_val: {}' overflow the receiver's 32-bit counter.",
+        test.name,
+        pattern.num_packets.value_or(0),
+        atomic_inc_val);
 }
 
 void TestConfigBuilder::validate_chip_unicast(
@@ -2090,7 +2172,7 @@ void TestConfigBuilder::validate_sync_pattern(
 void TestConfigBuilder::validate_test(const TestConfig& test) const {
     for (const auto& sender : test.senders) {
         for (const auto& pattern : sender.patterns) {
-            validate_pattern(pattern, test);
+            validate_pattern(pattern, sender, test);
 
             if (pattern.ftype.value() == ChipSendType::CHIP_UNICAST) {
                 validate_chip_unicast(pattern, sender, test);
@@ -2650,12 +2732,12 @@ std::pair<std::vector<TrafficPatternConfig>, uint32_t> TestConfigBuilder::create
     // patterns separately
     base_sync_pattern.ftype = topology == tt::tt_fabric::Topology::NeighborExchange
                                   ? ChipSendType::CHIP_UNICAST
-                                  : ChipSendType::CHIP_MULTICAST;   // Global sync across devices
+                                  : ChipSendType::CHIP_MULTICAST;  // Global sync across devices
     // Sync signal via atomic increment
     base_sync_pattern.ntype = NocSendTypeSpec{.type = NocSendType::NOC_UNICAST_ATOMIC_INC};
-    base_sync_pattern.size = 0;                                     // No payload, just sync signal
-    base_sync_pattern.num_packets = 1;                              // Single sync signal
-    base_sync_pattern.atomic_inc_val = 1;                           // Increment by 1
+    base_sync_pattern.size = 0;            // No payload, just sync signal
+    base_sync_pattern.num_packets = 1;     // Single sync signal
+    base_sync_pattern.atomic_inc_val = 1;  // Increment by 1
 
     // Cardinal-direction sync (N/S/E/W). Z-link sync is appended below because
     // the cardinal hop map is keyed by direction and would collapse multi-Z.
@@ -2836,6 +2918,7 @@ void TestConfigBuilder::split_senders_by_direction_for_benchmark(ParsedTestConfi
                 split_sender.noc_id = sender.noc_id;
                 split_sender.link_id = sender.link_id;
                 split_sender.vc_id = sender.vc_id;
+                split_sender.source = sender.source;
                 split_sender.patterns = std::move(patterns);
                 new_senders.push_back(std::move(split_sender));
             }
@@ -3159,6 +3242,11 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const SenderConfig& c
         out << YAML::Key << "vc_id" << YAML::Value << static_cast<int>(config.vc_id.value());
     }
 
+    if (config.is_host_rdma()) {
+        out << YAML::Key << "source" << YAML::Value
+            << detail::traffic_source_mapper.to_string(TrafficSource::HostRdma, "TrafficSource");
+    }
+
     out << YAML::Key << "patterns";
     out << YAML::Value;
     out << YAML::BeginSeq;
@@ -3263,8 +3351,11 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const AllocatorPolici
     out << YAML::Key << "receiver";
     out << YAML::Value;
     to_yaml(out, policies.receiver_config);
-    out << YAML::Key << "default_payload_chunk_size";
-    out << YAML::Value << policies.default_payload_chunk_size;
+    // Only a yaml-set chunk size round-trips: a computed one would pin the rings on re-read instead of filling L1.
+    if (policies.payload_chunk_size_from_yaml) {
+        out << YAML::Key << "default_payload_chunk_size";
+        out << YAML::Value << policies.default_payload_chunk_size;
+    }
     out << YAML::EndMap;
 }
 
@@ -3291,6 +3382,9 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const TestFabricSetup
     }
     if (config.use_vc2) {
         out << YAML::Key << "use_vc2" << YAML::Value << true;
+    }
+    if (config.host_rdma) {
+        out << YAML::Key << "host_rdma" << YAML::Value << true;
     }
     out << YAML::EndMap;
 }

@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from functools import reduce
@@ -26,12 +27,9 @@ from helpers.test_config import (
 )
 from ttexalens.tt_exalens_lib import read_words_from_device
 
-from .fpu_node import FpuNode
 from .l1_operation import L1Operation
 from .operand import OperandRegistry
-from .pipeline_plan import plan_pipeline
-from .sentinel import FuserSentinel
-from .sfpu_node import SfpuNode
+from .pipeline_plan import PlannedBlock
 
 
 @dataclass
@@ -46,7 +44,6 @@ class GlobalConfig:
     quasar_use_dvalid: bool = False
     quasar_unpack_to_dest: bool = field(default=False, init=False)
     skip_for_perf: bool = False
-    sentinel: FuserSentinel = field(default_factory=FuserSentinel)
 
     @property
     def skip_unpack_init(self) -> bool:
@@ -80,7 +77,10 @@ class GlobalConfig:
 
 
 class FuserConfig(TestConfig):
+    """Runtime configuration built from a validated, planned pipeline."""
+
     pipeline: List[L1Operation]
+    pipeline_plans: List[List[PlannedBlock]]
     global_config: GlobalConfig
     operand_registry: OperandRegistry
 
@@ -89,97 +89,29 @@ class FuserConfig(TestConfig):
         pipeline: List[L1Operation],
         global_config: GlobalConfig,
         operand_registry: OperandRegistry,
+        pipeline_plans: List[List[PlannedBlock]],
     ):
         super().__init__(test_name="", skip_build_header=True)
 
         self.pipeline = pipeline
+        self.pipeline_plans = pipeline_plans
         self.global_config = global_config
         self.operand_registry = operand_registry
         self._kernel_sources = None
 
-        if self.global_config.architecture is None:
-            self.global_config.architecture = self.CHIP_ARCH
-        self._configure_unpack_to_dest_sync()
-        self.pipeline_plans = [
-            plan_pipeline(
-                operation,
-                self.global_config.dest_acc.value,
-                unpack_to_dest_sync=self.global_config.quasar_unpack_to_dest,
-            )
-            for operation in self.pipeline
-        ]
-        self._validate_pack_sfpu_formats()
+    # The test hash keys code shift, asserts, counters and search dirs; these fields are keyed below or not compiled.
+    VARIANT_HASH_SKIP = (
+        "runtime_arguments_struct",
+        "pipeline",
+        "pipeline_plans",
+        "global_config",
+        "operand_registry",
+        "_kernel_sources",
+    )
 
-    def _configure_unpack_to_dest_sync(self) -> None:
-        config = self.global_config
-        config.quasar_unpack_to_dest = (
-            config.architecture == ChipArchitecture.QUASAR
-            and any(
-                isinstance(node, FpuNode) and node.unpack_to_dest.value
-                for operation in self.pipeline
-                for node in operation.math_nodes
-            )
-        )
-        if not config.quasar_unpack_to_dest:
-            return
-        if config.quasar_use_dvalid:
-            raise ValueError("Quasar unpack_to_dest requires quasar_use_dvalid: false")
-        if len({operation.dest_sync for operation in self.pipeline}) != 1:
-            raise ValueError(
-                "Quasar unpack_to_dest requires a consistent dest_sync across the pipeline"
-            )
-
-    def _validate_pack_sfpu_formats(self):
-        config = self.global_config
-        if config.dest_acc.value or not any(
-            isinstance(node, SfpuNode) for op in self.pipeline for node in op.pack_nodes
-        ):
-            return
-        formats = set()
-        for op, blocks in zip(self.pipeline, self.pipeline_plans):
-            config.sentinel.prepare_operation(config, op, blocks)
-            output_format = op._get_pack_nodes()[0].output.data_format
-            for node in op.math_nodes:
-                if isinstance(node, FpuNode) and node.src_a is not None:
-                    formats.add(
-                        config.sentinel._infer_node_formats(
-                            config, node, output_format, op
-                        )[4]
-                    )
-            for node in op.pack_nodes:
-                if isinstance(node, SfpuNode):
-                    formats.add(config.sentinel._dest_source_format(config, op, node))
-        if len(formats) > 1:
-            raise ValueError(
-                "pack-thread SFPU requires a stable math format throughout a 16-bit Dst pipeline"
-            )
-
-    def generate_variant_hash(self):
-        NON_COMPILATION_ARGUMENTS = [
-            "run_configs",
-            "variant_id",
-            "runtime_arguments_struct",
-            "runtime_format",
-            "passed_templates",
-            "passed_runtimes",
-            "current_run_type",
-            "temp_elfs",
-            "pipeline",
-            "pipeline_plans",
-            "global_config",
-            "operand_registry",
-            "_kernel_sources",
-            # Host-side determinism-check opt-out; does not affect the compiled kernel.
-            "expected_nondeterministic",
-        ]
-
-        temp_str = [
-            str(value)
-            for field_name, value in self.__dict__.items()
-            if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
-
-        self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
+    def _variant_hash_inputs(self):
+        # The perf kernel compiles the loop count in.
+        return [f"loop_factor={self.global_config.loop_factor}"]
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -187,6 +119,15 @@ class FuserConfig(TestConfig):
         code_generator = FusedKernelGenerator(self)
         self._kernel_sources = code_generator.write_kernel(self.test_name)
         self.build_elfs()
+
+    def _path_free(self, options):
+        """The compile options with the build and checkout roots replaced by placeholders."""
+        tags = {root: tag for tag, roots in self.path_roots().items() for root in roots}
+        # Longest first: the alternation takes the first root that matches, and one root can hold another.
+        roots = re.compile(
+            "|".join(map(re.escape, sorted(tags, key=len, reverse=True)))
+        )
+        return [roots.sub(lambda match: tags[match.group()], arg) for arg in options]
 
     def _compile_kernel_part(self, name, compile_command, source):
         if (
@@ -203,7 +144,9 @@ class FuserConfig(TestConfig):
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
+        key = sha256(
+            repr((self._path_free(options), expanded_source)).encode()
+        ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
@@ -239,7 +182,6 @@ class FuserConfig(TestConfig):
         self.profiler_build = ProfilerBuild.Yes
 
         self.global_config.perf_run_type = run_type
-        self.global_config.sentinel = FuserSentinel()
         self.test_name = (
             FUSED_TESTS_DIR / f"{self.global_config.test_name}_{run_type.name}.cpp"
         )

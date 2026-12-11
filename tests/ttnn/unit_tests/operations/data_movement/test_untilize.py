@@ -3551,6 +3551,15 @@ def test_untilize_dtype_uint8(device, tensor_shape):
     assert torch.equal(got, x)
 
 
+# INT8 regression: untilize moves the bytes as UInt8; the Int8 format turned -128 into 0.
+@pytest.mark.parametrize("tensor_shape", [[1, 1, 64, 64], [1, 2, 45, 70]], ids=["aligned", "padded"])
+def test_untilize_dtype_int8_min_value(device, tensor_shape):
+    x = torch.randint(-128, 128, tensor_shape, generator=torch.Generator().manual_seed(0), dtype=torch.int8)
+    x.view(-1)[::3] = -128
+    t = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    assert torch.equal(ttnn.to_torch(ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)), x)
+
+
 def _h3_untilize_rows():
     # Full packed sequence lengths of the MiniMax-H3 DiT on 4x8 (8 chips x 74..470 tile rows), 148 as the warm point.
     return [rows * 32 * 8 for rows in (148, 74, 287, 427, 470)]
@@ -3674,8 +3683,8 @@ def test_subtract_scalar_row_major_nd_sharded_dram(device):
     assert_equal(torch_input - 1, ttnn.to_torch(output_tensor))
 
 
-# ND-sharded L1 input whose height is not a multiple of the tile height. The output has fewer rows per plane than the
-# padded input, so the writer must map rows plane by plane instead of treating the padded rows as one flat range.
+# ND-sharded L1 input whose height is not a multiple of the tile height. The output keeps the input's tile padding, so a
+# 2D output shard spec covers the padded height per plane.
 @pytest.mark.parametrize("height", [127, 129])
 @pytest.mark.parametrize(
     "output_kind, output_shard_height",
@@ -3707,10 +3716,11 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
     torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
     input_tensor = ttnn.from_torch(torch_input, spec=tensor_spec, device=device)
 
+    padded_height = (height + 31) // 32 * 32
     if output_kind == "interleaved":
         output_memory_config = ttnn.L1_MEMORY_CONFIG
     elif output_kind == "height":
-        shard_height = height if output_shard_height == "exact" else output_shard_height
+        shard_height = padded_height if output_shard_height == "exact" else output_shard_height
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -3720,17 +3730,62 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(column, (4 * height, 32), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(column, (4 * padded_height, 32), ttnn.ShardOrientation.ROW_MAJOR),
         )
     else:
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.BLOCK_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(square, (2 * height, 64), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(square, (2 * padded_height, 64), ttnn.ShardOrientation.ROW_MAJOR),
         )
 
     output_tensor = ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
     assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+# A height-sharded input and output with the same shard spec take the factory that copies whole shards. The output keeps
+# the input's tile padding, so the padding row of each plane stays out of the next plane's rows.
+@pytest.mark.parametrize("height", [127, 129])
+def test_untilize_identical_height_shards_unaligned_height(device, height):
+    padded_height = (height + 31) // 32 * 32
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(column, (padded_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    # distinct, bfloat16-exact values that differ between neighbouring rows
+    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
+    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output_tensor = ttnn.untilize(input_tensor, memory_config=memory_config, use_multicore=True)
+    assert_equal(torch_input, ttnn.to_torch(output_tensor))
+
+
+# The output keeps the input's tile padding, so 2D shards sized for the logical height don't fit it. The error says so.
+def test_untilize_legacy_shard_for_logical_height_explains_tile_padding(device, expect_error):
+    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
+    nd_shard_spec = ttnn.NdShardSpec(
+        shard_shape=ttnn.Shape([3, 96, 96]), grid=column, orientation=ttnn.ShardOrientation.ROW_MAJOR
+    )
+    tensor_spec = ttnn.TensorSpec(
+        shape=[4, 127, 128],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        nd_shard_spec=nd_shard_spec,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    input_tensor = ttnn.from_torch(torch.ones(4, 127, 128, dtype=torch.bfloat16), spec=tensor_spec, device=device)
+    output_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(column, (4 * 127, 32), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    with expect_error(RuntimeError, "untilize keeps the input's tile padding"):
+        ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
 
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.untilize))

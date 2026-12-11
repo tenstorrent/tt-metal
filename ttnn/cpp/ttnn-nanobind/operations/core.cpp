@@ -131,7 +131,40 @@ void py_module(nb::module_& mod) {
         nb::arg("dst_full_sync_en") = false,
         nb::arg("throttle_level") = nb::cast(ttnn::operations::compute_throttle_utils::ThrottleLevel::NO_THROTTLE));
 
-    mod.def("unsqueeze_to_4D", &ttnn::unsqueeze_to_4D, nb::arg("tensor"));
+    mod.def(
+        "unsqueeze_to_4D",
+        &ttnn::unsqueeze_to_4D,
+        nb::arg("tensor"),
+        R"doc(
+            Returns `tensor` as a rank-4 tensor, with dimensions of size 1 added in front: a tensor of shape ``[H, W]`` gives ``[1, 1, H, W]``. A rank-4 tensor is returned unchanged.
+
+            The output is a view of `tensor`: it shares the input's buffer and no data moves.
+
+            Args:
+                tensor (ttnn.Tensor): the input tensor, of rank 4 or less. A TILE input of rank less than 4 must have 32x32 tiles.
+
+            Returns:
+                ttnn.Tensor: the rank-4 output tensor, with the input's dtype, layout and memory configuration.
+
+            Note:
+                Supported dtypes and layouts:
+
+                .. list-table::
+                   :header-rows: 1
+
+                   * - Dtypes
+                     - Layouts
+                   * - BFLOAT16, FLOAT32, INT32, UINT32, UINT16, UINT8
+                     - TILE, ROW_MAJOR
+                   * - BFLOAT8_B, BFLOAT4_B
+                     - TILE
+
+                On Blackhole, the input can also be an ``FP8_E4M3`` tensor in ROW_MAJOR layout.
+
+            Memory Support:
+                - Interleaved: DRAM and L1
+                - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+        )doc");
 
     mod.def(
         "to_device",
@@ -444,6 +477,11 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
             pad_value (float, optional): the optional pad value. Defaults to `0.0f`.
+
+        Note:
+            MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) exist in TILE layout only. Converting an
+            MX tensor to ROW_MAJOR_LAYOUT returns a BFLOAT16 tensor (``dtype``, if given, must be ``ttnn.bfloat16``). A
+            ROW_MAJOR BFLOAT16 or FLOAT32 tensor is converted to an MX TILE tensor by passing the MX format as ``dtype``.
 
         Returns:
             ttnn.Tensor: the tensor with the requested layout.

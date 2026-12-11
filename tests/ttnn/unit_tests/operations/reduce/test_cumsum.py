@@ -721,3 +721,44 @@ def test_cumsum_tile_axis_fallback_permutes(torch_dtype, reverse_order, device):
     else:
         expected = torch.cumsum(torch_input, dim)
     assert_cumsum_quality(expected, ttnn.to_torch(output_tensor, dtype=torch_dtype))
+
+
+QUASAR_GENERAL_KERNEL_ERROR = "on Quasar do not support"
+
+
+@pytest.mark.parametrize(
+    "size, dim, reverse_order",
+    [
+        ([2, 64, 64], 0, False),  # not a tile axis
+        ([2, 64, 64], -1, True),  # reverse scans skip the tile-axis kernel
+    ],
+    ids=["dim0", "reverse_last_dim"],
+)
+def test_cumsum_quasar_rejects_bf16_general_kernel(size, dim, reverse_order, device, expect_error):
+    """On Quasar the general kernel can't take bf16 input; float32 (via dtype=) is the way round."""
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Only Quasar limits the general accumulation kernel to 32-bit input")
+    torch.manual_seed(0)
+    torch_input = torch.randint(-2, 3, size, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+
+    with expect_error(RuntimeError, QUASAR_GENERAL_KERNEL_ERROR):
+        ttnn.cumsum(input_tensor, dim=dim, reverse_order=reverse_order)
+
+    output = ttnn.to_torch(ttnn.cumsum(input_tensor, dim=dim, reverse_order=reverse_order, dtype=ttnn.float32))
+    flipped = torch.flip(torch_input, [dim]) if reverse_order else torch_input
+    expected = torch.cumsum(flipped.float(), dim)
+    expected = torch.flip(expected, [dim]) if reverse_order else expected
+    assert_cumsum_quality(expected, output)
+
+
+def test_cumsum_quasar_bf16_tile_axis_still_runs(device):
+    """Forward bf16 cumsum along the last dim uses the tile-axis kernel, which the Quasar limit leaves alone."""
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Covered on other archs by test_cumsum_tile_axis_runs_in_place")
+    torch.manual_seed(0)
+    torch_input = torch.randint(-2, 3, [2, 64, 64], dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+
+    output = ttnn.to_torch(ttnn.cumsum(input_tensor, dim=-1))
+    assert_cumsum_quality(torch.cumsum(torch_input, -1), output)

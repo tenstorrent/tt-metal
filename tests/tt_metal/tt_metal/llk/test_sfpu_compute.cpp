@@ -209,6 +209,35 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     {"expm1_r2", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
     {"expm1_c8", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 8>(0, VectorMode::C);"}}},
     {"expm1_r1", {{"SFPU_OP_CHAIN_0", "expm1_tile_init(); expm1_tile<false, DST_ACCUM_MODE, 1>(0, VectorMode::R);"}}},
+    // rsqrt_tile and the binop-with-scalar ops with ITERATIONS and vector_mode: <op>_r2 is rows 0..3 of faces 0 and 1
+    // (VectorMode::R, 2), <op>_n1 rows 0..3 of the even columns of face 0 (VectorMode::None, 1). They run their op's
+    // golden and inputs (band_form_base); the lanes each writes are in sfpu_partial_tile_ops.
+    {"rsqrt_r2",
+     {{"SFPU_OP_CHAIN_0", "rsqrt_tile_init(); rsqrt_tile<RsqrtMode::Default, DST_ACCUM_MODE, 2>(0, VectorMode::R);"}}},
+    {"rsqrt_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "rsqrt_tile_init(); rsqrt_tile<RsqrtMode::Default, DST_ACCUM_MODE, 1>(0, VectorMode::None);"}}},
+    {"add_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); add_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
+    {"add_unary_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); add_unary_tile<DST_ACCUM_MODE, 1>(0, 0x3F800000u, VectorMode::None);"}}},
+    {"mul_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); mul_unary_tile<DST_ACCUM_MODE, 2>(0, 0x40000000u, VectorMode::R);"}}},
+    {"mul_unary_n1",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); mul_unary_tile<DST_ACCUM_MODE, 1>(0, 0x40000000u, VectorMode::None);"}}},
+    {"sub_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); sub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F000000u, VectorMode::R);"}}},
+    {"div_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); div_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3E800000u, VectorMode::R);"}}},
+    {"rsub_unary_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "binop_with_scalar_tile_init(); rsub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
     // The rows forms of the binary and copy DEST ops (ITERATIONS and vector_mode, see eltwise_binary_sfpu.h): the
     // second operand is a copy of the input (add, mul) or its negation (sub, copy_dest) at DEST 1, the result goes
     // to DEST 0 in place; the lanes each form writes are in sfpu_partial_tile_ops, the rest keep the input. Names:
@@ -565,6 +594,28 @@ const map<std::string, std::map<std::string, std::string>> sfpu_binary_op_to_op_
      {{"SFPU_OP_BINARY_MUL_INT_INCLUDE", "1"},
       {"SFPU_OP_INIT_0", "mul_int_tile_init<DataFormat::Int32>();"},
       {"SFPU_OP_CHAIN_0", "mul_int_tile<DataFormat::Int32>(0, 1, 0);"}}},
+    // quant / requant / dequant: both operands are staged as raw 32-bit words in Int32 L1 tiles and
+    // reach DEST unchanged through unpack-to-dest, which is what lets the kernel read operand A as
+    // fp32 (quant) or int32 (requant / dequant) while operand B stays the fp32 scale. The zero point
+    // is an fp32 bit pattern: 3.0f, which dequant takes negated per its init contract.
+    {"quant",
+     {{"SFPU_OP_BINARY_QUANT_INCLUDE", "1"},
+      {"SFPU_OP_INIT_0", "quant_tile_init(0x40400000u);"},
+      {"SFPU_OP_CHAIN_0", "quant_tile(0, 1, 0);"}}},
+    {"requant",
+     {{"SFPU_OP_BINARY_QUANT_INCLUDE", "1"},
+      {"SFPU_OP_INIT_0", "requant_tile_init(0x40400000u);"},
+      {"SFPU_OP_CHAIN_0", "requant_tile(0, 1, 0);"}}},
+    // Same op with the second init argument in play: an output zero point of 2.0f, which the kernel
+    // has to end up adding on top of the 3.0f zero point.
+    {"requant_out_zero_point",
+     {{"SFPU_OP_BINARY_QUANT_INCLUDE", "1"},
+      {"SFPU_OP_INIT_0", "requant_tile_init(0x40400000u, 0x40000000u);"},
+      {"SFPU_OP_CHAIN_0", "requant_tile(0, 1, 0);"}}},
+    {"dequant",
+     {{"SFPU_OP_BINARY_QUANT_INCLUDE", "1"},
+      {"SFPU_OP_INIT_0", "dequant_tile_init(0xC0400000u);"},
+      {"SFPU_OP_CHAIN_0", "dequant_tile(0, 1, 0);"}}},
     // mul_int_sm_shift23: sign * ((|a| * |b|) >> 23), the requant rescale. Its operands need more than 23 bits,
     // so they are Int32 L1 tiles unpacked to DEST (is_int32_binary_sfpu_op), in either DEST encoding.
     {"mul_int_sm_shift23",
@@ -1241,6 +1292,15 @@ const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial
     {"expm1_r2", {{true, true, false, false}, 2}},
     {"expm1_c8", {{true, false, true, false}, 8}},
     {"expm1_r1", {{true, true, false, false}, 1}},
+    {"rsqrt_r2", {{true, true, false, false}, 2}},
+    {"add_unary_r2", {{true, true, false, false}, 2}},
+    {"mul_unary_r2", {{true, true, false, false}, 2}},
+    {"sub_unary_r2", {{true, true, false, false}, 2}},
+    {"div_unary_r2", {{true, true, false, false}, 2}},
+    {"rsub_unary_r2", {{true, true, false, false}, 2}},
+    {"rsqrt_n1", {{true, false, false, false}, 1}},
+    {"add_unary_n1", {{true, false, false, false}, 1}},
+    {"mul_unary_n1", {{true, false, false, false}, 1}},
     {"add_binary_rc1", {{true, true, true, true}, 1}},
     {"add_binary_rc2", {{true, true, true, true}, 2}},
     {"add_binary_rc8", {{true, true, true, true}, 8}},
@@ -1299,6 +1359,17 @@ bool is_written_by_partial_tile_op(const std::string& op_name, size_t element_in
     const auto& [faces, iterations] = sfpu_partial_tile_ops.at(op_name);
     const size_t row = (element_in_tile % 256) / 16, col = element_in_tile % 16;
     return faces[element_in_tile / 256] && 2 * (row / 4) + col % 2 < iterations;
+}
+
+// The op whose golden and inputs a band form of rsqrt_tile or a binop-with-scalar op (<op>_r2, <op>_n1) uses; any
+// other name is its own base.
+std::string band_form_base(const std::string& op_name) {
+    for (const char* base : {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary"}) {
+        if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1") {
+            return base;
+        }
+    }
+    return op_name;
 }
 
 // fill_rows_tile: the chain fill_rows_{begin}_{end}_{tag} fills tile rows [begin, end) with the tag's value (v5 = 5.0,
@@ -1635,11 +1706,42 @@ std::vector<uint32_t> compute_packed_int32_binary_golden(
     return packed_golden;
 }
 
+// Quant-family binary ops: both operands are raw 32-bit words that unpack-to-dest moves into a
+// 32-bit DEST bit for bit, so the kernel sees the fp32 / int32 values the host staged.
+bool is_quant_binary_sfpu_op(const std::string& op_name) {
+    return op_name == "quant" || op_name == "requant" || op_name == "requant_out_zero_point" || op_name == "dequant";
+}
+
+// The zero point quant_tile_init / requant_tile_init / dequant_tile_init are given (3.0f).
+// requant_out_zero_point also passes 2.0f, which the kernel adds after rounding.
+float quant_zero_point(const std::string& /*op_name*/) { return 3.0f; }
+
+float quant_out_zero_point(const std::string& op_name) { return op_name == "requant_out_zero_point" ? 2.0f : 0.0f; }
+
+// Full int8 range. The kernel rounds to nearest even, then saturates.
+constexpr int32_t quant_out_min = -128;
+constexpr int32_t quant_out_max = 127;
+
+// Values fed to the rounder that are worth pinning down: both ends of the clamp with the ties
+// either side of them, the ties around zero, and the small negatives whose magnitude rounds to
+// zero. Uniform sampling essentially never lands on an exact .5, so without these a kernel that
+// rounded ties away from zero instead of to even would pass. The zero point shifts the final
+// result off these bounds, so saturation itself is covered by the random bulk, whose products
+// reach several hundred either way.
+constexpr float quant_edge_case_values[] = {
+    -129.0f, -128.5f, -128.25f, -128.0f, -127.75f, -127.5f, -127.25f, -127.0f, -126.5f, -1.5f,
+    -1.0f,   -0.75f,  -0.5f,    -0.25f,  0.0f,     0.25f,   0.5f,     0.75f,   1.0f,    1.5f,
+    126.5f,  127.0f,  127.25f,  127.5f,  127.75f,  128.0f,  128.25f,  128.5f,  129.0f,
+};
+
 // Scalar golden for the unary SFPU ops, computed in float. Both the bf16 and
 // the Float32 paths share this: bf16 wraps the result in bfloat16,
 // Float32 consumes it directly. Keeping the math in one place is what lets the
 // two data-format paths stay in sync.
 float sfpu_function(const std::string& op_name, float input) {
+    if (const std::string base = band_form_base(op_name); base != op_name) {
+        return sfpu_function(base, input);
+    }
     const double d = input;  // for the goldens computed in double
     if (op_name == "datacopy") {
         return input;
@@ -2212,7 +2314,47 @@ std::vector<uint32_t> compute_packed_int8_binary_golden(
     }
     return packed_golden;
 }
+
+// Golden for the quant family, in the packed-word form the packer writes: an Int32 word per element
+// for quant / requant, an fp32 bit pattern for dequant. One word in, one word out.
+std::vector<uint32_t> compute_packed_quant_binary_golden(
+    const std::vector<uint32_t>& packed_lhs, const std::vector<uint32_t>& packed_rhs, const std::string& op_name) {
+    TT_FATAL(packed_lhs.size() == packed_rhs.size(), "lhs/rhs packed size mismatch");
+    std::vector<uint32_t> packed_golden(packed_lhs.size());
+    const float zero_point = quant_zero_point(op_name);
+    const float out_zero_point = quant_out_zero_point(op_name);
+    for (size_t i = 0; i < packed_lhs.size(); ++i) {
+        const float scale = std::bit_cast<float>(packed_rhs[i]);
+        // quant takes an fp32 operand A; requant and dequant take an int32 one.
+        const float lhs = op_name == "quant" ? std::bit_cast<float>(packed_lhs[i])
+                                             : static_cast<float>(std::bit_cast<int32_t>(packed_lhs[i]));
+        if (op_name == "dequant") {
+            packed_golden[i] = std::bit_cast<uint32_t>((lhs - zero_point) * scale);
+            continue;
+        }
+        // The product is exact here so each expression rounds exactly once, matching the kernel.
+        const double exact = static_cast<double>(lhs) * static_cast<double>(scale);
+        int32_t rounded;
+        if (op_name == "quant") {
+            // One MAD adds the product to the bias unrounded, so the round sees the exact product
+            // and the zero point lands after it.
+            rounded = static_cast<int32_t>(std::nearbyint(exact)) + static_cast<int32_t>(zero_point);
+        } else {
+            // Requant's MAD leaves A * scale + zp in an fp32 register, and the magic-constant add
+            // rounds that. The output zero point is added after the round.
+            const auto biased = static_cast<double>(static_cast<float>(exact + zero_point));
+            rounded = static_cast<int32_t>(std::nearbyint(biased)) + static_cast<int32_t>(out_zero_point);
+        }
+        const int32_t result = std::clamp(rounded, quant_out_min, quant_out_max);  // round half to even
+        packed_golden[i] = std::bit_cast<uint32_t>(result);
+    }
+    return packed_golden;
+}
+
 vector<uint32_t> generate_packed_sfpu_input(const unsigned int numel, const std::string& op_name, const int seed) {
+    if (const std::string base = band_form_base(op_name); base != op_name) {
+        return generate_packed_sfpu_input(numel, base, seed);
+    }
     const auto uniform = [&](float lo, float hi) {
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(lo, hi, numel, seed);
     };
@@ -2381,6 +2523,39 @@ std::pair<vector<uint32_t>, vector<uint32_t>> generate_packed_sfpu_binary_inputs
     if (is_exact_float_binary_op(op_name)) {
         return generate_fp32_dest_float_binary_inputs(numel, op_name, seed);
     }
+    if (is_quant_binary_sfpu_op(op_name)) {
+        // One raw 32-bit word per element. Operand A is fp32 for quant and int32 for requant /
+        // dequant; operand B is always the fp32 scale, kept small and positive. The operand range
+        // is wide enough that a good share of the products land past the output range on both
+        // sides, so the saturating clamp is exercised and not just the linear region.
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> scale_dist(0.01f, 0.05f);
+        std::uniform_real_distribution<float> float_lhs_dist(-6000.0f, 6000.0f);
+        std::uniform_int_distribution<int32_t> int_lhs_dist(-6000, 6000);
+        const bool lhs_is_int = op_name != "quant";
+        vector<uint32_t> lhs(numel), rhs(numel);
+        for (unsigned int i = 0; i < numel; ++i) {
+            lhs[i] =
+                lhs_is_int ? std::bit_cast<uint32_t>(int_lhs_dist(rng)) : std::bit_cast<uint32_t>(float_lhs_dist(rng));
+            rhs[i] = std::bit_cast<uint32_t>(scale_dist(rng));
+        }
+        // Overwrite the front of the buffer with the quant / requant edge cases, chosen so the
+        // value reaching the rounder is the table entry. Quant rounds the bare product and adds
+        // its zero point afterwards; requant rounds the product plus the zero point. A scale of
+        // 0.25 steps that value in quarters while keeping operand A an exact integer, which
+        // requant and dequant need. Dequant computes a different expression and just sees these as
+        // more input values.
+        constexpr float edge_scale = 0.25f;
+        constexpr size_t num_edge_cases = sizeof(quant_edge_case_values) / sizeof(quant_edge_case_values[0]);
+        const float zero_point = op_name == "quant" ? 0.0f : quant_zero_point(op_name);
+        for (size_t i = 0; i < num_edge_cases && i < numel; ++i) {
+            const float operand_a = (quant_edge_case_values[i] - zero_point) / edge_scale;
+            lhs[i] = lhs_is_int ? std::bit_cast<uint32_t>(static_cast<int32_t>(operand_a))
+                                : std::bit_cast<uint32_t>(operand_a);
+            rhs[i] = std::bit_cast<uint32_t>(edge_scale);
+        }
+        return {lhs, rhs};
+    }
     const auto uniform = [&](float lo, float hi, int s) {
         return generate_packed_uniform_random_vector<uint32_t, bfloat16>(lo, hi, numel, s);
     };
@@ -2540,13 +2715,14 @@ bool is_close_packed_sfpu_output_f32(
 
 bool is_close_packed_sfpu_output(
     const std::vector<uint32_t>& vec_a, const std::vector<uint32_t>& vec_b, const std::string& op_name) {
-    if (op_name == "div_int32") {
+    if (op_name == "div_int32" || op_name == "dequant") {
         return is_close_packed_sfpu_output_f32(vec_a, vec_b, op_name);
     }
+    // quant / requant round to an integer, so their Int32 output words compare exactly.
     if (is_int8_binary_sfpu_op(op_name) || is_int32_binary_sfpu_op(op_name) || is_exact_float_binary_op(op_name) ||
-        op_name == "rsub_binary_rne" || op_name == "binary_max" || op_name == "binary_min" ||
-        op_name == "reshuffle_rows" || op_name == "copy_dest" || op_name == "mask" || op_name == "mask_posinf" ||
-        op_name == "isclose" || op_name.starts_with("fill_rows_")) {
+        (is_quant_binary_sfpu_op(op_name) && op_name != "dequant") || op_name == "rsub_binary_rne" ||
+        op_name == "binary_max" || op_name == "binary_min" || op_name == "reshuffle_rows" || op_name == "copy_dest" ||
+        op_name == "mask" || op_name == "mask_posinf" || op_name == "isclose" || op_name.starts_with("fill_rows_")) {
         return vec_a == vec_b;
     }
     if (is_exact_unary_sfpu_op(op_name)) {
@@ -2916,7 +3092,7 @@ std::vector<uint32_t> run_sfpu_pipeline(
     const SfpuConfig& test_config,
     const std::map<std::string, std::string>& defines,
     const std::vector<uint32_t>& packed_input) {
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     const size_t in_bytes = test_config.num_tiles * tile_bytes(test_config, test_config.l1_input_data_format);
     const size_t num_output_tiles =
         test_config.num_output_tiles != 0 ? test_config.num_output_tiles : test_config.num_tiles;
@@ -3162,8 +3338,9 @@ bool run_sfpu_all_same_buffer(distributed::MeshDevice& mesh_device, const SfpuCo
     const bool is_relu_family =
         test_config.sfpu_op == "relu" || test_config.sfpu_op == "relu_min" || test_config.sfpu_op == "relu_max";
     TT_FATAL(
-        !is_fp32 || is_relu_family || test_config.sfpu_op == "datacopy" || test_config.sfpu_op == "exp_exact_c",
-        "Float32 SFPU path supports relu / relu_min / relu_max / datacopy / exp_exact_c only in v1");
+        !is_fp32 || is_relu_family || test_config.sfpu_op == "datacopy" || test_config.sfpu_op == "exp_exact_c" ||
+            test_config.sfpu_op == "exponential",
+        "Float32 SFPU path supports relu / relu_min / relu_max / datacopy / exp_exact_c / exponential only in v1");
     const size_t element_size = is_fp32 ? sizeof(float) : sizeof(bfloat16);
     const size_t numel = byte_size / element_size;
     const int seed = sfpu_test_seed;
@@ -3699,18 +3876,21 @@ bool run_sfpu_binary_two_input_buffer(distributed::MeshDevice& mesh_device, cons
 
     const bool is_int8_op = sfpu_util::is_int8_binary_sfpu_op(test_config.sfpu_op);
     const bool is_int32_op = sfpu_util::is_int32_binary_sfpu_op(test_config.sfpu_op);
+    const bool is_quant_op = sfpu_util::is_quant_binary_sfpu_op(test_config.sfpu_op);
     size_t element_size = sizeof(bfloat16);
     if (is_int8_op) {
         element_size = sizeof(int8_t);
-    } else if (is_int32_op) {
-        element_size = sizeof(int32_t);
+    } else if (is_int32_op || is_quant_op) {
+        element_size = sizeof(uint32_t);
     }
     const uint32_t numel = per_buffer_byte_size_input / element_size;
     const int seed = sfpu_test_seed;
     auto [packed_lhs, packed_rhs] = sfpu_util::generate_packed_sfpu_binary_inputs(numel, test_config.sfpu_op, seed);
 
     std::vector<uint32_t> packed_golden;
-    if (is_int8_op) {
+    if (is_quant_op) {
+        packed_golden = sfpu_util::compute_packed_quant_binary_golden(packed_lhs, packed_rhs, test_config.sfpu_op);
+    } else if (is_int8_op) {
         packed_golden = sfpu_util::compute_packed_int8_binary_golden(packed_lhs, packed_rhs, test_config.sfpu_op);
     } else if (is_int32_op) {
         packed_golden = sfpu_util::compute_packed_int32_binary_golden(packed_lhs, packed_rhs, test_config.sfpu_op);
@@ -3817,9 +3997,11 @@ bool run_sfpu_binary_two_input_buffer(distributed::MeshDevice& mesh_device, cons
             },
     };
 
-    // Native Int32 operands reach Dest through unpack-to-dest, not the FPU.
+    // Native Int32 operands reach Dest through unpack-to-dest, not the FPU. The quant family needs
+    // the same route for both operands, since routing one through an FPU datacopy would not leave it
+    // as the raw 32-bit word the kernel reads.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes{};
-    if (is_int32_op) {
+    if (is_int32_op || test_config.unpack_to_dest) {
         unpack_modes = {
             {IN0_DFB, tt::tt_metal::UnpackMode::UnpackToDest}, {IN1_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
     }
@@ -4084,7 +4266,7 @@ bool run_sfpu_ternary_three_input_buffer(distributed::MeshDevice& mesh_device, c
             {{input0_dram_buffer, &packed_in0}, {input1_dram_buffer, &packed_in1}, {input2_dram_buffer, &packed_in2}},
             output_dram_buffer);
     } else {
-        auto& cq = mesh_device.mesh_command_queue();
+        auto& cq = mesh_device.mesh_command_queue(0);
         tt_metal::Program program = tt_metal::CreateProgram(mesh_device);
 
         // reader_binary.cpp with LOAD_BUF2_DATA:
@@ -4304,7 +4486,8 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4319,6 +4502,7 @@ void run_quasar_sfpu_unpack_to_dest_fp32(
         .unpack_to_dest = true,
         .en_32bit_dest = true,
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -4335,7 +4519,8 @@ void run_quasar_sfpu_unpack_to_dest_16b(
     size_t num_tiles,
     const std::string& sfpu_op,
     bool dst_full_sync_en,
-    size_t out_dfb_entries = 0) {
+    size_t out_dfb_entries = 0,
+    const std::string& compute_kernel = {}) {
     CoreRange core_range({0, 0}, {0, 0});
     CoreRangeSet core_range_set({core_range});
     unit_tests::compute::sfpu::SfpuConfig cfg{
@@ -4349,6 +4534,7 @@ void run_quasar_sfpu_unpack_to_dest_16b(
         .dst_full_sync_en = dst_full_sync_en,
         .unpack_to_dest = true,  // 16-bit operand unpack-to-dest (fp32_dest_acc_en stays false)
         .out_dfb_entries = out_dfb_entries,
+        .compute_kernel = compute_kernel,
     };
     log_info(
         tt::LogTest,
@@ -4458,6 +4644,21 @@ inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_
     }
     // The bit-exact rsub rounding check is written for Quasar's kernel.
     if (arch != tt::ARCH::QUASAR && sfpu_op == "rsub_unary_rne") {
+        return true;
+    }
+    // On Quasar, add/sub/mul_binary_tile, copy_dest_values, rsqrt_tile and the binop-with-scalar ops fix ITERATIONS at
+    // 8 (a static_assert in the compute API): their partial-iteration forms are not ported, so the kernel would not
+    // build. Their 8-iteration forms run.
+    if (arch == tt::ARCH::QUASAR && (sfpu_op.starts_with("add_binary_") || sfpu_op.starts_with("sub_binary_") ||
+                                     sfpu_op.starts_with("mul_binary_") || sfpu_op.starts_with("copy_dest_") ||
+                                     unit_tests::sfpu_util::band_form_base(sfpu_op) != sfpu_op)) {
+        const auto& partial_ops = unit_tests::sfpu_util::sfpu_partial_tile_ops;
+        if (const auto it = partial_ops.find(sfpu_op); it != partial_ops.end() && it->second.second < 8) {
+            return true;
+        }
+    }
+    // fill_rows_tile is not ported to Quasar yet (#66973).
+    if (arch == tt::ARCH::QUASAR && sfpu_op.starts_with("fill_rows_")) {
         return true;
     }
     return (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) &&
@@ -4618,6 +4819,15 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
         std::make_tuple(1, "expm1_r1"),
+        std::make_tuple(1, "rsqrt_r2"),
+        std::make_tuple(1, "rsqrt_n1"),
+        std::make_tuple(1, "add_unary_r2"),
+        std::make_tuple(1, "add_unary_n1"),
+        std::make_tuple(1, "mul_unary_r2"),
+        std::make_tuple(1, "mul_unary_n1"),
+        std::make_tuple(1, "sub_unary_r2"),
+        std::make_tuple(1, "div_unary_r2"),
+        std::make_tuple(1, "rsub_unary_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -4942,6 +5152,15 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "expm1_r2"),
         std::make_tuple(1, "expm1_c8"),
         std::make_tuple(1, "expm1_r1"),
+        std::make_tuple(1, "rsqrt_r2"),
+        std::make_tuple(1, "rsqrt_n1"),
+        std::make_tuple(1, "add_unary_r2"),
+        std::make_tuple(1, "add_unary_n1"),
+        std::make_tuple(1, "mul_unary_r2"),
+        std::make_tuple(1, "mul_unary_n1"),
+        std::make_tuple(1, "sub_unary_r2"),
+        std::make_tuple(1, "div_unary_r2"),
+        std::make_tuple(1, "rsub_unary_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -5192,14 +5411,18 @@ void run_binary_sfpu_case(
     // (two's-complement) Int32 L1 inputs. div_binary stays bfloat16.
     const bool is_int8_op = unit_tests::sfpu_util::is_int8_binary_sfpu_op(sfpu_op);
     const bool is_int32_op = unit_tests::sfpu_util::is_int32_binary_sfpu_op(sfpu_op);
+    // quant family: raw 32-bit operands in Int32 L1 tiles, unpacked straight into a 32-bit DEST so
+    // the kernel reads the exact fp32 / int32 words the host staged. dequant alone returns fp32.
+    const bool is_quant_op = unit_tests::sfpu_util::is_quant_binary_sfpu_op(sfpu_op);
     tt::DataFormat data_format_input = tt::DataFormat::Float16_b;
     if (is_int8_op) {
         data_format_input = tt::DataFormat::Int8;
-    } else if (is_int32_op) {
+    } else if (is_int32_op || is_quant_op) {
         data_format_input = tt::DataFormat::Int32;
     }
-    tt::DataFormat data_format_output = (is_int8_op || is_int32_op) ? tt::DataFormat::Int32 : tt::DataFormat::Float16_b;
-    if (sfpu_op == "div_int32") {
+    tt::DataFormat data_format_output =
+        (is_int8_op || is_int32_op || is_quant_op) ? tt::DataFormat::Int32 : tt::DataFormat::Float16_b;
+    if (sfpu_op == "div_int32" || sfpu_op == "dequant") {
         data_format_output = tt::DataFormat::Float32;
     }
     const size_t tile_byte_size = tt::tile_size(data_format_input);
@@ -5214,7 +5437,8 @@ void run_binary_sfpu_case(
         .cores = core_range_set,
         .sfpu_op = sfpu_op,
         .approx_mode = false,
-        .en_32bit_dest = en_32bit_dest};
+        .unpack_to_dest = is_quant_op,
+        .en_32bit_dest = en_32bit_dest || is_quant_op};
     log_info(tt::LogTest, "Testing binary SFPU_OP={} num_tiles={} 32bit_dest={}", sfpu_op, num_tiles, en_32bit_dest);
     for (const auto& device : devices) {
         EXPECT_TRUE(unit_tests::compute::sfpu::run_sfpu_binary_two_input_buffer(*device, test_config));
@@ -5257,6 +5481,10 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "atan2"),
         std::make_tuple(1, "add_int"),
         std::make_tuple(1, "mul_int"),
+        std::make_tuple(1, "quant"),
+        std::make_tuple(1, "requant"),
+        std::make_tuple(1, "requant_out_zero_point"),
+        std::make_tuple(1, "dequant"),
         std::make_tuple(1, "mul_int_sm_shift23"),
         std::make_tuple(1, "mul_int_sm_shift23_smag"),
         std::make_tuple(1, "gt_int"),
@@ -5591,6 +5819,28 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuUnpackToDest16b) {
                     num_tiles,
                     dst_full_sync_en ? "SyncFull" : "SyncHalf");
                 run_quasar_sfpu_unpack_to_dest_16b(this->device(), num_tiles, sfpu_op, dst_full_sync_en);
+            }
+        }
+    }
+}
+
+// SfpuOp on Dest takes the Dest layout from the DFB: the same kernel must give exp on a 16-bit and on a 32-bit Dest,
+// in SyncFull and SyncHalf.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarSfpuOpTypeExpDest) {
+    for (const bool en_32bit_dest : {false, true}) {
+        for (const bool dst_full_sync_en : {true, false}) {
+            for (const uint32_t num_tiles : {1u, 4u}) {
+                SCOPED_TRACE(
+                    std::string(en_32bit_dest ? "Float32" : "Float16_b") + " num_tiles=" + std::to_string(num_tiles) +
+                    (dst_full_sync_en ? " SyncFull" : " SyncHalf"));
+                const std::string kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_exp_dest_quasar.cpp";
+                if (en_32bit_dest) {
+                    run_quasar_sfpu_unpack_to_dest_fp32(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                } else {
+                    run_quasar_sfpu_unpack_to_dest_16b(
+                        this->device(), num_tiles, "exponential", dst_full_sync_en, 0, kernel);
+                }
             }
         }
     }

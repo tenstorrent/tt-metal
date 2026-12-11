@@ -71,8 +71,16 @@ ttnn::device_operation::ProgramArtifacts SplitFusedQKVAndSplitHeadsProgramFactor
     // Parallelize ashape[0] (B) across rows
     uint32_t num_cores_x = ashape[2] / TILE_HEIGHT;
     uint32_t num_cores_y = ashape[0];
-    TT_ASSERT(num_cores_x <= compute_with_storage_grid_size.x);
-    TT_ASSERT(num_cores_y <= compute_with_storage_grid_size.y);
+    TT_FATAL(
+        num_cores_x <= compute_with_storage_grid_size.x,
+        "num_cores_x ({}) should be at most compute_with_storage_grid_size.x ({}) but isn't",
+        num_cores_x,
+        compute_with_storage_grid_size.x);
+    TT_FATAL(
+        num_cores_y <= compute_with_storage_grid_size.y,
+        "num_cores_y ({}) should be at most compute_with_storage_grid_size.y ({}) but isn't",
+        num_cores_y,
+        compute_with_storage_grid_size.y);
     CoreCoord core_range = {num_cores_x, num_cores_y};
 
     ////////////////////////////////////////////////////////////////////////////

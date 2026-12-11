@@ -19,7 +19,7 @@
 #include "device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include <fmt/format.h>
 
@@ -178,6 +178,7 @@ void Data::rpc_get_sockets(rpc::Inspector::GetSocketsResults::Builder& results) 
     for (const auto& [config_buffer, socket_data] : mesh_sockets_data) {
         auto socket = sockets[i++];
         socket.setIsSender(socket_data.is_sender);
+        socket.setPeerIsHost(socket_data.peer_is_host);
         socket.setConfigBufferAddress(socket_data.config_buffer_address);
         socket.setDataBufferAddress(socket_data.data_buffer_address);
         socket.setFifoSize(socket_data.fifo_size);

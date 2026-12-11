@@ -113,7 +113,7 @@ const std::vector<std::string> field_names_pack_counters_all = {
     "pack_xys_per_til",
     "pack_yz_transposed",
     "pack_per_xy_plane_offset"};
-const std::vector<uint32_t> field_values_pack_counters_all = {4, 8, 2, 0, 6};
+const std::vector<uint32_t> field_values_pack_counters_all = {0, 8, 0, 0, 0};
 
 // RELU_CONFIG
 const std::vector<std::string> field_names_relu_config_all = {
@@ -180,8 +180,8 @@ const std::vector<std::string> field_names_unpack_config_wormhole_or_blackhole =
     "reserved_4",
     "fifo_size",
     "reserved_5"};
-const std::vector<uint32_t> field_values_unpack_config_wormhole_or_blackhole = {0, 1, 2, 0, 1, 1, 0, 3,  0, 0,  16,
-                                                                                5, 6, 0, 0, 2, 3, 0, 0,  0, 0,  0};
+const std::vector<uint32_t> field_values_unpack_config_wormhole_or_blackhole = {0,   2, 0, 0, 1,   0, 0, 0, 0, 0, 16,
+                                                                                0xf, 0, 0, 0, 0xf, 0, 0, 0, 0, 0, 0};
 
 const std::vector<std::string> field_names_pack_config_blackhole = {
     "row_ptr_section_size",
@@ -204,7 +204,7 @@ const std::vector<std::string> field_names_pack_config_blackhole = {
     "pack_dis_y_pos_start_offset",
     "l1_src_addr"};
 const std::vector<uint32_t> field_values_pack_config_blackhole = {
-    12, 24, 16, 0, 1, 1, 0, 5, 5, 0, 0, 1, 0, 1, 2, 0, 1, 0, 8};
+    0, 24, 16, 1, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // PACK CONFIG
 const std::vector<std::string> field_names_pack_config_wormhole = {
     "row_ptr_section_size",
@@ -234,8 +234,8 @@ const std::vector<std::string> field_names_pack_config_wormhole = {
     "exp_threshold"};
 // REG8 banks (REG_ID 2/4) differ above src_if_sel, so keep all_pack_disable_zero_compress <= 1
 // and ovrd/add_tile_header_size at 0 for readback to match across all 4 banks.
-const std::vector<uint32_t> field_values_pack_config_wormhole = {12, 24, 16, 0, 1, 2,  5, 5, 1, 1, 1, 1, 1,
-                                                                 1,  0,  0,  0, 8, 12, 4, 0, 1, 2, 0, 12};
+const std::vector<uint32_t> field_values_pack_config_wormhole = {0, 24, 16, 1, 0, 0, 5, 5, 0, 0, 0, 0,  0,
+                                                                 0, 0,  0,  0, 0, 0, 0, 0, 1, 0, 0, 113};
 
 // Configuration for Data Flow Test involving Reader, Datacopy, and Writer
 struct ConfigRegPrintTestConfig {

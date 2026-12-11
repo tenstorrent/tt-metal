@@ -10,7 +10,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, nrmse
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, nrmse
 
 NV, NK, DK, DV = 6, 2, 128, 128
 KD, VD = NK * DK, NV * DV
@@ -126,29 +126,28 @@ def assert_close_to_reference(name, fast_mode, fp32_state, out_ref, out, state_r
     rows = out.shape[0]
     out_ref, out = (t.float().reshape(rows, NV, DV) for t in (out_ref, out))
     state_ref, state = state_ref.float(), state.float()
-    logger.info(
-        f"{name}: worst output NRMSE {nrmse(out_ref, out, (0, 1)).max():.3e}, "
-        f"worst state NRMSE {nrmse(state_ref, state, (0, 1)).max():.3e} (per row and value head)"
-    )
-    assert_accurate(
-        out_ref,
-        out,
-        name=f"{name} output",
-        pcc_threshold=0.999,
-        pcc_keep_dims=(0,),
-        nrmse_threshold=out_nrmse,
-        nrmse_keep_dims=(0, 1),
-    )
     # the default kernels truncate the state to TF32 in the add, so their state tracks fp32 torch more closely
-    assert_accurate(
-        state_ref,
-        state,
-        name=f"{name} state",
-        pcc_threshold=0.999 if fast_mode else 0.9999,
-        pcc_keep_dims=(0,),
-        nrmse_threshold=STATE_NRMSE[(fast_mode, fp32_state)],
-        nrmse_keep_dims=(0, 1),
-    )
+    for tensor, expected, actual, pcc_threshold, nrmse_threshold in (
+        ("output", out_ref, out, 0.999, out_nrmse),
+        ("state", state_ref, state, 0.999 if fast_mode else 0.9999, STATE_NRMSE[(fast_mode, fp32_state)]),
+    ):
+        logger.info(f"{name}: {tensor} whole-tensor NRMSE {nrmse(expected, actual):.3e}")
+        assert_accurate(
+            expected,
+            actual,
+            name=f"{name} {tensor} per row",
+            pcc_threshold=pcc_threshold,
+            nrmse_threshold=None,
+            slice_dim=0,
+        )
+        assert_accurate(
+            expected.flatten(0, 1),
+            actual.flatten(0, 1),
+            name=f"{name} {tensor} per (row, value head)",
+            pcc_threshold=None,
+            nrmse_threshold=nrmse_threshold,
+            slice_dim=0,
+        )
 
 
 def tile_dev(device, t, dtype):

@@ -47,7 +47,7 @@ enum class DramSenderPlacement : uint8_t {
 };
 
 // Placement for a device of context `context_id` running `num_hw_cqs` CQs, or nullopt when it can run no
-// DRAM-sender endpoints.
+// DRAM-sender endpoints. It runs none on DRAM cores when TT_METAL_DRAM_KERNEL_SEATS limits the cores metal takes.
 std::optional<DramSenderPlacement> dram_sender_placement(ContextId context_id, uint8_t num_hw_cqs);
 std::optional<DramSenderPlacement> dram_sender_placement(MetalContext& metal_ctx, uint8_t num_hw_cqs);
 
@@ -81,6 +81,11 @@ CoreCoord pick_unused_dram_logical_core(const metal_SocDescriptor& soc_desc, uin
 // resolved, or the two roles do not sit at logical y = 1 and above it. `device_id` only names the device in errors.
 std::vector<CoreCoord> dram_sender_logical_cores(
     const metal_SocDescriptor& soc_desc, uint32_t bank_id, ChipId device_id);
+
+// The logical DRAM core of seat `bank_id`:`noc`, as the DRISC service names a bank's two seats: the NoC0 seat is the
+// bank's NOC1-endpoint core and the NoC1 seat its free core, each the core whose NIU for that NoC is in stream mode.
+// Throws when `noc` is not 0 or 1, or whatever dram_sender_logical_cores throws.
+CoreCoord dram_seat_logical_core(const metal_SocDescriptor& soc_desc, uint32_t bank_id, uint32_t noc, ChipId device_id);
 
 // How many DRISC sender cores drive one DRAM bank. TwoPerBank splits a bank's receivers across
 // both of its senders; OnePerBank is what a shard feeding more than one receiver requires.

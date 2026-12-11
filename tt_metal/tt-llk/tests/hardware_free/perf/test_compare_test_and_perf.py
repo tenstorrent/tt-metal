@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import compare_test_and_perf as cmp
+import pytest
 
 
 def test_normalize_strips_prefix_and_quasar_suffix():
@@ -170,7 +171,27 @@ def test_bundle_stays_packed_when_the_other_side_lacks_those_axes():
     assert list(sweep.axes) == ["dest_sync_dest_acc"]
 
 
-def test_dest_reuse_exception_uses_the_separate_quasar_module():
+_REUSE_EXCEPTION = {
+    ("eltwise_binary", "eltwise_binary_dest_reuse"): (
+        "eltwise_binary_reuse_dest",
+        "eltwise_binary_reuse_dest",
+    )
+}
+
+
+@pytest.fixture
+def reuse_exception(monkeypatch):
+    """Pair eltwise_binary_dest_reuse with the separate reuse-dest module, as an exception would."""
+    monkeypatch.setattr(cmp, "CROSS_ARCH_FUNCTION_EXCEPTIONS", _REUSE_EXCEPTION)
+
+
+def test_only_the_tiny_matmul_exception_is_registered():
+    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {
+        ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul")
+    }
+
+
+def test_dest_reuse_exception_uses_the_separate_quasar_module(reuse_exception):
     left = {"eltwise_binary": Path("perf_eltwise_binary.py")}
     right = {
         "eltwise_binary": Path("quasar/perf_eltwise_binary_quasar.py"),
@@ -319,7 +340,7 @@ def test_one_sided_parametrize_is_still_a_miss(tmp_path: Path, monkeypatch):
         _forget_module(root, "test_right")
 
 
-def test_exception_is_not_consumed_when_the_home_stem_is_unmatched():
+def test_exception_is_not_consumed_when_the_home_stem_is_unmatched(reuse_exception):
     left = {"eltwise_binary": Path("perf_eltwise_binary.py")}
     right = {"eltwise_binary_reuse_dest": Path("quasar/reuse.py")}
 
@@ -329,7 +350,7 @@ def test_exception_is_not_consumed_when_the_home_stem_is_unmatched():
     assert consumed == set()
 
 
-def test_dest_reuse_exception_follows_either_arch_order():
+def test_dest_reuse_exception_follows_either_arch_order(reuse_exception):
     quasar_pair = Path("quasar/perf_eltwise_binary_quasar.py")
     quasar_extra = Path("quasar/perf_eltwise_binary_reuse_dest_quasar.py")
     blackhole = Path("perf_eltwise_binary.py")
@@ -349,7 +370,9 @@ def test_dest_reuse_exception_follows_either_arch_order():
     assert extra_on_right is False
 
 
-def test_single_pair_lookup_finds_dest_reuse_either_order(tmp_path: Path):
+def test_single_pair_lookup_finds_dest_reuse_either_order(
+    tmp_path: Path, reuse_exception
+):
     root = _python_tests_root(tmp_path)
     blackhole = root / "perf_eltwise_binary.py"
     blackhole.write_text("x = 1\n")
@@ -367,3 +390,167 @@ def test_single_pair_lookup_finds_dest_reuse_either_order(tmp_path: Path):
     assert forward[0][3] is True
     assert backward[0][0] == extra
     assert backward[0][3] is False
+
+
+@pytest.mark.parametrize(
+    ("arch", "path", "perf"),
+    [
+        ("blackhole", "test_fused.py", False),
+        ("blackhole", "perf_fused.py", True),
+        ("quasar", "quasar/test_fused_quasar.py", False),
+    ],
+)
+def test_fused_family_enumerates_yaml_cases_without_a_fuser_config(
+    arch: str, path: str, perf: bool
+):
+    root = Path(cmp.__file__).resolve().parent
+    module = cmp.import_test_module(root / path, root, arch)
+
+    functions = cmp.parametrized_functions(module)
+    sweep = cmp.axis_value_sets(functions["test_fuser"])
+
+    assert {
+        "yaml",
+        "case",
+        "dest_acc",
+        "formats",
+        "operations",
+        "unpack_to_dest",
+    } <= set(sweep.axes)
+    assert ("run_type" in sweep.axes) == perf
+    yamls = set(sweep.axes["yaml"])
+    assert "'fpu_elwadd'" in yamls
+    # supported_archs drops the wormhole-only file; the Quasar directory joins only the Quasar module.
+    assert "'hifi_elwmul_overwrite'" not in yamls
+    assert ("'quasar/hifi_elwmul_overwrite'" in yamls) == (arch == "quasar")
+
+
+def test_fused_family_lists_pack_thread_operations_and_keeps_case_identity():
+    root = Path(cmp.__file__).resolve().parent
+    module = cmp.import_test_module(root / "test_fused.py", root, "blackhole")
+    mark = next(m for m in module.test_fuser.pytestmark if m.name == "parametrize")
+    names = mark.args[0].split(",")
+    rows = [dict(zip(names, row)) for row in mark.args[1]]
+
+    pack_sfpu = [r for r in rows if r["yaml"] == "pack_sfpu"]
+    assert pack_sfpu and all("Exp" in r["operations"] for r in pack_sfpu)
+    sfpu_unary = [r for r in rows if r["yaml"] == "sfpu_unary"]
+    assert len({r["case"] for r in sfpu_unary}) == len(sfpu_unary)
+
+
+def test_run_type_is_a_measurement_axis():
+    assert "run_type" in cmp.MEASUREMENT_AXES
+
+
+def _sweep(axes: list[str], rows: list[tuple]) -> "cmp.Sweep":
+    """Canonical and raw rows are the same strings; enough for join checks."""
+    row_dicts = [dict(zip(axes, row)) for row in rows]
+    values = {
+        axis: list(dict.fromkeys(row[i] for row in rows)) for i, axis in enumerate(axes)
+    }
+    return cmp.Sweep(
+        axes=values,
+        rows=row_dicts,
+        raw={axis: list(v) for axis, v in values.items()},
+        raw_rows=[dict(row) for row in row_dicts],
+    )
+
+
+def test_strict_overlap_joins_rows_not_value_sets():
+    # Both sides sweep {F16b, F32} x {LoFi, HiFi4}, so every axis is "identical" as a set,
+    # but only (F16b, LoFi) is launched by both.
+    left = _sweep(["formats", "math_fidelity"], [("F16b", "LoFi"), ("F32", "HiFi4")])
+    right = _sweep(
+        ["formats", "math_fidelity"],
+        [("F16b", "LoFi"), ("F32", "LoFi"), ("F16b", "HiFi4")],
+    )
+
+    overlap = cmp.strict_overlap(left, right, frozenset())
+
+    assert overlap.shared_axes == ["formats", "math_fidelity"]
+    assert overlap.matched == {("F16b", "LoFi")}
+    # Each of the three unmatched keys has a partner once either axis is dropped: a
+    # partner may itself already be matched.
+    assert overlap.unlocked_without("math_fidelity") == 3
+    assert overlap.unlocked_without("formats") == 3
+
+
+def test_strict_overlap_keys_only_shared_axes_and_skips_ignored_ones():
+    left = _sweep(
+        ["formats", "throttle", "loop_factor"],
+        [("F16b", "0", "64"), ("F16b", "5", "64")],
+    )
+    right = _sweep(
+        ["formats", "unpack_transpose_faces", "loop_factor"], [("F16b", "No", "32")]
+    )
+
+    overlap = cmp.strict_overlap(left, right, frozenset({"loop_factor"}))
+
+    assert overlap.shared_axes == ["formats"]
+    assert overlap.left_only_axes == ["throttle"]
+    assert overlap.right_only_axes == ["unpack_transpose_faces"]
+    assert overlap.matched == {("F16b",)}
+
+
+def test_strict_overlap_report_names_blockers_and_partial_keys(capsys):
+    left = _sweep(["formats", "throttle"], [("F16b", "0"), ("Bfp8", "0")])
+    right = _sweep(["formats", "unpack_transpose_faces"], [("F16b", "No")])
+
+    cmp.print_strict_overlap(
+        cmp.strict_overlap(left, right, frozenset()),
+        False,
+        cmp.arch_sides("blackhole", "quasar"),
+    )
+    out = capsys.readouterr().out
+
+    assert (
+        "Strict overlap: 1 configuration(s) on 1 shared axis/axes (B=2, Q=1 distinct)"
+        in out
+    )
+    assert "partial key" in out
+    assert "blockers  : formats (1)" in out
+
+
+def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypatch):
+    # The F32 and Int32 rows stay unmatched even without the axis, so they must
+    # not be listed as values that dropping input_dimensions would unlock.
+    left = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[128, 64]"), ("F32", "[128, 64]")],
+    )
+    right = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[64, 64]"), ("Int32", "[64, 64]")],
+    )
+    overlap = cmp.strict_overlap(left, right, frozenset())
+
+    assert overlap.unlocked_values("input_dimensions") == (
+        {"[128, 64]": 1},
+        {"[64, 64]": 1},
+    )
+
+    monkeypatch.setattr(cmp, "BLOCKER_DETAIL", True)
+    cmp.print_strict_overlap(overlap, False, cmp.arch_sides("blackhole", "quasar"))
+    out = capsys.readouterr().out
+
+    assert "detail input_dimensions (2):" in out
+    assert "B-only values: [128, 64] x1" in out
+    assert "Q-only values: [64, 64] x1" in out
+
+
+def test_tiny_matmul_pairs_with_wh_bh_math_matmul():
+    left = {
+        "matmul": Path("perf_matmul.py"),
+        "math_matmul": Path("perf_math_matmul.py"),
+    }
+    right = {"matmul": Path("quasar/perf_matmul_quasar.py")}
+
+    extras, consumed = cmp.apply_cross_arch_exceptions(left, right)
+
+    assert consumed == {"math_matmul"}
+    path, home_function, extra_function, extra_on_right = extras["matmul"][0]
+    assert path == left["math_matmul"]
+    assert home_function == "matmul_tiny"
+    assert cmp.normalize("test_perf_matmul_tiny_quasar") == home_function
+    assert extra_function == cmp.normalize("test_perf_math_matmul")
+    assert extra_on_right is False

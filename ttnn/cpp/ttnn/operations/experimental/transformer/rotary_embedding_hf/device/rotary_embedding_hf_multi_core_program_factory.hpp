@@ -6,16 +6,14 @@
 
 #include "ttnn/operations/experimental/transformer/rotary_embedding_hf/device/rotary_embedding_hf_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct RotaryEmbeddingHfMultiCore {
-    // Contract (1): single ProgramDescriptor.  Sharded variants set CBDescriptor::buffer
-    // so the framework patches the dynamic address on cache hit.  Per-core reader/writer
-    // runtime args are re-applied by the framework via apply_descriptor_runtime_args.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // Sharded input/output DFBs borrow their tensor's L1 shard (DataflowBufferSpec::borrowed_from), so the
+    // framework rebinds their addresses, and the reader/writer tensor bindings, on cache hit.
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const RotaryEmbeddingHfParams& operation_attributes,
         const RotaryEmbeddingHfInputs& tensor_args,
         Tensor& output);

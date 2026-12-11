@@ -7,6 +7,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stack>
@@ -284,12 +285,12 @@ private:
     std::vector<uint32_t> curr_full_pages_curr_addresses;
 
     bool were_full_pages_written_in_last_write_transaction() const {
-        const int32_t page_size = this->address - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address - this->curr_full_pages_start_address;
         return page_size == this->buffer.aligned_page_size();
     }
 
     bool will_full_pages_be_written_in_next_write_transaction() const {
-        const int32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
         return page_size == (this->num_partial_pages_in_single_full_page * this->page_size_to_write);
     }
 
@@ -430,9 +431,9 @@ int32_t calculate_num_pages_available_in_cq(
     const BufferWriteDispatchParams& dispatch_params,
     const BufferDispatchConstants& dispatch_constants,
     uint32_t byte_offset_in_cq) {
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
     uint32_t space_availableB = std::min(
-        dispatch_constants.issue_queue_cmd_limit - sysmem_manager.get_issue_queue_write_ptr(dispatch_params.cq_id),
+        dispatch_constants.issue_queue_cmd_limit -
+            host_cq(*dispatch_params.device, dispatch_params.cq_id).issue_queue_write_ptr(),
         dispatch_constants.max_prefetch_cmd_size);
     int32_t num_pages_available =
         (int32_t(space_availableB) - int32_t(byte_offset_in_cq)) / int32_t(dispatch_params.page_size_to_write);
@@ -466,13 +467,12 @@ PartialPageSpec calculate_partial_page_spec(const Buffer& buffer) {
 }
 
 // Generate dispatch constants
-BufferDispatchConstants generate_buffer_dispatch_constants(
-    const SystemMemoryManager& sysmem_manager, CoreType /*dispatch_core_type*/, uint32_t cq_id) {
+BufferDispatchConstants generate_buffer_dispatch_constants(const HostCq& cq) {
     BufferDispatchConstants buf_dispatch_constants;
 
-    buf_dispatch_constants.issue_queue_cmd_limit = sysmem_manager.get_issue_queue_limit(cq_id);
+    buf_dispatch_constants.issue_queue_cmd_limit = cq.issue_queue_limit();
     buf_dispatch_constants.max_prefetch_cmd_size =
-        sysmem_manager.metal_context().dispatch_mem_map().max_prefetch_command_size();
+        cq.backing().context().dispatch_mem_map().max_prefetch_command_size();
 
     return buf_dispatch_constants;
 }
@@ -701,7 +701,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
 
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
     uint32_t num_worker_counters = sub_device_ids.size();
 
     const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
@@ -734,7 +734,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         }
 
         const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-        void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
+        void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
         HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
         for (const auto& sub_device_id : sub_device_ids) {
@@ -752,9 +752,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             cmd_sequence_sizeB,
             command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+        cq.publish(cmd_sequence_sizeB);
     }
 
     // Update total_pages_written to prevent redundant wait commands on subsequent cores
@@ -774,7 +772,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         // Use calculator to compute command sequence size
         DeviceCommandCalculator calculator(metal_ctx);
         calculator.add_dispatch_write_packed_large_unicast(write_sub_cmds.size());
-        void* cmd_region = sysmem_manager.issue_queue_reserve(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        void* cmd_region = cq.issue_queue_reserve(calculator.write_offset_bytes());
         HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, calculator.write_offset_bytes());
 
         // Add write packed large unicast command
@@ -787,9 +785,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.write_offset_bytes(),
             command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        cq.publish(calculator.write_offset_bytes());
 
         calculator.clear();
 
@@ -801,7 +797,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.add_prefetch_relay_linear_packed(relay_sub_cmds.size());
         }
 
-        cmd_region = sysmem_manager.issue_queue_reserve(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        cmd_region = cq.issue_queue_reserve(calculator.write_offset_bytes());
         HugepageDeviceCommand prefetch_command_sequence(metal_ctx, cmd_region, calculator.write_offset_bytes());
 
         // Add relay linear packed command
@@ -819,9 +815,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.write_offset_bytes(),
             prefetch_command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        cq.publish(calculator.write_offset_bytes());
 
         // Clear for next batch
         write_sub_cmds.clear();
@@ -979,8 +973,8 @@ void issue_buffer_dispatch_command_sequence(
     }
 
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-    void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
 
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
@@ -1005,9 +999,7 @@ void issue_buffer_dispatch_command_sequence(
         cmd_sequence_sizeB,
         command_sequence.write_offset_bytes());
 
-    sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+    cq.publish(cmd_sequence_sizeB);
 
     if (use_pinned_memory) {
         // Send CQ_PREFETCH_CMD_RELAY_LINEAR command in a separate fetch Q entry to ensure it will be processed in
@@ -1032,7 +1024,7 @@ void issue_buffer_dispatch_command_sequence(
             calculator.add_prefetch_relay_linear();
         }
         const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-        void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
+        void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
         HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
         if (dispatch_params.remote_chip) {
@@ -1042,9 +1034,7 @@ void issue_buffer_dispatch_command_sequence(
             command_sequence.add_prefetch_relay_linear(
                 dispatch_params.pinned_src_noc_xy, relay_data_size, relay_src_addr);
         }
-        sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+        cq.publish(cmd_sequence_sizeB);
     }
 }
 
@@ -1082,8 +1072,7 @@ void write_interleaved_buffer_to_device(
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, byte_offset_in_cq);
             if (num_pages_available_in_cq <= 0) {
-                SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-                sysmem_manager.wrap_issue_queue_wr_ptr(dispatch_params.cq_id);
+                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1137,8 +1126,7 @@ void write_sharded_buffer_to_core(
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, data_offset_bytes);
             if (num_pages_available_in_cq <= 0) {
-                SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-                sysmem_manager.wrap_issue_queue_wr_ptr(dispatch_params.cq_id);
+                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1162,7 +1150,6 @@ bool write_to_device_buffer(
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory,
     const CoreRangeSet* logical_core_filter) {
     TTZoneScopedD(DISPATCH);
-    SystemMemoryManager& sysmem_manager = buffer.device()->sysmem_manager();
     ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
     const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
 
@@ -1171,28 +1158,31 @@ bool write_to_device_buffer(
     }
 
     const BufferDispatchConstants buf_dispatch_constants =
-        generate_buffer_dispatch_constants(sysmem_manager, dispatch_core_type, cq_id);
+        generate_buffer_dispatch_constants(host_cq(*buffer.device(), cq_id));
 
     // TODO: When writing to L1, modify this function to use enqueue_write_to_core
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
+    // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
+    // computes in 32 bits.
+    const bool fits_in_one_paged_write = buffer.size() <= std::numeric_limits<uint32_t>::max();
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
     bool use_pinned_transfer = false;
     bool remote_chip = false;
-    if (has_pinned_inputs && is_unpadded && !is_sharded(buffer.buffer_layout())) {
+    if (has_pinned_inputs && is_unpadded && fits_in_one_paged_write && !is_sharded(buffer.buffer_layout())) {
         auto device_id = buffer.device()->id();
         auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
         if (noc_addr_pair_opt.has_value()) {
             remote_chip = noc_addr_pair_opt->device_id != device_id;
             const uint64_t pinned_noc_base = noc_addr_pair_opt->addr;
             const uint8_t* pinned_host_base = static_cast<const uint8_t*>(pinned_memory->get_host_ptr());
-            const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
             const uint64_t pinned_size = pinned_memory->get_buffer_size();
-            auto region = buffer.impl().root_buffer_region();
-            const uint8_t* src_region_start = src_ptr + region.offset;
-            const uint8_t* src_region_end = src_region_start + region.size;
+            // ``src`` holds this buffer's bytes only, as in the copy path: byte 0 of a view is ``src[0]``, wherever
+            // the view sits in its root buffer.
+            const uint8_t* src_region_start = static_cast<const uint8_t*>(src);
+            const uint8_t* src_region_end = src_region_start + buffer.size();
             // Check against L1 alignment because we need the copy from the prefetcher to the dispatcher to be aligned.
             const uint32_t pinned_src_alignment = hal.get_read_alignment(HalMemType::L1);
             if (reinterpret_cast<uintptr_t>(src_region_start) % pinned_src_alignment != 0) {
@@ -1445,10 +1435,10 @@ void issue_read_buffer_dispatch_command_sequence(
     MetalContext& metal_ctx = tt::tt_metal::MetalContext::instance(context_id);
     const auto& hal = metal_ctx.hal();
 
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
 
     // Mock/emulated devices don't have real hardware to read from, skip actual dispatch
-    if (sysmem_manager.env_impl().get_cluster().is_mock_or_emulated()) {
+    if (cq.backing().env().get_cluster().is_mock_or_emulated()) {
         return;
     }
 
@@ -1507,7 +1497,7 @@ void issue_read_buffer_dispatch_command_sequence(
     }
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
 
-    void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
     uint32_t last_index = num_worker_counters - 1;
@@ -1555,9 +1545,7 @@ void issue_read_buffer_dispatch_command_sequence(
     // Mark whether completion read is needed
     dispatch_params.requires_completion_read = !use_pinned_transfer;
 
-    sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+    cq.publish(cmd_sequence_sizeB);
 }
 
 // Top level functions to copy device buffers into the completion queue
@@ -1641,35 +1629,8 @@ ReadBufferDescriptor generate_interleaved_buffer_read_descriptor(
         dispatch_params.total_pages_read);
 }
 
-void read_completion_queue(
-    void* dst,
-    uint32_t size_bytes,
-    ChipId device_id,
-    uint16_t channel,
-    uint32_t completion_q_read_ptr,
-    uint32_t completion_q_data_offset,
-    const SystemMemoryManager& sysmem_manager) {
-    if (sysmem_manager.is_dram_backed()) {
-        const uint32_t dram_channel = sysmem_manager.metal_context()
-                                          .device_manager()
-                                          ->get_active_device(device_id)
-                                          ->allocator_impl()
-                                          ->get_dram_channel_from_bank_id(sysmem_manager.get_dram_region_bank_id());
-        sysmem_manager.env_impl().get_cluster().read_dram_vec(
-            dst, size_bytes, device_id, dram_channel, completion_q_read_ptr + completion_q_data_offset);
-    } else {
-        sysmem_manager.env_impl().get_cluster().read_sysmem(
-            dst, size_bytes, completion_q_read_ptr + completion_q_data_offset, device_id, channel);
-    }
-}
-
 void copy_completion_queue_data_into_user_space(
-    const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
-    uint32_t cq_id,
-    SystemMemoryManager& sysmem_manager,
-    std::atomic<bool>& exit_condition) {
+    const ReadBufferDescriptor& read_buffer_descriptor, HostCq& cq, std::atomic<bool>& exit_condition) {
     TTZoneScopedD(DISPATCH);
     const auto& [page_size, padded_page_size, buffer_page_mapping, core_page_mapping, dst, dst_offset, num_pages_read] =
         read_buffer_descriptor;
@@ -1690,8 +1651,7 @@ void copy_completion_queue_data_into_user_space(
     }
 
     while (remaining_bytes_to_read != 0) {
-        uint32_t completion_queue_write_ptr_and_toggle =
-            sysmem_manager.completion_queue_wait_front(cq_id, exit_condition);
+        uint32_t completion_queue_write_ptr_and_toggle = cq.completion_queue_wait_front(exit_condition);
 
         if (exit_condition) {
             break;
@@ -1699,8 +1659,8 @@ void copy_completion_queue_data_into_user_space(
 
         uint32_t completion_q_write_ptr = (completion_queue_write_ptr_and_toggle & 0x7fffffff) << 4;
         uint32_t completion_q_write_toggle = completion_queue_write_ptr_and_toggle >> (31);
-        uint32_t completion_q_read_ptr = sysmem_manager.get_completion_queue_read_ptr(cq_id);
-        uint32_t completion_q_read_toggle = sysmem_manager.get_completion_queue_read_toggle(cq_id);
+        uint32_t completion_q_read_ptr = cq.completion_queue_read_ptr();
+        uint32_t completion_q_read_toggle = cq.completion_queue_read_toggle();
 
         uint32_t bytes_avail_in_completion_queue;
         if (completion_q_write_ptr > completion_q_read_ptr and completion_q_write_toggle == completion_q_read_toggle) {
@@ -1708,7 +1668,7 @@ void copy_completion_queue_data_into_user_space(
         } else {
             // Completion queue write pointer on device wrapped but read pointer is lagging behind.
             //  In this case read up until the end of the completion queue first
-            bytes_avail_in_completion_queue = sysmem_manager.get_completion_queue_limit(cq_id) - completion_q_read_ptr;
+            bytes_avail_in_completion_queue = cq.completion_queue_limit() - completion_q_read_ptr;
         }
 
         // completion queue write ptr on device could have wrapped but our read ptr is lagging behind
@@ -1722,14 +1682,8 @@ void copy_completion_queue_data_into_user_space(
             void* contiguous_dst = (void*)(uint64_t(dst) + contig_dst_offset);
             if (page_size == padded_page_size) {
                 uint32_t data_bytes_xfered = bytes_xfered - offset_in_completion_q_data;
-                read_completion_queue(
-                    contiguous_dst,
-                    data_bytes_xfered,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    offset_in_completion_q_data,
-                    sysmem_manager);
+                cq.backing().read_cq_memory(
+                    contiguous_dst, data_bytes_xfered, completion_q_read_ptr + offset_in_completion_q_data);
                 contig_dst_offset += data_bytes_xfered;
                 offset_in_completion_q_data = 0;
             } else {
@@ -1773,14 +1727,10 @@ void copy_completion_queue_data_into_user_space(
                         num_bytes_to_copy = page_size;
                     }
 
-                    read_completion_queue(
+                    cq.backing().read_cq_memory(
                         (char*)(uint64_t(contiguous_dst) + dst_offset_bytes),
                         num_bytes_to_copy,
-                        mmio_device_id,
-                        channel,
-                        completion_q_read_ptr,
-                        src_offset_bytes,
-                        sysmem_manager);
+                        completion_q_read_ptr + src_offset_bytes);
 
                     src_offset_bytes += src_offset_increment;
                     dst_offset_bytes += num_bytes_to_copy;
@@ -1848,21 +1798,17 @@ void copy_completion_queue_data_into_user_space(
                     }
                 }
 
-                read_completion_queue(
+                cq.backing().read_cq_memory(
                     (char*)(uint64_t(dst) + dst_offset_bytes),
                     num_bytes_to_copy,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    src_offset_bytes,
-                    sysmem_manager);
+                    completion_q_read_ptr + src_offset_bytes);
 
                 src_offset_bytes += src_offset_increment;
             }
             dst_offset_bytes += num_bytes_to_copy;
             contig_dst_offset = dst_offset_bytes;
         }
-        sysmem_manager.completion_queue_pop_front(num_pages_xfered, cq_id);
+        cq.completion_queue_pop_front(num_pages_xfered);
     }
 }
 

@@ -101,6 +101,8 @@ class MathOperation(Enum):
     Log = OpSpec("log", MathOpType.SFPU_UNARY)
     # log_base(x); dispatched with base_scale = fp16a(1/ln 2) -> log2(x).
     LogWithBase = OpSpec("log_with_base", MathOpType.SFPU_UNARY)
+    # log_with_base with the log10 scale; Quasar only.
+    Log10 = OpSpec("log10", MathOpType.SFPU_UNARY)
     Log1p = OpSpec("log1p", MathOpType.SFPU_UNARY)
     Neg = OpSpec("negative", MathOpType.SFPU_UNARY)
     Reciprocal = OpSpec("reciprocal", MathOpType.SFPU_UNARY)
@@ -310,10 +312,16 @@ class MathOperation(Enum):
     # where the float mask is zero, calculate_int_mask zeroes Int32 data where the mask is 0.
     SfpuMaskPosinf = OpSpec("MASK_POSINF", MathOpType.SFPU_BINARY)
     SfpuGegluTanh = OpSpec("GEGLU_TANH", MathOpType.SFPU_BINARY)
+    # DeepSeek-V4 MoE gate: key = sqrt(softplus(x)) + bias, x = in0, bias = in1. The kernel writes
+    # the score over in0 and the key over in1, whatever the out index says.
+    SfpuMoeGateSqrtSoftplusAddBias = OpSpec(
+        "MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS", MathOpType.SFPU_BINARY
+    )
     SfpuIntMask = OpSpec("INT_MASK", MathOpType.SFPU_BINARY)
     SfpuAtan2 = OpSpec("ATAN2", MathOpType.SFPU_BINARY)
     SfpuCopyDest = OpSpec("COPY_DEST", MathOpType.SFPU_BINARY)
     SfpuMulInt32 = OpSpec("MUL_INT32", MathOpType.SFPU_BINARY)
+    SfpuMulSmShift23 = OpSpec("MUL_SM_SHIFT23", MathOpType.SFPU_BINARY)
     SfpuIsclose = OpSpec("ISCLOSE", MathOpType.SFPU_BINARY)
     SfpuIscloseEqualNan = OpSpec("ISCLOSE_EQNAN", MathOpType.SFPU_BINARY)
     SfpuLogsigmoid = OpSpec("LOGSIGMOID", MathOpType.SFPU_BINARY)
@@ -357,6 +365,7 @@ class MathOperation(Enum):
     SfpuAddcmul = OpSpec("addcmul", MathOpType.SFPU_TERNARY)
     SfpuAddcdiv = OpSpec("addcdiv", MathOpType.SFPU_TERNARY)
     SfpuLerp = OpSpec("lerp", MathOpType.SFPU_TERNARY)
+    SfpuMac = OpSpec("mac", MathOpType.SFPU_TERNARY)
     SfpuSnakeBeta = OpSpec("snake_beta", MathOpType.SFPU_TERNARY)
 
     # =============================================================================
@@ -488,6 +497,15 @@ class StochasticRounding(Enum):
     Fpu = "StochRndType::Fpu"
     Pack = "StochRndType::Pack"
     All = "StochRndType::All"
+
+
+class PackReconfig(Enum):
+    """Packer state rewritten before every block of a perf pack loop (none outside perf)."""
+
+    No = "No"
+    DataFormat = "DataFormat"
+    L1Acc = "L1Acc"
+    Relu = "Relu"
 
 
 class PackerReluType(Enum):

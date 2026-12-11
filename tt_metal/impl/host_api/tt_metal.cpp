@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/mesh/allocator.hpp>
+#include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt_stl/assert.hpp>
@@ -60,6 +61,7 @@
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/types/xy_pair.hpp>
@@ -68,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
@@ -290,9 +292,10 @@ std::string get_platform_architecture_name() { return tt::get_string_lowercase(g
 
 }  // namespace detail
 
-namespace experimental {
+namespace slow_dispatch {
 
-void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
+void ConfigureProgramWithoutLaunch(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     ZoneScoped;
     // Debug breadcrumbs, one per step: a hang in this path has no Python frame below it, and the
     // step name is what says where it stopped.
@@ -307,9 +310,9 @@ void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
         program.impl().finalize_offsets(device);
     }
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] finalized", device->id());
-    slow_dispatch::ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false);
+    ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] configured", device->id());
-    slow_dispatch::WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false);
+    WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] rtargs written", device->id());
 
     auto device_id = device->id();
@@ -329,6 +332,14 @@ void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
             auto* kg = program.impl().kernels_on_core(logical_core, programmable_core_type_index);
             dev_msgs::launch_msg_t local_launch_msg = kg->launch_msg;
             local_launch_msg.view().kernel_config().host_assigned_id() = program.get_runtime_id();
+            SetKernelTextOffsets(
+                local_launch_msg,
+                hal,
+                program,
+                programmable_core_type_index,
+                device_id,
+                logical_core,
+                kernel_config_buffer);
             auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
             slow_dispatch::WriteLaunchMsgToCore(
                 *device, physical_core, local_launch_msg.view(), kg->go_msg.view(), /*send_go=*/false);
@@ -337,7 +348,8 @@ void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] launch msgs written, done", device_id);
 }
 
-void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
+bool StageCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     ZoneScoped;
 
     auto device_id = device->id();
@@ -350,10 +362,10 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
         // Configure before writing runtime args: ConfigureDeviceWithProgram allocates the ephemeral
         // scratchpad buffers whose addresses are passed as common runtime args, so the write must see
         // them (matches LaunchProgram and the non-emule path below).
-        slow_dispatch::ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false);
-        slow_dispatch::WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false);
+        ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+        WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         emule::execute_program_emulated(device, program);
-        return;
+        return false;
     }
 #endif
 
@@ -379,11 +391,19 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
 
     // First configure (allocate buffers + write configs/binaries), then write runtime args.
     // This allows us to allocate ephemeral scratchpad buffers, and pass their locations as implicit CRTAs.
-    slow_dispatch::ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false);
-    slow_dispatch::WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false);
+    ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
+    WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
 
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
+    return true;
+}
+
+void SendCompiledProgramGo(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    auto device_id = device->id();
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
@@ -395,6 +415,14 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
             // Use a thread-local copy of launch_msg to avoid racing on the shared KernelGroup state
             dev_msgs::launch_msg_t local_launch_msg = kg->launch_msg;
             local_launch_msg.view().kernel_config().host_assigned_id() = program.get_runtime_id();
+            SetKernelTextOffsets(
+                local_launch_msg,
+                hal,
+                program,
+                programmable_core_type_index,
+                device_id,
+                logical_core,
+                kernel_config_buffer);
 
             auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
             slow_dispatch::WriteLaunchMsgToCore(
@@ -405,6 +433,27 @@ void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+}
+
+void DispatchCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    if (!StageCompiledProgram(device, program, kernel_config_buffer)) {
+        return;
+    }
+    host_capture::begin_program(MetalContext::instance(extract_context_id(device)), *device, program);
+    SendCompiledProgramGo(device, program, kernel_config_buffer);
+}
+
+}  // namespace slow_dispatch
+
+namespace experimental {
+
+void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
+    slow_dispatch::ConfigureProgramWithoutLaunch(device, program, /*kernel_config_buffer=*/nullptr);
+}
+
+void DispatchCompiledProgramToDevice(IDevice* device, Program& program) {
+    slow_dispatch::DispatchCompiledProgram(device, program, /*kernel_config_buffer=*/nullptr);
 }
 
 struct CapturedKernelConfig::Impl {
@@ -444,6 +493,12 @@ CapturedKernelConfig CaptureKernelConfig(IDevice* device, const CoreCoord& logic
     for (uint32_t i = 0; i < kc.kernel_text_offset().size(); i++) {
         kernel_config_size = std::max(kernel_config_size, kc.kernel_text_offset()[i] + kc.kernel_text_size()[i]);
     }
+    // Binaries run from a kernel config buffer (experimental::EnqueueMeshWorkload) sit past the window, and stay
+    // there: capture only the window, which holds the rest of the kernel config.
+    const uint32_t window_size = static_cast<uint32_t>(
+        device->allocator_impl()->get_config().l1_unreserved_base -
+        hal.get_dev_addr(core_type, HalL1MemAddrType::KERNEL_CONFIG));
+    kernel_config_size = std::min(kernel_config_size, window_size);
 
     std::vector<uint8_t> launch_kernel_config(kc.size());
     std::memcpy(launch_kernel_config.data(), kc.data(), kc.size());
@@ -784,7 +839,27 @@ static KernelHandle CreateDramKernel(
     TT_FATAL(metal_context.get_cluster().arch() == ARCH::BLACKHOLE, "DramKernel is only supported on Blackhole.");
     TT_FATAL(
         metal_context.hal().has_programmable_core_type(HalProgrammableCoreType::DRAM),
-        "DRAM programmable cores are not enabled; they auto-enable on Blackhole with firmware >= 19.12.0.0.");
+        "DRAM programmable cores are off: {}",
+        MetalEnvAccessor(metal_context.get_env()).impl().get_dram_cores_off_reason());
+    if (!metal_context.rtoptions().get_dram_kernel_seats().empty()) {
+        // Metal loaded firmware on its reserved seats only: a kernel on any other DRAM core would never start.
+        const Cluster& cluster = metal_context.get_cluster();
+        for (const ChipId chip : cluster.all_chip_ids()) {
+            const std::vector<CoreCoord> reserved =
+                cluster.get_soc_desc(chip).get_metal_dram_cores(CoordSystem::LOGICAL);
+            for (const CoreRange& range : core_range_set.ranges()) {
+                for (size_t y = range.start_coord.y; y <= range.end_coord.y; y++) {
+                    for (size_t x = range.start_coord.x; x <= range.end_coord.x; x++) {
+                        TT_FATAL(
+                            std::find(reserved.begin(), reserved.end(), CoreCoord{x, y}) != reserved.end(),
+                            "DRAM core {} of chip {} is not a seat TT_METAL_DRAM_KERNEL_SEATS reserves for metal",
+                            CoreCoord{x, y}.str(),
+                            chip);
+                    }
+                }
+            }
+        }
+    }
     std::shared_ptr<Kernel> kernel = std::make_shared<DramKernel>(context_id, kernel_src, core_range_set, config);
     return program.impl().add_kernel(kernel, HalProgrammableCoreType::DRAM);
 }

@@ -322,10 +322,9 @@ std::string to_string_impl(const ttnn::Tensor& tensor) {
     }
 
     const auto& mesh_device = storage.get_mesh_tensor().device();
-    // TODO: Uncomment after the distributed tensors migration to tt-metal is complete.
-    // if (mesh_device->num_devices() == 1) {
-    //     return to_string<T>(ttnn::distributed::get_device_tensors(cpu_tensor).at(0));
-    // }
+    if (mesh_device.num_devices() == 1) {
+        return to_string_impl<T>(cpu_tensor);
+    }
 
     const ttnn::Tensor row_major_tensor = get_row_major_tensor(cpu_tensor);
     const auto strides = row_major_tensor.tensor_spec().compute_strides();

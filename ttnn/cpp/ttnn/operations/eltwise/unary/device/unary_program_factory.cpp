@@ -12,6 +12,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -188,7 +189,10 @@ void enumerate_core_rt_args(
 
     const auto& input = tensor_args.input;
     const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool rm_interleaved = is_row_major && !has_sharding;
     const auto& all_device_cores = operation_attributes.worker_grid;
@@ -404,7 +408,10 @@ tt::tt_metal::ProgramRunArgs make_run_args(
     using namespace CMAKE_UNIQUE_NAMESPACE;
 
     const auto& input = tensor_args.input;
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool rm_interleaved = input.layout() == Layout::ROW_MAJOR && !has_sharding;
     const auto plan = get_dram_read_plan(
@@ -446,6 +453,16 @@ tt::tt_metal::ProgramRunArgs make_run_args(
     }
     compute_run_args.common_runtime_arg_values["packed_scalar1"] = packed_scalar1;
     compute_run_args.common_runtime_arg_values["packed_scalar2"] = packed_scalar2;
+    if (std::ranges::any_of(operation_attributes.op_chain, [](const EltwiseUnaryWithParam& op) {
+            return takes_runtime_scalars(op.type());
+        })) {
+        // Generating the defines also validates the scalars, which a cache hit with new values needs.
+        std::vector<uint32_t> chain_scalars;
+        get_unary_chain_defines(operation_attributes.op_chain, input.dtype(), chain_scalars);
+        for (uint32_t i = 0; i < chain_scalars.size(); ++i) {
+            compute_run_args.common_runtime_arg_values[unary_runtime_scalar_name(i)] = chain_scalars[i];
+        }
+    }
 
     for (const auto& [name, value] : dram_read_args(plan, input, operation_attributes.worker_grid)) {
         reader_run_args.common_runtime_arg_values[name] = value;
@@ -485,7 +502,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     DataFormat dfb_data_format_output = cb_dataformat_for(output.dtype());
     uint32_t single_tile_size_output = tile_size(dfb_data_format_output);
 
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool src_sharded = has_sharding && input.is_sharded();
     const bool dst_sharded = has_sharding && output.is_sharded();
@@ -498,11 +518,18 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         require_buffer_distribution_matches_spec(output, "output");
     }
 
-    // For ROW_MAJOR interleaved: use tile_size DFB entries and group/chunk rows.
-    // For sharded ROW_MAJOR or TILE layout: DFB entry is always tile_size.
+    // ROW_MAJOR (interleaved or sharded): DFB entries are 32x32 tile_size, and interleaved rows are grouped/chunked.
+    // TILE layout: a DFB entry is one tensor page, i.e. one of the tensor's own tiles, which is not always 32x32
+    // (FILL accepts any tile shape). The reader and writer move get_entry_size() bytes per page.
     const bool rm_interleaved = is_row_major && !has_sharding;
-    const uint32_t input_dfb_page_size = single_tile_size;
-    const uint32_t output_dfb_page_size = single_tile_size_output;
+    const std::optional<tt::tt_metal::Tile> input_dfb_tile =
+        is_row_major ? std::nullopt : std::optional<tt::tt_metal::Tile>(input.tensor_spec().tile());
+    const std::optional<tt::tt_metal::Tile> output_dfb_tile =
+        is_row_major ? std::nullopt : std::optional<tt::tt_metal::Tile>(output.tensor_spec().tile());
+    const uint32_t input_dfb_page_size =
+        input_dfb_tile ? input_dfb_tile->get_tile_size(dfb_data_format) : single_tile_size;
+    const uint32_t output_dfb_page_size =
+        output_dfb_tile ? output_dfb_tile->get_tile_size(dfb_data_format_output) : single_tile_size_output;
 
     auto shard_pages = [](const tt::tt_metal::ShardSpec& spec, const Tensor& t, bool rm) -> uint32_t {
         if (rm) {
@@ -536,7 +563,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const bool work_queue = plan.flow == DramReadFlow::WorkQueue;
 
     const bool math_approx_mode = false;
-    std::map<std::string, std::string> unary_defines = get_block_defines(ops_chain, "0", "0", input.dtype());
+    std::vector<uint32_t> chain_scalars;
+    std::map<std::string, std::string> unary_defines = get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars);
     if (bf16_kernel_defines) {
         unary_defines = *bf16_kernel_defines;
     }
@@ -570,6 +598,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         // Two bursts, so the next burst moves while compute works on the last one.
         .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow)),
         .data_format_metadata = dfb_data_format_for_input,
+        .tile_format_metadata = input_dfb_tile,
         .borrowed_from = src_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
     });
 
@@ -579,6 +608,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
             .entry_size = input_dfb_page_size,
             .num_entries = 2,
             .data_format_metadata = dfb_data_format,
+            .tile_format_metadata = input_dfb_tile,
         });
     }
 
@@ -587,6 +617,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .entry_size = output_dfb_page_size,
         .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow)),
         .data_format_metadata = dfb_data_format_output,
+        .tile_format_metadata = output_dfb_tile,
         .borrowed_from = dst_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,
     });
 
@@ -795,6 +826,11 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         };
     }
 
+    Group<std::string> compute_common_runtime_arg_names = {"packed_scalar1", "packed_scalar2"};
+    for (uint32_t i = 0; i < chain_scalars.size(); ++i) {
+        compute_common_runtime_arg_names.push_back(unary_runtime_scalar_name(i));
+    }
+
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = compute_path,
@@ -806,7 +842,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .dfb_bindings = std::move(compute_dfb_bindings),
         .compile_time_args = std::move(compute_compile_time_args),
         .runtime_arg_schema =
-            {.runtime_arg_names = {"num_tiles"}, .common_runtime_arg_names = {"packed_scalar1", "packed_scalar2"}},
+            {.runtime_arg_names = {"num_tiles"},
+             .common_runtime_arg_names = std::move(compute_common_runtime_arg_names)},
         .hw_config = std::move(compute_hw_config),
     };
 

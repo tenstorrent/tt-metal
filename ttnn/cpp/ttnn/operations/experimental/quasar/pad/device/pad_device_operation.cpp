@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "pad_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
@@ -36,6 +36,11 @@ bool can_use_sharded_optimized_factory(const PadParams& operation_attributes, co
         return false;
     }
     if (!operation_attributes.output_mem_config.is_sharded()) {
+        return false;
+    }
+    // Both sharded factories place dataflow buffers on the output buffer as well as the input, so the output
+    // must be in L1 too.
+    if (!operation_attributes.output_mem_config.is_l1()) {
         return false;
     }
     if (operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -158,8 +163,22 @@ void PadDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::BFLOAT16 ||
                 input_tensor.dtype() == DataType::INT32 || input_tensor.dtype() == DataType::UINT32 ||
-                input_tensor.dtype() == DataType::UINT16 || input_tensor.dtype() == DataType::BFLOAT8_B,
+                input_tensor.dtype() == DataType::UINT16 || input_tensor.dtype() == DataType::BFLOAT8_B ||
+                tt::tt_metal::is_mx(input_tensor.dtype()),
             "Cannot pad tilized tensor with specified format");
+        // An MX tile is 32-element blocks with a shared scale, so the kernels can only copy whole input tiles
+        // and emit whole pad tiles. A zero-filled page is the MX zero tile (zero scale, zero elements); any
+        // other fill value would need an MX-aware encoder.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor.dtype()) || operation_attributes.pad_value == 0.0f,
+            "ttnn.pad on MX tensors ({}) supports only pad_value 0 (whole zero tiles); got {}",
+            input_tensor.dtype(),
+            operation_attributes.pad_value);
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor.dtype()) || (input_tensor.logical_shape()[2] % TILE_HEIGHT == 0 &&
+                                                           input_tensor.logical_shape()[3] % TILE_WIDTH == 0),
+            "ttnn.pad on MX tensors needs a tile-aligned input (no implicit tile padding to overwrite), got {}",
+            input_tensor.logical_shape());
     } else if (input_tensor.layout() == Layout::ROW_MAJOR) {
         TT_FATAL(
             input_tensor.dtype() == DataType::FLOAT32 || input_tensor.dtype() == DataType::BFLOAT16 ||
@@ -186,7 +205,8 @@ void PadDeviceOperation::validate_on_program_cache_miss(
                                    ? input_tensor.shard_spec().value().shape[1]
                                    : input_tensor.nd_shard_spec().value().shard_shape[-1];
         const uint32_t page_size_bytes = input_tensor.mesh_buffer().page_size();
-        const uint32_t alignment_requirement = hal::get_l1_alignment();
+        const uint32_t alignment_requirement =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         TT_FATAL(
             page_size_bytes == input_tensor.mesh_buffer().aligned_page_size(),
             "Input row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",
@@ -195,13 +215,15 @@ void PadDeviceOperation::validate_on_program_cache_miss(
             alignment_requirement);
     }
 
-    if (operation_attributes.output_mem_config.is_sharded()) {
+    // element_size() is undefined for MX (a TILE-only format); this row-major page-alignment check does not apply.
+    if (operation_attributes.output_mem_config.is_sharded() && !tt::tt_metal::is_mx(input_tensor.dtype())) {
         uint32_t output_shard_width =
             operation_attributes.output_mem_config.shard_spec().has_value()
                 ? operation_attributes.output_mem_config.shard_spec().value().shape[1]
                 : operation_attributes.output_mem_config.nd_shard_spec().value().shard_shape[-1];
         uint32_t output_page_size_bytes = output_shard_width * input_tensor.element_size();
-        const uint32_t alignment_requirement = hal::get_l1_alignment();
+        const uint32_t alignment_requirement =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         TT_FATAL(
             output_page_size_bytes == tt::align(output_page_size_bytes, alignment_requirement),
             "Output row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",

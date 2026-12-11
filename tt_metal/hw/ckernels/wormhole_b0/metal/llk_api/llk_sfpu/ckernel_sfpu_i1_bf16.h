@@ -142,7 +142,7 @@ inline void calculate_i1_bf16_scheduled() {
         TTI_SFPSETCC(0, 0, 0, 6);
         TTI_SFPLOADI(1, 0, 0x7f80);
         TTI_SFPENCC(3, 0, 0, 0xa);
-        TTI_SFP_STOCH_RND(0, 0, 0, 1, 0, 1);
+        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 1, 0, 1);
         TTI_SFPSTORE(0, 0, 3, 0);
         TTI_INCRWC(0, 2, 0, 0);
     }

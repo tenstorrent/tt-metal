@@ -132,6 +132,8 @@ class TtResNet(LightweightModule):
         signpost("RESNET_BACKBONE_FORWARD_START")
         logger.debug(f"TtResNet forward - input: {x.shape}")
 
+        in_h, in_w = x.shape[1], x.shape[2]
+
         # Stem processing
         x = self.stem(x)
         logger.debug(f"Stem complete - output: {x.shape}")
@@ -139,10 +141,10 @@ class TtResNet(LightweightModule):
         # Spatial dimensions for each stage (derived from model architecture)
         # res2: H/4 x W/4, res3: H/8 x W/8, res4: H/16 x W/16, res5: H/16 x W/16
         spatial_dims = {
-            "res2": (128, 256),  # For 512x1024 input
-            "res3": (64, 128),
-            "res4": (32, 64),
-            "res5": (32, 64),
+            "res2": (in_h // 4, in_w // 4),
+            "res3": (in_h // 8, in_w // 8),
+            "res4": (in_h // 16, in_w // 16),
+            "res5": (in_h // 16, in_w // 16),
         }
 
         # Process residual layers and collect outputs
