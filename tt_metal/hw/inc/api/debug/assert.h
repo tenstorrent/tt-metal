@@ -20,7 +20,7 @@
 #if defined(WATCHER_ENABLED) && !defined(WATCHER_DISABLE_ASSERT) && !defined(FORCE_WATCHER_OFF)
 
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
-// Defined in internal/tt-2xx/quasar/watcher_assert_claim.h, which needs the NoC API that includes this header.
+// Defined at the end of internal/tt-2xx/quasar/noc_nonblocking_api.h, which includes this header.
 inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr);
 #endif
 
