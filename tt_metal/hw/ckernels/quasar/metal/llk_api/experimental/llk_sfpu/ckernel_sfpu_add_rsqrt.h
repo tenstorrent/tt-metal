@@ -11,9 +11,18 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "llk_sfpu/ckernel_sfpu_converter.h"
+#include "llk_sfpu/ckernel_sfpu_rsqrt.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
+
+// fp32 bits of 1.0f: calculate_add_rsqrt's default INPUT_SCALE, for which the multiply is skipped.
+inline constexpr std::uint32_t add_rsqrt_unit_scale_bits = 0x3f800000u;
+
+// Algorithm SQRT_10-bits seed (vConstIntPrgm0) and refinement constant (vConstFloatPrgm1), as Blackhole's sqrt_init.
+// The SQRT_23-bits constants are Quasar's _init_rsqrt_ ones.
+inline constexpr std::int32_t add_rsqrt_sqrt10_seed = 0x5f0b3892;
+inline constexpr float add_rsqrt_sqrt10_coefficient = 1.89099014875f;
 
 /**
  * @brief Reciprocal square root of x: the reciprocal arms of Blackhole's _calculate_sqrt_body_.
@@ -105,13 +114,13 @@ template <
     bool fp32_dest_acc_en,
     bool FAST_APPROX,
     bool typed_bf16_store = false,
-    std::uint32_t INPUT_SCALE = 0x3f800000u>
+    std::uint32_t INPUT_SCALE = add_rsqrt_unit_scale_bits>
 inline void calculate_add_rsqrt(const std::uint32_t param0) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat x_plus_addend;
-        if constexpr (INPUT_SCALE == 0x3f800000u) {
+        if constexpr (INPUT_SCALE == add_rsqrt_unit_scale_bits) {
             x_plus_addend = x + Converter::as_float(param0);
         } else {
             x_plus_addend = x * Converter::as_float(INPUT_SCALE) + Converter::as_float(param0);
@@ -134,6 +143,8 @@ inline void calculate_add_rsqrt(const std::uint32_t param0) {
 /**
  * @brief Program the seed and refinement constants @ref calculate_add_rsqrt reads (Blackhole's sqrt_init).
  *
+ * The SQRT_23-bits set comes from @ref _init_rsqrt_, so it stays in sync with Quasar's rsqrt.
+ *
  * @tparam APPROXIMATION_MODE: Program the SQRT_10-bits constants instead of the SQRT_23-bits ones,
  *         values = <true/false>
  * @note Writes vConstIntPrgm0, vConstFloatPrgm1 and (SQRT_23-bits) vConstFloatPrgm2.
@@ -142,12 +153,10 @@ template <bool APPROXIMATION_MODE>
 inline void init_add_rsqrt() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     if constexpr (APPROXIMATION_MODE) {
-        sfpi::vConstIntPrgm0 = 0x5f0b3892;
-        sfpi::vConstFloatPrgm1 = 1.89099014875f;
+        sfpi::vConstIntPrgm0 = add_rsqrt_sqrt10_seed;
+        sfpi::vConstFloatPrgm1 = add_rsqrt_sqrt10_coefficient;
     } else {
-        sfpi::vConstIntPrgm0 = 0x5f1110a0;
-        sfpi::vConstFloatPrgm1 = 2.2825186f;
-        sfpi::vConstFloatPrgm2 = 2.2533049f;
+        _init_rsqrt_<false /*APPROXIMATION_MODE*/>();
     }
 }
 
