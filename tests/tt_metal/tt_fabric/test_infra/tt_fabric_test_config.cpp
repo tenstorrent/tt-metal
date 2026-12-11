@@ -6,6 +6,7 @@
 #include "tt_fabric_test_config.hpp"
 #include "tt_fabric_test_constants.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <variant>
@@ -540,6 +541,14 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         if (mock_yaml["delay_max_steps"]) {
             mock.delay_max_steps = parse_scalar<uint32_t>(mock_yaml["delay_max_steps"]);
         }
+        if (mock_yaml["api"]) {
+            mock.api = parse_scalar<std::string>(mock_yaml["api"]);
+        }
+        if (const char* api = std::getenv("TT_FABRIC_SATURN_MOCK_API"); api != nullptr) {
+            mock.api = api;
+        }
+        TT_FATAL(
+            mock.api == "a2a" || mock.api == "fabric", "saturn_mock api must be a2a or fabric, got '{}'", mock.api);
         fabric_setup.saturn_mock = std::move(mock);
     }
     TT_FATAL(
