@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from conftest import skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     UntilizeGolden,
@@ -216,3 +217,71 @@ def test_pack_untilize(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+_ALL_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+        DataFormat.Float16,
+        DataFormat.Float32,
+        DataFormat.Int32,
+        DataFormat.Bfp8_b,
+        DataFormat.Fp8_e4m3,
+    ]
+)
+_SMOKE_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Fp8_e4m3),
+]
+# Full and split rows, output rows not contiguous in L1; the 68-tile row exceeds the packer's output offset window for 32-bit data.
+_ROW_DIMENSIONS = [
+    [32, 32],
+    [64, 32],
+    [32, 96],
+    [32, 256],
+    [32, 512],
+    [32, 64],
+    [32, 192],
+    [32, 320],
+    [64, 128],
+    [32, 2176],
+]
+
+
+def _row_block_ct_dim(input_dimensions):
+    return [
+        {32: 1, 96: 0, 256: 0, 512: 0, 64: 1, 192: 3, 320: 5, 128: 2, 2176: 4}[
+            input_dimensions[1]
+        ]
+    ]
+
+
+def _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim):
+    if dest_acc == DestAccumulation.Yes and block_ct_dim > 4:
+        pytest.skip("A 32-bit DEST half holds four tiles")
+    if (
+        formats.output_format == DataFormat.Fp8_e4m3
+        and block_ct_dim == 1
+        and block_ct_dim * 32 < input_dimensions[1]
+    ):
+        pytest.skip(
+            "An Fp8_e4m3 block row of one tile pads the next 32 bytes, https://github.com/tenstorrent/tt-metal/issues/59140"
+        )
+    if (
+        formats.output_format == DataFormat.Fp8_e4m3
+        and block_ct_dim % 2 == 1
+        and block_ct_dim > 1
+        and block_ct_dim * 32 < input_dimensions[1]
+    ):
+        pytest.skip(
+            "An Fp8_e4m3 odd block of a wider row pads the next block, https://github.com/tenstorrent/tt-metal/issues/59140"
+        )
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        input_dimensions,
+        DestSync.Half,
+        0,
+        block_ct_dim=block_ct_dim or None,
+    )
