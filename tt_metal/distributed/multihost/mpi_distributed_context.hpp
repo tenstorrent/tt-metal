@@ -127,8 +127,8 @@ public:
     const MPI_Group& group() const { return group_; }
 
 private:
-    // The context of `ranks`: made with MPI_Comm_create_group under tag 0 on comm_ when `string_tag` is null, else with
-    // MPI_Comm_create_from_group under it.
+    // The context of `ranks`, after check_sub_context_ranks: made with MPI_Comm_create_group under tag 0 on comm_ when
+    // `string_tag` is null, else with MPI_Comm_create_from_group under it.
     [[nodiscard]] ContextPtr make_sub_context(ttsl::Span<int> ranks, const char* string_tag) const;
 
     MPI_Comm comm_{MPI_COMM_NULL};

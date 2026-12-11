@@ -33,6 +33,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <array>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <tt_stl/span.hpp>
@@ -476,6 +477,28 @@ TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     auto sub = world->create_sub_context({reversed.data(), reversed.size()}, "tt-metal.test.sub-context-order");
     EXPECT_EQ(*sub->size(), size);
     EXPECT_EQ(*sub->rank(), size - 1 - *world->rank());
+    world->barrier();
+}
+
+TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
+    // Each rank passes a list of its own: a check that sent a message first would leave the ranks waiting.
+    const auto& world = multihost::DistributedContext::get_current_world();
+    const int me = *world->rank();
+    const int size = *world->size();
+    std::array<int, 2> repeated = {me, me};
+    std::array<int, 2> outside = {me, size};
+    std::array<int, 1> without_me = {(me + 1) % size};
+    for (const bool tagged : {false, true}) {
+        auto make = [&](ttsl::Span<int> ranks) {
+            return tagged ? world->create_sub_context(ranks, "tt-metal.test.sub-context-refused")
+                          : world->create_sub_context(ranks);
+        };
+        EXPECT_THROW((void)make({repeated.data(), repeated.size()}), std::invalid_argument);
+        EXPECT_THROW((void)make({outside.data(), outside.size()}), std::invalid_argument);
+        if (size > 1) {
+            EXPECT_THROW((void)make({without_me.data(), without_me.size()}), std::invalid_argument);
+        }
+    }
     world->barrier();
 }
 

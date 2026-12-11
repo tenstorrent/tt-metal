@@ -7,13 +7,18 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <typeinfo>
+#include <vector>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "single_host_context.hpp"
+#include "sub_context_ranks.hpp"
 #if defined(OPEN_MPI)
 #include "mpi_distributed_context.hpp"
 #endif
@@ -124,6 +129,36 @@ DistributedContextId DistributedContext::id() const { return id_; }
 DistributedContextId DistributedContext::generate_unique_id() {
     static std::size_t next_id = 0;
     return DistributedContextId(next_id++);
+}
+
+/* -------------------- create_sub_context's rank list --------------------- */
+void check_sub_context_ranks(ttsl::Span<int> ranks, int size, int self) {
+    std::vector<bool> seen(static_cast<std::size_t>(size > 0 ? size : 0), false);
+    std::string problem;
+    for (int rank : ranks) {
+        if (rank < 0 || rank >= size) {
+            problem =
+                "holds rank " + std::to_string(rank) + ", outside this context of " + std::to_string(size) + " ranks";
+            break;
+        }
+        if (seen[static_cast<std::size_t>(rank)]) {
+            problem = "repeats rank " + std::to_string(rank);
+            break;
+        }
+        seen[static_cast<std::size_t>(rank)] = true;
+    }
+    if (problem.empty() && (self < 0 || self >= size || !seen[static_cast<std::size_t>(self)])) {
+        problem = "leaves out this rank (" + std::to_string(self) + "), which would not be a member";
+    }
+    if (!problem.empty()) {
+        std::ostringstream listed;
+        listed << "[";
+        for (std::size_t i = 0; i < ranks.size(); ++i) {
+            listed << (i ? ", " : "") << ranks[i];
+        }
+        listed << "]";
+        throw std::invalid_argument("create_sub_context: the list " + listed.str() + " " + problem);
+    }
 }
 
 }  // namespace tt::tt_metal::distributed::multihost

@@ -4,6 +4,7 @@
 
 #include "mpi_distributed_context.hpp"
 #include "dtype_size.hpp"
+#include "sub_context_ranks.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
 
@@ -615,6 +616,7 @@ ContextPtr MPIContext::split(Color color, Key key) const {
 }
 
 ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, const char* string_tag) const {
+    check_sub_context_ranks(ranks, *size(), *rank());
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
