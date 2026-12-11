@@ -113,7 +113,6 @@ target_sources(
             concat/device/concat_device_operation.hpp
             concat/device/concat_device_operation_types.hpp
             concat/device/concat_program_factory.hpp
-            concat/device/concat_s2i_program_factory.hpp
             concat/device/concat_s2s_multi_program_factory.hpp
             concat/device/concat_block_sharded_program_factory.hpp
             concat/device/concat_s2s_rm_program_factory.hpp
