@@ -19,6 +19,8 @@ import re
 import subprocess
 import sys
 
+from run_op_tests import _model_files
+
 HEADER = '''# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
@@ -44,10 +46,10 @@ FOOTER = """]
 
 
 @pytest.mark.parametrize("device_params", [{{"l1_small_size": 32 * 1024}}], indirect=True)
-@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
-def test_{op}(device, args, kwargs, device_error):
-    if "{op}" in HOST_OPS:
-        pytest.skip("{op} is in BEVFORMER_HOST_OPS")
+@pytest.mark.parametrize("sites, args, kwargs, device_error", CALLS)
+def test_{op}(device, sites, args, kwargs, device_error):
+    if "{op}" in HOST_OPS or any(f"{op}@{{site}}" in HOST_OPS for site in sites):
+        pytest.skip("{op} or its call site is in BEVFORMER_HOST_OPS")
     check_call("{op}", device, args, kwargs, device_error)
 """
 
@@ -73,6 +75,14 @@ def _named_memory_configs(source):
     return source
 
 
+def _site_path(site, root):
+    """``file.py:line`` from the checkout root, which an editor opens at the line; the recorded site names
+    the file alone. A file the port does not hold, or holds twice, keeps the recorded name."""
+    name, line = site.split(":")
+    path = _model_files().get(name)
+    return f"{os.path.relpath(path, root)}:{line}" if path else site
+
+
 def main(record_dir, recorded):
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(record_dir, "index.json")) as stream:
@@ -90,15 +100,17 @@ def main(record_dir, recorded):
     for path in glob.glob(os.path.join(here, "STATUS_*.json")) + glob.glob(os.path.join(here, "STATUS_*.md")):
         os.remove(path)
     written = []
+    root = os.path.join(here, *[".."] * 6)
     for op, op_calls in sorted(by_op.items()):
         path = os.path.join(here, f"test_{op}.py")
-        rel = os.path.relpath(path, os.path.join(here, *[".."] * 6))
+        rel = os.path.relpath(path, root)
         lines = [HEADER.format(op=op, recorded=recorded, path=rel)]
         taken = set()
         for call in op_calls:
-            sites = ", ".join(f"{site} x{n}" for site, n in sorted(call["sites"].items()))
+            sites = ", ".join(f"{_site_path(site, root)} x{n}" for site, n in sorted(call["sites"].items()))
             lines.append(f"    # {sites}\n")
             lines.append("    pytest.param(\n")
+            lines.append(f"        {sorted(call['sites'])!r},\n")
             lines.append(f"        {_named_memory_configs(call['args'])},\n")
             lines.append(f"        {_named_memory_configs(call['kwargs'])},\n")
             lines.append(f"        {call['device_error']!r},\n")

@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_nms_free_coder.py:320 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:320 x4
     pytest.param(
         (
             T(
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_320",
     ),
-    # tt_nms_free_coder.py:320 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:320 x2
     pytest.param(
         (
             T(

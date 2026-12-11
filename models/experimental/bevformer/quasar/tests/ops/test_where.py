@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_spatial_cross_attention.py:320 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:320 x2
     pytest.param(
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -37,7 +37,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE",
         id="tt_spatial_cross_attention_320",
     ),
-    # tt_spatial_cross_attention.py:360 x4
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:360 x4
     pytest.param(
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -57,7 +57,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE",
         id="tt_spatial_cross_attention_360",
     ),
-    # tt_head.py:106 x2
+    # models/experimental/bevformer/quasar/tt/tt_head.py:106 x2
     pytest.param(
         (
             T((1, 1, 1, 10), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -86,7 +86,7 @@ CALLS = [
         None,
         id="tt_head_106",
     ),
-    # tt_nms_free_coder.py:307 x2, tt_nms_free_coder.py:308 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:307 x2, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:308 x2
     pytest.param(
         (
             T((1, 1, 32), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),

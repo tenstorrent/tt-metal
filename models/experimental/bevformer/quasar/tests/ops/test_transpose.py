@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_spatial_cross_attention.py:240 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:240 x2
     pytest.param(
         (
             T((6, 1, 40000, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -28,7 +28,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_240",
     ),
-    # tt_resnet.py:1163 x12
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:1163 x12
     pytest.param(
         (
             T(
@@ -48,7 +48,7 @@ CALLS = [
         None,
         id="tt_resnet_1163",
     ),
-    # tt_nms_free_coder.py:231 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:231 x2
     pytest.param(
         (
             T(
@@ -70,7 +70,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_231",
     ),
-    # tt_nms_free_coder.py:234 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:234 x2
     pytest.param(
         (
             T(

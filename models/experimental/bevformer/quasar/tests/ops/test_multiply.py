@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:223 x4, tt_point_sampling_3d_2d.py:224 x4, tt_point_sampling_3d_2d.py:226 x4
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:223 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:224 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:226 x4
     pytest.param(
         (
             T(
@@ -45,7 +45,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op MUL is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_point_sampling_3d_2d_223",
     ),
-    # tt_head.py:104 x2
+    # models/experimental/bevformer/quasar/tt/tt_head.py:104 x2
     pytest.param(
         (
             T(
@@ -70,7 +70,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op MUL is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_head_104",
     ),
-    # tt_nms_free_coder.py:193 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:193 x2
     pytest.param(
         (
             T((1, 1, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
@@ -80,7 +80,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_193",
     ),
-    # tt_nms_free_coder.py:206 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
         (
             T(
@@ -96,7 +96,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_206",
     ),
-    # tt_nms_free_coder.py:207 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:207 x10
     pytest.param(
         (
             T(
@@ -121,7 +121,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_207",
     ),
-    # tt_nms_free_coder.py:219 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:219 x10
     pytest.param(
         (
             T(
@@ -137,7 +137,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_219",
     ),
-    # tt_nms_free_coder.py:206 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
         (
             T(
@@ -153,7 +153,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_206_2",
     ),
-    # tt_nms_free_coder.py:206 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
         (
             T(
@@ -169,7 +169,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_206_3",
     ),
-    # tt_nms_free_coder.py:206 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
         (
             T(
@@ -185,7 +185,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_206_4",
     ),
-    # tt_nms_free_coder.py:206 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:206 x2
     pytest.param(
         (
             T(
@@ -201,7 +201,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_206_5",
     ),
-    # tt_nms_free_coder.py:232 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:232 x2
     pytest.param(
         (
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -211,7 +211,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_232",
     ),
-    # tt_nms_free_coder.py:344 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:344 x2
     pytest.param(
         (
             T(
@@ -230,7 +230,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_344",
     ),
-    # tt_perception_transformer.py:188 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:188 x1
     pytest.param(
         (
             T(

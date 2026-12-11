@@ -55,6 +55,8 @@ _TORCH_DTYPES = {
 
 # (op, call site, reason) -> host runs.
 _host_runs = collections.Counter()
+# The device op of each op that ran on the host, for the exit report.
+_device_names = {}
 # HOST_OPS entries some call matched.
 _matched = set()
 
@@ -93,10 +95,12 @@ def _to_torch(value):
 
 
 class Spec:
-    """The dtype, layout, memory config and device of an op's output tensor."""
+    """The dtype, layout, memory config and device of an op's output tensor. ``shard_like``: the
+    sharded input whose cores a sharded memory config without a shard spec spreads the output over."""
 
-    def __init__(self, dtype, layout, memory_config=None, device=None):
+    def __init__(self, dtype, layout, memory_config=None, device=None, shard_like=None):
         self.dtype, self.layout, self.memory_config, self.device = dtype, layout, memory_config, device
+        self.shard_like = shard_like
 
 
 def _like(tensor, kwargs, dtype=None, layout=None):
@@ -106,7 +110,34 @@ def _like(tensor, kwargs, dtype=None, layout=None):
     memory_config = kwargs.get("memory_config")
     if memory_config is None and device is not None:
         memory_config = tensor.memory_config()
-    return Spec(dtype or kwargs.get("dtype") or tensor.dtype, layout or tensor.layout, memory_config, device)
+    shard_like = tensor if device is not None and tensor.is_sharded() else None
+    return Spec(
+        dtype or kwargs.get("dtype") or tensor.dtype, layout or tensor.layout, memory_config, device, shard_like
+    )
+
+
+def _with_shard_spec(memory_config, shape, layout, shard_like):
+    """``memory_config`` with a shard spec for ``shape`` when it has none: a device op derives the shards
+    from its program config or its input, the host spreads the output evenly over the input's cores."""
+    if not memory_config.is_sharded() or memory_config.shard_spec is not None or shard_like is None:
+        return memory_config
+    grid = shard_like.memory_config().shard_spec.grid
+    orientation = shard_like.memory_config().shard_spec.orientation
+    align = ttnn.TILE_SIZE if layout == ttnn.TILE_LAYOUT else 1
+    rows = math.prod(shape[:-2]) * math.ceil(shape[-2] / align) * align if len(shape) > 1 else 1
+    cols = shape[-1]
+    if memory_config.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        parts = (grid.num_cores(), 1)
+    elif memory_config.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        parts = (1, grid.num_cores())
+    else:
+        box = grid.bounding_box()
+        across, down = box.grid_size().x, box.grid_size().y
+        parts = (down, across) if orientation == ttnn.ShardOrientation.ROW_MAJOR else (across, down)
+    shard_shape = [math.ceil(math.ceil(n / p) / align) * align for n, p in zip((rows, cols), parts)]
+    return ttnn.MemoryConfig(
+        memory_config.memory_layout, memory_config.buffer_type, ttnn.ShardSpec(grid, shard_shape, orientation)
+    )
 
 
 def _from_torch(result, spec):
@@ -114,13 +145,18 @@ def _from_torch(result, spec):
         result = result.to(_TORCH_DTYPES[spec.dtype])
     if spec.device is None:
         return ttnn.from_torch(result, dtype=spec.dtype, layout=spec.layout)
+    memory_config = spec.memory_config
+    if memory_config is not None:
+        memory_config = _with_shard_spec(memory_config, tuple(result.shape), spec.layout, spec.shard_like)
     try:
         return ttnn.from_torch(
-            result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=spec.memory_config
+            result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=memory_config
         )
-    except RuntimeError:
+    except RuntimeError as error:
         if spec.memory_config is None or spec.memory_config.buffer_type != ttnn.BufferType.L1:
             raise
+        # The next device op gets DRAM where the device op gives L1: if it raises, this is why.
+        logger.warning(f"[QSR] host result at {_call_site()} in DRAM, not {memory_config}: {_reason(error)}")
         # The input's shards, which the call's output takes by default, need not fit a result of
         # another shape; and L1 need not hold a copy of the input beside it where the device op
         # gives a view of its input, as reshape does.
@@ -165,10 +201,11 @@ def _release_input(kwargs):
 
 
 class _Op:
-    """``device`` on the device, else ``host`` on the inputs in torch, whose results ``spec`` places."""
+    """``device`` on the device, else ``host`` on the inputs in torch, whose results ``spec`` places.
+    An ``in_place`` op writes its result into its first argument."""
 
-    def __init__(self, name, device, host=None, spec=None):
-        self.name, self.device, self.host, self.spec = name, device, host, spec
+    def __init__(self, name, device, host=None, spec=None, in_place=False):
+        self.name, self.device, self.host, self.spec, self.in_place = name, device, host, spec, in_place
         self.__name__ = name
 
     def _device_or_reason(self, *args, **kwargs):
@@ -198,12 +235,24 @@ class _Op:
                 raise
             return _HOST, _reason(error), saved
 
+    @property
+    def device_name(self):
+        """The device op this one calls, e.g. ``ttnn.experimental.quasar.softmax`` or ``ttnn.concat``:
+        which one depends on the build, since a fork op that appears takes over its name."""
+        if getattr(self.device, "missing", False):
+            return "none"
+        for path, module in _device_modules():
+            if getattr(module, self.name, None) is self.device:
+                return f"{path}.{self.name}"
+        return getattr(self.device, "__qualname__", "replaced")
+
     def _record(self, reason):
         if _forced:
             return
         site = _call_site()
+        _device_names[self.name] = self.device_name
         if _host_runs[(self.name, site, reason)] == 0:
-            logger.warning(f"[QSR] {self.name} at {site} on the host: {reason}")
+            logger.warning(f"[QSR] {self.name} ({self.device_name}) at {site} on the host: {reason}")
         _host_runs[(self.name, site, reason)] += 1
 
     def __call__(self, *args, **kwargs):
@@ -218,7 +267,7 @@ class _Op:
         _release_input(kwargs)
         if self.spec is None:
             return result
-        output_tensor = kwargs.get("output_tensor")
+        output_tensor = args[0] if self.in_place else kwargs.get("output_tensor")
         if isinstance(output_tensor, ttnn.Tensor):
             return _write_into(output_tensor, result)
         specs = self.spec(*args, **kwargs)
@@ -237,7 +286,9 @@ def _report():
     by_op = collections.defaultdict(list)
     for (name, site, reason), runs in _host_runs.items():
         by_op[name].append(f"    {site} x{runs}: {reason}")
-    report = "\n".join(f"  {name}\n" + "\n".join(sorted(sites)) for name, sites in sorted(by_op.items()))
+    report = "\n".join(
+        f"  {name} ({_device_names[name]})\n" + "\n".join(sorted(sites)) for name, sites in sorted(by_op.items())
+    )
     logger.warning(f"[QSR] ops that ran on the host:\n{report}")
 
 
@@ -398,19 +449,30 @@ class _Namespace:
 qttnn = _Namespace()
 
 
+def _device_modules():
+    """Where device ops are looked up, in order, with their paths. ttnn.experimental last: some of its ops
+    share a name with a ttnn op and take other arguments."""
+    quasar = ttnn.experimental.quasar
+    return (
+        ("ttnn.experimental.quasar", quasar),
+        ("ttnn.experimental.quasar.transformer", quasar.transformer),
+        ("ttnn", ttnn),
+        ("ttnn.transformer", ttnn.transformer),
+        ("ttnn.experimental", ttnn.experimental),
+    )
+
+
 def _device_op(name):
     """The Quasar op ``name`` if there is one, else the ttnn op."""
-    quasar = ttnn.experimental.quasar
-    # ttnn.experimental last: some of its ops share a name with a ttnn op and take other arguments.
-    for module in (quasar, quasar.transformer, ttnn, ttnn.transformer, ttnn.experimental):
+    for _, module in _device_modules():
         op = getattr(module, name, None)
         if op is not None:
             return op
     raise AttributeError(f"no device op {name}")
 
 
-def _register(name, host, spec, aliases=()):
-    op = _Op(name, _device_op(name), host, spec)
+def _register(name, host, spec, aliases=(), in_place=False):
+    op = _Op(name, _device_op(name), host, spec, in_place)
     for attribute in (name, *aliases):
         setattr(qttnn, attribute, op)
 
@@ -711,14 +773,20 @@ def _sdpa(q, k, v, is_causal=True, attn_mask=None, scale=None, **_):
 _register("scaled_dot_product_attention", _sdpa, _first_like)
 
 
-def _split_qkv(x, num_heads, transpose_key=True, **_):
+def _split_qkv(x, kv_input_tensor=None, *, num_heads, transpose_key=True, **_):
+    if kv_input_tensor is not None:
+        raise NotImplementedError("host split_query_key_value_and_split_heads takes a fused qkv input only")
     batch, seq, width = x.shape
     head_dim = width // (3 * num_heads)
     q, k, v = (t.reshape(batch, seq, num_heads, head_dim).permute(0, 2, 1, 3) for t in x.split(width // 3, dim=-1))
     return q, (k.transpose(-2, -1) if transpose_key else k), v
 
 
-def _split_qkv_spec(x, num_heads, **kwargs):
+def _split_qkv_spec(x, *args, **kwargs):
+    if x.is_sharded():
+        # create_qkv_heads splits a sharded input head by head, [q k v] per KV head, which _split_qkv
+        # does not; the ViT port's host op does.
+        raise NotImplementedError("host split_query_key_value_and_split_heads takes an interleaved input only")
     return (_like(x, kwargs, layout=ttnn.TILE_LAYOUT),) * 3
 
 

@@ -43,10 +43,10 @@ python models/experimental/bevformer/quasar/tests/ops/generate_op_tests.py /tmp/
 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 BEVFORMER_HOST_OPS=conv2d \
     python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
 
-# 4. Every case on Quasar ttsim -> STATUS_ttsim.{json,md}; conv2d runs on the device here
-TT_METAL_SIMULATOR=<ttsim build>/libttsim.so TT_METAL_SIMULATOR_HOME=<ttsim build> ARCH_NAME=quasar \
-    TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=0 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=3,2 \
-    python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
+# 4. Every case on Quasar ttsim -> STATUS_ttsim.{json,md}; conv2d runs on the device here. With the ttsim
+#    variables of ../../README.md, "Run on ttsim" (TT_METAL_DISABLE_SFPLOADMACRO and
+#    TT_METAL_QUASAR_NOC_API_VERSION=1 included: ttsim has neither SFPLOADMACRO nor NOC API v2)
+python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
 ```
 
 Some of the cases, or one case, with the ttsim or Blackhole variables of step 3 or 4. Through
@@ -80,7 +80,7 @@ the grid is logical; a few follow the device: the L1 and DRAM alignment of padde
 (`can_use_fused_msda_from_offsets_l1_value`, `tt_ms_deformable_attention.py`).
 
 The run logs a `critical` line for every device call that raises (tt-metal logs each `TT_THROW` and
-`TT_FATAL`), followed the first time per call site by `[QSR] <op> at <site> on the host: <reason>`:
+`TT_FATAL`), followed the first time per call site by `[QSR] <op> (<device op>) at <site> on the host: <reason>`:
 the host fallback ran it, and the recording keeps the error.
 
 ### 2. Generate
@@ -94,7 +94,10 @@ hold them, and each test file's docstring states them. The script replaces every
 
 `run_op_tests.py` takes pytest's arguments. It runs pytest in a child process: ttsim aborts the
 process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
-child goes on with the next cases. A tt-device-mcp job has 25 minutes; split a longer ttsim run with
+child goes on with the next cases. ttsim also waits forever for a hung kernel (a simulator has no operation timeout): a case that
+runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there): the
+first program after the device is closed and opened again in one process hangs on ttsim, and the device
+fixture does that between cases. A tt-device-mcp job has 25 minutes; split a longer ttsim run with
 `-k` (`-k 'test_a or test_c'`, then the rest).
 
 ## Status
@@ -103,4 +106,7 @@ child goes on with the next cases. A tt-device-mcp job has 25 minutes; split a l
 `STATUS_<platform>.md`: [STATUS_blackhole.md](STATUS_blackhole.md), [STATUS_ttsim.md](STATUS_ttsim.md).
 A run updates the cases it runs, so `-k` parts add up, also when they run at the same time: each
 save writes the run's own cases over the json as it is on disk then. Delete the json to start over
-without regenerating. The md lists the counts per op and every failed, xfail or not run case with why.
+without regenerating. The md lists the counts per op and every failed, xfail or not run case with why; each op links to its test file, each case to its pytest.param and to the
+model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
+`ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
+moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.

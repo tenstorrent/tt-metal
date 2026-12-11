@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_resnet.py:1165 x12
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:1165 x12
     pytest.param(
         (
             T(
@@ -54,7 +54,7 @@ CALLS = [
         None,
         id="tt_resnet_1165",
     ),
-    # tt_head.py:105 x2
+    # models/experimental/bevformer/quasar/tt/tt_head.py:105 x2
     pytest.param(
         (
             T(
@@ -91,7 +91,7 @@ CALLS = [
         None,
         id="tt_head_105",
     ),
-    # tt_nms_free_coder.py:201 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:201 x2
     pytest.param(
         (
             T(
@@ -128,7 +128,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_201",
     ),
-    # tt_nms_free_coder.py:71 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:71 x2
     pytest.param(
         (
             T(
@@ -165,7 +165,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_71",
     ),
-    # tt_nms_free_coder.py:230 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:230 x2
     pytest.param(
         (
             T(
@@ -202,7 +202,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_230",
     ),
-    # tt_nms_free_coder.py:71 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:71 x2
     pytest.param(
         (
             T(

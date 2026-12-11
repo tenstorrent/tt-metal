@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_decoder.py:181 x2
+    # models/experimental/bevformer/quasar/tt/tt_decoder.py:181 x2
     pytest.param(
         (
             T(
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="tt_decoder_181",
     ),
-    # tt_common.py:66 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:66 x2
     pytest.param(
         (
             T(
@@ -55,7 +55,7 @@ CALLS = [
         None,
         id="tt_common_66",
     ),
-    # tt_common.py:66 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:66 x2
     pytest.param(
         (
             T(
@@ -74,7 +74,7 @@ CALLS = [
         None,
         id="tt_common_66_2",
     ),
-    # tt_common.py:66 x4
+    # models/experimental/bevformer/quasar/tt/tt_common.py:66 x4
     pytest.param(
         (
             T(
@@ -93,7 +93,7 @@ CALLS = [
         None,
         id="tt_common_66_3",
     ),
-    # tt_perception_transformer.py:211 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:211 x2
     pytest.param(
         (
             T(

@@ -8,6 +8,10 @@ does not run keeps its result from an earlier run; delete STATUS_<platform>.json
 
 pytest runs in a child process: ttsim aborts the process on a feature it lacks. A case that kills the
 child fails with the last error line it printed, and a new child goes on with the cases after it.
+ttsim also waits forever for a hung kernel: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600
+on ttsim, off elsewhere, where the operation timeout ends a hang) is killed the same way and fails as a hang.
+On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
+there the first program after a device is closed and opened again in the same process hangs.
 
 usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 """
@@ -15,24 +19,37 @@ usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 import collections
 import datetime
 import functools
+import importlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The child prints it before each case: the parent keeps only the running case's output.
 _START = "[op test] "
+FALLBACK_MODULE = "models.experimental.bevformer.quasar.tt.tt_host_fallback"
+# The port: its model sources hold the call sites the cases are named by.
+_PORT = os.path.dirname(os.path.dirname(HERE))
+# A simulator has no operation timeout: it waits for a hung kernel forever.
+_CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
+# ttsim hangs on the first program after the device is closed and opened again in one process, which the
+# function-scoped device fixture does between cases.
+_ONE_PER_PROCESS = (
+    os.environ.get("OP_TESTS_ONE_PER_PROCESS", "1" if os.environ.get("TT_METAL_SIMULATOR") else "0") == "1"
+)
 # The tt-metal checkout, cut from the paths in error messages.
 _ROOT = os.path.abspath(os.path.join(HERE, *[".."] * 6)) + os.sep
 
 
 class _Results:
-    """The result of each test case: passed, xfail, failed or skipped, and why.
+    """The result of each test case: passed, xfail, failed or skipped, why, and the device op it called.
 
     Kept in STATUS_<platform>.json across runs, so a run of some cases (-k, or a run split to fit a
     job time limit) updates those and keeps the others' last result. Saved after each case: a killed
@@ -56,12 +73,24 @@ class _Results:
                 self.ran = set(stream.read().split())
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=HERE)
         self.commit = commit.stdout.strip() or "?"
+        # The port's code as run differs from the commit: the STATUS files, which a run rewrites, do not count.
+        port = os.path.dirname(os.path.dirname(HERE))
+        changes = subprocess.run(
+            ["git", "status", "--porcelain", "--", port, ":(exclude)" + os.path.join(HERE, "STATUS_*")],
+            capture_output=True,
+            text=True,
+            cwd=HERE,
+        )
+        if changes.stdout.strip():
+            self.commit += " + uncommitted changes in quasar/"
+        self.simulator = _simulator()
 
     def _saved(self):
         if not os.path.exists(self.state):
             return {}
         with open(self.state) as stream:
-            return {nodeid: tuple(case) for nodeid, case in json.load(stream).items()}
+            # A result saved before the device op was recorded has none.
+            return {nodeid: (*case, "")[:3] for nodeid, case in json.load(stream).items()}
 
     def record(self, nodeid, case):
         self.cases[nodeid] = self.updates[nodeid] = case
@@ -74,10 +103,15 @@ class _Results:
             stream.write(nodeid)
         print(f"\n{_START}{nodeid}", flush=True)
 
+    def pytest_sessionstart(self, session):
+        self.session = session
+
     def pytest_runtest_logfinish(self, nodeid):
         os.remove(os.environ["OP_TESTS_RUNNING"])
         with open(self.done, "a") as stream:
             stream.write(nodeid + "\n")
+        if _ONE_PER_PROCESS:
+            self.session.shouldstop = "one case per process"
 
     def pytest_runtest_logreport(self, report):
         if report.when != "call" and report.passed:
@@ -93,7 +127,7 @@ class _Results:
             outcome, why = "passed", ""
         # The first result that is not a pass: a teardown error must not hide the call's failure.
         if report.nodeid not in self.not_passed:
-            self.record(report.nodeid, (outcome, why))
+            self.record(report.nodeid, (outcome, why, _device_op(_case(report.nodeid)[0])))
         if outcome != "passed":
             self.not_passed.add(report.nodeid)
         self.ran.add(report.nodeid)
@@ -111,6 +145,28 @@ class _Results:
         if report:
             with open(os.path.join(HERE, f"STATUS_{self.platform}.md"), "w") as stream:
                 stream.write(_report(self))
+
+
+def _simulator():
+    """The simulator's commit and when its library was built. The library is built by hand: a pull without a
+    build moves the checkout past what the library runs, which the build time shows."""
+    library = os.environ.get("TT_METAL_SIMULATOR")
+    if not library or not os.path.exists(library):
+        return None
+    name = os.path.basename(library)
+    built_at = os.path.getmtime(library)
+    built = f"{name} built {datetime.datetime.fromtimestamp(built_at, datetime.timezone.utc):%Y-%m-%d %H:%M} UTC"
+    where = os.path.dirname(os.path.realpath(library))
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=where)
+    if head.returncode:
+        return f"ttsim {built}"
+    # When the checkout last moved to its HEAD: the commit's own date says when it was written upstream.
+    moved = subprocess.run(
+        ["git", "reflog", "-1", "--date=unix", "--format=%gd"], capture_output=True, text=True, cwd=where
+    )
+    moved_at = re.search(r"\{(\d+)\}", moved.stdout)
+    before = ", before that commit was checked out" if moved_at and built_at < int(moved_at.group(1)) else ""
+    return f"ttsim {head.stdout.strip()} ({built}{before})"
 
 
 @functools.cache
@@ -131,6 +187,50 @@ def _case(nodeid):
     return (match.group(1), match.group(2)) if match else (nodeid, "")
 
 
+@functools.cache
+def _device_op(op):
+    """The ttnn op ``qttnn.<op>`` calls in this build: a fork op takes over the name once it exists, so a
+    result holds the one it ran."""
+    qttnn = importlib.import_module(FALLBACK_MODULE).qttnn
+    return getattr(qttnn, op).device_name
+
+
+@functools.cache
+def _model_files():
+    """File name -> path of the port's model sources, for links to call sites. A call site names its file
+    without the directory, so a name two files share gets no link."""
+    found = collections.defaultdict(list)
+    for root, dirs, files in os.walk(_PORT):
+        dirs[:] = [d for d in dirs if d not in ("tests", "__pycache__")]
+        for name in files:
+            if name.endswith(".py"):
+                found[name].append(os.path.join(root, name))
+    return {name: paths[0] for name, paths in found.items() if len(paths) == 1}
+
+
+def _case_param(test_file, case):
+    """The line of the case's pytest.param in its test file, and the model call sites the param lists first."""
+    lines = _source(test_file).splitlines()
+    for end, line in enumerate(lines):
+        if re.search(rf"""\bid=["']{re.escape(case)}["']""", line):
+            starts = [i for i in range(end) if "pytest.param(" in lines[i]]
+            if not starts:
+                return None, []
+            sites = "\n".join(lines[starts[-1] : end]).split("]")[0]
+            return starts[-1] + 1, re.findall(r"""["']([\w.]+\.py:\d+)["']""", sites)
+    return None, []
+
+
+def _link(text, path, line=None):
+    return f"[{text}]({os.path.relpath(path, HERE)}{f'#L{line}' if line else ''})"
+
+
+def _site_link(site):
+    name, line = site.split(":")
+    path = _model_files().get(name)
+    return _link(site, path, line) if path else site
+
+
 def _why(message):
     """A device error without its backtrace, which runs to kilobytes, and with paths from the
     checkout: what failed and its info line."""
@@ -144,15 +244,21 @@ def _cell(text):
 
 def _report(results):
     # A case without a result: a killed or crashed run stopped before it.
-    cases = {nodeid: ("not run", "no result; the run stopped before it, see its log") for nodeid in results.collected}
+    cases = {
+        nodeid: ("not run", "no result; the run stopped before it, see its log", "") for nodeid in results.collected
+    }
     cases.update(results.cases)
-    counts = collections.Counter(outcome for outcome, _ in cases.values())
+    counts = collections.Counter(outcome for outcome, _, _ in cases.values())
     by_op = collections.defaultdict(collections.Counter)
-    for nodeid, (outcome, _) in cases.items():
+    device_ops = collections.defaultdict(set)
+    for nodeid, (outcome, _, device_op) in cases.items():
         by_op[_case(nodeid)[0]][outcome] += 1
+        if device_op:
+            device_ops[_case(nodeid)[0]].add(device_op)
     run = [
         datetime.date.today().isoformat(),
         f"commit {results.commit}",
+        *([results.simulator] if results.simulator else []),
         f"grid end {os.environ.get('TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE', 'full')}",
     ]
     if results.pytest_args:
@@ -167,30 +273,42 @@ def _report(results):
         "- passed: the device output matches the host output.",
         "- xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.",
         "- failed: the device op raised another error, or its output differs from the host's.",
-        "- skipped: not run on the device; the generated tests skip an op in `BEVFORMER_HOST_OPS`.",
+        "- skipped: not run on the device; the generated tests skip an op or call site in `BEVFORMER_HOST_OPS`.",
         "- not run: no result, the run was killed or crashed before the case (ttsim aborts the process on",
         "  an unsupported feature).",
         "",
-        "Cases per op:",
+        "Cases per op. The op is the ttnn op the cases called: the Quasar fork (`ttnn.experimental.quasar.*`)"
+        " where the build has one, else mainline ttnn; two of them: the cases ran on different builds.",
         "",
         "| op | " + " | ".join(outcomes) + " |",
         "|---|" + "---|" * len(outcomes),
     ]
-    lines += [f"| {op} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |" for op, c in sorted(by_op.items())]
-    not_passed = sorted((_case(nodeid), outcome, why) for nodeid, (outcome, why) in cases.items())
-    not_passed = [
-        (case, outcome, why) for case, outcome, why in not_passed if outcome in ("failed", "xfail", "not run")
+    lines += [
+        f"| {_link(', '.join(sorted(device_ops[op])) or op, os.path.join(HERE, f'test_{op}.py'))} | "
+        + " | ".join(str(c[o] or "") for o in outcomes)
+        + " |"
+        for op, c in sorted(by_op.items())
     ]
+    not_passed = sorted(
+        (device_op or _case(nodeid)[0], _case(nodeid)[1], nodeid, outcome, why)
+        for nodeid, (outcome, why, device_op) in cases.items()
+        if outcome in ("failed", "xfail", "not run")
+    )
     if not_passed:
         lines += [
             "",
-            "Failed, xfail and not run cases; case is the call site in the model (`tt_head_104` = `tt_head.py:104`),"
-            " why is the device error or the mismatch:",
+            "Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line"
+            " it records; why is the device error or the mismatch:",
             "",
-            "| op | case | result | why |",
-            "|---|---|---|---|",
+            "| op | case | call site | result | why |",
+            "|---|---|---|---|---|",
         ]
-        lines += [f"| {op} | {case} | {outcome} | {_cell(why)} |" for (op, case), outcome, why in not_passed]
+        for op, case, nodeid, outcome, why in not_passed:
+            test_file = os.path.basename(nodeid.split("::")[0])
+            line, sites = _case_param(test_file, case)
+            case_cell = _link(case, os.path.join(HERE, test_file), line) if line else case
+            sites_cell = ", ".join(_site_link(site) for site in sites)
+            lines.append(f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -199,6 +317,20 @@ def _child(platform, pytest_args):
     deselect = [arg for nodeid in sorted(results.ran) for arg in ("--deselect", nodeid)]
     # pytest-benchmark runs `git describe --dirty` at startup, which scans the whole work tree.
     return pytest.main(["-q", "-rfx", "-p", "no:benchmark", HERE, *pytest_args, *deselect], plugins=[results])
+
+
+def _watch(child, running, hung):
+    """Kills the child once one case has run _CASE_TIMEOUT seconds: the child writes ``running`` as a case starts."""
+    while child.poll() is None:
+        time.sleep(5)
+        try:
+            started = os.path.getmtime(running)
+        except FileNotFoundError:
+            continue
+        if time.time() - started > _CASE_TIMEOUT:
+            hung.set()
+            child.kill()
+            return
 
 
 def main(pytest_args):
@@ -210,6 +342,7 @@ def main(pytest_args):
         running, done = os.path.join(scratch, "running"), os.path.join(scratch, "done")
         # Unbuffered: the child's output reaches the job log as it runs.
         env = dict(os.environ, OP_TESTS_RUNNING=running, OP_TESTS_DONE=done, PYTHONUNBUFFERED="1")
+        ran_before = 0
         while True:
             child = subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__), *pytest_args],
@@ -219,14 +352,23 @@ def main(pytest_args):
                 text=True,
                 errors="replace",
             )
+            hung = threading.Event()
+            if _CASE_TIMEOUT > 0:
+                threading.Thread(target=_watch, args=(child, running, hung), daemon=True).start()
             case_output = []
             for line in child.stdout:
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 case_output = [] if line.startswith(_START) else case_output + [line]
             code = child.wait()
+            if not os.path.exists(running):
+                # The child ended between cases: all run, or one per process and more to go.
+                if _ONE_PER_PROCESS and len(_lines(done)) > ran_before:
+                    ran_before = len(_lines(done))
+                    continue
+                break
             # INTERRUPTED: Ctrl-C or pytest.exit, not a crash.
-            if not os.path.exists(running) or code == pytest.ExitCode.INTERRUPTED:
+            if code == pytest.ExitCode.INTERRUPTED:
                 break
             with open(running) as stream:
                 nodeid = stream.read()
@@ -234,19 +376,37 @@ def main(pytest_args):
             errors = [line for line in case_output if re.search(r"ERROR|TT_FATAL|TT_THROW", line)]
             errors = errors or [line for line in case_output if re.search(r"Fatal|Abort|Segmentation", line)]
             why = errors[-1].strip().lstrip(".") if errors else f"the process exited with code {code}"
-            print(f"{nodeid} killed the process: {why}; going on with the cases after it", flush=True)
+            if hung.is_set():
+                why = f"hang: no result after {_CASE_TIMEOUT:.0f} s (OP_TESTS_CASE_TIMEOUT)"
+            else:
+                why = f"killed the process: {why}"
+            print(f"{nodeid} {why}; going on with the cases after it", flush=True)
             # The next child writes the report: it sees the whole collection.
             results = _Results(platform, pytest_args)
-            results.record(nodeid, ("failed", f"killed the process: {why}"))
+            results.record(nodeid, ("failed", why, _device_op(_case(nodeid)[0])))
             results.save(report=False)
             os.remove(running)
             with open(done, "a") as stream:
                 stream.write(nodeid + "\n")
+            ran_before = len(_lines(done))
             crashed = True
+        ran = _lines(done)
     print(f"Results in {os.path.join(HERE, f'STATUS_{platform}.md')}")
+    if _ONE_PER_PROCESS:
+        # Every child stops after its case, which pytest reports as an interruption: the results tell.
+        cases = _Results(platform, pytest_args).cases
+        failed = any(cases.get(nodeid, ("failed",))[0] == "failed" for nodeid in ran)
+        return pytest.ExitCode.TESTS_FAILED if failed else pytest.ExitCode.OK
     if crashed and code in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
         return pytest.ExitCode.TESTS_FAILED
     return code
+
+
+def _lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as stream:
+        return stream.read().split()
 
 
 if __name__ == "__main__":

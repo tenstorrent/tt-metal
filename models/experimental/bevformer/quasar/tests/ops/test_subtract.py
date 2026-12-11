@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_spatial_cross_attention.py:319 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:319 x2
     pytest.param(
         (
             T(
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_319",
     ),
-    # tt_spatial_cross_attention.py:355 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:355 x2
     pytest.param(
         (
             T(
@@ -52,7 +52,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_355",
     ),
-    # tt_spatial_cross_attention.py:356 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:356 x2
     pytest.param(
         (
             T(
@@ -77,7 +77,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op SUB is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_spatial_cross_attention_356",
     ),
-    # tt_nms_free_coder.py:194 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:194 x2
     pytest.param(
         (
             T((1, 1, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
@@ -93,7 +93,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_194",
     ),
-    # tt_nms_free_coder.py:279 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:279 x2
     pytest.param(
         (
             T(
@@ -112,7 +112,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op SUB is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B",
         id="tt_nms_free_coder_279",
     ),
-    # tt_nms_free_coder.py:85 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
         (
             T(
@@ -140,7 +140,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_85",
     ),
-    # tt_nms_free_coder.py:85 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
         (
             T(
@@ -168,7 +168,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_85_2",
     ),
-    # tt_nms_free_coder.py:344 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:344 x2
     pytest.param(
         (
             T(

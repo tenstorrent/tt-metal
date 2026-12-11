@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import DEVICE, T, c
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_common.py:645 x26
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
         (),
         {
@@ -83,7 +83,7 @@ CALLS = [
         None,
         id="tt_common_645",
     ),
-    # tt_common.py:645 x26
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
         (),
         {
@@ -153,7 +153,7 @@ CALLS = [
         None,
         id="tt_common_645_2",
     ),
-    # tt_common.py:645 x26
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
         (),
         {
@@ -212,7 +212,7 @@ CALLS = [
         None,
         id="tt_common_645_3",
     ),
-    # tt_common.py:645 x26
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x26
     pytest.param(
         (),
         {
@@ -271,7 +271,7 @@ CALLS = [
         None,
         id="tt_common_645_4",
     ),
-    # tt_common.py:645 x13
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
         (),
         {
@@ -336,7 +336,7 @@ CALLS = [
         None,
         id="tt_common_645_5",
     ),
-    # tt_common.py:645 x13
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
         (),
         {
@@ -407,7 +407,7 @@ CALLS = [
         None,
         id="tt_common_645_6",
     ),
-    # tt_common.py:645 x13
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
         (),
         {
@@ -474,7 +474,7 @@ CALLS = [
         None,
         id="tt_common_645_7",
     ),
-    # tt_common.py:645 x13
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
         (),
         {
@@ -541,7 +541,7 @@ CALLS = [
         None,
         id="tt_common_645_8",
     ),
-    # tt_common.py:645 x13
+    # models/experimental/bevformer/quasar/tt/tt_common.py:645 x13
     pytest.param(
         (),
         {
