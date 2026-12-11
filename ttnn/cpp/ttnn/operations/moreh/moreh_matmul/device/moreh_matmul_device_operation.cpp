@@ -140,7 +140,7 @@ MorehMatmulOperation::spec_return_value_t MorehMatmulOperation::compute_output_s
     // batch dims
     for (int i = 0; i < output_rank - 2; ++i) {
         int idx = output_rank - 1 - i;
-        TT_ASSERT(idx >= 0);
+        TT_FATAL(idx >= 0, "idx ({}) should be non-negative but isn't", idx);
         const uint32_t max_dim = std::max(input_dim[idx], other_dim[idx]);
         output_dim[i] = max_dim;
     }

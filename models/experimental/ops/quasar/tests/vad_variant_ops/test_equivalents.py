@@ -7,8 +7,9 @@ Stock-ttnn equivalents of the fork's custom ops, at the shapes the model ran.
 The model's fork adds ops that are not in
 main, so they can't be called here. Their compile-time args were decoded from the cache
 (fork-specific; interleaved tensor accessors are ``(cfg, page_size)``, cfg 2 = DRAM) and each
-is exercised below through the stock op the reference port (``models/experimental/vadv2``)
-uses for the same step of spatial cross-attention (SCA) / temporal self-attention (TSA):
+is exercised below through the closest stock op for the same step of spatial cross-attention
+(SCA) / temporal self-attention (TSA). Most are the ops ``models/experimental/vad`` uses; it masks
+keys instead of compacting them, so it calls neither ``ttnn.nonzero`` nor ``ttnn.scatter_add``:
 
 Recovered invocations
 ---------------------
@@ -25,8 +26,9 @@ Recovered invocations
   slice assignment writing 16-wide rows into a 32-wide fp32 DRAM tensor [M rows / H widths].
 * reshard: 16-wide bf16 rows (32-byte units) DRAM -> L1 shards over 20 cores [H width / L rows].
 
-Quasar status: of these, only reshard / slice_write have Quasar ports in
-``ttnn/cpp/ttnn/operations/experimental/quasar``; the others need ports before they pass there.
+Quasar status: reshard / slice_write have Quasar ports in
+``ttnn/cpp/ttnn/operations/experimental/quasar``, and the mainline ``ttnn.nonzero`` supports Quasar
+directly (it has no separate Quasar copy); the others need ports before they pass there.
 """
 
 import pytest
@@ -96,7 +98,6 @@ def test_multi_scale_deformable_attn(ttnn_mesh_device, reset_seeds, batch, num_q
 @pytest.mark.parametrize("num_hits", [3680, 3072, 1376, 992], ids=lambda h: f"hits{h}")
 def test_nonzero(ttnn_mesh_device, reset_seeds, num_hits):
     """Per-camera BEV hit indices: nonzero over the (1, 1, 1, 10000) hit-count row."""
-    U.xfail_on_quasar("ttnn.nonzero has no Quasar port yet (see module docstring)")
     mesh = ttnn_mesh_device
     row = torch.zeros(1, 1, 1, Q, dtype=torch.bfloat16)
     hit_idx = torch.randperm(Q)[:num_hits]
@@ -121,7 +122,7 @@ def test_nonzero(ttnn_mesh_device, reset_seeds, num_hits):
 @U.with_default_mesh()
 @pytest.mark.parametrize("num_idx", [3680, 992], ids=lambda n: f"idx{n}")
 def test_embedding_query_gather(ttnn_mesh_device, reset_seeds, num_idx):
-    """vadv2's stock form of the fork's getitem: ttnn.embedding over the (10000, 256) query table."""
+    """Stock form of the fork's getitem: ttnn.embedding over the (10000, 256) query table."""
     mesh = ttnn_mesh_device
     table = U.torch_rand((Q, E))
     idx = torch.randint(0, Q, (1, num_idx), dtype=torch.int32)
@@ -156,8 +157,9 @@ def test_moreh_getitem_query_gather(ttnn_mesh_device, reset_seeds, num_idx):
 @U.with_default_mesh()
 @pytest.mark.parametrize("max_len", [3680, 992], ids=lambda n: f"maxlen{n}")
 def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
-    """vadv2's stock form of the SCA scatter: scatter_add rows of the per-camera attention
+    """Stock form of the SCA scatter: scatter_add rows of the per-camera attention
     output into slots (10000 + 1 sentinel row, 256), padded indices routed to the sentinel."""
+    U.xfail_uint32_on_quasar()
     mesh = ttnn_mesh_device
     slots = U.torch_rand((Q + 1, E))
     idx_rows = []
@@ -168,7 +170,7 @@ def test_scatter_add_slots(ttnn_mesh_device, reset_seeds, max_len):
     src = U.torch_rand((U.NUM_CAMS * max_len, E))
 
     tt_slots = U.to_tt(slots, mesh)
-    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    tt_idx = U.to_tt(idx.to(torch.int32), mesh, dtype=U.uint32_dtype(), layout=ttnn.ROW_MAJOR_LAYOUT)
     tt_src = U.to_tt(src, mesh)
 
     out = ttnn.scatter_add(tt_slots, 0, tt_idx, tt_src)
@@ -194,7 +196,10 @@ def test_slice_write_fp32(ttnn_mesh_device, reset_seeds, out_shape, value_width)
 
     begins = [0, 0, 0, 0]
     ends = [*out_shape[:-1], value_width]
-    ttnn.experimental.slice_write(tt_value, tt_dst, begins, ends, [1, 1, 1, 1])
+    U.xfail_on_quasar(
+        "Quasar slice_write does not support interleaved input; " "https://github.com/tenstorrent/tt-metal/issues/66459"
+    )
+    U.op("slice_write", experimental=True)(tt_value, tt_dst, begins, ends, [1, 1, 1, 1])
 
     ref = dst.clone()
     ref[..., :value_width] = value
@@ -217,6 +222,6 @@ def test_reshard_same_width(ttnn_mesh_device, reset_seeds, shape, shard_h):
     mesh = ttnn_mesh_device
     x_torch = U.torch_rand(shape)
     x = U.to_tt(x_torch, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
-    out = ttnn.to_memory_config(x, U.hs20(mesh, (shard_h, shape[-1])))
+    out = U.op("to_memory_config")(x, U.hs20(mesh, (shard_h, shape[-1])))
     assert out.is_sharded()
     U.assert_lossless(x_torch, out, mesh_device=mesh)

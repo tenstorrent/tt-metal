@@ -14,9 +14,9 @@ FORCE_INLINE uint32_t read_data_from_type(const uint32_t l1_addr, const uint32_t
     return ptr[count];
 }
 
-FORCE_INLINE uint32_t get_value_from_tile(
-    const uint32_t l1_read_addr, const uint32_t count, const uint32_t input_index_tensor_data_format_size) {
-    switch (input_index_tensor_data_format_size) {
+FORCE_INLINE uint32_t
+get_value_from_tile(const uint32_t l1_read_addr, const uint32_t count, const uint32_t data_format_size) {
+    switch (data_format_size) {
         case sizeof(uint8_t): {  // 1
             return read_data_from_type<uint8_t>(l1_read_addr, count);
         }

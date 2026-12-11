@@ -179,21 +179,6 @@ def _golden_function(tensor, shape, **_):
 ttnn.attach_golden_function(ttnn.repeat, golden_function=_golden_function)
 
 
-def _golden_function(input_tensor: ttnn.Tensor, scale_factor: Tuple[float, float], **_):
-    import torch
-
-    input_tensor = input_tensor.permute(0, 3, 1, 2)
-    ret = torch.nn.functional.upsample(input_tensor, scale_factor=scale_factor)
-    ret = ret.permute(0, 2, 3, 1)
-    return ret
-
-
-ttnn.attach_golden_function(
-    ttnn.upsample,
-    golden_function=_golden_function,
-)
-
-
 def _golden_function(input_tensor, slice_start=None, slice_end=None, slice_step=None, *args, **kwargs):
     if slice_start is None:
         slice_start = kwargs.get("starts")
@@ -350,6 +335,8 @@ def _golden_function(batch_id, input_tensor_a, input_tensor_b, *args, dim=0, **k
 
     output_tensor = input_tensor_a.clone()
     for source_index, target_index in enumerate(batch_id.flatten().tolist()):
+        if not 0 <= target_index < input_tensor_a.shape[dim]:
+            continue
         output_tensor.index_copy_(
             dim, torch.tensor([int(target_index)]), input_tensor_b.index_select(dim, torch.tensor([source_index]))
         )

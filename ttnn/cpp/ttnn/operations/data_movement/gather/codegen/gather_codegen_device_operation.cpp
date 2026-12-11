@@ -14,8 +14,8 @@
 namespace ttnn::prim {
 using namespace tt::tt_metal;
 
-// Row-buffered ("interleaved") whenever its exact three-CB footprint fits the device's real
-// per-core L1 budget (gather_interleaved_fits_l1, see gather_codegen_program_factory.cpp), further
+// Row-buffered ("interleaved") whenever its exact three-DFB footprint fits the device's real
+// per-core SRAM budget (gather_interleaved_fits_l1, see gather_codegen_program_factory.cpp), further
 // split by output tile ("tiled") when tile-rows underfill the grid and Wt_index has column
 // parallelism; otherwise the width-independent streaming fallback.
 GatherCodegenDeviceOperation::program_factory_t GatherCodegenDeviceOperation::select_program_factory(
@@ -35,28 +35,28 @@ GatherCodegenDeviceOperation::program_factory_t GatherCodegenDeviceOperation::se
     return GatherCodegenProgramFactoryStreaming{};
 }
 
-// The default key is the attributes and the tensor specs, and a foreign L1 buffer is in neither.
-// Both the factory choice and the streaming block depth are read off the live L1 frontier, and
-// Program::validate_circular_buffer_region re-checks a cached program's baked CB region against the
+// The default key is the attributes and the tensor specs, and a foreign SRAM buffer is in neither.
+// Both the factory choice and the streaming block depth are read off the live SRAM frontier, and
+// ProgramImpl::validate_dataflow_buffer_region re-checks a cached program's baked DFB region against the
 // CURRENT frontier on every enqueue -- so a plan cached against a clear frontier throws once an
-// unrelated L1 tensor moves it. Keying on the derived plan rather than on the frontier itself keeps
+// unrelated SRAM tensor moves it. Keying on the derived plan rather than on the frontier itself keeps
 // entries down to genuinely distinct plans: a frontier that shifts without changing the plan hits.
 //
 // Calling select_program_factory() here is sound because create_output_tensors() has already run by
-// the time the key is computed (ttnn/device_operation.hpp), so this sees the same frontier -- the
-// op's own L1 output included -- that create_descriptor() will.
+// the time the key is computed (ttnn/device_operation.hpp), so this sees the same frontier (the
+// op's own SRAM output included) that create_program_artifacts() will.
 //
 // Cost: defining compute_program_hash at all opts this op out of the canonical program-cache key
-// (mesh_device_operation_adapter.hpp::compute_mesh_workload_canonical_key returns only the
-// op-identity prefix once a custom hash exists), so a 64-bit collision between two distinct gather
-// specs resolves to a wrong hit rather than a rebuild. Exposing the plan as an attribute instead
-// would keep that guarantee, but cannot: the plan depends on an own output that is not allocated
-// yet when the attributes are built.
+// (mesh_device_operation_adapter.hpp::compute_mesh_workload_cache_key keys only the op-identity
+// prefix and alias signature once a custom hash exists), so a 64-bit collision
+// between two distinct gather specs resolves to a wrong hit rather than a rebuild. Exposing the
+// plan as an attribute instead would keep that guarantee, but cannot: the plan depends on an own
+// output that is not allocated yet when the attributes are built.
 ttsl::hash::hash_t GatherCodegenDeviceOperation::compute_program_hash(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     const auto factory = select_program_factory(attributes, tensor_args);
-    // Only the streaming plan's CB depth varies with the budget; the other two factories size their
-    // CBs from the tensor specs alone, which the default traversal already discriminates.
+    // Only the streaming plan's DFB depth varies with the budget; the other two factories size their
+    // DFBs from the tensor specs alone, which the default traversal already discriminates.
     const uint32_t chunk_tiles =
         std::holds_alternative<GatherCodegenProgramFactoryStreaming>(factory)
             ? gather_streaming_chunk_tiles(
@@ -149,8 +149,8 @@ void GatherCodegenDeviceOperation::validate_on_program_cache_miss(
         tensor_args.input_index_tensor.storage_type() == StorageType::DEVICE,
         "gather_codegen: operation requires index to be on Device. Input storage type: {}",
         tensor_args.input_index_tensor.storage_type());
-    // The descriptor launches on input_tensor.device() while embedding the other operands' raw
-    // buffer addresses, so every operand must live on that same device.
+    // The program runs on input_tensor.device(), and its tensor bindings take the other operands'
+    // addresses on that device, so every operand must live on that same device.
     TT_FATAL(
         tensor_args.input_tensor.device() == tensor_args.input_index_tensor.device(),
         "gather_codegen: input and index tensors must be on the same device.");
@@ -169,8 +169,8 @@ void GatherCodegenDeviceOperation::validate_on_program_cache_miss(
     // requested memory config as an attribute, so its validation step can answer the same question
     // independently of the routing decision -- and must, because none of the three factories has
     // native's sharded path: output-spec computation below never synthesizes the shard_spec that
-    // GatherDeviceOperation::compute_output_specs derives, and every CB and per-tile transfer is
-    // sized from the output buffer's aligned TILE page (see make_tile_cb). Without this a direct
+    // GatherDeviceOperation::compute_output_specs derives, and every DFB and per-tile transfer is
+    // sized from the output buffer's aligned TILE page (see make_tile_dfb). Without this a direct
     // ttnn::prim::gather_codegen() call with a sharded config fails inside output-tensor creation
     // instead of here.
     TT_FATAL(
@@ -184,8 +184,8 @@ void GatherCodegenDeviceOperation::validate_on_program_cache_miss(
             !out.memory_config().is_sharded(),
             "gather_codegen: sharded preallocated output tensor is not supported (got memory layout {}).",
             out.memory_config().memory_layout());
-        // compute_output_specs() hands a caller-supplied destination straight back, so its page --
-        // not the input's -- is what every CB and per-tile transfer is cut from while the kernels
+        // compute_output_specs() hands a caller-supplied destination straight back, so its page, not
+        // the input's, is what every DFB and per-tile transfer is cut from while the kernels
         // still address a 32x32 tile of the input's dtype. A direct forced call must be rejected here
         // rather than silently written through that mismatch.
         TT_FATAL(

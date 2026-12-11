@@ -1182,8 +1182,7 @@ _MATH_UTIL_CASES = [
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        # 100 local BH runs: median 35.97%, range 34.69-36.18%; allow single-dispatch variation.
-        36.0,
+        37.0,
         "LoFi",
         0.04,
     ),
@@ -1203,7 +1202,7 @@ _MATH_UTIL_CASES = [
         "glm5_tp1",
         lambda device: run_indexer_short(device, 32),
         lambda: indexer_mm_flops(short_valid_tiles(), 32),
-        63.70,
+        65.2,
         "LoFi",
         INDEXER_PERF_MARGIN,
     ),

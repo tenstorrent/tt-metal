@@ -7,10 +7,10 @@
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <ttnn/metal_v2_artifacts.hpp>
 
 #include <bit>
@@ -20,7 +20,7 @@
 
 namespace ttnn::prim {
 
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 ttnn::device_operation::ProgramArtifacts
 SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_artifacts(
@@ -73,10 +73,7 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     const tt::DataFormat max_scaler_cb_data_format =
         in0_cb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const std::uint32_t max_scaler_tile_size = tt::tile_size(max_scaler_cb_data_format);
-    // The fused scale holds one scalar per tile, so it follows the input dtype like the max scaler
-    // does: a float32 input keeps a float32 scale instead of truncating it to bfloat16.
-    const tt::DataFormat fused_attention_scale_cb_data_format =
-        in0_cb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat fused_attention_scale_cb_data_format = max_scaler_cb_data_format;
     const std::uint32_t fused_attention_scale_tile_size = tt::tile_size(fused_attention_scale_cb_data_format);
 
     const tt::DataFormat out0_cb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
@@ -187,9 +184,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         use_large_kernel = true;
         const std::uint32_t streamed_entry_bytes =
             in0_tile_size + (2 * im_tile_size) + (has_mask ? im_tile_size + mask_tile_size : 0);
-        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) +
-                                                 (2 * im_tile_size) + max_scaler_tile_size + sum_scaler_tile_size +
-                                                 mask_padded_tile_size + fused_attention_scale_tile_size;
+        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) + (2 * im_tile_size) +
+                                                 max_scaler_tile_size + sum_scaler_tile_size + mask_padded_tile_size +
+                                                 fused_attention_scale_tile_size;
         const std::uint32_t l1_free = device->allocator()->get_bank_size(BufferType::L1);
         const std::uint32_t entries_that_fit =
             l1_free > single_entry_bytes ? (l1_free - single_entry_bytes) / streamed_entry_bytes : 0;
@@ -217,14 +214,6 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
             Wt,
             block_size);
     }
-    // SrcA/SrcB registers only carry TF32 on Wormhole and Blackhole, so an FPU mul by the fused
-    // scale rounds the raw logits (and the scale) to 10 mantissa bits before the softmax runs. With
-    // a float32 scale and fp32 Dest the small kernel instead copies the tiles to Dest and multiplies
-    // there, where the SFPU multiply is float32-accurate. Quasar keeps its FPU mul (different Src
-    // register formats), the large kernel keeps its streaming FPU mul, and the sharded kernel is a
-    // separate factory.
-    const bool fused_scale_on_dest = has_mask && !use_large_kernel && fp32_dest_acc_en && arch != tt::ARCH::QUASAR &&
-                                     fused_attention_scale_cb_data_format == tt::DataFormat::Float32;
     TT_FATAL(
         im0_t % block_size == 0,
         "Size of cb: {} must be divisible by the size of block used by the reader and compute kernel.",
@@ -379,13 +368,21 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     KernelSpec::CompilerOptions::Defines compute_defines = base_defines;
     compute_defines["EXP_APPROX"] = math_approx_mode ? "1" : "0";
     compute_defines["ENABLE_FP32_DEST_ACC"] = fp32_dest_acc_en ? "1" : "0";
-    if (fused_scale_on_dest) {
-        compute_defines["FUSED_SCALE_ON_DEST"] = "1";
-    }
     // The small compute kernel gates the pad-mask (c_5) intermediate (c_10) path on the host-known
     // MASK_PADDED_DATA define; the large compute keeps mask_padded_data as a runtime arg.
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
+    }
+    // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers. Quasar lacks the SFPU helpers;
+    // ttnn.experimental.quasar.softmax covers FP32 there.
+    const bool fp32_sfpu_pre_exp =
+        fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
+    if (fp32_sfpu_pre_exp) {
+        compute_defines["FP32_SFPU_PRE_EXP"] = "1";
+    }
+    if (fp32_sfpu_post_exp) {
+        compute_defines["FP32_SFPU_POST_EXP"] = "1";
     }
 
     // ---- Reader kernel ----
@@ -514,11 +511,6 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         compute_rta_names = {"num_rows", "Wt", "blk", "mask_padded_data", "dfb_length"};
     } else {
         compute_rta_names = {"num_rows", "Ht", "Wt", "blk", "start_ht"};
-        if (fused_scale_on_dest) {
-            // The SFPU scale multiply reads the raw float32 bits directly; the fused_scale DFB
-            // stays bound (the reader still produces it) but the compute no longer unpacks it.
-            compute_rta_names.push_back("pre_scale");
-        }
     }
 
     // Compute hardware config (Style A). Legacy defaulted unpack_to_dest_mode (=> UnpackToSrc); Metal 2.0
@@ -526,43 +518,36 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     auto compute_hw = ttnn::to_compute_hardware_config(attributes.compute_kernel_config);
     if (fp32_dest_acc_en) {
         auto& gen1 = compute_hw;
-        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt) {
+        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt, bool to_dest = false) {
             if (fmt == tt::DataFormat::Float32) {
-                gen1.unpack_modes.insert({name, tt::tt_metal::UnpackMode::UnpackToSrc});
+                gen1.unpack_modes.insert(
+                    {name, to_dest ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc});
             }
         };
         // Each DFB registers under the format it was declared with. The sum accumulators
         // follow acc_cb_data_format, the bulk buffers follow im_cb_data_format, and the two
         // differ for a non-fp32 input.
-        if (fused_scale_on_dest) {
-            // The dest-side scale multiply is the compute kernel's only unpack of in0, and it must
-            // reach Dest bit-exactly: UnpackToSrc would round the tiles to the 19-bit Src register
-            // format on the way in and defeat the multiply's precision. Nothing else consumes in0
-            // on this path (the mask add reads cb_scale_mask), so UnpackToDest is safe here.
-            gen1.unpack_modes.insert({IN0, tt::tt_metal::UnpackMode::UnpackToDest});
-        } else {
-            add_unpack(IN0, in0_cb_data_format);
-        }
+        add_unpack(IN0, in0_cb_data_format, fp32_sfpu_pre_exp);
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
+        add_unpack(EXPS, im_cb_data_format, fp32_sfpu_post_exp);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, fp32_sfpu_post_exp);
         if (has_mask) {
-            add_unpack(FUSED_SCALE, fused_attention_scale_cb_data_format);
-            add_unpack(FUSED_ATTN, mask_cb_data_format);
-            add_unpack(SCALE_MASK, im_cb_data_format);
+            add_unpack(FUSED_SCALE, fused_attention_scale_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(FUSED_ATTN, mask_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(SCALE_MASK, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (attributes.numeric_stable) {
-            add_unpack(MAX, im_cb_data_format);
+            add_unpack(MAX, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (alloc_cb_x) {
-            add_unpack(X, im_cb_data_format);
+            add_unpack(X, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (use_large_kernel) {
-            add_unpack(PREV_REDUCE, acc_cb_data_format);
-            add_unpack(PREV_MAX, im_cb_data_format);
-            add_unpack(RECIP, acc_cb_data_format);
+            add_unpack(PREV_REDUCE, acc_cb_data_format, fp32_sfpu_post_exp);
+            add_unpack(PREV_MAX, im_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(RECIP, acc_cb_data_format, fp32_sfpu_post_exp);
         }
     }
 
@@ -672,9 +657,6 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
                  {"Wt", Wt},
                  {"blk", block_size},
                  {"start_ht", curr_ht}});
-            if (fused_scale_on_dest) {
-                AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"pre_scale", scale_value}});
-            }
         }
 
         curr_row += num_tile_rows_per_core;
@@ -688,6 +670,28 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     }
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
+}
+
+// Out of place, the output is not bound: the softmax ops take no output keyword, so DST stays at its recorded
+// address. In place, DST is the input tensor, so it follows input_tensor.
+ttnn::command_list::CmdListBindings
+SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::map_cmd_list_parameters(
+    const operation_attributes_t& attributes,
+    const tensor_args_t& tensor_args,
+    const ProgramSpec& spec,
+    const ProgramRunArgs& run_params) {
+    ttnn::command_list::CmdListBinder binder{spec, run_params};
+    binder.tensor(/*invoke_name=*/"input_tensor", /*program_spec_param_name=*/TensorParamName{"src"});
+    if (attributes.inplace) {
+        binder.tensor(/*invoke_name=*/"input_tensor", /*program_spec_param_name=*/TensorParamName{"dst"});
+    }
+    // pre_scale exists only on the fused scale-mask path. Without a mask, a scale CmdListParam goes unclaimed.
+    if (tensor_args.mask.has_value()) {
+        binder.tensor(/*invoke_name=*/"mask", /*program_spec_param_name=*/TensorParamName{"mask"});
+        binder.param(/*invoke_name=*/"scale", /*encode=*/ttnn::command_list::encode_float32_bits)
+            .runtime(/*kernel_name=*/KernelSpecName{"reader"}, /*arg_name=*/"pre_scale");
+    }
+    return binder.finish();
 }
 
 }  // namespace ttnn::prim
