@@ -123,6 +123,19 @@ def test_readout_fused_kernel(mesh_device):
     logger.info(f"readout base path (features + transpose/split + readout): {base_ms * 1e3:.1f} us traced per launch")
     _check("readout_base_path", base_out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
 
+    rt = slot // 32
+    units = f * h * rt
+    cores = grid.x * grid.y
+    per_core, extra = divmod(units, cores)
+    core_first = [i * per_core + min(i, extra) for i in range(cores)]
+
+    def unit_errors(out: torch.Tensor) -> torch.Tensor:
+        """Relative RMS error per unit u = (frame h + head) RT + rt."""
+        o = out[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, -1)
+        e = expected[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, -1)
+        return (o - e).pow(2).mean(-1).sqrt() / e.pow(2).mean(-1).sqrt()
+
+    failures = []
     for lofi_lo, fast_silu in ((False, False), (True, False), (True, True)):
         tag = f"lofi_lo={lofi_lo},fast_silu={fast_silu}"
         fused(lofi_lo, fast_silu)()
@@ -131,8 +144,28 @@ def test_readout_fused_kernel(mesh_device):
         fused_ms = _traced_ms(mesh_device, fused(lofi_lo, fast_silu))
         logger.info(f"readout fused ({tag}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, grid {grid.x}x{grid.y}")
         _log_compare(f"readout_fused ({tag}) vs base path", out, base_out)
-        assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
-        _check(f"readout_fused_kernel[{tag}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+        err = unit_errors(out)
+        bad = [u for u in range(units) if err[u] > 1e-2]
+        if bad:
+            starts = sum(1 for u in bad if u in core_first)
+            group_starts = sum(1 for u in bad if u % rt == 0)
+            after_split = sum(1 for u in bad if u in core_first or u % rt == 0)
+            logger.info(
+                f"{tag}: {len(bad)} of {units} units off (> 1%): first of a core {starts}, first of a group "
+                f"{group_starts}, after a split {after_split}; first bad {bad[:12]}, their errors "
+                f"{[round(err[u].item(), 3) for u in bad[:12]]}; median error of good units {err[err <= 1e-2].median().item():.2e}"
+            )
+            o = out[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, 32, HEAD_DIM)
+            ex = expected[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, 32, HEAD_DIM)
+            d = (o[bad] - ex[bad]).pow(2).mean(0).sqrt()
+            logger.info(f"{tag}: bad units' RMS error by row {[round(v, 2) for v in d.mean(1).tolist()]}")
+            logger.info(f"{tag}: bad units' RMS error by 16-column group {[round(v, 2) for v in d.reshape(32, 8, 16).mean((0, 2)).tolist()]}")
+        if not (bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all())):
+            failures.append(f"{tag}: rows outside the frames changed")
+        try:
+            _check(f"readout_fused_kernel[{tag}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+        except AssertionError as e:
+            failures.append(str(e))
 
     # Timing probes (results not checked): the time each part adds, by leaving it out.
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
@@ -143,3 +176,4 @@ def test_readout_fused_kernel(mesh_device):
             ),
         )
         logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
+    assert not failures, "; ".join(failures)
