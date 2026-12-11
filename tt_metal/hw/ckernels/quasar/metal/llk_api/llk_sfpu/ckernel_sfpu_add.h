@@ -120,8 +120,8 @@ struct SfpuDestOp<AddIntMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITER
  * and keeps the Sfpi path.
  *
  * Per slice, with N = Layout::ops (<= 4): in0[k] -> LREG k, in1[k] -> LREG 4+k (SFPLOAD), LREG k = LREG k * 1.0 +
- * LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k (SFPSTORE). The `done` bits are set as
- * described at split_release below.
+ * LREG 4+k (SFPADD = SFPMAD alias with LCONST_1 as src_b), then out[k] <- LREG k (SFPSTORE). The SrcS banks are
+ * released as described at split_release below.
  */
 template <sfpi::DataLayout LAYOUT>
 struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
@@ -131,15 +131,18 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     static constexpr int IN1_LREG_BASE = 4;
     static_assert(Layout::ops <= IN1_LREG_BASE, "in0 uses LREG0-3 and in1 LREG4-7");
 
-    // The SFPLOAD/SFPSTORE `done` bits (see split_release) hand both SrcS banks back, so no clear-valids SFPNOP.
+    // The `done` bit of the last SFPLOAD and the srcs_wr_done SFPNOP after the stores (see split_release) hand both
+    // SrcS banks back, so no separate clear-valids step runs.
     static constexpr bool hw_clears_valids = true;
 
     static constexpr std::uint32_t srcs_addr(const int slot) {
         return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
     }
 
-    // SFPLOAD done on the last load frees the SrcS read bank for the unpack of slice g+2; SFPSTORE done on the last
-    // store hands the write bank to the packer. An earlier load done would free in1 slots still to be read.
+    // SFPLOAD done on the last load hands the SrcS read bank back for the unpack of slice g+2, which follows the loads.
+    // The write bank goes to the packer with the srcs_wr_done SFPNOP after the stores, not with a done bit on the last
+    // SFPSTORE: that bit toggles the bank when the SFPSTORE issues, before the earlier stores of the slice have left
+    // the SFPU pipe, and the packer would read stale rows. An earlier load done would free in1 slots still to be read.
     static constexpr bool split_release = true;
 
     // Phase 1: in0[k] -> LREG k, in1[k] -> LREG 4+k; done=1 on the last SFPLOAD.
@@ -163,7 +166,8 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
         }(std::make_index_sequence<N>{});
     }
 
-    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; done=1 on the last SFPSTORE.
+    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; the srcs_wr_done SFPNOP after the last SFPSTORE
+    // hands the write bank to the packer.
     sfpi_inline static void op_store() {
         constexpr int N = Layout::ops;
         [&]<std::size_t... K>(std::index_sequence<K...>) {
