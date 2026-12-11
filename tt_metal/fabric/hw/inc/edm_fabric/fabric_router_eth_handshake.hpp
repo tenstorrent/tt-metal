@@ -16,12 +16,9 @@ namespace handshake {
  * Fabric-specific handshake functions with termination signal support.
  * These extend the base EDM handshake with the ability to exit early
  * when the host requests immediate termination, enabling graceful
- * recovery during fabric init/teardown. `abort` ends the wait early too (an inter-domain connect's host ABORT).
+ * recovery during fabric init/teardown. `abort` ends the wait early too (an inter-domain connect given up), and the
+ * sends' waits for the TX queue.
  */
-
-struct NeverAbort {
-    constexpr bool operator()() const { return false; }
-};
 
 template <bool RISC_CPU_DATA_CACHE_ENABLED, typename Abort = NeverAbort>
 FORCE_INLINE void fabric_sender_side_handshake(
@@ -51,7 +48,7 @@ FORCE_INLINE void fabric_sender_side_handshake(
         } else {
             count++;
             SenderLinkTransport::send_with_context_switch(
-                scratch_addr, local_val_addr, tt::tt_fabric::PACKET_WORD_SIZE_BYTES);
+                scratch_addr, local_val_addr, tt::tt_fabric::PACKET_WORD_SIZE_BYTES, abort);
         }
         invalidate_l1_cache();
     }
@@ -92,7 +89,7 @@ FORCE_INLINE void fabric_receiver_side_handshake(
     if (replies &&
         !tt::tt_fabric::got_immediate_termination_signal<RISC_CPU_DATA_CACHE_ENABLED>(termination_signal_ptr)) {
         SenderLinkTransport::send_with_context_switch(
-            scratch_addr, local_val_addr, tt::tt_fabric::PACKET_WORD_SIZE_BYTES);
+            scratch_addr, local_val_addr, tt::tt_fabric::PACKET_WORD_SIZE_BYTES, abort);
     }
 #else
     SenderLinkTransport::send_with_context_switch(scratch_addr, local_val_addr, tt::tt_fabric::PACKET_WORD_SIZE_BYTES);
