@@ -40,6 +40,7 @@ import torch
 
 import ttnn
 
+from ..utils.generic_op import accessor_args, cb_descriptor, compute_config, core_grid, kernel_descriptor
 from ..utils.tensor import from_torch
 from ..utils.tracing import StateTensor
 
@@ -171,7 +172,7 @@ class BlockTopKRouting:
         # increment for the next call over, so nothing is reset or allocated per call. All S slots share one L1 page
         # per core (slot s at +4 s): the pipeline keeps an instance per rung, and each page lowers the L1 top that
         # programs size their circular buffers against.
-        nx, ny, cores = self._cores()
+        nx, ny, cores = core_grid(mesh_device)
         # The senders (a forward and a backward core per link) share the grid's last row with at least one pool core,
         # so at most (nx - 1) // 2 links: the Wormhole 4x8's 4 CCL links on an 8-wide grid get 3. Only the pooled K/V
         # shard push uses them.
@@ -249,42 +250,6 @@ class BlockTopKRouting:
         upload(self.kth_index, kth_index, dtype=ttnn.uint32, layout=rm)
 
     # ------------------------------------------------------------------ program helpers
-
-    def _cores(self):
-        g = self.mesh_device.compute_with_storage_grid_size()
-        ranges = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
-        return g.x, g.y, ranges
-
-    @staticmethod
-    def _cb(idx: int, pages: int, cores, page_size: int, dtype) -> ttnn.CBDescriptor:
-        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page_size)
-        return ttnn.CBDescriptor(total_size=pages * page_size, core_ranges=cores, format_descriptors=[fmt])
-
-    @staticmethod
-    def _kernel(
-        name: str, cores, ct_args: list[int], common: list[int], config, runtime_args=None
-    ) -> ttnn.KernelDescriptor:
-        return ttnn.KernelDescriptor(
-            kernel_source=os.path.join(KERNEL_DIR, name),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=list(ct_args),
-            runtime_args=[] if runtime_args is None else runtime_args,
-            common_runtime_args=list(common),
-            config=config,
-        )
-
-    @staticmethod
-    def _accessor_args(*tensors: ttnn.Tensor) -> list[int]:
-        return [a for t in tensors for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
-
-    def _compute_config(self, *, full_sync: bool) -> ttnn.ComputeConfigDescriptor:
-        return ttnn.ComputeConfigDescriptor(
-            math_fidelity=self.math_fidelity,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            dst_full_sync_en=full_sync,
-        )
 
     def _alloc(self, shape: list[int], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
         return ttnn.allocate_tensor_on_device(
@@ -368,7 +333,7 @@ class BlockTopKRouting:
 
     def _sender_cores(self) -> list[ttnn.CoreCoord]:
         """The last ``2 * num_links`` cores of the grid: per link a forward and a backward sender."""
-        nx, ny, _ = self._cores()
+        nx, ny, _ = core_grid(self.mesh_device)
         n = 2 * self.num_links
         assert n < nx and ny > 1, (n, nx, ny)
         return [ttnn.CoreCoord(x, ny - 1) for x in range(nx - n, nx)]
@@ -390,7 +355,7 @@ class BlockTopKRouting:
         RT, DT, NBPT, NBGT, KT = self.rows // TILE, D // TILE, self.nb_pad // TILE, self.n_blocks_pad // TILE, self.kt
         MC = min(MASK_PAGE_TILES, NBGT)
         assert NBGT % MC == 0 and DT <= 4, (NBGT, DT)
-        nx, ny, grid = self._cores()
+        nx, ny, grid = core_grid(self.mesh_device)
         senders = self._sender_cores()
         cores = ttnn.CoreRangeSet(
             [
@@ -453,24 +418,24 @@ class BlockTopKRouting:
             raise ValueError(f"block_topk_route circular buffers need {total(PC)} B of L1 (> {L1_CB_BUDGET})")
         sizes += chunk_sizes(PC)
         ct = [H, NBPT, NBGT, DT, KT, MC, nx, ny, units, int(coarse), scale, RT, PC, ncores]
-        reader_ct = ct + self._accessor_args(*ins) + pool_ct + self._accessor_args(x, x, x, self.pool_counts.value)
-        writer_ct = ct + self._accessor_args(*outs) + pool_ct + self._accessor_args(q_bar, kv_g)
-        cbs = [self._cb(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]
-        cbs.append(self._cb(16, 2, cores, mask_page, ttnn.uint32))
-        cbs.append(self._cb(21, 1, cores, KTH_INDEX_WORDS * 4, ttnn.uint32))
-        cbs.append(self._cb(23, 1, cores, self.nb_pad * 4, ttnn.uint32))
-        cbs.append(self._cb(31, pool_units + 1, cores, 16, ttnn.uint32))
+        reader_ct = ct + accessor_args(*ins) + pool_ct + accessor_args(x, x, x, self.pool_counts.value)
+        writer_ct = ct + accessor_args(*outs) + pool_ct + accessor_args(q_bar, kv_g)
+        cbs = [cb_descriptor(i, n, cores, TILE_BYTES_FP32 if dt == f32 else TILE_BYTES_BF16, dt) for i, n, dt in sizes]
+        cbs.append(cb_descriptor(16, 2, cores, mask_page, ttnn.uint32))
+        cbs.append(cb_descriptor(21, 1, cores, KTH_INDEX_WORDS * 4, ttnn.uint32))
+        cbs.append(cb_descriptor(23, 1, cores, self.nb_pad * 4, ttnn.uint32))
+        cbs.append(cb_descriptor(31, pool_units + 1, cores, 16, ttnn.uint32))
         packet_tiles = min(4, ttnn.get_tt_fabric_max_payload_size_bytes() // TILE_BYTES_BF16)
         assert packet_tiles >= 1, packet_tiles
-        cbs.append(self._cb(6, 2 * DT, send_cores, TILE_BYTES_BF16, bf16))
-        cbs.append(self._cb(3, 1, send_cores, flag_bytes, ttnn.uint32))
-        config = self._compute_config(full_sync=True)
+        cbs.append(cb_descriptor(6, 2 * DT, send_cores, TILE_BYTES_BF16, bf16))
+        cbs.append(cb_descriptor(3, 1, send_cores, flag_bytes, ttnn.uint32))
         # Exact fp32 copies and transposes for every tile the selection reads (scores, sort buffers, biases) and for
         # the reloaded coarse partial sums.
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (6, 7, 8, 9, 19, 20, 24, 25, 26, 28):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        config.unpack_to_dest_mode = modes
+        config = compute_config(
+            full_sync=True,
+            math_fidelity=self.math_fidelity,
+            unpack_to_dest_fp32=(6, 7, 8, 9, 19, 20, 24, 25, 26, 28),
+        )
         # 0: the gate's release count, multicast from core (0, 0) as the shards come in. 1: the pool-to-route barrier,
         # one increment per pool core on the gate, then multicast by it. 2: one increment per sender once its page is
         # zeroed. 3: the queue's reply to the pool reader's latest request. 4: the unit pages the pool reader has
@@ -489,7 +454,7 @@ class BlockTopKRouting:
         hi = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(nx - 1, ny - 1))
         sender_nocs = [self.mesh_device.worker_core_from_logical_core(c) for c in senders]
         slots = [self.arrived.buffer_address() + 4 * s for s in range(self.sp_factor)]
-        send_ct = [H, RT, NBPT, NBGT, DT, ncores, L, packet_tiles] + self._accessor_args(kv_g)
+        send_ct = [H, RT, NBPT, NBGT, DT, ncores, L, packet_tiles] + accessor_args(kv_g)
         queue_core = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[0])])
         # The pool cores as two rectangles, each noc corners and core count: rows 0..ny-2, and the top row left of
         # the senders.
@@ -519,31 +484,33 @@ class BlockTopKRouting:
                     pairs = [a for d, half in targets[step] for a in (d, int(half))]
                     send_args[core.x][core.y] = [r, slot, link, i % 2, len(pairs) // 2, *pairs]
                 kernels = [
-                    self._kernel(
-                        "block_topk_route_reader.cpp",
+                    kernel_descriptor(
+                        os.path.join(KERNEL_DIR, "block_topk_route_reader.cpp"),
                         cores,
                         reader_ct,
                         [0] * (len(ins) + len(reader_tail) + 4 + len(pool_reader_tail)),
                         ttnn.ReaderConfigDescriptor(),
                     ),
-                    self._kernel(
-                        "block_topk_route_writer.cpp",
+                    kernel_descriptor(
+                        os.path.join(KERNEL_DIR, "block_topk_route_writer.cpp"),
                         cores,
                         writer_ct,
                         [0] * (len(outs) + len(writer_tail) + 2 + len(pool_tail)),
                         ttnn.WriterConfigDescriptor(),
                     ),
-                    self._kernel("block_topk_route_compute.cpp", cores, ct + pool_ct, [], config),
-                    self._kernel(
-                        "block_pool_send.cpp",
+                    kernel_descriptor(
+                        os.path.join(KERNEL_DIR, "block_topk_route_compute.cpp"), cores, ct + pool_ct, [], config
+                    ),
+                    kernel_descriptor(
+                        os.path.join(KERNEL_DIR, "block_pool_send.cpp"),
                         send_cores,
                         send_ct,
                         [0, lo.x, lo.y, *pool_rects],
                         ttnn.WriterConfigDescriptor(),
                         runtime_args=send_args,
                     ),
-                    self._kernel(
-                        "block_pool_queue.cpp",
+                    kernel_descriptor(
+                        os.path.join(KERNEL_DIR, "block_pool_queue.cpp"),
                         queue_core,
                         [H, RT, NBPT, ncores],
                         [],
