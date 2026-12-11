@@ -310,6 +310,9 @@ enum debug_sanitize_noc_return_code_enum {
     DebugSanitizeNocMulticastOutsideNodeSet = 21,
 };
 
+// The claim word's value once a core has claimed the record.
+constexpr uint32_t DEBUG_ASSERT_CLAIMED = 0xDEADBEEF;
+
 struct debug_assert_msg_t {
     volatile uint16_t line_num;
     volatile uint8_t tripped;

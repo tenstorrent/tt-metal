@@ -1002,7 +1002,7 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
         return;  // no assert tripped, nothing to do
     }
     if (tolerant_record) {
-        // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record
+        // The firmware claims the record (claim == DEBUG_ASSERT_CLAIMED) before filling it, so a tripped record
         // without the claim was not written by assert_and_hang().
         log_warning(
             tt::LogMetal,
@@ -1045,7 +1045,7 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     DumpWaypoints(true);
     DumpRingBuffer(true);
     LogRunningKernels();
-    if (qsr_s1 && assert_status.claim() != 0xDEADBEEF) {
+    if (qsr_s1 && assert_status.claim() != dev_msgs::DEBUG_ASSERT_CLAIMED) {
         log_warning(
             tt::LogMetal,
             "Watcher assert record on {} noted; continuing to poll (qsr.s1 simulator, partial record)",

@@ -25,8 +25,10 @@ inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr) {
     // The claim word never holds no_response.
     constexpr uint32_t no_response = 0xFFFFFFFF;
     *ret = no_response;
+    // Reading the slot back makes the store land before the CAS's response can.
+    (void)*ret;
     asm volatile("fence" ::: "memory");
-    noc_fast_atomic_cas4(0, claim_noc_addr, NOC_OVERLAY_WR_REQ_VC, 0, 1, ret_slot);
+    noc_fast_atomic_cas4(/*noc=*/0, claim_noc_addr, NOC_OVERLAY_WR_REQ_VC, /*cmp4=*/0, /*swap4=*/1, ret_slot);
     uint32_t old;
     while ((old = *ret) == no_response);
     noc_restore_default_atomic_ret_addr(MEM_NOC_ATOMIC_RET_VAL_ADDR);
