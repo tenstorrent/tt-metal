@@ -58,7 +58,9 @@ class GtestNocShell(FakeShell):
     def __call__(self, cmd, log, env, cwd, timeout):
         if "--gtest_list_tests" in cmd:
             log.parent.mkdir(parents=True, exist_ok=True)
-            log.write_text("NocEth.\n  Eth\n  EthTxns\n  EthMcast\nMeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n")
+            log.write_text(
+                "NocEth.\n  Eth\n  EthTxns\n  EthMcast\nMeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n"
+            )
             return 0
         report = re.search(r"--gtest_output=json:(\S+)", cmd)
         if not report:
