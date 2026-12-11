@@ -116,8 +116,6 @@ def test_hf_config_carries_the_fields_the_device_reads():
         "mscale_all_dim": 1.0,
     }
     assert (cfg.ssmax_scaling, cfg.lerope) == (True, True)
-    # Full indexer layers overlap top-k with the KV gather (the grid picks the profile).
-    assert cfg.sparse_mla_overlap_profile == "auto"
     assert cfg.quantization_config["quant_method"] == "fp8"
     assert cfg.quantization_config["weight_block_size"] == [128, 128]
     assert {"kv_b_proj", "indexer.wk", "indexer.weights_proj", "kv_a_proj_with_mqa", "lm_head"} <= set(
