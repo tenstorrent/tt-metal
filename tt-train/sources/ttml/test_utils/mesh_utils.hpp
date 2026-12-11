@@ -56,6 +56,25 @@ inline ::testing::AssertionResult check_mesh_suite_name(const tt::tt_metal::dist
                expected);
 }
 
+// A suite on SystemMeshSuiteFixture opens whatever mesh the runner has, so its name cannot carry a shape. The
+// QuietBox 2 1x2 job and the Galaxy job both select SystemMesh*, so such a suite must be named SystemMesh... (or
+// Galaxy... to run on Galaxy only). Checked on every runner, single device included, so a misnamed suite fails
+// everywhere.
+inline ::testing::AssertionResult check_system_mesh_suite_name() {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    if (info == nullptr) {  // nullptr outside a test, e.g. from SetUpTestSuite
+        return ::testing::AssertionSuccess();
+    }
+    const std::string suite = info->test_suite_name();
+    if (suite.starts_with("SystemMesh") || suite.starts_with("Galaxy")) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << fmt::format(
+               "Suite {} opens the system mesh, so its name must start with SystemMesh or Galaxy for a multi-device "
+               "CI job to run it",
+               suite);
+}
+
 }  // namespace ttml::test_utils
 
 // A macro because ASSERT_TRUE() and GTEST_SKIP() expand into return statements.
@@ -138,7 +157,8 @@ protected:
 };
 
 // The system mesh (the cluster, or the submesh TT_MESH_GRAPH_DESC_PATH describes) opened once for the whole suite.
-// Each test starts on an empty program cache and is skipped on a single device.
+// Each test starts on an empty program cache and is skipped on a single device. The suite name must start with
+// SystemMesh or Galaxy (see check_system_mesh_suite_name).
 class SystemMeshSuiteFixture : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
@@ -156,6 +176,7 @@ protected:
     }
 
     void SetUp() override {
+        ASSERT_TRUE(check_system_mesh_suite_name());
         if (system_mesh_size() <= 1U) {
             GTEST_SKIP() << "Skipping test: needs a multi-device system mesh";
         }
