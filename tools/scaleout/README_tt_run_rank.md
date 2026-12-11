@@ -142,8 +142,8 @@ tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 | Ctrl-C or SIGTERM at tt-run | Send SIGTERM to all ranks and enforce the stop grace regardless of any recovery in progress. |
 
 The event pipe carries the failed rank and reason. A signal alone carries neither. Workloads using ULFM can revoke
-and shrink an affected communicator before resuming MPI work. tt-run enables the heartbeat detector on supported ob1
-launches. A workload that receives SIGUSR1 but blocks without checking for the event may need an operator stop or
+and shrink an affected communicator before resuming MPI work. tt-run enables ULFM on supported ob1 launches and leaves its detector settings to Open MPI or explicit
+MPI arguments. Short heartbeat deadlines can declare paused or busy ranks dead. A workload that receives SIGUSR1 but blocks without checking for the event may need an operator stop or
 an explicit job deadline. TT-Metal's language-specific exception handling lives in the distributed runtime.
 [C++ interface](tt_run/README.md)
 

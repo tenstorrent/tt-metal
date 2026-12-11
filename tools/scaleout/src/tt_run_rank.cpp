@@ -246,6 +246,7 @@ struct Job {
     std::string nspace;
     // PMIx event callbacks cannot synchronously call back into PMIx job control.
     std::atomic<bool> stop_requested{false};
+    std::atomic<int> first_peer_code{0};
     double grace = kDefaultStopGraceSeconds;  // --stop-grace
     int events_fd = -1;                       // the write end of the program's TT_RUN_RANK_EVENTS_FD
     bool tool = false;                        // connected to the PMIx server as a tool
@@ -302,11 +303,14 @@ void Job::on_peer(const std::string& what) {
         }
         return;
     }
-    const pid_t child = static_cast<pid_t>(g_child);  // read once: the main loop may reap the program meanwhile
-    if (std::strcmp(kind, "failed") != 0 || rank == me || child <= 0) {
+    if (std::strcmp(kind, "failed") != 0 || rank == me || code <= 0 || code > 255) {
         return;
     }
-    if (g_stop_signal == 0) {
+    if (first_peer_code.load() == 0) {
+        first_peer_code.store(code);
+    }
+    const pid_t child = static_cast<pid_t>(g_child);
+    if (child > 0 && g_stop_signal == 0) {
         const int sig_to_send = peer_exit_signal(child, rank, code, sig, what.substr(static_cast<size_t>(used)));
         if (sig_to_send == SIGTERM) {
             stop_requested.store(true);
@@ -880,5 +884,8 @@ int main(int argc, char** argv) {
         hold();
     }
     disconnect();
-    return code;
+    // PRRTE may reap a stopped wrapper first. Keep its child's local teardown status in
+    // the ended event, but return the originating failure to a plain mpirun as well.
+    const int peer_code = g_job.first_peer_code.load();
+    return stopped && !g_job.origin && code != 0 && peer_code != 0 ? peer_code : code;
 }

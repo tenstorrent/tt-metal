@@ -309,5 +309,4 @@ cache key does not include them, so if a host's cgroup changes, for example in a
 ## Launcher Selection and Exit Codes
 
 tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Some installations provide `mpirun-ulfm` as a script that injects `--with-ft ulfm`. With wrapped ob1 ranks,
-tt-run passes ULFM settings to the resolved launcher, including the heartbeat detector that allows surviving workloads
-to discover a failed peer. The wrapper reports the original failing workload's exit code even if survivors recover.
+tt-run passes `--mca mpi_ft_enable 1` unless already specified. Detector tuning remains an explicit MPI argument. The wrapper reports the original failing workload's exit code even if survivors recover.

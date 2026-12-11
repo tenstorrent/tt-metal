@@ -2966,10 +2966,8 @@ if sys.argv[4] == "crash":
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "5")
         assert m.rank_wrapper_prefix("w") == ["w", "--stop-grace", "3", "--"]
         assert m.rank_wrapper_prefix(None) == []
-        args = m.peer_failure_mca_args([], "w")
-        assert m.has_mca_param(args, "mpi_ft_enable") and m.has_mca_param(args, "mpi_ft_detector")
-        custom = m.peer_failure_mca_args(["--mca", "mpi_ft_detector_timeout", "5"], "w")
-        assert m.has_mca_param(custom, "mpi_ft_detector") and not m.has_mca_param(custom, "mpi_ft_detector_timeout")
+        assert m.peer_failure_mca_args([], "w") == ["--mca", "mpi_ft_enable", "1"]
+        assert m.peer_failure_mca_args(["--mca", "mpi_ft_enable", "0"], "w") == []
         assert m.peer_failure_mca_args([], None) == []
         assert m.peer_failure_mca_args(["--mca", "pml", "ucx"], "w") == []
 
