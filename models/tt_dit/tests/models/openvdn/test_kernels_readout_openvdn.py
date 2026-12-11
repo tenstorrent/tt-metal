@@ -404,32 +404,28 @@ def test_sfpu_exhaustive(mesh_device):
         ("sigmoid", 2, 3, 6, torch.sigmoid(xd)),
     ):
         lib, fast, raw = run(mode_lib), run(mode_fast), run(mode_raw)
-        ok = exact.abs() >= 2.0**-120  # error relative to the bf16 step where the step is a normal number
-        err_ulps = ((raw.double() - exact).abs() / _bf16_ulp(exact))[ok]
-        worst = err_ulps.max().item()
-        lib_b, fast_b = lib.bfloat16().float(), fast.bfloat16().float()
-        differ = lib_b != fast_b
+        ok = exact.abs() >= 2.0**-100  # below, the SFPU's flushed subnormals dominate (|silu| < 1e-30 there)
+        err = (raw.double() - exact).abs() / _bf16_ulp(exact)
+        err_lib = (lib.double() - exact).abs() / _bf16_ulp(exact)
+        worst, worst_lib = err[ok].max().item(), err_lib[ok].max().item()
+        idx = torch.topk(torch.where(ok, err, torch.zeros_like(err)), 3).indices
+        exact_b = exact.float().bfloat16().float()  # correctly rounded (to nearest even)
+        fast_b, lib_b = fast.bfloat16().float(), lib.bfloat16().float()
         ties = _near_tie(exact)
+        off = (fast_b != exact_b) & ok
+        off_lib = (lib_b != exact_b) & ok
         logger.info(
-            f"{name} over {n} bf16 inputs: max error {worst:.4f} bf16 ulp (<= 1/16 = 0.0625); rounded outputs differ "
-            f"from the library's at {int(differ.sum())} inputs, {int((differ & ~ties).sum())} of them not within 1/16 "
-            f"ulp of a tie; library's own max error {((lib.double() - exact).abs() / _bf16_ulp(exact))[ok].max().item():.4f} ulp"
-        )
-        e_all = (raw.double() - exact).abs() / _bf16_ulp(exact)
-        e_all[~ok] = 0
-        idx = torch.topk(e_all, 5).indices
-        logger.info(
-            f"{name} worst inputs: {[(x[i].item(), exact[i].item(), raw[i].item(), lib[i].item()) for i in idx]}"
-        )
-        mid = ok & (x.abs() <= 16)
-        logger.info(
-            f"{name} for |x| <= 16: max error {e_all[mid].max().item():.4f} ulp, rounded outputs differing from the "
-            f"library's {int((differ & mid).sum())}, away from ties {int((differ & mid & ~ties).sum())}"
+            f"{name} over {int(ok.sum())} bf16 inputs (|exact| >= 2^-100): max error {worst:.4f} bf16 ulp before rounding "
+            f"(library {worst_lib:.4f}); rounded outputs not the correctly rounded value at {int(off.sum())} inputs, "
+            f"{int((off & ~ties).sum())} of them away from ties (library: {int(off_lib.sum())}, {int((off_lib & ~ties).sum())}); "
+            f"differ from the library's rounded outputs at {int(((fast_b != lib_b) & ok).sum())}; "
+            f"worst inputs {[(x[k].item(), exact[k].item(), raw[k].item()) for k in idx]}; "
+            f"outside: max |error| {(raw.double() - exact).abs()[~ok].max().item():.2e} at {int((~ok).sum())} inputs"
         )
         if worst > 1 / 16:
             failures.append(f"{name}: max error {worst:.4f} bf16 ulp")
-        if int((differ & ~ties).sum()):
-            failures.append(f"{name}: {int((differ & ~ties).sum())} rounded outputs differ away from ties")
+        if int((off & ~ties).sum()):
+            failures.append(f"{name}: {int((off & ~ties).sum())} rounded outputs off away from ties")
 
     gen = torch.Generator().manual_seed(5)
     a = torch.randn(1, 1, 256, 256, generator=gen)

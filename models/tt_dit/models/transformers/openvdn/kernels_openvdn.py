@@ -28,6 +28,9 @@ TILE = ttnn.TILE_SIZE
 FP32_TILE_BYTES = TILE * TILE * 4
 BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
+# Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
+# the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
+VDN_SFPU_TAG = 3
 
 
 def enabled(name: str) -> bool:
@@ -1673,7 +1676,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
             kernel_source=f"{KERNEL_DIR}/sfpu_probe_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[mode],
+            compile_time_args=[mode, VDN_SFPU_TAG],
             runtime_args=compute_rt,
             config=_compute_config([0, 1]),
         ),
