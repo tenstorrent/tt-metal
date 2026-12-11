@@ -98,17 +98,9 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
     auto* file_data = static_cast<std::byte*>(mapping.get());
     uint64_t header_size = 0;
     std::memcpy(&header_size, file_data, sizeof(header_size));
-    TT_FATAL(
-        sizeof(header_size) + header_size <= file_size,
-        "Tensor file \"{}\" is truncated or corrupt (header_size={}, file_size={})",
-        file_name,
-        header_size,
-        file_size);
+    check_tensor_header_size(header_size, file_size, file_name);
 
     const auto* header_start = reinterpret_cast<const std::uint8_t*>(file_data) + sizeof(header_size);
-    TT_FATAL(
-        header_size < flatbuffers::Verifier::Options().max_size,
-        "Tensor header size is too large; this most likely indicates data corruption.");
     flatbuffers::Verifier verifier(header_start, header_size);
     TT_FATAL(
         ttnn::flatbuffer::VerifyTensorBuffer(verifier),
