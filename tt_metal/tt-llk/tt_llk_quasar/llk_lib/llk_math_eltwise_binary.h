@@ -665,7 +665,8 @@ inline void _llk_math_eltwise_di_binary_addrmod_(const MathFidelitySchedule fide
  *       @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_binary_ runs the configured op with matching template args.
  * @note Pass the source register formats: for ELWMUL, init lowers the fidelity to the highest one they can use and skips phases they
- *       cannot use. Run init again whenever either format changes.
+ *       cannot use. Run init again whenever either format changes: init stores the schedule it programmed (@ref eltwise_binary_issue_phase0) and
+ *       @ref _llk_math_eltwise_binary_ follows it, so an execute after a format change without a re-init runs the schedule of the old formats.
  * @note Use full-height faces for four-face tiles, and for single-face tiles with destination reuse; destination reuse derives its
  *       per-face dest-to-source moves from the tile shape.
  */
