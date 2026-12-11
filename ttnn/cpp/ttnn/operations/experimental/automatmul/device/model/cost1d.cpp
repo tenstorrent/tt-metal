@@ -2240,9 +2240,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                     c_end = std::max(c_end, via(j, cs, ce) + t_blk);
                 }
             }
-            const double start_last = c_end - t_blk;
             const double c_last = c_end + reload;
-            const bool door_bound = jstar > 1;
             C_last_c = c_last;
             const double wait = (nbd - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - t_blk);
             if (cl[1] >= cl[2]) {
