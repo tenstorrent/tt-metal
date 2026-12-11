@@ -125,6 +125,12 @@ def _is_mamba_entry(entry):
     return isinstance(entry[0][0], (tuple, list))
 
 
+
+def _decode_context_token_limits(max_num_seqs):
+    from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+
+    return GC.decode_context_token_limits(int(max_num_seqs))
+
 class _Handle:
     """Opaque decode output (the real model returns ttnn tensors / events here)."""
 
@@ -145,6 +151,11 @@ class Qwen4TTForCausalLM:
         "supports_sample_on_device": True,
         "max_device_top_k": 32,  # the device sampler's real candidate bound; greedy rows are unaffected
         "supports_device_penalties": False,  # penalties -> host sampling for the whole batch
+        # the QSA batch-sum limit per decode step (rows sharing prefix blocks can sum past the pool): the plugin keeps
+        # requests waiting / preempts the newest past it (tbperf REQUESTS 11:21Z option 1; coordinator 13:25Z GO, default
+        # on). QWEN4_DECODE_ADMIT=0 turns it off (then a shared-prefix batch past the limit decodes NaN, as RC1 did)
+        **({"decode_context_token_limits": _decode_context_token_limits}
+           if _BACKEND == "real" and os.environ.get("QWEN4_DECODE_ADMIT", "1") != "0" else {}),  # fmt: skip
         **({"fabric_config": _FABRIC} if _FABRIC else {}),
         # state in the model: a continuing chunked prefill must keep the slot holding its GDN state (agentic-models
         # plugin patch vllm-tt-plugin-prefill-state-slot-continuation)

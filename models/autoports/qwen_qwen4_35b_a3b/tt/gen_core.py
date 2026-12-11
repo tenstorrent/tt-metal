@@ -467,6 +467,28 @@ def vllm_extra_blocks(max_seqs: int, prefix_caching: bool) -> int:
     return max_seqs * (1 + (2 if prefix_caching else 1) * (N_GDN // N_QSA)) + 1
 
 
+def qsa_stack_cores(b: int) -> int:
+    """QSA cores qsa_pool_cap counts for the B=b decode stack (B 1 and B >= 8: 59 on the 1x4 mesh; B 2..long_maxb: 59
+    with QWEN4_POOL_LONG_CORES=1, else QMK_QSA_MIN_CORES)"""
+    nc = int(os.environ.get("QMK_QSA_MIN_CORES", 23))
+    long_maxb = int(os.environ.get("QMK_QSA_LONG_MAXB", "4")) if os.environ.get("QWEN4_POOL_LONG_CORES") == "1" else 1
+    return 59 if (b == 1 or b >= 8) else (max(nc, 59) if b <= long_maxb else nc)
+
+
+def decode_context_token_limits(max_seqs: int) -> tuple:
+    """the plugin's decode_context_token_limits: entry n-1 = context tokens (summed over the rows) a step of n rows
+    admits on the stack that serves it (the smallest decode bucket >= n): (qsa_max_tile_rows - b) x 128, each row
+    adding <= 1 partial tile row. Rows that share prefix blocks are not bounded by the pool (tbperf FINDINGS 12-11 A
+    shared-prefix overflow); the generator checks this table against its stacks' real QSA cores at init"""
+    bks = decode_buckets(max_seqs)
+    out = []
+    for n in range(1, max_seqs + 1):
+        b = min(x for x in bks if x >= n)
+        nc = qsa_stack_cores(b)
+        out.append((qsa_max_tile_rows(b, max(b, nc)) - b) * QSA_BLOCK_TOK)
+    return tuple(out)
+
+
 def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = True):
     """largest KV pool (tokens, VB multiple) every decode stack's QSA batch-sum limit admits, or None (no cap): the
     generator refuses to start when min(blocks vLLM allocates x VB, B x max_len) can exceed it (tt/generator.py). Only

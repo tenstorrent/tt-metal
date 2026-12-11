@@ -555,6 +555,18 @@ class Qwen4Generator:
                 cap = qsa_max_tile_rows(bk, min(qnc))
                 over.append(f"B={bk} on {min(qnc)} QSA cores: up to {ctx_bound} context tokens in flight need "
                             f"{-(-ctx_bound // 128) + bk} tile rows > {cap} (~{(cap - bk) * 128} tokens)")  # fmt: skip
+        # the plugin admits decode rows by gen_core.decode_context_token_limits (sizes from qsa_stack_cores): it must not
+        # promise more than the stacks the layers got
+        promised = GC.decode_context_token_limits(max(self.stacks)) if os.environ.get("QWEN4_DECODE_ADMIT", "1") != "0" else ()
+        # a lone request is never held back by the limit (the plugin also refuses a one-row limit below max_model_len)
+        if promised and promised[0] < self.max_seq_len:
+            over.append(f"1 row admits {promised[0]} context tokens < max_seq_len {self.max_seq_len}")
+        for n, lim in enumerate(promised, 1):
+            bk = min(b for b in self.stacks if b >= n)
+            qnc = [len(h.qsa.cores) for L, h in self.stacks[bk].handles.items() if L in QSA_LAYERS]
+            if qnc and lim > (qsa_max_tile_rows(bk, min(qnc)) - bk) * 128:
+                over.append(f"{n} rows on B={bk} ({min(qnc)} QSA cores): decode_context_token_limits promises {lim} "
+                            f"tokens > {(qsa_max_tile_rows(bk, min(qnc)) - bk) * 128}")  # fmt: skip
         if over:
             msg = ("QSA batch-sum limit (QSA outputs NaN beyond it; lower max_model_len, the pool "
                    "(QWEN4_KV_POOL_TOKENS) or drop the bucket): " + "; ".join(over))  # fmt: skip
