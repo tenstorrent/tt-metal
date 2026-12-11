@@ -26,7 +26,6 @@ void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(args::writer_ct::NT);
     constexpr uint32_t mt_block = get_compile_time_arg_val(args::writer_ct::MT_BLOCK);
     constexpr uint32_t heads_per_chip = get_compile_time_arg_val(args::writer_ct::HEADS_PER_CHIP);
-    constexpr uint32_t ring_size = get_compile_time_arg_val(args::writer_ct::RING_SIZE);
     constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(args::writer_ct::OUT_TILE_BYTES);
     constexpr auto out_args = TensorAccessorArgs<args::writer_ct::COUNT>();
 
@@ -37,7 +36,10 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(args::writer_ct::SLOT_TILES);
     constexpr uint32_t MtB = Mt / row_blocks;
     constexpr uint32_t blocks_per_rb = (MtB + mt_block - 1) / mt_block;
-    constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;  // one destination head, all sources
+    // Output tile (h_local, token tile row R, column c) = h_local * head_stride + R * row_stride + c: per head
+    // (1, H/G, T*G, V) or heads concatenated (1, 1, T*G, H/G*V).
+    constexpr uint32_t head_stride = get_compile_time_arg_val(args::writer_ct::HEAD_STRIDE);
+    constexpr uint32_t row_stride = get_compile_time_arg_val(args::writer_ct::ROW_STRIDE);
 
     // Common runtime args only (no per-core args, which keeps the launch short):
     //   [out_addr, my_pos, grid_x, table_base, block-counter address per head slot...,
@@ -96,10 +98,12 @@ void kernel_main() {
                 if (local) {
                     MaybeDeviceZoneScope("writer_local_write");  // issue + barrier into the local L1 output
                     uint32_t l1 = slot_base + in_slot * out_tile_bytes;
-                    const uint32_t tile0 = h_local * tiles_per_source_head + (my_pos * Mt + mt0) * Nt;
-                    for (uint32_t t = 0; t < block_tiles; ++t) {
-                        noc_async_write(l1, out.get_noc_addr(tile0 + t, 0, noc), out_tile_bytes, noc);
-                        l1 += out_tile_bytes;
+                    uint32_t row0 = h_local * head_stride + (my_pos * Mt + mt0) * row_stride;
+                    for (uint32_t r = 0; r < mt_rows; ++r, row0 += row_stride) {
+                        for (uint32_t c = 0; c < Nt; ++c) {
+                            noc_async_write(l1, out.get_noc_addr(row0 + c, 0, noc), out_tile_bytes, noc);
+                            l1 += out_tile_bytes;
+                        }
                     }
                     noc_async_write_barrier(noc);
                 }

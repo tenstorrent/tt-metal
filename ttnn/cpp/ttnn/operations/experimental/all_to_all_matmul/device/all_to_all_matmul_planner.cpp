@@ -82,7 +82,11 @@ std::optional<uint32_t> planner_first_hop_dir(
 // Port placement: per (l outer, d inner) the worker with the fewest NoC1 hops to the link's Ethernet core, ties by
 // logical (y, x), skipping cores already taken. Throws on any failure (the caller falls back).
 std::vector<CoreCoord> planner_place_ports(
-    MeshDevice* mesh_device, const MeshCoordinate& coord, const ChipRoute& ch, uint32_t num_links, CoreCoord grid) {
+    MeshDevice* mesh_device,
+    const MeshCoordinate& coord,
+    const ChipRoute& ch,
+    uint32_t num_links,
+    const std::vector<CoreCoord>& cells) {
     tt::tt_metal::IDevice* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
     if (device == nullptr) {
         throw std::runtime_error("all_to_all_matmul: no local device");
@@ -104,21 +108,17 @@ std::vector<CoreCoord> planner_place_ports(
                 *device, eth, tt::tt_metal::NOC::NOC_1);
             std::optional<std::tuple<uint32_t, size_t, size_t>> best;
             CoreCoord best_core;
-            for (size_t y = 0; y < grid.y; ++y) {
-                for (size_t x = 0; x < grid.x; ++x) {
-                    const CoreCoord worker(x, y);
-                    if (taken.contains(worker)) {
-                        continue;
-                    }
-                    const uint32_t hops =
-                        closest.distance_in_noc_hops +
-                        tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                            mesh_device, coord, worker, closest.logical_coord, tt::tt_metal::NOC::NOC_1);
-                    const auto score = std::make_tuple(hops, y, x);
-                    if (!best.has_value() || score < *best) {
-                        best = score;
-                        best_core = worker;
-                    }
+            for (const CoreCoord& worker : cells) {
+                if (taken.contains(worker)) {
+                    continue;
+                }
+                const uint32_t hops = closest.distance_in_noc_hops +
+                                      tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                                          mesh_device, coord, worker, closest.logical_coord, tt::tt_metal::NOC::NOC_1);
+                const auto score = std::make_tuple(hops, worker.y, worker.x);
+                if (!best.has_value() || score < *best) {
+                    best = score;
+                    best_core = worker;
                 }
             }
             if (!best.has_value()) {
@@ -131,14 +131,26 @@ std::vector<CoreCoord> planner_place_ports(
     return ports;
 }
 
-// 2 * num_links cores of logical row 0, centred.
-std::vector<CoreCoord> planner_fallback_ports(CoreCoord grid, uint32_t num_links) {
-    const size_t half = grid.x / 2;
+// 2 * num_links centred cores of the first row of `cells` (sorted by (y, x)) that has that many.
+std::vector<CoreCoord> planner_fallback_ports(const std::vector<CoreCoord>& cells, uint32_t num_links) {
+    std::vector<CoreCoord> row;
+    for (auto it = cells.begin(); it != cells.end() && row.size() < 2 * num_links;) {
+        row.clear();
+        const size_t y = it->y;
+        for (; it != cells.end() && it->y == y; ++it) {
+            row.push_back(*it);
+        }
+    }
+    if (row.size() < 2 * num_links) {
+        throw std::invalid_argument(
+            fmt::format("all_to_all_matmul: no row of the core_grid holds the {} fallback ports", 2 * num_links));
+    }
+    const size_t half = row.size() / 2;
     const size_t x0 = half > num_links ? half - num_links : 0;
     std::vector<CoreCoord> ports(2 * num_links);
     for (uint32_t l = 0; l < num_links; ++l) {
         for (uint32_t d : {kFwd, kBwd}) {
-            ports[port_index(d, l)] = CoreCoord(x0 + (2 * l) + d, 0);
+            ports[port_index(d, l)] = row.at(x0 + (2 * l) + d);
         }
     }
     return ports;
@@ -859,10 +871,15 @@ Plan build_plan(const MeshTopology& topo, const PlanInputs& in) {
 
 }  // namespace
 
-const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links, bool ring) {
+const MeshTopology& mesh_topology(
+    MeshDevice* mesh_device,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    bool ring,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
     // Keyed by the mesh's id and shape (a reshape keeps the id), not by its fabric node ids: reading those walks
     // every mesh coordinate, and this lookup runs on every call.
-    using Key = std::tuple<int64_t, std::vector<uint32_t>, uint32_t, uint32_t, bool>;
+    using Key = std::tuple<int64_t, std::vector<uint32_t>, uint32_t, uint32_t, bool, std::vector<CoreRange>>;
     static ttsl::Indestructible<std::map<Key, MeshTopology>> cache;
     static ttsl::Indestructible<std::mutex> mutex;
     const std::lock_guard lock(mutex.get());  // entries are never erased: the returned reference stays valid
@@ -871,11 +888,29 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
     TT_FATAL(dims.size() == 2, "all_to_all_matmul: expected a 2D mesh, got {} dims", dims.size());
     const uint32_t rows = dims[0];
     const uint32_t cols = dims[1];
-    Key key{static_cast<int64_t>(mesh_device->id()), dims, cluster_axis, num_links, ring};
+    const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+    std::vector<CoreRange> ranges;  // (empty: every worker core)
+    if (core_grid.has_value()) {
+        if (core_grid->empty() || core_grid->bounding_box().end_coord.x >= grid.x ||
+            core_grid->bounding_box().end_coord.y >= grid.y) {
+            throw std::invalid_argument(fmt::format(
+                "all_to_all_matmul: core_grid {} must be non-empty and within the {} grid", core_grid->str(), grid));
+        }
+        ranges = core_grid->ranges();
+        std::sort(ranges.begin(), ranges.end());
+    }
+    Key key{static_cast<int64_t>(mesh_device->id()), dims, cluster_axis, num_links, ring, std::move(ranges)};
     auto& map = cache.get();
     if (const auto it = map.find(key); it != map.end()) {
         return it->second;
     }
+
+    // The cores the program may use, sorted by (y, x): every worker core, or core_grid's.
+    std::vector<CoreCoord> cells = corerange_to_cores(
+        core_grid.value_or(CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}))), std::nullopt, /*row_wise=*/true);
+    std::sort(cells.begin(), cells.end(), [](const CoreCoord& a, const CoreCoord& b) {
+        return std::make_pair(a.y, a.x) < std::make_pair(b.y, b.x);
+    });
 
     std::vector<std::vector<MeshCoordinate>> groups;
     if (cluster_axis == 1) {
@@ -954,7 +989,6 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
         }
     }
 
-    const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
     std::set<CoreCoord> port_set;
     for (auto& [coord, ch] : topo.chips) {
         const auto src = mesh_device->get_fabric_node_id(coord);
@@ -983,7 +1017,7 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
         [&](const MeshCoordinate& coord) {
             std::vector<CoreCoord> ports;
             try {
-                ports = planner_place_ports(mesh_device, coord, topo.chips.at(coord), num_links, grid);
+                ports = planner_place_ports(mesh_device, coord, topo.chips.at(coord), num_links, cells);
             } catch (const std::exception& e) {
                 log_warning(
                     tt::LogOp,
@@ -1000,12 +1034,11 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
             return writer.finish();
         },
         fmt::format(
-            "all_to_all_matmul ports axis={} links={} ring={} grid={}x{}",
+            "all_to_all_matmul ports axis={} links={} ring={} cores={}",
             cluster_axis,
             num_links,
             ring,
-            grid.x,
-            grid.y));
+            core_grid.has_value() ? core_grid->str() : fmt::format("{}x{}", grid.x, grid.y)));
     for (auto& [coord, ch] : topo.chips) {
         ccl_common::RecordReader reader(records.at(coord[0] * cols + coord[1]));
         if (reader.get() != 0) {
@@ -1014,18 +1047,20 @@ const MeshTopology& mesh_topology(MeshDevice* mesh_device, uint32_t cluster_axis
                 core = reader.get_core();
             }
         } else {
-            ch.ports = planner_fallback_ports(grid, num_links);
+            ch.ports = planner_fallback_ports(cells, num_links);
         }
         port_set.insert(ch.ports.begin(), ch.ports.end());
     }
     topo.port_cells.assign(port_set.begin(), port_set.end());
-    for (size_t y = 0; y < grid.y; ++y) {
-        for (size_t x = 0; x < grid.x; ++x) {
-            const CoreCoord cell(x, y);
-            if (!port_set.contains(cell)) {
-                topo.compute_cells.push_back(cell);
-            }
+    for (const CoreCoord& cell : cells) {
+        if (!port_set.contains(cell)) {
+            topo.compute_cells.push_back(cell);
         }
+    }
+    if (topo.compute_cells.empty()) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: core_grid {} leaves no compute core beside the ports",
+            core_grid ? core_grid->str() : "(all)"));
     }
     topo.compute_cores = planner_rects(topo.compute_cells);
     return map.emplace(std::move(key), std::move(topo)).first->second;

@@ -79,7 +79,11 @@ ProgramDescriptor build_chip_program(
     auto* mesh_device = input.device();
 
     const MeshTopology& topology = mesh_topology(
-        mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
+        mesh_device,
+        attrs.cluster_axis,
+        attrs.num_links,
+        attrs.topology == tt::tt_fabric::Topology::Ring,
+        attrs.core_grid);
     const PlanInputs inputs = plan_inputs_of(attrs, topology, input, weight);
     const Plan& plan = solve_plan(topology, inputs);
     const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);

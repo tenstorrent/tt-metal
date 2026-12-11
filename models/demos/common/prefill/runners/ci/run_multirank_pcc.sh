@@ -21,14 +21,14 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages. GLM-5.4 runs sc4 only: its production placement is one 8x4 stage per galaxy,
-# four of them.
+# _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -294,6 +294,16 @@ case "${MODEL}" in
     # plus ~40 s for a cold page cache), and 1500 s is 3.6x that. The leg's timeout leaves room after it for the
     # request and the stall watchdog (blaze_models_prefill_tests.yaml).
     TABLE_WAIT_DEFAULT=1500
+    if [ "${SCALE}" = sc1 ]; then
+      # One galaxy: the whole model on a single 8x4 stage, one rank (no D2D boundary), same manifest, 1M context,
+      # prompt, MTP and checks as sc4. Slots: 5, the most one galaxy holds at the 1M context with every layer's KV
+      # on it (measured on bh-glx-120-c02u02, dff6b4908f2: 268 MiB/bank DRAM free after trace capture at 5, a
+      # slot costs 237 MiB/bank, and 6 runs out of DRAM during trace capture). As on GLM-5.3's sc1 the leg opens the
+      # slots and times one request. Ready ~360-425 s after launch; the 204-chunk request takes ~77 s.
+      # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
+      READY_RANKS=1
+      SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
+    fi
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -422,6 +432,28 @@ case "${MODEL}" in
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+
+# Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
+# and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
+# and a killed job can leave a root-owned ring this job may not remove. The service id names the ack segment and the
+# H2D descriptor, which the runner and producer both derive from it; the ring base names the runner's ring. A caller's
+# value wins; manual runs keep the defaults (ds_prefill).
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  : "${PREFILL_H2D_SERVICE_ID:=${RUN_NAME}_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
+  : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
+fi
+# tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
+if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
+  [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+  PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+fi
+if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
+  [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
+fi
 
 # A PP model carries its descriptor in its rank binding, so only the discovery path needs one.
 if [ "${PP_RANKS}" -eq 0 ]; then

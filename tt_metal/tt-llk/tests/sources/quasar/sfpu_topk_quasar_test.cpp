@@ -158,6 +158,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_sfpu/ckernel_sfpu_topk.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -203,6 +204,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (APPROX));
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(value_math_format, value_math_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
     START_PERF_MEASURE("TILE_LOOP")
@@ -246,18 +248,48 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // Run the topk stages. RC_custom issues one SFPU call per tile (no per-face walk).
                     if (first_iter)
                     {
-                        SFPU_UNARY_CALL(
-                            dest_sync,
-                            is_fp32_dest_acc_en,
-                            calculate_bitonic_topk_phases_steps,
-                            (APPROX, is_fp32_dest_acc_en, TOPK_STABLE_SORT),
-                            dst_index,
-                            VectorMode::RC_custom,
-                            TOPK_SORT_DIRECTION,
-                            end_phase,
-                            0 /*start_phase*/,
-                            0 /*end_step*/,
-                            0 /*start_step*/);
+                        // The local sort as one call, or as two split at TOPK_SPLIT_PHASE: phases
+                        // [0, TOPK_SPLIT_PHASE) then [TOPK_SPLIT_PHASE, end_phase]. K is 32 here,
+                        // so one call always asks for phases 0..4 and calculate_bitonic_topk_phases_steps
+                        // always runs its full fused phase 0..3 body; splitting is the only way the
+                        // sweep reaches the other two. The first call ends early, as the DeepSeek
+                        // grouped gate does when it passes log_topk_groups as i_end_phase. The
+                        // second resumes at a non-zero i_start_phase, which the topk_local_sort API
+                        // takes but no in-tree caller passes today.
+                        //
+                        // The result must not depend on the split: the phases of a (face, col)
+                        // sub-region stay in order either way, and sub-regions are independent, so
+                        // the sweep checks the split runs against the same golden as the unsplit one.
+                        static_assert(TOPK_SPLIT_PHASE2 == 0, "the Quasar TopK test implements a single split");
+                        static_assert(
+                            TOPK_SPLIT_PHASE == 0 || !TOPK_SPLIT_REINIT,
+                            "Quasar records no replay windows, so a re-init between the split calls has nothing to rebuild");
+
+                        const auto local_sort = [&](const int sort_end_phase, const int sort_start_phase)
+                        {
+                            SFPU_UNARY_CALL(
+                                dest_sync,
+                                is_fp32_dest_acc_en,
+                                calculate_bitonic_topk_phases_steps,
+                                (APPROX, is_fp32_dest_acc_en, TOPK_STABLE_SORT),
+                                dst_index,
+                                VectorMode::RC_custom,
+                                TOPK_SORT_DIRECTION,
+                                sort_end_phase,
+                                sort_start_phase,
+                                0 /*end_step*/,
+                                0 /*start_step*/);
+                        };
+
+                        if constexpr (TOPK_SPLIT_PHASE > 0)
+                        {
+                            local_sort(TOPK_SPLIT_PHASE - 1, 0 /*start_phase*/);
+                            local_sort(end_phase, TOPK_SPLIT_PHASE /*start_phase*/);
+                        }
+                        else
+                        {
+                            local_sort(end_phase, 0 /*start_phase*/);
+                        }
                     }
                     else
                     {

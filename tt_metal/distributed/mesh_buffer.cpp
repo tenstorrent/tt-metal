@@ -13,6 +13,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
+#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "mesh_device_impl.hpp"
@@ -263,8 +266,8 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer_config);
 
     if (mesh_device->get_device_ids().empty()) {
-        auto mesh_buffer =
-            std::shared_ptr<MeshBuffer>(new MeshBuffer(mesh_buffer_config, device_local_config, 0, 0, mesh_device));
+        auto mesh_buffer = std::shared_ptr<MeshBuffer>(
+            new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
         mesh_buffer->initialize_device_buffers();
         Inspector::mesh_buffer_allocated(mesh_buffer.get());
         return mesh_buffer;
@@ -598,10 +601,26 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
     return device_buffer.get();
 }
 
-uint32_t MeshBuffer::alignment() const { return get_reference_buffer()->alignment(); }
-DeviceAddr MeshBuffer::aligned_page_size() const { return get_reference_buffer()->aligned_page_size(); }
-uint32_t MeshBuffer::num_dev_pages() const { return get_reference_buffer()->num_dev_pages(); }
-DeviceAddr MeshBuffer::aligned_size() const { return get_reference_buffer()->aligned_size(); }
+// These compute from the config and the device's properties rather than read a local buffer, so a MeshBuffer on a
+// MeshDevice with no local devices can answer too.
+uint32_t MeshBuffer::alignment() const {
+    return tt::tt_metal::experimental::get_device_properties(*device()).alignment(device_local_config_.buffer_type);
+}
+// num_pages() and aligned_page_size() read the configured DeviceAddr page size: page_size() returns uint32_t and would
+// truncate it.
+uint32_t MeshBuffer::num_pages() const {
+    return device_local_config_.page_size == 0 ? 0 : device_local_size_ / device_local_config_.page_size;
+}
+DeviceAddr MeshBuffer::aligned_page_size() const { return tt::align(device_local_config_.page_size, alignment()); }
+uint32_t MeshBuffer::num_dev_pages() const {
+    const auto& sharding_args = device_local_config_.sharding_args;
+    return tt::tt_metal::num_dev_pages(
+        num_pages(),
+        sharding_args.buffer_layout(),
+        sharding_args.shard_spec(),
+        sharding_args.buffer_distribution_spec());
+}
+DeviceAddr MeshBuffer::aligned_size() const { return num_dev_pages() * aligned_page_size(); }
 DeviceAddr MeshBuffer::aligned_size_per_bank() const { return get_reference_buffer()->aligned_size_per_bank(); }
 
 Buffer* MeshBuffer::get_reference_buffer() const {

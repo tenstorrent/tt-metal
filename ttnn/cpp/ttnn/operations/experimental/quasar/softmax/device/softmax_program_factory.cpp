@@ -145,8 +145,8 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     spec.dataflow_buffers.push_back(dfb(OUT, out_df, cb_length));
     if (mask_padded) {
         // Both bf16: the reader fills the mask tile, and the masked input tile is packed back at bf16 (the
-        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. A FLOAT32
-        // input (rejected by validation today) would need a Float32 inm ring.
+        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. Validation
+        // rejects FLOAT32 input with padded columns.
         spec.dataflow_buffers.push_back(dfb(MASK, tt::DataFormat::Float16_b, 1));
         spec.dataflow_buffers.push_back(dfb(INM, tt::DataFormat::Float16_b, 1));
     }
@@ -181,9 +181,23 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .hw_config = reader_hw,
     };
 
-    // Compute: C NEOs.
+    // Compute: C NEOs. FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers.
+    const bool fp32_sfpu_pre_exp = in_df == tt::DataFormat::Float32;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !operation_attributes.fast_and_approximate_mode;
+    auto compute_defines = defines;
     auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-    if (stats_df == tt::DataFormat::Float32) {
+    if (fp32_sfpu_pre_exp) {
+        compute_defines.emplace("FP32_SFPU_PRE_EXP", "1");
+        if (fp32_sfpu_post_exp) {
+            compute_defines.emplace("FP32_SFPU_POST_EXP", "1");
+        }
+        // The FPU reads only exps and rsum, and only without FP32_SFPU_POST_EXP; everything else is copied to Dest.
+        for (const auto& name : {IN, ROWMAX, ROWSUM, PSUM}) {
+            compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+        }
+        compute_hw.unpack_modes.emplace(EXPS, UnpackMode::UnpackToSrc);
+        compute_hw.unpack_modes.emplace(RSUM, fp32_sfpu_post_exp ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
+    } else if (stats_df == tt::DataFormat::Float32) {
         for (const auto& name : {ROWMAX, EXPS, PSUM, ROWSUM, RSUM}) {
             compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
         }
@@ -192,7 +206,7 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         .unique_id = COMPUTE,
         .source = std::string(KERNEL_DIR) + "compute/softmax.cpp",
         .num_threads = C,
-        .compiler_options = {.defines = defines},
+        .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {ConsumerOf(IN, "in"),
              ConsumerOf(SCALER, "scaler"),

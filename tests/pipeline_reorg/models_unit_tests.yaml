@@ -1292,7 +1292,9 @@
 - name: TT-DiT common unit tests, shared amongst all models.
   cmd: |
     export TT_METAL_WATCHER=30
-    pytest --timeout 10000 models/tt_dit/tests/unit/
+    # The chunk-size sweep of test_ring_joint_sdpa on the full Wan and Mochi shapes takes ~47 min of the
+    # QB2 budget. test_ring_joint_sdpa_dit_bh_qb_ge still runs those shapes at their model chunk sizes.
+    pytest --timeout 10000 models/tt_dit/tests/unit/ -k "not (test_ring_joint_sdpa and 2rpx2up and (wan_14b or mochi))"
   model: dit-common
   skus:
     wh_n150:
