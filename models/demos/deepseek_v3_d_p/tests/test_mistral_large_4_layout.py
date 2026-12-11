@@ -5,8 +5,7 @@
 """Host-only tests of Mistral Large 4's stage layout (no device, no weights): 4x4 tray-half stages, [LINE, RING], SP on
 the line (axis 0) and TP on the ring, two a Galaxy. The model runs one layout: the manifest (mistral_large_4_4x4.json)
 on one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto), 2 stages split by compute_layer_split at the
-manifest's PREFILL_PP_LAYER_COUNTS (cut 35), or at any cut an exported PREFILL_PP_LAYER_COUNTS sets (cuts 34 and 36 are
-checked).
+manifest's PREFILL_PP_LAYER_COUNTS (cut 35). Any other split is refused.
 
 Each stage must bind (MistralLarge4Adapter.check_binding), DRAM capacity included (mistral_large_4_capacity.py). The
 expected splits, stage roles and user counts are written out by hand.
@@ -84,10 +83,9 @@ def _device_topologies(mgd: Path) -> list:
     ]
 
 
-def _split(num_stages: int, layer_counts, monkeypatch) -> list:
-    """The runner's split: ``layer_counts`` exported as PREFILL_PP_LAYER_COUNTS, or None for the manifest's (the runner
-    applies the manifest's env under any exported value)."""
-    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", layer_counts or _manifest_env()["PREFILL_PP_LAYER_COUNTS"])
+def _split(num_stages: int, monkeypatch) -> list:
+    """The runner's split at the manifest's PREFILL_PP_LAYER_COUNTS."""
+    monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", _manifest_env()["PREFILL_PP_LAYER_COUNTS"])
     return compute_layer_split(
         NUM_LAYERS, num_stages, get_adapter("mistral_large_4").layer_split_boundaries(NUM_LAYERS)
     )
@@ -96,22 +94,10 @@ def _split(num_stages: int, layer_counts, monkeypatch) -> list:
 # ---------------------------------------------------------------------------------------------------------------------
 # Placement: descriptor -> stages -> layers
 # ---------------------------------------------------------------------------------------------------------------------
-# Per cut, what crosses it besides the activation: the top-k when the second stage starts on a shared-indexer layer
-# (index_takers), and layer 35's KV record when consumers 39..71 lie past a cut above it (kv_roles: per stage, whether
-# it takes the record, whether it hands it on).
-LAYOUTS = [
-    # The default: layer 35 (the KV source) runs a full indexer and sits on stage 1 with all its consumers, so the
-    # activation alone crosses.
-    pytest.param(ONE_GALAXY_MGD, None, [(0, 35), (35, 37)], [], [(False, False), (False, False)], id="cut-35-default"),
-    # Layer 36 runs a full indexer; the record of source 35 crosses to consumers 39..71.
-    pytest.param(ONE_GALAXY_MGD, "36,36", [(0, 36), (36, 36)], [], [(False, True), (True, False)], id="cut-36"),
-    # Layer 34 reuses the top-k in flight after layer 33, which crosses; the record does not.
-    pytest.param(ONE_GALAXY_MGD, "34,38", [(0, 34), (34, 38)], [34], [(False, False), (False, False)], id="cut-34"),
-]
-
-
-@pytest.mark.parametrize("mgd, layer_counts, split, index_takers, kv_roles", LAYOUTS)
-def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, layer_counts, split, index_takers, kv_roles):
+def test_the_descriptor_places_its_stages_and_each_binds(monkeypatch):
+    """The one layout: layer 35 (the KV source) runs a full indexer and sits on stage 1 with all its consumers, so the
+    activation alone crosses the cut: no top-k (stage 1 does not start on a shared-indexer layer), no KV record."""
+    mgd, split = ONE_GALAXY_MGD, [(0, 35), (35, 37)]
     tp_axis = TP_AXIS
     # Every stage is a 4x4 tray half whose ring carries TP.
     topologies = _device_topologies(mgd)
@@ -119,37 +105,34 @@ def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, layer_c
     assert topologies[0][1][tp_axis] == "RING"
     num_stages = mgd_mesh_count(mgd)
 
-    assert _split(num_stages, layer_counts, monkeypatch) == split
+    assert _split(num_stages, monkeypatch) == split
     assert [l for first, count in split for l in range(first, first + count)] == list(range(NUM_LAYERS))
     adapter = get_adapter("mistral_large_4")
     for first, count in split:
         adapter.check_binding(_params(first, count), BLACKHOLE_DRAM)
 
     indexer_types = MistralLarge4Config.indexer_types()
-    assert [first for first, _ in split if indexer_types[first] == "shared"] == index_takers
-    roles = [
-        (kv_sharing.kv_record_crosses(ML4, first), kv_sharing.kv_record_crosses(ML4, first + count))
-        for first, count in split
-    ]
-    assert roles == kv_roles
+    assert [first for first, _ in split if indexer_types[first] == "shared"] == []
+    assert not any(kv_sharing.kv_record_crosses(ML4, first) for first, _ in split)
 
 
 @pytest.mark.parametrize(
     "first, count",
     [
         pytest.param(0, 72, id="whole-model"),
+        pytest.param(0, 36, id="cut-36-stage0"),
+        pytest.param(36, 36, id="cut-36-stage1"),
+        pytest.param(0, 34, id="cut-34-stage0"),
+        pytest.param(34, 38, id="cut-34-stage1"),
         pytest.param(24, 24, id="middle-of-three-stages"),
         pytest.param(36, 40, id="past-the-last-layer"),
         pytest.param(0, 0, id="no-layers"),
     ],
 )
 def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expect_error):
-    """The model runs only as the one-Galaxy layout: layers [0, c) and [c, 72) for a cut 0 < c < 72 (cuts 34, 35, 36
-    bind, see above); any other stage is refused, with the contract in the message."""
-    with expect_error(
-        ValueError,
-        "one a tray half, layers \\[0, c\\) and \\[c, 72\\) for a cut 0 < c < 72",
-    ):
+    """The model runs only as the one-Galaxy layout, layers [0, 35) and [35, 72) (see above); any other stage, another
+    cut's included, is refused, with the contract in the message."""
+    with expect_error(ValueError, "one a tray half, layers \\[0, 35\\) and \\[35, 72\\)"):
         get_adapter("mistral_large_4").check_binding(_params(first, count), BLACKHOLE_DRAM)
 
 
@@ -193,15 +176,8 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
     assert 0 <= 961_130_496 - 4 * need.kv_per_user <= 4096
 
 
-@pytest.mark.parametrize(
-    "split, max_users",
-    [
-        pytest.param([(0, 36), (36, 36)], [5, 5], id="cut-36"),
-        pytest.param([(0, 35), (35, 37)], [6, 5], id="cut-35-default"),
-        pytest.param([(0, 34), (34, 38)], [6, 5], id="cut-34"),
-    ],
-)
-def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
+def test_users_that_fit_each_stage_at_the_1m_window():
+    split, max_users = [(0, 35), (35, 37)], [6, 5]
     got = [
         stage_dram(ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8).max_users(BLACKHOLE_DRAM.bytes_per_bank)
         for first, count in split
@@ -213,7 +189,7 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
-        # The default cut's stage 1 fits five (each cut's counts: test_users_that_fit_each_stage_at_the_1m_window).
+        # Stage 1 fits five (test_users_that_fit_each_stage_at_the_1m_window).
         pytest.param(
             35,
             37,

@@ -12,8 +12,8 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
-of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72. The manifest's ``PREFILL_PP_LAYER_COUNTS``
-sets the cut, 35 (layer 35, the KV source, on stage 1 with all its consumers); an exported value overrides it. It
+of one Galaxy (``is_galaxy_stage``): [0, 35) or [35, 72), the manifest's ``PREFILL_PP_LAYER_COUNTS``. Layer 35, the KV
+source, sits on stage 1 with all its consumers, so only the activation crosses the cut; any other split is refused. It
 validates the stage's chunk and KV window, the KV-sharing schedule, and its DRAM footprint against the chips' banks.
 ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
@@ -40,14 +40,14 @@ from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import Dra
 # the line (axis 0) and TP on the ring (axis 1); two stages on one Galaxy, one a tray half (is_galaxy_stage).
 STAGE_MESH_SHAPE = (4, 4)
 STAGE_SP_AXIS = 0
+# The one split this model runs: stage 1 starts at layer 35, the KV source, so its KV record never crosses the cut.
+STAGE_CUT = 35
 
 
 def is_galaxy_stage(first_layer: int, num_layers: int, model_layers: int) -> bool:
-    """Whether layers [first_layer, first_layer + num_layers) are one of the two stages of one Galaxy: the first,
-    [0, c), or the second, [c, model_layers), for a cut 0 < c < model_layers. Any cut: every boundary tail it needs (the
-    top-k before a shared-indexer layer, layer 35's KV record before a consumer) crosses by the model's schedules, and
-    the DRAM guard refuses a stage too large to fit."""
-    return 0 < num_layers < model_layers and (first_layer == 0 or first_layer + num_layers == model_layers)
+    """Whether layers [first_layer, first_layer + num_layers) are one of the two stages of one Galaxy: [0, STAGE_CUT)
+    or [STAGE_CUT, model_layers)."""
+    return (first_layer, num_layers) in ((0, STAGE_CUT), (STAGE_CUT, model_layers - STAGE_CUT))
 
 
 class MistralLarge4Adapter(MLAPrefillAdapter):
@@ -116,9 +116,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     def check_binding(self, params: PrefillRunParams, dram: DramBanks, hf_config=None) -> None:
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
         ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and its DRAM measured
-        on); any layers but one of the two stages of one Galaxy at some cut (``is_galaxy_stage``); a chunk or KV window
+        on); any layers but one of the two stages of one Galaxy (``is_galaxy_stage``); a chunk or KV window
         the cache layout cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot
-        relay (one source layer, so the stage boundary carries at most one KV record); and a stage whose weights, KV
+        run (one source layer); and a stage whose weights, KV
         slots and forward buffers do not fit ``dram`` (mistral_large_4_capacity.py)."""
         from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
@@ -145,9 +145,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         if not is_galaxy_stage(params.first_layer_idx, params.num_layers, model_layers):
             raise ValueError(
                 f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not a stage this model runs: it runs as "
-                f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, one a tray half, layers [0, c) "
-                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; the manifest "
-                "sets the default)"
+                f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, one a tray half, layers "
+                f"[0, {STAGE_CUT}) and [{STAGE_CUT}, {model_layers}) (the manifest's PREFILL_PP_LAYER_COUNTS), so "
+                f"that layer {STAGE_CUT}'s KV record stays on the stage of its consumers"
             )
 
         # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.

@@ -407,16 +407,15 @@ case "${MODEL}" in
   mistral_large_4)
     # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
     # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
-    # 2560-token chunks, one slot, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS; an exported
-    # PREFILL_PP_LAYER_COUNTS overrides it). The golden is the adapter's prefill_trace_default, the serving
+    # 2560-token chunks, one slot, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
+    # the adapter accepts). The golden is the adapter's prefill_trace_default, the serving
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
-    # Min KVPE PCC at the default cut 35 (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1
-    # (layer 66's nope half; error grows with depth), every layer's PCC equal to the cut-36 run on the same host; two
-    # cut-36 runs on another 130 W Galaxy (2026-12-09) read the same minima with bit-identical KV dumps. So no run-to-run
-    # or host spread was seen at 4 digits; 0.97 leaves ~0.01 below rank 1's minimum for one. (Cut 34 reads 0.9798 on
-    # rank 1: it is not bit-exact with cuts 35 and 36.)
+    # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
+    # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
+    # read the same minima with bit-identical KV dumps. So no run-to-run or host spread was seen at 4 digits; 0.97
+    # leaves ~0.01 below rank 1's minimum for one.
     PCC_THRESHOLD=0.97
     # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
     # held to their own PCC and NRMSE, measured on clean runs of this leg (gain is reported, not gated).
@@ -437,7 +436,7 @@ case "${MODEL}" in
     # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
     # PCC, NRMSE and gain land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way. At
     # 1M (PREFILL_REQUEST_LEN=1044480), each stage's DRAM guard (the adapter's check_binding) logs its users at the
-    # 1M window as "predicted to fit N user slot(s)", 3 and 3 at cut 35 in bf16 against 6 and 5 in scaled FP8
+    # 1M window as "predicted to fit N user slot(s)", 3 and 3 in bf16 against 6 and 5 in scaled FP8
     # (mistral_large_4_capacity.stage_dram: a prediction, not measured in bf16).
     ;;
   mistral4)

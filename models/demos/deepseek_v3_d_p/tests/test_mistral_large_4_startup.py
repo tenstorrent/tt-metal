@@ -31,6 +31,7 @@ import torch
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE, ML4Checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
@@ -297,7 +298,7 @@ def _device_params() -> dict:
 )
 @pytest.mark.timeout(1200)
 def test_runtime_start_up_from_the_prepared_cache(
-    expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
+    monkeypatch, expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
 ):
     """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
     router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way."""
@@ -306,6 +307,8 @@ def test_runtime_start_up_from_the_prepared_cache(
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         pytest.skip("device test")
     cache, _ = linked_cache
+    # A short stage of the model's layers: check_binding admits only the model's two stages.
+    monkeypatch.setattr(mistral_large_4, "is_galaxy_stage", lambda first, count, model_layers: True)
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()
     params = _stage_params(cache, first_layer, num_layers)
