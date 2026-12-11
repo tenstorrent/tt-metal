@@ -9,11 +9,12 @@
 weight sharded over TP, a padded vocab weight whose padding must not come back, and a weight sharded on two dims.
 """
 
+import dataclasses
 import json
 from types import SimpleNamespace
 
 import numpy as np
-from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, info, world
+from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, info, per_shard_fused, world
 
 import ttml.distributed_checkpointing as dcp
 import ttml.distributed_checkpointing._canonical as canonical_module
@@ -51,9 +52,10 @@ def _read(path, name):
 def test_a_fused_weight_saved_over_two_shards_reads_back_in_segment_order(tmp_path):
     sizes = (64, 32, 32)  # [Q; K; V]
     canonical = arange((1, 1, sum(sizes), 32))
-    transform = fused_segments(2, sizes, 2)
-    path = _write(tmp_path, {"model/qkv": (canonical, TP2_ROWS, transform, canonical.shape)})
-    np.testing.assert_array_equal(_read(path, "qkv"), canonical)
+    ckpt = FakeCheckpoint()
+    ckpt.save({"model/qkv": (per_shard_fused(canonical, sizes, 2, dim=2), TP2_ROWS, fused_segments(2, sizes, 2))})
+    ckpt.write(str(tmp_path))
+    np.testing.assert_array_equal(_read(str(tmp_path), "qkv"), canonical)
 
 
 def test_vocab_padding_is_left_out(tmp_path):
@@ -186,18 +188,13 @@ def test_from_canonical_refuses_shape_mismatches(expect_error):
 
 
 def test_from_canonical_lays_a_fused_weight_out_per_shard():
-    """Each of two shards holds its piece of q, of k and of v, in that order: built here by slicing, not through the
-    transform under test."""
+    """Each of two shards holds its piece of q, of k and of v, in that order: built here by slicing
+    (``per_shard_fused``), independently of ``fused_segments``."""
     q, k, v = 64, 32, 32
     canonical = arange((1, 1, q + k + v, 32))
-    segments = (canonical[:, :, :q], canonical[:, :, q : q + k], canonical[:, :, q + k :])
-
-    def shard(d):
-        return np.concatenate([s[:, :, d * (s.shape[2] // 2) : (d + 1) * (s.shape[2] // 2)] for s in segments], axis=2)
-
     transform = fused_segments(2, (q, k, v), 2)
     device = from_canonical(canonical, transform, canonical.shape)
-    np.testing.assert_array_equal(device, np.concatenate([shard(0), shard(1)], axis=2))
+    np.testing.assert_array_equal(device, per_shard_fused(canonical, (q, k, v), 2, dim=2))
     np.testing.assert_array_equal(to_canonical(device, transform, canonical.shape), canonical)
 
 
@@ -221,13 +218,22 @@ def _live(role, requires_grad=False, key="model/w", ref=None):
 
 
 def test_canonical_parameters_refuses_missing_local_replica_group(expect_error, monkeypatch):
-    """Multi-host TP/FSDP where a replica group lives on another host is refused before yielding anything."""
-    live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", TP2_ROWS, (1, 1, 64, 32), Identity()))]
+    """Multi-rank TP/FSDP where a replica group lives on another rank is refused before yielding anything."""
+    replicated = world([R(), R()], (1, 2))
+    live = [
+        LiveTensor("model/local", SimpleNamespace(), info("model/local", replicated, (1, 1, 32, 32), Identity())),
+        LiveTensor("model/w", SimpleNamespace(), info("model/w", TP2_ROWS, (1, 1, 64, 32), Identity())),
+    ]
     monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
     monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])  # missing (0, 1)
-    with expect_error(CheckpointError, "not held on this host"):
-        list(dcp.canonical_parameters(object()))
+    monkeypatch.setattr(
+        canonical_module,
+        "_read_live",
+        lambda lt, chunks: (_ for _ in ()).throw(AssertionError("should fail before reading any parameter")),
+    )
+    with expect_error(CheckpointError, "not held by this rank"):
+        next(dcp.canonical_parameters(object()))
 
 
 def test_only_trainable_keeps_trained_parameters_and_every_buffer():
@@ -322,9 +328,10 @@ def test_iter_and_canonical_validate_role_and_names(tmp_path, expect_error):
         list(dcp.canonical_parameters(object(), names="w"))
 
 
-def test_iter_canonical_defaults_role_by_prefix(tmp_path):
+def test_iter_canonical_defaults_role_by_prefix(tmp_path, expect_error):
     """Omitting ``role`` defaults to ``'param'`` for ``model/`` prefixes and ``None`` for other prefixes such as
-    ``optimizer/``."""
+    ``optimizer/``; when ``names`` is passed, omitted ``role`` looks up across every role while an explicit ``role``
+    still filters."""
     w = arange((1, 1, 32, 32))
     buf = arange((1, 1, 32, 32)) + 1
     opt = arange((1, 1, 32, 32)) + 2
@@ -344,6 +351,12 @@ def test_iter_canonical_defaults_role_by_prefix(tmp_path):
 
     assert [name for name, _ in dcp.iter_canonical(path)] == ["w"]
     assert [name for name, _ in dcp.iter_canonical(path, prefix="model/", role=None)] == ["buf", "w"]
+    # Requesting a buffer by name succeeds with the default role; an explicit role still filters and names it.
+    ((buf_name, got_buf),) = dcp.iter_canonical(path, names=["buf"])
+    assert buf_name == "buf"
+    np.testing.assert_array_equal(got_buf, buf)
+    with expect_error(dcp.MissingKeyError, "of role 'param'"):
+        list(dcp.iter_canonical(path, role="param", names=["buf"]))
     opt_items = list(dcp.iter_canonical(path, prefix="optimizer/"))
     assert [name for name, _ in opt_items] == ["exp_avg/w"]
     np.testing.assert_array_equal(opt_items[0][1], opt)
@@ -360,12 +373,7 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     arr = arange((1, 1, 32, 32))
     single = world([R(), R()], (1, 1))
     base_info = info("model/embedding/weight", single, arr.shape, Identity())
-    tied_info = type(base_info)(
-        **{
-            **base_info.__dict__,
-            "live_keys": ("model/embedding/weight", "model/head/weight"),
-        }
-    )
+    tied_info = dataclasses.replace(base_info, live_keys=("model/embedding/weight", "model/head/weight"))
     live = [LiveTensor("model/embedding/weight", SimpleNamespace(), tied_info)]
 
     reads = []

@@ -33,7 +33,7 @@ import numpy as np
 import ttnn
 
 from ._boxes import Box
-from ._coordinator import checked_payload, current_group
+from ._coordinator import checked_payload, current_group, state_hash
 from ._errors import (
     CheckpointError,
     DtypeMismatchError,
@@ -45,7 +45,7 @@ from ._errors import (
 )
 from ._index import Entry, Index, open_data_file, read_index
 from ._layouts import Identity
-from ._load import _place, check_chunk_crc
+from ._load import _partly_restored_advice, _place, _raise_partly_restored, _shares_mesh, check_chunk_crc
 from ._planner import _checked_groups, check_chunk_coverage
 from ._safetensors import pread_all
 from ._state_dict import (
@@ -64,10 +64,17 @@ from ._state_dict import (
     mesh_device,
     reshard_fsdp_modules,
 )
-from ._topology import Chunk, chunk_boxes, crc31
+from ._topology import Chunk, chunk_boxes
 
 _ASSIGN_DTYPES = frozenset({"BF16", "F32"})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
+_ASSIGN_ADVICE = {
+    "subject": "the model is",
+    "state": "updated",
+    "action": "assign",
+    "pronoun": "it",
+    "verb": "assigning",
+}
 
 
 class _DefaultRole:
@@ -98,20 +105,29 @@ def _param_name_map(params: list[LiveTensor]) -> dict[str, LiveTensor]:
     return by_name
 
 
-def _shares_mesh(local: set[tuple[int, ...]]) -> bool:
-    """Whether other ranks hold devices of this process's mesh."""
-    return len(local) < prod(list(mesh_device().shape))
-
-
-def _partly_updated_advice(shared_mesh: bool, updated: bool = True) -> str:
-    """What an ``assign_canonical`` that stopped after updating parameters tells its caller to do."""
-    allocations = (
-        "the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
-        "of assigning again"
-    )
-    if shared_mesh:
-        return f"the model is partly updated, and {allocations}" if updated else allocations
-    return "the model is partly updated: assign again or discard it"
+def _select(
+    items: list[tuple[str, tuple[str, ...]]],
+    prefix: str,
+    wanted: set[str] | None,
+) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Resolve ``wanted`` names (without ``prefix``, including tied aliases from ``live_keys``) against ``items``
+    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` preserves the order of
+    ``items`` and pairs each matched primary key with the requested names that map to it."""
+    if wanted is None:
+        return [(key, [key[len(prefix) :]]) for key, _ in items], []
+    name_to_key: dict[str, str] = {}
+    for key, live_keys in items:
+        name_to_key[key[len(prefix) :]] = key
+        for alias in live_keys:
+            if alias.startswith(prefix):
+                name_to_key.setdefault(alias[len(prefix) :], key)
+    missing = sorted(wanted - set(name_to_key))
+    if missing:
+        return [], missing
+    requested_for: dict[str, list[str]] = {}
+    for name in sorted(wanted):
+        requested_for.setdefault(name_to_key[name], []).append(name)
+    return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -162,15 +178,15 @@ def _read_shards(value, mesh_coords: list[tuple[int, ...]]) -> list:
 
 def _local_chunks(live: LiveTensor, local: set[tuple[int, ...]]) -> list[Chunk]:
     """One local chunk per replica group of ``live``, or ``CheckpointError`` when a replica group lives on another
-    host."""
+    rank."""
     info = live.info
     chunks: list[Chunk] = []
     for group_key, group in _checked_groups(info).items():
         owned = next((chunk for chunk in group if chunk.mesh_coord in local), None)
         if owned is None:
             raise CheckpointError(
-                f"{info.key}: replica group {group_key} is not held on this host; canonical_parameters requires "
-                f"every shard to be local (use iter_canonical on a saved checkpoint for multi-host models)"
+                f"{info.key}: replica group {group_key} is not held by this rank; canonical_parameters requires "
+                f"every shard to be local to the calling rank (use iter_canonical on a saved checkpoint instead)"
             )
         chunks.append(owned)
     return chunks
@@ -197,24 +213,19 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
 
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
     recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once). Each
-    parameter is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models on
-    this host all work and a replicated weight is read once; then its declared layout puts it in canonical order. One
-    parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a pure read (any
-    subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
+    parameter is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models
+    where this rank holds every parameter whole all work and a replicated weight is read once; then its declared layout
+    puts it in canonical order. One parameter is held on the host at a time. Buffers are not parameters and are
+    skipped. This is a pure read (any subset of ranks may call it); FSDP modules left gathered must be resharded on
+    every rank first."""
     wanted = _validate_names(names)
     check_fsdp_resharded(model)
     params = [live for live in collect_model(model) if live.info.role == "param"]
-    if wanted is not None:
-        by_name = _param_name_map(params)
-        missing = wanted - set(by_name)
-        if missing:
-            raise MissingKeyError(f"the model has no parameters named {sorted(missing)}")
-        requested_for: dict[str, list[str]] = {}
-        for name in sorted(wanted):
-            requested_for.setdefault(by_name[name].key, []).append(name)
-        selected = [(live, requested_for[live.key]) for live in params if live.key in requested_for]
-    else:
-        selected = [(live, [live.key[len(MODEL_PREFIX) :]]) for live in params]
+    by_key = {live.key: live for live in params}
+    selected_keys, missing = _select([(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted)
+    if missing:
+        raise MissingKeyError(f"the model has no parameters named {missing}")
+    selected = [(by_key[key], req_names) for key, req_names in selected_keys]
     for live, _ in selected:
         check_canonical_fusion(live.key, live.info.transform, live.info.tp_split, fused_name=live.fused_name)
     local = set(local_coords())
@@ -256,27 +267,35 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     recorded in ``live_keys``) into the live ``model``: the inverse of ``canonical_parameters``. Each array is laid out
     for its parameter's parallelism (a fused weight's segments interleaved per TP shard, a padded vocab with zero
     padding rows) and distributed as the parameter is, every device getting its own piece. Every array is checked
-    before any parameter is written.
+    before any parameter is written, so each rank holds every array, whole, in host memory until the call returns;
+    to bound that for a full model, assign the parameters in batches (each call is a collective).
 
     Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
-    arrays in the same order; ranks agree on a hash of that list before any FSDP reshard or device write. Unknown
-    names are judged over the union of ranks (supporting multi-mesh and pipeline worlds where ranks hold different
-    parameters), and each rank places only the parameters it holds."""
+    arrays and equal values in the same order; ranks agree on a hash of that list (including a CRC32 of each array's
+    bytes when running with more than one rank) before any FSDP reshard or device write. Unknown names are judged over
+    the union of ranks (supporting multi-mesh and pipeline worlds where ranks hold different parameters), and each rank
+    places only the parameters it holds."""
     group = current_group()
 
-    def check_arrays() -> tuple[dict[str, np.ndarray], list[tuple[str, tuple[int, ...], str]]]:
+    def check_arrays() -> tuple[dict[str, np.ndarray], list[tuple], int]:
         converted: dict[str, np.ndarray] = {}
-        signature: list[tuple[str, tuple[int, ...], str]] = []
+        signature: list[tuple] = []
         for name, array in arrays.items():
             arr = np.asarray(array)
             converted[name] = arr
-            signature.append((name, arr.shape, str(arr.dtype)))
-        return converted, signature
+            # Bytes through a uint8 view: ml_dtypes' bfloat16 has no buffer protocol.
+            crc = (
+                zlib.crc32(np.ascontiguousarray(arr).reshape(-1).view(np.uint8))
+                if group.size > 1 and arr.dtype != object
+                else 0
+            )
+            signature.append((name, arr.shape, str(arr.dtype), crc))
+        return converted, signature, state_hash(signature)
 
-    converted, signature = group.phase("checking the arrays", check_arrays)
+    converted, signature, sig_hash = group.phase("checking the arrays", check_arrays)
     group.agree(
-        "the arrays to assign (names, shapes and dtypes, in order)",
-        crc31(json.dumps(signature, separators=(",", ":"))),
+        "the arrays to assign (names, shapes, dtypes and values, in order)",
+        sig_hash,
         shown=signature,
     )
 
@@ -341,7 +360,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             return None
         return (
             f"rank {group.rank} had updated {len(placed)} of {total} parameters, so "
-            f"{_partly_updated_advice(_shares_mesh(local))}"
+            f"{_partly_restored_advice(_shares_mesh(local, mesh_device()), **_ASSIGN_ADVICE)}"
         )
 
     def place() -> None:
@@ -351,7 +370,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             state._cached_shards.clear()
         device = mesh_device()
         local.update(local_coords())
-        shared_mesh = _shares_mesh(local)
+        shared_mesh = _shares_mesh(local, device)
         for name, array in canonical.items():
             lt = live[name]
             info = lt.info
@@ -369,14 +388,17 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
                 placed.append(name)
                 check_label_unchanged(lt, "after set_value")
             except Exception as err:
-                if not placed and not (placing and shared_mesh):
-                    raise
-                first = f" (the first: {placed[0]})" if placed else ""
-                raise CheckpointError(
-                    f"assign_canonical failed at {name} after {len(placed)} of {total} parameters were updated"
-                    f"{first}; {_partly_updated_advice(shared_mesh, updated=bool(placed))}. "
-                    f"The error: {type(err).__name__}: {err}"
-                ) from err
+                _raise_partly_restored(
+                    err,
+                    name,
+                    placed,
+                    total,
+                    shared_mesh,
+                    placing,
+                    op="assign_canonical",
+                    items="parameters were updated",
+                    advice_kwargs=_ASSIGN_ADVICE,
+                )
 
     group.phase("placing the parameters", place, note=placed_note)
 
@@ -410,13 +432,16 @@ def iter_canonical(
     """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
     in sorted key order, read on the host with no device. When ``role`` is omitted, it defaults to ``"param"`` for
     ``model/`` prefixes (skipping buffers and optimizer state) and ``None`` for other prefixes (such as
-    ``"optimizer/"``). Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
-    ``"optimizer_state"`` filters to that role. ``names`` (keys without the prefix, including tied aliases recorded in
-    ``live_keys``) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before anything is
-    read. The index is read once; each entry's bytes are read only when it is reached, and entries left out are never
-    read. One array is held at a time."""
+    ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role.
+    Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
+    ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
+    including tied aliases recorded in ``live_keys``) keeps only those; naming one the checkpoint lacks raises
+    ``MissingKeyError`` before anything is read. The index is read once; each entry's bytes are read only when it is
+    reached, and entries left out are never read. One array is held at a time."""
     if role is _DEFAULT_ROLE:
-        effective_role: str | None = "param" if prefix.startswith(MODEL_PREFIX) else None
+        # Named keys are looked up in every role; the default role only trims a full listing.
+        default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
+        effective_role: str | None = None if names is not None else default_role
     else:
         if role is not None and role not in _VALID_ROLES:
             raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
@@ -428,21 +453,10 @@ def iter_canonical(
         for key in sorted(index.entries)
         if key.startswith(prefix) and (effective_role is None or index.entries[key].role == effective_role)
     ]
-    if wanted is not None:
-        name_to_key: dict[str, str] = {}
-        for key in keys:
-            name_to_key[key[len(prefix) :]] = key
-            for alias in index.entries[key].live_keys:
-                if alias.startswith(prefix):
-                    name_to_key.setdefault(alias[len(prefix) :], key)
-        if missing := sorted(wanted - set(name_to_key)):
-            raise MissingKeyError(f"the checkpoint has no {prefix!r} entries named {missing}")
-        requested_for: dict[str, list[str]] = {}
-        for name in sorted(wanted):
-            requested_for.setdefault(name_to_key[name], []).append(name)
-        selected = [(key, requested_for[key]) for key in keys if key in requested_for]
-    else:
-        selected = [(key, [key[len(prefix) :]]) for key in keys]
+    selected, missing = _select([(key, index.entries[key].live_keys) for key in keys], prefix, wanted)
+    if missing:
+        of_role = f" of role {effective_role!r}" if effective_role is not None else ""
+        raise MissingKeyError(f"the checkpoint has no {prefix!r} entries{of_role} named {missing}")
     for key, _ in selected:
         entry = index.entries[key]
         check_canonical_fusion(

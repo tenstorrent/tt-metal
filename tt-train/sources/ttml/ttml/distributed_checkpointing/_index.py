@@ -635,8 +635,6 @@ def _check_header(value: Any) -> dict:
         raise TypeError(f"header version {version!r} is not an integer")
     if version > VERSION:
         raise VersionError(f"header version {version} is newer than the supported {VERSION}")
-    if "trainable_only" in value and type(value["trainable_only"]) is not bool:
-        raise TypeError(f"header trainable_only {value['trainable_only']!r} is not a bool")
     if not isinstance(value["user"], dict):
         raise TypeError(f"the user header is a {type(value['user']).__name__}, not an object")
     return value

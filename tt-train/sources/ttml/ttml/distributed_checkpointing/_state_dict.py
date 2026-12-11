@@ -62,15 +62,7 @@ NUMPY_CARRIERS = {
     "I8": np.int8,
 }
 # Logical numpy dtypes returned to callers (differs from NUMPY_CARRIERS for dtypes without PEP 3118 buffer support).
-LOGICAL_DTYPES = {
-    "BF16": ml_dtypes.bfloat16,
-    "F32": np.float32,
-    "U32": np.uint32,
-    "I32": np.int32,
-    "U16": np.uint16,
-    "U8": np.uint8,
-    "I8": np.int8,
-}
+LOGICAL_DTYPES = {**NUMPY_CARRIERS, "BF16": ml_dtypes.bfloat16}
 
 # A module name with qkv, kv, gate_up or fused as a whole underscore-separated part (kv_linear, qkv_proj, w_qkv,
 # gate_up_proj), but not DeepSeek's head-major wkv_a/wkv_b, which reshard correctly without a declaration.
