@@ -72,9 +72,10 @@ MODES = ("untraced", "traced")
 # on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg. Galaxy 4x4 subtorus: GLM-5.3 on the GLM
 # chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a subtorus-cabled Galaxy. GLM-5.3 Galaxy 4x4 and
 # K3.1 Galaxy 4x4 subtorus: estimates scaled from one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the
-# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy 4x4 boxes' long entries with an indexer:
-# full layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
-# mode's dispatch / gather-only time from both builds run back to back on one Galaxy. Galaxy: the mean of two CI runs on
+# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy 4x4 subtorus and GLM-5.3 Galaxy 4x4 long
+# entries with an indexer: full layers dispatch from the model's cutoff, so each is the gather-only value, sourced as
+# above, times that case and mode's dispatch / gather-only time from both builds run back to back on one Galaxy.
+# GLM-5.3 no-indexer subtorus warm traced: the mean of two CI runs. Galaxy: the mean of two CI runs on
 # different hosts.
 _TARGETS_MS = {
     "Galaxy": {
@@ -83,14 +84,14 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.48, 1.11, 1.50, 1.13),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
+        "kimi_k3_1": (2.01, 1.77, 3.94, 3.69),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
         "glm_5_3": (2.01, 1.71, 3.75, 3.43),
-        "glm_5_3-no_indexer": (1.32, 1.08, 1.35, 1.10),
+        "glm_5_3-no_indexer": (1.32, 1.05, 1.35, 1.10),
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
