@@ -15,6 +15,12 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 
 
 class YOLOv8mPerformanceRunnerInfra:
+    # Overridable hooks so variants sharing this runner (e.g. YOLOv8m-seg) only swap the model.
+    model_name = "Yolov8m"
+    load_torch_model = staticmethod(load_torch_model)
+    create_custom_mesh_preprocessor = staticmethod(create_custom_mesh_preprocessor)
+    tt_model_cls = TtYolov8mModel
+
     def __init__(
         self,
         device,
@@ -34,7 +40,7 @@ class YOLOv8mPerformanceRunnerInfra:
         self.batch_size = batch_size
         self.model_location_generator = model_location_generator
 
-        torch_model = load_torch_model(model_location_generator)
+        torch_model = self.load_torch_model(model_location_generator)
         self.mesh_mapper = mesh_mapper
         self.mesh_composer = mesh_composer
         self.weights_mesh_mapper = weights_mesh_mapper
@@ -44,12 +50,12 @@ class YOLOv8mPerformanceRunnerInfra:
         input_shape = (self.batch_size, 3, inp_h, inp_w)
         parameters = preprocess_model_parameters(
             initialize_model=lambda: torch_model,
-            custom_preprocessor=create_custom_mesh_preprocessor(
+            custom_preprocessor=self.create_custom_mesh_preprocessor(
                 device, self.weights_mesh_mapper, inp_h=inp_h, inp_w=inp_w
             ),
             device=device,
         )
-        self.ttnn_yolov8_model = TtYolov8mModel(device=device, parameters=parameters, res=(inp_h, inp_w))
+        self.ttnn_yolov8_model = self.tt_model_cls(device=device, parameters=parameters, res=(inp_h, inp_w))
         self.torch_input_tensor = torch.randn(input_shape, dtype=torch.float32)
         self.tt_input_tensor = ttnn.from_torch(self.torch_input_tensor, ttnn.bfloat16, mesh_mapper=self.mesh_mapper)
         self.torch_output_tensor = torch_model(self.torch_input_tensor)
@@ -175,7 +181,7 @@ class YOLOv8mPerformanceRunnerInfra:
         output_tensor = ttnn.to_torch(ttnn_output_tensor[0], mesh_composer=self.mesh_composer)
         self.pcc_passed, self.pcc_message = assert_with_pcc(self.torch_output_tensor[0], output_tensor, pcc=0.99)
 
-        logger.info(f"Yolov8m - batch_size={self.batch_size}, PCC={self.pcc_message}")
+        logger.info(f"{self.model_name} - batch_size={self.batch_size}, PCC={self.pcc_message}")
 
     def dealloc_output(self):
         ttnn.deallocate(self.output_tensor[0])

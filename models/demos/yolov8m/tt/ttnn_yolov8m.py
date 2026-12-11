@@ -605,12 +605,14 @@ class TtDetectCv2:
             block_shard=block_shard,
             slice_config=_detect_slice_config(conv1_num_slices),
         )
+        # Final 1x1 (box-distribution / class logits) in bf16: bf8 logits dominate the box error
+        # (DFL softmax over 16 bins) on real images.
         self.conv2 = TtConv(
             device,
             parameters,
             path,
             input_params=input_params[2],
-            bfloat8=True,
+            bfloat8=False,
             is_fused=False,
             change_shard=True,
             block_shard=block_shard,
@@ -643,12 +645,13 @@ class TtDFL:
         else:
             _dfl_sc = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=num_slices)
 
+        # bf16 (not bf8) output: DFL distances feed the box decode directly.
         self.conv = TtConv(
             device,
             parameters,
             path,
             input_params,
-            bfloat8=True,
+            bfloat8=False,
             is_fused=False,
             change_shard=False,
             slice_config=_dfl_sc,
@@ -763,11 +766,12 @@ class TtDetect:
         cls = ttnn.slice(x_cat, [0, 64, 0], [1, 144, x_cat.shape[2]], memory_config=_DETECT_MEM_CONFIG)
         dfl = self.dfl_module(box)
 
-        anchors = ttnn.to_memory_config(anchors, memory_config=_DETECT_MEM_CONFIG, dtype=ttnn.bfloat8_b)
+        # Box decode stays in bf16: bfloat8_b's shared per-16-element exponent quantizes pixel
+        # coordinates (0..640) to ~4 px steps, which shifts boxes and breaks NMS de-duplication.
+        anchors = ttnn.to_memory_config(anchors, memory_config=_DETECT_MEM_CONFIG, dtype=ttnn.bfloat16)
         dbox = ttnn_decode_bboxes(self.device, dfl, anchors)
-        # dbox = ttnn.to_dtype(dbox, dtype=ttnn.bfloat8_b)
-        strides = ttnn.to_memory_config(strides, memory_config=_DETECT_MEM_CONFIG, dtype=ttnn.bfloat8_b)
-        dbox = ttnn.multiply(dbox, strides, dtype=ttnn.bfloat8_b)
+        strides = ttnn.to_memory_config(strides, memory_config=_DETECT_MEM_CONFIG, dtype=ttnn.bfloat16)
+        dbox = ttnn.multiply(dbox, strides, dtype=ttnn.bfloat16)
 
         return [ttnn.concat((dbox, ttnn.sigmoid(cls)), dim=1, memory_config=_DETECT_MEM_CONFIG), x]
 
@@ -986,6 +990,11 @@ class TtDetectionModel:
         )
 
     def __call__(self, x):
+        x = self.forward_features(x)
+        return self.detect_22(x, nc=80, ch=DETECT_CH, reg_max=self.reg_max)
+
+    def forward_features(self, x):
+        """Backbone + neck. Returns the three head inputs [P3 (80x80), P4 (40x40), P5 (20x20)] at 640x640."""
         N, C, H, W = x.shape
         min_channels = 16
         if C < min_channels:
@@ -1129,7 +1138,6 @@ class TtDetectionModel:
                 else tensor
                 for tensor in x
             ]
-        x = self.detect_22(x, nc=80, ch=DETECT_CH, reg_max=self.reg_max)
         return x
 
 

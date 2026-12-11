@@ -31,6 +31,7 @@ class YOLOv8mPerformantRunner:
         compact_output=False,
         staging_ring=1,
         uint8_input=False,
+        infra_cls=YOLOv8mPerformanceRunnerInfra,
     ):
         self.device = device
         self.mesh_mapper = mesh_mapper
@@ -46,7 +47,7 @@ class YOLOv8mPerformantRunner:
         # where copy(N+1) on CQ0 stalls waiting for d2h(N-1) on CQ1.  K>=2 lets
         # CQ0 advance independently of CQ1 — capped by trace_time vs d2h_time.
         self.staging_ring = max(1, int(staging_ring))
-        self.runner_infra = YOLOv8mPerformanceRunnerInfra(
+        self.runner_infra = infra_cls(
             device,
             device_batch_size,
             inp_h=inp_h,
