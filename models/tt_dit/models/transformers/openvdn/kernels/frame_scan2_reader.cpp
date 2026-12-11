@@ -11,7 +11,7 @@
 //   inbox (a buffer of two halves, written by the peers' writers by step parity), the inbox half to the compute.
 //
 // Compile-time args: has_start, then the tensor accessor args of T hi, T lo, J, start.
-// Common runtime args: their addresses. Runtime args: head, reverse, r, c, frames, heads, updates.
+// Common runtime args: their addresses, frames, heads, updates, the grid's width. No per-core args.
 
 #include <stdint.h>
 
@@ -35,13 +35,17 @@ void kernel_main() {
     const uint32_t t_lo_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t j_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t start_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t head = get_arg_val<uint32_t>(0);
-    const bool reverse = get_arg_val<uint32_t>(1) != 0;
-    const uint32_t r = get_arg_val<uint32_t>(2);
-    const uint32_t c = get_arg_val<uint32_t>(3);
-    const uint32_t frames = get_arg_val<uint32_t>(4);
-    const uint32_t heads = get_arg_val<uint32_t>(5);
-    const uint32_t updates = get_arg_val<uint32_t>(6);
+    const uint32_t frames = get_common_arg_val<uint32_t>(4);
+    const uint32_t heads = get_common_arg_val<uint32_t>(5);
+    const uint32_t updates = get_common_arg_val<uint32_t>(6);
+    const uint32_t grid_x = get_common_arg_val<uint32_t>(7);
+    // No per-core args (each one is host dispatch time on every device in eager mode): the core's place in the scan
+    // is its row-major index in the grid, index = 32 head + 16 reverse + 4 r + c.
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const uint32_t head = index / 32;
+    const bool reverse = (index / 16) % 2 != 0;
+    const uint32_t r = (index / 4) % 4;
+    const uint32_t c = index % 4;
 
     constexpr bool has_start = get_compile_time_arg_val(0) != 0;
     constexpr auto hi_args = TensorAccessorArgs<1>();

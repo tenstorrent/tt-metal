@@ -88,6 +88,16 @@ FORCE_INLINE void split_matmul_row(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, 
     }
 }
 
+// DST[0 .. NT) += row block i of (a b) with a split and b bf16 only: a_hi b + a_lo b.
+FORCE_INLINE void split_matmul_row2(uint32_t a_hi, uint32_t a_lo, uint32_t b, uint32_t i) {
+    const uint32_t terms[2] = {a_hi, a_lo};
+    for (const auto a : terms) {
+        reconfig_data_format<SrcOrder::Reverse>(a, b);
+        matmul_block_init(a, b, 0, NT, 1, NT);
+        matmul_block_k(a, b, i * NT, 0, 0, 0, NT, 1, NT, NT, NT);
+    }
+}
+
 // lo[t] = f32[base + t] - hi[base + t] for the TILES tiles of a matrix, pushed to `lo`. Both inputs must be waited for.
 FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base) {
     for (uint32_t t = 0; t < TILES; ++t) {
@@ -138,6 +148,7 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
 void kernel_main() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
     constexpr bool split_t = get_compile_time_arg_val(2) != 0;  // transition out as bf16 hi / lo parts
+    constexpr bool e_split = get_compile_time_arg_val(3) != 0;  // the update X E with E split too (the old way)
     const uint32_t num_matrices = get_arg_val<uint32_t>(0);
     // A core of the second set of matrices (no alpha, see delta_solve's `extra`) computes no transition.
     const bool has_alpha = get_compile_time_arg_val(1) != 0 && get_arg_val<uint32_t>(1) != 0;
@@ -178,24 +189,35 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t j = 0; j < NT; ++j) {
-                    pack_to(j, cb_tmp);
+                    if constexpr (e_split) {
+                        pack_to(j, cb_tmp);
+                    }
                     pack_to(j, cb_e_hi);
                 }
                 tile_regs_release();
             }
-            cb_wait_front(cb_tmp, TILES);
             cb_wait_front(cb_e_hi, TILES);
-            make_lo(cb_tmp, cb_e_hi, cb_e_lo, 0);
-            cb_pop_front(cb_tmp, TILES);
-            cb_wait_front(cb_e_lo, TILES);
+            if constexpr (e_split) {
+                cb_wait_front(cb_tmp, TILES);
+                make_lo(cb_tmp, cb_e_hi, cb_e_lo, 0);
+                cb_pop_front(cb_tmp, TILES);
+                cb_wait_front(cb_e_lo, TILES);
+            }
 
-            // X_next = X + X E into the other set, then its lo part; the current X is dropped.
+            // X_next = X + X E into the other set, then its lo part; the current X is dropped. Without e_split the
+            // update takes E as bf16 only (X_hi E + X_lo E): the residual form corrects the update's error at the next
+            // step (E' = E^2 - M X dE, |dE| <= 2^-9 |E|), so only the residual E = I - M X needs full precision; the
+            // quadratic phase is unchanged and the last steps still contract by 2^-9 each.
             for (uint32_t i = 0; i < NT; ++i) {
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < NT; ++j) {
                     copy_to(x32, i * NT + j, j);
                 }
-                split_matmul_row(x_hi, x_lo, cb_e_hi, cb_e_lo, i);
+                if constexpr (e_split) {
+                    split_matmul_row(x_hi, x_lo, cb_e_hi, cb_e_lo, i);
+                } else {
+                    split_matmul_row2(x_hi, x_lo, cb_e_hi, i);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t j = 0; j < NT; ++j) {
@@ -205,7 +227,9 @@ void kernel_main() {
                 tile_regs_release();
             }
             cb_pop_front(cb_e_hi, TILES);
-            cb_pop_front(cb_e_lo, TILES);
+            if constexpr (e_split) {
+                cb_pop_front(cb_e_lo, TILES);
+            }
             cb_pop_front(x32, TILES);
             cb_pop_front(x_hi, TILES);
             cb_pop_front(x_lo, TILES);

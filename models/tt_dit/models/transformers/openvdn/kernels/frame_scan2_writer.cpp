@@ -9,8 +9,8 @@
 //   then a semaphore increment on each.
 //
 // Compile-time args: has_start, then the tensor accessor args of the bank. Common runtime args: the prefix and suffix
-// banks' addresses.
-// Runtime args: head, reverse, r, c, frames, heads, updates, then the four row peers' NoC x, y (c' = 0..3).
+// banks' addresses, frames, heads, updates, the grid's width, then every scan core's NoC x, y in index order. No
+// per-core args.
 
 #include <stdint.h>
 
@@ -30,18 +30,22 @@ constexpr uint32_t PEERS = 4;
 }  // namespace
 
 void kernel_main() {
-    const uint32_t head = get_arg_val<uint32_t>(0);
-    const bool reverse = get_arg_val<uint32_t>(1) != 0;
+    const uint32_t frames = get_common_arg_val<uint32_t>(2);
+    const uint32_t heads = get_common_arg_val<uint32_t>(3);
+    const uint32_t updates = get_common_arg_val<uint32_t>(4);
+    const uint32_t grid_x = get_common_arg_val<uint32_t>(5);
+    // No per-core args: the core's place from its grid index (as the reader), its row peers' NoC x, y from the
+    // common table (cores in index order).
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const uint32_t head = index / 32;
+    const bool reverse = (index / 16) % 2 != 0;
+    const uint32_t r = (index / 4) % 4;
+    const uint32_t c = index % 4;
     const uint32_t bank_addr = get_common_arg_val<uint32_t>(reverse ? 1 : 0);  // prefix, suffix
-    const uint32_t r = get_arg_val<uint32_t>(2);
-    const uint32_t c = get_arg_val<uint32_t>(3);
-    const uint32_t frames = get_arg_val<uint32_t>(4);
-    const uint32_t heads = get_arg_val<uint32_t>(5);
-    const uint32_t updates = get_arg_val<uint32_t>(6);
     uint32_t xy[PEERS][2];
     for (uint32_t p = 0; p < PEERS; ++p) {
-        xy[p][0] = get_arg_val<uint32_t>(7 + 2 * p);
-        xy[p][1] = get_arg_val<uint32_t>(8 + 2 * p);
+        xy[p][0] = get_common_arg_val<uint32_t>(6 + 2 * (index - c + p));
+        xy[p][1] = get_common_arg_val<uint32_t>(7 + 2 * (index - c + p));
     }
 
     constexpr bool has_start = get_compile_time_arg_val(0) != 0;
