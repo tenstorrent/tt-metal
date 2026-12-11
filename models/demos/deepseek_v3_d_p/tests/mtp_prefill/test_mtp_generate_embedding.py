@@ -94,7 +94,6 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
         sp_factor=sp,
         sp_axis=SP_AXIS,
         num_links=2,
-        sp_topology=topology[SP_AXIS] if isinstance(topology, tuple) else topology,
         embed=embed,
     )
     model.mtp_embed_ids = lambda ids: TtPrefillTransformer.mtp_embed_ids(model, ids)
@@ -127,9 +126,8 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
         for _ in range(5):
-            out = fn()
+            fn()  # (both return the SP gather's borrowed buffer)
             ttnn.synchronize_device(mesh_device)
-            ttnn.deallocate(out)
         timings[name] = (time.perf_counter() - t0) / 5 * 1e3
     logger.info(f"generate embedding: old {timings['old']:.3f} ms, new {timings['new']:.3f} ms (host wall, synced)")
 

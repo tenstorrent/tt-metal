@@ -603,6 +603,28 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
+    def gather_rows_sp(self, rows, *, sp_axis, num_links):
+        """MTP's ``[1, 1, 32, H/tp]`` rows a chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order.
+
+        high_bw_all_gather into a persistent buffer with MLA's shared counters, so it allocates no L1_SMALL. The
+        result is borrowed: it holds until the next call; callers consume it and do not deallocate it.
+        """
+        s = list(rows.shape)
+        sp = self.mesh_device.shape[sp_axis]
+        output = self.get_mla_high_bw_all_gather_buffer(
+            name="mtp_rows_sp", shape=[s[0], s[1], s[2] * sp, s[3]], dtype=rows.dtype, layout=rows.layout
+        )
+        ready_semaphore, data_valid_semaphore = self.get_mla_high_bw_gather_semaphores()
+        return ttnn.experimental.high_bw_all_gather(
+            rows,
+            dim=2,
+            output_tensor=output,
+            cluster_axis=sp_axis,
+            num_links=num_links,
+            ready_semaphore=ready_semaphore,
+            data_valid_semaphore=data_valid_semaphore,
+        )
+
     def get_mla_high_bw_gather_semaphores(self):
         """ready and data_valid counters shared by MLA's TP high_bw_all_gather calls.
 

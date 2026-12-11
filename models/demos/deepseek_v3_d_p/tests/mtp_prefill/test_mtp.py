@@ -64,7 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.input_prep import (
     prepare_prefill_input_tensor,
     prepare_prefill_mtp_tokens,
 )
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -970,8 +970,8 @@ def test_mtp_multiturn_pcc(
     sp_rank = build_sp_rank_tensor(mesh_device, sp, mesh_shape, sp_axis)
     n_mtp = num_mtp_tokens(num_levels)
 
-    def all_gather_sp(rows):
-        return ttnn.all_gather(rows, dim=-2, cluster_axis=sp_axis, num_links=num_links, topology=topology[sp_axis])
+    def all_gather_sp(rows):  # (the model's: TtPrefillTransformer._mtp_all_gather_sp)
+        return get_tt_ccl(mesh_device).gather_rows_sp(rows, sp_axis=sp_axis, num_links=num_links)
 
     dev_chunks, done = [], 0
     for i, (start, end) in enumerate(chunks):

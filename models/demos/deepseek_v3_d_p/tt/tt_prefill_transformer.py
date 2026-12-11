@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.input_prep import (
     build_mtp_generation_select,
     build_sp_rank_tensor,
 )
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -237,9 +238,8 @@ class TtPrefillTransformer(LightweightModule):
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
 
-        # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP / SP axis.
+        # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
-        sp_topology = topology[sp_axis] if isinstance(topology, tuple) else topology
 
         if not state_dict and not (weight_cache_path and weight_cache_path.exists()):
             raise ValueError(
@@ -400,7 +400,6 @@ class TtPrefillTransformer(LightweightModule):
         self.emb_dim_per_chip = config.hidden_size // self.tp_factor
         self.num_links = num_links
         self.tp_topology = tp_topology
-        self.sp_topology = sp_topology
 
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
@@ -1123,10 +1122,9 @@ class TtPrefillTransformer(LightweightModule):
         return gathered
 
     def _mtp_all_gather_sp(self, rows: ttnn.Tensor) -> ttnn.Tensor:
-        """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order."""
-        return ttnn.all_gather(
-            rows, dim=-2, cluster_axis=self.sp_axis, num_links=self.num_links, topology=self.sp_topology
-        )
+        """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order (borrowed:
+        :meth:`TT_CCL.gather_rows_sp`)."""
+        return get_tt_ccl(rows.device()).gather_rows_sp(rows, sp_axis=self.sp_axis, num_links=self.num_links)
 
     def _mtp_build_generation(
         self, union, actual_isl: int, actual_start: int, actual_end: int, *, provided_levels: int = 0
