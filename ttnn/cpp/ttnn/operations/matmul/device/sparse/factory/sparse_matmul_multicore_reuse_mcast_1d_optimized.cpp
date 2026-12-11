@@ -146,11 +146,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
 
     const auto in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     const auto in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on Blackhole's
-    // 64B alignment) are padded to it in DRAM. in0/in1 are interleaved here, so the reader copies
-    // tiles at the padded stride; the buffers must hold entries at the aligned stride and the unpacker
-    // walks tiles at the same stride. No-op when already aligned. Replaces the staging-buffer workaround.
-    const uint32_t dram_alignment = device_props.dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment = is_quasar ? 1u : device_props.dram_alignment();
     const uint32_t in0_aligned_tile_size = tt::align(in0_single_tile_size, dram_alignment);
     const uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
     const auto output_single_tile_size = output_tile.get_tile_size(output_data_format);
@@ -239,10 +237,13 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    const auto interm0_data_format = packer_l1_acc_en
-                                         ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                         : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials so cross-block reload never re-quantizes to MX.
+    const auto interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || tt::tt_metal::is_mx(out_mesh_tensor.dtype()))
+                                ? tt::DataFormat::Float16_b
+                                : output_data_format);
     // interm0 entry size follows interm0_data_format, not the output dtype.
     const auto interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 

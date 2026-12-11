@@ -148,12 +148,11 @@ void kernel_main() {
     // in0 is filled here (from DRAM or from the local shard) and drained by the compute kernel.
     constexpr auto dfb_id_in0 = dfb::in0;
     constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(dfb_id_in0);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in0 buffer entries are sized to match (see the program factory). The NOC reads the
-    // unpadded tile of data into each padded slot, and tiles are laid out / multicast at the padded
-    // stride. No-op when already aligned. The sharded path keeps the natural (unpadded) stride.
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to NOC_DRAM_READ_ALIGNMENT_BYTES
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
     constexpr uint32_t in0_aligned_tile_size_bytes =
-        (in0_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+        ((in0_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) / NOC_DRAM_READ_ALIGNMENT_BYTES) *
+        NOC_DRAM_READ_ALIGNMENT_BYTES;
 #ifdef IN0_SHARDED
     constexpr uint32_t in0_block_size_bytes = in0_block_num_tiles * in0_single_tile_size_bytes;
 #else
