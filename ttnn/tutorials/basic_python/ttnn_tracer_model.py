@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+# SPDX-FileCopyrightText: 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -54,7 +54,7 @@ def main():
         if cache_dir is not None:
             model_location = Path(cache_dir) / Path("config_google_bert.json")
 
-        # Load model weights (download if cache_dir was not set)
+        # Load the BERT config (download it if the cache directory was not set)
         config = transformers.BertConfig.from_pretrained(model_location)
         model = transformers.models.bert.modeling_bert.BertSelfOutput(config).eval()
 
