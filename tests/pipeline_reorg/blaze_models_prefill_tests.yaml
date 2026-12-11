@@ -1817,7 +1817,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc1_runner]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:

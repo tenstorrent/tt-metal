@@ -9,7 +9,12 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 19 are used.
+      # workflow_dispatch allows at most 25 inputs; 20 are used.
+      tests:
+        type: string
+        required: false
+        default: ""
+        description: "Extra matrix tokens, comma-separated (test_type, test_group or test_tag), added to the ticked ones"
       kimi_k3:
         type: boolean
         default: false
@@ -126,8 +131,9 @@ jobs:
           selection=$(python3 -c '
           import json, os, re
           inputs = json.loads(os.environ.get("INPUTS_JSON") or "{}") or {}
-          print(",".join(k for k, v in inputs.items()
-                         if re.fullmatch(r"[a-z0-9_]+", k) and v in (True, "true")))
+          ticked = [k for k, v in inputs.items() if re.fullmatch(r"[a-z0-9_]+", k) and v in (True, "true")]
+          typed = [t.strip() for t in (inputs.get("tests") or "").split(",") if t.strip()]
+          print(",".join(ticked + typed))
           ')
           echo "Ticked: ${selection:-(none, running all)}"
           echo "selection=${selection}" >> "$GITHUB_OUTPUT"
