@@ -45,3 +45,26 @@ def test_concurrent_large_loads_onto_two_submeshes(tmp_path, mesh_device):
 
     assert not errors, errors
     assert not mismatches, f"loads onto submeshes {mismatches} returned another file's bytes"
+
+
+@pytest.mark.parametrize("mesh_device", [pytest.param((1, 2), id="1x2")], indirect=True)
+def test_consecutive_sharded_loads_of_same_layout(tmp_path, mesh_device):
+    # Files with the same shape and data type fit the staging buffers of the previous load exactly, so each load
+    # reuses them as they are. Loading different files of one layout back to back, each split across the mesh,
+    # catches a load that returns the previous file's bytes.
+    shape = (1, 1, 2048, 9216)  # 72 MiB of float32, 36 MiB per device, so every load is staged
+    files = []
+    for i in range(2):
+        tensor = (torch.arange(shape[-1] * shape[-2], dtype=torch.float32) * (i + 1)).reshape(shape)
+        file_name = tmp_path / f"sharded_{i}.tensorbin"
+        sharded = ttnn.from_torch(
+            tensor, dtype=ttnn.float32, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=-1)
+        )
+        ttnn.dump_tensor(str(file_name), sharded)
+        files.append((str(file_name), tensor))
+    files.append(files[0])
+
+    for file_name, expected in files:
+        loaded = ttnn.load_tensor(file_name, device=mesh_device)
+        result = ttnn.to_torch(loaded, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1))
+        assert torch.equal(result, expected)
