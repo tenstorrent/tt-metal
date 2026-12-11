@@ -71,7 +71,9 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
                 round, s.states.loop_local_progress(), s.states, [] { return receiver::vc0_register_empty(); });
         }
         if constexpr (enable_nonblocking_atomic_flush) {
-            r.flags = receiver::drain_pending_atomics(r.flags);
+            if (receiver::pass_flags::any_pending(r.flags)) {
+                r.flags = receiver::drain_pending_atomics(r.flags);
+            }
         }
     }
 }

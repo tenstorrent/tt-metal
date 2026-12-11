@@ -66,6 +66,7 @@ struct PendingAtomic {
 static_assert(sizeof(PendingAtomic) == 16);
 
 constexpr uint32_t PENDING_NEEDS_CMD_BUF_SYNC = 1u << 16;
+constexpr uint32_t PENDING_SKIP_FIRST_POLL = 1u << 17;
 
 // Opportunistic 1-read global write-ACK fast path is valid only when every non-posted write on LOCAL_DELIVERY_NOC is
 // tracked by this ERISC's software counter (same predicate as flush_write_to_noc_pipeline).
@@ -77,73 +78,64 @@ constexpr uint32_t channel_trid_mask(size_t rx) {
     return ((1u << RX_CH_NUM_TRIDS[rx]) - 1u) << RX_CH_TRID_STARTS[rx];
 }
 
-// Per-VC (0..2) + receive-relay (3) deferred flushed atomic state in static local RAM (.bss), kept separate from
-// ReceiverChannelStates so taking its address never escapes ReceiverChannelStates or defeats GCC SRA.
+// Per-VC (0..2) + receive-relay (3) deferred flushed atomic payloads in static local RAM (.bss), touched only by
+// out-of-line cold helpers (defer/settle/drain), never referenced from receiver::run().
 template <bool ENABLED>
 struct PendingAtomicsTable {};
 template <>
 struct PendingAtomicsTable<true> {
+    uint32_t poll_skip = 0;  // alternating pass toggle for multi-VC active-VC0 rate limiting
     PendingAtomic slots[MAX_NUM_VCS + 1]{};
 };
 inline PendingAtomicsTable<enable_nonblocking_atomic_flush> pending_atomics{};
 
-// Named through a dependent template parameter so routers with non-blocking flush disabled never instantiate `.slots`.
+// Named through a dependent template parameter so routers with non-blocking flush disabled never instantiate fields.
 template <bool ENABLED = enable_nonblocking_atomic_flush>
 FORCE_INLINE PendingAtomicsTable<ENABLED>& pending_atomics_table() {
     return pending_atomics;
 }
 
-// Polls up to 4 unproven TRIDs in one overlapped NIU read group (~1 MMIO latency) and returns the remaining unproven
-// TRID mask. Caller must ensure `unproven_mask != 0` and `PENDING_NEEDS_CMD_BUF_SYNC` has already been cleared.
-FORCE_INLINE uint32_t poll_up_to_4_trids(uint32_t unproven_mask) {
-    uint32_t m = unproven_mask;
-    const uint32_t t0 = lowest_bit(m);
-    m = without_lowest_bit(m);
-    const uint32_t t1 = m != 0 ? lowest_bit(m) : t0;
-    m = without_lowest_bit(m);
-    const uint32_t t2 = m != 0 ? lowest_bit(m) : t0;
-    m = without_lowest_bit(m);
-    const uint32_t t3 = m != 0 ? lowest_bit(m) : t0;
+// Polls unproven TRIDs for a channel and returns the remaining unproven TRID mask. Caller must ensure
+// `unproven_mask != 0` and `PENDING_NEEDS_CMD_BUF_SYNC` has already been cleared.
+// - Single remaining TRID (common case after the first poll): 1 NIU status read.
+// - Multiple TRIDs: read the aligned 4-TRID bank containing the lowest unproven TRID in one overlapped read group.
+FORCE_INLINE uint32_t poll_unproven_trids(uint32_t unproven_mask) {
+    const uint32_t first = lowest_bit(unproven_mask);
+    if (without_lowest_bit(unproven_mask) == 0) {
+        return NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(first)) == 0 ? 0u : unproven_mask;
+    }
+    const uint32_t base = first & ~3u;
     begin_read_group();
-    const uint32_t c0 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(t0));
-    const uint32_t c1 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(t1));
-    const uint32_t c2 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(t2));
-    const uint32_t c3 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(t3));
+    const uint32_t c0 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(base + 0));
+    const uint32_t c1 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(base + 1));
+    const uint32_t c2 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(base + 2));
+    const uint32_t c3 = NOC_STATUS_READ_REG(LOCAL_DELIVERY_NOC, NIU_MST_REQS_OUTSTANDING_ID(base + 3));
     end_read_group();
-    if (c0 == 0) {
-        unproven_mask &= ~(1u << t0);
-    }
-    if (c1 == 0) {
-        unproven_mask &= ~(1u << t1);
-    }
-    if (c2 == 0) {
-        unproven_mask &= ~(1u << t2);
-    }
-    if (c3 == 0) {
-        unproven_mask &= ~(1u << t3);
-    }
-    return unproven_mask;
+    const uint32_t cleared = (c0 == 0 ? 1u : 0u) | (c1 == 0 ? 2u : 0u) | (c2 == 0 ? 4u : 0u) | (c3 == 0 ? 8u : 0u);
+    return unproven_mask & ~(cleared << base);
 }
 
 // Single shared out-of-line semaphore-inc issuer used by defer_or_issue_flushed_atomic and settle_pending_atomics.
 template <bool = true>
-__attribute__((noinline, optimize("Os"))) void issue_local_atomic_inc(uint64_t addr, uint32_t value) {
+__attribute__((noinline, cold, optimize("Os"))) void issue_local_atomic_inc(uint64_t addr, uint32_t value) {
     noc_semaphore_inc<true>(addr, value, LOCAL_DELIVERY_NOC, LOCAL_DELIVERY_NOC_VC);
 }
 
-// Single shared out-of-line slow path for all flushed atomic send types & VCs, keeping deliver()'s hot write/scatter
-// arms compact. Returns true iff the atomic was deferred into `slot`.
-template <bool = true>
-__attribute__((noinline, optimize("Os"))) bool defer_or_issue_flushed_atomic(
-    PendingAtomic& slot, uint64_t addr, uint32_t value, uint32_t trid_mask, bool check_fast_path) {
+// Single shared out-of-line cold path for all flushed atomic send types & VCs, keeping deliver()'s hot write/scatter
+// arms compact and leaving GCC's branch prediction oriented toward the non-flushing fall-through path. Returns true
+// iff the atomic was deferred into `slots[key]`.
+template <bool ENABLED = enable_nonblocking_atomic_flush>
+__attribute__((noinline, cold, optimize("Os"))) bool defer_or_issue_flushed_atomic(
+    size_t key, uint64_t addr, uint32_t value, uint32_t trid_mask, bool check_fast_path) {
     if (check_fast_path && can_use_global_write_ack_fast_path &&
         ncrisc_noc_nonposted_writes_flushed(LOCAL_DELIVERY_NOC)) {
         issue_local_atomic_inc(addr, value);
         return false;
     }
+    auto& slot = pending_atomics_table<ENABLED>().slots[key];
     slot.noc_addr = addr;
     slot.value = value;
-    slot.state = trid_mask | PENDING_NEEDS_CMD_BUF_SYNC;
+    slot.state = trid_mask | PENDING_NEEDS_CMD_BUF_SYNC | (check_fast_path ? 0u : PENDING_SKIP_FIRST_POLL);
     return true;
 }
 
@@ -223,12 +215,8 @@ FORCE_INLINE void local_atomic_inc(uint64_t addr, uint32_t value, bool flush, ui
 template <size_t CH, size_t KEY, bool JUST_WROTE, bool ENABLED = enable_nonblocking_atomic_flush>
 FORCE_INLINE bool local_atomic_inc_nonblocking(uint64_t addr, uint32_t value, bool flush) {
     if (flush) {
-        return defer_or_issue_flushed_atomic(
-            pending_atomics_table<ENABLED>().slots[KEY],
-            addr,
-            value,
-            channel_trid_mask(CH),
-            /*check_fast_path=*/!JUST_WROTE);
+        return defer_or_issue_flushed_atomic<ENABLED>(
+            KEY, addr, value, channel_trid_mask(CH), /*check_fast_path=*/!JUST_WROTE);
     }
     noc_semaphore_inc<true>(addr, value, LOCAL_DELIVERY_NOC, LOCAL_DELIVERY_NOC_VC);
     return false;

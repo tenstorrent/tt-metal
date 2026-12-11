@@ -243,7 +243,7 @@ struct ReceiverChannelState {
     SlotSourcesOf<VC> sources{};
 };
 
-// Loop-carried per-pass state (one scalar, kept in a single register).
+// Loop-carried per-pass state (one scalar, kept in a single register — same pattern as sender's `channels_in_flight`).
 // - When non-blocking flushed atomics are disabled: `bool` (credit frame due — identical to stock router).
 // - When enabled: `uint32_t` packing credit-frame-due (bit 0), per-channel pending atomics (bits 1..4 for VCs 0..2 and
 //   kReceiveRelayKey), and a bit-31 summary flag (set iff any bit in 1..4 is set, so `any_pending` is one `bltz`).
@@ -631,6 +631,11 @@ FORCE_INLINE bool receive(
             }
         }
     }
+    if constexpr (enable_nonblocking_atomic_flush) {
+        if (pass_flags::channel_pending<VC>(flags)) {
+            return false;
+        }
+    }
     auto* const header = reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     // Payload size, send type and source channel in one load, kept packed until the packet is handled.
     const uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
@@ -821,8 +826,7 @@ FORCE_INLINE void step(
         timer;
     timer.set_should_dump(progress.packets_ready != 0);
     timer.open();
-    const bool handled_packet =
-        !pass_flags::channel_pending<VC>(flags) && receive<VC>(progress, sources, downstreams, flags, arrived, my_chip);
+    const bool handled_packet = receive<VC>(progress, sources, downstreams, flags, arrived, my_chip);
     timer.close();
     const bool credited = credit_completions<VC>(progress, sources, handled_packet, credits);
     if constexpr (VC != kReceiveRelayKey) {
@@ -891,20 +895,24 @@ struct ReceiverChannelStates : Each<receiver_channel_keys, ReceiverChannelState>
     }
 };
 
-// Out-of-line helpers for non-blocking flushed atomics (instantiated only when enable_nonblocking_atomic_flush).
-// `flags` is passed by value (never by reference) so GCC keeps it in its loop-carried register, and `pending_atomics`
-// lives in .bss so ReceiverChannelStates is never address-taken.
+// Out-of-line cold helpers for non-blocking flushed atomics (instantiated only when enable_nonblocking_atomic_flush).
+// `flags` is passed by value (never by reference) so GCC keeps it in its loop-carried register, `pending_atomics`
+// lives in .bss, and `cold` keeps GCC oriented toward the non-flushing fall-through path.
 template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
-__attribute__((noinline, optimize("Os"))) Flags settle_pending_atomics(Flags flags) {
+__attribute__((noinline, cold, optimize("Os"))) Flags poll_pending_atomics_once(Flags flags) {
     uint32_t f = static_cast<uint32_t>(flags);
     constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
     // On single-VC routers with global write-ACK tracking, 1 global counter read is exact and sufficient (no other VC
     // can delay it). On multi-VC routers, skip the extra global read and poll up to 4 per-channel TRIDs directly in
     // one overlapped NIU read group (~1 MMIO read latency).
     if constexpr (!multi_channel && can_use_global_write_ack_fast_path) {
+        constexpr size_t key = ReceiverChannelStates::loop_local_vc;
+        auto& a = pending_atomics_table<ENABLED>().slots[key];
+        if ((a.state & PENDING_SKIP_FIRST_POLL) != 0) {
+            a.state &= ~PENDING_SKIP_FIRST_POLL;
+            return flags;
+        }
         if (ncrisc_noc_nonposted_writes_flushed(LOCAL_DELIVERY_NOC)) {
-            constexpr size_t key = ReceiverChannelStates::loop_local_vc;
-            auto& a = pending_atomics_table<ENABLED>().slots[key];
             a.state = 0;
             issue_local_atomic_inc(a.noc_addr, a.value);
             pass_flags::clear_pending_key(f, key);
@@ -916,6 +924,10 @@ __attribute__((noinline, optimize("Os"))) Flags settle_pending_atomics(Flags fla
             pending = without_lowest_bit(pending);
             auto& a = pending_atomics_table<ENABLED>().slots[key];
             uint32_t st = a.state;
+            if ((st & PENDING_SKIP_FIRST_POLL) != 0) {
+                a.state = st & ~PENDING_SKIP_FIRST_POLL;
+                continue;
+            }
             if ((st & PENDING_NEEDS_CMD_BUF_SYNC) != 0) {
                 // Counters.md:43: observe and consume NOC_CMD_CTRL == 0 before trusting NIU_MST_REQS_OUTSTANDING_ID.
                 if (!noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes)) {
@@ -923,7 +935,7 @@ __attribute__((noinline, optimize("Os"))) Flags settle_pending_atomics(Flags fla
                 }
                 st &= ~PENDING_NEEDS_CMD_BUF_SYNC;
             }
-            st = poll_up_to_4_trids(st);
+            st = poll_unproven_trids(st);
             a.state = st;
             if (st == 0) {
                 issue_local_atomic_inc(a.noc_addr, a.value);
@@ -935,25 +947,47 @@ __attribute__((noinline, optimize("Os"))) Flags settle_pending_atomics(Flags fla
     return static_cast<Flags>(f);
 }
 
-template <typename Flags>
-__attribute__((noinline, optimize("Os"))) Flags drain_pending_atomics(Flags flags) {
+template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
+__attribute__((noinline, cold, optimize("Os"))) Flags settle_pending_atomics(Flags flags) {
+    constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
+    if constexpr (multi_channel) {
+        // Rate-limit polling to every 2nd pass while VC0 is active (not itself pending) so NIU MMIO latency does not
+        // slow active VC0 packets during another VC's DRAM flush; when VC0 is pending, poll every pass.
+        if (!pass_flags::channel_pending<0>(flags)) {
+            auto& tbl = pending_atomics_table<ENABLED>();
+            const uint32_t skip = tbl.poll_skip;
+            tbl.poll_skip = skip ^ 1u;
+            if (skip != 0) {
+                return flags;
+            }
+        }
+    }
+    return poll_pending_atomics_once<Flags, ENABLED>(flags);
+}
+
+template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
+__attribute__((noinline, cold, optimize("Os"))) Flags drain_pending_atomics(Flags flags) {
     while (pass_flags::any_pending(flags)) {
-        flags = settle_pending_atomics(flags);
+        flags = poll_pending_atomics_once<Flags, ENABLED>(flags);
     }
     return flags;
 }
 
-template <typename Flags>
+template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
 __attribute__((noinline)) Flags end_round_receiver(RoundCounters& counters, Flags flags) {
     tick_round_bookkeeping(counters);
     if constexpr (is_context_switch_master) {
         if (!IDLE_CONTEXT_SWITCHING && counters.idle_rounds++ > SWITCH_INTERVAL) {
             counters.idle_rounds = 0;
-            flags = drain_pending_atomics(flags);
+            if (pass_flags::any_pending(flags)) {
+                flags = drain_pending_atomics<Flags, ENABLED>(flags);
+            }
             with_other_erisc_parked([] { run_routing_without_noc_sync(); });
         }
     } else if (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT)) {
-        flags = drain_pending_atomics(flags);
+        if (pass_flags::any_pending(flags)) {
+            flags = drain_pending_atomics<Flags, ENABLED>(flags);
+        }
         complete_context_switch_park();
     }
     return flags;
@@ -990,8 +1024,7 @@ FORCE_INLINE void pass(
     ReceiverChannelStates& states,
     Credits& credits,
     Connections& downstreams,
-    const ChipCoordinates& my_chip,
-    bool poll_pending_atomics = true) {
+    const ChipCoordinates& my_chip) {
     const std::array<uint32_t, MAX_NUM_VCS> arrived = {
         read_packets_received<0>(), read_packets_received<1>(), read_packets_received<2>()};
     uint32_t txq_status = 0;
@@ -1019,9 +1052,7 @@ FORCE_INLINE void pass(
             pass_flags::clear_credit_due(flags);
         }
         if constexpr (enable_nonblocking_atomic_flush) {
-            // Rate-limit pending-atomic polling only while VC0 is active (not itself pending); when VC0 is pending,
-            // poll every pass so stop-and-wait VC0 flushes suffer no skipped-pass latency.
-            if (pass_flags::any_pending(flags) && (pass_flags::channel_pending<0>(flags) || poll_pending_atomics)) {
+            if (pass_flags::any_pending(flags)) {
                 flags = settle_pending_atomics(flags);
             }
         }
@@ -1152,11 +1183,7 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
             telemetry::round_start</*SENDER=*/false>();
         }
         for (size_t n = 0; n < iterations_between_ctx_switch_and_teardown_checks; n++) {
-            // Poll pending atomics every 2nd pass on multi-VC routers (halves MMIO overhead on active VCs during
-            // another VC's DRAM flush with zero non-flushing hot-loop cost).
-            constexpr bool rate_limit_poll =
-                enable_nonblocking_atomic_flush && (runs_vc(1) || runs_vc(2) || runs_receive_relay);
-            pass(loop_copy, flags, states, credits, downstreams, my_chip, !rate_limit_poll || (n & 1u) == 0);
+            pass(loop_copy, flags, states, credits, downstreams, my_chip);
         }
         if constexpr (!enable_nonblocking_atomic_flush) {
             end_round(round, true);
@@ -1169,7 +1196,9 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
         }
     }
     if constexpr (enable_nonblocking_atomic_flush) {
-        flags = drain_pending_atomics(flags);
+        if (pass_flags::any_pending(flags)) {
+            flags = drain_pending_atomics(flags);
+        }
     }
 }
 
