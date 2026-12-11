@@ -11,7 +11,7 @@
 // tile c) has P cores k_units + (h 4 + c) P + j, core j the rows from first_j, n_j = base + (j < extra), tile row s of
 // frame f at tile f n_j + s - first_j. Tile t is at the buffer address + t 2048 on its core.
 //
-// Compile-time args: the tensor accessor args of beta, then SKIP (a timing probe: 1 reads no features).
+// Compile-time args: the tensor accessor args of beta, then SKIP (timing probes: 1 reads no features, 2 no beta).
 // Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra, and
 // the conv cores' NoC coordinates (x | y << 16), in list order.
 // Runtime args: as frame_stats_reader.cpp.
@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
@@ -64,7 +65,7 @@ void kernel_main() {
     const uint32_t segments = get_arg_val<uint32_t>(9);
 
     constexpr auto beta_args = TensorAccessorArgs<0>();
-    // Timing probe only (wrong results): 1 reads no features, the buffers are pushed as they are.
+    // Timing probes only (wrong results): 1 reads no features, 2 no beta; the buffers are pushed as they are.
     constexpr uint32_t SKIP = get_compile_time_arg_val(beta_args.next_compile_time_args_offset());
 
     Noc noc;
@@ -110,9 +111,12 @@ void kernel_main() {
         const uint32_t h = u % units_per_frame;
         for (uint32_t s0 = s_first; s0 < s_end; s0 += BATCH) {
             const uint32_t n = s_end - s0 < BATCH ? s_end - s0 : BATCH;
-            k_buf.reserve_back(n * HEAD_TILES);
-            v_buf.reserve_back(n * HEAD_TILES);
-            bt_buf.reserve_back(n);
+            {
+                DeviceZoneScopedN("SR-RESERVE");
+                k_buf.reserve_back(n * HEAD_TILES);
+                v_buf.reserve_back(n * HEAD_TILES);
+                bt_buf.reserve_back(n);
+            }
             const uint32_t k_l1 = k_buf.get_write_ptr();
             const uint32_t v_l1 = v_buf.get_write_ptr();
             for (uint32_t j = 0; j < n; ++j) {
@@ -136,7 +140,7 @@ void kernel_main() {
                         TILE_BYTES);
                 }
                 }
-                if (real_head) {
+                if (real_head && (SKIP & 2) == 0) {
                     const uint32_t page = (beta_row_tile + s) * width + head / 32;
                     noc.async_read(
                         beta,
@@ -152,7 +156,10 @@ void kernel_main() {
                         {.offset_bytes = (2 * j + 1) * FACE_BYTES});
                 }
             }
-            noc.async_read_barrier();
+            {
+                DeviceZoneScopedN("SR-BARRIER");
+                noc.async_read_barrier();
+            }
 
             for (uint32_t j = 0; j < n; ++j) {
                 auto* bt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(bt_buf.get_write_ptr() + j * tile_bytes);

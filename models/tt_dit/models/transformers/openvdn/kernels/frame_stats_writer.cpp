@@ -8,13 +8,14 @@
 // - sending segment: the 26 partial-sum tiles to inbox `slot` of the finishing core (same L1 address on every core),
 //   then that core's semaphore `slot` is raised.
 //
-// Compile-time args: uniform, grid width, then the tensor accessor args of a, b. Common runtime args: a, b addresses.
+// Compile-time args: uniform, grid width, SKIP_WRITE (timing probe), then the tensor accessor args of a, b. Common runtime args: a, b addresses.
 // Runtime args (none when uniform: core i of the grid, row-major, finishes unit i): number of segments, then per
 // segment unit, finish, the finishing core's NoC x, y, slot.
 
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
@@ -35,7 +36,8 @@ void kernel_main() {
     const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
     const uint32_t segments = uniform ? 1 : get_arg_val<uint32_t>(0);
 
-    constexpr auto a_args = TensorAccessorArgs<2>();
+    constexpr auto a_args = TensorAccessorArgs<3>();
+    constexpr bool SKIP_WRITE = get_compile_time_arg_val(2) != 0;  // timing probe only: no output writes
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
 
     Noc noc;
@@ -52,8 +54,12 @@ void kernel_main() {
         const bool finish = uniform || get_arg_val<uint32_t>(2 + 5 * g) != 0;
         if (finish) {
             for (uint32_t t = 0; t < 2 * TILES; ++t) {
-                out.wait_front(1);
-                if (t < TILES) {
+                {
+                    DeviceZoneScopedN("SW-WAIT");
+                    out.wait_front(1);
+                }
+                if constexpr (SKIP_WRITE) {
+                } else if (t < TILES) {
                     noc.async_write(out, a, bytes, {}, {.page_id = u * TILES + t});
                 } else {
                     noc.async_write(out, b, bytes, {}, {.page_id = u * TILES + t - TILES});
