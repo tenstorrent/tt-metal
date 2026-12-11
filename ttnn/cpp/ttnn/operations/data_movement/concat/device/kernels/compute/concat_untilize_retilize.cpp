@@ -19,10 +19,12 @@ void kernel_main() {
 
     const uint32_t num_bands = get_arg(args::num_bands);
 
+    DataflowBuffer in(dfb::in), rm(dfb::rm), asm_buf(dfb::asm_band), out(dfb::out);
+
     compute_kernel_hw_startup(dfb::in, dfb::rm);
 
     for (uint32_t b = 0; b < num_bands; ++b) {
-        compute_kernel_lib::untilize<1, dfb::in, dfb::rm>(total_in_wt);
+        compute_kernel_lib::untilize<1, dfb::in, dfb::rm>(in, rm, total_in_wt);
         compute_kernel_lib::tilize<
             out_wt,
             dfb::asm_band,
@@ -31,6 +33,6 @@ void kernel_main() {
             compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
             compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
             fp32_lossless ? compute_kernel_lib::tilize_config::Fp32Mode::Lossless
-                          : compute_kernel_lib::tilize_config::Fp32Mode::Fast>(1);
+                          : compute_kernel_lib::tilize_config::Fp32Mode::Fast>(asm_buf, out, 1);
     }
 }
