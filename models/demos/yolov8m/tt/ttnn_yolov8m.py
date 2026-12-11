@@ -760,6 +760,92 @@ class TtDetect:
             num_slices=num_slices,
         )
 
+    def _build_fused_constants(self, reg_max):
+        """Constant matrices for the fused 640 DFL + box decode (built once, outside any trace)."""
+        import torch
+
+        def host(t):
+            if self.device.get_num_devices() > 1:
+                t = ttnn.get_device_tensors(t)[0]
+            return ttnn.to_torch(t).float()
+
+        anchors = host(self.parameters["anchors"]).reshape(2, -1)  # [2, A] grid-unit anchor centers
+        strides = host(self.parameters["strides"]).reshape(-1)  # [A]
+        n_anchor, nc, reg = anchors.shape[1], self.nc, reg_max
+        no_out = 4 + nc
+        w_bins, w_ones = torch.zeros(4 * reg, 4), torch.zeros(4 * reg, 4)
+        for k in range(4):  # box channel = side * reg + bin; sides l, t, r, b
+            w_bins[k * reg : (k + 1) * reg, k] = torch.arange(reg, dtype=torch.float32)
+            w_ones[k * reg : (k + 1) * reg, k] = 1.0
+        # (l, t, r, b) -> (cx - ax, cy - ay, w, h), placed in output columns 0..3
+        decode = torch.zeros(4, no_out)
+        decode[0, 0], decode[2, 0], decode[1, 1], decode[3, 1] = -0.5, 0.5, -0.5, 0.5
+        decode[0, 2] = decode[2, 2] = decode[1, 3] = decode[3, 3] = 1.0
+        offset = torch.zeros(1, 1, n_anchor, no_out)  # (ax * s, ay * s) in columns 0..1
+        offset[0, 0, :, 0] = anchors[0] * strides
+        offset[0, 0, :, 1] = anchors[1] * strides
+        place_cls = torch.zeros(nc, no_out)  # class scores -> columns 4..
+        place_cls[:, 4:] = torch.eye(nc)
+        mapper = ttnn.ReplicateTensorToMesh(self.device) if self.device.get_num_devices() > 1 else None
+
+        def dev(t):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                mesh_mapper=mapper,
+            )
+
+        self._fused = {
+            "w_bins": dev(w_bins),
+            "w_ones": dev(w_ones),
+            "decode": dev(decode),
+            "stride": dev(strides.reshape(1, 1, n_anchor, 1)),
+            "offset": dev(offset),
+            "place_cls": dev(place_cls),
+        }
+        # Small matmuls: exact-ish accumulation (identity placement of class scores must not lose bits).
+        self._fused_mm_cfg = ttnn.init_device_compute_kernel_config(
+            self.device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+
+    def _fused_dfl_decode(self, box, cls, reg_max):
+        """640 DFL + dist2bbox + stride + sigmoid(cls) + output concat as ~10 tile-aligned ops.
+
+        box [1, 1, A, 4*reg] logits, cls [1, 1, A, nc] logits (anchors along rows). Equivalent to
+        Ultralytics: softmax over bins -> expectation (exp(x) @ bins / exp(x) @ ones), dist2bbox(xywh) and
+        * stride via one [4, 4+nc] matmul + per-anchor offset, class scores placed by an identity matmul.
+        Replaces the reshape/softmax/permute/1x1-conv DFL, split/decode and the non-tile-aligned
+        [4 | nc] concat. Returns [1, 4 + nc, A].
+        """
+        if not hasattr(self, "_fused"):
+            self._build_fused_constants(reg_max)
+        f, cfg, mem = self._fused, self._fused_mm_cfg, _DETECT_MEM_CONFIG
+        e = ttnn.exp(box, memory_config=mem)
+        num = ttnn.matmul(e, f["w_bins"], memory_config=mem, compute_kernel_config=cfg)
+        den = ttnn.matmul(e, f["w_ones"], memory_config=mem, compute_kernel_config=cfg)
+        ttnn.deallocate(e)
+        dist = ttnn.div(num, den, memory_config=mem)  # [1, 1, A, 4] expected l, t, r, b
+        ttnn.deallocate(num)
+        ttnn.deallocate(den)
+        out = ttnn.matmul(dist, f["decode"], memory_config=mem, compute_kernel_config=cfg)
+        ttnn.deallocate(dist)
+        out = ttnn.multiply(out, f["stride"], memory_config=mem)
+        out = ttnn.add(out, f["offset"], memory_config=mem)
+        scores = ttnn.sigmoid(cls, memory_config=mem)
+        placed = ttnn.matmul(scores, f["place_cls"], memory_config=mem, compute_kernel_config=cfg)
+        ttnn.deallocate(scores)
+        out = ttnn.add(out, placed, memory_config=mem)  # [1, 1, A, 4 + nc]
+        ttnn.deallocate(placed)
+        out = ttnn.transpose(out, 2, 3, memory_config=mem)  # [1, 1, 4 + nc, A]
+        return ttnn.reshape(out, (out.shape[0], out.shape[2], out.shape[3]))
+
     def __call__(self, x, nc=80, ch=(), reg_max=16):
         nc = self.nc
         ch = self.ch
@@ -781,11 +867,8 @@ class TtDetect:
                 cls_levels.append(b)
             box = ttnn.concat(box_levels, dim=2, memory_config=_DETECT_MEM_CONFIG)  # [1, 1, A, 64]
             cls = ttnn.concat(cls_levels, dim=2, memory_config=_DETECT_MEM_CONFIG)  # [1, 1, A, nc]
-            box = ttnn.transpose(box, 2, 3, memory_config=_DETECT_MEM_CONFIG)
-            cls = ttnn.transpose(cls, 2, 3, memory_config=_DETECT_MEM_CONFIG)
-            box = ttnn.reshape(box, (box.shape[0], box.shape[2], box.shape[3]))  # [1, 64, A]
-            cls = ttnn.reshape(cls, (cls.shape[0], cls.shape[2], cls.shape[3]))  # [1, nc, A]
             x = [list(pair) for pair in zip(box_levels, cls_levels)]  # raw per-level head outputs
+            return [self._fused_dfl_decode(box, cls, reg_max), x]
         else:
             for i in range(nl):
                 a, _, _ = self.detect_cv2_modules[i](x[i])
