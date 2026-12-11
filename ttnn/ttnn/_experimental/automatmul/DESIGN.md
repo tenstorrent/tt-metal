@@ -6730,6 +6730,7 @@ first plan in the process, 10 runs in parallel, one thread each, on the Mac agai
 |---|---|---|---|---|---|
 | base (P6 313e99a7f9f) | 7.3 / 61 / 113 (9 of 22) | 8.0 / 14.8 / 145 (35 of 122) | 14.3 / 44 / 133 (106 of 166) | 9.8 / 36 / 145 (150) | - |
 | 1 the 2D bounds from per-grid terms | 5.8 / 56 / 109 (9) | 7.7 / 14.5 / 149 (35) | 5.3 / 17.2 / 118 (40) | 6.9 / 17.2 / 149 (84) | bit-identical, 332 runs |
+| 2 BANDS closed form + geometry memo | 5.9 / 81 / 145 (9) * | 7.5 / 13.3 / 152 (27) | 5.3 / 16.4 / 126 (41) | 6.7 / 16.4 / 152 (77) | 310 non-il picks same (85 BANDS prices move <= 2.9 %); il: 2 BANDS variant picks move |
 
 **Step 1, the 2D branch and bound's bounds (exact).** `lower_bound` priced each configuration from scratch: the pair
 cycles (string-keyed tables), the writer table (string-keyed), `out_write_cycles` (a memo lookup, its misses a walk of
@@ -6765,6 +6766,83 @@ clock solve), and the 1D planner that runs alongside (door_kresp 12 %). The 2D r
 prefill shapes (l70_ff1_p2k 30-41 ms, l70_ff2_p4k, q27_gateup_p4k / down_p4k 16-25 ms: about 1000 grid expansions and
 2000 estimates each) and the p128-p512 shapes whose time is the 1D planner's (q27_down_p256 / o_p512 prep 68-121 ms:
 door_kresp and the 1D strip simulation, steps 3 and 4).
+
+**Step 2, BANDS: the per-block recurrences as closed forms (`Sim::closed`).** The setup of `Sim::run` (channel rates,
+port phases, first-response latencies, reader classes, multicast resources) and its tails (exchange, epilogue, the
+write phase) stay; what replaced `weight_block` / `forward` / `ring_iter` / `res_iter` / `mc_send` and the compute loop:
+- **Weight stream** of a reader class: block b done at max(D(b), D(b mod i) + floor(b / i) L), D(b) = the port phases'
+  fluid finish of b blocks after the first (`phase_finish(ph, done0, b blk)`, exact for piecewise-constant rates),
+  i = min(slots, DEPTH) requests in flight, L the first-response latency (WLAT_NOC; the first fill at L1st0).
+- **Forward rounds** (P >= 2), per round j of Gw blocks (a handful): the reader's last block of the round is the later
+  of its stream line, the stream resumed after round j - 1's forward (FWD_SERIAL: the RISC forwards before it takes
+  the next responses; first block C_RD1 behind it, then its rate), the C_RD1 issue line and, with full slots, the
+  previous forward's flush (FWD_FLUSH_ONLY); the forward starts after it and after the previous one (fs_j) and takes
+  npart (FWD_CYC 16K + UC_FIX) (fe_j). A partner has the round at max(fs_j + w_j, fe_j) + L_NOC, where w_j is the
+  round's time on its busiest NoC0 link: its bytes plus the bytes of the other forwarders' rounds that cross that link
+  while it runs, at 64 B/clk, the rounds placed where this closed form puts them (the fixed point of these interval
+  equations by two substitutions; it replaces FWD_OVERLAP's previous-clock-iteration intervals, `fwd_iv`). With the
+  partners' slots full, round j waits for their compute of round j - slots / Gw: one round's link time, arrival and
+  compute per slots / Gw rounds.
+- **Activation chunks** of a group: A(ci) = A0 + ci lam (the last partial chunk at its own period). A0: the first
+  sender issues its ACT_AHEAD chunks, chunk 0 lands, the multicast starts (PRE / POST, the first ring credits) after
+  the groups before it on its multicast resource. lam: the latest of the multicast plus POST, the shared resource's
+  load per chunk index, the senders' page landing / S, the single sender's loop (issue return, loop top, the next
+  chunk's issue, PRE) or, with S > 1, every sender's wait for each chunk, and the ring credits after the previous
+  multicast (VALID_LAST / VALID_FIRST, MEMB_CRED, CRED_RET(1), CRED_RECV n, CRED_SEEN). MC_STARVE: a group's chunk waits
+  for its starving groups' chunk ci + ahead.
+- **Ring** (Da < NB): chunk k >= ring_c also arrives delta after the group's compute of chunk k - ring_c (credit or
+  the senders' read-ahead landing, then the multicast); the chunks after k follow at lam; taken over the last ring_c
+  chunks. Two passes: the ring term reads the members' compute from the first pass.
+- **Compute** of a member in windows of `step` blocks (KCB when spilling): its end at window w is max_j (X_j + the
+  compute of windows j..w), X_j = the later of its activation chunk and its weight block (the stream, the forward
+  round, or the partner's round), taken at the steps' first and last windows (chunks, rounds), the port-phase breaks and
+  the ends; with slots < NB the slot loop (L + a window's compute) per slots / step windows from the first window.
+- The busy cycles and multicast bytes in closed form; the forwarders' `done[NB - 1]`, the last chunk's arrival and
+  the members' compute ends hand over to the unchanged tails.
+The simulation stays behind debug hook `BANDS_SIM=1` (an offline reference; `pharn bsim=1`): with it the suite's
+picks and prices are bit-identical to the base.
+
+Same plan, same clock (`BAB=1` lab patch: every BANDS estimate of the suite priced at its solved clock by both, each
+from a fresh plan over four passes), closed / simulation - 1:
+
+| regime | n | mean | rms | min / max |
+|---|---|---|---|---|
+| P1 ks1, activation resident | 331 | -0.0000 | 0.0002 | -0.0019 / 0 |
+| P1 ks2-3 (spill), resident | 275 | +0.0008 | 0.0050 | -0.0014 / +0.039 |
+| P1 ring | 35 | -0.010 | 0.035 | -0.15 / +0.042 |
+| P2 resident / ring | 33 / 13 | -0.012 / -0.044 | 0.045 / 0.071 | -0.15 / +0.18 |
+| P3 resident / ring | 20 / 8 | -0.057 / +0.003 | 0.064 / 0.011 | -0.088 / +0.017 |
+| all | 715 | | 0.019 | |
+
+Judged on the device (hrv_glx 263925, Galaxy, sustained; the runs whose pick is BANDS, 61 non-il): simulation mean
+log(model / measured) -0.0196, rms 0.0327; closed form -0.0197, rms 0.0332; pairwise order of runs measured >= 1 %
+apart 1702 / 1727 for both. 58 of the 61 move by less than 0.3 %; the three P2 prefill runs carry the difference:
+notra_m128_k4096 prep -0.001 -> +0.019, q27_inproj_p128 prep -0.019 -> -0.034, q27_qkvg_p128 prep -0.047 -> -0.053.
+So the closed form is slightly worse on this data (+0.0005 rms), on the forwarding (P >= 2) plans only. Missing
+mechanisms, named, not fitted:
+- the forward rounds' link sharing as the simulation's clock iterations grow it (FWD_OVERLAP reads the previous
+  iteration's round intervals, so a round's window feeds back into the next iteration's overlap; at a fixed clock with
+  fresh state the simulation's P2 prices differ from its own estimates by up to 7 %): the closed form takes the
+  equations' fixed point, which sits below on the P3 resident plans (-6 %) and the q27 P2 rings;
+- the ring's credit / read-ahead path when the forward rounds pace the members (the chunk following a ring gate after
+  a whole round arrives together): taken as the gate plus the line period over the last ring_c chunks;
+- notra_m128_k4096's aside variant: at the same clock the closed form is 4.7 % below the simulation (its partners'
+  compute after the last round) yet its solved price is 2 % above the simulation's estimate, which settles at a higher
+  clock through the carried door fractions u_b (hysteresis of the iterated state, not a mechanism of the device).
+  Settling u_b at each clock (two passes per clock) moves nothing on the measured runs, so it is not taken.
+Picks: unchanged on all 310 non-il runs (85 BANDS prices move, at most 2.9 %); every measured pick is the same
+configuration, so it still beats tt as measured.
+Time: the per-block part was not where BANDS spends: its time is the setup (channel rates with the rule R walk per
+clock, standing requests, door VCs), the plan builds and bounds (shape5, layout, build, lower_bound) and the 1D
+planner's door_kresp that runs alongside. Exact speedup with it: the die geometry per thread (`geometry_ref`, the last
+16 layouts; it was rebuilt by every simulation, bound and VC assignment): BANDS median / p90 8.0 / 14.5 -> 7.5 / 13.3
+ms. Not done: the lazy BANDS build (a bound from shape5 and the layout summary that is <= lower_bound for every job
+needs the members' widths and the bank shares, which only the layout gives; the obvious shape5-level floor, the
+weight bytes over 8 channels, is the same for every job and prunes nothing).
+Il runs (22): two BANDS picks change variant: glx notra_m128_k4096 inplace P2 onerect (21.89, measured 21.35) ->
+aside (22.08; its prep run picks aside in both and measures 21.67), glx t5120_m128 inplace cs 3 -> cs 2 aside (98.99 ->
+98.84, not measured). (* The 1D rows of this and later steps moved with load on the shared Mac, not with the code:
+the 1D path is unchanged by step 2.)
 
 ## 3. Rejected or removed: do not retry
 

@@ -53,6 +53,7 @@ struct Geometry {
 std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std::array<uint32_t, 4>>& co);
 int east_anchor_of(const WeightLayout& w);
 Geometry geometry(const WeightLayout& w);
+const Geometry& geometry_ref(const WeightLayout& w);  // P7: per-thread memo of geometry(w)
 // ISR: the static request VC of each bank's weight readers for one program (_cost_bands.door_vcs): noc::assign_vcs
 // over the program's (logical reader core, bank) request routes on noc_w. -> bank -> vc
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,

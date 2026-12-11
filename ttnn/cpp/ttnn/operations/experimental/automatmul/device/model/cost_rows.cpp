@@ -39,7 +39,7 @@ using RLink = std::tuple<XY, XY, int>;
 std::optional<std::pair<double, RowsDetail>> rows_estimate(
     const WeightLayout& w, const CostEpi& epi, uint32_t M, bool in_l1, bool out_l1, std::optional<uint32_t> cb_room,
     uint32_t n1_rows) {
-    const Geometry die = geometry(w);
+    const Geometry& die = geometry_ref(w);
     Epilogue e;
     e.act = epi.act;
     e.odt = epi.odt;

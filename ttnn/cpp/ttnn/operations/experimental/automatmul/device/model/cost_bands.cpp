@@ -189,9 +189,37 @@ int east_anchor_of(const WeightLayout& w) {
 
 Geometry geometry(const WeightLayout& w) { return Geometry(east_anchor_of(w), w.gx, w.gy, w.co, w.phys_x); }
 
+// P7: the die geometry per thread (it was rebuilt on every simulation, bound and VC assignment): the last 16 layouts'
+// geometries, matched on what the constructor reads; a reference stays valid while fewer than 16 others are built
+const Geometry& geometry_ref(const WeightLayout& w) {
+    struct E {
+        int ea, gx, gy;
+        std::map<Core, std::array<uint32_t, 4>> co;
+        std::vector<int> px;
+        std::unique_ptr<Geometry> g;
+    };
+    thread_local std::array<E, 16> ring;
+    thread_local size_t next = 0;
+    const int ea = east_anchor_of(w);
+    for (auto& e : ring) {
+        if (e.g && e.ea == ea && e.gx == int(w.gx) && e.gy == int(w.gy) && e.px == w.phys_x && e.co == w.co) {
+            return *e.g;
+        }
+    }
+    E& e = ring[next];
+    next = (next + 1) % ring.size();
+    e.ea = ea;
+    e.gx = int(w.gx);
+    e.gy = int(w.gy);
+    e.co = w.co;
+    e.px = w.phys_x;
+    e.g = std::make_unique<Geometry>(ea, w.gx, w.gy, w.co, w.phys_x);
+    return *e.g;
+}
+
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
                                       int noc_w) {
-    const Geometry die = geometry(w);
+    const Geometry& die = geometry_ref(w);
     const auto& ep = noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
     std::vector<std::pair<XY, XY>> flows;
     flows.reserve(readers.size());

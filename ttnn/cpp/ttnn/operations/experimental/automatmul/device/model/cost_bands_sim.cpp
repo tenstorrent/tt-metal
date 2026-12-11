@@ -19,6 +19,9 @@
 
 #include "../amm_hw.hpp"
 #include "clock.hpp"
+#include "../amm_debug.hpp"
+#include <set>
+#include <functional>
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -198,7 +201,7 @@ struct Sim {
     const WeightLayout& w;
     const CostEpi& epi;
     Plan& pl;
-    const Geometry die;
+    const Geometry& die;
     double f, fk;
     uint32_t NB, kb, m_r, th, Ga, nchunk, Da, KCB, ks, act_tb;
     bool spill;
@@ -228,7 +231,7 @@ struct Sim {
     double busy = 0;
 
     Sim(const WeightLayout& w_, const CostEpi& e_, Plan& pl_, double f_) :
-        w(w_), epi(e_), pl(pl_), die(geometry(w_)), f(f_), fk(f_ * 1e3) {}
+        w(w_), epi(e_), pl(pl_), die(geometry_ref(w_)), f(f_), fk(f_ * 1e3) {}
 
     double us(double cyc) const { return cyc / fk; }
 
@@ -828,8 +831,645 @@ struct Sim {
         return *w_av.at(m)[b];
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // P7 step 2 (DESIGN.md 2.38): the per-block recurrences (weight_block, forward, the activation chunks, the compute
+    // loop) as closed forms. Each member's compute end is the latest of its loops' lines: a chain that delivers its
+    // first block at F and then one block per period lambda ends its last block at F + (n - 1) lambda; compute adds
+    // the rest of the blocks behind the latest arrival (max_j (X_j + the compute after j), taken at the lines' ends
+    // and break points). The weight stream (bandwidth over its port phases, DEPTH requests in flight, its slots), the
+    // forward rounds (serial on the reader's RISC, the column link shared at its stationary utilisation), the
+    // activation chunks (issue, landing, multicast on its shared resource, ring credits) each have one.
+    struct WCh {
+        double done0 = 0.0, L = 0.0;
+        uint32_t inf = 1, slots = 1;
+        bool fwd = false;
+        uint32_t Gw = 1, J = 1, npart = 0;
+        std::vector<double> fe, fs;  // forward rounds: end (after the last partner) and start, per round
+        double lam_f = INF;          // the rounds' period
+        std::vector<double> pav;     // a partner's chunk availability per round
+        std::vector<uint32_t> brk;   // blocks where the port phases change the stream's rate
+    };
+    std::vector<WCh> wch;
+    double pf(const RState& st, double t0, double x) const {
+        return (st.ph.has_value() && !st.ph->empty()) ? phase_finish(*st.ph, t0, x) : t0 + x / st.rate;
+    }
+    double dbw(size_t si, uint32_t k) const {
+        const WCh& c = wch[si];
+        return k == 0 ? c.done0 : pf(rstate[si], c.done0, double(k) * double(rstate[si].r->blk));
+    }
+    // block b of reader class si done (bandwidth line; DEPTH requests in flight: every inf blocks one more latency)
+    double w_done(size_t si, uint32_t b) const {
+        const WCh& c = wch[si];
+        double d = dbw(si, b);
+        if (b >= c.inf) {
+            d = std::max(d, dbw(si, b % c.inf) + double(b / c.inf) * c.L);
+        }
+        return d;
+    }
+    // the activation chunks of a group: chunk ci arrives at A0 + ci lam (the last, partial chunk at its own period)
+    struct ACh {
+        double A0 = 0.0, lam = 0.0, lam_last = 0.0, mc_full = 0.0;
+    };
+    std::vector<ACh> ach;
+    double a_at(int gi, uint32_t ci) const {
+        const ACh& a = ach[size_t(gi)];
+        if (ci == 0) {
+            return a.A0;
+        }
+        if (ci + 1 == nchunk) {
+            return a.A0 + double(ci - 1) * a.lam + a.lam_last;
+        }
+        return a.A0 + double(ci) * a.lam;
+    }
+    // one chunk's multicast of group gi from sender s: (its time on the resources, its issue return after the start)
+    std::pair<double, double> mc_cost(int gi, uint32_t nj, const Core& s, std::map<int, double>* per_res = nullptr) {
+        auto& gs = groups[size_t(gi)];
+        const auto& g = *gs.g;
+        const int64_t nbytes = int64_t(nj) * m_r * kb * act_tb;
+        const double k_same = g.S > 1 ? C::MC_SAME_RECT_K : 1.0;
+        double tot = 0.0, riss = 0.0;
+        bool first = true;
+        for (int ri = 0; ri < int(g.rects.size()); ++ri) {
+            const auto& rect = g.rects[ri];
+            if (rect.cores.size() == 1 && rect.cores[0] == s) {
+                continue;
+            }
+            const double Hh = gs.H.at(s)[ri];
+            const double D = double(rect.cores.size());
+            const int64_t npk = std::max<int64_t>(1, ceil_div(nbytes, C::PKT));
+            const auto [rk, kf] = mset.rk.at({gi, ri});
+            double cy = (double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
+                         double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1 + C::MC_LINK_FIX +
+                         C::MC_LINK_DEST * D);
+            if (ring_c.has_value()) {
+                cy /= C::MC_RECV_SLOW;
+            }
+            const double slow_f = ring_c.has_value() ? C::MC_RECV_SLOW : 1.0;
+            const double d = us(slow_f * cy * kf * k_same);
+            // (mc_send: the issue returns after each rectangle's first packets, MC_RISS_PKT)
+            riss += npk > 1 ? us(C::MC_FIX + C::MC_HOP * Hh + double(npk - 1) * C::PKT / 64.0 +
+                                 double(std::max<int64_t>(0, npk - 2)) * C::MC_LINK_FIX)
+                            : us(double(nbytes) / 64.0 + C::MC_FIX);
+            first = false;
+            tot += d;
+            if (per_res) {
+                (*per_res)[rk] += d;
+            }
+        }
+        return {tot, first ? 0.0 : riss};
+    }
+    void closed();
+
     std::tuple<double, double, Detail> run();
 };
+
+// P7 step 2: the closed-form chains (Sim::closed, declared in Sim)
+void Sim::closed() {
+    const double pkt = double(C::PKT);
+    // ---- compute, per member: windows of `step` blocks
+    const uint32_t step = spill ? KCB : 1;
+    const uint32_t nw = uint32_t(ceil_div(NB, step));
+    std::map<uint32_t, double> blk_c, pack_c;
+    for (const auto& [m, wd] : pl.member_w) {
+        if (!blk_c.contains(wd)) {
+            uint32_t sbh, sbw;
+            if (spill) {
+                sbw = 1;
+                for (auto d : hw::divisors(wd)) {
+                    if (d <= 8) {
+                        sbw = std::max(sbw, d);
+                    }
+                }
+                sbh = 1;
+                for (auto d : hw::divisors(m_r)) {
+                    if (d * sbw <= 8 && d <= sbw) {
+                        sbh = std::max(sbh, d);
+                    }
+                }
+            } else {
+                sbh = m_r;
+                sbw = wd;
+            }
+            blk_c[wd] = double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb) + C::C_BLK_NOC;
+            pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
+        }
+    }
+    // ---- weight chains, one per reader class
+    wch.assign(rstate.size(), WCh{});
+    for (size_t si = 0; si < rstate.size(); ++si) {
+        const RState& st = rstate[si];
+        const Reader& r = *st.r;
+        WCh& c = wch[si];
+        c.slots = r.D >= NB ? NB : r.D;
+        c.inf = std::max<uint32_t>(1, std::min(c.slots, C::DEPTH));
+        c.L = st.L1st;
+        const double L0 = (st.L1st0.has_value() ? *st.L1st0 : st.L1st) + st.H0;
+        c.done0 = std::max(L0, pf(st, 0.0, double(r.blk)));
+        if (st.ph.has_value()) {  // the blocks at which the port phases change the rate
+            double t = c.done0, bytes = 0.0;
+            for (size_t k = 1; k < st.ph->size(); ++k) {
+                const double ts = (*st.ph)[k].first;
+                if (ts <= t) {
+                    continue;
+                }
+                bytes += (ts - t) * (*st.ph)[k - 1].second;
+                t = ts;
+                const double b = bytes / double(r.blk);
+                if (b < double(NB)) {
+                    c.brk.push_back(uint32_t(b));
+                }
+            }
+        }
+        if (!r.partners.empty()) {  // forward rounds (FWD_SERIAL: the reader's RISC forwards before reading on)
+            c.fwd = true;
+            c.Gw = r.Gw;
+            c.J = uint32_t(ceil_div(NB, r.Gw));
+            c.npart = uint32_t(r.partners.size());
+            c.fe.assign(c.J, 0.0);
+            c.fs.assign(c.J, 0.0);
+            // FWD_SERIAL: the reader's RISC forwards a round before it takes the next round's responses: round j's
+            // stream resumes after round j - 1's forward (its first block C_RD1 behind it), then runs at its rate
+            double x = 0.0;  // the reader's last block of the previous round
+            for (uint32_t j = 0; j < c.J; ++j) {
+                const uint32_t k0 = j * c.Gw, k1 = std::min(NB, k0 + c.Gw);
+                const double nb_ = double(k1 - k0), blk = double(r.blk);
+                const double nbytes = nb_ * blk;
+                const double fc = double(c.npart) * us(C::FWD_CYC_16K * nbytes / pkt + 1 + C::UC_FIX);
+                double own = w_done(si, k1 - 1);
+                if (j > 0) {
+                    const double fe1 = c.fe[j - 1];
+                    own = std::max({own, pf(st, x, nbytes), pf(st, fe1 + us(C::C_RD1_16K * blk / pkt), nbytes - blk),
+                                    fe1 + us(C::C_RD1_16K * nbytes / pkt)});
+                    if (c.slots < NB) {  // FWD_FLUSH_ONLY: with its slots full the reader issues the round's reads
+                                         // after the previous round's forward has flushed
+                        const double pb = double(int64_t(std::min(NB, j * c.Gw) - (j - 1) * c.Gw) * r.blk);
+                        const double flush = c.fs[j - 1] + double(c.npart) * us(pb / 64.0 + C::UC_FIX);
+                        own = std::max(own, flush + c.L + nbytes / st.rate);
+                    }
+                }
+                x = own;
+                c.fs[j] = j > 0 ? std::max(own, c.fe[j - 1]) : own;
+                c.fe[j] = c.fs[j] + fc;
+            }
+            c.lam_f = c.J > 1 ? (c.fe[c.J - 1] - c.fe[0]) / double(c.J - 1) : INF;
+        }
+    }
+    // the forward rounds' column links: a round of B bytes reaches its partners once B and the bytes of the other
+    // forwarders' rounds that cross its busiest link at the same time have crossed it at the link's rate. Rounds are
+    // taken where the closed form puts them (round j of reader o on [fs_j, fs_j + w_j]); the round lengths w are
+    // the fixed point of these equations (two rounds of substitution from the rounds alone)
+    if (std::any_of(wch.begin(), wch.end(), [](const WCh& c) { return c.fwd; })) {
+        if (froutes.empty()) {
+            for (const auto& r2 : pl.readers) {
+                if (!r2.partners.empty()) {
+                    const XY src = die.ph(r2.core);
+                    std::set<std::pair<XY, XY>> ls;
+                    for (const auto& p : r2.partners) {
+                        for (const auto& l : Geometry::path0(src, die.ph(p))) {
+                            ls.insert(l);
+                        }
+                    }
+                    froutes.emplace_back(r2.core, std::make_pair(std::move(ls), uint32_t(r2.partners.size())));
+                }
+            }
+        }
+        const double epr = C::EP_B_PER_CLK * fk;  // B per us
+        auto cls_of = [&](const Core& cc) -> std::optional<size_t> {
+            const Core rp = rep_of.count(cc) ? rep_of.at(cc) : cc;
+            auto it = reader_of.find(rp);
+            if (it == reader_of.end() || !wch[it->second].fwd) {
+                return std::nullopt;
+            }
+            return it->second;
+        };
+        auto rbytes = [&](size_t si, uint32_t j) {
+            const WCh& c = wch[si];
+            const uint32_t k0 = j * c.Gw, k1 = std::min(NB, k0 + c.Gw);
+            return double(c.npart) * double(int64_t(k1 - k0) * rstate[si].r->blk);
+        };
+        std::vector<std::vector<double>> wl(rstate.size());
+        for (size_t si = 0; si < rstate.size(); ++si) {
+            if (wch[si].fwd) {
+                wl[si].resize(wch[si].J);
+                for (uint32_t j = 0; j < wch[si].J; ++j) {
+                    wl[si][j] = rbytes(si, j) / epr;
+                }
+            }
+        }
+        for (int it = 0; it < 2; ++it) {
+            auto nw_ = wl;
+            for (size_t si = 0; si < rstate.size(); ++si) {
+                WCh& c = wch[si];
+                if (!c.fwd) {
+                    continue;
+                }
+                const Core me = rstate[si].r->core;
+                const std::set<std::pair<XY, XY>>* mine = nullptr;
+                for (const auto& [cc, v] : froutes) {
+                    if (cc == me) {
+                        mine = &v.first;
+                    }
+                }
+                for (uint32_t j = 0; j < c.J; ++j) {
+                    const double B = rbytes(si, j);
+                    const double t0 = c.fs[j], t1 = t0 + std::max(B / epr, wl[si][j]);
+                    double worst = B;
+                    if (mine != nullptr) {
+                        for (const auto& l : *mine) {
+                            double load = B;
+                            for (const auto& [cc, v] : froutes) {
+                                if (cc == me || !v.first.count(l)) {
+                                    continue;
+                                }
+                                const auto so = cls_of(cc);
+                                if (!so) {
+                                    continue;
+                                }
+                                const WCh& o = wch[*so];
+                                for (uint32_t jj = (j > 0 ? j - 1 : 0); jj < std::min(o.J, j + 2); ++jj) {
+                                    const double a = o.fs[jj], b = a + wl[*so][jj];
+                                    const double ov = std::min(b, t1) - std::max(a, t0);
+                                    if (ov > 0 && b > a) {
+                                        load += rbytes(*so, jj) * ov / (b - a);
+                                    }
+                                }
+                            }
+                            worst = std::max(worst, load);
+                        }
+                    }
+                    nw_[si][j] = worst / epr;
+                }
+            }
+            wl.swap(nw_);
+        }
+        for (size_t si = 0; si < rstate.size(); ++si) {
+            WCh& c = wch[si];
+            if (!c.fwd) {
+                continue;
+            }
+            c.pav.assign(c.J, 0.0);
+            if (c.slots < NB && c.J > 1) {
+                // the partners' slots: round j's forward waits for the partners' compute of block k1 - 1 - slots
+                // (its slot), which runs Gw blocks after that round's arrival: per slots / Gw rounds one round's
+                // link time, its arrival and its compute (the partners' slowest block)
+                double cbp = 0.0, wbar = 0.0;
+                for (const auto& p : rstate[si].r->partners) {
+                    const Core rp = rep_of.count(p) ? rep_of.at(p) : p;
+                    if (pl.member_w.count(rp)) {
+                        cbp = std::max(cbp, us(blk_c.at(pl.member_w.at(rp))) + us(pack_c.at(pl.member_w.at(rp))) / double(step));
+                    }
+                }
+                for (uint32_t j = 0; j < c.J; ++j) {
+                    wbar += wl[si][j] / double(c.J);
+                }
+                const double per = std::max(1.0, double(c.slots) / double(c.Gw));
+                const double lam = (wbar + 2 * C::L_NOC_US + double(c.Gw) * cbp) / per;
+                for (uint32_t j = 1; j < c.J; ++j) {
+                    const double g = c.fs[0] + double(j) * lam;
+                    if (g > c.fs[j]) {
+                        c.fe[j] += g - c.fs[j];
+                        c.fs[j] = g;
+                    }
+                }
+            }
+            for (uint32_t j = 0; j < c.J; ++j) {
+                c.pav[j] = std::max(c.fs[j] + wl[si][j], c.fe[j]) + C::L_NOC_US;
+            }
+        }
+    }
+    // ---- activation chunks, one line per group
+    ach.assign(groups.size(), ACh{});
+    std::map<int, double> res_load;  // per multicast resource, the time one full chunk index takes on it
+    std::vector<std::map<int, double>> g_res(groups.size());
+    for (int gi = 0; gi < int(groups.size()); ++gi) {
+        g_res[size_t(gi)].clear();
+        mc_cost(gi, std::min(Ga, NB), groups[size_t(gi)].g->senders[0], &g_res[size_t(gi)]);
+        for (const auto& [rk, d] : g_res[size_t(gi)]) {
+            res_load[rk] += d;
+        }
+    }
+    std::map<int, double> res_first;  // the first chunks' multicasts on a shared resource, in group order
+    for (int gi = 0; gi < int(groups.size()); ++gi) {
+        auto& gs = groups[size_t(gi)];
+        const auto& g = *gs.g;
+        ACh& a = ach[size_t(gi)];
+        const uint32_t S = g.S;
+        auto chunk = [&](uint32_t ci, const Core& s) {  // (issue, landing time after issue start, landing bytes time, xm)
+            const uint32_t nj = std::min<uint32_t>(Ga, NB - ci * Ga);
+            const int64_t rows = int64_t(nj) * g.m_valid;
+            const int64_t req = rows * ((kt8 && !pl.in_l1) ? ceil_div(kb, kr) : int64_t(kb));
+            const double I = us(double(req) * cpg + double(rows) * C::C_ROW_ISSUE);
+            double lat_ = lat, cl = cpage, xm = 0.0;
+            if (!pl.in_l1) {
+                const auto t3 = page_terms(s);
+                cl = t3[0];
+                lat_ = t3[1];
+                xm = t3[2];
+            }
+            const double B = us(double(rows * kb) * cl);
+            return std::array<double, 4>{I, lat_, B, xm};
+        };
+        const Core s0 = g.senders[0];
+        // first chunk: sender 0 issues its chunks up to ACT_AHEAD, then multicasts chunk 0 once it has landed
+        double t = us(C::C_RING_TOP), land0 = 0.0;
+        uint32_t nis = 0;
+        for (uint32_t ci = 0; ci < nchunk && nis < C::ACT_AHEAD; ci += S, ++nis) {
+            const auto q = chunk(ci, s0);
+            const double t1 = t + q[0];
+            if (ci == 0) {
+                land0 = std::max(t + q[1] + q[2], t1 + q[1] + q[3]);
+            }
+            t = t1;
+        }
+        double start = std::max(t + us(C::C_RES_PRE - C::C_RES_POST), land0) + us(C::C_RES_POST);
+        const int64_t nrecv = int64_t(g.members.size()) - 1;
+        if (ring_c.has_value()) {
+            start = std::max(t + us(C::C_RING_PRE - C::C_RING_POST), land0) + us(C::C_RING_POST);
+            if (nrecv > 0) {  // the first credits (no chunk before)
+                const double v = us(C::C_MEMB_CRED);
+                start = std::max(start, std::max(v + us(C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)),
+                                                 v + us(C::C_CRED_RET1)) + us(C::C_CRED_SEEN));
+            }
+        }
+        double wait = 0.0;  // the groups before it on its resources run their first chunks first
+        for (const auto& [rk, d] : g_res[size_t(gi)]) {
+            wait = std::max(wait, res_first[rk]);
+            res_first[rk] += d;
+        }
+        const auto [mc0, riss0] = mc_cost(gi, std::min(Ga, NB), s0);
+        a.mc_full = mc0;
+        a.A0 = std::max(start, wait) + mc0 + C::L_NOC_US;
+        auto period = [&](uint32_t ci) {
+            const uint32_t nj = std::min<uint32_t>(Ga, NB - ci * Ga);
+            const Core& s = g.senders[ci % S];
+            const auto q = chunk(ci, s);
+            const auto [mc, riss] = mc_cost(gi, nj, s);
+            double lam = mc + us(ring_c.has_value() ? C::C_RING_POST : C::C_RES_POST);  // the multicast after the last
+            for (const auto& [rk, d] : g_res[size_t(gi)]) {
+                lam = std::max(lam, res_load[rk] * double(nj) / double(std::min(Ga, NB)));  // its shared resource
+            }
+            lam = std::max(lam, q[2] / double(S));  // the senders' page landing
+            if (S == 1) {  // the sender's loop: issue return, loop top, the next chunk's issue, pre
+                lam = std::max(lam, riss + us(C::C_RING_TOP) + q[0] +
+                                        us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));
+            } else {  // every sender waits for each chunk's arrival
+                lam = std::max(lam, mc + C::L_NOC_US + us(C::C_RING_TOP) +
+                                        us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));
+            }
+            if (ring_c.has_value() && nrecv > 0) {  // the credits after the previous multicast
+                lam = std::max(lam, mc + us(C::C_VALID_LAST + C::C_MEMB_CRED + C::C_CRED_RET1 + C::C_CRED_SEEN));
+                lam = std::max(lam, mc + us(C::C_VALID_FIRST + C::C_MEMB_CRED + C::C_CRED_RET +
+                                            C::C_CRED_RECV * double(nrecv) + C::C_CRED_SEEN));
+            }
+            return lam;
+        };
+        a.lam = nchunk > 1 ? period(1) : 0.0;
+        a.lam_last = nchunk > 1 ? period(nchunk - 1) : 0.0;
+    }
+    // MC_STARVE: a group's chunk waits for its starving groups' chunk ci + ahead
+    {
+        const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int gi = 0; gi < int(groups.size()); ++gi) {
+                const auto& g = *groups[size_t(gi)].g;
+                for (int ri = 0; ri < int(g.rects.size()); ++ri) {
+                    auto hi = mset.hp.find({gi, ri});
+                    if (hi == mset.hp.end()) {
+                        continue;
+                    }
+                    for (int hg : hi->second) {
+                        ACh& a = ach[size_t(gi)];
+                        a.A0 = std::max(a.A0, a_at(hg, std::min<uint32_t>(ahead, nchunk - 1)) + a.mc_full + C::L_NOC_US);
+                        a.lam = std::max(a.lam, ach[size_t(hg)].lam);
+                    }
+                }
+            }
+        }
+    }
+    // a member's compute end at window wl: the latest over its arrivals X_j (activation, weight) of X_j plus the
+    // compute from window j to wl (taken at the lines' ends and break points), and its slot loop
+    struct MInfo {
+        size_t si;
+        int gi;
+        bool is_rd;
+        double cb, cp;
+        std::set<uint32_t> cand;
+    };
+    std::map<Core, MInfo> mi;
+    for (const auto& m : members) {
+        const size_t si = reader_of.at(m);
+        const uint32_t wd = pl.member_w.at(m);
+        MInfo x{si, member_grp.at(m), rstate[si].r->core == m, us(blk_c.at(wd)), us(pack_c.at(wd)), {0, nw - 1}};
+        const WCh& c = wch[si];
+        // the arrivals are steps (a chunk's blocks together; a forward round's blocks together): every step's first
+        // window, and its last
+        for (uint32_t b0 = 0; b0 < NB; b0 += Ga) {
+            x.cand.insert(b0 / step);
+            x.cand.insert((std::min(NB, b0 + Ga) - 1) / step);
+        }
+        if (c.fwd) {
+            for (uint32_t b0 = 0; b0 < NB; b0 += c.Gw) {
+                x.cand.insert(b0 / step);
+                x.cand.insert((std::min(NB, b0 + c.Gw) - 1) / step);
+            }
+        }
+        for (uint32_t b : c.brk) {
+            x.cand.insert(std::min(nw - 1, b / step));
+            if (b / step + 1 < nw) {
+                x.cand.insert(b / step + 1);
+            }
+        }
+        mi.emplace(m, std::move(x));
+    }
+    // ring: chunk ci (>= ring_c) also arrives after the group's compute of chunk ci - ring_c, its credit or its
+    // senders' read-ahead, and its multicast (delta)
+    std::vector<double> delta(groups.size(), 0.0);
+    std::vector<std::vector<Core>> gmem(groups.size());
+    for (const auto& m : members) {
+        gmem[size_t(member_grp.at(m))].push_back(m);
+    }
+    int pass = 0;
+    std::function<double(const Core&, uint32_t)> ce_at;
+    std::function<double(int, uint32_t)> A;
+    A = [&](int gi, uint32_t ci) -> double {
+        double a = a_at(gi, ci);
+        if (pass == 1) {  // MC_STARVE: the multicast waits for its starving groups' chunk ci + ahead
+            const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
+            const auto& g = *groups[size_t(gi)].g;
+            for (int ri = 0; ri < int(g.rects.size()); ++ri) {
+                auto hi = mset.hp.find({gi, ri});
+                if (hi == mset.hp.end()) {
+                    continue;
+                }
+                for (int hg : hi->second) {
+                    if (hg != gi) {
+                        a = std::max(a, A(hg, std::min<uint32_t>(ci + ahead, nchunk - 1)) + ach[size_t(gi)].mc_full +
+                                            C::L_NOC_US);
+                    }
+                }
+            }
+        }
+        if (pass == 1 && ring_c.has_value() && ci >= *ring_c) {
+            // chunk k (>= ring_c) after the compute of chunk k - ring_c; the chunks after k follow at the line's
+            // period (the senders' issue / landing / multicast loop): the latest over the last ring_c chunks
+            pass = 0;  // (the ring term: the first pass's compute)
+            const uint32_t k0 = std::max<uint32_t>(*ring_c, ci >= *ring_c ? ci - std::min(ci - *ring_c, *ring_c) : ci);
+            for (uint32_t k = k0; k <= ci; ++k) {
+                const uint32_t lb = std::min(NB, (k - *ring_c + 1) * Ga) - 1;
+                for (const auto& m : gmem[size_t(gi)]) {
+                    a = std::max(a, ce_at(m, lb / step) + delta[size_t(gi)] + double(ci - k) * ach[size_t(gi)].lam);
+                }
+            }
+            pass = 1;
+        }
+        return a;
+    };
+    std::map<std::pair<Core, uint32_t>, double> ce_memo;  // pass 0 values (the ring's second pass reads them)
+    ce_at = [&](const Core& m, uint32_t wl) -> double {
+        if (pass == 0) {
+            auto it = ce_memo.find({m, wl});
+            if (it != ce_memo.end()) {
+                return it->second;
+            }
+        }
+        const MInfo& x = mi.at(m);
+        const WCh& c = wch[x.si];
+        auto W = [&](uint32_t b) {
+            if (!c.fwd) {
+                return w_done(x.si, b);
+            }
+            const uint32_t j = b / c.Gw;
+            return x.is_rd ? c.fe[j] : c.pav[j];
+        };
+        double ce = 0.0, ce0 = 0.0;
+        auto at = [&](uint32_t j) {
+            const uint32_t b1 = std::min(NB, (j + 1) * step);
+            return std::max(pass == 1 ? 0.0 : a_at(x.gi, (b1 - 1) / Ga), W(b1 - 1));
+        };
+        auto upto = [&](uint32_t j) {  // compute from window j through window wl
+            const uint32_t b1 = std::min(NB, (wl + 1) * step);
+            return double(b1 - j * step) * x.cb + double(wl + 1 - j) * x.cp;
+        };
+        std::vector<uint32_t> js;
+        for (uint32_t j : x.cand) {
+            if (j <= wl) {
+                js.push_back(j);
+            }
+        }
+        js.push_back(wl);
+        {  // the arrivals are steps (a forward round's blocks together, a chunk's blocks together): the latest of
+           // X_j + the compute after it lies at a step's first window: the round's and the chunk's holding wl
+            const uint32_t bl = std::min(NB, (wl + 1) * step) - 1;
+            js.push_back(((bl / Ga) * Ga) / step);
+            if (c.fwd) {
+                js.push_back(((bl / c.Gw) * c.Gw) / step);
+            }
+        }
+        for (uint32_t j : js) {
+            const uint32_t b1 = std::min(NB, (j + 1) * step);
+            double X = at(j);
+            if (pass == 1) {
+                X = std::max(X, A(x.gi, (b1 - 1) / Ga));
+            }
+            ce = std::max(ce, X + upto(j));
+            if (j == 0) {
+                ce0 = X + double(b1) * x.cb + x.cp;
+            }
+        }
+        if (c.slots < NB && wl > 0) {  // the slots: block b's read waits for block b - slots' compute
+            const double per = double(std::max<uint32_t>(1, c.slots / step));
+            const double lam_s = (c.L + double(step) * x.cb + x.cp) / per;
+            ce = std::max(ce, ce0 + double(wl) * lam_s);
+        }
+        if (pass == 0) {
+            ce_memo[{m, wl}] = ce;
+        }
+        return ce;
+    };
+    // the ring loop when the activation paces it (compute right after each chunk): its period on the line
+    if (ring_c.has_value() && *ring_c > 0) {
+        for (int gi = 0; gi < int(groups.size()); ++gi) {
+            const auto& g = *groups[size_t(gi)].g;
+            const int64_t nrecv = int64_t(g.members.size()) - 1;
+            const Core& s = g.senders[0];
+            const uint32_t nj = std::min(Ga, NB);
+            const int64_t rows = int64_t(nj) * g.m_valid;
+            const int64_t req = rows * ((kt8 && !pl.in_l1) ? ceil_div(kb, kr) : int64_t(kb));
+            double lat_ = lat, cl = cpage, xm = 0.0;
+            if (!pl.in_l1) {
+                const auto t3 = page_terms(s);
+                cl = t3[0];
+                lat_ = t3[1];
+                xm = t3[2];
+            }
+            const double I = us(double(req) * cpg + double(rows) * C::C_ROW_ISSUE);
+            const double land = us(C::C_RA_STEP) + std::max(lat_ + us(double(rows * kb) * cl), I + lat_ + xm) +
+                                us(C::C_RING_POST);
+            double cred = us(C::C_RING_PRE);
+            if (nrecv > 0) {
+                cred = std::max(cred, us(std::max(C::C_CRED_RET1, C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)) +
+                                         C::C_CRED_SEEN));
+            }
+            auto xi = xcg.find(gi);
+            if (xi != xcg.end() && nrecv > 0) {  // MC_XCRED: the credit waits out a multicast of a group sharing its
+                                                 // resource that overlaps the credit window
+                for (int gj : xi->second) {
+                    cred = std::max(cred, ach[size_t(gj)].mc_full + us(C::C_CRED_RET1 + C::C_CRED_SEEN));
+                }
+            }
+            delta[size_t(gi)] = std::max(cred, land) + ach[size_t(gi)].mc_full + C::L_NOC_US;
+            double cbm = 0.0;
+            for (const auto& m : gmem[size_t(gi)]) {
+                cbm = std::max(cbm, mi.at(m).cb + mi.at(m).cp / double(step));
+            }
+            ACh& a = ach[size_t(gi)];
+            const double lr = (double(nj) * cbm + delta[size_t(gi)]) / double(*ring_c);
+            a.lam = std::max(a.lam, lr);
+            a.lam_last = std::max(a.lam_last, lr);
+        }
+    }
+    for (const auto& m : members) {
+        ce_at(m, nw - 1);
+    }
+    if (ring_c.has_value()) {
+        pass = 1;
+    }
+    for (const auto& m : members) {
+        const uint32_t wd = pl.member_w.at(m);
+        comp_end[m] = ce_at(m, nw - 1);
+        busy += (double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd)) * mult.at(m);
+    }
+    for (int gi = 0; gi < int(groups.size()); ++gi) {
+        groups[size_t(gi)].chunk_arr[nchunk - 1] = A(gi, nchunk - 1);
+    }
+    pass = 0;
+    for (size_t si = 0; si < rstate.size(); ++si) {
+        const WCh& c = wch[si];
+        rstate[si].done[NB - 1] = c.fwd ? std::max(w_done(si, NB - 1), c.fs[c.J - 1]) : w_done(si, NB - 1);
+    }
+    // the multicast bytes (det.noc_bytes): every non-solo rectangle carries every block's activation once
+    for (int gi = 0; gi < int(groups.size()); ++gi) {
+        const auto& g = *groups[size_t(gi)].g;
+        for (const auto& rect : g.rects) {
+            if (rect.cores.size() == 1 &&
+                std::find(g.senders.begin(), g.senders.end(), rect.cores[0]) != g.senders.end()) {
+                continue;
+            }
+            mc_bytes += double(int64_t(NB) * m_r * kb * act_tb);
+        }
+    }
+}
+
+// P7: AMM_DEBUG BANDS_SIM=1 prices BANDS by the per-block simulation (A / B only, an offline reference)
+bool bands_sim() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("BANDS_SIM", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 
 std::tuple<double, double, Detail> Sim::run() {
     NB = pl.NB;
@@ -1029,6 +1669,9 @@ std::tuple<double, double, Detail> Sim::run() {
     kr = w.kr;
     cpg = pl.in_l1 ? C::C_PG_ISSUE_L1 : C::C_PG_ISSUE_DRAM;
 
+    if (!bands_sim()) {
+        closed();
+    } else {
     // ---- compute
     const uint32_t step = spill ? KCB : 1;
     std::map<uint32_t, double> blk_cyc, pack;
@@ -1081,6 +1724,8 @@ std::tuple<double, double, Detail> Sim::run() {
                 pop.at(m)[bb] = ce;
             }
         }
+    }
+
     }
 
     // ---- tails
@@ -1332,7 +1977,7 @@ std::tuple<double, double, Detail> simulate(const WeightLayout& w, const CostEpi
 
 double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     const double f = C::F_MAX;
-    const Geometry die = geometry(w);
+    const Geometry& die = geometry_ref(w);
     const auto [ch_b, bank_eff] = channel_rates(w, die, pl, f);
     double t_bank = 0;
     for (int b = 0; b < 8; ++b) {
