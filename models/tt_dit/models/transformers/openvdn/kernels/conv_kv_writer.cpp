@@ -2,15 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer for conv_kv_compute.cpp: per output frame f and own tile row (a .. a + n - 1), the NG group tiles (from g0)
-// of head h to the features `[F, H, S, 128]` bf16 tiled, page ((f H + h) RT + row) 4 + g. Rows at or past S (the
-// last tile row's pad) are zeroed in L1 first, so the features' pad rows are zero as the statistics expect.
+// Writer of conv_kv_features (kernels_openvdn.py): per output frame f and own tile row (a .. a + n - 1), the NG group
+// tiles (from g0) of head h to the features `[F, H, S, 128]` bf16 tiled, page ((f H + h) RT + row) 4 + g. Rows at or
+// past S (the last tile row's pad) are zeroed in L1 first, so the features' pad rows are zero as the statistics
+// expect.
 //
 // L1 (compile-time): the tiles stay in this core's own L1, in a per-core buffer at the output address (the same on
 // every core): tile ((f n + r) NG + gi), for the statistics kernel to read over the NoC (frame_stats_l1_reader.cpp).
 //
-// Compile-time args: frames, heads, RT, S, NG, DEBUG, L1, then the tensor accessor args of the output.
-// Common runtime args: output address. Runtime args: head, g0, a, n.
+// Compile-time args: frames, heads, RT, S, NG, DEBUG (timing test only: bit 7 no output writes), L1, then the tensor
+// accessor args of the output. Common runtime args: output address. Runtime args: head, g0, a, n.
 
 #include <stdint.h>
 
@@ -31,7 +32,7 @@ void kernel_main() {
     constexpr uint32_t RT = get_compile_time_arg_val(2);
     constexpr uint32_t S = get_compile_time_arg_val(3);
     constexpr uint32_t NG = get_compile_time_arg_val(4);
-    constexpr uint32_t DEBUG = get_compile_time_arg_val(5);  // bit 7: no DRAM writes (timing experiment)
+    constexpr uint32_t DEBUG = get_compile_time_arg_val(5);
     constexpr bool L1 = get_compile_time_arg_val(6) != 0;
     constexpr auto out_args = TensorAccessorArgs<7>();
 
@@ -46,10 +47,7 @@ void kernel_main() {
         for (uint32_t r = 0; r < n; ++r) {
             const uint32_t row = a + r;
             const uint32_t valid = S > 32 * row ? (S - 32 * row < 32 ? S - 32 * row : 32) : 0;
-            {
-                DeviceZoneScopedN("WR-WAIT");
-                cb_wait_front(cb_out, NG);
-            }
+            cb_wait_front(cb_out, NG);
             const uint32_t l1 = get_read_ptr(cb_out);
             for (uint32_t gi = 0; gi < NG; ++gi) {
                 for (uint32_t t = valid; t < 32; ++t) {
