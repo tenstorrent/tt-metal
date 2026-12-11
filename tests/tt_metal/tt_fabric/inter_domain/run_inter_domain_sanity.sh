@@ -9,6 +9,9 @@
 #     its scatter check needs bandwidth telemetry (it skips without, and the full set overflows the router binary):
 #     TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH".
 #     One domain on fewer planes: MGD_1=tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto
+# TEST=Cleanup<Case> runs test_inter_domain_cleanup.cpp, one mesh per domain; TT_INTER_DOMAIN_FAILED_ID names the
+# domain that hangs (default 2).
+# Fails unless each domain's log shows at least one test run, an OK line for every test run, and no test skipped.
 set -u
 : "${TT_METAL_HOME:?}"
 A=$1
@@ -55,5 +58,15 @@ ra=$?
 wait $pb
 rb=$?
 echo "domain 1 ($A) rc=$ra, domain 2 ($B) rc=$rb, logs in $DIR"
-[[ $ra -eq 0 && $rb -eq 0 ]] || grep -vh "^ --- " "$DIR"/d1.log "$DIR"/d2.log
-[[ $ra -eq 0 && $rb -eq 0 ]]
+ok=$([[ $ra -eq 0 && $rb -eq 0 ]] && echo 1 || echo 0)
+for d in 1 2; do
+    ran=$(grep -c '\[ RUN      \] ' "$DIR/d$d.log")
+    passed=$(grep -c '\[       OK \] ' "$DIR/d$d.log")
+    skipped=$(grep -c '\[  SKIPPED \] ' "$DIR/d$d.log")
+    if [[ ${ran:-0} -eq 0 || ${passed:-0} -ne ${ran:-0} || ${skipped:-0} -ne 0 ]]; then
+        echo "domain $d: ${ran:-0} tests run, ${passed:-0} OK, ${skipped:-0} skipped lines"
+        ok=0
+    fi
+done
+[[ $ok -eq 1 ]] || grep -vh "^ --- " "$DIR"/d1.log "$DIR"/d2.log
+[[ $ok -eq 1 ]]

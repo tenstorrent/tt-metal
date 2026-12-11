@@ -161,7 +161,7 @@ std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t> packets_sent(
                 }
             }
         } catch (const std::exception& e) {
-            log_error(tt::LogTest, "{}: no telemetry: {}", node, e.what());
+            ADD_FAILURE() << node << ": no telemetry: " << e.what();
         }
     }
     return sent;
@@ -202,9 +202,11 @@ void run(Mode mode) {
     const auto my_rank = control_plane.get_local_host_rank_id_binding();
     // a process: its domain, mesh and host rank
     using Process = std::tuple<uint32_t, uint32_t, uint32_t>;
+    // named per test: the tests of one gtest run share TT_INTER_DOMAIN_DIR, and a file never goes away
+    const std::string test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
     auto file = [&](const Process& p, const std::string& what) {
         const auto& [d, m, r] = p;
-        return dir / fmt::format("d{}.m{}.r{}.{}", d, m, r, what);
+        return dir / fmt::format("d{}.m{}.r{}.{}.{}", d, m, r, test, what);
     };
     auto mine = [&](const std::string& what) { return file({*domain, my_mesh, *my_rank}, what); };
     auto processes = [&](uint32_t d) {
@@ -256,7 +258,7 @@ void run(Mode mode) {
             .chip = port.node.chip_id,
             .plane = port.plane,
             .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
-        EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+        EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
     }
     for (const auto& [asic, dev] : device_of) {
         const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
@@ -342,7 +344,7 @@ void run(Mode mode) {
                 cable.peer.asic,
                 cable.peer.chan);
             connect_inter_domain(*cable.port, *domain, cable.peer.md);
-            EXPECT_EQ(get_inter_domain_state(*cable.port), InterDomainState::SERVICE_TRAFFIC);
+            EXPECT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::SERVICE_TRAFFIC);
         }
         // a cable router's worker credits and first stream registers (its receivers', then credits): idle now, and
         // again once its traffic has drained
@@ -579,6 +581,9 @@ void run(Mode mode) {
             }
             EXPECT_EQ(checked, device_of.size() * senders.size())
                 << "round " << round << ": every sending peer chip to each here";
+        } else {
+            EXPECT_EQ(checked, device_of.size() * cables.size())
+                << "round " << round << ": every cable's peer exit chip to each here";
         }
 
         if (check_routes) {
@@ -638,6 +643,15 @@ void run(Mode mode) {
                     << "round " << round << ": " << link.first << " -> " << link.second;
                 ++links;
             }
+            for (const auto& route : predicted) {
+                const FabricNodeId& from = route.first.first;
+                const FabricNodeId& to = route.first.second;
+                const bool here =
+                    std::any_of(node_of.begin(), node_of.end(), [&](const auto& kv) { return kv.second == from; });
+                EXPECT_TRUE(!here || measured.contains(route.first))
+                    << "round " << round << ": no telemetry for " << from << " -> " << to << ", which VC2 routes "
+                    << route.second << " packets over";
+            }
             log_info(
                 tt::LogTest,
                 "domain {} mesh {} round {}: {} links match VC2's routes over the {}x{} domain, longest {} hops",
@@ -672,7 +686,7 @@ void run(Mode mode) {
         for (const auto& [_, cable] : cables) {
             if (cable.port) {
                 disconnect_inter_domain(*cable.port);
-                EXPECT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
+                EXPECT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::DRAIN);
             }
         }
         step("done");
