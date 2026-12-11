@@ -970,6 +970,8 @@ class OpenVDNLinearBranch(Module):
                     kernels.readout_fused(
                         q_heads, state, self._norm_rows(), out, gate_rows=gate_rows, prep=prep, **place
                     )
+                    if prep is not None:
+                        prep.release()  # the q features and gate it left in the readout cores' L1
                 else:
                     kernels.readout_fused(
                         q_heads,
@@ -984,6 +986,8 @@ class OpenVDNLinearBranch(Module):
                 return out
             out = self._readout_rows(total, q_heads.shape[-1])
             kernels.readout_fused(q_heads, state, self._norm_rows(), out, prep=prep, **place)
+            if prep is not None:
+                prep.release()
             mark("readout")
             return out
 

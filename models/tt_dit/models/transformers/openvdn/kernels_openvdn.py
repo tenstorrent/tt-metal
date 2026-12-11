@@ -1591,13 +1591,16 @@ def readout(
 class ReadoutPrep:
     """The readout's state-independent part (readout_prep_*.cpp): per unit (frame, head, 32 q rows) the q features
     `bf16(l2_normalize(silu(q)))` and, with `gate_rows`, the gate `bf16(sigmoid(bf16(gate_down @ Wg + b)))`, as
-    `readout_fused` computes them, into unit-major `[1, 1, 32 units, 128]` bf16 tensors (`features`, `gate`) that
-    `readout_fused(..., prep=...)` reads. Launched beside the delta solve on the cores it leaves free
-    (`delta_solve(..., companion=prep)`), or alone (`launch()`).
+    `readout_fused` computes them, for `readout_fused(..., prep=...)`. Launched beside the delta solve on the cores
+    it leaves free (`delta_solve(..., companion=prep)`), or alone (`launch()`).
+
+    l1 (default): into the L1 of the cores that read each unit out (`readout_fused`'s split), slot by slot, 8 tiles a
+    unit (features, gate), in one height-sharded L1 buffer on every grid core (`features` = `gate` = that buffer;
+    `release()` frees it after the readout). Otherwise unit-major `[1, 1, 32 units, 128]` bf16 DRAM tensors.
 
     q_rows, row0, frame_stride: as `readout_fused`; frames x heads (q_rows' width / 128) groups."""
 
-    def __init__(self, q_rows, *, frames: int, row0: int, frame_stride: int, gate_rows=None):
+    def __init__(self, q_rows, *, frames: int, row0: int, frame_stride: int, gate_rows=None, l1: bool = True):
         assert q_rows.dtype == ttnn.bfloat16 and row0 % TILE == 0 and frame_stride % TILE == 0
         self.device = q_rows.device()
         self.q_rows, self.gate_rows = q_rows, gate_rows
@@ -1606,19 +1609,54 @@ class ReadoutPrep:
         self.row0, self.frame_stride = row0, frame_stride
         self.units = frames * self.heads * self.rt
         self.gated = gate_rows is not None
-        shape = [1, 1, self.units * TILE, 128]
-        self.features = ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
-        self.gate = (
-            ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG) if self.gated else None
-        )
-        self.key = ("readout_prep", self.units, self.heads, self.rt, self.gated, VDN_SFPU_TAG, tuple(_zone_defines()))
+        self.l1 = l1
+        if l1:
+            grid = self.device.compute_with_storage_grid_size()
+            total = grid.x * grid.y
+            readout_cores = min(self.units, total)
+            slots = -(-self.units // readout_cores)
+            words = slots * 2 * 4 * BF16_TILE_BYTES // 4
+            all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+            self.buffer = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([total, words]),
+                ttnn.uint32,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.device,
+                ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(all_cores, [1, words], ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
+            cores, _ = _cores(self.device, readout_cores)
+            table = []
+            for c in cores:
+                xy = self.device.worker_core_from_logical_core(c)
+                table.append(xy.x | (xy.y << 8))
+            self.features, self.gate = self.buffer, (self.buffer if self.gated else None)
+            l1_common = [self.buffer.buffer_address(), self.units, readout_cores] + table
+        else:
+            shape = [1, 1, self.units * TILE, 128]
+            self.features = ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+            self.gate = (
+                ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+                if self.gated
+                else None
+            )
+            l1_common = []
+        self.key = (
+            "readout_prep", self.units, self.heads, self.rt, self.gated, l1, VDN_SFPU_TAG, tuple(_zone_defines()),
+        )  # fmt: skip
         down, wg, bg = gate_rows if self.gated else (q_rows, q_rows, q_rows)
-        self.io = [q_rows] + ([down, wg, bg, self.gate] if self.gated else []) + [self.features]
+        self.io = [q_rows] + ([down, wg, bg] if self.gated else []) + [self.features]
+        if self.gated and not l1:
+            self.io.append(self.gate)
         self._reader_common = [
             q_rows.buffer_address(), down.buffer_address(), wg.buffer_address(), bg.buffer_address(),
             self.heads, self.rt, row0 // TILE, frame_stride // TILE,
         ]  # fmt: skip
         self._writer_common = [self.features.buffer_address(), (self.gate or self.features).buffer_address()]
+        self._writer_common += l1_common
 
     def program(self, device, first_core: int) -> tuple[list, list]:
         """Kernels and circular buffers on the grid's cores from `first_core` (row-major) to the last."""
@@ -1661,7 +1699,7 @@ class ReadoutPrep:
                 kernel_source=f"{KERNEL_DIR}/readout_prep_writer.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
-                compile_time_args=[int(self.gated)] + _accessor_args(self.features, self.gate or self.features),
+                compile_time_args=[int(self.gated), int(self.l1)] + _accessor_args(self.features, self.gate or self.features),
                 runtime_args=dm_rt,
                 config=ttnn.WriterConfigDescriptor(),
             ),
@@ -1683,6 +1721,11 @@ class ReadoutPrep:
         """This call's buffer addresses into `program`'s kernels (reader, writer, compute from `first_kernel`)."""
         prog.kernels[first_kernel].common_runtime_args = list(self._reader_common)
         prog.kernels[first_kernel + 1].common_runtime_args = list(self._writer_common)
+
+    def release(self) -> None:
+        """Frees the L1 buffer (after the readout)."""
+        if self.l1:
+            ttnn.deallocate(self.buffer)
 
     def launch(self, first_core: int = 0) -> None:
         """Alone, on the grid's cores from `first_core` on."""
@@ -1734,7 +1777,7 @@ def readout_fused(
     assert row0 % TILE == 0 and frame_stride % TILE == 0
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
-    features = prep is not None
+    features = 0 if prep is None else 2 if prep.l1 else 1
     if features:
         assert (prep.units, prep.gated) == (frames * heads * rt, gate_kind == 2), "prep for other rows"
         q_src, gate, gate_rows, gate_kind = prep.features, prep.gate, None, 1 if prep.gated else 0
@@ -1794,7 +1837,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[gate_kind, int(pre_split), int(features)]
+            compile_time_args=[gate_kind, int(pre_split), features]
             + _accessor_args(q_src, state, weight_rows, gate_args)
             + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:]))
             + _accessor_args(state_lo),
@@ -1813,7 +1856,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[gate_kind, int(pre_split), VDN_SFPU_TAG, int(features)],
+            compile_time_args=[gate_kind, int(pre_split), VDN_SFPU_TAG, int(features != 0)],
             runtime_args=compute_rt,
             defines=zone_defines,
             config=config,

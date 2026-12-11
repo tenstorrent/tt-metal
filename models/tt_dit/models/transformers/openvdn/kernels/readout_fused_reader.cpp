@@ -16,7 +16,8 @@
 // GATE 1: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns), 4 tiles a unit into cb_g.
 // GATE 2: the gate_down rows `[1, 1, R, 128]` bf16, 4 tiles a unit into cb_d, and once gate_up's weight
 //    `[128, h 128]` and bias `[1, h 128]` (bias in row 0 of each tile) for this device's heads, bf16.
-// FEATURES: instead of q (and the gate), the q features and the gate from readout_prep (unit-major
+// FEATURES 2: the same from this core's L1, where readout_prep wrote them (slot u - first, 8 tiles each).
+// FEATURES 1: instead of q (and the gate), the q features and the gate from readout_prep (unit-major
 //    `[1, 1, 32 units, 128]` bf16, pages 4 u ..), 4 tiles a unit into cb_qn (and cb_g).
 //
 // Compile-time args: GATE, PRE_SPLIT, FEATURES, then the tensor accessor args of q, state (hi), w, gate (or gate_down), gate_up
@@ -66,7 +67,7 @@ void kernel_main() {
 
     constexpr uint32_t GATE = get_compile_time_arg_val(0);
     constexpr bool PRE_SPLIT = get_compile_time_arg_val(1) != 0;
-    constexpr bool FEATURES = get_compile_time_arg_val(2) != 0;
+    constexpr uint32_t FEATURES = get_compile_time_arg_val(2);
     constexpr auto q_args = TensorAccessorArgs<3>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
@@ -173,7 +174,16 @@ void kernel_main() {
         if constexpr (GATE != 0) {
             g_buf.reserve_back(HEAD_TILES);
         }
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+        if constexpr (FEATURES == 2) {
+            // This core's slot u - first of the prep's L1 buffer (q_addr): features, then the gate.
+            const uint64_t src = get_noc_addr(q_addr + (u - first) * 2 * HEAD_TILES * q_bytes);
+            noc_async_read(src, q_buf.get_write_ptr(), HEAD_TILES * q_bytes);
+            if constexpr (GATE != 0) {
+                noc_async_read(src + HEAD_TILES * q_bytes, g_buf.get_write_ptr(), HEAD_TILES * q_bytes);
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t c = 0; c < HEAD_TILES && FEATURES != 2; ++c) {
             noc.async_read(
                 q,
                 q_buf,
