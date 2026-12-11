@@ -81,7 +81,6 @@ private:
         bool stall_before_program,
         const PerDeviceRuntimeArgs& per_device_runtime_args,
         const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved);
-    // Counts program command bytes written to devices, when host transfer stats are on.
     void add_program_config_bytes(uint64_t bytes);
     // A workload's device writes, collected to fan out across dispatch_thread_pool_.
     struct ProgramWrite {
