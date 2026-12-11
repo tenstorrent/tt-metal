@@ -66,11 +66,11 @@ def loop(monkeypatch):
         words.append(sentinel_words(SHUTDOWN_WORD, F))
         it = iter(words)
 
-        def socket_next(service, sockets, n_mtp=0, stage_metadata=None):
+        def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
             return _Tensor(), None, runner._meta_from_words(next(it))
 
         monkeypatch.setattr(runner, "_socket_next", socket_next)
-        runner.run_request_loop(
+        return runner.run_request_loop(
             runtime,
             None,
             0,
@@ -100,6 +100,13 @@ def test_request_id_counts_forwards(loop):
         (1, FORWARDS[1]),
         (2, FORWARDS[2]),
     ]
+
+
+def test_request_loop_returns_each_slots_served_extent(loop):
+    # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
+    # largest end; empty chunk positions of a packed forward reach none.
+    extents = loop(_PackedRuntime(), FORWARDS, supports_packed_forward=True)
+    assert extents == {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}
 
 
 MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(range(32)))]]
@@ -262,6 +269,82 @@ def test_a_refused_forward_shuts_down_the_next_rank(loop, monkeypatch, expect_er
         loop(runtime, [split], supports_packed_forward=True, num_ranks=2, d2d_out=d2d_out)
     assert shutdowns == [d2d_out]
     assert runtime.calls == []
+
+
+def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatch):
+    """PREFILL_D2D_TIMING on a fake clock: per chunk, post is stamped after the previous forward and its event, before
+    the metadata read; recv after that read; free after the lease reclaim and its event, before the forward. The
+    shutdown record's post ends the last forward. The summary's stage and boundary times are differences of these
+    stamps (ci/summarize_ci_run.py), so a stamp in the wrong place gives wrong times without failing."""
+    import re
+
+    from loguru import logger
+
+    _configure(monkeypatch, supports_packed_forward=True)
+    monkeypatch.setattr(runner, "D2D_TIMING", True)
+    now = [0]
+    events = []  # (what, clock value when it happened)
+
+    def perf_counter():
+        now[0] += 1
+        return float(now[0])
+
+    monkeypatch.setattr(runner, "time", SimpleNamespace(perf_counter=perf_counter, time=lambda: 0.0))
+    recorded, synced = [], []
+
+    def record_event(device):
+        recorded.append(object())
+        return recorded[-1]
+
+    monkeypatch.setattr(runner.ttnn, "record_event", record_event)
+    monkeypatch.setattr(runner.ttnn, "event_synchronize", synced.append)
+    monkeypatch.setattr(runner, "_lease_reclaim", lambda *a: events.append(("reclaim", now[0])))
+    words = iter(
+        [forward_metadata_words(pad_chunks(f, F), F) for f in FORWARDS[:2]] + [sentinel_words(SHUTDOWN_WORD, F)]
+    )
+
+    def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
+        before_read()
+        events.append(("read", now[0]))
+        return _Tensor(), None, runner._meta_from_words(next(words))
+
+    monkeypatch.setattr(runner, "_socket_next", socket_next)
+
+    class _Timed(_PackedRuntime):
+        def prefill_forward(self, *args, **kwargs):
+            events.append(("forward", now[0]))
+
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), format="{message}")
+    try:
+        runner.run_request_loop(
+            _Timed(),
+            None,
+            0,
+            2,
+            d2d_rows=0,
+            d2d_width=0,
+            h2d_service=object(),
+            sockets=runner.SocketBuffers(metadata=None),
+        )
+    finally:
+        logger.remove(sink)
+
+    stamps = [
+        tuple(float(v) for v in m.groups())
+        for m in (re.search(r"D2D_TIMING c=\d+ .* post=(\S+) recv=(\S+) free=(\S+)", line) for line in lines)
+        if m
+    ]
+    at = {kind: [t for k, t in events if k == kind] for kind in ("read", "reclaim", "forward")}
+    assert len(stamps) == 3 and len(at["read"]) == 3 and len(at["forward"]) == 2  # two forwards, then shutdown
+    for c, (post, recv, free) in enumerate(stamps):
+        if c:
+            assert at["forward"][c - 1] < post, f"chunk {c}: post stamped before the previous forward"
+        assert post <= at["read"][c] < recv <= at["reclaim"][c] < free, f"chunk {c}: stamps out of order"
+        if c < 2:
+            assert free <= at["forward"][c], f"chunk {c}: free stamped after the forward started"
+    # Each wait synchronizes on the event it means: post on the one recorded at the loop top, free on a fresh one.
+    assert synced == recorded and len(recorded) == 6
 
 
 def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkeypatch):
@@ -489,7 +572,7 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
     monkeypatch.setattr(
         runner,
         "_d2d_recv",
-        lambda d2d_in, sockets, stage_metadata=None: (
+        lambda d2d_in, sockets, stage_metadata=None, before_read=None: (
             _Act([1, 1, F * rows, hidden]),
             [],
             runner._meta_from_words(next(it)),
@@ -611,7 +694,7 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
     forwards = FORWARDS[:2]
     levels_by_forward = iter([(1, 1, 0, 0), (1, 0, 0, 0)])
 
-    def socket_next(service, sockets, n_mtp=0, stage_metadata=None):
+    def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
         return _Tensor(), mtp_tokens, runner._meta_from_words(next(words))
 
     _configure(monkeypatch, supports_packed_forward=True)

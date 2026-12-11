@@ -23,7 +23,7 @@ from loguru import logger
 from tracy import signpost
 
 import ttnn
-from models.common.sampling.generator import SamplingGenerator
+from models.common.sampling.generator import SamplingGenerator, SeedManager
 from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.config import gemma4_kv_bfp8_enabled
 from models.demos.gemma4.tt.attention import Gemma4AttentionConfig, flush_deferred_bounded_fills
@@ -266,7 +266,48 @@ def lane_page_table_device_rows(host_rows: int, lanes: int, lane_slots: int) -> 
     return lane_slots
 
 
-class _LaneSamplingGenerator(SamplingGenerator):
+class _Gemma4HostSeedManager(SeedManager):
+    """The Gemma 4 sampler's seed manager: an unseeded DRAWING step pushes one host seed per slot every step.
+
+    ``TTSampling`` draws the sampled token on every device replica into its own copy of the decode token-feedback
+    buffer; the host returns device 0's and the next decode step embeds each device's own copy. For an all-unseeded
+    batch the stock ``SeedManager`` pushes one entropy seed, then SKIP, then nothing, so each device's PRNG advances on
+    its own; in the Gemma 4 serving step the replicas' PRNG states drift apart and the replicas draw different tokens,
+    so the model continues from a token the client never saw ("was joined joined by", "left of of the frame"). The
+    device work that breaks the replicas' PRNG continuity is not identified: the stand-alone sampler stays in sync
+    (32 devices, 48 unseeded steps), so this manager removes the dependency instead of a root fix in the step.
+    Served 31B / 12B Galaxy engines, 2026-12-07: 12 / 73 adjacent repeated words in ~20K / ~24K unseeded sampled
+    words before, 0 / 0 with this manager; decode tok/s within noise. Explicit request seeds already get a host seed
+    every step.
+
+    A drawing step's seed tensor changes every step, so it reports ``has_active_request_seed`` and samples eagerly
+    (``SamplingGenerator.sample``), as explicit seeds do; a force-argmax (all-greedy) step reads no seed and keeps the
+    stock path, its trace and no per-step copy. The subclass adds no state (``_Gemma4SamplingGenerator`` re-classes
+    the stock manager).
+    """
+
+    def get_new_values(self, empty_slots=None, replicate_seeds=False):
+        if self._seed_active or self.tt_sampling.force_argmax_sampling:
+            return super().get_new_values(empty_slots, replicate_seeds=replicate_seeds)
+        new_seeds = [self._next_device_seed_from_rng(self.rngs[slot]) for slot in range(self.max_batch_size)]
+        self.write_device_seed_values(new_seeds)
+        self._reseted = False
+        self._needs_skip = False
+        self._active_request_seed = True
+        return tuple(new_seeds)
+
+
+class _Gemma4SamplingGenerator(SamplingGenerator):
+    """Gemma 4's on-device sampler: the stock ``SamplingGenerator`` with a ``_Gemma4HostSeedManager``."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # re-class, not rebuild: every field and constructor argument of the stock manager carries over
+        assert type(self.seed_manager) is SeedManager, type(self.seed_manager)
+        self.seed_manager.__class__ = _Gemma4HostSeedManager
+
+
+class _LaneSamplingGenerator(_Gemma4SamplingGenerator):
     """The lane engine's on-device sampler. ``apply_prefill_state`` receives the lane engine's GLOBAL slot
     (``lane * lane_slots + row``: the shared prefill loop passes ``user_id % max_batch_size`` with the lanes'
     folded batch, e.g. 128). The seed state spans that whole batch (32 rows x the lane groups) and keeps the
@@ -301,13 +342,15 @@ def sampling_trace_default(mesh_device, mesh_config=None) -> bool:
     ``Gemma4Model._tt_disable_sampling_trace`` is the inverse. The shared generator captures a sampling trace at
     every decode-trace capture already; Gemma4 never replayed it (#48037: one trace for every decode bucket, bound
     to the bucket that captured it). With this on the mixin keys the sampling traces by decode bucket, captures the
-    plain keys (greedy = force-argmax, and sampled) during the warmup sweep and replays them; requests with an
+    plain greedy (force-argmax) keys during the warmup sweep and replays them (a sampled key samples eagerly: its
+    seeds change every step, ``_Gemma4HostSeedManager``); requests with an
     explicit seed, penalties, log probs or a grammar mask keep the eager sampler (the seed tensor is rewritten
     every token on the host), as does any key without a captured trace outside the warmup (no capture under load).
     ``GEMMA4_SAMPLING_TRACE=1|0`` overrides. Policy when unset: on for the Blackhole mesh shapes in
     ``SAMPLING_TRACE_DEFAULT_SHAPES`` (none: on the 12B 1x4 QB2 block the replay lost at single-user sampled, TTFT
-    99 -> 206 ms with decode-trace re-captures), off elsewhere. Never on the lane engine or a fractured mesh, whatever the
-    env says (the lane sampler groups rows per lane column; the fracture-aware sampler drops the top-k programs).
+    99 -> 206 ms with decode-trace re-captures, measured while the sampled key still replayed), off elsewhere. Never
+    on the lane engine or a fractured mesh, whatever the env says (the lane sampler groups rows per lane column; the
+    fracture-aware sampler drops the top-k programs).
     """
     if mesh_config is not None and (
         getattr(mesh_config, "lane_sharded", False) or getattr(mesh_config, "weight_fracture", False)
@@ -932,7 +975,7 @@ class Gemma4Model:
                     }
                 sampling_tt_ccl = TT_CCL(mesh_device)
                 # the lane engine's prefill slots are global (lane * lane_slots + row): see _LaneSamplingGenerator
-                self.sampling = (_LaneSamplingGenerator if _lanes_on else SamplingGenerator)(
+                self.sampling = (_LaneSamplingGenerator if _lanes_on else _Gemma4SamplingGenerator)(
                     args=sampling_args,
                     mesh_device=mesh_device,
                     tt_ccl=sampling_tt_ccl,

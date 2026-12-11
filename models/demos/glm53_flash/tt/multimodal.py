@@ -33,7 +33,9 @@ that bookkeeping (which image-token rows belong to which item, chunk splitting) 
   of it (the served adapter's 16 K chunks; an item straddling a chunk boundary takes its rows chunk by chunk);
 * ``prefill_multimodal``: the layers from the whole-prompt streams, same return as the text ``prefill``;
 * ``VisionRuntime``: the served adapter's tower (resident on the mesh, or built per request from host-cached
-  weights inside the prefill reserve: the 1 M profile), its warm-up and the planner's byte counts.
+  weights inside the prefill reserve: the 1 M profile), its warm-up and the planner's byte counts;
+* ``TowerTraces``: the resident tower as one trace replay per patch bucket, one window per chip (the persistent
+  stack's encoder).
 """
 
 from __future__ import annotations
@@ -60,7 +62,14 @@ from models.demos.glm53_flash.tt.mm_inputs import (
     feature_rows,
     flatten_grid,
 )
-from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, load_vision_weights
+from models.demos.glm53_flash.tt.vision import (
+    GLM53VisionConfig,
+    TtVisionTower,
+    VisionInputs,
+    first_shard_to_torch,
+    load_vision_weights,
+    vision_rope_cos_sin,
+)
 from models.demos.glm53_flash.tt.vllm_config import DEFAULT_VISION_BATCH_PATCHES, eager_pad_length
 
 TILE = 32
@@ -235,11 +244,6 @@ def release_vision_tower(tower: TtVisionTower) -> int:
     return n
 
 
-def _first_shard_to_torch(t: ttnn.Tensor) -> torch.Tensor:
-    shards = ttnn.get_device_tensors(t)
-    return ttnn.to_torch(shards[0] if shards else t)
-
-
 VISION_PATCH_BUCKET = 1024  # tower calls are padded to a multiple of this many patches (the 448x448 image's count)
 
 
@@ -278,6 +282,175 @@ def split_window_bands(
     return bands
 
 
+class TowerCaptureLeftOpen(RuntimeError):
+    """a tower trace capture that failed and could not be closed: the device's command queue may still be capturing"""
+
+
+class TowerTraces:
+    """The tower as trace replays (the persistent stack's encoder: ``VisionRuntime.prepare_traces`` /
+    ``capture_traces``): one trace per patch bucket (``vision_pad_patches`` rows: one window + the pad window) over
+    persistent ROW_MAJOR inputs -- the pixel patches, the rope cos / sin, the window bounds -- tilized on device inside
+    the trace, and a ROW_MAJOR output untilized there (the host neither tilizes nor untilizes). Data parallel: window
+    k of a call runs on chip k (``ShardTensorToMesh`` rank order); the other chips run a zero window nobody reads, and
+    a call of one window writes it to every chip. Every chip runs the programs of an eager call at that bucket, so a
+    window's features are bit-identical to ``_tower_call``'s; a replay has no host sync between ops (the eager stack
+    encoder needs one before every op after trace replays). ``prepare`` compiles the programs (eager, before any trace
+    capture: the tilize / untilize at every bucket; the tower's own are the warm-up's) and ``capture`` allocates the
+    persistent inputs and captures, building no program: the persistent stack compiles before its first capture and
+    captures after its last."""
+
+    def __init__(self, tower: TtVisionTower, device, buckets):
+        self.tower, self.device, self.cfg = tower, device, tower.cfg
+        self.n_dev = int(device.get_num_devices())
+        self.rows = sorted({vision_pad_patches(int(b)) for b in buckets})  # every trace's padded rows
+        self.inputs: dict[int, dict] = {}
+        self.out: dict[int, ttnn.Tensor] = {}
+        self.tid: dict[int, int] = {}
+        self._zero: dict = {}  # (rows, input) -> the zero window's host shard (the idle chips of a call)
+        self.replays = 0
+        self.last_ms = None  # the last run's (host inputs, upload, replay, read) ms
+
+    @property
+    def captured(self) -> bool:
+        return bool(self.tid)
+
+    def _dtype(self, name: str):
+        return ttnn.uint32 if name == "cu" else self.tower.act_dtype
+
+    def _host(self, S: int, pixel_values: torch.Tensor | None, row: torch.Tensor | None) -> dict:
+        """one window's inputs at ``S`` rows as ``prepare_inputs`` builds them (``None``: the zero window of
+        ``S - 32`` patches)"""
+        cfg = self.cfg
+        if pixel_values is None:
+            pixel_values = torch.zeros(S - TILE, cfg.patch_dim)
+            row = torch.tensor([[1, TILE, (S - TILE) // TILE]])
+        k = int(pixel_values.shape[0])
+        if k > S - TILE:
+            raise ValueError(f"a window of {k} patches does not fit the {S}-row trace")
+        patches = torch.zeros(1, 1, S, cfg.patch_dim_padded)
+        patches[0, 0, :k, : cfg.patch_dim] = pixel_values.float()
+        cos_p, sin_p = torch.ones(1, 1, S, cfg.head_dim), torch.zeros(1, 1, S, cfg.head_dim)
+        cos, sin = vision_rope_cos_sin(row.reshape(1, 3), cfg)
+        cos_p[0, 0, :k], sin_p[0, 0, :k] = cos, sin
+        return dict(patches=patches, cos=cos_p, sin=sin_p, cu=torch.tensor([0, k, S], dtype=torch.int32))
+
+    def _alloc(self, S: int) -> dict:
+        """the zero window on every chip, as per-chip shards (the layout the calls write)"""
+        mp = ttnn.ShardTensorToMesh(self.device, dim=0)
+        return {
+            k: ttnn.from_torch(
+                torch.cat([v] * self.n_dev, dim=0),
+                dtype=self._dtype(k),
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+                mesh_mapper=mp,
+            )  # fmt: skip
+            for k, v in self._host(S, None, None).items()
+        }
+
+    def _forward(self, dev: dict, S: int) -> ttnn.Tensor:
+        p, c, s = (ttnn.to_layout(dev[k], ttnn.TILE_LAYOUT) for k in ("patches", "cos", "sin"))
+        out = self.tower(VisionInputs(p, c, s, dev["cu"], S, [S // self.cfg.merge_group]))
+        for t in (p, c, s):
+            ttnn.deallocate(t)
+        rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(out)
+        return rm
+
+    def prepare(self) -> None:
+        """compile every bucket's replay programs (one eager pass each); every temporary freed"""
+        for S in self.rows:
+            dev = self._alloc(S)
+            ttnn.deallocate(self._forward(dev, S))
+            for t in dev.values():
+                ttnn.deallocate(t)
+        ttnn.synchronize_device(self.device)
+
+    def capture(self) -> None:
+        """(re)allocate the persistent inputs and capture one trace per bucket"""
+        self.release()
+        for S in self.rows:
+            self.inputs[S] = self._alloc(S)
+        for S in self.rows:
+            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+            try:
+                self.out[S] = self._forward(self.inputs[S], S)
+            except BaseException:
+                self._close(tid, S)  # closed and released, then the forward's error
+                raise
+            self._close(tid, S, keep=True)
+            self.tid[S] = tid
+        ttnn.synchronize_device(self.device)
+
+    def _close(self, tid: int, S: int, keep: bool = False) -> None:
+        """end the capture ``tid`` (and release it unless ``keep``). An end that fails (e.g. no trace region left) is
+        released and raised as is; one whose trace cannot be released either raises ``TowerCaptureLeftOpen``, which no
+        caller may treat as a fallback to the eager tower (the command queue may still be capturing)"""
+        try:
+            ttnn.end_trace_capture(self.device, tid, cq_id=0)
+        except BaseException as e:
+            try:
+                ttnn.release_trace(self.device, tid)
+            except BaseException as e2:
+                raise TowerCaptureLeftOpen(f"the {S}-row tower trace capture could not be ended: {e}; {e2}") from e
+            raise
+        if not keep:
+            ttnn.release_trace(self.device, tid)
+
+    def release(self) -> None:
+        """release every trace and free the persistent inputs / outputs (all of them, even after an error)"""
+        tids = list(self.tid.values())
+        tensors = list(self.out.values()) + [t for d in self.inputs.values() for t in d.values()]
+        self.inputs, self.out, self.tid = {}, {}, {}
+        try:
+            for tid in tids:
+                ttnn.release_trace(self.device, tid)
+        finally:
+            for t in tensors:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+
+    def run(self, S: int, windows: list[tuple[torch.Tensor, torch.Tensor]]) -> list[torch.Tensor]:
+        """at most ``n_dev`` windows ``(pixel patches [n, patch_dim], grid row [1, 3])`` of the ``S``-row trace -> per
+        window its features ``[n / 4, 4096]`` fp32 holding bf16 values (``_tower_call``'s). Every input of every chip
+        is written right before the replay and the output read right after it: the persistent inputs and outputs may
+        lie in another trace's transients (the stack captures these after its own traces), so nothing a call leaves
+        on the device is read by the next one."""
+        if S not in self.tid:
+            raise ValueError(f"no tower trace at {S} rows (captured: {self.rows if self.tid else 'none'})")
+        if not 0 < len(windows) <= self.n_dev:
+            raise ValueError(f"{len(windows)} windows for {self.n_dev} chips")
+        t0 = time.perf_counter()
+        hosts = [self._host(S, pv, row) for pv, row in windows]
+        dev = self.inputs[S]
+        for k, t in dev.items():
+            if len(hosts) == 1:  # one window: written to every chip
+                src = ttnn.from_torch(hosts[0][k], dtype=self._dtype(k), layout=ttnn.ROW_MAJOR_LAYOUT)
+            else:
+                zero = self._zero.get((S, k))
+                if zero is None:
+                    zero = self._zero[(S, k)] = ttnn.from_torch(self._host(S, None, None)[k], dtype=self._dtype(k),
+                                                                layout=ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+                shards = [ttnn.from_torch(h[k], dtype=self._dtype(k), layout=ttnn.ROW_MAJOR_LAYOUT) for h in hosts]
+                src = ttnn.from_host_shards(shards + [zero] * (self.n_dev - len(shards)), self.device.shape)
+            ttnn.copy_host_to_device_tensor(src, t)
+        t1 = time.perf_counter()
+        ttnn.synchronize_device(self.device)  # (the upload, timed apart from the replay)
+        t2 = time.perf_counter()
+        ttnn.execute_trace(self.device, self.tid[S], cq_id=0, blocking=False)
+        ttnn.synchronize_device(self.device)
+        t3 = time.perf_counter()
+        self.replays += 1
+        outs = ttnn.get_device_tensors(self.out[S])
+        n_out = self.cfg.out_hidden_size
+        feats = [
+            ttnn.to_torch(outs[i]).float().reshape(-1, n_out)[: int(pv.shape[0]) // self.cfg.merge_group].clone()
+            for i, (pv, _) in enumerate(windows)
+        ]
+        self.last_ms = tuple(round(1e3 * d, 1) for d in (t1 - t0, t2 - t1, t3 - t2, time.perf_counter() - t3))
+        return feats
+
+
 def _tower_call(
     tower: TtVisionTower, pixel_values: torch.Tensor, grid_rows: torch.Tensor, pad_to: int | None = None
 ) -> list[torch.Tensor]:
@@ -285,7 +458,7 @@ def _tower_call(
     host features (fp32 holding bf16 values). Every device temporary is freed before returning."""
     inputs = tower.prepare_inputs(pixel_values, grid_rows, pad_to=pad_to)
     out = tower(inputs)
-    flat = _first_shard_to_torch(out).float().reshape(-1, tower.cfg.out_hidden_size)[: inputs.num_tokens]
+    flat = first_shard_to_torch(out).float().reshape(-1, tower.cfg.out_hidden_size)[: inputs.num_tokens]
     feats = [f.clone() for f in torch.split(flat, inputs.split_sizes)]
     ttnn.deallocate(out)
     for t in (inputs.patches, inputs.cos, inputs.sin, inputs.cu_window):
@@ -294,16 +467,56 @@ def _tower_call(
     return feats
 
 
+def _window_bands(pv: torch.Tensor, row: torch.Tensor, max_patches: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """a window as one tower call, or as row bands when it exceeds the call cap (``split_window_bands``)"""
+    n = int(pv.shape[0])
+    if n <= max_patches:
+        return [(pv, row.reshape(1, 3))]
+    # the window exceeds the tower call cap (the HF processor's max_pixels is normally bound to it): run it as
+    # row bands of at most ``max_patches`` patches, each its own window (rotary positions restart per band:
+    # a degraded encoding of an oversized image, never a dead engine; 2026-11-01 shield release 41269302644)
+    bands = split_window_bands(pv, row, max_patches)
+    logger.warning(
+        f"vision window of {n} patches exceeds the {max_patches}-patch tower call cap: encoded as "
+        f"{len(bands)} row bands (positions restart per band)"
+    )
+    return bands
+
+
+def _traced_windows(traces: "TowerTraces", windows: list, max_patches: int) -> list[torch.Tensor]:
+    """per window its features through ``traces``: the windows' calls (bands included) grouped by bucket, up to
+    one per chip in each replay"""
+    units: dict[int, list] = {}  # rows -> [(window, band, pixels, grid row)]
+    for i, (_, pv, row) in enumerate(windows):
+        for j, (bpv, brow) in enumerate(_window_bands(pv, row, max_patches)):
+            units.setdefault(vision_pad_patches(int(bpv.shape[0])), []).append((i, j, bpv, brow))
+    got: dict = {}
+    for S, us in sorted(units.items()):
+        for c in range(0, len(us), traces.n_dev):
+            grp = us[c : c + traces.n_dev]
+            for u, f in zip(grp, traces.run(S, [(u[2], u[3]) for u in grp])):
+                got[(u[0], u[1])] = f
+    out = []
+    for i in range(len(windows)):
+        parts = [got[k] for k in sorted(k for k in got if k[0] == i)]
+        out.append(torch.cat(parts, dim=0) if len(parts) > 1 else parts[0])
+    return out
+
+
 def vision_features(
-    tower: TtVisionTower, items: list[MMItem], *, max_patches: int = DEFAULT_VISION_BATCH_PATCHES
+    tower: TtVisionTower,
+    items: list[MMItem],
+    *,
+    max_patches: int = DEFAULT_VISION_BATCH_PATCHES,
+    traces: "TowerTraces | None" = None,
 ) -> list[torch.Tensor]:
     """HF ``get_image_features`` / ``get_video_features`` on device for ``items`` (in prompt order): per item the
     host features ``[item.n_tokens, 4096]`` fp32 holding bf16 values (the tower's ``out_dtype``, HF's cast to the
     bf16 embeddings). Every item's grid is flattened to one ``(1, h, w)`` window per temporal group (a video of
-    ``t`` groups = ``t`` windows, an image = 1) and consecutive windows are batched into tower calls of at most
-    ``max_patches`` patches (``mm_inputs.vision_batches``): the device transient is bounded by the batch, not by
-    the prompt's media. On a mesh every chip runs the tower (replicated weights, identical inputs) and chip 0's
-    result is read."""
+    ``t`` groups = ``t`` windows, an image = 1). Eager: one tower call per window, a window above ``max_patches``
+    as row bands (``split_window_bands``); on a mesh every chip runs the tower (replicated weights, identical
+    inputs) and chip 0's result is read. ``traces`` (captured ``TowerTraces``): one replay per bucket holds up to
+    one window per chip (the same features)."""
     windows: list[tuple[int, torch.Tensor, torch.Tensor]] = []  # (item index, pixel slice, [1, h, w])
     for k, it in enumerate(items):
         off = 0
@@ -315,28 +528,19 @@ def vision_features(
             raise ValueError(f"item {k}: {off} patches over its windows vs {it.n_patches}")
     if not windows:
         return []
-    grid_flat = torch.stack([w[2] for w in windows])
-    per_window: list[torch.Tensor | None] = [None] * len(windows)
-    # one tower call per window (an image, a clip's temporal group): every call is one window + the pad window,
-    # padded to its patch bucket (``vision_pad_patches``), so the tower runs a fixed, warmed set of shapes whatever
-    # the media mix; ``max_patches`` caps a single window
-    for i, (_, pv, row) in enumerate(windows):
-        n = int(pv.shape[0])
-        if n > max_patches:
-            # the window exceeds the tower call cap (the HF processor's max_pixels is normally bound to it): run it as
-            # row bands of at most ``max_patches`` patches, each its own window (rotary positions restart per band:
-            # a degraded encoding of an oversized image, never a dead engine; 2026-11-01 shield release 41269302644)
-            bands = split_window_bands(pv, row, max_patches)
-            logger.warning(
-                f"vision window of {n} patches exceeds the {max_patches}-patch tower call cap: encoded as "
-                f"{len(bands)} row bands (positions restart per band)"
-            )
+    if traces is not None and traces.captured:
+        per_window = _traced_windows(traces, windows, max_patches)
+    else:
+        # one tower call per window (an image, a clip's temporal group): every call is one window + the pad window,
+        # padded to its patch bucket (``vision_pad_patches``), so the tower runs a fixed, warmed set of shapes
+        # whatever the media mix; ``max_patches`` caps a single window
+        per_window = []
+        for _, pv, row in windows:
             feats = [
-                _tower_call(tower, bpv, brow, pad_to=vision_pad_patches(int(bpv.shape[0])))[0] for bpv, brow in bands
+                _tower_call(tower, bpv, brow, pad_to=vision_pad_patches(int(bpv.shape[0])))[0]
+                for bpv, brow in _window_bands(pv, row, max_patches)
             ]
-            per_window[i] = torch.cat(feats, dim=0)
-            continue
-        per_window[i] = _tower_call(tower, pv, grid_flat[i : i + 1], pad_to=vision_pad_patches(n))[0]
+            per_window.append(torch.cat(feats, dim=0) if len(feats) > 1 else feats[0])
     out: list[torch.Tensor] = []
     for k, it in enumerate(items):
         parts = [per_window[i] for i, w in enumerate(windows) if w[0] == k]
@@ -544,6 +748,7 @@ class VisionRuntime:
         self.cfg = GLM53VisionConfig.from_snapshot(snapshot)
         self.weights: dict | None = None  # host tensors, kept in the per-request mode
         self.tower: TtVisionTower | None = None
+        self.traces: TowerTraces | None = None  # prepare_traces / capture_traces (a resident tower on a mesh)
         self.calls = 0
         self.encode_s = 0.0
         if resident:
@@ -583,15 +788,17 @@ class VisionRuntime:
             self.weights = None  # the host copy is not needed again
         return tower
 
-    def encode(self, items: list[MMItem]) -> list[torch.Tensor]:
-        """Per item (prompt order) the host features ``[n_tokens, 4096]``; eager (never inside a trace), every
-        tower temporary freed, the tower itself released in the per-request mode."""
+    def encode(self, items: list[MMItem], traced: bool = True) -> list[torch.Tensor]:
+        """Per item (prompt order) the host features ``[n_tokens, 4096]``: as replays of the captured tower traces
+        (``capture_traces``; ``traced=False`` runs eager instead), else eager (never inside a trace); every tower
+        temporary freed, the tower itself released in the per-request mode."""
         if not items:
             return []
         t0 = time.perf_counter()
         tower = self.tower if self.tower is not None else self._build()
+        traces = self.traces if traced and self.traces is not None and self.traces.captured else None
         try:
-            feats = vision_features(tower, items, max_patches=self.max_patches)
+            feats = vision_features(tower, items, max_patches=self.max_patches, traces=traces)
         finally:
             if not self.resident:
                 release_vision_tower(tower)
@@ -628,7 +835,31 @@ class VisionRuntime:
             "image", torch.randn(n_patches, self.cfg.patch_dim, generator=torch.Generator().manual_seed(1)), grid
         )
 
+    def prepare_traces(self) -> float:
+        """compile the tower replays' programs at every patch bucket (``TowerTraces.prepare``: eager, before any
+        trace capture of the device; after ``warmup``); returns the seconds taken"""
+        if not self.resident or self.tower is None:
+            raise RuntimeError("tower traces need the resident tower")
+        t0 = time.perf_counter()
+        traces = TowerTraces(
+            self.tower, self.device, range(VISION_PATCH_BUCKET, self.max_patches + 1, VISION_PATCH_BUCKET)
+        )
+        traces.prepare()
+        self.traces = traces
+        return time.perf_counter() - t0
+
+    def capture_traces(self) -> float:
+        """(re)capture the tower's replays (``TowerTraces.capture``; ``prepare_traces`` first); returns the seconds"""
+        if self.traces is None:
+            raise RuntimeError("capture_traces before prepare_traces")
+        t0 = time.perf_counter()
+        self.traces.capture()
+        return time.perf_counter() - t0
+
     def release(self) -> None:
+        if self.traces is not None:
+            self.traces.release()
+            self.traces = None
         if self.tower is not None:
             release_vision_tower(self.tower)
             self.tower = None
@@ -652,6 +883,7 @@ __all__ = [
     "chunk_streams",
     "prefill_multimodal",
     "VisionRuntime",
+    "TowerTraces",
     "feature_rows",
     "chunk_scatter",
 ]

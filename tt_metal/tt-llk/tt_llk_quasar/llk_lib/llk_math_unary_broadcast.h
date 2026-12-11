@@ -42,7 +42,7 @@ inline void _llk_math_eltwise_unary_broadcast_addrmod_(const TensorShape& tensor
         {
             addr_mod_t {
                 .srcb = {.incr = 0},
-                .dest = {.incr = static_cast<std::uint16_t>(tensor_shape.face_r_dim)},
+                .dest = {.incr = static_cast<std::uint16_t>(padded_face_rows(tensor_shape))},
             }
                 .set(ADDR_MOD_3);
         }
@@ -136,11 +136,21 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
         }
         else if constexpr (BROADCAST_TYPE == BroadcastType::ROW)
         {
-            constexpr std::uint32_t replay_buf_len = READ_MOVS + 2 * PLANES * MOVS_PER_FACE;
-            load_replay_buf<0, replay_buf_len>(
-                []
+            // Face slot rows (8 or 16) and the Dest distance from a top face to the face below it.
+            const std::uint32_t face_rows       = padded_face_rows(tensor_shape);
+            const std::uint32_t face_below_step = tensor_shape.num_faces_c_dim * face_rows;
+            const std::uint32_t num_faces_r     = tensor_shape.num_faces_r_dim;
+            const std::uint32_t replay_buf_len  = READ_MOVS + PLANES * num_faces_r * (face_rows / ELTWISE_MATH_ROWS);
+            // One run per face column: cache the column's top-face source rows, then broadcast row 0 down the column.
+            load_replay_buf(
+                0u,
+                replay_buf_len,
+                false /*exec_while_loading*/,
+                0 /*set_mutex*/,
+                0 /*last*/,
+                [face_rows, face_below_step, num_faces_r]
                 {
-            // Read F0/F1 rows[0:7] hi16 and, on a 32-bit DEST, lo16 from DEST → SrcB[0:15].
+            // Read the top face's rows[0:7] hi16 and, on a 32-bit DEST, lo16 from DEST → SrcB[0:15].
 #pragma GCC unroll 4
                     for (const auto row : fpu_row_offsets<SOURCE_ROWS>())
                     {
@@ -151,24 +161,36 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                         }
                     }
 
-                // Broadcast the cached source rows to F0,F2/F1,F3.
-#pragma GCC unroll 4
-                    for (const auto row : fpu_row_offsets<FACE_R_DIM>())
+                    // Broadcast row 0 to every face of the column; +1 on dst enables row broadcast.
+                    // The last write moves Dest to the next face column.
+                    for (std::uint32_t row = 0; row < face_rows; row += ELTWISE_MATH_ROWS)
                     {
-                        // Advance from F0 to F1 after the final MOV.
-                        const std::uint8_t last_addr_mod = row + ELTWISE_MATH_ROWS == FACE_R_DIM ? ADDR_MOD_3 : ADDR_MOD_4;
-                        TTI_MOVB2D(p_mov::DEST_NORM, 0, ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, row + 1);
-                        TTI_MOVB2D(
-                            p_mov::DEST_NORM, 0, EN_32BIT_DEST ? ADDR_MOD_4 : last_addr_mod, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 2 * FACE_R_DIM + row + 1);
+                        const bool last_row = row + ELTWISE_MATH_ROWS == face_rows;
+                        for (std::uint32_t face_r = 0; face_r < num_faces_r; ++face_r)
+                        {
+                            const bool last = !EN_32BIT_DEST && last_row && face_r == num_faces_r - 1;
+                            TT_MOVB2D(
+                                p_mov::DEST_NORM, 0, last ? ADDR_MOD_3 : ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, face_r * face_below_step + row + 1);
+                        }
                         if constexpr (EN_32BIT_DEST)
                         {
-                            TTI_MOVB2D(p_mov::DEST_32B_LOW, SOURCE_ROWS, ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, row + 1);
-                            TTI_MOVB2D(p_mov::DEST_32B_LOW, SOURCE_ROWS, last_addr_mod, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 2 * FACE_R_DIM + row + 1);
+                            for (std::uint32_t face_r = 0; face_r < num_faces_r; ++face_r)
+                            {
+                                const bool last = last_row && face_r == num_faces_r - 1;
+                                TT_MOVB2D(
+                                    p_mov::DEST_32B_LOW,
+                                    SOURCE_ROWS,
+                                    last ? ADDR_MOD_3 : ADDR_MOD_4,
+                                    FPU_MOV_ROWS,
+                                    p_movb2d::BCAST_OFF,
+                                    face_r * face_below_step + row + 1);
+                            }
                         }
                     }
                 });
 
-            ckernel_template temp(1 /* mop_outer_loop */, 2 /* mop_inner_loop */, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
+            ckernel_template temp(
+                1 /* mop_outer_loop */, tensor_shape.num_faces_c_dim /* one run per face column */, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
             temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
             temp.program_bank0_sw_cntl(instrn_buffer);
         }
@@ -197,7 +219,10 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                     }
                 });
 
-            ckernel_template temp(1 /* mop_outer_loop */, NUM_FACES * MOVS_PER_FACE /* mop_inner_loop */, TT_OP_REPLAY(READ_MOVS, PLANES, 0, 0, 0, 0));
+            ckernel_template temp(
+                1 /* mop_outer_loop */,
+                padded_tile_rows(tensor_shape) / ELTWISE_MATH_ROWS /* one 8-row write per run */,
+                TT_OP_REPLAY(READ_MOVS, PLANES, 0, 0, 0, 0));
             temp.set_start_op(TT_OP_REPLAY(0, READ_MOVS, 0, 0, 0, 0));
             temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
             temp.program_bank0_sw_cntl(instrn_buffer);
@@ -284,7 +309,6 @@ inline void _llk_math_eltwise_unary_broadcast_init_(const TensorShape tensor_sha
     const bool full_tile =
         tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM;
     LLK_ASSERT(BROADCAST_TYPE != BroadcastType::COL || full_tile, "Unary column broadcast requires 32x32 tiles");
-    LLK_ASSERT(!unpack_to_dest || full_tile, "Unary broadcast with unpack_to_dest requires 32x32 tiles");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_unary_broadcast_init_", tensor_shape);
     if constexpr (acc_to_dest)
     {
