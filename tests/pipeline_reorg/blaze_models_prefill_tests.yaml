@@ -679,7 +679,7 @@
       passed $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_refs_h2d.py -vvv --tb=short
     '
   test_type: k31_media_splice_4x4
-  test_tags: [kimi_k3_1, media, k31_media_splice_4x4]
+  test_tags: [kimi_k3, kimi_k3_1, media, k31_media_splice_4x4]
   test_group: module
   skus:
     bh_sc1:
