@@ -194,7 +194,7 @@ def _repeated_run_combinations(format_filter):
 
 # Back-to-back run() calls with no idle wait between them: the split read-bank release and the
 # prologue (up to three slices) carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
-# input cover the 16-bit and 32-bit slice layouts.
+# input cover the 16-bit and 32-bit slice layouts of the default add; the raw TTI add runs in the tti_three_pairs ids.
 CONSECUTIVE_RUNS_COMBINATIONS = _repeated_run_combinations(
     lambda fmt: fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
     and fmt.output_format == fmt.input_format
