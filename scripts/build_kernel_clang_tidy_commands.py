@@ -100,7 +100,7 @@ DROP_PREFIX = (
     "-fno-tt-",
     "-mtt-",  # SFPI-GCC cpu-specific options
     "-mno-tt-",
-    "-ftree-", # all tree-related options
+    "-ftree-",  # all tree-related options
     "-fno-tree-",
     "--param=", # compilation parameters
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
