@@ -6,6 +6,8 @@
 // Direct crossbar writes via noc_async_write; no EDM routers, no packet headers.
 // Stateless unicast and scatter write are implemented here.
 // CM and stateful variants live in mesh/api_impl.h, which calls these functions.
+// Every other a2a/api.h declaration is defined below as a compile error that names the call, so a kernel that uses
+// one fails to build instead of linking against nothing.
 
 #pragma once
 
@@ -43,6 +45,13 @@ resolve_destination_flat_address(uint64_t att_noc_addr, uint8_t dst_dev_id, uint
     ASSERT(base != 0);
     return base + local_offset;
 }
+
+// Never defined. A call to it that survives inlining is a compile error: only the not-yet-implemented a2a calls
+// below make one.
+[[gnu::error(
+    "a2a: this call is not implemented on Horizon yet (Horizon implements fabric_unicast_noc_unicast_write and "
+    "fabric_unicast_noc_scatter_write)")]] void
+not_implemented_on_horizon();
 }  // namespace horizon_detail
 
 FORCE_INLINE void fabric_unicast_noc_unicast_write(
@@ -78,6 +87,157 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
         noc_async_write(src_addr + src_offset, flat, chunk_size);
         src_offset += chunk_size;
     }
+}
+
+// ============================================================================
+// Not implemented on Horizon yet
+// ============================================================================
+
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(
+    [[maybe_unused]] uint8_t dst_dev_id,
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
+    [[maybe_unused]] uint8_t dst_dev_id,
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(
+    [[maybe_unused]] uint8_t dst_dev_id,
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(
+    [[maybe_unused]] uint8_t dst_dev_id,
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader
+        noc_fused_scatter_write_atomic_inc_command_header) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_unicast_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(sizeof...(DevIdTs) == 0, "a2a: fabric_multicast_noc_unicast_write is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(
+        sizeof...(DevIdTs) == 0, "a2a: fabric_multicast_noc_unicast_inline_write is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(
+        sizeof...(DevIdTs) == 0, "a2a: fabric_multicast_noc_unicast_atomic_inc is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_scatter_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(sizeof...(DevIdTs) == 0, "a2a: fabric_multicast_noc_scatter_write is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_scatter_write(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(
+        sizeof...(DevIdTs) == 0,
+        "a2a: fabric_multicast_noc_fused_unicast_with_atomic_inc is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
+}
+
+template <typename... DevIdTs, typename>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader
+        noc_fused_scatter_write_atomic_inc_command_header,
+    [[maybe_unused]] DevIdTs... dst_dev_ids) {
+    static_assert(
+        sizeof...(DevIdTs) == 0,
+        "a2a: fabric_multicast_noc_fused_scatter_write_atomic_inc is not implemented on Horizon yet");
+}
+
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
+    [[maybe_unused]] uint16_t dst_mesh_id,
+    [[maybe_unused]] uint32_t src_addr,
+    [[maybe_unused]] uint32_t size,
+    [[maybe_unused]] tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader
+        noc_fused_scatter_write_atomic_inc_command_header,
+    [[maybe_unused]] DstDevIds dst_dev_ids) {
+    horizon_detail::not_implemented_on_horizon();
 }
 
 }  // namespace tt::tt_fabric::a2a::experimental
