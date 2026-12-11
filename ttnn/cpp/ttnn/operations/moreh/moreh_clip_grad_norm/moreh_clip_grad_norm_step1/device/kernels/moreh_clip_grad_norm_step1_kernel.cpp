@@ -34,6 +34,7 @@ void kernel_main() {
     DataflowBuffer dfb_logx_obj(dfb::logx);                  // log(|x|)
     DataflowBuffer dfb_exp_lxmd_obj(dfb::exp_lxmd);          // exp(log(|x|) * decimal)
     DataflowBuffer dfb_correct_xpow_obj(dfb::correct_xpow);  // |x|^p * exp(log(|x|) * decimal)
+    DataflowBuffer dfb_y_obj(dfb::y);
 
     constexpr uint32_t onetile = 1;
     constexpr uint32_t mask_w_tile_index = 1;
@@ -160,7 +161,8 @@ void kernel_main() {
     }
 
     // Compute dfb::y - reduce single pre-accumulated tile to scalar
-    ckl::reduce<REDUCE_OP, REDUCE_DIM, dfb::xpowadd, dfb::one, dfb::y>(ckl::ReduceInputBlockShape::single());
+    ckl::reduce<REDUCE_OP, REDUCE_DIM, dfb::xpowadd, dfb::one, dfb::y>(
+        dfb_xpowadd_obj, dfb_one_obj, dfb_y_obj, ckl::ReduceInputBlockShape::single());
 
     dfb_decimal_obj.pop_front(onetile);
     dfb_one_obj.pop_front(onetile);
