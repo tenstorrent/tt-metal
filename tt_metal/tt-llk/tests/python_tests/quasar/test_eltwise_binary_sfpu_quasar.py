@@ -678,8 +678,7 @@ def test_add_int_compute_api_kernel_quasar(formats, dest_acc, sign_magnitude):
 
 
 @pytest.mark.quasar
-@parametrize(mathop=[MathOperation.SfpuElwadd])
-def test_add_compute_api_kernel_bf16_rne_quasar(mathop):
+def test_add_compute_api_kernel_bf16_rne_quasar():
     """Float ADD through calculate_sfpu_binary with NearestEven rounding on bfloat16 inputs, as the bf16_rne perf id times it."""
     formats = InputOutputFormat(
         input_format=DataFormat.Float16_b, output_format=DataFormat.Float16_b
@@ -688,7 +687,7 @@ def test_add_compute_api_kernel_bf16_rne_quasar(mathop):
         formats,
         DestAccumulation.No,
         DEFAULT_SFPU_BINARY_TILE_INDICES,
-        mathop,
+        MathOperation.SfpuElwadd,
         prepare_stimuli=_prepare_float_stimuli,
         dst_rounding_mode=DstRoundingMode.NearestEven,
         # Bit-exact, as in test_eltwise_binary_sfpu_bf16_rne_quasar.
