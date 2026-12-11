@@ -20,9 +20,10 @@ using namespace ckernel::packer;
 /**
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
- * ADDR_MOD_0 (every PACR of a row but the last) steps Z to the next tile in Dest. The row-closing PACR (ADDR_MOD_1)
- * moves y_src to the next face-row, clears Z back to the block's first tile and steps the channel 1 Y counter that
- * selects the L1 output row.
+ * ADDR_MOD_0 (every PACR of a row but the last) steps Z to the next tile in Dest. The row-closing PACR moves
+ * y_src to the next face-row and clears Z back to the block's first tile; ADDR_MOD_1 also steps the channel 1
+ * Y counter that selects the L1 output row (rows that end the L1 stream), ADDR_MOD_2 does not (rows that
+ * continue it).
  */
 inline void _llk_pack_untilize_configure_addrmod_()
 {
@@ -38,18 +39,36 @@ inline void _llk_pack_untilize_configure_addrmod_()
         .z_src = {.incr = 0, .clr = 1},
     }
         .set(ADDR_MOD_1);
+
+    addr_mod_pack_t {
+        .y_src = {.incr = 1, .clr = 0},
+        .z_src = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_2);
 }
 
 // The PACR that ends a face-row pass returns every counter the pass moved to zero, so a call leaves them as the init did.
-inline void _llk_pack_untilize_configure_pass_close_addrmod_()
+inline void _llk_pack_untilize_configure_pass_close_addrmod_(const bool row_ends_stream)
 {
-    addr_mod_pack_t {
+    constexpr addr_mod_pack_t pass_close {
         .y_src = {.incr = 0, .clr = 1},
         .y_dst = {.incr = 0, .clr = 1},
         .z_src = {.incr = 0, .clr = 1},
         .z_dst = {.incr = 0, .clr = 1},
+    };
+    if (row_ends_stream)
+    {
+        pass_close.set(ADDR_MOD_2);
     }
-        .set(ADDR_MOD_2);
+    else
+    {
+        pass_close.set(ADDR_MOD_3);
+    }
+}
+
+constexpr std::uint32_t _llk_pack_untilize_pass_close_addr_mod_(const bool row_ends_stream)
+{
+    return row_ends_stream ? ADDR_MOD_2 : ADDR_MOD_3;
 }
 
 /*
@@ -69,13 +88,14 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @tparam dense: True to pack two tiles into one 32x32 dest region using all interfaces; requires num_faces == 2 and even block_ct_dim.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param row_ends_stream: True to close every row with Last (rows not contiguous in L1, or 32-bit Dest reads of rows of whole 16-byte units).
  * @param l1_row_step_by_cfg: True to advance the L1 destination address per row with CFGSHIFTMASK, for row strides
  *        the channel 1 Y stride field cannot hold.
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
 template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false>
 inline void _llk_pack_untilize_mop_config_(
-    const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool l1_row_step_by_cfg = false)
+    const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool row_ends_stream = true, const bool l1_row_step_by_cfg = false)
 {
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
@@ -122,11 +142,12 @@ inline void _llk_pack_untilize_mop_config_(
     auto program_mop = [&](ckernel::ckernel_template &tmp)
     {
         // A PACR with Last makes the next one start at a fresh L1 address.
-        const std::uint32_t row_close_op = TT_OP_PACR(
+        const std::uint32_t row_close_addr_mod = row_ends_stream ? ADDR_MOD_1 : ADDR_MOD_2;
+        const std::uint32_t row_close_op       = TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
             p_pacr::DST_ACCESS_STRIDED_MODE,
-            ADDR_MOD_1,
+            row_close_addr_mod,
             p_pacr::ADDR_CNT_CTXT_0,
             0,
             PACK_INTF_SEL,
@@ -134,12 +155,12 @@ inline void _llk_pack_untilize_mop_config_(
             0,
             p_pacr::NO_CTXT_CTRL,
             0,
-            1);
+            row_ends_stream ? 1 : 0);
         const std::uint32_t pass_close_op = TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
             p_pacr::DST_ACCESS_STRIDED_MODE,
-            ADDR_MOD_2,
+            _llk_pack_untilize_pass_close_addr_mod_(row_ends_stream),
             p_pacr::ADDR_CNT_CTXT_0,
             0,
             PACK_INTF_SEL,
@@ -221,15 +242,24 @@ inline void _llk_pack_untilize_init_(
     {
         output_addr_offset = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * ((num_faces == 1) ? 1 : 2) * FACE_C_DIM);
     }
+    // A full-width block is one L1 stream per face pair; 32-bit reads close every row to leave Dest cycles to
+    // an unpacker writing the other half.
+    constexpr bool l1_rows_contiguous = (full_ct_dim == block_ct_dim);
+    // An 8-bit output reaches L1 in 64-datum units: a flush pads a shorter stream with zeros up to the unit.
+    // A stream starts on a 16-byte L1 boundary, so a narrow row of another byte size stays in one stream.
+    const bool src_32b          = datum_size_in_bytes(pack_src_format) == 4;
+    const bool unaligned_narrow = narrow_row && (output_addr_offset % 16 != 0);
+    const bool row_ends_stream  = !l1_rows_contiguous || (src_32b && !IS_8BIT_FORMAT(pack_dst_format) && !unaligned_narrow);
     // The channel 1 Y stride field is 16 bits, and the packer keeps the channel 1 offset only within 256 KiB.
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
-    const bool l1_row_step_by_cfg     = (output_addr_offset > (PCK0_ADDR_CTRL_XY_REG_1_Ystride_MASK >> PCK0_ADDR_CTRL_XY_REG_1_Ystride_SHAMT)) ||
-                                    (rows_per_call * output_addr_offset > 256 * 1024);
+    const bool l1_row_step_by_cfg =
+        row_ends_stream && ((output_addr_offset > (PCK0_ADDR_CTRL_XY_REG_1_Ystride_MASK >> PCK0_ADDR_CTRL_XY_REG_1_Ystride_SHAMT)) ||
+                            (rows_per_call * output_addr_offset > 256 * 1024));
 
     _llk_pack_untilize_configure_addrmod_();
 
-    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, l1_row_step_by_cfg);
-    _llk_pack_untilize_configure_pass_close_addrmod_();
+    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
+    _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
 
     const std::uint32_t z_stride = TILE_NUM_FACES * FACE_R_DIM * FACE_C_DIM * datum_size_in_bytes(pack_src_format);
     cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
