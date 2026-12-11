@@ -1225,7 +1225,12 @@ def readout_fused(
     config.dst_full_sync_en = True
     reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
     if swap_nocs:
-        reader_config.noc, writer_config.noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
+        reader_config = ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+        )
+        writer_config = ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+        )
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
