@@ -4,13 +4,12 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/random.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "core/xtensor_utils.hpp"
-#include "modules/positional_embeddings.hpp"
-#include "modules/rotary_embedding.hpp"
 #include "ops/losses.hpp"
 #include "ops/rope_op.hpp"
 
@@ -455,11 +454,10 @@ TEST_F(RoPETest, ForwardTest) {
     auto rope_params = ops::build_rope_params(
         /*sequence_length=*/5,
         /*head_dim=*/32);
-    auto rope_mod = RotaryEmbedding(rope_params);
 
     auto xq_autograd_tensor = autograd::create_tensor(core::from_xtensor(xq, device));
 
-    auto actual_xq_out = rope_mod(xq_autograd_tensor);
+    auto actual_xq_out = ops::rope(xq_autograd_tensor, rope_params, /*token_position=*/0U);
 
     auto actual_xq_out_xt = core::to_xtensor(actual_xq_out->get_value());
 
@@ -516,11 +514,10 @@ TEST_F(RoPETest, BackwardTest) {
     auto rope_params = ops::build_rope_params(
         /*sequence_length=*/5,
         /*head_dim=*/32);
-    auto rope_mod = modules::RotaryEmbedding(rope_params);
 
     auto xq_autograd_tensor = autograd::create_tensor(core::from_xtensor(xq, device), /* requires_grad */ true);
 
-    auto actual_xq_out = rope_mod(xq_autograd_tensor);
+    auto actual_xq_out = ops::rope(xq_autograd_tensor, rope_params, /*token_position=*/0U);
     auto target = autograd::create_tensor(core::from_xtensor(xq, device));  // just need ones for mse target, reusing xq
 
     auto loss = ttml::ops::mse_loss(actual_xq_out, target);

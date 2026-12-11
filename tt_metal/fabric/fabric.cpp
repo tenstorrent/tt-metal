@@ -13,7 +13,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -94,6 +94,63 @@ extern "C" void __emule_fabric_record_conn(uint32_t src, uint32_t wx, uint32_t w
 extern "C" int __emule_gchip_for_node(uint32_t mesh_id, uint32_t chip_id);
 #endif
 
+void record_worker_fabric_connection_for_emule(
+    [[maybe_unused]] const FabricNodeId& src_fabric_node_id,
+    [[maybe_unused]] const FabricNodeId& dst_fabric_node_id,
+    [[maybe_unused]] const tt::tt_metal::CoreCoord& worker_core,
+    [[maybe_unused]] RoutingDirection forwarding_direction) {
+#if defined(TT_METAL_USE_EMULE)
+    // Record (src_chip, worker_core, forwarding_direction, neighbor_chip) for the emule teleport's 1D
+    // dst resolution. Called per connection in fwd-then-bwd order (matches the kernel's read order).
+    // Resolved through emule's registry, not the control plane: under multi-rank the DESTINATION
+    // is routinely a node on a peer rank's mesh, which has no local physical chip id.
+    const int emule_src = __emule_gchip_for_node(*src_fabric_node_id.mesh_id, src_fabric_node_id.chip_id);
+    const int emule_dst = __emule_gchip_for_node(*dst_fabric_node_id.mesh_id, dst_fabric_node_id.chip_id);
+    TT_FATAL(
+        emule_src >= 0 && emule_dst >= 0,
+        "emule could not name a fabric connection's endpoints globally. Src: {} -> {}, Dst: {} -> {}",
+        src_fabric_node_id,
+        emule_src,
+        dst_fabric_node_id,
+        emule_dst);
+    __emule_fabric_record_conn(
+        static_cast<uint32_t>(emule_src),
+        static_cast<uint32_t>(worker_core.x),
+        static_cast<uint32_t>(worker_core.y),
+        static_cast<uint32_t>(forwarding_direction),
+        static_cast<uint32_t>(emule_dst));
+#endif
+}
+
+chan_id_t get_worker_fabric_router_channel(
+    const ControlPlane& control_plane,
+    const FabricNodeId& src_fabric_node_id,
+    const FabricNodeId& dst_fabric_node_id,
+    RoutingDirection forwarding_direction,
+    uint32_t link_idx) {
+    const auto candidate_eth_chans =
+        control_plane.get_active_fabric_eth_channels_in_direction(src_fabric_node_id, forwarding_direction);
+    TT_FATAL(
+        link_idx < candidate_eth_chans.size(),
+        "Requested link index {} is out of bounds. {} ethernet channels available to forward b/w src {} and dst {}",
+        link_idx,
+        candidate_eth_chans.size(),
+        src_fabric_node_id,
+        dst_fabric_node_id);
+
+    const auto forwarding_links = get_forwarding_link_indices_in_direction(
+        control_plane, src_fabric_node_id, dst_fabric_node_id, forwarding_direction);
+    TT_FATAL(
+        std::find(forwarding_links.begin(), forwarding_links.end(), link_idx) != forwarding_links.end(),
+        "Requested link index {} cannot be used for forwarding b/w src {} and dst {}. Valid forwarding links are {}",
+        link_idx,
+        src_fabric_node_id,
+        dst_fabric_node_id,
+        forwarding_links);
+
+    return candidate_eth_chans[link_idx];
+}
+
 template <typename ProgramOrDescriptor>
 void append_fabric_connection_rt_args(
     const FabricContext& fabric_context,
@@ -151,27 +208,8 @@ void append_fabric_connection_rt_args(
         src_fabric_node_id,
         dst_fabric_node_id);
 
-    const auto candidate_eth_chans =
-        control_plane.get_active_fabric_eth_channels_in_direction(src_fabric_node_id, forwarding_direction.value());
-    TT_FATAL(
-        link_idx < candidate_eth_chans.size(),
-        "Requested link index {} is out of bounds. {} ethernet channels available to forward b/w src {} and dst {}",
-        link_idx,
-        candidate_eth_chans.size(),
-        src_fabric_node_id,
-        dst_fabric_node_id);
-
-    const auto forwarding_links = get_forwarding_link_indices_in_direction(
-        control_plane, src_fabric_node_id, dst_fabric_node_id, forwarding_direction.value());
-    TT_FATAL(
-        std::find(forwarding_links.begin(), forwarding_links.end(), link_idx) != forwarding_links.end(),
-        "Requested link index {} cannot be used for forwarding b/w src {} and dst {}. Valid forwarding links are {}",
-        link_idx,
-        src_fabric_node_id,
-        dst_fabric_node_id,
-        forwarding_links);
-
-    const auto fabric_router_channel = candidate_eth_chans[link_idx];
+    const auto fabric_router_channel = get_worker_fabric_router_channel(
+        control_plane, src_fabric_node_id, dst_fabric_node_id, forwarding_direction.value(), link_idx);
 
     uint32_t worker_teardown_semaphore_id;
     uint32_t worker_buffer_index_semaphore_id;
@@ -204,27 +242,8 @@ void append_fabric_connection_rt_args(
     if (core_type == CoreType::WORKER) {
         append_worker_to_fabric_edm_sender_rt_args(
             fabric_router_channel, worker_teardown_semaphore_id, worker_buffer_index_semaphore_id, worker_args);
-#if defined(TT_METAL_USE_EMULE)
-        // Record (src_chip, worker_core, forwarding_direction, neighbor_chip) for the emule teleport's 1D
-        // dst resolution. Called per connection in fwd-then-bwd order (matches the kernel's read order).
-        // Resolved through emule's registry, not the control plane: under multi-rank the DESTINATION
-        // is routinely a node on a peer rank's mesh, which has no local physical chip id.
-        const int emule_src = __emule_gchip_for_node(*src_fabric_node_id.mesh_id, src_fabric_node_id.chip_id);
-        const int emule_dst = __emule_gchip_for_node(*dst_fabric_node_id.mesh_id, dst_fabric_node_id.chip_id);
-        TT_FATAL(
-            emule_src >= 0 && emule_dst >= 0,
-            "emule could not name a fabric connection's endpoints globally. Src: {} -> {}, Dst: {} -> {}",
-            src_fabric_node_id,
-            emule_src,
-            dst_fabric_node_id,
-            emule_dst);
-        __emule_fabric_record_conn(
-            static_cast<uint32_t>(emule_src),
-            static_cast<uint32_t>(worker_core.x),
-            static_cast<uint32_t>(worker_core.y),
-            static_cast<uint32_t>(forwarding_direction.value()),
-            static_cast<uint32_t>(emule_dst));
-#endif
+        record_worker_fabric_connection_for_emule(
+            src_fabric_node_id, dst_fabric_node_id, worker_core, forwarding_direction.value());
     } else {
         // TODO: will be deprecated. currently for ethernet dispatch case
         //       ethernet core need to have same memory mapping as worker
@@ -896,11 +915,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
         // a 16 B SenderChannelProducerCursor into the buffer-index address.
         constexpr uint32_t k_sem_address_alignment = 16;
         const auto& hal = fabric_context.get_hal();
-        const uint32_t l1_unreserved_base = hal.get_dev_addr(
-            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
-        const uint32_t l1_end = l1_unreserved_base + hal.get_dev_size(
-                                                         tt::tt_metal::HalProgrammableCoreType::TENSIX,
-                                                         tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
+        // A larger worker_l1_size puts the L1 allocator base below DEFAULT_UNRESERVED, but Device::initialize keeps
+        // it at or above the kernel config base, so that is the floor.
+        const uint32_t kernel_config_base = hal.get_dev_addr(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
+        const uint32_t l1_end =
+            hal.get_dev_addr(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE) +
+            hal.get_dev_size(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE);
         for (const auto& [values, name] : sem_arg_arrays) {
             for (size_t i = 0; i < values.size(); i++) {
                 TT_FATAL(
@@ -911,13 +932,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
                     values[i],
                     k_sem_address_alignment);
                 TT_FATAL(
-                    values[i] >= l1_unreserved_base,
-                    "{}[{}] ({:#x}) is below the unreserved L1 base ({:#x}); it looks like a program "
-                    "semaphore id, but sem_args_are_l1_addresses says these are addresses",
+                    values[i] >= kernel_config_base,
+                    "{}[{}] ({:#x}) is below the kernel config base ({:#x}); sem_args_are_l1_addresses says these are "
+                    "L1 addresses, not program semaphore ids",
                     name,
                     i,
                     values[i],
-                    l1_unreserved_base);
+                    kernel_config_base);
                 TT_FATAL(
                     values[i] <= l1_end - k_sem_address_alignment,
                     "{}[{}] ({:#x}) must leave its {} B landing zone below the Tensix L1 end ({:#x})",

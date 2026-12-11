@@ -49,7 +49,7 @@ from ttml.common.utils import (
     round_up_to_tile,
     summary,
 )
-from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
+from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn, causal_lm_cp_collate_fn
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 from formatting import HEADER_WIDTH, print_footer, print_header, shorten_home
@@ -61,6 +61,7 @@ from model_builders import (
     instantiate_model_from_config,
     parse_model_config,
 )
+from ttml.parallel import TPStrategy
 from callbacks import (
     AverageLossCallback,
     EpochCallback,
@@ -139,6 +140,15 @@ def resolve_effective_max_steps(training_cfg: TrainingConfig, steps_per_epoch: f
 
 
 # ── Mesh / device ─────────────────────────────────────────────────────────────
+
+
+def init_context_parallel(device_cfg: DeviceConfig, model_type: str) -> None:
+    """Turn on context parallelism. Runs before the model is built: RoPE tables and attention read the CP layout."""
+    if model_type != "llama":
+        raise NotImplementedError(f"Context parallelism is supported for llama only, not {model_type}")
+    ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
+        ttml.autograd.DistributedConfig(enable_tp=device_cfg.enable_tp, cp=device_cfg.cp_config)
+    )
 
 
 def _device_arch_name() -> str:
@@ -222,6 +232,32 @@ def resolve_data_parallel_axes(mesh: Any) -> tuple[list[str], int]:
     """Return the mesh axes the batch is sharded over and the total data-parallel size."""
     data_axes = [a for a in ("dp", "fsdp") if mesh.has_axis(a) and mesh.axis_size(a) > 1]
     return data_axes, int(np.prod([mesh.axis_size(a) for a in data_axes]))
+
+
+def build_collate(
+    mesh: Any, training_cfg: TrainingConfig, device_cfg: DeviceConfig, seq_len: int
+) -> tuple[Callable, int]:
+    """The batch collate for the mesh, and the data-parallel size it shards the batch over."""
+    if device_cfg.enable_cp:
+        return partial(causal_lm_cp_collate_fn, seq_len=seq_len), 1
+    # Shard the batch across the data-parallel axes (dp and/or fsdp): one axis → shard along it;
+    # HSDP (both) → each device gets a unique B/(D*F) slice; HSDP+TP is unsupported.
+    data_axes, data_parallel_size = resolve_data_parallel_axes(mesh)
+    if len(data_axes) == 1:
+        mapper = mesh.axis_mapper(data_axes[0], tdim=0)
+    elif len(data_axes) >= 2:
+        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
+            raise NotImplementedError("HSDP + TP batch sharding is not supported.")
+        if training_cfg.batch_size % data_parallel_size != 0:
+            raise ValueError(
+                f"HSDP batch sharding requires batch_size ({training_cfg.batch_size}) to be "
+                f"divisible by D*F ({data_parallel_size}); got data_axes={data_axes}."
+            )
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 0, None)
+    else:
+        mapper = None
+    return partial(causal_lm_collate_fn, seq_len=seq_len, mapper=mapper), data_parallel_size
 
 
 # ── LR schedule ───────────────────────────────────────────────────────────────
@@ -466,6 +502,8 @@ def run_training(
             resume_step, model_cfg = peek_checkpoint(resume_path)
         except Exception:
             resume_path = None
+    if device_cfg.enable_cp:
+        init_context_parallel(device_cfg, model_cfg.model_type)
 
     # model_cfg is now final (the checkpoint's on resume), so build the dataset from its
     # seq_len — dataset windowing must match the model and collate_fn(seq_len=...) below.
@@ -478,10 +516,13 @@ def run_training(
     if tokenizer is not None:
         model_cfg.vocab_size = tokenizer.vocab_size
 
+    # from_flags rejects enable_sp without enable_tp (sequence parallelism rides the tp axis).
+    tp_strategy = TPStrategy.from_flags(device_cfg.enable_tp, enable_sp=device_cfg.enable_sp)
+
     # Lazy alloc only helps when sharding, so default it on under FSDP (--no-lazy to disable).
     lazy_init = device_cfg.enable_fsdp and not args.no_lazy
     print("Building model...", flush=True)
-    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, use_tp=device_cfg.enable_tp)
+    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, tp_strategy=tp_strategy)
 
     flops_per_token = 0
     flops_fn = FLOPS_REGISTRY.get(model_cfg.model_type)
@@ -515,24 +556,7 @@ def run_training(
         MemoryUsageTracker.snapshot("OPTIMIZER_CREATION")
 
     mesh = ttml.mesh()
-    # Shard the batch across the data-parallel axes (dp and/or fsdp): one axis → shard along it;
-    # HSDP (both) → each device gets a unique B/(D*F) slice; HSDP+TP is unsupported.
-    data_axes, data_parallel_size = resolve_data_parallel_axes(mesh)
-    if len(data_axes) == 1:
-        mapper = mesh.axis_mapper(data_axes[0], tdim=0)
-    elif len(data_axes) >= 2:
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            raise NotImplementedError("HSDP + TP batch sharding is not supported.")
-        if training_cfg.batch_size % data_parallel_size != 0:
-            raise ValueError(
-                f"HSDP batch sharding requires batch_size ({training_cfg.batch_size}) to be "
-                f"divisible by D*F ({data_parallel_size}); got data_axes={data_axes}."
-            )
-        device = ttml.autograd.AutoContext.get_instance().get_device()
-        mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 0, None)
-    else:
-        mapper = None
-    collate = partial(causal_lm_collate_fn, seq_len=seq_len, mapper=mapper)
+    collate, data_parallel_size = build_collate(mesh, training_cfg, device_cfg, seq_len)
     dataloader = InMemoryDataloader(
         dataset, collate, batch_size=training_cfg.batch_size, shuffle=True, drop_last=True, seed=training_cfg.seed
     )
@@ -556,7 +580,8 @@ def run_training(
         callbacks.append(MoECallback(args.log_expert_activations))
 
     # Metrics.
-    callbacks.append(ThroughputCallback(flops_per_token, peak_tflops, data_parallel_size, log_interval=1))
+    cp_size = mesh.axis_size("cp") if mesh.has_axis("cp") else 1
+    callbacks.append(ThroughputCallback(flops_per_token, peak_tflops, data_parallel_size * cp_size, log_interval=1))
     if steps_per_epoch > 0:
         callbacks.append(EpochCallback(steps_per_epoch))
     avg_loss_cb = AverageLossCallback()
@@ -587,11 +612,7 @@ def run_training(
     )
 
     def _causal_lm_loss(logits, batch):
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            return ttml.ops.distributed.vocab_parallel_cross_entropy_loss(
-                logits, batch.labels, cluster_axis=mesh.axis_index("tp"), reduce=ttml.ops.ReduceType.MEAN
-            )
-        return ttml.ops.loss.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
+        return ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
 
     trainer = SFTTrainer(
         model=model,
@@ -895,7 +916,7 @@ def main() -> None:
     if model_cfg.model_type == "deepseek":
         model_cfg.spec.moe_axis_name = resolved_moe_axis
 
-    if device_cfg.enable_ddp or device_cfg.enable_tp or moe_ax != -1:
+    if device_cfg.enable_ddp or device_cfg.enable_tp or device_cfg.enable_cp or moe_ax != -1:
         print(f"Mesh: shape={mesh.shape}, axis_names={mesh.axis_names}")
     ttml.open_device_mesh(mesh, tuple(device_cfg.device_ids) if device_cfg.device_ids else None)
     ttml.autograd.AutoContext.get_instance().get_device()

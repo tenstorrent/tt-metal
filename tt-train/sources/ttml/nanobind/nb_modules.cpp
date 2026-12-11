@@ -14,7 +14,6 @@
 
 #include "autograd/autocast_tensor.hpp"
 #include "autograd/tensor.hpp"
-#include "modules/grouped_query_attention.hpp"
 #include "modules/module_base.hpp"
 #include "serialization/serializable.hpp"
 
@@ -57,7 +56,6 @@ using namespace ttml::modules;
 
 void py_module_types(nb::module_& m) {
     ttml::nanobind::util::export_enum<RunMode>(m);
-    ttml::nanobind::util::export_enum<InferenceMode>(m);
 
     // Enable Python subclassing via PyModuleBase trampoline
     nb::class_<ModuleBase, PyModuleBase>(m, "ModuleBase");

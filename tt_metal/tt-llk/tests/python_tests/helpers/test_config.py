@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import fcntl
+import contextlib
 import glob
 import json
 import os
@@ -57,6 +57,7 @@ from .device import (
     set_tensix_soft_reset,
     soft_reset_bits,
 )
+from .device_layout import device_constant
 from .device_print import aux_size_for
 from .format_config import (
     BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
@@ -115,6 +116,32 @@ class StimuliMode(Enum):
     INLINE = 0  # compute during test (default)
     GENERATE_ONLY = 1  # compute + save to disk, skip execution
     LOAD_CACHED = 2  # load from disk, skip computation
+
+
+def skip_if_direct_golden_unsupported(subject: str = "this golden") -> None:
+    """Skip the cached-stimuli modes, which a directly built golden cannot serve.
+
+    ``--stimuli-only`` and ``--use-stimuli`` reach ``GeneratorProxy`` through the
+    ``get_golden_generator`` hook, which a directly built golden never passes
+    through, so there is nothing to record or replay. Wrapping one would lift
+    this, at the cost of a ``helpers.golden_generators`` import in the
+    heavyweight path.
+    """
+    if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
+        pytest.skip(
+            f"{subject} is constructed directly rather than through "
+            f"get_golden_generator, so it bypasses GeneratorProxy, which "
+            f"--stimuli-only and --use-stimuli both depend on"
+        )
+
+
+def should_compute_direct_golden() -> bool:
+    """Whether a golden the test constructs itself will be read on this run.
+
+    ``False`` under ``--compile-producer``, where the compile skip lands before
+    anything reads a golden.
+    """
+    return TestConfig.BUILD_MODE != BuildMode.PRODUCE
 
 
 @dataclass
@@ -206,6 +233,13 @@ class TestConfig:
     STIMULI_MODE: ClassVar[StimuliMode] = StimuliMode.INLINE
     SKIP_JUST_FOR_COMPILE_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_COMPILE"
     SKIP_JUST_FOR_STIMULI_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_STIMULI"
+    SKIP_JUST_FOR_HASH_MARKER: ClassVar[str] = "SKIPPED_JUST_FOR_HASH"
+    # --check-variant-collapse: hash every variant, build nothing, and keep the ids the
+    # current test produced so the plugin can compare them across its compile group.
+    HASH_ONLY: ClassVar[bool] = False
+    HASHED_VARIANT_IDS: ClassVar[list[str]] = []
+    # The current test's runtime() axes, set per test by the plugin; empty when it has none.
+    CURRENT_RUNTIME_AXES: ClassVar[tuple[str, ...]] = ()
     _BUILD_DIRS_CREATED: ClassVar[bool] = False
     SPEED_OF_LIGHT: ClassVar[bool] = (
         False  # Should everything be converted to compile-time arguments?
@@ -242,6 +276,11 @@ class TestConfig:
         os.environ.get("LLK_PERF_L1_CLIENT_SEL", "-1")
     )
     DUMP_PERF_COUNTERS: ClassVar[bool] = False
+    # Optional counter families (None = not compiled in): the TRISC mhpmevent selects, and the NoC group mask and router
+    # option mask BRISC reads around a launch.
+    PERF_RISCV_EVENTS: ClassVar[tuple[int, int] | None] = None
+    PERF_NOC_GROUPS: ClassVar[int | None] = None
+    PERF_ROUTER_OPTION: ClassVar[int | None] = None
 
     # === Addresses ===
     RUNTIME_ADDRESS_NON_COVERAGE: ClassVar[int] = 0x20000
@@ -254,35 +293,41 @@ class TestConfig:
         0x16D000,  # Pack
     ]
 
-    # Performance counter L1 memory addresses
-    # NOTE: These addresses must match the values in tests/helpers/include/counters.h
-    # Shared config + per-zone data layout (must match counters.h).
-    # Shared config (200 words = 800 B) at base; per-zone data (5 bank-cycle
-    # words + 200 counter-count words + sync = 860 B) follows.
-    # 8 zones × 860 + 800 = 7680 B, fits below profiler region at 0x16AFF0.
-    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = 0x169000
-    PERF_COUNTERS_MAX_ZONES: ClassVar[int] = 8  # Max zones (must match counters.h)
-    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = 200
-    _PERF_COUNTERS_DATA_WORDS: ClassVar[int] = 200  # per-zone counter-count slots
-    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = 5  # OUT_L per bank (5 banks)
-
-    # Shared config region
-    PERF_COUNTERS_CONFIG_ADDR: ClassVar[int] = PERF_COUNTERS_BASE_ADDR
-    PERF_COUNTERS_ZONES_BASE: ClassVar[int] = (
-        PERF_COUNTERS_BASE_ADDR + _PERF_COUNTERS_CONFIG_WORDS * 4
+    # Performance counter L1 layout, every value read from perf.h and counters.h (device_layout.py).
+    PERF_COUNTERS_BASE_ADDR: ClassVar[int] = device_constant("PERF_COUNTERS_BASE_ADDR")
+    PERF_COUNTERS_MAX_ZONES: ClassVar[int] = device_constant("PERF_COUNTERS_MAX_ZONES")
+    _PERF_COUNTERS_CONFIG_WORDS: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_CONFIG_WORDS"
+    )
+    _PERF_COUNTERS_BANK_CYCLES_WORDS: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_BANK_CYCLES_WORDS"
+    )
+    _PERF_COUNTERS_RISCV_THREAD_WORDS: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_RISCV_THREAD_WORDS"
+    )
+    _PERF_COUNTERS_TILE_VALUE_WORDS: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_TILE_VALUE_WORDS"
     )
 
-    # Per-zone data layout: [bank_cycles (5)][counter_counts (DATA_WORDS)][sync (1) + pad]
-    _PERF_COUNTERS_ZONE_DATA_BYTES: ClassVar[int] = (
-        _PERF_COUNTERS_BANK_CYCLES_WORDS + _PERF_COUNTERS_DATA_WORDS
-    ) * 4  # 820 B = 20 (cycles) + 800 (counts)
+    # Shared config region, then the per-zone blocks: bank cycles, counter counts, sync, RISC-V monitor blocks.
+    PERF_COUNTERS_CONFIG_ADDR: ClassVar[int] = PERF_COUNTERS_BASE_ADDR
+    PERF_COUNTERS_ZONES_BASE: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_ZONES_BASE"
+    )
+    _PERF_COUNTERS_ZONE_DATA_BYTES: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_ZONE_DATA_BYTES"
+    )
+    _PERF_COUNTERS_RISCV_ZONE_OFFSET: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_RISCV_ZONE_OFFSET"
+    )
+    PERF_COUNTERS_ZONE_SIZE: ClassVar[int] = device_constant("PERF_COUNTERS_ZONE_SIZE")
 
-    # Size of one full zone block (data + sync/pad)
-    PERF_COUNTERS_ZONE_SIZE: ClassVar[int] = _PERF_COUNTERS_ZONE_DATA_BYTES + 40
-
-    # counters.h PERF_COUNTERS_LAUNCH_WORD_ADDR, Quasar's launch word: the word after the zone blocks.
-    _PERF_COUNTERS_QUASAR_COUNTED_ZONES: ClassVar[int] = (
-        PERF_COUNTERS_ZONES_BASE + PERF_COUNTERS_MAX_ZONES * PERF_COUNTERS_ZONE_SIZE
+    # Quasar's launch word follows the zone blocks, and the tile counters' launch block follows the launch word.
+    _PERF_COUNTERS_QUASAR_COUNTED_ZONES: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_LAUNCH_WORD_ADDR"
+    )
+    PERF_COUNTERS_LAUNCH_BLOCK_ADDR: ClassVar[int] = device_constant(
+        "PERF_COUNTERS_LAUNCH_BLOCK_ADDR"
     )
     # counters.h LAUNCH_TOKEN_SHIFT: the launch word's token sits above the zone bits (the sync word's above its flag).
     _LAUNCH_TOKEN_SHIFT: ClassVar[int] = 8
@@ -406,7 +451,32 @@ class TestConfig:
         """Counters on compiles BRISC and the kernels differently (counters.h), so its artefacts never mix with counters off."""
         if not TestConfig.ENABLE_PERF_COUNTERS:
             return ""
-        return f"-counters-l1mux{TestConfig.PERF_L1_MUX_GROUP}-l1client{TestConfig.PERF_L1_CLIENT_SEL}"
+        suffix = f"-counters-l1mux{TestConfig.PERF_L1_MUX_GROUP}-l1client{TestConfig.PERF_L1_CLIENT_SEL}"
+        if TestConfig.PERF_RISCV_EVENTS is not None:
+            suffix += "-riscv{:x}-{:x}".format(*TestConfig.PERF_RISCV_EVENTS)
+        if TestConfig.PERF_NOC_GROUPS is not None:
+            suffix += f"-noc{TestConfig.PERF_NOC_GROUPS:x}"
+        if TestConfig.PERF_ROUTER_OPTION is not None:
+            suffix += f"-router{TestConfig.PERF_ROUTER_OPTION:x}"
+        return suffix
+
+    @staticmethod
+    def perf_riscv_flags() -> str:
+        """The TRISC defines of the RISC-V monitor family (counters.h), empty when it is off."""
+        if TestConfig.PERF_RISCV_EVENTS is None:
+            return ""
+        event3, event4 = TestConfig.PERF_RISCV_EVENTS
+        return f" -DLLK_PERF_RISCV_PMC -DLLK_PERF_RISCV_EV3={event3:#x} -DLLK_PERF_RISCV_EV4={event4:#x}"
+
+    @staticmethod
+    def perf_tile_counter_flags() -> str:
+        """The BRISC defines of the NoC interface and router captures (counters.h), empty when both are off."""
+        flags = ""
+        if TestConfig.PERF_NOC_GROUPS is not None:
+            flags += f"-DLLK_PERF_NOC_GROUPS={TestConfig.PERF_NOC_GROUPS:#x} "
+        if TestConfig.PERF_ROUTER_OPTION is not None:
+            flags += f"-DLLK_PERF_ROUTER_OPTION={TestConfig.PERF_ROUTER_OPTION:#x} "
+        return flags
 
     @staticmethod
     def runs_on_ttsim() -> bool:
@@ -459,6 +529,17 @@ class TestConfig:
         """tt-metal's JIT switch: the LLK tests build in the gathering configuration tt-metal
         ships. "1" only, like TT_METAL_DISABLE_SFPLOADMACRO."""
         return os.environ.get("TT_METAL_ENABLE_GATHERING") == "1"
+
+    def path_roots(self) -> dict:
+        """The build and checkout roots, as given and resolved, by the placeholder that stands for them."""
+        # Both spellings even when equal, so a symlinked root gives the same options as a real one.
+        return {
+            tag: (str(root), str(root.resolve()))
+            for tag, root in (
+                ("<artefacts>", self.ARTEFACTS_DIR),
+                ("<llk>", self.LLK_ROOT),
+            )
+        }
 
     @staticmethod
     def setup_paths(sources_path: Path):
@@ -626,7 +707,8 @@ class TestConfig:
 
         if detailed_artefacts:
             TestConfig.OPTIONS_ALL += (
-                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v "
+                # disable address error as -save-temps macro expansion makes it trigger
+                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
             )
 
         TestConfig.OPTIONS_LINK = (
@@ -634,9 +716,9 @@ class TestConfig:
             "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -Wl,--trace "
         )
         # LLK_ASSERT uses ebreak under ENV_LLK_INFRA (see common/llk_assert.h). Match Hal tensix cflags
-        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-whbhebreak avoids 8 NOPs after ebreak.
+        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-ebreak avoids 8 NOPs after ebreak.
         no_wh_ebreak_fixup = (
-            "-mno-tt-fix-whbhebreak "
+            "-mno-tt-fix-ebreak "
             if TestConfig.CHIP_ARCH
             in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE)
             else ""
@@ -1316,19 +1398,6 @@ class TestConfig:
                     serialised_data,
                 )
 
-    def collect_hash(self):
-        lock_file = TEMP_DIR / "tt-llk-build-print.lock"
-        lock_file.touch(exist_ok=True)
-
-        with open(lock_file, "w") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                logger.debug("Variant hash: {}", self.variant_id)
-            finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-
-        pytest.skip()
-
     def _barrier_reservation_include(self) -> str:
         """First in the unit, so barrier.h's reservation covers the driver whatever it includes first."""
         if self.profiler_build != ProfilerBuild.Yes:
@@ -1351,6 +1420,12 @@ class TestConfig:
             TestConfig._reject_unsafe_cpp_include_path(source)
             return f'#include "{source}"\n'
         return f"#include  <{source}>\n"
+
+    # Instance fields a subclass keys through _variant_hash_inputs instead of their repr.
+    VARIANT_HASH_SKIP: ClassVar[tuple] = ()
+
+    def _variant_hash_inputs(self) -> List[str]:
+        return []
 
     def generate_variant_hash(self):
         NON_COMPILATION_ARGUMENTS = [
@@ -1382,10 +1457,15 @@ class TestConfig:
             ]
 
         temp_str = [
-            str(value)
+            str(
+                [t for t in value if getattr(t, "in_variant_hash", True)]
+                if field_name == "templates"
+                else value
+            )
             for field_name, value in self.__dict__.items()
             if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
+            and field_name not in self.VARIANT_HASH_SKIP
+        ] + self._variant_hash_inputs()
 
         # Header and source search dirs decide which copy of a given relative
         # include a driver compiles against, so they are compilation inputs.
@@ -1463,6 +1543,8 @@ class TestConfig:
             if TestConfig.CODE_SHIFT
             else self.unshifted_variant_id
         )
+        if TestConfig.HASH_ONLY:
+            TestConfig.HASHED_VARIANT_IDS.append(self.variant_id)
 
     def resolve_shared_compile_options(self) -> tuple[str, str, str]:
         """Flags for brisc/coverage. Process-wide ``INCLUDES`` only.
@@ -1530,10 +1612,11 @@ class TestConfig:
 
         if self.profiler_build == ProfilerBuild.Yes:
             OPTIONS_COMPILE += "-DLLK_PROFILER "
-            # Marker ids hash __FILE__; strip the checkout location so they do not depend on it.
-            llk_roots = {TestConfig.LLK_ROOT, TestConfig.LLK_ROOT.resolve()}
-            for root in sorted(llk_roots):
-                OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
+            # Marker ids hash __FILE__; strip the checkout and build locations so they do not depend on them.
+            # The build root last: it can sit inside the checkout and the last matching map wins.
+            for tag in ("<llk>", "<artefacts>"):
+                for root in self.path_roots()[tag]:
+                    OPTIONS_COMPILE += f"{shlex.quote(f'-fmacro-prefix-map={root}/=')} "
 
         if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1":
             OPTIONS_COMPILE += "-DDISABLE_SFPLOADMACRO "
@@ -1605,6 +1688,7 @@ class TestConfig:
                 perf_cnt_flag = ""
                 if TestConfig.ENABLE_PERF_COUNTERS:
                     perf_cnt_flag = f"-DPERF_COUNTERS_COMPILED -DLLK_PERF_L1_MUX_GROUP={TestConfig.PERF_L1_MUX_GROUP} "
+                    perf_cnt_flag += TestConfig.perf_tile_counter_flags()
                 compile_command = TestConfig._argv(  # brisc.elf : brisc.cpp
                     [TestConfig.GXX],
                     TestConfig.ARCH_NON_COMPUTE,
@@ -1855,7 +1939,17 @@ class TestConfig:
     def _compile_kernel_part(self, name, compile_command, source):
         cache = os.environ.get("LLK_OBJ_CACHE")
         if not cache:
-            run_shell_command(compile_command, TestConfig.TESTS_WORKING_DIR, source)
+            if os.environ.get("LLK_TRISC_REUSE", "1") not in ("0", "1", "check"):
+                raise ValueError("LLK_TRISC_REUSE must be 0, 1 or check")
+            if (
+                TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
+                and self.coverage_build == CoverageBuild.No
+                and "-save-temps=obj" not in TestConfig.OPTIONS_ALL
+                and os.environ.get("LLK_TRISC_REUSE") != "0"
+            ):
+                self._compile_kernel_part_once(compile_command, source)
+            else:
+                run_shell_command(compile_command, TestConfig.TESTS_WORKING_DIR, source)
             return
         head = compile_command[: compile_command.index("-x")]
         root = str(TestConfig.ARTEFACTS_DIR)
@@ -1882,7 +1976,179 @@ class TestConfig:
             TestConfig.TESTS_WORKING_DIR,
         )
 
+    @staticmethod
+    def _declared_name(statement):
+        match = re.fullmatch(
+            r"\s*(?:(?:static|inline)\s+)*constexpr\s+[\w:]+(?:\s*<[\w:\s,<>]*>)?"
+            r"[\s*&]+(\w+)\s*(=.*|\{.*\})\s*;\s*",
+            statement,
+            re.S,
+        )
+        if not match or re.search(
+            r"\b(?:struct|class|union|enum|operator)\b|//|/\*|\*/|%:|[\"'\\#]",
+            statement,
+        ):
+            return None
+        depth, value = 0, match[2]
+        for i, char in enumerate(value):
+            depth += (char in "([{") - (char in ")]}")
+            if depth < 0 or depth == 0 and char in ",;":
+                return None
+            if depth == 0 and value[0] == "{" and i < len(value) - 1:
+                return None
+        return match[1] if depth == 0 else None
+
+    def _compile_kernel_part_once(self, compile_command, source):
+        """Compile a TRISC, or copy an identical ELF another variant already built.
+
+        A build.h statement that is exactly one constexpr declaration cannot change the
+        preprocessed unit, so it changes the ELF only if the TRISC reaches its name. The key
+        is the command, the source, the files the compile reads, every other build.h
+        statement in order, and the constexpr statements whose names the TRISC reaches.
+        Reached names come from the `-E -dD` unit outside build.h, followed through macros.
+        Anything the split cannot attribute to one name stays in the key. A failed `-E`
+        falls back to a plain compile.
+
+        Headers reached through `-I` are not in the key. This is safe only because the
+        artefacts directory is cleared at session start. A copied ELF keeps the debug info
+        of the variant that built it, so with `-g` its bytes depend on build order. A
+        build.h error in a constant no TRISC reaches is not reported. Set
+        LLK_TRISC_REUSE=0 to compile every variant, or LLK_TRISC_REUSE=check to compile
+        every variant and fail when its stripped ELF differs from the one reuse gives.
+        """
+        variant_dir = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
+        command = [
+            compile_command[0],
+            f"-ffile-prefix-map={variant_dir}=build",
+            *compile_command[1:],
+        ]
+        cwd = TestConfig.TESTS_WORKING_DIR
+        build_h = variant_dir / "build.h"
+        if not build_h.exists():
+            run_shell_command(command, cwd, source)
+            return
+        header = build_h.read_text()
+        constants, statement, depth = [], "", 0
+        for line in header.replace("\\\n", " ").splitlines():
+            if not re.search("[\"']", line):
+                line = line.split("//")[0]
+            if line.lstrip().startswith(("#", "%:")) and not statement.strip():
+                constants.append((None, line + "\n"))
+                continue
+            statement += line + "\n"
+            depth += sum(map(line.count, "([{")) - sum(map(line.count, ")]}"))
+            if depth == 0 and line.rstrip().endswith(";"):
+                constants.append((self._declared_name(statement), statement))
+                statement = ""
+        constants.append((None, statement))
+        fixed = json.dumps(
+            [token.replace(str(variant_dir), "") for token in command[:-1]]
+        )
+        fixed += source + "".join(text for name, text in constants if name is None)
+        for path in sorted(variant_dir.rglob("*")):
+            if path.is_file() and path != build_h:
+                if Path(command[-1]).parent not in path.parents:
+                    fixed += f"{path.relative_to(variant_dir)} {sha256(path.read_bytes()).hexdigest()}"
+        includes = re.findall(r'#include\s*[<"](.+?)[>"]', source)
+        for token in [*command[1:-1], *includes]:
+            for path in (Path(cwd, token), Path(cwd, token[2:])):
+                with contextlib.suppress(OSError):
+                    fixed += f"{path} {sha256(path.read_bytes()).hexdigest()}"
+        trisc_dir = TestConfig.ARTEFACTS_DIR / "trisc"
+        trisc_dir.mkdir(exist_ok=True)
+        names_file = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.names"
+        with FileLock(f"{names_file}.lock"):
+            if not names_file.exists():
+                unit = subprocess.run(
+                    command[: command.index("-x")] + ["-E", "-dD", "-x", "c++", "-"],
+                    cwd=cwd,
+                    input=source,
+                    capture_output=True,
+                    text=True,
+                )
+                if unit.returncode:
+                    run_shell_command(command, cwd, source)
+                    return
+                rest, macros, in_build_h, visible = [], {}, False, 0
+                for line in unit.stdout.splitlines():
+                    if line.startswith("# "):
+                        in_build_h = f'"{build_h}"' in line
+                    elif line.startswith("#define "):
+                        name, body = re.match(r"#define (\w+)(.*)", line).groups()
+                        words = re.findall(r"\w+|##", body)
+                        if sum(map(body.count, "([{")) != sum(map(body.count, ")]}")):
+                            words.append("##")
+                        macros[name] = " ".join([macros.get(name, ""), *words])
+                    elif in_build_h:
+                        visible = len(macros)
+                    else:
+                        rest.append(line)
+                names = sorted(set(re.findall(r"\w+", "\n".join(rest))))
+                macros = dict(list(macros.items())[:visible])
+                partial = Path(f"{names_file}.tmp")
+                partial.write_text(json.dumps([names, macros]))
+                os.replace(partial, names_file)
+        names, macros = json.loads(names_file.read_text())
+        names = set(names)
+        words = [set(re.findall(r"\w+", text)) for _, text in constants]
+        todo = [words[i] for i, (name, _) in enumerate(constants) if name is None]
+        kept, seen = set(), set()
+        while todo:
+            for word in todo.pop() - seen:
+                seen.add(word)
+                names.add(word)
+                body = macros.get(word, "").split()
+                if "##" in body:
+                    names.update(name for name, _ in constants if name)
+                todo.append(set(body))
+            for i, (name, _) in enumerate(constants):
+                if name and i not in kept:
+                    if name in names or words[i] & macros.keys():
+                        kept.add(i)
+                        todo.append(words[i])
+        literal = any(
+            re.search(r"""["']|/\*|\*/""", text)
+            for _, text in constants
+            if not text.lstrip().startswith(("#", "%:"))
+        )
+        lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
+        if 'R"' in header or "\\\n" in header or literal or lines:
+            fixed += header
+        fixed += "".join(
+            t if not n or i in kept else "\n" * t.count("\n")
+            for i, (n, t) in enumerate(constants)
+        )
+        built = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.elf"
+        check = os.environ.get("LLK_TRISC_REUSE") == "check"
+        if check:
+            run_shell_command(command, cwd, source)
+        with FileLock(f"{built}.lock"):
+            if built.exists() and check:
+                stripped = []
+                for elf, suffix in ((built, ".reused"), (command[-1], ".built")):
+                    out = built.with_suffix(suffix)
+                    run_shell_command(
+                        [TestConfig.OBJCOPY, "--strip-debug", str(elf), str(out)], cwd
+                    )
+                    stripped.append(out.read_bytes())
+                if stripped[0] != stripped[1]:
+                    raise RuntimeError(
+                        f"LLK_TRISC_REUSE=check: {command[-1]} differs from the ELF reuse gives"
+                    )
+                return
+            if built.exists():
+                shutil.copyfile(built, command[-1])
+                return
+            if not check:
+                run_shell_command(command, cwd, source)
+            partial = Path(f"{built}.tmp")
+            shutil.copyfile(command[-1], partial)
+            os.replace(partial, built)
+
     def build_elfs(self):
+        # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
+        if TestConfig.HASH_ONLY:
+            return
 
         VARIANT_DIR = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
         if not self.skip_build_header:
@@ -1952,6 +2218,7 @@ class TestConfig:
                 # event on Quasar); counters off keeps each zone's rendezvous alone (counters.h).
                 if TestConfig.ENABLE_PERF_COUNTERS:
                     optional_kernel_flags += " -DPERF_COUNTERS_COMPILED"
+                    optional_kernel_flags += TestConfig.perf_riscv_flags()
                     if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR:
                         optional_kernel_flags += (
                             f" -DLLK_PERF_L1_CLIENT_SEL={TestConfig.PERF_L1_CLIENT_SEL}"
@@ -2138,6 +2405,21 @@ class TestConfig:
             else self.boot_mode
         )
 
+    @staticmethod
+    def _collapsed_variant_hint() -> str:
+        """Why a consumer may miss an ELF the producer did build, for a test with runtime() axes."""
+        if (
+            TestConfig.BUILD_MODE != BuildMode.CONSUME
+            or not TestConfig.CURRENT_RUNTIME_AXES
+        ):
+            return ""
+        return (
+            ". The producer builds one id per compile group of ids that differ only in the "
+            f"runtime axes ({', '.join(TestConfig.CURRENT_RUNTIME_AXES)}); if it built this "
+            "test's group, the representative hashed to another variant id, so a hashed input "
+            "follows one of those axes. Find it with --compile-producer --check-variant-collapse"
+        )
+
     def run_elf_files(self) -> list:
         boot_mode = self.resolved_boot_mode()
 
@@ -2154,6 +2436,7 @@ class TestConfig:
         if missing:
             raise FileNotFoundError(
                 f"{VARIANT_ELF_DIR} has no {', '.join(missing)}: the variant did not compile, so it is not run"
+                + TestConfig._collapsed_variant_hint()
             )
 
         # Zero the device print buffer header before each kernel run so the
@@ -2366,6 +2649,8 @@ class TestConfig:
         if self._prepared:
             return
         self.generate_variant_hash()
+        if TestConfig.HASH_ONLY:
+            pytest.skip(TestConfig.SKIP_JUST_FOR_HASH_MARKER)
         if TestConfig.BUILD_MODE in [BuildMode.PRODUCE, BuildMode.DEFAULT]:
             self.build_elfs()
         self._prepared = True
@@ -2383,7 +2668,10 @@ class TestConfig:
         logger.debug("ELF directory: {}", elf_dir)
 
         if TestConfig.BUILD_MODE == BuildMode.CONSUME and not elf_dir.is_dir():
-            pytest.skip("no ELFs: the compile session did not reach this test")
+            pytest.skip(
+                "no ELFs: the compile session did not reach this test"
+                + TestConfig._collapsed_variant_hint()
+            )
 
         if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
             pytest.skip(TestConfig.SKIP_JUST_FOR_COMPILE_MARKER)

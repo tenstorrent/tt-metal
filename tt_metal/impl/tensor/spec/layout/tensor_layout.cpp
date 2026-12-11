@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <limits>
+#include <numeric>
+
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
@@ -99,7 +102,16 @@ void TensorLayoutImpl::initialize_alignment() {
     }
     for (size_t i = 0; i < default_alignment.size(); i++) {
         size_t result_idx = i + result.size() - default_alignment.size();
-        result[result_idx] = CMAKE_UNIQUE_NAMESPACE::round_up(result[result_idx], default_alignment[i]);
+        // lcm, not rounding up: the padded dimension must be a multiple of both alignments, and rounding the custom one
+        // up to the default isn't always a multiple of the custom one (32 with 48 gives 48).
+        const uint64_t combined =
+            std::lcm(static_cast<uint64_t>(result[result_idx]), static_cast<uint64_t>(default_alignment[i]));
+        TT_FATAL(
+            combined <= std::numeric_limits<uint32_t>::max(),
+            "Alignment {} combined with the default alignment {} doesn't fit into 32 bits",
+            result[result_idx],
+            default_alignment[i]);
+        result[result_idx] = static_cast<uint32_t>(combined);
     }
     alignment_ = Alignment(std::move(result));
 }
@@ -130,12 +142,17 @@ BufferShardingArgs TensorLayoutImpl::compute_buffer_sharding_args(const tt::tt_m
     std::optional<ShardSpecBuffer> shard_spec_buffer;
     std::optional<BufferDistributionSpec> distribution_spec;
 
-    if (auto shard_spec = memory_config_.shard_spec()) {
+    if (const auto& shard_spec = memory_config_.shard_spec()) {
         const auto width_in_pages = physical_size.width() / page_shape.width();
         const auto height_in_pages = physical_size.height() / page_shape.height();
         const std::array<uint32_t, 2> tensor2d_shape_in_pages{
             static_cast<uint32_t>(height_in_pages), static_cast<uint32_t>(width_in_pages)};
         shard_spec_buffer = ShardSpecBuffer(*shard_spec, std::array<uint32_t, 2>(page_shape), tensor2d_shape_in_pages);
+    }
+
+    // A TensorSpec can carry both specs (populate_sharding_specs), and then the ND spec's distribution wins: building
+    // one from the legacy spec as well would only be discarded, at the cost of a second core-list walk per allocation.
+    if (const auto& shard_spec = memory_config_.shard_spec(); shard_spec && !memory_config_.nd_shard_spec()) {
         auto padded_shape = compute_padded_shape(shape);
         if (padded_shape.rank() < 2) {  // Edge Case: For 1-D tensors and scalars, we need to make its shape 2D to
                                         // construct the buffer distribution spec, since the tensor rank cannot be less
@@ -295,15 +312,13 @@ Shape2D TensorLayoutImpl::compute_page_shape(const Shape2D& physical_size) const
 }
 
 Strides TensorLayoutImpl::compute_strides(const tt::tt_metal::Shape& logical_shape) const {
+    // Dense strides of the padded shape, at the logical rank. The padded shape can have a higher rank than the logical
+    // one (0-D and 1-D TILE tensors), so it is indexed from the end.
+    const tt::tt_metal::Shape padded_shape = compute_padded_shape(logical_shape);
     const int rank = static_cast<int>(logical_shape.rank());
-    const int alignment_rank = static_cast<int>(alignment_.size());
     Strides strides(rank, 1);
     for (int i = rank - 2; i >= 0; i--) {
-        strides[i] = strides[i + 1] * logical_shape[i + 1];
-        const int alignment_index = i - (rank - alignment_rank) + 1;
-        if (alignment_index >= 0) {
-            strides[i] = CMAKE_UNIQUE_NAMESPACE::round_up(strides[i], alignment_[alignment_index]);
-        }
+        strides[i] = strides[i + 1] * padded_shape[i + 1 - rank];
     }
     return strides;
 }

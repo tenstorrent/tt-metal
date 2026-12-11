@@ -61,7 +61,7 @@ bool single_core_compute_kernel_sentinel(
 
     CoreCoord core = {0, 0};
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -137,7 +137,7 @@ bool single_core_compute_kernel_sentinel(
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeKernelSentinel) {
     if (this->arch_ == ARCH::QUASAR) {
-        GTEST_SKIP() << "uses ComputeKernel, which Quasar rejects (tenstorrent/tt-metal#59923)";
+        GTEST_SKIP() << "compute kernel sentinel is not ported to Quasar (tenstorrent/tt-metal#66886)";
     }
     unit_tests::compute::compute_kernel_sentinel::ComputeKernelSentinelTestConfig test_config = {
         .num_tiles = 1, .fp32_dest_acc_en = false, .dst_full_sync_en = false};

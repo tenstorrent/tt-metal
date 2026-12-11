@@ -1,0 +1,68 @@
+---
+jobs:
+  - id: llk-sfpu-ulp-p150b
+    name: LLK SFPU ULP check p150b
+    description: Run the PR Gate SFPU ULP check (blackhole) on one p150b
+    timeout: 35m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '16'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+    steps:
+      - id: ulp-check
+        kind: shell
+        timeout: 30m
+        shell:
+          run:
+            - cd tt_metal/tt-llk
+            - env -u GITHUB_ACTIONS ./tests/run_sfpu_ulp_pr_check.sh
+  - id: llk-sfpu-ulp-n150
+    name: LLK SFPU ULP check n150
+    description: Run the PR Gate SFPU ULP check (wormhole) on one n150
+    timeout: 35m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '16'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: wormhole
+    steps:
+      - id: ulp-check
+        kind: shell
+        timeout: 30m
+        shell:
+          run:
+            - cd tt_metal/tt-llk
+            - env -u GITHUB_ACTIONS ./tests/run_sfpu_ulp_pr_check.sh

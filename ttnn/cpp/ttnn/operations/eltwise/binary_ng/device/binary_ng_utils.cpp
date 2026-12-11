@@ -70,6 +70,7 @@ BinaryNgKernelConfig::BinaryNgKernelConfig(SubtileBroadcastType subtile_broadcas
             compute_kernel = KernelName::ComputeBcast;
             bcast_input = 1;
             break;
+        default: TT_THROW("Unsupported subtile broadcast type");
     }
 }
 
@@ -650,18 +651,28 @@ void add_activation_defines(
     std::map<std::string, std::string>& defines,
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
-    std::optional<DataType> dtype) {
+    std::optional<DataType> dtype,
+    unary::utils::RuntimeScalars* runtime_scalars) {
+    // As in unary::utils::get_block_defines, the ops after a TYPECAST are generated for its target dtype.
+    std::optional<DataType> op_dtype = dtype;
     defines[fmt::format("PROCESS_{}_ACTIVATIONS(i)", operand)] = std::accumulate(
         activations.begin(),
         activations.end(),
         std::string{},
         [&](std::string&& process, const unary::EltwiseUnaryWithParam& a) {
             const auto& [op_init, op_func] = std::visit(
-                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", dtype); },
+                [&](auto params) {
+                    return unary::utils::get_op_init_and_func(a.type(), params, "i", op_dtype, runtime_scalars);
+                },
                 a.get_params());
             process += op_init;
             process += op_func;
             unary::utils::update_macro_defines(a.type(), defines);
+            if (a.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(a)) {
+                    op_dtype = target_dtype;
+                }
+            }
             return std::move(process);
         });
     // The activations run in the SFPU kernels the unary op uses; give them the same input-dtype define so the
@@ -983,6 +994,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 

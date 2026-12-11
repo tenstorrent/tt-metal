@@ -28,7 +28,7 @@
 #include "program/program_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
 #include <experimental/fabric/fabric.hpp>
-#include "system_memory_manager.hpp"
+#include "host_cq.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include "dispatch_mem_map.hpp"
@@ -729,6 +729,7 @@ void DispatchTopology::populate_cq_static_args(Device* device) {
         "Tried to populate static args on nodes without the nodes populated (need to run populate_fd_kernels()");
     // First pass, add device/program to all kernels for this device and generate static configs.
     auto cq_program_ptr = std::make_unique<Program>(std::make_shared<detail::ProgramImpl>(device->get_context_id()));
+    cq_program_ptr->impl().set_runs_on_dispatch_cores();
     for (auto* node_and_kernel : node_id_to_kernel_) {
         // GetDeviceId() uses Id from topology as IDevice* is not present yet
         if (node_and_kernel->GetDeviceId() == device->id()) {
@@ -813,7 +814,6 @@ void DispatchTopology::configure_dispatch_cores(Device* device) {
     CoreType dispatch_core_type = this->dispatch_core_manager_.get_dispatch_core_type();
     const auto& mem_map = descriptor_.metal_context().dispatch_mem_map();
     uint32_t cq_start = mem_map.get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
-    uint32_t cq_size = device->sysmem_manager().get_cq_size();
     std::vector<uint32_t> zero = {0x0};
 
     // Need to set up for all devices serviced by an mmio chip
@@ -834,17 +834,9 @@ void DispatchTopology::configure_dispatch_cores(Device* device) {
                 const uint32_t completion_q1_last_event_ptr =
                     mem_map.get_device_command_queue_addr(CommandQueueDeviceAddrType::COMPLETION_Q1_LAST_EVENT, cq_id);
                 // Initialize completion queue write pointer and read pointer copy
-                uint32_t issue_queue_size = device->sysmem_manager().get_issue_queue_size(cq_id);
-                uint32_t completion_queue_start_addr;
-                if (device->sysmem_manager().is_dram_backed()) {
-                    completion_queue_start_addr =
-                        cq_start + issue_queue_size +
-                        get_absolute_cq_offset(
-                            channel, cq_id, cq_size, device->sysmem_manager().get_dram_region_base_addr());
-                } else {
-                    completion_queue_start_addr =
-                        cq_start + issue_queue_size + get_absolute_cq_offset(channel, cq_id, cq_size);
-                }
+                uint32_t issue_queue_size = host_cq(*device, cq_id).issue_queue_size();
+                uint32_t completion_queue_start_addr =
+                    cq_start + issue_queue_size + cq_backing(*device).cq_base_addr(cq_id, channel);
                 uint32_t completion_queue_start_addr_16B = completion_queue_start_addr >> 4;
                 std::vector<uint32_t> completion_queue_wr_ptr = {completion_queue_start_addr_16B};
                 detail::WriteToDeviceL1(

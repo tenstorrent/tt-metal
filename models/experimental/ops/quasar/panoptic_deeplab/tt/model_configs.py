@@ -157,7 +157,7 @@ class ModelOptimisations:
             self.optimiser = HundredTenCoreOptimiser(self)
         else:
             self.optimiser = AnyGridOptimiser(self)
-        # Set by AnyGridOptimiser: drop every per-layer sharding / slicing choice (see there).
+        # Set by AnyGridOptimiser: drop every per-layer sharding / spatial slicing choice (see there).
         self.auto_memory_layout = isinstance(self.optimiser, AnyGridOptimiser)
 
     # =========================================================================
@@ -180,7 +180,12 @@ class ModelOptimisations:
         if conv_path is not None and conv_path in self.layer_overrides:
             overrides.update(self.layer_overrides[conv_path])
         if self.auto_memory_layout:
-            overrides.update(sharding_strategy=AutoShardedStrategyConfiguration(), slice_strategy=None)
+            # Keep input-channel slicing: the op's own DRAM slicing is spatial only, so it cannot fit a conv whose
+            # halo'd input exceeds L1 at every spatial slice count (ASPP's dilated 3x3 convs on a 2-core grid).
+            channel_slicing = overrides.get("slice_strategy")
+            if not isinstance(channel_slicing, ChannelSliceStrategyConfiguration):
+                channel_slicing = None
+            overrides.update(sharding_strategy=AutoShardedStrategyConfiguration(), slice_strategy=channel_slicing)
 
         # Debug logging for stem layers
         if conv_path and conv_path.startswith("stem."):
@@ -1155,7 +1160,9 @@ class AnyGridOptimiser(TwentyCoreOptimiser):
     Keeps every per-layer setting the 20-core profile makes for correctness — which convs fuse
     ReLU, which keep their input alive for a residual add or a second head, the maxpool's output
     dtype and layout — but none of its memory-layout tuning: ``ModelOptimisations`` gives every
-    conv auto sharding and no slice strategy, and every maxpool no slice strategy, so the op
+    conv auto sharding and no spatial slice strategy (input-channel slicing is kept: the op cannot
+    do it itself, and ASPP's dilated convs need it on a 2-core grid), and every maxpool no slice
+    strategy, so the op
     chooses its own sharding and DRAM slicing for the grid it runs on
     (``determine_slice_config`` in ``sliding_window/op_slicing/op_slicing.cpp``). The final
     upsample matmuls get no program config either (``_setup_matmul_configs``).
