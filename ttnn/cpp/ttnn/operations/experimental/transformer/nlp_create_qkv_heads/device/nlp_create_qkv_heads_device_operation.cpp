@@ -7,7 +7,7 @@
 
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/device_operation.hpp"
-#include "ttnn/overpadded_tile.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
 

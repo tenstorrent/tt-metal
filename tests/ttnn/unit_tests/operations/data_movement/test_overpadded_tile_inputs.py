@@ -86,6 +86,20 @@ def test_overpadded_tile_input_rejected(device, expect_error, op):
         OPS[op](device)
 
 
+def test_typecast_rejects_outer_padding(device, expect_error):
+    tensor = _tile(device, torch.ones(1, 2, 32, 32), [1, 3, 32, 32])
+    with expect_error(RuntimeError, "extra tile padding"):
+        ttnn.typecast(tensor, ttnn.float32)
+
+
+@pytest.mark.parametrize("dims", [(2, 3), (0, 1)], ids=["WH", "CN"])
+def test_transpose_preserves_overpadded_input(device, dims):
+    values = (torch.arange(2 * 3 * 32 * 64) % 127).reshape(2, 3, 32, 64).to(torch.bfloat16)
+    tensor = _tile(device, values, [2, 3, 64, 64])
+    result = ttnn.transpose(tensor, *dims)
+    assert torch.equal(ttnn.to_torch(result), values.transpose(*dims))
+
+
 def test_tile_aligned_inputs_pass(device):
     num_dram = device.dram_grid_size().x
     n = 32 * num_dram * (1 + num_dram % 2)

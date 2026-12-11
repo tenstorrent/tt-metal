@@ -4,7 +4,7 @@
 
 #include "interleaved_to_sharded_op.hpp"
 #include "ttnn/device_operation.hpp"
-#include "ttnn/overpadded_tile.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <ttnn/operation.hpp>
 #include "ttnn/operations/data_movement/common/common.hpp"

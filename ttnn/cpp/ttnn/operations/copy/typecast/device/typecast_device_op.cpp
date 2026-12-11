@@ -4,7 +4,7 @@
 
 #include "typecast_device_op.hpp"
 #include "ttnn/device_operation.hpp"
-#include "ttnn/overpadded_tile.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>

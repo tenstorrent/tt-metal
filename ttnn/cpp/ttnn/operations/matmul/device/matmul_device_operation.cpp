@@ -7,7 +7,7 @@
 #include <string_view>
 
 #include "ttnn/tensor/tensor_ops.hpp"
-#include "ttnn/overpadded_tile.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "tt-metalium/vocabulary/hal_types.hpp"
