@@ -1459,6 +1459,15 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     const double act = busy + C::DRAM_CYC_PER_B * dram_b + C::NOC_CYC_PER_B * noc_b;
     const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
+    // PSF step 4 (DESIGN.md 2.36): the clock's fixed point in closed form (the bound is a max of a + b / f terms)
+    if (const auto& cv = clk::curve_cached(wdt, fid, d16); cv.monotone) {
+        return clk::fixed_clock(
+                   [&](double f) {
+                       return f == C::F_MAX ? T0 : std::max(disp, base + std::max(l_dram + t_bank, comp_max / (f * 1e3)));
+                   },
+                   act, cv)
+            .second;
+    }
     auto h = [&](double T) {
         return std::max(
             disp, base + std::max(l_dram + t_bank, comp_max / (clk::clock(wdt, fid, act / (T * 1e3), d16) * 1e3)));

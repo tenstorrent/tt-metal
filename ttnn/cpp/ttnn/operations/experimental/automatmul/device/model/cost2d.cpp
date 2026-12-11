@@ -1305,6 +1305,12 @@ std::pair<double, double> lower_bound_impl(
     busy += C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b) +
                                 (cfg.l1b ? W_b : 0.0));  // (NAT-4: an L1 weight's bytes cross the NoC only)
+    // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
+    if (const auto& cv = clk::curve_cached(dtype, fid, cfg.dst16); cv.monotone) {
+        const auto [f, T] = clk::fixed_clock(
+            [&](double f) { return f == C::F_MAX ? T0 : period(span_at(f), cores); }, busy, cv);
+        return {T, f};
+    }
     auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16)), cores); };
     double hi = h(T0);
     double lo = T0;
@@ -1604,7 +1610,7 @@ struct GridLB {
     double comp = 0, blk = 0, L0 = 0, atb = 2048, cap0 = 0, A_ = 0;
     double s1_link = 0, s1_tot = 0, s1_per = 0, s1_mc = 0;  // cycles at 1 GHz-ms scale: divided by f below
     double iss0pg = 0, busy_lo = 0;
-    std::string dt, fid;
+    const std::string *dt = nullptr, *fid = nullptr;  // (the ChunkState's)
     bool dst16 = false;
     double span(double f) const {
         const double fk = f * 1e3;
@@ -1627,35 +1633,25 @@ struct GridLB {
     double unclocked() const {
         return none ? std::numeric_limits<double>::infinity() : period(span(C::F_MAX), uint32_t(cores)) * (1.0 - 1e-9);
     }
-    // lower_bound's bisection returns lo >= T* - (h(T0) - T0) / 4096 >= T* (1 - 1.68e-4) (h(T0) <= T0 F_MAX / F_MIN:
-    // every term is a + b / f; clock >= F_MIN), and lo >= T0: the grid's fixed point (bisected from below) less 3e-4
     double clocked() const {
         if (none) {
             return std::numeric_limits<double>::infinity();
         }
         const double T0 = period(span(C::F_MAX), uint32_t(cores));
-        if (!clk::clock_monotone(dt, fid, dst16)) {
+        const auto& cv = clk::curve_cached(*dt, *fid, dst16);
+        if (!cv.monotone) {
             return T0 * (1.0 - 1e-9);
         }
-        auto h = [&](double T) { return period(span(clk::clock(dt, fid, busy_lo / (T * 1e3), dst16)), uint32_t(cores)); };
-        double lo = T0, hi = h(T0);
-        if (hi > T0) {
-            for (int i = 0; i < 30 && hi - lo > 1e-7 * lo; ++i) {
-                const double mid = 0.5 * (lo + hi);
-                if (h(mid) > mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-        }
-        return std::max(T0, lo * (1.0 - 3e-4)) * (1.0 - 1e-9);
+        // the configurations' clocked bounds are the exact fixed points (fixed_clock): the grid's is below each
+        const auto [f, T] = clk::fixed_clock([&](double f) { return period(span(f), uint32_t(cores)); }, busy_lo, cv);
+        (void)f;
+        return std::max(T0, T) * (1.0 - 1e-9);
     }
 };
 
-GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid, const Io& io,
+GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const std::string& fid, const Io& io,
                uint32_t w_tb, const CandKw& kw, const Grid& G, int64_t Nt_full, int64_t nt0, uint32_t perm, bool dst16,
-               const std::vector<int64_t>& kdivs) {
+               const std::vector<int64_t>& kdivs, const std::vector<double>& knots) {
     GridLB b;
     const int64_t pcm = G.pcm, pcn = G.pcn;
     const int64_t nob = G.nob * G.nobw;
@@ -1673,8 +1669,8 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, con
         return b;  // no configuration
     }
     b.none = false;
-    b.dt = dtype.empty() ? tb_name(w_tb) : dtype;
-    b.fid = fid;
+    b.dt = &dt;
+    b.fid = &fid;
     b.dst16 = dst16;
     double cyc = std::numeric_limits<double>::infinity();
     for (const auto& so : subs) {
@@ -1685,7 +1681,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, con
         c.sw = so.sw;
         c.rem = so.rem;
         c.dst16 = dst16;
-        cyc = std::min(cyc, cfg_pair_cycles(b.dt, c, fid, w_tb, ibw_max));
+        cyc = std::min(cyc, cfg_pair_cycles(dt, c, fid, w_tb, ibw_max));
     }
     b.cores = cores;
     b.nob = nob;
@@ -1725,10 +1721,10 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, con
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
     const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + C::C_NOCW) + rl;
     const double cc = double(16 * phases(fid) * pcm * pcn * Kt);
-    double g = u_lo * clk::duty_k(b.dt, fid, cc / u_lo);
-    for (double d : clk::duty_k_knots(b.dt, fid)) {
+    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
+    for (double d : knots) {
         if (d > 0 && cc / d > u_lo) {
-            g = std::min(g, (cc / d) * clk::duty_k(b.dt, fid, d));
+            g = std::min(g, (cc / d) * clk::duty_k(dt, fid, d));
         }
     }
     const int64_t nobm = G.nob, nobw = G.nobw;
@@ -1755,7 +1751,7 @@ struct ChunkState {
         Cfg cfg;
     };
     int64_t Mt, Kt, Nt, Nt_full, nt0;
-    std::string dtype, fid;
+    std::string dtype, fid, dt_eff;  // dt_eff: the dtype the price uses (tb_name when none)
     Io io;
     uint32_t w_tb, budget;
     const CandKw* kw;
@@ -1775,9 +1771,12 @@ struct ChunkState {
           w_tb(w_tb_), budget(budget_), kw(&kw_), ff(force_filter()), kdivs(divs(Kt_)) {
         grids = grids_of(Mt, Nt, grid, kw_);
         const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
+        dt_eff = dtype.empty() ? tb_name(w_tb) : dtype;
+        const auto knots = clk::duty_k_knots(dt_eff, fid);
         std::vector<GridLB> lbs;
+        lbs.reserve(grids.size());
         for (auto& G : grids) {
-            lbs.push_back(grid_lb(Mt, Kt, Nt, dtype, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs));
+            lbs.push_back(grid_lb(Mt, Kt, Nt, dt_eff, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs, knots));
             G.gb = lbs.back().unclocked();
             gb_min = std::min(gb_min, G.gb);
         }

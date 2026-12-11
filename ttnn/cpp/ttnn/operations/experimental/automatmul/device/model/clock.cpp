@@ -7,6 +7,9 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
+#include <limits>
 #include <cstdlib>
 #include <cmath>
 #include <fstream>
@@ -58,6 +61,7 @@ const Contour& tdp_p03t08() {
 
 namespace {
 std::mutex g_mu;
+std::atomic<uint64_t> g_gen{0};
 Contour& current() {
     static Contour c = tdp_p03t08();
     return c;
@@ -70,12 +74,14 @@ void use_contour(const Contour& c) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (const auto& [k, v] : c) {
         current()[k] = v;
+        g_gen.fetch_add(1);
     }
 }
 
 void reset_contour() {
     std::lock_guard<std::mutex> lock(g_mu);
     current() = tdp_p03t08();
+    g_gen.fetch_add(1);
 }
 
 std::vector<Point> censor(std::vector<Point> pts) {
@@ -133,6 +139,54 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
     return std::max(F_MIN, a1 + (a1 - a0) * (gcyc - b1) / (b1 - b0));
 }
 
+
+uint64_t contour_generation() { return g_gen.load(); }
+
+const Curve& curve_cached(const std::string& dtype, const std::string& fid, bool dst16) {
+    struct E {
+        std::string dt, fid;
+        bool d16;
+        uint64_t gen;
+        Curve c;
+    };
+    thread_local std::deque<E> memo;
+    const uint64_t gen = contour_generation();
+    for (const auto& e : memo) {
+        if (e.gen == gen && e.d16 == dst16 && e.dt == dtype && e.fid == fid) {
+            return e.c;
+        }
+    }
+    if (memo.size() > 32) {
+        memo.clear();
+    }
+    memo.push_back(E{dtype, fid, dst16, gen, curve(dtype, fid, dst16)});
+    return memo.back().c;
+}
+
+Curve curve(const std::string& dtype, const std::string& fid, bool dst16) {
+    Curve c;
+    const auto& pts = contour_pts(dtype, fid, dst16);
+    c.monotone = clock_monotone(dtype, fid, dst16);
+    if (pts.size() < 2) {
+        return c;
+    }
+    const double f0 = pts[0].first, g0 = pts[0].second;
+    c.pieces.push_back({-std::numeric_limits<double>::infinity(), g0 / 2, F_MAX, 0.0, false});
+    // F_MAX + (f0 - F_MAX) (G - g0 / 2) / (g0 / 2)
+    const double b0 = (f0 - F_MAX) / (g0 / 2);
+    c.pieces.push_back({g0 / 2, g0, F_MAX - b0 * (g0 / 2), b0, false});
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        const auto [a0, q0] = pts[i];
+        const auto [a1, q1] = pts[i + 1];
+        const double b = (a1 - a0) / (q1 - q0);
+        c.pieces.push_back({q0, q1, a0 - b * q0, b, true});
+    }
+    const auto [a0, q0] = pts[pts.size() - 2];
+    const auto [a1, q1] = pts[pts.size() - 1];
+    const double b = (a1 - a0) / (q1 - q0);
+    c.pieces.push_back({q1, std::numeric_limits<double>::infinity(), a1 - b * q1, b, true});
+    return c;
+}
 
 namespace {
 const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& fid, bool il);
@@ -426,6 +480,7 @@ void apply(const std::vector<Contour>& contours) {
     }
     std::lock_guard<std::mutex> lock(g_mu);
     current() = tdp;
+    g_gen.fetch_add(1);
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::clk

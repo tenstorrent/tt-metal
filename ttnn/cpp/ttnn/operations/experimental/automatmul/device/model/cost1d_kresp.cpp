@@ -207,16 +207,25 @@ std::vector<Cons> kresp_constraints(
 
 // N15 _pf_cons: _noc.portfair's fixed point on the reduced constraints for the active flows act (every flow asking
 // for everything): round robin between a constraint's input ports, then between one port's flows, damped from LINK_B
+// (PSF: the same iteration on dense per-flow arrays instead of std::map per round: the same operations in the same
+// order, the same rates)
 std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vector<size_t>& act, int iters = 40,
                                  double tol = 1e-3) {
-    const std::set<size_t> a(act.begin(), act.end());
+    size_t nmax = 0;
+    for (size_t f : act) {
+        nmax = std::max(nmax, f + 1);
+    }
+    std::vector<char> a(nmax, 0);
+    for (size_t f : act) {
+        a[f] = 1;
+    }
     std::vector<std::pair<double, std::vector<std::vector<size_t>>>> lk;
     for (const auto& [c, grp] : cons) {
         std::vector<std::vector<size_t>> g;
         for (const auto& p : grp) {
             std::vector<size_t> q;
             for (size_t f : p) {
-                if (a.count(f)) {
+                if (f < nmax && a[f]) {
                     q.push_back(f);
                 }
             }
@@ -228,12 +237,13 @@ std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vecto
             lk.emplace_back(c, g);
         }
     }
-    std::map<size_t, double> r;
+    std::vector<double> r(nmax, 0.0), offer(nmax, 0.0);
     for (size_t f : act) {
         r[f] = noc::LINK_B;
     }
+    std::vector<double> tot, others, ov;
+    std::vector<std::pair<double, size_t>> rs;
     for (int it = 0; it < iters; ++it) {
-        std::map<size_t, double> offer;
         for (size_t f : act) {
             offer[f] = 1e18;
         }
@@ -245,17 +255,17 @@ std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vecto
                 }
                 continue;
             }
-            std::vector<double> tot;
+            tot.clear();
             for (const auto& fl : ports) {
-                double s = 0;
+                double sm = 0;
                 for (size_t g : fl) {
-                    s += r[g];
+                    sm += r[g];
                 }
-                tot.push_back(s);
+                tot.push_back(sm);
             }
             for (size_t i = 0; i < ports.size(); ++i) {
                 const auto& fl = ports[i];
-                std::vector<double> others;
+                others.clear();
                 for (size_t j = 0; j < tot.size(); ++j) {
                     if (j != i) {
                         others.push_back(tot[j]);
@@ -269,13 +279,13 @@ std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vecto
                     }
                     continue;
                 }
-                std::vector<std::pair<double, size_t>> rs;
+                rs.clear();
                 for (size_t g : fl) {
                     rs.emplace_back(r[g], g);
                 }
                 std::sort(rs.begin(), rs.end());
                 for (size_t f : fl) {
-                    std::vector<double> ov;
+                    ov.clear();
                     for (const auto& [v, g] : rs) {
                         if (g != f) {
                             ov.push_back(v);
@@ -288,21 +298,27 @@ std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vecto
                 }
             }
         }
-        std::map<size_t, double> nw;
         double dmax = 0;
         bool first = true;
         for (size_t f : act) {
-            nw[f] = 0.5 * r[f] + 0.5 * offer[f];
-            const double d = std::abs(nw[f] - r[f]);
+            const double nw = 0.5 * r[f] + 0.5 * offer[f];
+            const double d = std::abs(nw - r[f]);
             dmax = first ? d : std::max(dmax, d);
             first = false;
+            offer[f] = nw;  // (the new rate; r is replaced after the round, as the map version did)
         }
-        r = nw;
+        for (size_t f : act) {
+            r[f] = offer[f];
+        }
         if (dmax < tol) {
             break;
         }
     }
-    return r;
+    std::map<size_t, double> out;
+    for (size_t f : act) {
+        out[f] = r[f];
+    }
+    return out;
 }
 
 std::vector<std::pair<int, double>> door_kresp_impl(

@@ -6427,6 +6427,7 @@ runs whose 1D il read prices run (`il_applies()`: il weights and in-place weight
 | 1 out_write_loads | 193 / 873 / 3021 | (not rerun) | bit-identical, 310 non-il runs |
 | 2 grid branch and bound | 83 / 199 / 660 | 6539 / 31446 / 142304 | bit-identical, 332 runs |
 | 3 channel rates (rule R) | 22 / 96 / 449 | 6185 / 30629 / 142060 | same picks (332); price changed on 67 + 2 runs, <= 3.6e-5 |
+| 4 closed-form clock (bounds) | 22 / 87 / 261 | (as 3) | same picks (332); 86 + 2 runs moved <= 1.0e-6 |
 
 **Step 1, `cost2d::out_write_loads` (exact).** It was a static `std::map` keyed by a tuple holding the die's column
 vector, under a mutex. Most of its time was not the lookup but its misses: one per (chunk shape, pcm, pcn), each
@@ -6493,7 +6494,35 @@ its bank's other flows). What the prices read is min(channel, the bank's summed 
 prices on all 310 non-il runs; against portfair the picks are unchanged on all 332 runs and the price changed on 67 +
 2 runs by at most 3.6e-5. Against the measured Galaxy BANDS picks (hrv_glx 263925, sustained, 63 runs): mean log(model / measured) -0.0195,
 rms 0.0330 with portfair; -0.0194 / 0.0330 with max-min and with R: neither better nor worse at this data's
-resolution (the BANDS prices on it are channel-bound: min(channel, bank sum) is the channel).
+resolution (the BANDS prices on it are channel-bound: min(channel, bank sum) is the channel). Not in the BANDS rates:
+the held-slot coupling. A flow cut downstream does not free channel share for its bank's other flows (R stays
+feed-forward, coordinator 2026-12-11): its responses back up in the door's NIU and hold door read slots longer
+(DOOR_RD = 8, each held until its response tail leaves), so physically the bank's other flows are slowed, the
+mechanism IBW measured on the il path (2.33). It does not show on the measured BANDS cases because they are
+channel-bound.
+
+**Step 4, the clock in closed form (A), for the bounds.** `clk::curve` turns the contour of one (dtype, fid, dst16)
+into linear pieces f = a + b G once (kept per thread until `use_contour` / `apply` change the contour; `clock()`
+looked the contour up by string keys on every call). `clk::fixed_clock` solves f = clock(busy / (T(f) 1e3)) for a
+period T that is convex and piecewise linear in 1 / f, with busy independent of f: with a monotone contour g(f) =
+clock(..) - f falls with f (unique root); on a bracket where T is one line a + b / f (T at the bracket's middle in 1 / f
+lies on the chord: convex, so linear on all of it) and the activity on one contour piece, the root solves 1e3 a f^2 +
+(1e3 b - 1e3 alpha a - beta busy) f - 1e3 alpha b = 0; otherwise the bracket is split at the piece's end or its
+middle. Used by the 2D clocked lower bound (span_at is a max of sums of a + b / f terms: replaces the 12-step
+bisection on T), the grid's clocked bound (step 2; its 3e-4 allowance for the configurations' bisection dropped) and
+the BANDS lower bound; a contour that is not monotone keeps the bisection. Check, every 2D configuration's clocked
+bound in the non-il suite (all grids expanded in the check build): T* within the bisection's own bracket [lo, lo +
+(h(T0) - T0) / 4096] every time, the largest moves |dT| / T 1.3e-4 and |df| / f 3.1e-4; the grid bounds still below
+every configuration's. Picks unchanged on all 332 runs; prices move only through the estimate's starting clock (the
+bound's clock is its lower bracket end): 86 non-il runs by at most 1.0e-6, 2 il runs by 2.5e-10. No TIE flip.
+Not done: the estimates' clocks. `cost2d::estimate`, `cost::estimate_plan` and the 1D estimate still run
+`solve_clock` over their simulations (2D: 2-12 simulations per estimate with the rho loop): their T(f) is a max-plus
+recursion with mins and branches, not a known max of a + b / f terms, until step 5 replaces it by a closed form; then
+`fixed_clock` applies unchanged.
+Also exact in this step: door_kresp's sampled port-fair solve (`pf_cons`) on dense per-flow arrays instead of a
+std::map per round (49 layouts on Galaxy q27_qkvg_p128 4.6 -> about 1.5 ms each), and the grid bounds without string
+copies (the duty knots once per chunk shape).
+
 portfair is kept for other callers, its iteration rewritten without per-flow allocations (bit-identical on all 29750
 plans); `noc::maxmin_fill` is kept as the comparison. The rates as a closed form in the channel cap (rate_r = min(a_r
 chb, b_r LINK_B)) were not built: the memo on the quantised cap already serves the lower bound and every variant.
