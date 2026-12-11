@@ -1079,9 +1079,9 @@ inline void calculate_asinh() {
     for (int d = 0; d < ITERATIONS; d++) {
         // |x| is held up to log1p and recomputed after it, and x*x is recomputed at each use.
         // log1p uses seven of the eight LRegs, so only inp can stay live across it.
-        // Build the per-region log1p argument over |x|, clamp |x| < 0.75 lanes to a
-        // safe value, materialise to DST, run the shared log1p, then overwrite the
-        // |x| < 0.75 lanes with the direct polynomial. Sign is restored from inp.
+        // Build the log1p argument over |x|, materialise it to DST, run the shared log1p,
+        // then overwrite the |x| < 0.75 lanes with the direct polynomial. Sign is restored
+        // from inp.
         sfpi::vFloat inp = sfpi::dst_reg[0];
         sfpi::vFloat a = sfpi::abs(inp);
 
@@ -1090,11 +1090,10 @@ inline void calculate_asinh() {
         // overflow. For the safe sub-region use the cancellation-free identity
         //   |x| + sqrt(1+x^2) - 1 = |x| + x^2 / (1 + sqrt(1+x^2))
         // which avoids the subtract-1 cancellation that otherwise costs ~3-4 ulp
-        // near the crossover. Lanes below 0.75 are clamped here and overwritten by
-        // the polynomial after log1p.
-        sfpi::vFloat arg = 0.0f;
-        v_if(a >= LOG1P_LARGE) { arg = a - 1.0f; }
-        v_elseif(a >= 0.75f) {
+        // near the crossover. Lanes below 0.75 also take the mid formula, which stays
+        // finite there, and are overwritten by the polynomial after log1p.
+        sfpi::vFloat arg = a - 1.0f;
+        v_if(a < LOG1P_LARGE) {
             sfpi::vFloat root = _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>(inp * inp + 1.0f);
             arg = a + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
         }
