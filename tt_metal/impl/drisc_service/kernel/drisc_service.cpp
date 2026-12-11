@@ -235,7 +235,7 @@ FORCE_INLINE bool pick_client(uint32_t& slot) {
 // whole chunks.
 // turn_bytes = CHUNK_SIZE: no client holds the seat.
 uint32_t turn_slot;
-uint32_t turn_bytes = l1::CHUNK_SIZE;
+uint32_t turn_bytes = abi::CHUNK_SIZE;
 
 // Fill the freshly claimed transaction and start its read leg. trid == ring index.
 FORCE_INLINE void start_transaction(
@@ -272,7 +272,7 @@ FORCE_INLINE void start_transaction(
 // completion — a full pipe just means the next tick retries.
 FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     while (!txn_ring.full()) {
-        if (turn_bytes >= l1::CHUNK_SIZE) {
+        if (turn_bytes >= abi::CHUNK_SIZE) {
             uint32_t picked;
             if (!pick_client(picked)) {
                 return;
@@ -289,9 +289,9 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
         bool ready;
         while ((ready = carve_ready(slot))) {
             const uint32_t remaining = carve.cmd.size - carve.off;
-            const uint32_t limit = shared ? (l1::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : l1::CHUNK_SIZE;
+            const uint32_t limit = shared ? (abi::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : abi::CHUNK_SIZE;
             if (limit == 0) {
-                turn = l1::CHUNK_SIZE;
+                turn = abi::CHUNK_SIZE;
                 break;
             }
             const uint32_t payload_bytes = remaining > limit ? limit : remaining;
@@ -312,13 +312,13 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
             if (t.last_of_cmd) {
                 ++client.accepted;
             }
-            if (turn >= l1::CHUNK_SIZE || txn_ring.full()) {
+            if (turn >= abi::CHUNK_SIZE || txn_ring.full()) {
                 break;
             }
         }
         // A client with nothing to carve ends its turn and owes nothing.
         if (!ready) {
-            turn_bytes = l1::CHUNK_SIZE;
+            turn_bytes = abi::CHUNK_SIZE;
             continue;
         }
         turn_bytes = turn;
@@ -449,7 +449,7 @@ bool scan_slots() {
             client.state = SLOT_DETACHING;
             attached_mask &= ~(1u << s);
             if (s == turn_slot) {
-                turn_bytes = l1::CHUNK_SIZE;
+                turn_bytes = abi::CHUNK_SIZE;
             }
             // Drop the rest of the command being carved for it; a window pull
             // in flight must land before its window and TRID are reused.

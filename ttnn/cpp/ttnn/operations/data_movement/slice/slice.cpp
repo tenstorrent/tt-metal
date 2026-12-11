@@ -59,7 +59,7 @@ inline bool needs_rm_composite_input(
     if (is_bw_sharded(input.memory_config())) {
         // Only W misalignment breaks the per-shard page split; irregular H is fine.
         return has_nontile_w(input) || width_begin_nonzero ||
-               has_subaligned_shard_row(input.memory_config(), input.element_size());
+               has_subaligned_shard_row(input, input.memory_config(), input.element_size());
     }
     // Require a spec: no-spec HEIGHT output triggers needs_sharded_output_reshard → composite anyway.
     const bool stays_on_sharded_fast_path =
@@ -75,7 +75,7 @@ inline bool needs_rm_composite_output(const ttnn::Tensor& input, const tt::tt_me
     if (input.layout() != Layout::ROW_MAJOR || !is_bw_sharded(output_mc)) {
         return false;
     }
-    return has_nontile_w(input) || has_subaligned_shard_row(output_mc, input.element_size());
+    return has_nontile_w(input) || has_subaligned_shard_row(input, output_mc, input.element_size());
 }
 
 // Sharded-no-spec output that can't seed from the input (not sharded, or layout differs);
@@ -164,7 +164,11 @@ ttnn::Tensor slice(
                     ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), in_mc.shard_spec());
             } else {
                 auto spec = operations::data_movement::transpose::generate_transpose_shard_spec(
-                    source, source.padded_shape(), resolved_mc.memory_layout(), orientation_hint);
+                    source,
+                    source.padded_shape(),
+                    resolved_mc.memory_layout(),
+                    resolved_mc.buffer_type(),
+                    orientation_hint);
                 resolved_mc = ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), spec);
             }
         }

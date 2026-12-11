@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
 K_DIM, V_DIM, TOPK, H = 576, 512, 2048, 64
@@ -69,7 +70,10 @@ _TORUS_XY_GLM = {
     "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
     "l1_small_size": 2048,
     "trace_region_size": 64 * 1024 * 1024,
-    "fabric_router_config": create_fabric_router_config(max_payload_size=moe_fabric_payload_size(GLM53Config)),
+    # (GLM-5.3's MoE is the MoE block: the payload the runner opens with, moe_impl.moe_block_fabric_payload_size)
+    "fabric_router_config": create_fabric_router_config(
+        max_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload_size(GLM53Config))
+    ),
 }
 LINKS, CHUNK = 2, 5120
 

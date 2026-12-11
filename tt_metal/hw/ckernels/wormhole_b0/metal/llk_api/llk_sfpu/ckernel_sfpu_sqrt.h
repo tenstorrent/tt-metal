@@ -64,16 +64,15 @@ sfpi_inline sfpi::vFloat _calculate_sqrt_body_(const sfpi::vFloat x) {
     } else {
         // Algorithm SQRT_23-bits, with modifications for reciprocal.
         sfpi::vFloat xy = x * y;
-        sfpi::vFloat negative_y = -y;
-        sfpi::vFloat c = negative_y * xy;
-        sfpi::vFloat infinity = sfpi::sFloat16b(std::numeric_limits<float>::infinity());
-        sfpi::vInt infinity_bits = sfpi::as<sfpi::vInt>(infinity);
-        y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
-        xy = x * y;
-        negative_y = -y;
-        sfpi::vFloat one_minus_xyy = 1.0f + (negative_y * xy);
-
         if constexpr (RECIPROCAL) {
+            sfpi::vFloat negative_y = -y;
+            sfpi::vFloat c = negative_y * xy;
+            sfpi::vFloat infinity = sfpi::sFloat16b(std::numeric_limits<float>::infinity());
+            sfpi::vInt infinity_bits = sfpi::as<sfpi::vInt>(infinity);
+            y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
+            xy = x * y;
+            negative_y = -y;
+            sfpi::vFloat one_minus_xyy = 1.0f + (negative_y * xy);
             sfpi::vFloat half_y = sfpi::addexp(y, -1);
             sfpi::vInt x_bits = sfpi::as<sfpi::vInt>(x);
             sfpi::vInt infinity_minus_x_bits = infinity_bits - x_bits;
@@ -92,13 +91,35 @@ sfpi_inline sfpi::vFloat _calculate_sqrt_body_(const sfpi::vFloat x) {
             v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
             v_endif;
         } else {
-            sfpi::vFloat half_xy = 0.5f * xy;
-            // If x == inf, we need to skip to avoid y = inf - inf = nan; y will already be inf.
-            // Keep this as `<`, not `!=`: it skips positive NaN, which would otherwise run the
-            // step and come back sign-flipped (a bf16 pack then makes that -inf). Negative NaN
-            // does run the step -- the compare wraps -- but the clamp below rewrites it.
-            v_if(sfpi::as<sfpi::vInt>(x) < infinity_bits) { y = one_minus_xyy * half_xy + xy; }
+            // Signs are folded into the consuming SFPMADs (sign-symmetric, round-to-nearest-even),
+            // so every intermediate is bit-identical to the paper's form with no negate or copy.
+            sfpi::vFloat infinity = sfpi::sFloat16b(std::numeric_limits<float>::infinity());
+            sfpi::vInt infinity_bits = sfpi::as<sfpi::vInt>(infinity);
+            sfpi::vFloat c = y * xy;
+            // Float-mode SFPABS clears the sign bit except on -NaN, which it keeps: `!= 0`
+            // excludes exactly {+0, -0}, and the signed `<` guard below sees -NaN as negative.
+            sfpi::vInt magnitude_bits = sfpi::as<sfpi::vInt>(sfpi::abs(x));
+            sfpi::vFloat t = c - sfpi::vConstFloatPrgm2;
+            sfpi::vFloat nan = std::numeric_limits<float>::quiet_NaN();  // nan for fp32, inf for bf16
+            y = y * (c * t + sfpi::vConstFloatPrgm1);
+            // -0.5 built by SFPDIVP2: the current SFPI compiler folds a literal into an in-place
+            // SFPMULI on xy, which needs a copy of xy first.
+            sfpi::vFloat negative_half = sfpi::addexp(sfpi::vFloat(-1.0f), -1);
+            xy = x * y;
+            sfpi::vFloat xyy_minus_one = y * xy - 1.0f;
+            sfpi::vFloat negative_half_xy = xy * negative_half;
+            // Skip x == inf (inf - inf = nan) and +NaN (would come back sign-flipped); `<` on |x|
+            // lets -0 run the step, and -inf/negatives are rewritten by the clamp.
+            sfpi::vInt guard_bits = FAST_APPROX ? sfpi::as<sfpi::vInt>(x) : magnitude_bits;
+            v_if(guard_bits < infinity_bits) { y = xyy_minus_one * negative_half_xy + xy; }
             v_endif;
+            if constexpr (!FAST_APPROX) {
+                // SFPMAD drops a zero result's sign, so restore x's sign for sqrt(-0) = -0.
+                y = sfpi::copysgn(y, x);
+                // `y < 0.0F` is a sign-bit test, so it claims -0.0 as well.
+                v_if(y < 0.0F && magnitude_bits != 0) { y = nan; }
+                v_endif;
+            }
         }
     }
     // All edge handling is gated on !FAST_APPROX, as the negative clamp alone was before: the
@@ -107,9 +128,9 @@ sfpi_inline sfpi::vFloat _calculate_sqrt_body_(const sfpi::vFloat x) {
     if constexpr (!FAST_APPROX) {
         // `x < 0.0F` is a sign-bit test, so it claims -0.0 as well; zero magnitudes are kept
         // out of it and answered separately.
-        if constexpr (!RECIPROCAL) {
-            // rsqrt's clamp is inside the refinement guard above, where the predicate already
-            // excludes +/-0 and +inf.
+        // Exact sqrt answers both in its own branch above; rsqrt's clamp is inside the
+        // refinement guard, where the predicate already excludes +/-0 and +inf.
+        if constexpr (!RECIPROCAL && APPROXIMATE) {
             // sqrt(+/-0) = +/-0: return x, because the refinement cannot produce a signed zero.
             v_if(_bits_without_sign_(x) == 0) { y = x; }
             v_elseif(x < 0.0F) {

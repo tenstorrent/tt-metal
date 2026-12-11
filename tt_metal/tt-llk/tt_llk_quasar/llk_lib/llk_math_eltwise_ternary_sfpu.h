@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "ckernel_addrmod.h"
 #include "ckernel_sfpu.h"
 #include "ckernel_trisc_common.h"
 #include "llk_defs.h"
@@ -14,9 +15,9 @@
 /**
  * @brief Initializes shared SFPU state for ternary element-wise operations.
  *
- * Programs ADDR_MOD_7 with dest.incr=0 via the common SFPU init. Per-op
- * state (e.g. ADDR_MOD_6 for ops that auto-advance dest) is set up by the
- * op's own @c _init_<op>_ call after this one.
+ * Programs ADDR_MOD_7 with dest.incr=0 via the common SFPU init. For
+ * @c SfpuType::where it also programs ADDR_MOD_6 (dest.incr=2), which the
+ * replayed where body stores through; other ternary ops get no extra state here.
  *
  * @tparam sfpu_op  The ternary SFPU operation type (e.g. @c SfpuType::where).
  */
@@ -24,6 +25,11 @@ template <SfpuType sfpu_op>
 inline void _llk_math_eltwise_ternary_sfpu_init_()
 {
     _llk_math_sfpu_init_();
+    if constexpr (sfpu_op == SfpuType::where)
+    {
+        // The replayed where body stores through ADDR_MOD_6 (dest.incr=2: one SFP-row pair per store).
+        ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ckernel::ADDR_MOD_6);
+    }
 }
 
 /**
@@ -37,7 +43,7 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  * @tparam F              Callable type matching the ternary SFPU kernel signature.
  * @tparam ARGS           Any extra arguments forwarded verbatim to @p sfpu_func.
  *
- * @param sfpu_func       Ternary SFPU kernel (e.g. @c calculate_where<false>).
+ * @param sfpu_func       Ternary SFPU kernel (e.g. @c calculate_where<DataFormat::Float32, false>).
  * @param dst_index_in0   DEST tile index for the first input operand (e.g. condition).
  * @param dst_index_in1   DEST tile index for the second input operand (e.g. true_val).
  * @param dst_index_in2   DEST tile index for the third input operand (e.g. false_val).

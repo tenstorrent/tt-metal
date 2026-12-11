@@ -4,29 +4,30 @@
 
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    static constexpr auto cb_param_in = tt::CBIndex::c_0;
+    static constexpr auto cb_param_in = dfb::param_in;
     DataflowBuffer dfb_param_in_obj(cb_param_in);
-    static constexpr auto cb_grad = tt::CBIndex::c_1;
+    static constexpr auto cb_grad = dfb::grad;
     DataflowBuffer dfb_grad_obj(cb_grad);
-    static constexpr auto cb_momentum_in = tt::CBIndex::c_2;
+    static constexpr auto cb_momentum_in = dfb::momentum_in;
     DataflowBuffer dfb_momentum_in_obj(cb_momentum_in);
 
-    static constexpr auto cb_param_out = tt::CBIndex::c_16;
+    static constexpr auto cb_param_out = dfb::param_out;
     DataflowBuffer dfb_param_out_obj(cb_param_out);
-    static constexpr auto cb_momentum_out = tt::CBIndex::c_17;
+    static constexpr auto cb_momentum_out = dfb::momentum_out;
     DataflowBuffer dfb_momentum_out_obj(cb_momentum_out);
 
-    static constexpr auto cb_scalar_args = tt::CBIndex::c_24;
+    static constexpr auto cb_scalar_args = dfb::scalar_args;
     DataflowBuffer dfb_scalar_args_obj(cb_scalar_args);
-    static constexpr auto cb_tmp1 = tt::CBIndex::c_25;
+    static constexpr auto cb_tmp1 = dfb::tmp1;
     DataflowBuffer dfb_tmp1_obj(cb_tmp1);
-    static constexpr auto cb_tmp2 = tt::CBIndex::c_26;
+    static constexpr auto cb_tmp2 = dfb::tmp2;
     DataflowBuffer dfb_tmp2_obj(cb_tmp2);
-    static constexpr auto cb_tmp3 = tt::CBIndex::c_27;
+    static constexpr auto cb_tmp3 = dfb::tmp3;
     DataflowBuffer dfb_tmp3_obj(cb_tmp3);
-    static constexpr auto cb_tmp4 = tt::CBIndex::c_28;
+    static constexpr auto cb_tmp4 = dfb::tmp4;
     DataflowBuffer dfb_tmp4_obj(cb_tmp4);
 
     constexpr uint32_t lr_tile = 0;
@@ -37,7 +38,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_param_in, cb_param_in, cb_param_out);
 
-    constexpr uint32_t num_tiles = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles = get_arg(args::num_tiles);
 
     // from reader
     dfb_scalar_args_obj.wait_front(5);
@@ -126,4 +127,6 @@ void kernel_main() {
 
         sub_tiles_to_dfb<cb_param_in, cb_tmp3, cb_param_out>(dfb_param_in_obj, dfb_tmp3_obj, dfb_param_out_obj);
     }
+
+    dfb_scalar_args_obj.pop_front(5);
 }

@@ -32,6 +32,7 @@
 #include "jit_build/jit_build_settings.hpp"  // NamedCTArgNamespaces, NamedRuntimeArgNamespaces
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // DataMovementConfig/ComputeConfig, DataMovementProcessor
 
+#include <tt-metalium/mesh/allocator.hpp>  // Allocator: device->allocator() bank queries below
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/face_geometry.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -39,7 +40,7 @@
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>         // is_2d_fabric_config
-#include <tt-metalium/experimental/fabric/control_plane.hpp>  // get_fabric_node_id_from_physical_chip_id
+#include "tt_metal/fabric/control_plane.hpp"  // get_fabric_node_id_from_physical_chip_id
 
 namespace tt_emule {
 

@@ -5,22 +5,25 @@
 #include "move_device_operation_types.hpp"
 #include "move_overlap_program_factory.hpp"
 
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/scratchpad_spec.hpp>
+#include <tt-metalium/workload/specification/semaphore_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
 
 namespace ttnn::prim {
 
 using namespace tt::tt_metal;
+namespace m2 = tt::tt_metal;
 
 namespace {
 
@@ -73,7 +76,7 @@ std::vector<CoreRange> get_multicast_regions(const CoreRangeSet& all_cores, cons
 
 }  // namespace
 
-ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MoveOverlapProgramFactory::create_program_artifacts(
     const MoveOperationAttributes& /*operation_attributes*/,
     const MoveTensorArgs& tensor_args,
     Tensor& tensor_return_value) {
@@ -82,7 +85,6 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
     const Tensor& input = tensor_args.input_tensor;
     const Tensor& output = tensor_return_value;
 
-    const tt::DataFormat cb_data_format = datatype_to_dataformat_converter(input.dtype());
     const bool tilized = input.layout() == Layout::TILE;
     const uint32_t page_size = input.mesh_buffer().page_size();
 
@@ -94,62 +96,91 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
     auto [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_pages);
 
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
-
-    // Each page is read from src into the CB and written from the CB to dst, so its CB slot must keep the
+    // Each page is read from src into scratch and written from scratch to dst, so its scratch slot must keep the
     // same alignment as the src/dst pages (64 B for DRAM on Blackhole), not just the L1 alignment.
-    const uint32_t page_alignment =
-        std::max({tt::tt_metal::hal::get_l1_alignment(), src_buffer->alignment(), dst_buffer->alignment()});
+    const uint32_t page_alignment = std::max(
+        {tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
+         input.buffer()->alignment(),
+         output.buffer()->alignment()});
 
     const auto num_l1_banks = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
     const uint32_t size_per_l1_bank = tt::tt_metal::detail::calculate_bank_size_spread(
         output.mesh_buffer().device_local_size(), output.mesh_buffer().page_size(), num_l1_banks, page_alignment);
 
-    ProgramDescriptor desc;
-
-    // CB is being used as temp L1 buffer to copy src data into before writing to dst
-    const uint32_t cb_index = 0;
-    // Must round the same way as size_per_l1_bank above, or a 16-mod-32 page_size overruns the CB.
+    // Must round the same way as size_per_l1_bank above, or a 16-mod-32 page_size overruns the scratchpad.
     const uint32_t aligned_page_size = tt::align(page_size, page_alignment);
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = size_per_l1_bank,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_index),
-            .data_format = cb_data_format,
-            .page_size = aligned_page_size,
-        }}},
-    });
+
+    const m2::KernelSpecName MOVER{"mover"};
+    const m2::ScratchpadSpecName SCRATCH{"scratch"};
+    const m2::SemaphoreSpecName SEM{"sem"};
+    const m2::TensorParamName INPUT{"input"};
+    const m2::TensorParamName OUTPUT{"output"};
+
+    m2::ProgramSpec spec;
+    spec.name = "move_overlap";
+
+    // The kernel fills and drains this staging area itself, so it is a scratchpad, not a DFB.
+    spec.scratchpads.push_back(m2::ScratchpadSpec{.unique_id = SCRATCH, .size_per_node = size_per_l1_bank});
 
     // Semaphore used by the controller core to coordinate multicast.
-    const uint32_t semaphore_id = 0;
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = semaphore_id,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = all_cores,
-        .initial_value = 0,
-    });
+    spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM, .target_nodes = all_cores});
 
-    std::vector<uint32_t> compile_time_args = {cb_index};
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+
+    m2::KernelSpec mover{
+        .unique_id = MOVER,
+        .source = tilized ? "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/"
+                            "move_interleaved_with_overlap.cpp"
+                          : "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/"
+                            "move_stick_layout_interleaved_with_overlap.cpp",
+        .semaphore_bindings = {m2::SemaphoreBinding{.semaphore_spec_name = SEM, .accessor_name = "sem"}},
+        .scratchpad_bindings = {m2::ScratchpadBinding{.scratchpad_spec_name = SCRATCH, .accessor_name = "scratch"}},
+        .tensor_bindings =
+            {
+                m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"},
+                m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"},
+            },
+        .hw_config =
+            m2::DataMovementHardwareConfig{
+                .config_1xx =
+                    m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0},
+            },
+    };
+    mover.compile_time_args = {{"page_size", page_size}};
+
+    m2::Group<std::string> rta_names = {
+        "start_id",
+        "num_pages",
+        "controller_noc_x",
+        "controller_noc_y",
+        "control_value",
+        "is_controller",
+        "range_0_start_noc_x",
+        "range_0_start_noc_y",
+        "range_0_end_noc_x",
+        "range_0_end_noc_y",
+        "range_0_size",
+        "range_1_start_noc_x",
+        "range_1_start_noc_y",
+        "range_1_end_noc_x",
+        "range_1_end_noc_y",
+        "range_1_size",
+        "range_2_start_noc_x",
+        "range_2_start_noc_y",
+        "range_2_end_noc_x",
+        "range_2_end_noc_y",
+        "range_2_size",
+        "num_multicast_regions",
+    };
     if (!tilized) {
-        compile_time_args.push_back(page_size);
+        rta_names.push_back("aligned_page_size");
     }
-    TensorAccessorArgs(*src_buffer).append_to(compile_time_args);
-    TensorAccessorArgs(*dst_buffer).append_to(compile_time_args);
+    mover.runtime_arg_schema.runtime_arg_names = std::move(rta_names);
+    spec.kernels.push_back(std::move(mover));
 
-    const std::string kernel_path =
-        tilized
-            ? "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/move_interleaved_with_overlap.cpp"
-            : "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/"
-              "move_stick_layout_interleaved_with_overlap.cpp";
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = kernel_path;
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(compile_time_args);
-    reader_desc.config = DataMovementConfigDescriptor{};
+    spec.work_units.push_back(m2::WorkUnitSpec{.name = "main", .kernels = {MOVER}, .target_nodes = all_cores});
 
     const CoreCoord logical_controller = CoreCoord{0, 0};
     const CoreCoord noc_controller = device->worker_core_from_logical_core(logical_controller);
@@ -186,6 +217,8 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
     const McastRegionArgs region_1_args = region_args(1);
     const McastRegionArgs region_2_args = region_args(2);
 
+    m2::KernelRunArgs mover_run_args{.kernel = MOVER};
+    auto& rtas = mover_run_args.runtime_arg_values;
     for (uint32_t i = 0, pages_handled_per_core = 0; i < num_cores; i++) {
         const CoreCoord core = {i / num_cores_y, i % num_cores_y};
         uint32_t num_pages_per_core = 0;
@@ -198,65 +231,45 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
         }
 
         const bool is_controller = (i == 0);
-        // Buffer* entries register BufferBindings for src/dst addresses (positions 0/1);
-        // the framework patches them on cache hits without rebuilding the descriptor.
-        KernelDescriptor::RTArgList runtime_args;
-        runtime_args.reserve(tilized ? 25 : 26);
-        runtime_args.push_back(src_buffer);
-        runtime_args.push_back(dst_buffer);
-        runtime_args.push_back(pages_handled_per_core);
-        runtime_args.push_back(num_pages_per_core);
-        runtime_args.push_back(semaphore_id);
-        runtime_args.push_back(static_cast<uint32_t>(noc_controller.x));
-        runtime_args.push_back(static_cast<uint32_t>(noc_controller.y));
-        runtime_args.push_back(num_cores - 1);  // control_value
-        runtime_args.push_back(static_cast<uint32_t>(is_controller));
-        runtime_args.push_back(region_0_args.start_x);
-        runtime_args.push_back(region_0_args.start_y);
-        runtime_args.push_back(region_0_args.end_x);
-        runtime_args.push_back(region_0_args.end_y);
-        runtime_args.push_back(region_0_args.size);
-        runtime_args.push_back(region_1_args.start_x);
-        runtime_args.push_back(region_1_args.start_y);
-        runtime_args.push_back(region_1_args.end_x);
-        runtime_args.push_back(region_1_args.end_y);
-        runtime_args.push_back(region_1_args.size);
-        runtime_args.push_back(region_2_args.start_x);
-        runtime_args.push_back(region_2_args.start_y);
-        runtime_args.push_back(region_2_args.end_x);
-        runtime_args.push_back(region_2_args.end_y);
-        runtime_args.push_back(region_2_args.size);
-        runtime_args.push_back(num_multicast_regions);
+        m2::AddRuntimeArgsForNode(
+            rtas,
+            core,
+            {
+                {"start_id", pages_handled_per_core},
+                {"num_pages", num_pages_per_core},
+                {"controller_noc_x", static_cast<uint32_t>(noc_controller.x)},
+                {"controller_noc_y", static_cast<uint32_t>(noc_controller.y)},
+                {"control_value", num_cores - 1},
+                {"is_controller", static_cast<uint32_t>(is_controller)},
+                {"range_0_start_noc_x", region_0_args.start_x},
+                {"range_0_start_noc_y", region_0_args.start_y},
+                {"range_0_end_noc_x", region_0_args.end_x},
+                {"range_0_end_noc_y", region_0_args.end_y},
+                {"range_0_size", region_0_args.size},
+                {"range_1_start_noc_x", region_1_args.start_x},
+                {"range_1_start_noc_y", region_1_args.start_y},
+                {"range_1_end_noc_x", region_1_args.end_x},
+                {"range_1_end_noc_y", region_1_args.end_y},
+                {"range_1_size", region_1_args.size},
+                {"range_2_start_noc_x", region_2_args.start_x},
+                {"range_2_start_noc_y", region_2_args.start_y},
+                {"range_2_end_noc_x", region_2_args.end_x},
+                {"range_2_end_noc_y", region_2_args.end_y},
+                {"range_2_size", region_2_args.size},
+                {"num_multicast_regions", num_multicast_regions},
+            });
         if (!tilized) {
-            runtime_args.push_back(aligned_page_size);
+            rtas["aligned_page_size"][core] = aligned_page_size;
         }
-        reader_desc.emplace_runtime_args(core, runtime_args);
         pages_handled_per_core += num_pages_per_core;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(mover_run_args));
+    run_args.tensor_args.emplace(INPUT, m2::TensorArgument{input.mesh_tensor()});
+    run_args.tensor_args.emplace(OUTPUT, m2::TensorArgument{output.mesh_tensor()});
 
-    return desc;
-}
-
-void MoveOverlapProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const MoveOperationAttributes& /*operation_attributes*/,
-    const MoveTensorArgs& tensor_args,
-    Tensor& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // Single reader kernel, src/dst declared at slots 0/1.
-    const uint32_t src_addr = tensor_args.input_tensor.mesh_buffer().address();
-    const uint32_t dst_addr = tensor_return_value.mesh_buffer().address();
-    for (auto& col : tt::tt_metal::GetRuntimeArgs(program, 0)) {
-        for (auto& a : col) {
-            if (a.size() < 2) {
-                continue;
-            }
-            a[0] = src_addr;
-            a[1] = dst_addr;
-        }
-    }
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim
