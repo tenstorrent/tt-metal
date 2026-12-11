@@ -941,7 +941,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The `dynamic_length` encoder needs the line reduce-scatter (`Qwen3VlContext`): this manager serves it alone.
         self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         if self.encoder_dynamic_length:
-            self.encoder_ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear)
+            self.encoder_ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
             self.weights_dir / "text_encoder",
             mesh_device=self.mesh_device,

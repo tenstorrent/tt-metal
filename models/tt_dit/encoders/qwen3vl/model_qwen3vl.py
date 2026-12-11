@@ -90,7 +90,7 @@ class Qwen3VlContext:
             and self.ccl_manager.get_topology(self.tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Linear
         ):
             raise ValueError(
-                "dynamic_length needs ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear)"
+                "dynamic_length needs ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)"
             )
 
     @property

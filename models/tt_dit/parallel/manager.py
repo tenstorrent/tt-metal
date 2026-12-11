@@ -922,11 +922,13 @@ class CCLManager:
         ttnn.deallocate(probe)
         return usable
 
-    def set_topology(self, op, topology):
-        self._op_topologies[op] = self._usable(topology)
+    def set_topology(self, op, topology, mesh_axis):
+        if self._usable(topology)[mesh_axis] != topology:
+            raise ValueError(f"{op} can't run {topology} on mesh axis {mesh_axis}")
+        self._op_topologies[op, mesh_axis] = topology
 
     def get_topology(self, mesh_axis, op=None):
-        return self._op_topologies.get(op, self._topologies)[mesh_axis]
+        return self._op_topologies.get((op, mesh_axis), self._topologies[mesh_axis])
 
     def all_gather(
         self,
