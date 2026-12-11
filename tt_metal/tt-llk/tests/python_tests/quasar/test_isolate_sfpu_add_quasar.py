@@ -44,6 +44,7 @@ ADD_RANGE_SAFETY_FACTOR = 0.45
 
 SFPU_ADD_FORMATS = input_output_formats(
     [
+        DataFormat.Float16,
         DataFormat.Float16_b,
         DataFormat.Float32,
     ]

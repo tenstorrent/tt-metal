@@ -83,6 +83,7 @@ ADD_RANGE_SAFETY_FACTOR = 0.45
 
 SFPU_ADD_FORMATS = input_output_formats(
     [
+        DataFormat.Float16,
         DataFormat.Float16_b,
         DataFormat.Float32,
     ]
@@ -168,6 +169,30 @@ PARALLEL_MATMUL_ADD_FLAT_NAMES = (
 PARALLEL_MATMUL_ADD_COMBINATIONS = generate_parallel_matmul_add_combinations(
     SFPU_ADD_FORMATS
 )
+
+
+# Back-to-back run() calls with no idle wait between them: the split read-bank release and the
+# two-slice prologue carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
+# input cover the 16-bit and 32-bit slice layouts.
+CONSECUTIVE_RUNS_COMBINATIONS = [
+    (
+        fmt,
+        dest_acc,
+        DestSync.Half,
+        runtime(add_input_dimensions),
+        runtime([32, 32]),
+        runtime([32, 32]),
+    )
+    for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
+        [
+            fmt
+            for fmt in SFPU_ADD_FORMATS
+            if fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
+            and fmt.output_format == fmt.input_format
+        ]
+    )
+    for add_input_dimensions in ([32, 32], [32, 256])
+]
 
 
 @pytest.mark.quasar
@@ -339,7 +364,7 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(Transpose.No),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # The SrcS add op type is plain SFPI; there is no SFPLOADMACRO variant of this kernel.
+            # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
             SFPU_IMPL(SfpuImpl.Sfpi),
         ],
         "runtimes": [
@@ -374,3 +399,26 @@ def test_sfpu_add_parallel_matmul_quasar(
     assert len(res_matmul) == len(golden_matmul), "matmul"
     assert passed_test(golden_add, res_add, formats.output_format), "add"
     assert passed_test(golden_matmul, res_matmul, formats.output_format), "matmul"
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, CONSECUTIVE_RUNS_COMBINATIONS),
+)
+def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        loop_factor=3,
+    )
