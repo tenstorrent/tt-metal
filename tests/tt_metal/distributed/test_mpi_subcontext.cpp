@@ -18,6 +18,7 @@
  *     --gtest_filter="MpiSubContext.*"
  */
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <mpi.h>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
@@ -40,6 +41,10 @@
 #include <tt_stl/span.hpp>
 
 namespace tt::tt_metal::distributed {
+
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
+
 namespace {
 
 struct SubcontextLocalBinding {
@@ -409,10 +414,9 @@ TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
     mesh->close();
 }
 
-// create_sub_context(ranks, tag): the members agree on the new context under a string tag instead of with
+// create_sub_context(ranks, string_tag): the members agree on the new context under a string tag instead of with
 // point-to-point messages under tag 0, so a tag-0 message outstanding between them reaches its receiver as sent. These
-// tests need no devices and run in any launch: in CI, the split launch above, where the current world has 2 ranks and
-// the job world 4; on one rank, only the list checks run.
+// tests need no devices; those that need more ranks, or tagged sub-contexts, skip without them.
 TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
     const auto& world = multihost::DistributedContext::get_current_world();
     if (*world->size() < 2 || !world->supports_tagged_sub_context()) {
@@ -527,22 +531,33 @@ TEST(MpiSubContext, CreateSubContextWithTagIsSupportedUnderMpirun) {
 }
 
 TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
-    // Each rank passes a list of its own: a check that sent a message first would leave the ranks waiting.
+    // Each rank passes lists of its own: a check that sent a message first would leave the ranks waiting.
     const auto& world = multihost::DistributedContext::get_current_world();
     const int me = *world->rank();
     const int size = *world->size();
     std::array<int, 2> repeated = {me, me};
     std::array<int, 2> outside = {me, size};
+    std::array<int, 2> negative = {me, -1};
     std::array<int, 1> without_me = {(me + 1) % size};
+    const std::string left_out = "leaves out this rank (" + std::to_string(me) + "), which would not be a member";
     for (const bool tagged : {false, true}) {
-        auto make = [&](ttsl::Span<int> ranks) {
-            return tagged ? world->create_sub_context(ranks, "tt-metal.test.sub-context-refused")
-                          : world->create_sub_context(ranks);
+        auto refused = [&](ttsl::Span<int> ranks, const std::string& problem) {
+            EXPECT_THAT(
+                [&] {
+                    (void)(tagged ? world->create_sub_context(ranks, "tt-metal.test.sub-context-refused")
+                                  : world->create_sub_context(ranks));
+                },
+                ThrowsMessage<std::invalid_argument>(HasSubstr(problem)))
+                << (tagged ? "tagged" : "untagged");
         };
-        EXPECT_THROW((void)make({repeated.data(), repeated.size()}), std::invalid_argument);
-        EXPECT_THROW((void)make({outside.data(), outside.size()}), std::invalid_argument);
+        refused({repeated.data(), repeated.size()}, "repeats rank " + std::to_string(me));
+        refused(
+            {outside.data(), outside.size()},
+            "holds rank " + std::to_string(size) + ", outside this context of " + std::to_string(size) + " ranks");
+        refused({negative.data(), negative.size()}, "holds rank -1, outside this context");
+        refused(ttsl::Span<int>{}, left_out);
         if (size > 1) {
-            EXPECT_THROW((void)make({without_me.data(), without_me.size()}), std::invalid_argument);
+            refused({without_me.data(), without_me.size()}, left_out);
         }
     }
     world->barrier();
