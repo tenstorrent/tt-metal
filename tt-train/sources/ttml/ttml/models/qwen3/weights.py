@@ -4,10 +4,9 @@
 
 """Qwen3 HF <-> ttml weight conversion and loading.
 
-This module is the single source of truth for the Qwen3 weight helpers that the
-``examples/qwen3`` and ``examples/grpo`` examples both need; it lives beside the
-Qwen3 model implementation (``ttml.models.qwen3``) so neither example has to
-vendor a private copy or depend on the other's import layout.
+This module holds the Qwen3 weight helpers that the GRPO trainer and its
+checkpoint converter use; it lives beside the Qwen3 model implementation
+(``ttml.models.qwen3``).
 
 Contents:
 
