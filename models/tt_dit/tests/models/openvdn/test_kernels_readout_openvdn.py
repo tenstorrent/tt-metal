@@ -241,8 +241,10 @@ def test_readout_fused_kernel(mesh_device):
 
     # The q features and gate computed ahead (ReadoutPrep, launched alone here; beside the delta solve in the block):
     # the readout from them must match the one-launch readout bitwise, gated and ungated.
-    for gated in (True, False):
-        prep = kernels.ReadoutPrep(q_tt, frames=f, row0=row0, frame_stride=slot, gate_rows=gate_rows if gated else None)
+    for gated, l1 in ((True, True), (False, True), (True, False)):
+        prep = kernels.ReadoutPrep(
+            q_tt, frames=f, row0=row0, frame_stride=slot, gate_rows=gate_rows if gated else None, l1=l1
+        )
         ref_tt, post_tt = rows_tt(ttnn.bfloat16 if gated else ttnn.float32), rows_tt(ttnn.bfloat16 if gated else ttnn.float32)
         extra = dict(gate_rows=gate_rows) if gated else {}
         kernels.readout_fused(q_tt, (hi_tt, lo_tt), w_tt, ref_tt, row0=row0, frame_stride=slot, **extra)
@@ -257,12 +259,13 @@ def test_readout_fused_kernel(mesh_device):
         prep_ms, post_ms = _traced_ms(mesh_device, prep.launch), _traced_ms(mesh_device, post)
         prep48_ms = _traced_ms(mesh_device, lambda: prep.launch(72))
         logger.info(
-            f"readout prep ({'gated' if gated else 'ungated'}): prep alone {prep_ms * 1e3:.1f} us on the whole grid, "
+            f"readout prep ({'gated' if gated else 'ungated'}, {'L1' if l1 else 'DRAM'}): prep alone {prep_ms * 1e3:.1f} us on the whole grid, "
             f"{prep48_ms * 1e3:.1f} us on the 48 cores the solve leaves, "
             f"readout after it {post_ms * 1e3:.1f} us traced per launch; {bad_prep} elements differ from the one-launch readout"
         )
         if bad_prep:
-            failures.append(f"readout prep ({'gated' if gated else 'ungated'}): {bad_prep} elements differ")
+            failures.append(f"readout prep ({'gated' if gated else 'ungated'}, l1={l1}): {bad_prep} elements differ")
+        prep.release()
 
     # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): gated against the ungated kernel's
     # fp32 readout times the gate, rounded once.

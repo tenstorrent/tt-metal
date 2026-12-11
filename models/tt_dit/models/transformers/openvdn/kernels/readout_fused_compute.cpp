@@ -37,7 +37,7 @@ void kernel_main() {
     const uint32_t heads = get_arg_val<uint32_t>(3);
     constexpr uint32_t GATE = get_compile_time_arg_val(0);
     constexpr bool PRE_SPLIT = get_compile_time_arg_val(1) != 0;
-    constexpr bool FEATURES = get_compile_time_arg_val(3) != 0;
+    constexpr bool FEATURES = get_compile_time_arg_val(3) != 0;  // 1 DRAM, 2 L1: the same here
     static_assert(!FEATURES || GATE != 2, "with FEATURES the gate comes from the prep");
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
