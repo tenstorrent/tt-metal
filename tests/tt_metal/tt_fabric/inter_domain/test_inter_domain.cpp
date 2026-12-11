@@ -28,10 +28,10 @@
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <internal/cluster.hpp>
 
@@ -498,7 +498,7 @@ void run(Mode mode) {
                                  : "another mesh");
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(send.from)), std::move(single));
-                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
             }
         }
         for (auto& [_, programs] : waves) {
@@ -507,7 +507,7 @@ void run(Mode mode) {
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
             }
             // not waited on until the checks: where a send stalls, the routers' counts show the link
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, false);
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: {} sends", *domain, my_mesh, round, sent.sent.size());
         write_file(mine(std::to_string(round) + ".sent"), to_text(sent));
@@ -650,7 +650,7 @@ void run(Mode mode) {
                 longest);
         }
         if (all_at_once) {
-            distributed::Finish(mesh->mesh_command_queue());
+            distributed::Finish(mesh->mesh_command_queue(0));
         }
         step("received");
 
@@ -1183,7 +1183,7 @@ TEST(InterDomain, RelayingPlanes) {
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(coord_of.at(pr.from_asic)), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
     };
     auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
         // its bytes land first: then the landing chip has forwarded every packet
@@ -1359,9 +1359,9 @@ TEST(InterDomain, RelayingPlanes) {
             };
             const std::tuple<uint64_t, uint32_t, uint32_t> port_channel{exit_asic, port.eth_chan, ~0u};
             add(port_channel, exit_asic, port.peer_asic, slot_base[i], std::nullopt, 0, through_port);
-            // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays into
-            // its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane (so what
-            // crosses the peer on an aux link's plane was split off).
+            // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays
+            // into its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane (so
+            // what crosses the peer on an aux link's plane was split off).
             for (const auto& [far, _] : peer_rx) {
                 if (far_only && !mine_routed[i].owned) {
                     break;
@@ -1412,7 +1412,7 @@ TEST(InterDomain, RelayingPlanes) {
                 node_of.at(asic));
             distributed::MeshWorkload workload;
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
         }
         step("sent");
 
@@ -1497,8 +1497,8 @@ TEST(InterDomain, RelayingPlanes) {
             if (const char* want = std::getenv("TT_INTER_DOMAIN_EXPECT_Z_AUX"); want != nullptr && *want == '1') {
                 const bool z = std::any_of(to_other_chips.begin(), to_other_chips.end(), [&](const auto& kv) {
                     return std::any_of(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
-                        return get_inter_domain_port_asic(port) == kv.first.first &&
-                               port.eth_chan == kv.first.second && port.direction == RoutingDirection::Z;
+                        return get_inter_domain_port_asic(port) == kv.first.first && port.eth_chan == kv.first.second &&
+                               port.direction == RoutingDirection::Z;
                     });
                 });
                 EXPECT_TRUE(z) << "TT_INTER_DOMAIN_EXPECT_Z_AUX=1, but no Z aux link relayed a stream";
