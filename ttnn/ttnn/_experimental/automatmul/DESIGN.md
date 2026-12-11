@@ -6545,6 +6545,30 @@ portfair is kept for other callers, its iteration rewritten without per-flow all
 plans); `noc::maxmin_fill` is kept as the comparison. The rates as a closed form in the channel cap (rate_r = min(a_r
 chb, b_r LINK_B)) were not built: the memo on the quantised cap already serves the lower bound and every variant.
 
+**Step 5 (in progress): the 2D estimate's schedule in closed form (PSF, 2026-12-11).** Not yet in the planning path:
+`estimate` still runs `simulate`; the closed form below is compiled only with `AMM_2D_SCHED` (the check harness).
+- `blk_consts`: simulate's f- and rho-dependent setup as one struct; simulate reads it (bit-identical on all 332 runs).
+- `step<T>`: simulate's loop body once, as a template. Numerically (double) it is the block equations. Symbolically
+  (TV: a value and its max-plus form max_i (x_i + w_i) over the 20 time components of the state between blocks: the
+  senders' RISC / stream / read-ahead times, the last three C_end / Cs_end, the last two multicast windows' starts, the
+  read segments' landings) one middle block gives the period matrix M, x' = M x, its choices (branches, the
+  non-max-plus terms) taken at the state it starts from.
+- `sched`: the fill (blocks 0 .. max(nslot0, nslot1), the slots' first gates) and the last block by their equations;
+  the middle by M: Howard's policy iteration (exact, finite) gives the cycle mean lam and a critical cycle (length L);
+  the state after n middle blocks is the spectral projection x_i = alpha + h_i + n lam, alpha = max_j (x0_j + g_j),
+  h / g the longest paths of M - lam from / to the critical node (for L > 1 the same on M^L, over the cycle's nodes,
+  and the n mod L blocks left by the equations). The writer loop over the last block's subblocks in closed form
+  (avail_j, wr_j are maxima of lines in j: largest at j = 0 or nsub - 1).
+- Consistency: M is retaken at the projected state until a steady block there makes the same choices and keeps the
+  structure (period 1). A sender whose choice keeps flipping (the in0 prefetch, IN1_EARLY) is slot-regulated: when it
+  is not the bottleneck the others set lam and it keeps pace by mixing its choices, so lam is the always-policy's.
+Check (non-il suite, every simulate call of estimate also priced by sched at its f and rho, 1.05M calls): sched with
+every block by the equations equals simulate except where simulate's JUMP fired (5 % of calls, <= 2e-4: JUMP's own
+extrapolation); projected: consistent period-1 cases span rms |log| 0.27 % (no prefetch) / 0.06 % (prefetch); all
+0.71 %. Estimate level (sched in simulate's place, same rho loop and clock solve): 190 2D shapes, median top-10 rms
+0.10 %, 28 shapes above 0.5 %. Open: the in0 prefetch's mixed regime when in0 is the bottleneck (its choices form a
+balanced sequence, a prefetch every few blocks: lam is the mix's, not the always-policy's) and rho there.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

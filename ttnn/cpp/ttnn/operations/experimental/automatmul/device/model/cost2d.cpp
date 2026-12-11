@@ -711,16 +711,42 @@ double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
 }
 
-std::pair<double, Terms> simulate(
-    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, Io io, double f,
-    const std::string& dtype_in, double rho, double act_cyc) {
+namespace {
+// PSF step 5 (DESIGN.md 2.36): simulate's f- and rho-dependent constants (its setup, unchanged), shared by simulate and
+// the closed form (sched)
+struct Blk {
+    int64_t Mt, Kt, Nt, pcm, pcn, ibw, sh, sw, nobm, nobw, nob, nbx, nby, cores, nb, nslot1, nslot0, nbt, nsub, n0, n0s;
+    bool din, dout, tr;
+    std::string dtype;
+    double fk, atb, tpg0, tpg_first, tpg_, L0, L1, rd1, rd1_own, q1, iss1, mc1, fl1, sem, resp1, ovP, rx_s0, rx_s1;
+    double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
+};
+
+Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, const Io& io,
+               double f, const std::string& dtype_in, double rho) {
+    Blk b;
     const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
+    b.Mt = Mt;
+    b.Kt = Kt;
+    b.Nt = Nt;
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    b.pcm = pcm;
+    b.pcn = pcn;
+    b.ibw = ibw;
+    b.sh = sh;
+    b.sw = sw;
     const int64_t nobm = std::max<uint32_t>(1, cfg.nob), nobw = std::max<uint32_t>(1, cfg.nobw);
     const int64_t nob = nobm * nobw;  // output blocks per core (M x N)
     const int64_t nbx = cdiv(Nt, pcn * nobw), nby = cdiv(Mt, pcm * nobm);
     const int64_t cores = nbx * nby;
+    b.nobm = nobm;
+    b.nobw = nobw;
+    b.nob = nob;
+    b.nbx = nbx;
+    b.nby = nby;
+    b.cores = cores;
     int64_t nb = Kt / ibw;
+    b.nb = nb;
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const bool ra = cfg.read_ahead;
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
@@ -731,14 +757,23 @@ std::pair<double, Terms> simulate(
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
+    b.nslot1 = nslot1;
+    b.nslot0 = nslot0;
     const bool din = io.din, dout = io.dout;
+    b.din = din;
+    b.dout = dout;
     const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
+    b.dtype = dtype;
     const double fk = f * 1e3;
+    b.fk = fk;
     const bool tr = cfg.tr;
+    b.tr = tr;
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     // ---- in0
     const int64_t n0 = pcm * ibw;
+    b.n0 = n0;
     const double atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
+    b.atb = atb;
     const double B0 = double(n0) * atb;
     int64_t n0s = 1;
     double agg = 0, r0, L0;
@@ -753,12 +788,15 @@ std::pair<double, Terms> simulate(
         r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f);
         L0 = C::L_PAGE_L1;
     }
+    b.L0 = L0;
     const double tpg0 = atb / (r0 * 1e3);
     double tpg_first = tpg0;
-    const double tpg_ = tpg0;
+    b.tpg0 = tpg0;
+    b.tpg_ = tpg0;
     if (din) {  // IN0_FIRST_ALL
         tpg_first = atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
     }
+    b.tpg_first = tpg_first;
     const double B1 = double(ibw * pcn * w_tb);
     double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
     const double rx_s = (nby > 1 && nbx > 1) ? C::MC_RX_S : 0.0;
@@ -769,20 +807,22 @@ std::pair<double, Terms> simulate(
         n0s = 1;
         h0 = {double(std::max<int64_t>(1, nbx - 1))};
     }
+    b.n0s = n0s;
+    b.h0 = h0[0];
     std::vector<double> mc0v, fl0v;
     for (double h : h0) {
         mc0v.push_back(mcast_us(B0, nbx - 1, h, f, x2s));
         fl0v.push_back(nbx > 1 ? flag_us(tr ? h0[0] : C::H_WRONG, f) : 0.0);
     }
-    const double rx_s0 = tr ? 0.0 : rx_s, rx_s1 = tr ? rx_s : 0.0;
+    b.rx_s0 = tr ? 0.0 : rx_s;
+    b.rx_s1 = tr ? rx_s : 0.0;
     if (tr && nby > 1 && nbx > 1) {  // MC_COL_X
         for (auto& m : mc0v) {
             m = m + B0 / 16384 * C::MC_COL_RX / fk;
         }
     }
-    const double mc0 = mc0v[0], fl0 = fl0v[0];
-    (void)mc0;
-    (void)fl0;
+    b.mc0 = mc0v[0];
+    b.fl0 = fl0v[0];
     // ---- in1
     double in0_gbps = 0.0;
     if (din) {
@@ -790,17 +830,16 @@ std::pair<double, Terms> simulate(
         in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
-    const double rd1 =
-        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
-                     cfg.out_perm);
+    b.rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr,
+                         cfg.l1shc, cfg.out_perm);
     const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc,
                                cfg.out_perm);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
-    const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
+    b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
-    const double q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
-    const double L1 = C::L_RD_IN1;
-    const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
+    b.q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
+    b.L1 = C::L_RD_IN1;
+    b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
     double mc1, fl1;
     if (tr) {
         mc1 = mcast_us(B1, nby - 1, C::H_WRONG, f);
@@ -809,7 +848,7 @@ std::pair<double, Terms> simulate(
         mc1 = mcast_col_us(B1, nby - 1, f);
         fl1 = 0.0;
     }
-    const double sem = C::PKT_CYC / fk;
+    b.sem = C::PKT_CYC / fk;
     const double npk1 = B1 / 16384;
     double resp1 = 0.0, ovP = 0.0;
     if (nby > 1 && !tr) {  // MC_COL_X
@@ -823,30 +862,759 @@ std::pair<double, Terms> simulate(
             resp1 = ovL;
         }
     }
+    b.mc1 = mc1;
+    b.fl1 = fl1;
+    b.resp1 = resp1;
+    b.ovP = ovP;
     // ---- compute
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
+    b.cyc = cyc;
     const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
                            (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
-    const double t_blk = blk_cyc / fk;
-    const int64_t nsub = n_subblocks(cfg);
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
-    const double reload = rl_cyc / fk;
-    const int64_t nbt = nob * nb;
-    const double tiles = double(sh * sw);
-    const double osc = cfg.osc();
-    double w = writer_subblock_cycles(dout ? "dram" : "l1", tiles * osc, cores, nbx, nby, tr) / fk;
+    b.t_blk = blk_cyc / fk;
+    b.nsub = n_subblocks(cfg);
+    b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
+    b.reload = b.rl_cyc / fk;
+    b.nbt = nob * nb;
+    b.tiles = double(sh * sw);
+    b.osc = cfg.osc();
+    b.w = writer_subblock_cycles(dout ? "dram" : "l1", b.tiles * b.osc, cores, nbx, nby, tr) / fk;
     // ISR-7: a DRAM output on its routes (cfg out_px): the writer's own issue (+ the ack round trip of tt-metal's
     // barrier per subblock), the doors / links paced (out_door) from the first packed subblock
-    double out_door = 0.0;
+    b.out_door = 0.0;
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
-        w = (C::C_WPG * tiles * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
-        out_door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                   osc / fk;
+        b.w = (C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
+        b.out_door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                      cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                     b.osc / fk;
     }
+    b.iss0pg = C::C_ISS0_PG();
+    b.res = nbx > 1 ? std::min(b.mc0, (C::MC_PR_CYC() + C::MC_PR_HOP * b.h0) / fk) : 0.0;
+    b.p_ = double(noc::flits(atb)) / fk;  // MC_RESP_PG: the page's flits on the row links
+    return b;
+}
+
+#if AMM_2D_SCHED  // PSF step 5 in progress: the closed form, built by the check harness only
+// the tropical (max-plus) scalar of the symbolic step: a value and its form max_i (x_i + w[i]) over the period state
+constexpr int NS = 20;
+struct TV {
+    double v = NEG;
+    std::array<double, NS> w;
+};
+inline double val(double x) { return x; }
+inline double val(const TV& x) { return x.v; }
+inline double mx(double a, double b) { return a > b ? a : b; }
+inline TV mx(const TV& a, const TV& b) {
+    TV r;
+    r.v = a.v > b.v ? a.v : b.v;
+    for (int i = 0; i < NS; ++i) {
+        r.w[i] = a.w[i] > b.w[i] ? a.w[i] : b.w[i];
+    }
+    return r;
+}
+inline TV operator+(const TV& a, double c) {
+    TV r;
+    r.v = a.v + c;
+    for (int i = 0; i < NS; ++i) {
+        r.w[i] = a.w[i] + c;
+    }
+    return r;
+}
+inline TV operator-(const TV& a, double c) { return a + (-c); }
+template <class T>
+T cst(double c);
+template <>
+inline double cst<double>(double c) {
+    return c;
+}
+template <>
+inline TV cst<TV>(double c) {  // a constant: no dependence on the state (used only before the slots gate, k < nslot)
+    TV r;
+    r.v = c;
+    r.w.fill(NEG);
+    return r;
+}
+
+// simulate's state between block iterations (k: the next block); times are T (double, or TV in the symbolic step)
+template <class T>
+struct St {
+    T risc1, stream1, r1n, risc0, stream0, r0n, wd;
+    T ce[3], cs[3];       // C_end / Cs_end of blocks k-1, k-2, k-3
+    T w1s[2], w0s[2];     // the last two multicast windows' starts (mc1w / mc0w; [0] the latest)
+    double w1e[2] = {0, 0}, w0e[2] = {0, 0};  // their ends (numeric)
+    int nw1 = 0, nw0 = 0;  // windows pushed (capped at 2)
+    T se[5];               // segs: (last landing, pages), oldest first
+    double sn[5] = {0, 0, 0, 0, 0};
+    int nseg = 0;
+    bool has_r1n = false, has_r0n = false, has_wd = false;
+    double rd_busy0 = 0, exp0 = 0, exp1 = 0, A0 = 0, B0 = 0;
+    // the components of the symbolic state (fixed order), and the last step's choices (for the period's consistency)
+    template <class F>
+    void each(F fn) {
+        fn(risc1);
+        fn(stream1);
+        fn(r1n);
+        fn(risc0);
+        fn(stream0);
+        fn(r0n);
+        fn(wd);
+        for (auto& x : ce) {
+            fn(x);
+        }
+        for (auto& x : cs) {
+            fn(x);
+        }
+        for (auto& x : w1s) {
+            fn(x);
+        }
+        for (auto& x : w0s) {
+            fn(x);
+        }
+        fn(se[0]);
+        fn(se[1]);
+        fn(se[2]);
+    }
+};
+
+// a steady policy: -1 the state decides; 0 / 1 the branch forced (IN1_EARLY early, the in0 prefetch)
+struct Force {
+    int early = -1, pf = -1;
+};
+
+// one block's choices (branches and the values of the non-max-plus terms): a steady period repeats them
+struct Choice1 {
+    bool early = false, rw = false, prefetch = false;
+    double m = 0, d1x = 0, d = 0, busy = 0;
+    int nseg = 0;
+    bool r0in = false, r0out = false;  // the block prefetched before it / the next one prefetched by it
+};
+
+template <class T>
+struct Seg0 {
+    T done, t_end;
+    double busy;
+};
+// simulate's seg0: one in0 read segment of n pages issued at t on the stream ending at stream
+template <class T>
+Seg0<T> seg0(const Blk& b, const T& t, double n, const T& stream, double tpg) {
+    const T s0 = t + (b.din ? C::C_ISS0_BLK / b.fk : 0.0);
+    const double tp = tpg != 0.0 ? tpg : b.tpg_;
+    const T beg = mx(s0 + b.L0, stream);
+    const T done = mx(beg + n * tp, s0 + n * b.iss0pg / b.fk + b.L0);
+    const T t_end = mx(t + (C::C_ISS0_BLK + n * b.iss0pg) / b.fk, done - std::min(n, C::Q_RD) * tp);
+    return {done, t_end, std::max(0.0, val(done) - val(beg))};
+}
+
+// simulate's loop body for block k (its JUMP aside): the same operations in the same order. mid: a steady middle block
+// (past every slot's first gate, not the first block nor the last of an output block, more blocks follow)
+template <class T>
+void step(const Blk& b, St<T>& s, int64_t k, bool mid, Choice1& ch, const Force& fo = Force{}) {
+    const T NG = cst<T>(NEG);
+    const bool g1 = mid || k >= b.nslot1, g0 = mid || k >= b.nslot0, more = mid || k + 1 < b.nbt;
+    // ---- in1 sender iteration k
+    const T slot_free1 = g1 ? s.ce[b.nslot1 - 1] : NG;
+    T t = mx(s.risc1, slot_free1);
+    T r1k;
+    if (!s.has_r1n) {
+        s.stream1 = mx(t + b.L1, s.stream1) + b.rd1;
+        r1k = s.stream1;
+        t = t + b.iss1;
+    } else {
+        r1k = s.r1n;
+    }
+    s.has_r1n = false;
+    bool early = false, rw = false;
+    const bool gn1 = mid || k + 1 - b.nslot1 >= 0;
+    if (b.nslot1 > 2 && more) {  // IN1_EARLY
+        const T cn = gn1 ? s.ce[b.nslot1 - 2] : NG;
+        if (mid && fo.early >= 0 ? fo.early == 1 : val(cn) <= val(t)) {
+            early = true;
+            s.stream1 = mx(s.stream1 + b.rd1, t + b.L1 + b.rd1_own);  // PF4
+            s.r1n = s.stream1;
+            s.has_r1n = true;
+            t = t + b.iss1;
+            t = mx(t, s.stream1 - b.q1 * b.rd1);  // IN1_PACED
+            rw = true;
+        }
+    }
+    t = mx(t, r1k);
+    if (b.nslot1 > 2 && more && !early) {
+        t = mx(t, gn1 ? s.ce[b.nslot1 - 2] : NG);
+        s.stream1 = mx(s.stream1 + b.rd1, t + b.L1 + b.rd1_own);  // PF4 (as the early issue above)
+        s.r1n = s.stream1;
+        s.has_r1n = true;
+        t = t + b.iss1;
+        t = mx(t, s.stream1 - b.q1 * b.rd1);
+        rw = true;
+    }
+    t = mx(t, slot_free1 + b.sem);
+    const double slow1 = rw ? C::MC_RESP_SLOW : 1.0;
+    double m = 0.0;
+    if (b.resp1 && rw) {  // PF4
+        const double d1 = b.mc1 * slow1;
+        const double T_ = (s.nw1 >= 2 && val(s.w1s[0]) > val(s.w1s[1])) ? val(s.w1s[0]) - val(s.w1s[1])
+                                                                          : b.iss1 + d1 + C::C_LOOP0 / b.fk;
+        const double a_ = T_ > 1.25 * b.resp1 ? b.resp1 * d1 / (T_ - b.resp1) : b.resp1;
+        m = a_;
+        m = b.resp1 < m ? b.resp1 : m;
+        m = b.ovP < m ? b.ovP : m;
+        t = t + m;
+    }
+    double d1x = 0.0;
+    if (b.rx_s1 && s.nw0 >= 2 && val(s.w0s[0]) > val(s.w0s[1])) {
+        d1x = b.rx_s1 * std::min(1.0, (s.w0e[0] - val(s.w0s[0])) / (val(s.w0s[0]) - val(s.w0s[1]))) * b.mc1;
+    }
+    s.w1s[1] = s.w1s[0];
+    s.w1e[1] = s.w1e[0];
+    s.w1s[0] = t;
+    s.w1e[0] = val(t) + b.mc1 * slow1 + d1x;
+    s.nw1 = std::min(2, s.nw1 + 1);
+    t = t + (b.mc1 * slow1 + d1x);
+    const T B = t + b.fl1;
+    s.risc1 = b.tr ? t + C::C_LOOP0 / b.fk : t;  // PF2 (PF-1)
+    // ---- in0 sender iteration k (IN0_CONC, one sender per row, kernel order)
+    const T slot_free = g0 ? s.ce[b.nslot0 - 1] : NG;
+    const T own_free = g0 ? s.cs[b.nslot0 - 1] : NG;  // IN0_OWNSLOT
+    t = mx(s.risc0, own_free);
+    const double npk = double(b.n0);
+    const double busy0 = s.rd_busy0;
+    auto push = [&](const T& e, double n) {
+        s.se[s.nseg] = e;
+        s.sn[s.nseg] = n;
+        ++s.nseg;
+    };
+    T r0k;
+    ch.r0in = s.has_r0n;
+    if (!s.has_r0n) {
+        const auto r = seg0(b, t, npk, s.stream0, (!mid && k < b.n0s) ? b.tpg_first : 0.0);
+        s.stream0 = r.done;
+        t = r.t_end;
+        s.rd_busy0 += r.busy;
+        r0k = r.done;
+        push(r.done, npk);
+    } else {
+        r0k = s.r0n;
+    }
+    s.has_r0n = false;
+    const int64_t kn = k + b.n0s;
+    double own_nxt;
+    if (mid) {
+        own_nxt = b.nslot0 >= 2 ? val(s.cs[b.nslot0 - 2]) : INF;
+    } else {
+        const int64_t nxt = kn - b.nslot0;
+        own_nxt = (0 <= nxt && nxt < k) ? val(s.cs[k - 1 - nxt]) : (nxt < 0 ? NEG : INF);
+    }
+    const bool prefetch = b.nslot0 > 2 && (mid || kn < b.nbt) && (mid && fo.pf >= 0 ? fo.pf == 1 : own_nxt <= val(t));
+    const double nkn = prefetch ? double(b.n0) : 0.0;
+    double npre = 0;
+    if (prefetch) {
+        npre = (b.din && 0 < C::IN0_PFCAP && C::IN0_PFCAP < nkn && nkn > C::IN0_PFMIN) ? double(C::IN0_PFCAP) : nkn;
+        const auto r = seg0(b, t, npre, s.stream0, 0.0);
+        s.stream0 = r.done;
+        t = r.t_end;
+        s.rd_busy0 += r.busy;
+        s.r0n = r.done;
+        s.has_r0n = true;
+        push(r.done, npre);
+    }
+    t = mx(mx(t, r0k), slot_free + b.sem);
+    double d = b.mc0;
+    double pend = 0;
+    for (int i = 0; i < s.nseg; ++i) {
+        const double e_ = val(s.se[i]);
+        if (e_ > val(t) + b.res) {
+            pend += std::min(s.sn[i], (e_ - val(t) - b.res) / b.tpg0);
+        }
+    }
+    if (pend > 0) {
+        double dd = d - b.res;
+        dd = pend * b.tpg0 <= dd + b.p_ * pend ? dd + b.p_ * pend : dd / (1.0 - std::min(0.9, b.p_ / b.tpg0));
+        d = b.res + dd;
+    }
+    if (s.nseg > 2) {
+        s.se[0] = s.se[s.nseg - 2];
+        s.sn[0] = s.sn[s.nseg - 2];
+        s.se[1] = s.se[s.nseg - 1];
+        s.sn[1] = s.sn[s.nseg - 1];
+        s.nseg = 2;
+    }
+    if (b.rx_s0 && s.nw1 >= 2 && val(s.w1s[0]) > val(s.w1s[1])) {
+        const double ovf = std::min(1.0, (s.w1e[0] - val(s.w1s[0])) / (val(s.w1s[0]) - val(s.w1s[1])));
+        d += b.rx_s0 * ovf * b.mc0;
+    }
+    s.w0s[1] = s.w0s[0];
+    s.w0e[1] = s.w0e[0];
+    s.w0s[0] = t;
+    s.w0e[0] = val(t) + d;
+    s.nw0 = std::min(2, s.nw0 + 1);
+    t = t + d;
+    const T A_own = t;
+    const T A = t + b.fl0;
+    double loop = C::C_LOOP0;
+    if (prefetch && nkn > npre) {
+        const auto r = seg0(b, t + C::PKT_CYC / b.fk, nkn - npre, s.stream0, 0.0);
+        s.stream0 = r.done;
+        t = r.t_end;
+        s.rd_busy0 += r.busy;
+        s.r0n = mx(s.r0n, r.done);
+        push(r.done, nkn - npre);
+        loop = std::max(0.0, loop - C::PKT_CYC);
+    }
+    t = t + loop / b.fk;
+    s.risc0 = t;
+    // ---- compute
+    const bool k0 = mid || k > 0;
+    const T prev = k0 ? s.ce[0] : cst<T>(0.0);
+    T start = mx(mx(prev, A), B);
+    if (k0 && val(start) > val(prev)) {
+        if (val(A) >= val(B)) {
+            s.exp0 += val(start) - val(prev);
+        } else {
+            s.exp1 += val(start) - val(prev);
+        }
+    }
+    const bool lastk = !mid && k % b.nb == b.nb - 1;
+    if (lastk && s.has_wd && b.nob > 1) {
+        start = mx(start, s.wd - b.t_blk);
+    }
+    const double rl = lastk ? b.reload : 0.0;
+    const T ce = start + b.t_blk + rl;
+    const T cs = mx(mx(k0 ? s.cs[0] : cst<T>(0.0), A_own), B) + b.t_blk + rl;
+    if (lastk && b.nob > 1 && k + 1 < b.nbt) {
+        s.wd = ce - b.t_blk - b.reload + (b.t_blk + b.reload) / double(b.nsub) + double(b.nsub) * b.w;
+        s.has_wd = true;
+    }
+    if (!mid && k == 0) {
+        s.A0 = val(A);
+        s.B0 = val(B);
+    }
+    s.ce[2] = s.ce[1];
+    s.ce[1] = s.ce[0];
+    s.ce[0] = ce;
+    s.cs[2] = s.cs[1];
+    s.cs[1] = s.cs[0];
+    s.cs[0] = cs;
+    ch.early = early;
+    ch.rw = rw;
+    ch.prefetch = prefetch;
+    ch.m = m;
+    ch.d1x = d1x;
+    ch.d = d;
+    ch.busy = s.rd_busy0 - busy0;
+    ch.nseg = s.nseg;
+    ch.r0out = s.has_r0n;
+}
+
+
+// ---- the steady period in closed form: the period matrix of one middle block (max-plus), its eigenvalue and vectors
+using Mat = std::array<std::array<double, NS>, NS>;  // M[j][i]: x'_j = max_i (M[j][i] + x_i)
+using Vec = std::array<double, NS>;
+
+Vec comps(St<double>& x) {
+    Vec a;
+    int i = 0;
+    x.each([&](double& c) { a[i++] = c; });
+    return a;
+}
+void set_comps(St<double>& x, const Vec& a) {
+    int i = 0;
+    x.each([&](double& c) { c = a[i++]; });
+}
+
+// the symbolic step from the numeric state x (its choices taken at x): the matrix, and x stepped numerically
+template <class S>
+void copy_numeric(const S& from, St<TV>& to) {
+    for (int j = 0; j < 2; ++j) {
+        to.w1e[j] = from.w1e[j];
+        to.w0e[j] = from.w0e[j];
+    }
+    to.nw1 = from.nw1;
+    to.nw0 = from.nw0;
+    for (int j = 0; j < 5; ++j) {
+        to.sn[j] = from.sn[j];
+    }
+    to.nseg = from.nseg;
+    to.has_r1n = from.has_r1n;
+    to.has_r0n = from.has_r0n;
+    to.has_wd = from.has_wd;
+    to.rd_busy0 = from.rd_busy0;
+    to.exp0 = from.exp0;
+    to.exp1 = from.exp1;
+    to.A0 = from.A0;
+    to.B0 = from.B0;
+}
+void period_matrix(const Blk& b, St<double> x, Mat& M, St<double>& x1, Choice1& ch, const Force& fo, int p = 1) {
+    St<TV> s;
+    copy_numeric(x, s);
+    const Vec a = comps(x);
+    int i = 0;
+    s.each([&](TV& c) {
+        c.v = a[i];
+        c.w.fill(NEG);
+        c.w[i] = 0.0;
+        ++i;
+    });
+    for (int q = 0; q < p; ++q) {
+        step(b, s, 0, true, ch, fo);
+    }
+    x1 = x;
+    Vec a1;
+    int j = 0;
+    s.each([&](TV& c) {
+        a1[j] = c.v;
+        for (int q = 0; q < NS; ++q) {
+            M[j][q] = c.w[q];
+        }
+        ++j;
+    });
+    set_comps(x1, a1);
+    for (int q = 0; q < 2; ++q) {
+        x1.w1e[q] = s.w1e[q];
+        x1.w0e[q] = s.w0e[q];
+    }
+    x1.nw1 = s.nw1;
+    x1.nw0 = s.nw0;
+    for (int q = 0; q < 5; ++q) {
+        x1.sn[q] = s.sn[q];
+    }
+    x1.nseg = s.nseg;
+    x1.has_r1n = s.has_r1n;
+    x1.has_r0n = s.has_r0n;
+    x1.has_wd = s.has_wd;
+    x1.rd_busy0 = s.rd_busy0;
+    x1.exp0 = s.exp0;
+    x1.exp1 = s.exp1;
+}
+
+// a > b by more than rounding (b = -inf: any finite a)
+inline bool gt(double a, double b) { return b == NEG ? a != NEG : a > b + 1e-12 * (1.0 + std::abs(b)); }
+
+struct Spec {
+    double lam = NEG;
+    int c = -1, L = 0;  // a node of the critical cycle, the cycle's length (blocks)
+};
+// Howard's policy iteration for the max cycle mean of M (Cochet-Terrasson, Cohen, Gaubert, McGettrick, Quadrat 1998):
+// exact, finite; -> the eigenvalue and a critical cycle
+Spec howard(const Mat& M) {
+    std::array<int, NS> pi;
+    Vec eta, v;
+    v.fill(0.0);
+    eta.fill(NEG);
+    for (int j = 0; j < NS; ++j) {
+        pi[j] = -1;
+        double best = NEG;
+        for (int i = 0; i < NS; ++i) {
+            if (M[j][i] > best) {
+                best = M[j][i];
+                pi[j] = i;
+            }
+        }
+    }
+    Spec sp;
+    std::array<bool, NS> had{};
+    for (int it = 0; it < 64; ++it) {
+        // value determination
+        std::array<int, NS> mark;
+        mark.fill(-1);
+        Vec nv = v;
+        sp = Spec{};
+        for (int j0 = 0; j0 < NS; ++j0) {
+            if (mark[j0] != -1) {
+                continue;
+            }
+            std::array<int, NS> path;
+            int np = 0, cur = j0;
+            while (cur >= 0 && mark[cur] == -1) {
+                mark[cur] = j0;
+                path[np++] = cur;
+                cur = pi[cur];
+            }
+            if (cur >= 0 && mark[cur] == j0) {  // a new cycle through cur
+                double sum = 0.0;
+                int len = 0, x = cur;
+                std::array<int, NS> cyc;
+                do {
+                    cyc[len++] = x;
+                    sum += M[x][pi[x]];
+                    x = pi[x];
+                } while (x != cur);
+                const double e = sum / len;
+                eta[cur] = e;
+                nv[cur] = had[cur] ? v[cur] : 0.0;
+                for (int q = len - 1; q >= 1; --q) {
+                    const int y = cyc[q], z = cyc[(q + 1) % len];
+                    eta[y] = e;
+                    nv[y] = M[y][z] - e + nv[z];
+                }
+                for (int q = 0; q < len; ++q) {
+                    mark[cyc[q]] = -2;
+                }
+                if (e > sp.lam) {
+                    sp.lam = e;
+                    sp.c = cur;
+                    sp.L = len;
+                }
+            }
+            for (int q = np - 1; q >= 0; --q) {
+                const int y = path[q];
+                if (mark[y] == -2) {
+                    continue;
+                }
+                const int z = pi[y];
+                if (z < 0 || eta[z] == NEG) {
+                    eta[y] = NEG;
+                    nv[y] = NEG;
+                } else {
+                    eta[y] = eta[z];
+                    nv[y] = M[y][z] - eta[z] + nv[z];
+                }
+                mark[y] = -2;
+            }
+        }
+        v = nv;
+        for (int j = 0; j < NS; ++j) {
+            had[j] = eta[j] != NEG;
+        }
+        // policy improvement: first the cycle means, then the values
+        bool changed = false;
+        for (int j = 0; j < NS; ++j) {
+            if (pi[j] < 0) {
+                continue;
+            }
+            int arg = pi[j];
+            double best = eta[arg];
+            for (int i = 0; i < NS; ++i) {
+                if (M[j][i] != NEG && gt(eta[i], best)) {
+                    best = eta[i];
+                    arg = i;
+                }
+            }
+            if (arg != pi[j]) {
+                pi[j] = arg;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            for (int j = 0; j < NS; ++j) {
+                if (pi[j] < 0 || eta[j] == NEG) {
+                    continue;
+                }
+                int arg = pi[j];
+                double best = M[j][arg] + v[arg];
+                for (int i = 0; i < NS; ++i) {
+                    if (M[j][i] != NEG && std::abs(eta[i] - eta[j]) <= 1e-12 * (1.0 + std::abs(eta[j]))) {
+                        const double c = M[j][i] + v[i];
+                        if (gt(c, best)) {
+                            best = c;
+                            arg = i;
+                        }
+                    }
+                }
+                if (arg != pi[j]) {
+                    pi[j] = arg;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    return sp;
+}
+
+// longest paths of M - lam: h[i] from c to i, g[j] from j to c (no positive cycle: at most NS rounds)
+void spectral(const Mat& M, double lam, int c, Vec& h, Vec& g) {
+    h.fill(NEG);
+    g.fill(NEG);
+    h[c] = 0.0;
+    g[c] = 0.0;
+    for (int r = 0; r < NS + 1; ++r) {
+        bool ch = false;
+        for (int j = 0; j < NS; ++j) {
+            for (int i = 0; i < NS; ++i) {
+                if (M[j][i] == NEG) {
+                    continue;
+                }
+                const double w = M[j][i] - lam;
+                if (h[i] != NEG && gt(h[i] + w, h[j])) {
+                    h[j] = h[i] + w;
+                    ch = true;
+                }
+                if (g[j] != NEG && gt(g[j] + w, g[i])) {
+                    g[i] = g[j] + w;
+                    ch = true;
+                }
+            }
+        }
+        if (!ch) {
+            break;
+        }
+    }
+}
+
+bool same_choice(const Choice1& a, const Choice1& b) {
+    auto eq = [](double x, double y) { return std::abs(x - y) <= 1e-9 * (1.0 + std::abs(x)); };
+    return a.early == b.early && a.rw == b.rw && a.prefetch == b.prefetch && a.nseg == b.nseg && a.r0in == b.r0in &&
+           a.r0out == b.r0out && eq(a.m, b.m) &&
+           eq(a.d1x, b.d1x) && eq(a.d, b.d);
+}
+
+// PSF step 5: how the closed form went (the check harness reads it)
+struct SchedInfo {
+    bool projected = false, consistent = false, mixed = false;
+    int iters = 0, L = 0, period = 1;
+    double lam = 0.0;
+};
+
+// max-plus matrix product (C = A after B: x'' = A (B x))
+Mat mat_mul(const Mat& A, const Mat& B) {
+    Mat C;
+    for (int j = 0; j < NS; ++j) {
+        for (int i = 0; i < NS; ++i) {
+            double v = NEG;
+            for (int q = 0; q < NS; ++q) {
+                if (A[j][q] != NEG && B[q][i] != NEG) {
+                    v = std::max(v, A[j][q] + B[q][i]);
+                }
+            }
+            C[j][i] = v;
+        }
+    }
+    return C;
+}
+
+// one projection: the period matrix M taken at state x under policy fo; x0 (after the fill) moved n steady blocks.
+// M's critical cycle of length L: B = M^L has cyclicity 1 on it, so B^q -> q L lam + max over the cycle's nodes c of
+// h_c g_c^T (the longest paths of B - L lam from / to c); the n mod L blocks left by the period's own equations.
+St<double> proj_once(const Blk& b, const St<double>& x0, const St<double>& x, int64_t n, const Force& fo, double& lam,
+                     int& L, Choice1& ch, int p = 1) {
+    Mat M;
+    St<double> x1;
+    period_matrix(b, x, M, x1, ch, fo, p);
+    Spec sp = howard(M);
+    sp.lam /= double(p);  // per block
+    lam = sp.lam;
+    L = std::max(1, sp.L) * p;  // blocks per period of the projection
+    const Vec a0 = comps(const_cast<St<double>&>(x0));
+    std::vector<int> crit{sp.c};
+    Mat Bm = M;
+    if (L > p) {
+        for (int q = 1; q < L / p; ++q) {
+            Bm = mat_mul(Bm, M);
+        }
+        // the cycle's other nodes (Howard's policy cycle through sp.c: follow the argmax predecessors of M at lam)
+        crit.clear();
+        Vec h, g;
+        spectral(M, sp.lam * double(p), sp.c, h, g);
+        for (int i = 0; i < NS; ++i) {
+            if (h[i] != NEG && g[i] != NEG && std::abs(h[i] + g[i]) <= 1e-9 * (1.0 + std::abs(h[i]))) {
+                crit.push_back(i);  // on a critical cycle through c
+            }
+        }
+    }
+    const int64_t nq = n / L, nr = n % L;
+    Vec an;
+    an.fill(NEG);
+    for (const int c : crit) {
+        Vec h, g;
+        spectral(Bm, double(L) * sp.lam, c, h, g);
+        double alpha = NEG;
+        for (int j = 0; j < NS; ++j) {
+            if (g[j] != NEG && a0[j] != NEG) {
+                alpha = std::max(alpha, a0[j] + g[j]);
+            }
+        }
+        for (int i = 0; i < NS; ++i) {
+            if (h[i] != NEG && alpha != NEG) {
+                an[i] = std::max(an[i], alpha + h[i] + double(nq * L) * sp.lam);
+            }
+        }
+    }
+    St<double> xn = x1;  // the steady choices' structure (flags, pages, window lengths)
+    const Vec c1 = comps(x1);
+    set_comps(xn, an);
+    for (int q = 0; q < 2; ++q) {
+        xn.w1e[q] = an[13 + q] + (x1.w1e[q] - c1[13 + q]);
+        xn.w0e[q] = an[15 + q] + (x1.w0e[q] - c1[15 + q]);
+    }
+    const double db = (x1.rd_busy0 - x.rd_busy0) / p, e0 = (x1.exp0 - x.exp0) / p, e1 = (x1.exp1 - x.exp1) / p;
+    xn.rd_busy0 = x0.rd_busy0 + double(nq * L) * db;
+    xn.exp0 = x0.exp0 + double(nq * L) * e0;
+    xn.exp1 = x0.exp1 + double(nq * L) * e1;
+    xn.A0 = x0.A0;
+    xn.B0 = x0.B0;
+    Choice1 c2;
+    for (int64_t r = 0; r < nr; ++r) {
+        step(b, xn, 0, true, c2, fo);
+    }
+    return xn;
+}
+
+// the state after block k0 + n (n steady middle blocks after block k0, whose state is x0). First the period taken at
+// the steady state's own choices (consistent: a steady step at the projected state makes the same choices and keeps
+// the structure). A sender whose choice keeps flipping is slot-regulated (it prefetches / issues early whenever its
+// slot is free): when it is the bottleneck its slots are always free, so its period is the always-policy's; when it is
+// not, the others set the period and it keeps pace by mixing the two choices. Either way the period is the one under
+// its always-policy (info.mixed: its own schedule then mixes).
+St<double> project(const Blk& b, const St<double>& x0, int64_t n, SchedInfo& info, double& lam) {
+    St<double> x = x0, xn;
+    Force fo;
+    for (int it = 0; it < 6; ++it) {
+        info.iters = it + 1;
+        Choice1 ch, ch2;
+        xn = proj_once(b, x0, x, n, fo, lam, info.L, ch);
+        St<double> y = xn;
+        step(b, y, 0, true, ch2);
+        const bool cons = same_choice(ch, ch2) && ch.r0in == ch.r0out;
+        if (cons && (fo.early < 0 && fo.pf < 0)) {
+            info.consistent = true;
+            return xn;
+        }
+        if (fo.early >= 0 || fo.pf >= 0) {
+            if (it >= 3) {
+                info.consistent = cons;
+                info.mixed = !cons;
+                return xn;
+            }
+        } else if (it >= 2) {  // the free policy does not settle: force the flipping sender(s)
+            if (b.nslot1 > 2 && (ch.early != ch2.early)) {
+                fo.early = 1;
+            }
+            if (b.nslot0 > 2 && (ch.prefetch != ch2.prefetch || ch.r0in != ch.r0out || ch.r0in != ch2.r0in)) {
+                fo.pf = 1;
+            }
+            if (fo.early < 0 && fo.pf < 0) {  // flips in the non-max-plus terms only
+                info.mixed = true;
+                return xn;
+            }
+            xn.has_r0n = fo.pf == 1 ? true : xn.has_r0n;
+        }
+        x = xn;
+    }
+    return xn;
+}
+#endif  // AMM_2D_SCHED
+}  // namespace
+
+std::pair<double, Terms> simulate(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, Io io, double f,
+    const std::string& dtype_in, double rho, double act_cyc) {
+    const Blk bk = blk_consts(Mt_, Kt_, Nt_, w_tb, fid, cfg, io, f, dtype_in, rho);
+    const int64_t Mt = bk.Mt, Kt = bk.Kt, Nt = bk.Nt, pcm = bk.pcm, pcn = bk.pcn, sh = bk.sh, sw = bk.sw;
+    const int64_t nobm = bk.nobm, nobw = bk.nobw, nob = bk.nob, nbx = bk.nbx, nby = bk.nby, cores = bk.cores, nb = bk.nb;
+    const int64_t nslot1 = bk.nslot1, nslot0 = bk.nslot0, n0 = bk.n0, n0s = bk.n0s, nbt = bk.nbt;
+    const bool din = bk.din, dout = bk.dout, tr = bk.tr;
+    const std::string& dtype = bk.dtype;
+    const double fk = bk.fk, atb = bk.atb, tpg0 = bk.tpg0, tpg_first = bk.tpg_first, tpg_ = bk.tpg_, L0 = bk.L0;
+    const double L1 = bk.L1, rd1 = bk.rd1, rd1_own = bk.rd1_own, q1 = bk.q1, iss1 = bk.iss1, mc1 = bk.mc1, fl1 = bk.fl1;
+    const double sem = bk.sem, resp1 = bk.resp1, ovP = bk.ovP, rx_s0 = bk.rx_s0, rx_s1 = bk.rx_s1, cyc = bk.cyc;
+    const double t_blk = bk.t_blk, rl_cyc = bk.rl_cyc, reload = bk.reload, tiles = bk.tiles, osc = bk.osc, w = bk.w;
+    const double out_door = bk.out_door, iss0pg = bk.iss0pg;
+    const int64_t nsub = bk.nsub;
+    const std::vector<double> h0{bk.h0}, mc0v{bk.mc0}, fl0v{bk.fl0};
     std::vector<double> wdone;
     std::vector<double> C_end(nbt, 0.0), Cs_end(nbt, 0.0);
-    const double iss0pg = C::C_ISS0_PG();
 
     auto seg0 = [&](double t, double n, double stream, std::optional<double> tpg) {
         const double s0 = t + (din ? C::C_ISS0_BLK / fk : 0.0);
@@ -1136,6 +1904,97 @@ std::pair<double, Terms> simulate(
     tm.busy = busy;
     return {span, tm};
 }
+
+#if AMM_2D_SCHED
+namespace {
+// PSF step 5 (DESIGN.md 2.36): simulate's schedule in closed form at (f, rho). The fill (blocks 0 .. max(nslot0,
+// nslot1): every slot's first gate) and the last block from their explicit equations (step), the middle blocks from the
+// period matrix's spectral projection (project), the writer loop in closed form. all_blocks: every block by its
+// equations (the check of step against simulate).
+std::pair<double, Terms> sched(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, const Io& io, double f,
+    const std::string& dtype_in, double rho, double act_cyc, SchedInfo* info, bool all_blocks) {
+    const Blk b = blk_consts(Mt_, Kt_, Nt_, w_tb, fid, cfg, io, f, dtype_in, rho);
+    St<double> s;
+    {
+        Vec z;
+        z.fill(0.0);
+        set_comps(s, z);
+    }
+    Choice1 ch;
+    SchedInfo inf;
+    const int64_t last = b.nbt - 1;
+    const int64_t k0 = std::max(b.nslot0, b.nslot1);
+    double lam = 0.0;
+    std::vector<double> ce_k;
+    if (all_blocks || b.nob > 1 || last <= k0 + 1) {
+        for (int64_t k = 0; k <= last; ++k) {
+            step(b, s, k, false, ch);
+            ce_k.push_back(s.ce[0]);
+        }
+    } else {
+        for (int64_t k = 0; k <= k0; ++k) {
+            step(b, s, k, false, ch);
+        }
+        s = project(b, s, last - 1 - k0, inf, lam);
+        inf.projected = true;
+        inf.lam = lam;
+        step(b, s, last, false, ch);
+    }
+    if (info) {
+        *info = inf;
+    }
+    // ---- the tail: the writer loop over the last block's subblocks in closed form (avail_j and wr_j are maxima of
+    // lines in j: their largest at j = 0 or nsub - 1)
+    const double ce_last = s.ce[0];
+    const double t_first = std::max(s.A0, s.B0);
+    const double last_start = ce_last - b.t_blk - b.reload;
+    const double per_sub = (b.t_blk + b.reload) / double(b.nsub);
+    const double p_act = b.tiles * act_cyc / b.fk;
+    const double p_bias = cfg.bias ? bias_sub_cycles(b.tiles) / b.fk : 0.0;  // NAT: each subblock's bias pass
+    const double pa = p_act + p_bias, ns = double(b.nsub);
+    auto avail = [&](double j) { return last_start + std::max(per_sub + (j + 1) * pa, (j + 1) * per_sub + pa); };
+    const double wr = std::max({std::max(s.risc1, last_start) + ns * b.w, avail(0) + ns * b.w, avail(ns - 1) + b.w});
+    double span = std::max({wr, ce_last, avail(ns - 1)});
+    if (b.out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
+        span = std::max(span, last_start + per_sub + p_act + b.out_door);
+    }
+    const double rho_new = std::min(1.0, s.rd_busy0 / std::max(1e-9, s.stream0));
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
+    const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
+    const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
+    const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
+                             (b.dout ? 0.0 : O_bytes);
+    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    Terms tm;
+    tm.f = f;
+    tm.cores = b.cores;
+    tm.nb = b.nb;
+    tm.nslot0 = b.nslot0;
+    tm.nslot1 = b.nslot1;
+    tm.rho = rho_new;
+    tm.fill = t_first;
+    if (inf.projected) {
+        tm.period = lam;
+    } else {
+        std::vector<double> mid;
+        for (int64_t j = 2; j < b.nb - 1 && j < int64_t(ce_k.size()); ++j) {
+            mid.push_back(ce_k[j] - ce_k[j - 1]);
+        }
+        std::sort(mid.begin(), mid.end());
+        tm.period = mid.empty() ? 0.0 : mid[mid.size() / 2];
+    }
+    tm.compute = double(b.nbt) * b.t_blk;
+    tm.nob = b.nob;
+    tm.exp_in0 = s.exp0;
+    tm.exp_in1 = s.exp1;
+    tm.out_tail = span - ce_last;
+    tm.busy = busy;
+    return {span, tm};
+}
+}  // namespace
+#endif  // AMM_2D_SCHED
 
 std::pair<double, Terms> estimate(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg, Io io,
