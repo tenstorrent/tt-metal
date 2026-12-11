@@ -1116,6 +1116,16 @@
           }
         }
       }
+    },
+    "mistral_large_4": {
+      "sc1_4x4_perf": {
+        "probe": "@1020k",
+        "14kw": {
+          "throughput_tok_s": 5366,
+          "ttft_s": 125.27,
+          "chunk_time_ms": 856
+        }
+      }
     }
   }
 }
