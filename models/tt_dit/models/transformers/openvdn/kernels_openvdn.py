@@ -1143,6 +1143,7 @@ def readout_fused(
     w_batch: int = 1,
     gate: ttnn.Tensor | None = None,
     gate_pass: bool = False,
+    swap_nocs: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1155,7 +1156,8 @@ def readout_fused(
     q_batch, w_batch: units per read barrier and per write flush.
     gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); then `out` is bf16 and holds
     `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path.
-    gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in."""
+    gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in.
+    swap_nocs: the reader on NOC 0 and the writer on NOC 1 (the defaults the other way round)."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -1205,6 +1207,9 @@ def readout_fused(
         cbs.append(_cb(9, f32, 4, core_set))  # the gate in fp32
     config = _compute_config([1, 2, 8, 9])  # 8, 9: fp32 readout and gate (gated)
     config.dst_full_sync_en = True
+    reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
+    if swap_nocs:
+        reader_config.noc, writer_config.noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
@@ -1213,7 +1218,7 @@ def readout_fused(
             compile_time_args=[q_batch, int(gate is not None)]
             + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate),
             runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
+            config=reader_config,
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_writer.cpp",
@@ -1221,7 +1226,7 @@ def readout_fused(
             core_ranges=core_set,
             compile_time_args=[w_batch] + _accessor_args(out),
             runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
+            config=writer_config,
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",

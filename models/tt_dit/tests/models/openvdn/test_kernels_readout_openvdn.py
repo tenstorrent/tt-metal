@@ -125,10 +125,11 @@ def test_readout_fused_kernel(mesh_device):
         return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
 
     if os.environ.get("OPENVDN_READOUT_PROFILE"):  # zones only (streaming profiler): a few plain launches
-        for _ in range(3):
-            fused(batch=1)()
-        for _ in range(3):
-            fused(True, 1, skip=15)()
+        gate_p = _to_device(torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16(), mesh_device, ttnn.bfloat16)
+        out_p = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        for skip in (0, 15):
+            for _ in range(3):
+                kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate=gate_p, skip=skip)
         ttnn.synchronize_device(mesh_device)
         return
 
@@ -207,11 +208,21 @@ def test_readout_fused_kernel(mesh_device):
     emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gated(gate_pass: bool):
+    def fused_gated(gate_pass: bool, swap_nocs: bool = False):
         return lambda: kernels.readout_fused(
-            q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt, gate_pass=gate_pass
+            q_tt,
+            state_tt,
+            w_tt,
+            gated_tt,
+            row0=row0,
+            frame_stride=slot,
+            gate=gate_tt,
+            gate_pass=gate_pass,
+            swap_nocs=swap_nocs,
         )
 
+    swapped_ms = _traced_ms(mesh_device, fused_gated(False, True))
+    logger.info(f"readout fused gated, reader on NOC 0 and writer on NOC 1: {swapped_ms * 1e3:.1f} us traced per launch")
     for gate_pass in (False, True):
         fused_gated(gate_pass)()
         ttnn.synchronize_device(mesh_device)
