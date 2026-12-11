@@ -31,6 +31,8 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
@@ -395,6 +397,47 @@ TEST_F(MeshBufferTestSuite, CreateOnSingleDeviceSetsAddress) {
     const DeviceAddr device_address = mesh_buffer->get_device_buffer(coord)->address();
     EXPECT_NE(device_address, 0);
     EXPECT_EQ(mesh_buffer->address(), device_address);
+}
+
+TEST_F(MeshBufferTestSuite, PageQueriesMatchDeviceBuffer) {
+    constexpr DeviceAddr page_size = 100;
+    constexpr uint32_t num_pages = 5;
+    const MeshCoordinate coord = mesh_device_->get_view().get_local_mesh_coord_range().start_coord();
+    // 3 shards of 2 pages over 2 nodes: one node holds 2 shards, so the device takes 2 * 2 * 2 pages.
+    const BufferDistributionSpec distribution_spec(
+        Shape({num_pages, 1}), Shape({2, 1}), std::vector<NodeCoord>{NodeCoord(0, 0), NodeCoord(0, 1)});
+    // ShardSpecBuffer holds one shard per node, so its 3 shards need 3 nodes: the device takes 3 * 2 pages.
+    const ShardSpecBuffer shard_spec(
+        NodeRangeSet(NodeRange(NodeCoord(0, 0), NodeCoord(0, 2))),
+        {2, 1},
+        ShardOrientation::ROW_MAJOR,
+        {1, 1},
+        {num_pages, 1});
+    // The expected page counts catch a sharding fixture that can't hold the buffer: the device buffer reports the same
+    // wrong count, so comparing with it alone wouldn't.
+    struct Case {
+        BufferType buffer_type;
+        BufferShardingArgs sharding_args;
+        uint32_t num_dev_pages;
+    };
+    const std::vector<Case> cases{
+        {BufferType::DRAM, BufferShardingArgs(), num_pages},
+        {BufferType::L1, BufferShardingArgs(), num_pages},
+        {BufferType::L1, BufferShardingArgs(distribution_spec), 8},
+        {BufferType::L1, BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED), 6},
+    };
+    for (const auto& [buffer_type, sharding_args, expected_num_dev_pages] : cases) {
+        const DeviceLocalBufferConfig local{
+            .page_size = page_size, .buffer_type = buffer_type, .sharding_args = sharding_args};
+        auto mesh_buffer =
+            MeshBuffer::create(ReplicatedBufferConfig{.size = num_pages * page_size}, local, mesh_device_.get());
+        const Buffer* device_buffer = mesh_buffer->get_device_buffer(coord);
+        EXPECT_EQ(mesh_buffer->alignment(), device_buffer->alignment());
+        EXPECT_EQ(mesh_buffer->aligned_page_size(), device_buffer->aligned_page_size());
+        EXPECT_EQ(mesh_buffer->num_dev_pages(), expected_num_dev_pages);
+        EXPECT_EQ(mesh_buffer->num_dev_pages(), device_buffer->num_dev_pages());
+        EXPECT_EQ(mesh_buffer->aligned_size(), device_buffer->aligned_size());
+    }
 }
 
 TEST_F(MeshBufferTest2x4, ShardedBufferInitialization) {
