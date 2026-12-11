@@ -23,10 +23,11 @@
   bytes read, fetch latency and the read buffer's size.
 - Waits: ``open`` sets Mooncake's timeouts for calls to the master to 2 s (MC_RPC_TIMEOUT_MS,
   MC_RPC_CONNECT_TIMEOUT_MS) and for a stalled TCP transfer to 5 s (TRANSFER_TIMEOUT_S), unless the deployment sets
-  them. Once a lookup finds the master gone, fetches fail without calling it: in push mode while the client's pings
-  find it gone, in pull mode (no pings) for MASTER_RETRY_S. Once a transfer from another host fails (TRANSFER_FAIL),
-  the batch reads nothing more from it, and reads from it fail without a transfer for HOST_RETRY_S, by when the master
-  has dropped a host that stopped pinging it and its values are Missing.
+  them. Fetches fail without calling the master: in push mode while the client's last ping to it failed (one ping
+  over 2 s fails them until the next good one, a second later), in pull mode (no pings) for MASTER_RETRY_S once a
+  lookup finds it gone. Once a transfer from another host fails (TRANSFER_FAIL), the batch reads nothing more from it,
+  and reads from it fail without a transfer for HOST_RETRY_S, by when the master has dropped a host that stopped
+  pinging it and its values are Missing.
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.
 ``MooncakeEmbeddingReader.open(config)`` starts the store from a

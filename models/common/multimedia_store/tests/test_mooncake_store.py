@@ -295,6 +295,7 @@ def test_read_buffer_that_cannot_be_allocated(setup, monkeypatch):
     monkeypatch.setattr(np, "empty", allocate)
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
     assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
+    client.unregister_rc = -1
     (got,) = reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
     assert type(got) is StoreUnavailable and str(got) == "allocating or registering a 7000 B read buffer failed"
     assert list(client.registered.values()) == [5000]
