@@ -40,6 +40,21 @@ Range = tuple[int, int]
 
 
 @dataclasses.dataclass
+
+def _dbg_snap(t):
+    import torch
+
+    return torch.cat([ttnn.to_torch(d).float().flatten() for d in ttnn.get_device_tensors(t)])
+
+
+def _dbg_check(name, snaps):
+    from loguru import logger
+
+    for key, (t, ref) in snaps.items():
+        now = _dbg_snap(t)
+        bad = (now != ref) & ~(now.isnan() & ref.isnan())
+        logger.info(f"prep debug after {name}: {key}: {int(bad.sum())} of {ref.numel()} changed")
+
 class RowInputs:
     """The branch's per-row inputs, computed by the caller on its own rows instead of from the whole `xv` (stage 4):
     `beta` `[1, 1, F*S, H]` = `sigmoid(beta_proj(xv))`, `frame_mean` `[1, 1, F, hidden]` fp32 = the per-frame mean of
@@ -921,8 +936,16 @@ class OpenVDNLinearBranch(Module):
             prep = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
         dbg = os.environ.get("OPENVDN_PREP_DEBUG", "")
         companion = None if dbg in ("alone", "after") else prep
-        if prep is not None and dbg == "alone":
+        if prep is not None and dbg in ("alone", "check"):
             prep.launch()
+        if dbg == "check":
+            companion = None
+        snaps = {}
+        if prep is not None and dbg == "check":
+            ttnn.synchronize_device(self.mesh_device)
+            for key_, t_ in (("features", prep.features), ("gate", prep.gate), ("q_heads", q_heads), ("gate_down", rows.gate_down)):
+                if t_ is not None:
+                    snaps[key_] = (t_, _dbg_snap(t_))
         # The one-tile-per-core scan takes the transition already split by the delta solve.
         if joint_text:
             ta, tb = text_ab
@@ -945,11 +968,15 @@ class OpenVDNLinearBranch(Module):
         if stats_l1:
             ttnn.deallocate(a.buffer)
         mark("inverse")
+        if snaps:
+            _dbg_check("solve", snaps)
         if split_scan:
             prefix, suffix = kernels.frame_scan_split(transition, injection, text_state=text_state)
         else:
             prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
+        if snaps:
+            _dbg_check("scans", snaps)
         if fused_alpha:
             # For the fused readout the state comes as its bf16 hi / lo parts (the readout's operands), not fp32.
             split_state = fused_readout and os.environ.get("OPENVDN_STATE_SPLIT", "1") != "0"
@@ -961,6 +988,8 @@ class OpenVDNLinearBranch(Module):
                 prefix, suffix, alpha_rows, bounds, text_state=text_state, config=self.config
             )
         mark("state gather")
+        if snaps:
+            _dbg_check("gather", snaps)
         if prep is not None and dbg == "after":
             prep.launch()
 
