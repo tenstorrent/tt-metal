@@ -28,7 +28,8 @@ void kernel_main() {
     constexpr auto param_out_args = TensorAccessorArgs<1U>();
     constexpr auto exp_avg_out_args = TensorAccessorArgs<param_out_args.next_compile_time_args_offset()>();
     constexpr auto exp_avg_sq_out_args = TensorAccessorArgs<exp_avg_out_args.next_compile_time_args_offset()>();
-    [[maybe_unused]] constexpr auto max_exp_avg_sq_out_args = TensorAccessorArgs<exp_avg_sq_out_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto max_exp_avg_sq_out_args =
+        TensorAccessorArgs<exp_avg_sq_out_args.next_compile_time_args_offset()>();
 
     const auto param_out_addr_gen = TensorAccessor(param_out_args, param_addr);
     const auto exp_avg_out_addr_gen = TensorAccessor(exp_avg_out_args, exp_avg_addr);
