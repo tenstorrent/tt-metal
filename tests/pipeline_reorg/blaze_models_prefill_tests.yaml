@@ -1758,6 +1758,37 @@
   budget_type: demo
   sp_config: sc4
 
+# Single-galaxy (SC1) GLM-5.4 prefill throughput: the same model, manifest, 1M prompt, MTP and checks as the SC4 leg
+# above, with all 106 layer passes on one 8x4 stage (one rank, no D2D boundary) and 5 slots, the most one galaxy holds
+# at the 1M context (run_multirank_pcc.sh). Perf only, as on SC4: the output-finite check, and throughput and TTFT at
+# @1020k gated on perf_baselines.json glm54/sc1.
+- name: "(GLM-5.4-744B) single-galaxy prefill perf 1M@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_sc1]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      # Measured by hand on bh-glx-120-c02u02 (dff6b4908f2): the launcher took 8 min -- the rank ready 360-425 s after
+      # launch, the 204-chunk request 77 s, the step over ~25 s after that. The bound is the SC4 leg's, for the
+      # slowest failing run: the launcher's 25 min readiness wait, <=2 min of request, 10.5 min for the stall
+      # watchdog, 10.25 min of stacks and tt-triage, then the exit trap's Inspector collection (<=2 min) and summary
+      # and Gantt (<=5 min): ~55 min. 62 min leaves 7 min over it.
+      timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
 
 # SC1 model perf jobs (Kimi-K3, Kimi-K3.1, GLM-5.3): one per model, all run the same way. Two 4x4 stages, one per tray
 # half, SP on mesh axis 0, 2,560-token chunks, traced,
