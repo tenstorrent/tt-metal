@@ -62,7 +62,7 @@ for suffix in a b; do
         "${checkout[@]}" -v "$work/$node:/run/sc4_host_key:ro" \
         --user 0:0 --workdir /opt/tt --entrypoint /usr/sbin/sshd "$image" -D -e -h /run/sc4_host_key \
         -o AuthorizedKeysFile=/run/sc4_authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
-    docker cp "$work/id_ed25519.pub" "$container:/run/sc4_authorized_keys"
+    docker exec -i "$container" sh -c 'umask 077 && cat > /run/sc4_authorized_keys' < "$work/id_ed25519.pub"
     ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")
     awk -v hosts="$node,$ip" '{print hosts, $1, $2}' "$work/$node.pub" >> "$work/known_hosts"
 done
