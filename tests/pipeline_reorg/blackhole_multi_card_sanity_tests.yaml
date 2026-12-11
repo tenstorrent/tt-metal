@@ -63,10 +63,11 @@
 - name: ttnn experimental fused code-gen ops fast tests (QB2 only)
   # The post_commit tiers of the code-gen fused ops, one pytest per op (each keeps its own shared mesh):
   # all_to_all_matmul (one small accuracy case per direction and the refusals) and indexer_fused (each model's
-  # production cell on the 1x4 TP ring, a Ring refusal and the input refusals). Both run; the leg fails at the end if
-  # either did. Their full suites and perf gates run in the L2 nightly (ops_unit_tests.yaml).
+  # production cell on the 1x4 TP ring, a Ring refusal and the input refusals). Their full suites and perf gates run in
+  # the L2 nightly (ops_unit_tests.yaml).
   cmd: |
-    rc=0; pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -m post_commit -v --timeout=300 || rc=$?; pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -m post_commit -v --timeout=300 || rc=$?; exit $rc
+    pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -m post_commit -v --timeout=300 || exit $?
+    pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -m post_commit -v --timeout=300
   skus:
     bh_quietbox_2:
       timeout: 5
