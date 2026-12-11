@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import contextmanager
+from enum import Enum
 
 import torch
 
@@ -22,11 +23,15 @@ def _deallocate_entry(entry):
         ttnn.deallocate(entry)
 
 
+class CCLOp(Enum):
+    REDUCE_SCATTER = "reduce_scatter"
+
+
 class CCLManager:
     """
     Manages parallelization of DiT model.
 
-        - stores mesh device, num links, topology (`reduce_scatter_topology` sets the reduce-scatters' own)
+        - stores mesh device, num links, and the topology of each mesh axis (`get_topology`)
         - caches ping pong buffers and semaphores
         - sets up one SubDevice spanning all compute cores
     """
@@ -36,13 +41,12 @@ class CCLManager:
         mesh_device,
         num_links=1,
         topology=None,
-        reduce_scatter_topology=None,
     ):
         self.mesh_device = mesh_device
         self.num_links = num_links
         self.topology = topology
-        self.reduce_scatter_topology = reduce_scatter_topology or topology
-        self.ring_axes = self._ring_axes()
+        self._topologies = self._usable(topology)
+        self._op_topologies = {}
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
@@ -195,7 +199,7 @@ class CCLManager:
             # an intermediate that is neither the tiled spec nor the contiguous staging buffer.
             # TODO: Switch over to using reduce_scatter_minimal_async_create_intermediate_buffer.
             intermediate_buffer_shape = list(shape)
-            if self.axis_topology(mesh_axis, self.reduce_scatter_topology) == ttnn.Topology.Linear:
+            if self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear:
                 intermediate_buffer_shape[0] *= 2
             for _ in range(2):
                 # Device-native, uninitialized allocation: these scratch ping-pong
@@ -910,47 +914,21 @@ class CCLManager:
             use_persistent_buffer=True,
         )
 
-    def _ring_axes(self) -> tuple[bool, ...]:
-        """Per mesh axis, True if its wrap-around link is wired (the CCL ops run Ring there), False if not (they
-        resolve Ring to Linear): the rule the CCL ops resolve Ring by. Asked only of a Ring manager on a single-host
-        2-D mesh with fabric; otherwise every axis longer than 2 chips counts as a ring (True).
-        Runs once at construction, outside any trace capture."""
-        shape = tuple(self.mesh_device.shape)
-        if (
-            ttnn.Topology.Ring not in (self.topology, self.reduce_scatter_topology)
-            or len(shape) != 2
-            or max(shape) <= 2
-            or (ttnn.using_distributed_env() and int(ttnn.distributed_context_get_size()) > 1)
-            or ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED
-        ):
-            return tuple(n > 2 for n in shape)
-        probe = ttnn.from_torch(
-            torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
-        )
-        try:
-            return tuple(
-                n > 2 and ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis) == ttnn.Topology.Ring
-                for axis, n in enumerate(shape)
-            )
-        finally:
-            ttnn.deallocate(probe)
+    def _usable(self, topology):
+        # Per mesh axis, `topology` (None: the fabric's own) if it can run there, else its fallback
+        # (Ring -> Linear, Torus -> Mesh): what the ops pick.
+        probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
+        usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
+        ttnn.deallocate(probe)
+        return usable
 
-    def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
-        """The topology of a CCL along `mesh_axis` (`topology`; None (default) means the manager's). Ring on an axis
-        with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring) becomes Linear, as the ops resolve
-        it; every other axis, a `mesh_axis` of None, and every Linear topology are returned unchanged.
+    def set_topology(self, op, topology, mesh_axis):
+        if self._usable(topology)[mesh_axis] != topology:
+            raise ValueError(f"{op} can't run {topology} on mesh axis {mesh_axis}")
+        self._op_topologies[op, mesh_axis] = topology
 
-        It matters where Python acts on the answer before any op runs: the reduce-scatter ping-pong buffers and the
-        Ring-only fused matmul + reduce-scatter. The CCL ops re-resolve the topology they are given themselves."""
-        topology = topology or self.topology
-        if (
-            topology == ttnn.Topology.Ring
-            and mesh_axis is not None
-            and self.mesh_device.shape[mesh_axis] > 1
-            and not self.ring_axes[mesh_axis]
-        ):
-            return ttnn.Topology.Linear
-        return topology
+    def get_topology(self, mesh_axis, op=None):
+        return self._op_topologies.get((op, mesh_axis), self._topologies[mesh_axis])
 
     def all_gather(
         self,
@@ -995,7 +973,7 @@ class CCLManager:
             dim=dim,
             multi_device_global_semaphore=self.get_ag_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
-            topology=self.axis_topology(mesh_axis),
+            topology=self.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
             **params,
         )
@@ -1042,7 +1020,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self.axis_topology(mesh_axis, self.reduce_scatter_topology),
+            topology=self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(tensor.shape),
         )

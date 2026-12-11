@@ -90,7 +90,7 @@ from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Tr
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
@@ -939,12 +939,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         self._host_log("building the Qwen3-VL text encoder")
         # The `dynamic_length` encoder needs the line reduce-scatter (`Qwen3VlContext`): this manager serves it alone.
-        self.encoder_ccl_manager = CCLManager(
-            mesh_device=mesh_device,
-            num_links=num_links,
-            topology=topology,
-            reduce_scatter_topology=ttnn.Topology.Linear if self.encoder_dynamic_length else None,
-        )
+        self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+        if self.encoder_dynamic_length:
+            self.encoder_ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
             self.weights_dir / "text_encoder",
             mesh_device=self.mesh_device,

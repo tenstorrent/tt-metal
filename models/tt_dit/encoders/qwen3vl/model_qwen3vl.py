@@ -19,7 +19,7 @@ from ...layers.linear import MAX_1D_MATMUL_ROWS, ColParallelLinear, RowParallelL
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import RMSNorm
 from ...parallel.config import EncoderParallelConfig
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
 from ...utils.mochi import get_rot_transformation_mat, rope_halfsplit_to_interleaved, rope_halfsplit_to_interleaved_perm
@@ -84,8 +84,14 @@ class Qwen3VlContext:
             raise ValueError("decoder SP needs a ccl_manager for the ring all-gather")
         # Workaround: the ring reduce-scatter program is keyed on the row count, the line one is not (#65051).
         # TODO: give the ring program the same runtime rows and drop this requirement.
-        if self.dynamic_length and self.ccl_manager.reduce_scatter_topology != ttnn.Topology.Linear:
-            raise ValueError("dynamic_length needs a ccl_manager with reduce_scatter_topology=ttnn.Topology.Linear")
+        if (
+            self.dynamic_length
+            and self.tp_axis is not None
+            and self.ccl_manager.get_topology(self.tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Linear
+        ):
+            raise ValueError(
+                "dynamic_length needs ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)"
+            )
 
     @property
     def row_capacity(self) -> int | None:
@@ -676,6 +682,8 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
+            # The q/k projection rows, the q/k norm weights and the cos/sin tables (`create_rope_tensors`) move to the
+            # adjacent-pair layout together; mixing the two layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
@@ -1050,11 +1058,6 @@ def prompt_warm_walk(
 def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half) -> ttnn.Tensor:
     # Half-split RoPE (rotate_half), matching the HF reference layout directly. Holds PCC >=0.99
     # (real weights) and 0.9899-0.9953 per tapped layer (random init, bf16 error over 36 layers).
-    #
-    # Used when `fused_rope` is False. When it is True, Q/K + cos/sin are permuted to the interleaved
-    # (adjacent-pair) layout of the fused ttnn.experimental.rotary_embedding_llama
-    # (rope_halfsplit_to_interleaved*) instead: the q/k projection rows, the q/k norm weights and
-    # `create_rope_tensors` change together -- mixing the two layouts regresses PCC silently.
     return x * cos + rotate_half(x) * sin
 
 
@@ -1250,9 +1253,7 @@ def create_rope_tensors(
     position_ids: torch.Tensor | None = None,
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
-    An encoder built with `fused_rope=False` takes these; one built with `fused_rope=True` takes the adjacent-pair
-    tables of its `create_rope_tensors` method instead.
+    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token

@@ -1276,7 +1276,6 @@ def resolves_fused_mmrs_config(M, K, N, device_core_grid) -> bool:
 
 
 def _clear_config_caches() -> None:
-    # Called by every `register_*`: the tables are read only through these cached resolvers.
     for resolve in (_resolve_matmul_config, _resolve_agmm_config, _resolve_fused_mmrs_config):
         resolve.cache_clear()
 

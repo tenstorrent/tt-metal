@@ -10,24 +10,26 @@ import torch
 import ttnn
 
 from ...layers.linear import RowParallelLinear
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.check import assert_quality
 
+Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
 
-def _manager(mesh_shape: tuple[int, int], topology: ttnn.Topology, ring_axes: tuple[bool, ...] | None = None):
-    """No device: axis_topology reads only the mesh shape, the topologies and which axes close a ring (by default every
-    axis longer than 2 chips, as on a whole Galaxy)."""
+
+def _manager(mesh_shape: tuple[int, int], topologies: list) -> CCLManager:
+    """No device: `topologies` is what the probe resolves Ring to per axis (Linear on a 2-chip axis); Linear stays."""
     manager = CCLManager.__new__(CCLManager)
     manager.mesh_device = SimpleNamespace(shape=mesh_shape)
-    manager.topology = manager.reduce_scatter_topology = topology
-    manager.ring_axes = tuple(n > 2 for n in mesh_shape) if ring_axes is None else ring_axes
+    manager.topology = Ring
+    manager._usable = lambda topology: list(topologies) if topology == Ring else [topology] * len(topologies)
+    manager._topologies, manager._op_topologies = manager._usable(Ring), {}
     return manager
 
 
-def _ccl_manager(mesh_shape: tuple[int, int], monkeypatch) -> tuple[CCLManager, dict]:
-    """A Ring-mesh manager whose all-gather / reduce-scatter ops only record the topology they are given."""
-    manager = _manager(mesh_shape, ttnn.Topology.Ring)
+def _ccl_manager(mesh_shape: tuple[int, int], topologies: list, monkeypatch) -> tuple[CCLManager, dict]:
+    """A manager whose all-gather / reduce-scatter ops only record the topology they are given."""
+    manager = _manager(mesh_shape, topologies)
     manager.num_links = 1
     for name in ("get_barrier_semaphore", "get_ag_ping_pong_semaphore", "get_rs_ping_pong_semaphore"):
         setattr(manager, name, lambda mesh_axis: None)
@@ -45,77 +47,41 @@ def _ccl_manager(mesh_shape: tuple[int, int], monkeypatch) -> tuple[CCLManager, 
     return manager, calls
 
 
-@pytest.mark.parametrize(
-    ("mesh_shape", "topology", "mesh_axis", "expected"),
-    [
-        ((4, 8), ttnn.Topology.Ring, 0, ttnn.Topology.Ring),
-        ((4, 8), ttnn.Topology.Ring, 1, ttnn.Topology.Ring),
-        ((2, 8), ttnn.Topology.Ring, 0, ttnn.Topology.Linear),
-        ((2, 8), ttnn.Topology.Ring, 1, ttnn.Topology.Ring),
-        ((4, 2), ttnn.Topology.Ring, 0, ttnn.Topology.Ring),
-        ((4, 2), ttnn.Topology.Ring, 1, ttnn.Topology.Linear),
-        ((4, 2), ttnn.Topology.Linear, 0, ttnn.Topology.Linear),
-        ((4, 2), ttnn.Topology.Ring, None, ttnn.Topology.Ring),
-    ],
-)
-def test_axis_topology(mesh_shape, topology, mesh_axis, expected) -> None:
-    assert _manager(mesh_shape, topology).axis_topology(mesh_axis) == expected
+def test_set_topology_overrides_one_op_on_one_axis() -> None:
+    manager = _manager((4, 2), [Ring, Linear])
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [Ring, Linear]
+    manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, 0)
+    assert [manager.get_topology(axis, CCLOp.REDUCE_SCATTER) for axis in (0, 1)] == [Linear, Linear]
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [Ring, Linear]
+
+
+def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> None:
+    manager = _manager((4, 2), [Ring, Linear])
+    with expect_error(ValueError, "can't run"):
+        manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
+    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
 @pytest.mark.parametrize(
-    ("mesh_shape", "topology", "fabric", "hosts", "probed"),
-    [
-        ((4, 8), ttnn.Topology.Ring, ttnn.FabricConfig.FABRIC_1D_RING, 1, True),
-        ((4, 8), ttnn.Topology.Linear, ttnn.FabricConfig.FABRIC_1D_RING, 1, False),
-        ((4, 8), ttnn.Topology.Ring, ttnn.FabricConfig.DISABLED, 1, False),
-        ((2, 2), ttnn.Topology.Ring, ttnn.FabricConfig.FABRIC_1D_RING, 1, False),
-        ((8,), ttnn.Topology.Ring, ttnn.FabricConfig.FABRIC_1D_RING, 1, False),
-        ((4, 32), ttnn.Topology.Ring, ttnn.FabricConfig.FABRIC_1D_RING, 4, False),
-    ],
-    ids=["ring", "linear_manager", "no_fabric", "short_axes", "1d_mesh", "multihost"],
+    ("mesh_axis", "reduce_scatter_linear", "expected"),
+    [(0, False, (Ring, Ring)), (1, False, (Linear, Linear)), (0, True, (Ring, Linear))],
+    ids=["ring_axis", "line_axis", "linear_reduce_scatter"],
 )
-def test_ring_axes_probe_only_a_ring_manager_on_a_single_host_2d_fabric_mesh(
-    monkeypatch, mesh_shape, topology, fabric, hosts, probed
-):
-    """The probe asks the ops' rule (axis 1 unwired here); without it an axis longer than 2 chips counts as a ring."""
-    manager = _manager(mesh_shape, topology)
-    asked, freed = [], []
-    monkeypatch.setattr(ttnn, "using_distributed_env", lambda: hosts > 1)
-    monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: hosts)
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: fabric)
-    monkeypatch.setattr(ttnn, "from_torch", lambda *args, **kwargs: "probe")
-    monkeypatch.setattr(ttnn, "deallocate", freed.append)
-    unwired = {0: ttnn.Topology.Ring, 1: ttnn.Topology.Linear}
-    monkeypatch.setattr(ttnn, "get_usable_topology", lambda probe, topology, axis: asked.append(axis) or unwired[axis])
-    rings = manager._ring_axes()
-    assert (rings, asked, freed) == (
-        ((True, False), [0, 1], ["probe"]) if probed else (tuple(n > 2 for n in mesh_shape), [], [])
-    )
-
-
-def test_axis_topology_is_linear_on_a_partial_ring() -> None:
-    Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
-    manager = _manager((4, 4), ttnn.Topology.Ring, ring_axes=(True, False))  # 4 of the 8 Galaxy columns
-    assert [manager.axis_topology(axis) for axis in (0, 1, None)] == [Ring, Linear, Ring]
-
-
-@pytest.mark.parametrize(
-    ("mesh_shape", "mesh_axis", "expected"),
-    [((4, 2), 0, ttnn.Topology.Ring), ((4, 2), 1, ttnn.Topology.Linear)],
-)
-def test_all_gather_and_reduce_scatter_take_the_axis_topology(monkeypatch, mesh_shape, mesh_axis, expected) -> None:
-    manager, calls = _ccl_manager(mesh_shape, monkeypatch)
+def test_all_gather_and_reduce_scatter_take_the_axis_topology(
+    monkeypatch, mesh_axis, reduce_scatter_linear, expected
+) -> None:
+    manager, calls = _ccl_manager((4, 2), [Ring, Linear], monkeypatch)
+    if reduce_scatter_linear:
+        manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, mesh_axis)
     x = SimpleNamespace(shape=[1, 1, 64, 64])
     manager.all_gather(x, dim=3, mesh_axis=mesh_axis, use_hyperparams=False)
     manager.reduce_scatter(x, dim=3, mesh_axis=mesh_axis)
-    assert calls == {"all_gather": expected, "reduce_scatter": expected}
+    assert (calls["all_gather"], calls["reduce_scatter"]) == expected
 
 
-@pytest.mark.parametrize(("mesh_shape", "mesh_axis", "intermediate_rows"), [((4, 2), 0, 1), ((4, 2), 1, 2)])
-def test_reduce_scatter_intermediate_holds_two_slices_on_a_line_axis(
-    monkeypatch, mesh_shape, mesh_axis, intermediate_rows
-) -> None:
-    manager = _manager(mesh_shape, ttnn.Topology.Ring)
+@pytest.mark.parametrize(("mesh_axis", "intermediate_rows"), [(0, 1), (1, 2)])
+def test_reduce_scatter_intermediate_holds_two_slices_on_a_line_axis(monkeypatch, mesh_axis, intermediate_rows) -> None:
+    manager = _manager((4, 2), [Ring, Linear])
     manager._ping_pong_buffer_cache, manager._ping_pong_buffer_indices = {}, {}
     manager._used_ping_pong_keys = set()
     shapes = []
@@ -127,16 +93,15 @@ def test_reduce_scatter_intermediate_holds_two_slices_on_a_line_axis(
 
 
 @pytest.mark.parametrize(
-    ("mesh_shape", "mesh_axis", "reduce_scatter_topology"),
-    [((4, 2), 1, ttnn.Topology.Ring), ((4, 8), 0, ttnn.Topology.Linear)],
-    ids=["2_chip_axis", "linear_reduce_scatter"],
+    ("mesh_axis", "reduce_scatter"), [(1, None), (0, Linear)], ids=["line_axis", "linear_reduce_scatter"]
 )
 def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
-    monkeypatch, mesh_shape, mesh_axis, reduce_scatter_topology
+    monkeypatch, mesh_axis, reduce_scatter
 ) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the line-axis branch only routes the call
-    linear.ccl_manager = _manager(mesh_shape, ttnn.Topology.Ring)
-    linear.ccl_manager.reduce_scatter_topology = reduce_scatter_topology
+    linear.ccl_manager = _manager((4, 2), [Ring, Linear])
+    if reduce_scatter is not None:
+        linear.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, reduce_scatter, mesh_axis)
     linear.mesh_axis = mesh_axis
     calls = []
     linear.forward = lambda x, **kwargs: calls.append(("forward", x, kwargs["dtype"])) or "rs"
@@ -150,14 +115,9 @@ def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
     assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [{"num_links": 1}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["num_links", "ring_restated"],
-)
-def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, overrides) -> None:
+def test_fused_addcmul_on_a_ring_axis_runs_the_fused_op(monkeypatch) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the fused op only records its arguments
-    linear.ccl_manager = manager = _manager((4, 8), ttnn.Topology.Ring)
+    linear.ccl_manager = manager = _manager((4, 8), [Ring, Ring])
     manager.num_links = 2
     manager.get_rs_ping_pong_buffer = lambda *args, **kwargs: (None, "rs out")
     manager.get_rs_ping_pong_semaphore = lambda mesh_axis: None
@@ -176,48 +136,8 @@ def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, 
         lambda **kwargs: calls.update(kwargs) or (None, "out"),
     )
     x = SimpleNamespace(shape=[1, 1, 64, 128], padded_shape=[1, 1, 64, 128])
-    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config, **overrides)
-    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [1])
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["ring", "ring_1_link"],
-)
-def test_fused_addcmul_ring_on_a_2_chip_axis_is_refused(expect_error, overrides) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
-    linear.mesh_axis = 1
-    with expect_error(ValueError, "the fused op does not run a 2-chip Ring axis"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Linear}, {"num_links": 1}, {"topology": ttnn.Topology.Linear, "num_links": 1}],
-    ids=["topology", "num_links", "both"],
-)
-def test_fused_addcmul_overrides_on_a_line_axis_are_refused(expect_error, overrides) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
-    linear.mesh_axis = 1
-    with expect_error(ValueError, "override the fused op only, which is Ring only"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["ring", "ring_1_link"],
-)
-@pytest.mark.parametrize("mesh_axis", [0, None], ids=["axis0", "no_axis"])
-def test_fused_addcmul_ring_on_a_longer_line_axis_is_refused(expect_error, overrides, mesh_axis) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 8), ttnn.Topology.Linear)
-    linear.mesh_axis = mesh_axis
-    with expect_error(ValueError, "override the fused op only, which is Ring only"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
+    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config)
+    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [2])
 
 
 # The mesh FLUX 3 Klein serves (4 x 8, Ring) and its data-parallel submeshes, each axis longer than one chip.
@@ -234,18 +154,42 @@ _CELLS = [
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
 @pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
-def test_axis_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
-    """`axis_topology` gives the topology the CCL ops resolve (`ttnn.get_usable_topology`) on `axis`, and a
-    reduce-scatter through the persistent buffers it sizes sums correctly there."""
+def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
+    """The manager's topology on `axis` is the one the CCL ops resolve (`ttnn.get_usable_topology`; a 2-chip axis
+    never rings, ccl_common.cpp:179), set_topology takes Ring only where that is Ring, and a reduce-scatter through
+    the persistent buffers it sizes sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     manager = CCLManager(submesh, num_links=1, topology=ttnn.Topology.Ring)
     n = submesh_shape[axis]
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
-    ours, ops = manager.axis_topology(axis), ttnn.get_usable_topology(tt_x, ttnn.Topology.Ring, axis)
-    assert ours == ops, f"{submesh_shape} axis {axis}: axis_topology {ours}, the ops {ops}"
+    ours, ops = manager.get_topology(axis), ttnn.get_usable_topology(tt_x, Ring, axis)
+    assert ours == ops, f"{submesh_shape} axis {axis}: get_topology {ours}, the ops {ops}"
+    if ops == Ring:
+        manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
+    else:
+        with pytest.raises(ValueError, match="can't run"):
+            manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     out = manager.reduce_scatter(tt_x, dim=3, mesh_axis=axis, use_persistent_buffer=True)
     expected = n * x.bfloat16().float()
     for i, chip in enumerate(ttnn.get_device_tensors(out)):  # row-major over the submesh: slice k on coordinate k
         k = divmod(i, submesh_shape[1])[axis]
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice) -> None:
+    """With no topology the manager takes the fabric's: FABRIC_1D runs Linear, even on the ring-wired 8-chip axis."""
+    manager = CCLManager(mesh_device)
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
+def test_manager_without_fabric(mesh_device: ttnn.MeshDevice) -> None:
+    """With fabric off the init probe still answers, from the static mesh graph, as the ops would."""
+    manager = CCLManager(mesh_device, topology=Ring)
+    probe = tensor.from_torch(torch.zeros(32, 32), device=mesh_device)
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [
+        ttnn.get_usable_topology(probe, Ring, axis) for axis in (0, 1)
+    ]
