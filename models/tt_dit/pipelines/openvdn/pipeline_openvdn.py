@@ -21,8 +21,8 @@ the VDN repo's `h3-base/` plus MiniMax-H3's text encoder); `checkpoint_dir` is o
 
 Eager and unbucketed by default (a traced denoise is opt-in), no dynamic length; `create_pipeline(warmup=True)` warms
 the served shapes for a server (`resolve_openvdn_preset`, `_warmup_on_init`). Coresident (every stage stays loaded
-across requests) since stage 4 measured it fits: the hybrid layers no longer gather the whole hidden state. The packed
-sequence goes to the transformer frame-aligned (see `_denoise`).
+across requests): the hybrid layers never gather the whole hidden state, so it fits. The packed sequence goes to the
+transformer frame-aligned (see `_denoise`).
 """
 
 from __future__ import annotations
@@ -48,21 +48,19 @@ from ..minimax_h3.policy import get_num_frames, resolve_canvas_size
 OPENVDN_NUM_FORWARDS = 8
 OPENVDN_NUM_INFERENCE_STEPS = OPENVDN_NUM_FORWARDS + 1
 
-#: The request shapes a server deploys: the ones stages 2-5 measured (t2va, 16:9 at 768p, 5 s). Warmup compiles each,
+#: The request shapes a server deploys: the measured ones (t2va, 16:9 at 768p, 5 s). Warmup compiles each,
 #: so no served request compiles; 10 s and 15 s and the other ratios are unmeasured (15 s is 3x the rows).
 OPENVDN_SERVED_ASPECT_RATIOS = ((16, 9),)
 OPENVDN_SERVED_DURATIONS_S = (5,)
 #: Prompt lengths (tokens) warmup runs, one per 64-row class of the head globals; longer prompts compile on first use.
-#: OPENVDN_WARMUP_TOKENS="1,513" warms only those (a server bring-up check).
 OPENVDN_WARMUP_PROMPT_TOKENS = tuple(range(1, 514, 64))
-WARMUP_TOKENS_ENV = "OPENVDN_WARMUP_TOKENS"
 
 CHECKPOINT_DIR_ENV = "OPENVDN_CHECKPOINT_DIR"
 WEIGHTS_DIR_ENV = "OPENVDN_WEIGHTS_DIR"
 
 # Per-mesh-shape serving defaults over `MiniMaxH3Pipeline`'s own preset for the shape (axes, links, topology),
 # Blackhole only. Eager and unbucketed: the frame-aligned length is the bucket (`_select_bucket`). A traced denoise
-# (stage 4: 2.02 s/step against 2.15 eager, same output) is opt-in, with the persistent CCL buffers it needs.
+# (2.02 s/step against 2.15 eager on the 4x8, same output) is opt-in, with the persistent CCL buffers it needs.
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (4, 8): dict(
         dynamic_length=False,
@@ -71,14 +69,14 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         trace_audio=False,
         use_persistent_ccl_buffers=False,
         dit_fsdp=False,
-        # Every stage stays loaded (stage 4: fits at 5 s on the 4x8, total 183 -> 92 s per request).
+        # Every stage stays loaded (fits at 5 s on the 4x8; 92 s per request against 183 s reloading).
         coresident=True,
         # The tests warm themselves; a server passes warmup=True.
         warmup=False,
     ),
 }
 
-#: Device memory a traced denoise needs reserved on the 4x8 (stage 4's traced runs).
+#: Device memory a traced denoise needs reserved on the 4x8.
 OPENVDN_TRACE_REGION_BYTES = 1_175_000_000
 
 
@@ -193,12 +191,11 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         The H3 warmup's forced rungs do not apply: the frame-aligned length is the bucket. Logs the DRAM in use after
         each class: an untraced denoise frees its per-length buffers (`_denoise`), so it stays flat."""
         self._log_dram("OpenVDN warmup start")
-        env_tokens = os.environ.get(WARMUP_TOKENS_ENV)
         for aspect_ratio in OPENVDN_SERVED_ASPECT_RATIOS:
             height, width = resolve_canvas_size(*aspect_ratio)
             for duration in OPENVDN_SERVED_DURATIONS_S:
                 request = dict(num_frames=get_num_frames(duration), height=height, width=width, num_inference_steps=2)
-                lengths = [int(t) for t in env_tokens.split(",")] if env_tokens else list(OPENVDN_WARMUP_PROMPT_TOKENS)
+                lengths = list(OPENVDN_WARMUP_PROMPT_TOKENS)
                 if self.trace_denoise:
                     lengths.append(lengths[-1])
                 for tokens in lengths:
@@ -218,9 +215,9 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
 
     # ------------------------------------------------------------------ transformer
 
-    #: Bumped whenever the transformer's device parameters change (names or layout), so a weight cache written by
-    #: earlier code is not loaded. 2: row-broadcast conv taps for the fused feature kernels (stage 4).
-    PARAMETERS_VERSION = 2
+    #: Bump whenever the transformer's device parameters change (names or layout), so a weight cache written by
+    #: earlier code is not loaded.
+    PARAMETERS_VERSION = 1
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_openvdn_{self.checkpoint_dir.name}_p{self.PARAMETERS_VERSION}"
@@ -286,25 +283,23 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         )
         return state
 
-    # ------------------------------------------------------------------ frame-aligned packing (stage 4)
+    # ------------------------------------------------------------------ frame-aligned packing
     #
-    # With OPENVDN_ALIGNED=1 (default) the packed sequence goes to the transformer in the frame-aligned order
-    # (`HybridLayout.aligned`): the head globals padded to a multiple of 64 rows, each frame to its own slot, so the
-    # hybrid layers run their window and linear branch on each device's own rows. The H3 assembly gathers rows by
-    # index, so only the indices change: pad rows read source row 0 and copy the metadata (rotary position, modality
-    # tag) of the real row before them; the output indices pick the real rows.
+    # The packed sequence goes to the transformer in the frame-aligned order (`HybridLayout.aligned_rows`): the head
+    # globals padded to a multiple of 64 rows, each frame to its own slot, so the hybrid layers run their window and
+    # linear branch on each device's own rows. The H3 assembly gathers rows by index, so only the indices change: pad
+    # rows read source row 0 and copy the metadata (rotary position, modality tag) of the real row before them; the
+    # output indices pick the real rows.
 
     def _denoise(self, transformer, layout, *args, **kwargs):
         hybrid = hybrid_layout(layout)
-        if os.environ.get("OPENVDN_ALIGNED", "1") == "1" and self.sp_factor > 1:
-            hybrid = dataclasses.replace(hybrid, aligned=True)
-            self._aligned_rows, total = hybrid.aligned_rows(self.sp_factor)
-            layout = _aligned_packed_sequence(layout, self._aligned_rows, total)
+        self._aligned_rows, total = hybrid.aligned_rows(self.sp_factor)
+        layout = _aligned_packed_sequence(layout, self._aligned_rows, total)
         # Untraced and unbucketed (the 4x8 preset), every prompt-length class is its own sequence length, and the
         # device state cached per length would stay resident for good: the sparse ring SDPA's K/V gather pair (keyed
-        # by shape, no capacity) and the hybrid layers' masks and windows. Warmup over the 9 classes filled the 4x8's
-        # DRAM that way (stage 6). So the layers keep only the current layout's state, and the gather buffers this
-        # denoise allocates are freed when it returns. A traced denoise keeps everything its captures replay.
+        # by shape, no capacity) and the hybrid layers' masks and windows. Warmup over the 9 prompt-length classes
+        # filled the 4x8's DRAM that way. So the layers keep only the current layout's state, and the gather buffers
+        # this denoise allocates are freed when it returns. A traced denoise keeps everything its captures replay.
         transient = not self.trace_denoise and self.kv_gather_capacity is None
         if transient:
             transformer.release_layout_state(keep=hybrid)
