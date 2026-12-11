@@ -79,10 +79,6 @@ bool padded_slice_rm_is_shape_free(const PaddedSliceParams& args, const PaddedSl
            !tensor_args.preallocated_output.has_value() && args.output_mem_config.is_sharded();
 }
 
-// TODO(#45821): with a custom compute_program_hash, every call, with or without
-// runtime_shapes, skips the framework's exact canonical-key check, so a 64-bit
-// hash collision gives a wrong cache hit instead of a miss. A framework hook
-// that keeps the canonical encoding would restore the check.
 ttsl::hash::hash_t PaddedSliceDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (!padded_slice_rm_is_shape_free(args, tensor_args)) {

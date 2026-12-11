@@ -38,10 +38,6 @@ void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
         input_tensor.memory_config().memory_layout());
 }
 
-// TODO(#45821): with a custom compute_program_hash, every call, with or without
-// runtime_shapes, skips the framework's exact canonical-key check, so a 64-bit
-// hash collision gives a wrong cache hit instead of a miss. A framework hook
-// that keeps the canonical encoding would restore the check.
 ttsl::hash::hash_t AllBroadcastDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
     if (all_broadcast_program_is_row_free(operation_attributes, input)) {
