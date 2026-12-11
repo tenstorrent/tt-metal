@@ -1122,6 +1122,64 @@ void kernel_main() {
             }
         }
 
+        // Split-K phase 4: core (kb, m) sends row m.
+        if (sk) {
+            const uint32_t grid_nx_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 1);
+            const uint32_t grid_ny_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 2);
+            const uint32_t grid_nx_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 3);
+            const uint32_t grid_ny_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 4);
+            const uint32_t grid_peers = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 6);
+            const uint32_t act_row_bytes = in0_block_w_d * cb_in0_down_full_obj.get_tile_size();
+            for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
+                const bool is_act_sender = my_nt_d == kb && my_mt < count_tiles;
+                cb_in0_down_full_obj.reserve_back(d_in0_block_num_tiles);
+                act_valid_sem.set(0);
+                // Core (kb, m): column kb's x, row m's y.
+                for (uint32_t m = 0; m < count_tiles; ++m) {
+                    if (my_nt_d != kb || my_mt != m) {
+                        act_ready_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 0),
+                            get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                            1);
+                    }
+                }
+                if (my_nt_d == kb) {
+                    cb_activated_obj.wait_front(act_tiles_max);
+                    if (is_act_sender) {
+                        act_ready_sem.wait(grid_peers);
+                        act_ready_sem.set(0);
+                        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                            CoreLocalMem<uint32_t>(cb_activated_obj.get_read_ptr()),
+                            cb_in0_down_full_obj,
+                            act_row_bytes,
+                            grid_peers + 1,
+                            {.offset_bytes = 0},
+                            {.noc_x_start = grid_nx_start,
+                             .noc_y_start = grid_ny_start,
+                             .noc_x_end = grid_nx_end,
+                             .noc_y_end = grid_ny_end,
+                             .offset_bytes = my_mt * act_row_bytes});
+                        // Count valid: data lands first, loopback too.
+                        noc.async_write_barrier();
+                        act_valid_sem.inc_multicast(
+                            noc, grid_nx_start, grid_ny_start, grid_nx_end, grid_ny_end, 1, grid_peers);
+                    }
+                    cb_activated_obj.pop_front(act_tiles_max);
+                }
+                // A cb_in1_down slot holds kGridY K-blocks.
+                if (kb % adaptive_chunk::kGridY == 0) {
+                    ++down_seq;
+                    cb_in1_down_obj.reserve_back(d_in1_block_num_tiles);
+                    down_done_sem.wait_min(down_seq);
+                    cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+                }
+                act_valid_sem.wait_min(is_act_sender ? count_tiles - 1 : count_tiles);
+                cb_in0_down_full_obj.push_back(d_in0_block_num_tiles);
+            }
+            continue;
+        }
+
         // -------- PHASE 4 — down matmul feed via L1 mcast of activated + down weight mcast --
         //
         // For each K-block kb (0..num_blocks_d-1=7), exactly one core in this

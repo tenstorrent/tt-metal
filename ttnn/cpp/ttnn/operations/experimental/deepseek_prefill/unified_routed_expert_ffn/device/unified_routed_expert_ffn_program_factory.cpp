@@ -612,10 +612,18 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
 
     // Split-K for small ungated experts; shape gates below.
     constexpr uint32_t kIn1UpSlots = 2;
+    constexpr uint32_t kIn1DownSlots = 2;
     const uint32_t sk_num_blocks = gu_num_blocks / GRID_Y;
+    // Down columns per core; one cb_out push each.
+    const uint32_t sk_n_d = per_core_N_d / GRID_Y;
+    // Writer fills every cb_in1_down slot up front.
+    const bool sk_down_fits =
+        per_core_N_d % GRID_Y == 0 && d_subblocks_exact && sk_n_d <= d_out_subblock_w &&
+        d_num_blocks <= kIn1DownSlots * GRID_Y &&
+        (!op.output_row_major || (sk_n_d * TILE * 2) % tt::tt_metal::hal::get_dram_alignment() == 0);
     const bool split_k = !gated && partials_df == tt::DataFormat::Float32 && !op.fuse_bias &&
                          gu_num_blocks % GRID_Y == 0 && sk_num_blocks % kIn1UpSlots == 0 &&
-                         GRID_Y * per_core_N_gu <= d_out_block_num_tiles;
+                         GRID_Y * per_core_N_gu <= d_out_block_num_tiles && sk_down_fits;
     TT_FATAL(
         !split_k || per_core_M <= GRID_Y,
         "unified_routed_expert_ffn: split-K needs per_core_M ({}) <= GRID_Y ({}): row m of an expert reduces on "
@@ -759,7 +767,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // alone. Adding down blocks to that counter shifts the up slot by num_blocks_d per
     // chunk and silently corrupts the GATE/UP path from the second chunk on.
     const uint32_t down_go_sem_id = kEnableSplitDown ? add_semaphore() : 0;
-    const uint32_t down_done_sem_id = kEnableSplitDown ? add_semaphore() : 0;
+    // Split-K: writer's own-column down reads landed.
+    const uint32_t down_done_sem_id = (kEnableSplitDown || split_k) ? add_semaphore() : 0;
     const uint32_t up_go_sem_id = (up_mode == 2) ? add_semaphore() : 0;
     const uint32_t up_done_sem_id = (up_mode == 2) ? add_semaphore() : 0;
     // Split-K: landing invites and arrivals, both monotonic.
@@ -807,7 +816,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
     }
     make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * kIn1UpSlots, up_tile_size);
-    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
+    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * kIn1DownSlots, down_tile_size);
     // Intermediate L1 buffers hold one full per-core block each.
     if (gated) {
         make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
@@ -900,7 +909,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         check_ring("cb_in1_gate", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
     }
     check_ring("cb_in1_up", gu_in1_block_num_tiles * kIn1UpSlots, gu_in1_block_num_tiles);
-    check_ring("cb_in1_down", d_in1_block_num_tiles * 2, d_in1_block_num_tiles);
+    check_ring("cb_in1_down", d_in1_block_num_tiles * kIn1DownSlots, d_in1_block_num_tiles);
 
     // Scratch CBs for the device-side count lookup. The reader does a single
     // noc_async_read_page(page=0, ...) of each tensor and then indexes
@@ -1533,6 +1542,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             GRID_X,                                                    // 3 tilize-once: M-row width
             gy,                                                        // 4 tilize-once: own row
         };
+        // Split-K: own down subblock holds a real column.
+        if (split_k) {
+            compute_args.push_back(static_cast<uint32_t>(N_down_tiles_full > my_nt_d * per_core_N_d + gy * sk_n_d));
+        }
         tt::tt_metal::KernelDescriptor::RTArgList compute_rt_args;
         compute_rt_args.append(compute_args);
         compute_kernel_desc.emplace_runtime_args(core, compute_rt_args);

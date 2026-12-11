@@ -177,7 +177,13 @@ template <
     // Pack the final block untilized (row-major): each output tile-row leaves as one
     // [32, N_PER_ROW * 32] row-major block, its subblocks placed side by side by
     // pack_untilize_dest. The down phase sets it for a ROW_MAJOR output (OUT_ROW_MAJOR).
-    bool untilize_final = false>
+    bool untilize_final = false,
+    // K-blocks per in1 CB block (split-K: several).
+    uint32_t in1_blocks_per_wait = 1,
+    // partials_cb block; may exceed the output grid.
+    uint32_t partials_block_num_tiles = out_block_num_tiles,
+    // Pointer-only tiles after each final_cb push.
+    uint32_t final_pad_tiles = 0>
 FORCE_INLINE void matmul_phase(
     uint32_t in0_cb_id,
     uint32_t in1_cb_id,
@@ -195,6 +201,8 @@ FORCE_INLINE void matmul_phase(
             out_block_num_tiles,
         "subblock grid must tile the output block exactly");
     static_assert(real_k_tiles <= num_blocks * in0_block_w, "real_k_tiles must not exceed the padded K extent");
+    static_assert(out_block_num_tiles <= partials_block_num_tiles, "partials block must hold the output grid");
+    static_assert(in1_blocks_per_wait * in0_block_w * in1_per_core_w <= in1_block_num_tiles, "in1 block too small");
     // pack_untilize_dest places subblock c at column c * out_subblock_w of the row, so the
     // row must be whole subblocks (the program factory rejects a ragged grid with it).
     static_assert(!untilize_final || out_subblock_w_tail == out_subblock_w, "untilized pack needs an exact N grid");
@@ -242,13 +250,16 @@ FORCE_INLINE void matmul_phase(
     // one kernel, so per_core_M (hence EFF_OUT) drops on each expert's tail chunk and
     // rises again on the next expert's first chunk. Only [0, EFF_OUT) is ever packed;
     // the unpacked tail is drained by the pointer-only pop after the copy loop.
-    partials_cb.reserve_back(out_block_num_tiles);
+    partials_cb.reserve_back(partials_block_num_tiles);
 
     for (uint32_t block = 0; block < num_blocks; ++block) {
         // The reader pushes the FULL compile-time-max activated block (filling only
         // its first per_core_M tile-rows), so this wait/pop stays compile-time sized.
         in0_cb.wait_front(in0_block_num_tiles);
-        in1_cb.wait_front(in1_block_num_tiles);
+        const uint32_t in1_block = block % in1_blocks_per_wait;
+        if (in1_block == 0) {
+            in1_cb.wait_front(in1_block_num_tiles);
+        }
 
         // Reduce only the REAL K-tiles this block covers. Neither operand is
         // zero-filled past real_k_tiles — the down weights hold stale L1 and the
@@ -269,7 +280,7 @@ FORCE_INLINE void matmul_phase(
             int in0_index_subblock_offset = 0;
             uint32_t partials_slot_idx = 0;
             for (uint32_t sb_m = 0; sb_m < EFF_M; ++sb_m) {
-                int in1_index_subblock_offset = 0;
+                int in1_index_subblock_offset = in1_block * in0_block_w * in1_per_core_w;
                 for (uint32_t sb_n = 0; sb_n < in1_num_subblocks; ++sb_n) {
                     // Phantom-column subblocks: no MAC, no pack. The slot counters still
                     // advance so the surviving subblocks keep their absolute partials slots.
@@ -324,10 +335,12 @@ FORCE_INLINE void matmul_phase(
         drain_packer_before_reaccumulate();
 
         in0_cb.pop_front(in0_block_num_tiles);
-        in1_cb.pop_front(in1_block_num_tiles);
+        if (in1_block + 1 == in1_blocks_per_wait || block + 1 == num_blocks) {
+            in1_cb.pop_front(in1_block_num_tiles);
+        }
     }
     // Make the accumulated partials visible to the second-pass copy below.
-    partials_cb.push_back(out_block_num_tiles);
+    partials_cb.push_back(partials_block_num_tiles);
 
     // After the K-loop: partials_cb_id has EFF_OUT tiles holding the final
     // accumulated sum. Move them through dst into final_cb_id, applying silu on
@@ -373,7 +386,7 @@ FORCE_INLINE void matmul_phase(
     uint32_t flat_base = 0;
     for (uint32_t sb_m = 0; sb_m < EFF_M; ++sb_m) {
         if constexpr (untilize_final) {
-            final_cb.reserve_back(N_PER_ROW);
+            final_cb.reserve_back(N_PER_ROW + final_pad_tiles);
         }
         for (uint32_t sb_n = 0; sb_n < in1_num_subblocks; ++sb_n) {
             const uint32_t this_w = (sb_n + 1 == in1_num_subblocks) ? out_subblock_w_tail : out_subblock_w;
@@ -402,29 +415,29 @@ FORCE_INLINE void matmul_phase(
             if constexpr (untilize_final) {
                 pack_untilize_dest<out_subblock_w, N_PER_ROW>(final_cb_id, /*block_rt_dim=*/1, /*block_c_index=*/sb_n);
             } else {
-                final_cb.reserve_back(this_tiles);
+                final_cb.reserve_back(this_tiles + final_pad_tiles);
                 for (uint32_t i = 0; i < this_tiles; ++i) {
                     pack_tile(i, final_cb_id);
                 }
-                final_cb.push_back(this_tiles);
+                final_cb.push_back(this_tiles + final_pad_tiles);
             }
 
             tile_regs_release();
             flat_base += this_tiles;
         }
         if constexpr (untilize_final) {
-            final_cb.push_back(N_PER_ROW);
+            final_cb.push_back(N_PER_ROW + final_pad_tiles);
         }
     }
     if constexpr (untilize_final) {
         pack_untilize_uninit(final_cb_id);
     }
 
-    // Pointer-only drain of the partials tail: slots [EFF_OUT, out_block_num_tiles)
+    // Pointer-only drain of the partials tail: slots [EFF_OUT, partials_block_num_tiles)
     // were never packed this chunk. Popping them keeps the single-buffered partials
     // ring block-aligned across chunks (see the reserve above).
-    if (EFF_OUT < out_block_num_tiles) {
-        const uint32_t partials_pad = out_block_num_tiles - EFF_OUT;
+    if (EFF_OUT < partials_block_num_tiles) {
+        const uint32_t partials_pad = partials_block_num_tiles - EFF_OUT;
         partials_cb.wait_front(partials_pad);
         partials_cb.pop_front(partials_pad);
     }
@@ -439,13 +452,14 @@ FORCE_INLINE void matmul_phase(
     // would desynchronise its wait_front on a ragged grid.
     for (uint32_t sb_m = EFF_M; sb_m < in0_num_subblocks; ++sb_m) {
         if constexpr (untilize_final) {
-            final_cb.reserve_back(N_PER_ROW);
-            final_cb.push_back(N_PER_ROW);
+            final_cb.reserve_back(N_PER_ROW + final_pad_tiles);
+            final_cb.push_back(N_PER_ROW + final_pad_tiles);
             continue;
         }
         for (uint32_t sb_n = 0; sb_n < in1_num_subblocks; ++sb_n) {
             const uint32_t pad_tiles =
-                ((sb_n + 1 == in1_num_subblocks) ? out_subblock_w_tail : out_subblock_w) * out_subblock_h;
+                ((sb_n + 1 == in1_num_subblocks) ? out_subblock_w_tail : out_subblock_w) * out_subblock_h +
+                final_pad_tiles;
             final_cb.reserve_back(pad_tiles);
             final_cb.push_back(pad_tiles);
         }
@@ -1410,6 +1424,45 @@ void kernel_main() {
             // matmul_block_init does not re-program data formats, so reset the down
             // operands here (in1 -> SrcA, in0 -> SrcB) before the matmul.
             reconfig_data_format(cb_in1_down, cb_in0_down_full);
+            if constexpr (split_k) {
+                // Split-K: all rows, this core's 1 x sk_n_d columns.
+                if (sk) {
+                    constexpr uint32_t sk_n_d = d_in1_per_core_w / adaptive_chunk::kGridY;
+                    // Pad each push to cb_out's granule.
+                    constexpr uint32_t sk_out_pad = (kOutRowMajor ? d_in1_per_core_w : d_out_subblock_w) - sk_n_d;
+                    matmul_block_init(
+                        cb_in0_down_full, cb_in1_down, /*transpose=*/0, sk_n_d, d_out_subblock_h, d_in0_block_w);
+                    matmul_phase<
+                        d_in0_block_w,
+                        d_in0_num_subblocks,
+                        d_in0_block_num_tiles,
+                        d_in0_subblock_num_tiles,
+                        /*in1_num_subblocks=*/1,
+                        d_in1_block_num_tiles,
+                        /*in1_per_core_w=*/sk_n_d,
+                        d_num_blocks,
+                        d_out_subblock_h,
+                        /*out_subblock_w=*/sk_n_d,
+                        /*out_subblock_num_tiles=*/sk_n_d,
+                        /*out_block_num_tiles=*/d_in0_num_subblocks * sk_n_d,
+                        /*apply_silu_on_final=*/false,
+                        /*out_subblock_w_tail=*/sk_n_d,
+                        /*d_per_core_N=*/sk_n_d,
+                        /*real_k_tiles=*/d_K_down_tiles,
+                        /*untilize_final=*/kOutRowMajor,
+                        /*in1_blocks_per_wait=*/adaptive_chunk::kGridY,
+                        /*partials_block_num_tiles=*/d_out_block_num_tiles,
+                        /*final_pad_tiles=*/sk_out_pad>(
+                        cb_in0_down_full,
+                        cb_in1_down,
+                        cb_partials_d,
+                        cb_out,
+                        /*m_subblocks=*/count_tiles,
+                        /*n_subblocks=*/get_arg_val<uint32_t>(5),
+                        cb_down_bias);
+                    continue;
+                }
+            }
             matmul_block_init(
                 cb_in0_down_full,
                 cb_in1_down,
