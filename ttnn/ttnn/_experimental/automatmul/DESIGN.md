@@ -6237,6 +6237,66 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     QB2: q27 m128 2 / 4 and 2 / 16 with zones, il0's in-place il release cells; w32 ibw 8 / 16 and notra ibw 8 / 16
     with per-request stamps in the 2D strips read. Landing rule: il_head on the Galaxy <= tt, and no il release cell
     slower than il0 beyond noise on either platform.
+- **Round 19 (DBK, 2026-12-12): the barrier tail priced in closed form (default; debug hook `1D_ILTAIL=0`: without it).
+  Offline only; device check planned, not run.**
+  - **Term.** At each of the nb - 1 block boundaries the il price adds max(0, tail - ovl) cycles to ILCF2's read end:
+    - tail = a x Rb / nb: a is the laggards' share of a block, Rb / nb the block's read time (ILCF2's bound per block).
+    - a = 1 - the median, over the busiest door's NoC0 readers, of (the reader's last position + 1) / the door's NoC0
+      requests of the block. The order is the door's 1:1 interleave: each reader's block-0 requests to that door, issued
+      at once, merged along the NoC0 routes (X then Y). Every router output takes one request per non-empty input per
+      round in RTL port order NIU, Y, X (one-flit requests, per-packet round robin; the bh noc deepdive's iSLIP). The
+      door then serves first in, first out (round 18).
+    - Request i of input s leaves a merge at sum_t min(len_t, i) + #{t before s with len_t > i}, so a door needs only
+      each reader's last index and each stream's length: O(readers x route length), with no request list. The busiest
+      door is the one with the most requests per block (NoC0 and NoC1); among ties the one with the largest share.
+    - ovl = IL_ISS0 + IL_RT + (cred + mc0 + fl0) fk is the chain the next block pays anyway: the credit, the multicast and
+      flag of in0, then the reader's first issue and round trip.
+    - No new constant. Every number above already exists in the planner (IL_*, the NoC0 routes, EP_NOC0, ILNOC1's pair,
+      cred / mc0 / fl0).
+    - `il_tail_frac` (cost1d.cpp) is memoized per layout and ibw; the layout's readers are cached once per layout.
+  - **The lower bound.** lb_at(f) has to bound every clock <= f. The share's time in us does not fall at a lower clock,
+    since every read-bound term is a + b / f with b >= 0. The overlap's time is at most its cycles at f over F_MIN, so
+    lb_at takes the overlap scaled by max(1, f / F_MIN). With the tail left out of the bound altogether, il_head planned
+    in 67 ms cold instead of 26; with the scaled overlap it plans in 47-50 ms.
+  - **Shape.** a is almost free of depth and layout: 1 - median 0.44-0.45 for d >= 4 requests per reader per door, on
+    QB2 q27 (65 readers) and Galaxy il_head (108). With d = 1 every reader has one request, so the median is 0.5 by
+    construction.
+    - ilv's mean last position correlates with the measured per-core lag at Pearson 0.87 (q16) / 0.71 (q4) with the
+      zones of 273902 (`fp_model/ibw/scripts/ilv.py`, which now reads scripts/lag.py).
+    - Per block, the measured excess over the door bound is Galaxy 18 / 4, 8, 16: 4.9 k / 16.3 k / 40.6 k cycles
+      (273119 / 273808, at 1.347 GHz), and QB2 q27 m128 2 / 16: about 2.1 k (q4 is in0-chain bound).
+    - The term gives 7.0 k / 17.0 k / 36.4 k on Galaxy, and 0 for q16 (its tail of 2.6 k sits under its 4.9 k chain) and
+      for q4.
+  - **Validation (offline; harness `pharn` from the scratchpad, copied in `fp_model/ibw/dbk19/`; tree 82382fe08e4 vs
+    this round):**
+
+    | check | result |
+    |---|---|
+    | (a) QB2 q27 m128 2 / 16 below 2 / 4 (measured 60.53 vs 67.59, 273902) | 55.71 vs 73.88 us: holds, both prices unchanged (the q16 tail is under its chain) |
+    | (b) Galaxy il_head 18 / 4 < 18 / 8 < 18 / 16 (measured 812.5 / 910.2 / 968.5) | 886.4 < 922.1 < 925.8 us (was 702.4 / 696.8 / 695.6); solved clock 1341-1348 MHz (was 1273-1286; stamped 1347) |
+    | (b) the planner's il_head pick on the Galaxy chip (mask 0x3ffb) | 18 / 16 1 x 2 (695.6) -> pcn 27 ibw 1 1 x 3 pad (702.0, nb 160: no tail). Not measured itself; ibw 1 on that chip measured 717.7-752.9 vs tt 877.2 (272081: 52 / 1, 45 / 1, 81 / 1) |
+    | (c) 332 offline cases (the P8 suite, both platforms, every weight variant) | 1 pick changes (Galaxy il_head, above); no other pick and no other price moves. QB2 dies d1-d3 (83 in-place cases each, their own columns): 0 changes |
+    | (d) planning time, cold, one Apple M4 core | il median 11.1 ms, max 55.3 ms (Galaxy il_head; 26.6 before); non-il unchanged (max 81.6, a prepared q27 case, as before) |
+
+  - **What it does not settle (open, DBK-1).** In the 1:1 fluid with the run-ahead of order 0, the fast readers' next
+    block feeds the door during the laggards' tail, so the fluid alone predicts no loss.
+    - The term asserts the exposure the device shows: the laggard half's remaining work past the median reader, less
+      the chain. Neither the exposure nor the size of the chain as its overlap is derived; they are the round's
+      reading of the timelines. Taking the chain as the overlap is what fits the five measured points, so it is
+      validation against data, not a derivation.
+    - In the zones (273615 / 273809 / 273902, q16) the slowest reader's barrier lands 3-9 us after the median on most
+      blocks, which is 1-2 blocks, against a mean row lag of about 1.4 us. Each stall follows a block whose straggler
+      was about two blocks late. The per-block extreme, not ilv's mean, is what costs.
+    - In block 1's tail the 20 readers still landing take one tile per 421 cycles each, about one door in total. Their
+      landings come in bursts of 4-8 after gaps of about 3 k cycles (`scripts/dbk_tail.py`). That is a starvation
+      pattern a 1:1 interleave does not produce.
+    - Attempt 1 is rejected. It drew the interleave's suffix at m readers / IL_RT once fewer than IL_RT / c readers were
+      left (Little). The result is linear in depth, so il_head inverts to 18 / 4 > 18 / 8 > 18 / 16
+      (374 k / 347 k / 333 k cycles), and q4 is over-priced by 3.0 k cycles per block against about 0 measured.
+    - QB2 q27 m128 2 / 16 stays under-priced: 55.7 us priced vs 60.5 measured, while its clock solve is also low (C7).
+  - **Landing rule.** Device check: Galaxy il_head, tt vs the new pick, in place, on the 0x3ffb chip; QB2 il release
+    cells on one die, unchanged picks. It lands if the new pick is at or below tt and no il cell is slower than il0
+    beyond noise.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +

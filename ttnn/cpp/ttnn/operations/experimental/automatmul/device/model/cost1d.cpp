@@ -1219,6 +1219,144 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
     return memo.emplace(key, L).first->second;
 }
 
+// DBK (DESIGN.md 2.33 round 19): the barrier tail of the il read's blocks (default; debug hook 1D_ILTAIL=0: without
+// it). The row's in0 multicast waits for the slowest reader's NoC0 barrier (in0r_il.cpp order 0), so each block ends
+// on its laggards. A door serves its requests in the order its route tree merges them: one-flit requests, per-packet
+// round robin at every router output (iSLIP, RTL port order NIU, Y, X), the door first in, first out (§4 DBK). The
+// laggards' share of a block is the door work left when half its readers have finished: 1 - the median reader's last
+// position in that order. Per block boundary the price adds that share of the block's read time, less the chain the
+// next block pays anyway (the credit, multicast and flag, the reader's first issue and round trip).
+bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
+thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
+
+// one request stream on a link into a door: its length and each reader's last request index
+struct IlStream {
+    int64_t len = 0;
+    std::vector<std::pair<int32_t, int64_t>> last;
+};
+// round robin over the inputs in the given (RTL port) order, one request per non-empty input per round: request i of
+// input s leaves at sum_t min(len_t, i) + #{t before s with len_t > i}
+IlStream il_rr_merge(const std::array<const IlStream*, 3>& in) {
+    IlStream o;
+    for (const IlStream* a : in) {
+        o.len += a ? a->len : 0;
+    }
+    for (size_t s = 0; s < in.size(); ++s) {
+        if (!in[s]) {
+            continue;
+        }
+        for (const auto& [r, i] : in[s]->last) {
+            int64_t pos = 0;
+            for (size_t t = 0; t < in.size(); ++t) {
+                if (in[t]) {
+                    pos += std::min(in[t]->len, i) + (t < s && in[t]->len > i ? 1 : 0);
+                }
+            }
+            o.last.emplace_back(r, pos);
+        }
+    }
+    return o;
+}
+
+// the laggards' share of a block at the busiest door (the most requests per block, NoC0 and NoC1; ties: the largest
+// share): 1 - the median over its NoC0 readers of (last position + 1) / the door's NoC0 requests, every reader's
+// requests of block 0 issued at once and merged along the NoC0 routes (X then Y) into the door
+double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t>;
+    thread_local std::map<K, double> memo;
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw};
+    if (const auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    std::optional<std::pair<int, int>> pr;
+    for (int bw = 0; bw < 4 && noc1 && !pr; ++bw) {
+        for (int be = 4; be < 8; ++be) {
+            if (noc::EP_NOC0[bw].second == noc::EP_NOC0[be].second) {
+                pr = std::make_pair(bw, be);
+                break;
+            }
+        }
+    }
+    using KR = std::tuple<Geo, int64_t, int64_t, int64_t>;
+    thread_local std::map<KR, IlReaders> rmemo;  // the layout's readers (one per layout, every ibw)
+    auto rit = rmemo.find(KR{geo, Nt, pcn, w_tb});
+    if (rit == rmemo.end()) {
+        rit = rmemo.emplace(KR{geo, Nt, pcn, w_tb}, il_readers(geo, Nt, pcn, w_tb)).first;
+    }
+    const IlReaders& R = rit->second;
+    const size_t nr = R.rd.size();
+    std::vector<std::array<int64_t, 8>> d0(nr);  // block 0's NoC0 requests per reader and door
+    std::array<int64_t, 8> tot{};
+    for (size_t i = 0; i < nr; ++i) {
+        const auto& r = R.rd[i];
+        for (int64_t k = 0; k < std::min(ibw, Kt); ++k) {
+            for (int64_t w = 0; w < r[3]; ++w) {
+                const int b = int((k * Nt + r[2] + w) % 8);
+                ++tot[size_t(b)];
+                const bool n1 = pr && int64_t(i) != R.snd &&
+                                ((b == pr->second && r[0] < 9) || (b == pr->first && r[0] > 9));
+                if (!n1) {
+                    ++d0[i][size_t(b)];
+                }
+            }
+        }
+    }
+    const int64_t tmax = *std::max_element(tot.begin(), tot.end());
+    double best = 0.0;
+    for (int b = 0; b < 8; ++b) {
+        if (tot[size_t(b)] != tmax) {
+            continue;
+        }
+        const int xd = noc::EP_NOC0[size_t(b)].first, yd = noc::EP_NOC0[size_t(b)].second;
+        std::map<std::pair<int, int>, IlStream> niu;  // (x, y) -> the reader's own requests (one reader a core)
+        for (size_t i = 0; i < nr; ++i) {
+            if (d0[i][size_t(b)] > 0) {
+                auto& s = niu[{int(R.rd[i][0]), int(R.rd[i][1])}];
+                s.len = d0[i][size_t(b)];
+                s.last = {{int32_t(i), d0[i][size_t(b)] - 1}};
+            }
+        }
+        if (niu.empty()) {
+            continue;
+        }
+        auto at = [&](int x, int y) -> const IlStream* {
+            const auto it = niu.find({x, y});
+            return it == niu.end() ? nullptr : &it->second;
+        };
+        // each row's X chain (+x, wrapping) into the door column, then the door column's Y chain (+y) into the door
+        std::vector<IlStream> rowx(static_cast<size_t>(IL_GY));
+        for (int y = 0; y < IL_GY; ++y) {
+            IlStream s;
+            for (int j = 1; j < IL_GX; ++j) {
+                const int x = (xd + j) % IL_GX;
+                const IlStream* a = at(x, y);
+                if (a) {
+                    s = il_rr_merge({a, nullptr, s.len ? &s : nullptr});
+                }
+            }
+            rowx[size_t(y)] = std::move(s);
+        }
+        IlStream col;
+        for (int j = 1; j <= IL_GY; ++j) {
+            const int y = (yd + j) % IL_GY;
+            const IlStream* a = y == yd ? nullptr : at(xd, y);
+            const IlStream* xr = rowx[size_t(y)].len ? &rowx[size_t(y)] : nullptr;
+            if (a || xr) {
+                col = il_rr_merge({a, col.len ? &col : nullptr, xr});
+            }
+        }
+        std::vector<double> fr;
+        for (const auto& [r, pos] : col.last) {
+            fr.push_back(double(pos + 1) / double(col.len));
+        }
+        std::sort(fr.begin(), fr.end());
+        const size_t m = fr.size();
+        const double med = m % 2 ? fr[m / 2] : 0.5 * (fr[m / 2 - 1] + fr[m / 2]);
+        best = std::max(best, 1.0 - med);
+    }
+    return memo.emplace(key, best).first->second;
+}
+
 double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt) {
     const auto R = il_readers(geo, Nt, pcn, w_tb);
     std::array<int64_t, 8> tot{};
@@ -1980,7 +2118,18 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
             il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;
         }
-        const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb, chain);
+        // DBK round 19: the barrier tail per block boundary (the laggards' share of the block's read, less the chain
+        // the next block pays anyway). In the lower bound (lb_at: a bound for every clock <= f) the chain is taken at
+        // the firmware floor: its time in us is at most its cycles at f over F_MIN, while the share's time does not
+        // fall at a lower clock (every read-bound term is a + b / f, b >= 0)
+        double il_tail = 0.0;
+        if (il_tail_enabled() && nb > 1) {
+            const double tail = il_tail_frac(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled(), ibw) * Rb / double(nb);
+            const double ovl =
+                (IL_ISS0 + IL_RT + (cred + mc0 + fl0) * fk) * (t_il_lb ? std::max(1.0, f / clk::F_MIN) : 1.0);
+            il_tail = double(nb - 1) * std::max(0.0, tail - ovl);
+        }
+        const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb + il_tail, chain);
         IlOut o;
         o.C_last = std::max(read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk) / fk;
         o.last = read_end / fk;
@@ -2603,6 +2752,10 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
              const std::string& dtype, const Segs& segs, double f) {
     if (il_applies(cfg) && il_cf_enabled()) {  // ILCF2 (merged into P8's lb_at): the il closed form at f; every
         // term is a + b / f with b >= 0, so the price at any clock <= f is at or above it
+        struct NoTail {  // DBK round 19: the barrier tail's bound over the clocks <= f
+            NoTail() { t_il_lb = true; }
+            ~NoTail() { t_il_lb = false; }
+        } no_tail;
         const auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, 0.0);
         const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
         const double per = cost2d::period(span, tm.cores), dd = dt ? dt->disp_bin : 0.0;

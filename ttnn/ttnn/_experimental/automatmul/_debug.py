@@ -34,6 +34,8 @@ ones this package applies (the ops' arguments):
   1D_ILEVT=1          C++: in0r_il.cpp's event loop (round 17, order 3): no blocking wait for RISCV_0's block address,
                       so the next credit does not wait for this core's NoC0 reads (an A / B arm, not the default)
   1D_ILA=0            C++: the 1D il price without round 17's edge (a) (in1 block k + 1 after in0 block k; A / B only)
+  1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
+                      chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -65,7 +67,7 @@ import os
 KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
-                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT"})
+                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL"})
 
 
 def _check(names, where):
