@@ -11,6 +11,7 @@
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -444,6 +445,33 @@ std::vector<Tensor> topk(
     const ttnn::Shape& original_lshape = input_tensor.logical_shape();
 
     TT_FATAL(is_device_tensor(input_tensor), "Input tensor must be on device");
+    // MX (Quasar): the sort kernels run on bfloat16 values only on Quasar and their width-padding fill writes
+    // bfloat16 datums, so sort the bfloat16 expansion of the MX values and pack the top-k values back to the input's
+    // MX format (the k values of a row share MX blocks with each other, so they are re-quantized). The indices are
+    // unaffected. Preallocated outputs would have to be bfloat16 for the sort and MX for the caller at once.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        TT_FATAL(
+            !preallocated_output_tensors.has_value(),
+            "ttnn.topk does not support preallocated output tensors with an MX input ({}): the values are sorted in "
+            "bfloat16 and packed back to MX afterwards. Omit the output tensors, or typecast the input to bfloat16.",
+            input_tensor.dtype());
+        const Tensor as_bf16 =
+            ttnn::typecast(input_tensor, tt::tt_metal::DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        std::vector<Tensor> outputs = topk(
+            as_bf16,
+            k,
+            dim,
+            largest,
+            sorted,
+            memory_config,
+            sub_core_grids,
+            indices_tensor,
+            std::nullopt,
+            stable,
+            prefetcher_signal_id);
+        outputs[0] = ttnn::typecast(outputs[0], input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        return outputs;
+    }
     ttnn::prim::validate_reduce_op_default_tile(input_tensor, "ttnn.topk", "the input");
     if (indices_tensor.has_value()) {
         ttnn::prim::validate_reduce_op_default_tile(*indices_tensor, "ttnn.topk", "the indices");

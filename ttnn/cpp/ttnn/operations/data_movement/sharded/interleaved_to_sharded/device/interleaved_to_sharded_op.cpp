@@ -34,6 +34,19 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
     if (output_dtype_requires_tile && input_tensor.layout() == Layout::ROW_MAJOR) {
         return {false, "Output dtype BFLOAT8_B/BFLOAT4_B requires TILE layout, but input tensor layout is ROW_MAJOR"};
     }
+    // MX (Quasar) is TILE only as well. The shard is addressed as a run of tiles of the format's tile size, and an MX
+    // tile (32 B of block exponents plus the elements) is not a multiple of every buffer alignment: a shard whose
+    // pages are padded up to the alignment would be written at the wrong offsets, so reject that buffer type.
+    if (tt::tt_metal::is_mx(output_dtype) || tt::tt_metal::is_mx(input_tensor.dtype())) {
+        if (input_tensor.layout() == Layout::ROW_MAJOR) {
+            return {false, fmt::format("Output dtype {} requires TILE layout, but input tensor layout is ROW_MAJOR", output_dtype)};
+        }
+        const uint32_t mx_tile_size = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype));
+        const uint32_t alignment = input_tensor.device()->allocator()->get_alignment(output_mem_config.buffer_type());
+        if (tt::tt_metal::is_mx(output_dtype) && mx_tile_size % alignment != 0) {
+            return {false, fmt::format("interleaved_to_sharded: an MX output ({}) is not supported in this buffer type: the {} B tile is not a multiple of the {} B buffer alignment; shard it into L1", output_dtype, mx_tile_size, alignment)};
+        }
+    }
 
     // tt::tt_metal::TensorSpec construction normalizes ND shard specs to equivalent 2D layouts when possible.
     // Use the normalized memory config for validation so that convertible ND specs are accepted.

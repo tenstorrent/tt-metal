@@ -2796,6 +2796,15 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
     if (attributes.output_dtype.has_value()) {
         ttnn::operations::matmul::validate_matmul_output_dtype(attributes.output_dtype.value());
     }
+    ttnn::operations::matmul::validate_matmul_no_mx(
+        "ttnn.matmul / ttnn.linear",
+        input_tensor_a,
+        input_tensor_b,
+        attributes.output_dtype,
+        (!optional_input_tensors.empty() && optional_input_tensors.at(0).has_value())
+            ? std::make_optional(optional_input_tensors.at(0)->dtype())
+            : std::nullopt,
+        "Use ttnn.experimental.quasar.matmul, which supports the MX formats.");
 
     auto a_shape =
         operations::matmul::utilities::get_matmul_tensor_logical_shape(input_tensor_a, attributes.transpose_a);

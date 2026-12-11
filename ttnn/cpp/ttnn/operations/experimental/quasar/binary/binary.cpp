@@ -340,6 +340,17 @@ inline bool is_block_format(DataType dtype) {
     }
 }
 
+// MX tensors run only on the binary_ng path, whose native gate admits or refuses each case. The paths of this front end
+// that hand a tensor to a unary, ternary or typecast op instead have no MX support, so they refuse MX here.
+inline void reject_mx_outside_binary_ng(const char* op, const Tensor& input, const char* reason) {
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input.dtype()),
+        "ttnn.experimental.quasar {}: MX dtype {} is not supported ({}); convert the tensor to BFLOAT16 first",
+        op,
+        input.dtype(),
+        reason);
+}
+
 inline bool is_layout_or_scalar(const Tensor& input, Layout layout) { return input.layout() == layout; }
 
 inline bool is_layout_or_scalar([[maybe_unused]] float input, [[maybe_unused]] Layout layout) { return true; }
@@ -373,6 +384,7 @@ inline Tensor binary_impl(
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output = std::nullopt) {
+    reject_mx_outside_binary_ng("tensor-scalar comparison", lhs, "it runs a unary compare, which has no MX path");
     auto output_tensor = lhs;
     if (binary_op_type == BinaryOpType::GT) {
         output_tensor = ttnn::gt_unary(lhs, rhs, memory_config, output);
@@ -402,6 +414,7 @@ inline Tensor binary_impl(
     const ttnn::Tensor& rhs,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output = std::nullopt) {
+    reject_mx_outside_binary_ng("scalar-tensor comparison", rhs, "it runs a unary compare, which has no MX path");
     if (binary_op_type == BinaryOpType::GE) {
         return ttnn::gez(ttnn::sub_sfpu(lhs, rhs, memory_config), memory_config, output);
     }
@@ -969,6 +982,15 @@ Tensor where(
     const std::optional<CoreRangeSet>& sub_core_grids) {
     const bool true_is_tensor = std::holds_alternative<Tensor>(value_true);
     const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
+    // No where path decodes MX: the mainline where has no MX support, and the native gate takes bf16 only.
+    constexpr const char* where_reason = "where selects elements, and neither where path decodes MX tiles";
+    detail::reject_mx_outside_binary_ng("where", predicate, where_reason);
+    if (true_is_tensor) {
+        detail::reject_mx_outside_binary_ng("where", std::get<Tensor>(value_true), where_reason);
+    }
+    if (false_is_tensor) {
+        detail::reject_mx_outside_binary_ng("where", std::get<Tensor>(value_false), where_reason);
+    }
     // Three tensors (TTT), or one tensor and two scalars (TSS): the mainline where runs both on Quasar.
     if (true_is_tensor == false_is_tensor) {
         return ttnn::where(predicate, value_true, value_false, memory_config, output, sub_core_grids);

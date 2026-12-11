@@ -130,6 +130,22 @@ void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
         "tilize_with_val_padding: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
         input_tensor.dtype(),
         operation_attributes.output_dtype);
+    // The sharded factory addresses a shard as a run of tiles of the format's tile size. An MX tile (Quasar) is 32 B
+    // of block exponents plus the elements, which is not a multiple of every buffer alignment, so a shard whose pages
+    // are padded up to the alignment would be read back at the wrong offsets. Reject that instead of writing it.
+    if (tt::tt_metal::is_mx(operation_attributes.output_dtype) && operation_attributes.output_mem_config.is_sharded()) {
+        const uint32_t mx_tile_size =
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(operation_attributes.output_dtype));
+        const uint32_t alignment =
+            input_tensor.device()->allocator()->get_alignment(operation_attributes.output_mem_config.buffer_type());
+        TT_FATAL(
+            mx_tile_size % alignment == 0,
+            "tilize_with_val_padding: a sharded MX output ({}) is not supported in this buffer type: the {} B tile is "
+            "not a multiple of the {} B buffer alignment. Use an interleaved or L1 sharded output.",
+            operation_attributes.output_dtype,
+            mx_tile_size,
+            alignment);
+    }
     // fp8 tile INPUT unpacks to fp32 in DEST and packs to any float TILE format. Reject non-float outputs:
     // fp8 itself is ROW_MAJOR-only, and integer outputs are meaningless for a float input.
     if (input_tensor.dtype() == DataType::FP8_E4M3) {

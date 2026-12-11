@@ -29,6 +29,19 @@ std::pair<bool, std::string> ShardedToInterleavedDeviceOperation::validate_input
     if (input_tensor.memory_config().buffer_type() != BufferType::L1) {
         return {false, "Input tensor must be in L1"};
     }
+    // The shard is addressed as a run of tiles of the format's tile size. An MX tile (Quasar: 32 B of block exponents
+    // plus the elements) is not a multiple of every buffer alignment; a shard whose pages are padded up to the
+    // alignment would be read at the wrong offsets.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) &&
+        input_tensor.mesh_buffer().page_size() != input_tensor.mesh_buffer().aligned_page_size()) {
+        return {
+            false,
+            fmt::format(
+                "sharded_to_interleaved: an MX input ({}) whose {} B tile is padded to {} B pages is not supported",
+                input_tensor.dtype(),
+                input_tensor.mesh_buffer().page_size(),
+                input_tensor.mesh_buffer().aligned_page_size())};
+    }
     if (tensor_args.preallocated_output.has_value()) {
         const auto& output_tensor = tensor_args.preallocated_output.value();
         if (output_tensor.memory_config() != args.output_mem_config) {

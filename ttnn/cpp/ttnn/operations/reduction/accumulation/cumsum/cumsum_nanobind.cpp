@@ -57,6 +57,9 @@ void bind_reduction_cumsum_operation(nb::module_& mod) {
                  - 1, 2, 3, 4, 5
                  - -rank <= dim < rank
 
+        An MX input (Quasar, any of ``ttnn.MX_DTYPES``) is supported with an explicit ``dtype`` of BFLOAT16 or
+        FLOAT32: the input is typecast first and the result has that dtype. An MX output is not supported.
+
         Memory Support:
             - Interleaved: DRAM and L1
 

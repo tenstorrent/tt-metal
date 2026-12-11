@@ -19,10 +19,13 @@ void ConcatenateHeadsDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input_tensor.storage_type() == ttnn::StorageType::DEVICE, "Operands to TM need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
+    // MX (Quasar) tiles carry one shared scale per 32-element block, so they can only be moved whole. This op's
+    // readers / writers copy whole tiles sized with the format's real tile size, which is MX-safe.
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
-            input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
-        "Unsupported data format");
+            input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tt::tt_metal::is_mx(input_tensor.dtype()),
+        "concatenate_heads: unsupported data format {}; expected BFLOAT16, BFLOAT8_B or an MX format",
+        input_tensor.dtype());
 
     TT_FATAL((input_tensor.padded_shape() == ttnn::Shape({batch_size, 16, 384, 64})), "Unsupported input shape");
 

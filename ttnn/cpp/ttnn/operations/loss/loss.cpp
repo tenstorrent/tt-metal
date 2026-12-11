@@ -26,6 +26,15 @@ Tensor loss_function(
     const LossReductionMode reduce_mode,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    // MX (Quasar): the loss is a subtract with a fused activation followed by a full reduction, and the reduced
+    // value would be packed back to MX, a few significand bits for a scalar loss. Rejected rather than returned
+    // coarsely quantized.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(ref.dtype()) && !tt::tt_metal::is_mx(prediction.dtype()),
+        "mse_loss / l1_loss do not support MX tensors (reference {}, prediction {}): the loss would be computed and "
+        "returned in the MX format. Typecast both tensors to bfloat16 first.",
+        ref.dtype(),
+        prediction.dtype());
     std::vector<EltwiseUnaryWithParam> fused_ops;
     switch (loss_kind) {
         case LossFunction::MAE:

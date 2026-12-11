@@ -49,6 +49,9 @@ void bind_copy(nb::module_& mod) {
 
                 On Blackhole, `input_a` and `input_b` can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 
+                On Quasar, `input_a` and `input_b` can also be MX tensors (one of ``ttnn.MX_DTYPES``) in TILE layout
+                with the same dtype: the tiles are copied whole, without a dtype conversion.
+
             Memory Support:
                 - Interleaved: DRAM and L1
                 - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
@@ -106,6 +109,9 @@ void bind_assign(nb::module_& mod) {
                 values are not NaN or -0.0.
 
                 On Blackhole, the input and the output can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
+
+                On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout: the tiles are
+                copied whole, so the output dtype must be the input's.
 
             Memory Support:
                 - Interleaved: DRAM and L1

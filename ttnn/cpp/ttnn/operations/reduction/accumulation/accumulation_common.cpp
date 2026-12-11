@@ -20,6 +20,15 @@ Tensor preprocess_input_tensor(
     ttnn::prim::AccumulationOp op) {
     Tensor processed_tensor = input_tensor;
     const auto& input_dtype = input_tensor.dtype();
+    // MX (Quasar): the scan kernels accumulate in bfloat16 (tile axes) or in 32-bit Dest (any other axis), and a
+    // running total packed to MX would be re-quantized block by block. An MX input is supported through the typecast
+    // below, with an explicit bfloat16 / float32 dtype.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(dtype.value_or(input_dtype)),
+        "ttnn accumulation operations (cumprod, cumsum) do not support an MX {} ({}). Pass dtype=ttnn.bfloat16 or "
+        "dtype=ttnn.float32 to accumulate an MX input in that format.",
+        dtype.has_value() && tt::tt_metal::is_mx(*dtype) ? "output dtype" : "input without an explicit dtype",
+        dtype.value_or(input_dtype));
     if (dtype.has_value() && (input_dtype != *dtype)) {
         processed_tensor = ttnn::typecast(input_tensor, input_dtype, *dtype);
     }

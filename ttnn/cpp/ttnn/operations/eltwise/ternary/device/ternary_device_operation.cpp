@@ -10,7 +10,10 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+
+#include <enchantum/enchantum.hpp>
 
 using namespace tt::tt_metal;
 namespace ttnn::operations::ternary {
@@ -416,6 +419,74 @@ void TernaryDeviceOperation::validate_on_program_cache_miss(
             optional_output_tensor_shape);
 
         require_tile(*optional_output_tensor, "the output tensor");
+    }
+
+    // MX operands (Quasar). The unpacker expands an MX tile to Float16_b and the packer encodes MX from a 16-bit
+    // Dest, so the SFPU kernels run on MX as they do on bfloat16. Everything outside that is refused here.
+    {
+        const DataType output_dtype =
+            optional_output_tensor.has_value() ? optional_output_tensor->dtype() : args.get_dtype();
+        ttsl::SmallVector<DataType> dtypes{input_a.dtype(), output_dtype};
+        if (input_b.has_value()) {
+            dtypes.push_back(input_b->dtype());
+        }
+        if (input_c.has_value()) {
+            dtypes.push_back(input_c->dtype());
+        }
+        const auto op_name = enchantum::to_string(args.ternary_op_type);
+        std::optional<DataType> mx_dtype;
+        for (const DataType dtype : dtypes) {
+            if (is_mx(dtype)) {
+                TT_FATAL(
+                    !mx_dtype.has_value() || *mx_dtype == dtype,
+                    "Ternary {}: MX operands and output must share one MX dtype, got {} and {}",
+                    op_name,
+                    mx_dtype.value_or(dtype),
+                    dtype);
+                mx_dtype = dtype;
+            }
+        }
+        if (mx_dtype.has_value()) {
+            const TernaryOpType op_type = args.ternary_op_type;
+            TT_FATAL(
+                op_type == TernaryOpType::WHERE || op_type == TernaryOpType::LERP ||
+                    op_type == TernaryOpType::ADDCMUL || op_type == TernaryOpType::ADDCDIV ||
+                    op_type == TernaryOpType::MAC,
+                "Ternary {} does not support an MX operand ({})",
+                op_name,
+                *mx_dtype);
+            for (const DataType dtype : dtypes) {
+                TT_FATAL(
+                    is_mx(dtype) || dtype == DataType::BFLOAT16,
+                    "Ternary {}: an MX operand ({}) pairs only with the same MX dtype or BFLOAT16, got {}: a 32-bit "
+                    "operand puts Dest in 32-bit mode, which MX cannot unpack into. Typecast it first",
+                    op_name,
+                    *mx_dtype,
+                    dtype);
+            }
+            // The reader broadcasts a row, a column or a scalar by copying elements inside the raw tile, and an MX
+            // tile is not a flat element array.
+            TT_FATAL(
+                broadcast_type == TernaryBroadcastType::NONE || broadcast_type == TernaryBroadcastType::OUTER_BCAST,
+                "Ternary {}: an MX operand ({}) supports no broadcast inside a tile (row, column or scalar), only "
+                "equal shapes or a broadcast over the outer dims; broadcast type {}. Typecast to BFLOAT16 first",
+                op_name,
+                *mx_dtype,
+                enchantum::to_string(broadcast_type));
+            if (op_type == TernaryOpType::ADDCDIV && is_mx(output_dtype)) {
+                // An MX pack derives one scale per 32-element block, implicit tile padding included, and the divide
+                // by the zero padding is not finite: it would set the scale of blocks that also hold real elements.
+                const auto shape = compute_output_logical_shape(args, tensor_args);
+                TT_FATAL(
+                    shape.rank() >= 2 && shape[-1] % tt::constants::TILE_WIDTH == 0 &&
+                        shape[-2] % tt::constants::TILE_HEIGHT == 0,
+                    "Ternary ADDCDIV with an {} output requires a shape whose last two dims are multiples of the 32x32 "
+                    "tile, got {}: the divide is not finite at the zero tile padding, which would corrupt the shared "
+                    "MX block scale. Compute in BFLOAT16 instead",
+                    output_dtype,
+                    shape);
+            }
+        }
     }
 
     // SNAKE_BETA-specific validation

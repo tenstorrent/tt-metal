@@ -30,7 +30,7 @@ void bind_insert(nb::module_& mod) {
             that same tensor (no new allocation).
 
             Args:
-                global_tensor (ttnn.Tensor): 2D BFLOAT8_B TILE-layout DRAM interleaved
+                global_tensor (ttnn.Tensor): 2D BFLOAT8_B, BFLOAT16 or MX (``ttnn.MX_DTYPES``) TILE-layout DRAM interleaved
                     tensor that the slice is written into.
                 local_tensor (ttnn.Tensor): 2D BFLOAT8_B TILE-layout DRAM interleaved
                     tensor providing the source rows/tokens. Must have the same hidden_dim

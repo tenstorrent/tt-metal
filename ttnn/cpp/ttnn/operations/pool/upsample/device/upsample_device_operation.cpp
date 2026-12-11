@@ -45,6 +45,13 @@ void UpsampleOperation::validate_on_program_cache_miss(const operation_attribute
     // Basic tensor validation
     TT_FATAL(input.storage_type() == ttnn::StorageType::DEVICE, "Input tensor must be on device");
     TT_FATAL(input.is_allocated(), "Input tensor must have allocated buffer");
+    // MX (Quasar) exists in TILE layout only; upsample moves row-major sticks and returns a ROW_MAJOR tensor.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input.dtype()),
+        "upsample does not support MX tensors ({}): it replicates per-pixel channel sticks of a row-major tensor, "
+        "and an MX tile (32-element blocks with a shared scale) has no row-major layout. Typecast to bfloat16 "
+        "first.",
+        input.dtype());
 
     // Scale factor validation
     TT_FATAL(args.scale_factor_h > 0.0f, "scale_factor_h must be positive, got {}", args.scale_factor_h);

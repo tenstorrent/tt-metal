@@ -84,8 +84,15 @@ void bind_slice(nb::module_& mod) {
                  - ROW_MAJOR
                * - BFLOAT8_B
                  - TILE
+               * - MX (``ttnn.MX_DTYPES``, Quasar only)
+                 - TILE
 
             ``BFLOAT8_B`` tensors need a ``slice_step`` of 1.
+
+            MX tensors are sliced natively when the slice keeps whole tiles (``slice_step`` of 1, rank above 1, start
+            indices of the last two dims multiples of 32, no ``pad_value`` to fill). Every other MX slice requires
+            interleaved input and output; it is done in BFLOAT16 (staged in DRAM) and the result is converted back to
+            the input's MX format. Start / end tensors are not supported for MX inputs.
 
             ``BFLOAT16`` TILE input values must not be NaN when a ``slice_step`` value is not 1, or when the start
             index of the last dim is not a multiple of 32.

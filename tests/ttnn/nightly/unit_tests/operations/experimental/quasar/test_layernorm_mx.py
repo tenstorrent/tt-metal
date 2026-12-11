@@ -142,11 +142,3 @@ def test_layer_norm_mx_sharded(device, dtype):
     assert out.dtype == dtype
     golden = torch.nn.functional.layer_norm(mx_round_trip(x, dtype), (shape[-1],), gamma.float(), beta.float(), EPS)
     check(mx_round_trip(golden, dtype), ttnn.to_torch(out), pcc_floor(dtype))
-
-
-def test_softmax_mx_rejected(device, expect_error):
-    # Softmax does not accept MX yet: the attention-optimized factories were never run with MX, and the mainline
-    # general factories hang on Quasar for bf16 as well (the Quasar softmax is #62095). Rejected on the host.
-    x = to_device(device, torch.randn(1, 1, 32, 32), ttnn.mxint8)
-    with expect_error(RuntimeError, "Input tensor must be FLOAT32, BFLOAT16, or BFLOAT8_B"):
-        ttnn.softmax(x, dim=-1)

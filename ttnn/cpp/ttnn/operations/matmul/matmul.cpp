@@ -279,6 +279,15 @@ static ttnn::Tensor bound_matmul(
     const std::optional<const ttnn::Tensor>& bias,
     ttnn::prim::MatmulParams& parameters,
     std::optional<ttnn::Tensor>& optional_output_tensor) {
+    // MX (Quasar): rejected here as well as in the device op, before any program config is generated for it.
+    validate_matmul_no_mx(
+        "ttnn.matmul / ttnn.linear",
+        input_tensor_a,
+        input_tensor_b,
+        optional_output_tensor.has_value() ? std::make_optional(optional_output_tensor->dtype())
+                                           : parameters.output_dtype,
+        bias.has_value() ? std::make_optional(bias->dtype()) : std::nullopt,
+        "Use ttnn.experimental.quasar.matmul, which supports the MX formats.");
     utilities::resolve_activation_conflict(parameters);
 
     if (input_tensor_a.logical_shape().rank() == 0 || input_tensor_b.logical_shape().rank() == 0) [[unlikely]] {

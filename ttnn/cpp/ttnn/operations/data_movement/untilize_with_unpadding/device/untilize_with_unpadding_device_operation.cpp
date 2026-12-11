@@ -144,6 +144,18 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
         !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
         "sub_core_grids must contain at least one core");
     TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Can only untilize tile major data");
+    // The sharded-input factories address a shard as a run of tiles of the format's tile size. An MX tile (Quasar) is
+    // 32 B of block exponents plus the elements, which is not a multiple of every buffer alignment; a shard whose
+    // pages are padded up to the alignment would be read at the wrong offsets. Reject that instead of reading it.
+    if (input_tensor_a.memory_config().is_sharded() && tt::tt_metal::is_mx(input_tensor_a.dtype())) {
+        TT_FATAL(
+            input_tensor_a.mesh_buffer().page_size() == input_tensor_a.mesh_buffer().aligned_page_size(),
+            "untilize_with_unpadding: a sharded MX input ({}) whose {} B tile is padded to {} B pages is not "
+            "supported; convert it to interleaved with ttnn.to_memory_config first.",
+            input_tensor_a.dtype(),
+            input_tensor_a.mesh_buffer().page_size(),
+            input_tensor_a.mesh_buffer().aligned_page_size());
+    }
 
     TT_FATAL(
         input_tensor_a.physical_volume() % tt::constants::TILE_HW == 0,

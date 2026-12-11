@@ -415,6 +415,9 @@ ttnn::Tensor reshape_tiled(
     const bool pad_value_explicit) {
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
+    // MX (Quasar) tiles take the block-float route below: the reshape kernels copy sub-tile face rows, which an MX
+    // tile (32-element blocks with a shared scale) cannot take, so the data moves in bfloat16 and is packed back.
+    const bool via_bfloat16 = is_block_float(tensor.dtype()) || tt::tt_metal::is_mx(tensor.dtype());
     // squeeze input tensor and requested shape to 3D
     auto transform_to_3d = [](const auto& shape) -> ttnn::Shape {
         if (shape.rank() > 3) {
@@ -440,7 +443,7 @@ ttnn::Tensor reshape_tiled(
 
         // Block-float (BFLOAT8_B / BFLOAT4_B): typecast kernels require interleaved inputs, so keep
         // both typecasts on interleaved tensors and only convert to sharded at the very end.
-        if (is_block_float(tensor.dtype())) {
+        if (via_bfloat16) {
             if (tensor.memory_config().is_sharded()) {
                 MemoryConfig working_input_memory_config{
                     TensorMemoryLayout::INTERLEAVED, tensor.memory_config().buffer_type()};
@@ -537,7 +540,7 @@ ttnn::Tensor reshape_tiled(
     }
 
     // Interleaved (DRAM / L1) tensors: call prim::reshape_view directly.
-    if (is_block_float(tensor.dtype())) {
+    if (via_bfloat16) {
         TT_FATAL(!sub_core_grid.has_value(), "Block-float reshape does not support sub core grid specification\n");
         tensor3d = ttnn::typecast(tensor3d, DataType::BFLOAT16);
     }
@@ -576,7 +579,7 @@ ttnn::Tensor reshape_tiled(
         sub_core_grid);
 
     // Fill rules:
-    //   - Block-float (BFLOAT8_B / BFLOAT4_B): ALWAYS fill (skip_padding_fill is ignored). The downstream
+    //   - Block-float (BFLOAT8_B / BFLOAT4_B) and MX: ALWAYS fill (skip_padding_fill is ignored). The downstream
     //     typecast's 16-elem shared exponent would otherwise let unfilled padding corrupt logical lanes in
     //     the same block.
     //   - Otherwise (BF16/FP32/int): fill only when the caller EXPLICITLY passed pad_value. A default-on
@@ -584,13 +587,13 @@ ttnn::Tensor reshape_tiled(
     //     input buffer; in extreme low-rank cases (e.g. inner-2D (1, 1)) this clobbers logical lanes of
     //     aliased tensors and silently corrupts unrelated callers (e.g. tt-train AdamW / ColumnParallel).
     //   - skip_padding_fill (when caller did pass pad_value) still suppresses non-block-float fills.
-    const bool is_block_float_output = is_block_float(tensor.dtype());
+    const bool is_block_float_output = via_bfloat16;
     const bool should_fill = is_block_float_output || (pad_value_explicit && !skip_padding_fill);
     if (should_fill && detail::has_inner_2d_tile_padding(requested_shape_3d)) {
         output_tensor_3d = detail::fill_tile_padding_interleaved(output_tensor_3d, fill_value);
     }
 
-    if (is_block_float(tensor.dtype())) {
+    if (via_bfloat16) {
         TT_FATAL(!sub_core_grid.has_value(), "Block-float reshape does not support sub core grid specification\n");
         output_tensor_3d = ttnn::typecast(output_tensor_3d, tensor.dtype());
     }
@@ -680,7 +683,8 @@ ttnn::Tensor reshape_dispatch(
     }
     PadValue default_pad_value;
     if (tensor.dtype() == DataType::BFLOAT8_B or tensor.dtype() == DataType::BFLOAT4_B or
-        tensor.dtype() == DataType::BFLOAT16 or tensor.dtype() == DataType::FLOAT32) {
+        tensor.dtype() == DataType::BFLOAT16 or tensor.dtype() == DataType::FLOAT32 or
+        tt::tt_metal::is_mx(tensor.dtype())) {
         default_pad_value = 0.0f;
     } else {
         default_pad_value = (uint32_t)0;

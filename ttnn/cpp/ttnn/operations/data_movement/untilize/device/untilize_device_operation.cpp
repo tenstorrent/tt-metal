@@ -108,6 +108,18 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to untilize need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to untilize need to be allocated in buffers on device!");
     TT_FATAL(input_tensor_a.layout() == Layout::TILE, "Can only untilize tile major data");
+    // The sharded-input factories address a shard as a run of tiles of the format's tile size. An MX tile (Quasar) is
+    // 32 B of block exponents plus the elements, which is not a multiple of every buffer alignment; a shard whose
+    // pages are padded up to the alignment would be read at the wrong offsets. Reject that instead of reading it.
+    if (input_is_sharded && tt::tt_metal::is_mx(input_tensor_a.dtype())) {
+        TT_FATAL(
+            input_tensor_a.mesh_buffer().page_size() == input_tensor_a.mesh_buffer().aligned_page_size(),
+            "untilize: a sharded MX input ({}) whose {} B tile is padded to {} B pages is not supported; convert it "
+            "to interleaved with ttnn.to_memory_config first.",
+            input_tensor_a.dtype(),
+            input_tensor_a.mesh_buffer().page_size(),
+            input_tensor_a.mesh_buffer().aligned_page_size());
+    }
 
     // Input must be in valid tile layout
     TT_FATAL(tensor_width % TILE_WIDTH == 0, "Width must be evenly divisible into tiles");

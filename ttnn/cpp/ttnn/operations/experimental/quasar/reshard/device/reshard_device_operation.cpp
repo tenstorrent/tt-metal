@@ -210,6 +210,42 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
     }
 
     auto output_tensor_spec = compute_output_specs(args, tensor_args);
+    // An MX tile (1056 B for the 8-bit formats) is not a multiple of the 64 B DRAM alignment, so a DRAM page of an
+    // MX tensor is padded and its stride differs from the tile size. Two factories turn page indices into byte
+    // offsets with a single size and would read or write the wrong bytes of such a buffer:
+    //  - ReshardGenericFactory walks a remote shard at the tile size (every legacy reshard that is not
+    //    height -> height);
+    //  - NdReshardCopyLocalShardFactory with a local L1 input derives the DRAM destination page from an L1 byte
+    //    offset (the non-legacy L1 -> DRAM reshard).
+    // Reject MX there. Height -> height (it steps each side at its own padded stride), every L1 -> L1 reshard,
+    // DRAM -> DRAM and the non-legacy DRAM -> L1 reshard copy whole pages and stay supported.
+    if (tt::tt_metal::is_mx(input_tensor.dtype())) {
+        const auto mx_input_buffer_type = input_tensor.memory_config().buffer_type();
+        const auto mx_output_buffer_type = output_tensor_spec.memory_config().buffer_type();
+        const bool mx_legacy =
+            CMAKE_UNIQUE_NAMESPACE::is_valid_for_legacy_reshard(input_tensor, output_tensor_spec.memory_config());
+        const bool mx_height_to_height =
+            input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+            output_tensor_spec.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+        const bool mx_generic_with_dram =
+            mx_legacy && !mx_height_to_height &&
+            (mx_input_buffer_type == BufferType::DRAM || mx_output_buffer_type == BufferType::DRAM);
+        const bool mx_copy_local_l1_to_dram =
+            !mx_legacy && mx_input_buffer_type == BufferType::L1 && mx_output_buffer_type == BufferType::DRAM;
+        if (mx_generic_with_dram || mx_copy_local_l1_to_dram) {
+            return {
+                false,
+                fmt::format(
+                    "reshard of an MX tensor ({}) from {} {} to {} {} is not supported: the DRAM pages of an MX "
+                    "tensor are padded to the DRAM alignment and this reshard path addresses them at the tile "
+                    "size. Reshard through L1, or use a height sharded -> height sharded reshard.",
+                    input_tensor.dtype(),
+                    enchantum::to_string(mx_input_buffer_type),
+                    enchantum::to_string(input_tensor.memory_config().memory_layout()),
+                    enchantum::to_string(mx_output_buffer_type),
+                    enchantum::to_string(output_tensor_spec.memory_config().memory_layout()))};
+        }
+    }
     if (!CMAKE_UNIQUE_NAMESPACE::is_valid_for_legacy_reshard(input_tensor, output_tensor_spec.memory_config())) {
         auto input_buffer_type = input_tensor.memory_config().buffer_type();
         auto output_buffer_type = output_tensor_spec.memory_config().buffer_type();

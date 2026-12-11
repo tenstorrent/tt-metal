@@ -678,6 +678,43 @@ ttnn::Tensor pad_with_route(
         return input_tensor;
     }
 
+    // An MX tile (Quasar) is 32-element blocks with a shared scale, so the tile kernels can only copy whole input tiles
+    // and append whole zero tiles (a zero page is the MX zero tile). Every other MX pad (a fill value, sub-tile or
+    // front padding, implicit tile padding to overwrite, rank > 4) is padded in bfloat16 and packed back to MX. The
+    // pack derives each block's scale from the padded block, so a fill value far outside the data's range coarsens the
+    // values that share its block. Sharded MX tensors are rejected: the pad kernels and the bfloat16 detour are
+    // validated for interleaved MX only.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) && input_tensor.storage_type() == StorageType::DEVICE) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !(memory_config_arg.has_value() && memory_config_arg->is_sharded()),
+            "ttnn.pad on MX tensors ({}) supports only interleaved input and output; convert with "
+            "ttnn.to_memory_config first.",
+            input_tensor.dtype());
+        const auto& mx_shape = input_tensor.logical_shape();
+        bool whole_zero_tiles = value == 0.0f && original_rank >= 2 && original_rank <= 4;
+        for (int i = 0; whole_zero_tiles && i < original_rank; ++i) {
+            const auto& p = working_padding[i];
+            const uint32_t tile_dim = i == original_rank - 1   ? tt::constants::TILE_WIDTH
+                                      : i == original_rank - 2 ? tt::constants::TILE_HEIGHT
+                                                               : 1;
+            whole_zero_tiles =
+                p.before_elements == 0 && mx_shape[i] % tile_dim == 0 && p.after_elements % tile_dim == 0;
+        }
+        if (!whole_zero_tiles) {
+            const DataType mx_dtype = input_tensor.dtype();
+            const ttnn::Tensor as_bf16 =
+                ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+            const ttnn::Tensor padded = pad_with_route(
+                as_bf16, working_padding, value, use_multicore, memory_config_arg, sub_core_grids, route);
+            return ttnn::typecast(
+                padded,
+                mx_dtype,
+                memory_config_arg.value_or(input_tensor.memory_config()),
+                std::nullopt,
+                sub_core_grids);
+        }
+    }
+
     ttnn::Tensor working_tensor = input_tensor;
     if (original_rank > 4) {
         if (input_tensor.storage_type() != StorageType::DEVICE) {

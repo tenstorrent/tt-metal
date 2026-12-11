@@ -59,6 +59,15 @@ ttnn::Tensor nlp_concat_heads(
             "nlp_concat_heads: runtime_rows needs a head dim that is a multiple of {} (got {})",
             tt::constants::TILE_WIDTH,
             input_tensor.logical_shape()[3]);
+        // The fallback regroups elements in row major. MX (Quasar) exists in TILE layout only, so the result would
+        // silently come back as BFLOAT16: reject it.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor.dtype()),
+            "nlp_concat_heads on an MX input ({}) needs a head dim that is a multiple of {} (got {}): MX tiles can "
+            "only be moved whole. Typecast to BFLOAT16 first.",
+            input_tensor.dtype(),
+            tt::constants::TILE_WIDTH,
+            input_tensor.logical_shape()[3]);
         return nlp_concat_heads_subtile_head_dim(input_tensor, memory_config);
     }
     return ttnn::prim::nlp_concat_heads(input_tensor, memory_config, runtime_rows);

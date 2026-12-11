@@ -19,6 +19,10 @@ namespace ttnn::operations::unary {
 
 void validate_integer_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype);
 
+// Rejects an op that is inf or nan at zero when its output is MX and the shape has implicit tile padding.
+void validate_mx_tile_padding(
+    const std::vector<EltwiseUnaryWithParam>& op_chain, const ttnn::Shape& logical_shape, DataType output_dtype);
+
 struct UnaryDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;

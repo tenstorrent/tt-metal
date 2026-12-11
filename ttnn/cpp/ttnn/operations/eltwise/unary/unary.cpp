@@ -56,12 +56,15 @@ Tensor unary_impl(
         }
     } else if (optional_output_tensor.has_value()) {
         output_dtype = optional_output_tensor->dtype();
+        // An MX operand (Quasar) is unpacked to and packed from Float16_b, so it pairs with BFLOAT16 as well.
+        const bool mx_with_bf16 = (is_mx(output_dtype) && input_dtype == DataType::BFLOAT16) ||
+                                  (is_mx(input_dtype) && output_dtype == DataType::BFLOAT16);
         TT_FATAL(
-            (output_dtype == input_dtype) ||
+            (output_dtype == input_dtype) || mx_with_bf16 ||
                 (is_supported_mixed_float_dtype(output_dtype) && is_supported_mixed_float_dtype(input_dtype)),
             "Preallocated output dtype {} is not compatible with input dtype {}. "
             "Integer and float dtypes cannot be mixed; mixed floating-point output is limited to "
-            "BFLOAT16, FLOAT32, and BFLOAT8_B.",
+            "BFLOAT16, FLOAT32, and BFLOAT8_B, and to an MX dtype with BFLOAT16.",
             output_dtype,
             input_dtype);
     }
@@ -76,6 +79,37 @@ Tensor unary_impl(
     auto output_memory_config = optional_output_tensor.has_value()
                                     ? optional_output_tensor.value().memory_config()
                                     : memory_config.value_or(input_tensor.memory_config());
+
+    // The LOGIT kernel packs its temporary in the input format with the packer set up for the output, so an MX
+    // operand (Quasar) on either side runs in BFLOAT16 and is converted at the ends.
+    if (op_chain.front().type() == unary::UnaryOpType::LOGIT && (is_mx(input_dtype) || is_mx(output_dtype))) {
+        TT_FATAL(
+            input_tensor.layout() == Layout::TILE,
+            "Unary: LOGIT with an MX operand (input {}, output {}) requires TILE layout, got {}",
+            input_dtype,
+            output_dtype,
+            input_tensor.layout());
+        unary::validate_mx_tile_padding(op_chain, input_tensor.logical_shape(), output_dtype);
+        const Tensor widened_input =
+            is_mx(input_dtype)
+                ? ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids)
+                : input_tensor;
+        const bool mx_output = is_mx(output_dtype);
+        Tensor result = prim::unary(
+            widened_input,
+            op_chain,
+            mx_output ? DataType::BFLOAT16 : output_dtype,
+            output_memory_config,
+            fp32_dest_acc_en,
+            preserve_fp32_precision,
+            /*bfp8_pack_precise=*/false,
+            mx_output ? std::nullopt : optional_output_tensor,
+            sub_core_grids);
+        if (!mx_output) {
+            return result;
+        }
+        return ttnn::typecast(result, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+    }
 
     // A BFLOAT8_B / BFLOAT4_B pack shares one exponent per 16-lane block of a row, padding included. When the logical
     // width is not a multiple of 16 and the op is inf or nan at the zero padding (reciprocal / rsqrt / log of 0), that

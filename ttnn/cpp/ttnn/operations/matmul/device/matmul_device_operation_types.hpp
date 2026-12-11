@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string_view>
+
 #include "ttnn/operations/matmul/device/config/matmul_program_config_types.hpp"
 #include "tt-metalium/experimental/prefetcher_pipe.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
@@ -24,6 +27,41 @@ inline void validate_matmul_output_dtype(tt::tt_metal::DataType output_dtype) {
         "Matmul: integer output dtype {} would reinterpret float result bits; run matmul with a float dtype and "
         "cast with ttnn.typecast.",
         output_dtype);
+}
+
+// MX (Quasar) is not wired into the matmul-style device ops that are not Quasar-native: their partials ring takes
+// the output format, the fused compute kernels never restore the unpacker after an MXFP4 matmul (mm_uninit), and the
+// in0 readers zero-pad the last K tile assuming a bfloat16 / float32 / block-float tile layout. Reject MX operands,
+// bias and output dtype up front instead of producing wrong values. `alternative` is appended to the message, e.g.
+// the op to use instead. Each such device op calls this from its validate.
+inline void validate_matmul_no_mx(
+    std::string_view op_name,
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const std::optional<tt::tt_metal::DataType>& output_dtype = std::nullopt,
+    const std::optional<tt::tt_metal::DataType>& bias_dtype = std::nullopt,
+    std::string_view alternative = "Typecast the tensors to bfloat16 first.") {
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor_a.dtype()) && !tt::tt_metal::is_mx(input_tensor_b.dtype()),
+        "{} does not support MX operands (input A {}, input B {}): its kernels are not wired for MX tiles (partials "
+        "ring format, MXFP4 unpacker restore, K-tile padding). {}",
+        op_name,
+        input_tensor_a.dtype(),
+        input_tensor_b.dtype(),
+        alternative);
+    TT_FATAL(
+        !output_dtype.has_value() || !tt::tt_metal::is_mx(*output_dtype),
+        "{} does not support an MX output dtype ({}): its partials ring would be requantized to MX between K "
+        "blocks. {}",
+        op_name,
+        *output_dtype,
+        alternative);
+    TT_FATAL(
+        !bias_dtype.has_value() || !tt::tt_metal::is_mx(*bias_dtype),
+        "{} does not support an MX bias ({}). {}",
+        op_name,
+        *bias_dtype,
+        alternative);
 }
 }  // namespace ttnn::operations::matmul
 

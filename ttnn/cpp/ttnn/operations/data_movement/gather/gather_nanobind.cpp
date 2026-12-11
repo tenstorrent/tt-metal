@@ -54,6 +54,9 @@ void bind_gather_operation(nb::module_& mod) {
                 * - UINT16, UINT32, INT32
                   - TILE
 
+            On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout with interleaved
+            input and output memory. It is gathered in ``BFLOAT16`` and packed back to MX, which re-quantizes the result.
+
             Supported dtypes and layouts for index tensor values:
 
             .. list-table::
