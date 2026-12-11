@@ -196,7 +196,7 @@ def test_fast_omni_end_to_end(mesh_device, reset_seeds, duration_s, ref_set, dyn
     aspect_ratio = REF2VA_ASPECT_RATIO
     height, width = resolve_canvas_size(*aspect_ratio)
     num_frames = get_num_frames(duration_s)
-    references = ref2va_references(ref_set)
+    references = ref2va_references(ref_set, width, height, duration_s)
 
     pipeline = MiniMaxH3PDDPipeline.create_pipeline(
         mesh_device=mesh_device,

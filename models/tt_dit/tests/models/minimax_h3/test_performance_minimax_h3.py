@@ -27,7 +27,7 @@ from ....pipelines.minimax_h3.packing_ref2va import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import GALAXY_MESHES, create_fractal_image, create_fractal_video
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -145,11 +145,8 @@ REF2VA_DURATION_S = REF2VA_DURATIONS_S[0]  # the REPL's default duration
 REF2VA_SERVING_FLAGS = dict(trace_denoise=True, bucket_denoise=True) if is_blackhole() else {}
 REF2VA_REFERENCE_SETS = ["image", "video_with_sound", "mixed"]
 
-# Unclear where this file exists, so we have a fallback. This should probably be deleted.
-REF2VA_VIDEO_FILE = os.environ.get(
-    "REF2VA_VIDEO_FILE", "/data/DC-deploy/vision-models/h3_t2va_artifacts/t2va_16x9_1344x768_5s.mp4"
-)
-REF2VA_FALLBACK_VIDEO_FILE = os.path.expanduser("~/h3_fl2va_artifacts/fl2va_first.mp4")
+# A real clip for the video reference sets; unset, they use a synthetic fractal clip.
+REFERENCE_PATH = os.environ.get("REFERENCE_PATH")
 
 # ref2va's taps=3 video encoder clashes with the default L1 pool, so it runs a smaller L1_SMALL.
 _REF2VA_L1_SMALL = 16384
@@ -160,24 +157,26 @@ REF2VA_MESHES = [
 ]
 
 
-def _reference_video_path() -> str:
-    for path in (REF2VA_VIDEO_FILE, REF2VA_FALLBACK_VIDEO_FILE):
-        if os.path.isfile(path):
-            return path
-    pytest.skip(f"no reference clip at {REF2VA_VIDEO_FILE} or {REF2VA_FALLBACK_VIDEO_FILE}")
+def _reference_video(width: int, height: int, duration_s: float, *, with_audio: bool = True) -> MiniMaxH3Reference:
+    """The clip at `REFERENCE_PATH` when set, else a synthetic fractal clip at the canvas size."""
+    if REFERENCE_PATH is None:
+        return create_fractal_video(width, height, duration_s, with_audio=with_audio)
+    if not os.path.isfile(REFERENCE_PATH):
+        pytest.fail(f"REFERENCE_PATH={REFERENCE_PATH} is not a file")
+    return reference_from_video_file(REFERENCE_PATH, with_audio=with_audio)
 
 
-def ref2va_references(ref_set: str = "image") -> list[MiniMaxH3Reference]:
+def ref2va_references(ref_set: str, width: int, height: int, duration_s: float) -> list[MiniMaxH3Reference]:
     """The references the ref2va perf run packs, per `REF2VA_REFERENCE_SETS` entry."""
     if ref_set == "image":
         return [MiniMaxH3Reference(image=create_fractal_image(512, 512))]
     if ref_set == "video_with_sound":
-        return [reference_from_video_file(_reference_video_path())]
+        return [_reference_video(width, height, duration_s)]
     if ref_set == "mixed":
-        sounded = reference_from_video_file(_reference_video_path())
+        sounded = _reference_video(width, height, duration_s)
         return [
             MiniMaxH3Reference(image=create_fractal_image(512, 512)),
-            reference_from_video_file(_reference_video_path(), with_audio=False),
+            _reference_video(width, height, duration_s, with_audio=False),
             MiniMaxH3Reference(audio=sounded.audio, sample_rate=sounded.sample_rate),
         ]
     raise ValueError(ref_set)
@@ -222,7 +221,7 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
 
     HEIGHT, WIDTH = resolve_canvas_size(*aspect_ratio)
     NUM_FRAMES = get_num_frames(duration_s)
-    references = ref2va_references(ref_set)
+    references = ref2va_references(ref_set, WIDTH, HEIGHT, duration_s)
     if is_host():
         kinds = ", ".join(reference.kind for reference in references)
         logger.info(f"working point: {aspect_ratio[0]}:{aspect_ratio[1]} -> {WIDTH}x{HEIGHT}, {NUM_FRAMES} frames")

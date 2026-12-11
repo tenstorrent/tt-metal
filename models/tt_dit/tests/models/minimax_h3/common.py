@@ -16,6 +16,8 @@ from PIL import Image
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
+from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS, MiniMaxH3Reference
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
 from ....utils.tensor import from_torch
 from ....utils.test import (
@@ -102,15 +104,51 @@ def psnr(reference: torch.Tensor, test: torch.Tensor) -> float:
     return float("inf") if peak == 0.0 else 20.0 * math.log10(peak) - 10.0 * math.log10(mse)
 
 
-def create_fractal_image(width: int, height: int) -> Image.Image:
+def create_fractal_image(
+    width: int, height: int, *, zoom: float = 1.0, center: tuple[float, float] = (-0.5, 0.0)
+) -> Image.Image:
     """Mandelbrot I2V seed: content the model would never generate, so a pipeline that ignores the keyframe cannot pass."""
-    c = np.linspace(-2.0, 1.0, width)[None, :] + 1j * np.linspace(-1.5, 1.5, height)[:, None]
+    half = 1.5 / zoom
+    real = np.linspace(center[0] - half, center[0] + half, width)
+    imag = np.linspace(center[1] - half, center[1] + half, height)
+    c = real[None, :] + 1j * imag[:, None]
     z = np.zeros_like(c)
     img = np.zeros(c.shape, dtype=np.uint8)
     for i in range(32):
         z = z * z + c
         img[(img == 0) & (np.abs(z) > 2)] = 255 - 8 * i
     return Image.fromarray(np.dstack((img, np.roll(img, width // 10, 1), np.roll(img, height // 10, 0))), "RGB")
+
+
+# The audio VAE's rate: a reference at this rate is conditioned on without resampling.
+AUDIO_VAE_SAMPLE_RATE = 32000
+
+
+def create_test_tone(duration_s: float, sample_rate: int = AUDIO_VAE_SAMPLE_RATE) -> tuple[torch.Tensor, int]:
+    """Stereo `(2, samples)` soundtrack of two slowly sweeping sines, so the channels differ and it is never silence."""
+    t = torch.arange(round(duration_s * sample_rate), dtype=torch.float64) / sample_rate
+    sweep = 20.0 * t * t / duration_s
+    left = torch.sin(2 * math.pi * (220.0 * t + sweep))
+    right = torch.sin(2 * math.pi * (330.0 * t - sweep))
+    return (0.25 * torch.stack([left, right])).float(), sample_rate
+
+
+def create_fractal_video(
+    width: int, height: int, duration_s: float, *, with_audio: bool = True, fps: int = MINIMAX_H3_FPS
+) -> MiniMaxH3Reference:
+    """Mandelbrot zoom clip: one distinct keyframe per frame the conditioner samples at 2 fps, held between samples."""
+    hold = round(fps / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS)
+    keyframes = [
+        np.asarray(create_fractal_image(width, height, zoom=1.1**k, center=(-0.75, 0.1)))
+        for k in range(math.ceil(MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS * duration_s))
+    ]
+    frames = np.repeat(np.stack(keyframes), hold, axis=0)
+    num_frames = round(duration_s * fps)
+    frames = np.concatenate([frames, np.repeat(frames[-1:], max(0, num_frames - len(frames)), axis=0)])[:num_frames]
+    if not with_audio:
+        return MiniMaxH3Reference(video=frames, fps=fps)
+    waveform, sample_rate = create_test_tone(duration_s)
+    return MiniMaxH3Reference(video=frames, fps=fps, audio=waveform, sample_rate=sample_rate)
 
 
 # The mesh shapes MiniMax-H3 is tuned for, named individually and composed into a list -- the shape
