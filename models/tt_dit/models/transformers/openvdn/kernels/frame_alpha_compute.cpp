@@ -17,7 +17,7 @@
 // computes column tile j of delta, la and alpha (rows = mean rows), and la's split into three bf16 parts (the state
 // gather's bridge sums are matmuls on them).
 //
-// Compile-time args: kg (sender k tiles), senders. Runtime args: role.
+// Compile-time args: kg (sender k tiles), senders, grid width (the role from the grid index, see the reader).
 
 #include <cstdint>
 
@@ -250,7 +250,9 @@ ALWI void column(uint32_t senders) {
 void kernel_main() {
     constexpr uint32_t kg = get_compile_time_arg_val(0);
     constexpr uint32_t senders = get_compile_time_arg_val(1);
-    const uint32_t role = get_arg_val<uint32_t>(0);
+    constexpr uint32_t grid_x = get_compile_time_arg_val(2);
+    // Core i of the grid (row-major) is a sender for i < senders, else a column core.
+    const uint32_t role = get_absolute_logical_y() * grid_x + get_absolute_logical_x() < senders ? 0 : 1;
 
     compute_kernel_hw_startup(cb_zero, cb_zero, cb_hi);
     cb_wait_front(cb_zero, 1);

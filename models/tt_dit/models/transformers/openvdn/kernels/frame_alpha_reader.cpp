@@ -10,10 +10,12 @@
 // `[1, 1, 1, C]`, row 0 copied to all rows), zeros when the column is a padded head's (pad); then it hands the
 // compute the senders' partial sums (semaphore 0 counts them) and the column cores' sums (semaphore 1).
 //
-// Compile-time args: the tensor accessor args of mean, down, up, bias, scale.
-// Common runtime args: their addresses.
-// Runtime args: role (0 sender, 1 column core), then sender: k0, kg, k tiles of hidden, mean row tiles, mean rows; column core: jg, pad,
-// column tiles of C, senders.
+// Compile-time args: senders, kg, k tiles of hidden, grid width, then the tensor accessor args of mean, down, up,
+// bias, scale.
+// Common runtime args: their addresses, mean row tiles, the first column tile of this mesh position (p 8), column
+// tiles of C.
+// No per-core args: core i of the grid (row-major) is sender i (k0 = i kg) for i < senders, else column core
+// j = i - senders (jg = first column tile + j, a padded head's when jg >= column tiles of C).
 
 #include <stdint.h>
 
@@ -63,9 +65,14 @@ void kernel_main() {
     const uint32_t up_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t bias_addr = get_common_arg_val<uint32_t>(3);
     const uint32_t scale_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t role = get_arg_val<uint32_t>(0);
+    constexpr uint32_t senders = get_compile_time_arg_val(0);
+    constexpr uint32_t kg = get_compile_time_arg_val(1);
+    constexpr uint32_t kt = get_compile_time_arg_val(2);
+    constexpr uint32_t grid_x = get_compile_time_arg_val(3);
+    const uint32_t index = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
+    const uint32_t role = index < senders ? 0 : 1;
 
-    constexpr auto mean_args = TensorAccessorArgs<0>();
+    constexpr auto mean_args = TensorAccessorArgs<4>();
     constexpr auto down_args = TensorAccessorArgs<mean_args.next_compile_time_args_offset()>();
     constexpr auto up_args = TensorAccessorArgs<down_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<up_args.next_compile_time_args_offset()>();
@@ -78,9 +85,7 @@ void kernel_main() {
     zero.push_back(1);
 
     if (role == 0) {
-        const uint32_t k0 = get_arg_val<uint32_t>(1);
-        const uint32_t kg = get_arg_val<uint32_t>(2);
-        const uint32_t kt = get_arg_val<uint32_t>(3);
+        const uint32_t k0 = index * kg;
         DataflowBuffer mean_buf(cb_mean);
         DataflowBuffer down_buf(cb_down);
         const auto mean = TensorAccessor(mean_args, mean_addr);
@@ -92,7 +97,7 @@ void kernel_main() {
         // its own input row, so they only reach la's padding rows, and the gather's selectors are zero there (a zero
         // operand gives a zero product in the matrix unit whatever the other). Row tile by row tile, so the compute
         // splits row tile 0 while row tile 1 is still in flight.
-        const uint32_t mean_row_tiles = get_arg_val<uint32_t>(4);  // 1 or 2; a missing second row tile reads as zero
+        const uint32_t mean_row_tiles = get_common_arg_val<uint32_t>(5);  // 1 or 2; a missing second one reads as 0
         for (uint32_t r = 0; r < 2; ++r) {
             mean_buf.reserve_back(kg);
             for (uint32_t k = 0; k < kg; ++k) {
@@ -114,10 +119,9 @@ void kernel_main() {
         return;
     }
 
-    const uint32_t jg = get_arg_val<uint32_t>(1);
-    const bool pad = get_arg_val<uint32_t>(2) != 0;
-    const uint32_t ct = get_arg_val<uint32_t>(3);
-    const uint32_t senders = get_arg_val<uint32_t>(4);
+    const uint32_t jg = get_common_arg_val<uint32_t>(6) + index - senders;
+    const uint32_t ct = get_common_arg_val<uint32_t>(7);
+    const bool pad = jg >= ct;
     DataflowBuffer up_buf(cb_up);
     DataflowBuffer bias_buf(cb_bias);
     DataflowBuffer scale_buf(cb_scale);
