@@ -435,7 +435,8 @@ DataType compute_b_dtype(
     if (b.has_value()) {
         return b->dtype();
     }
-    if (operation_attributes.is_quant_op) {
+    // A quant op's scale, and an ldexp exponent, which a narrower format would round (252.5 is not a bfloat16).
+    if (operation_attributes.is_quant_op || operation_attributes.binary_op_type == BinaryOpType::LDEXP) {
         return DataType::FLOAT32;
     }
     if (CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a.dtype())) {
@@ -907,7 +908,8 @@ void for_each_core_runtime_args(
             : pack_scalar_runtime_arg(
                   *operation_attributes.scalar,
                   CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a.dtype()) ? DataType::INT32
-                                                                                                      : a.dtype(),
+                  : operation_attributes.binary_op_type == BinaryOpType::LDEXP ? DataType::FLOAT32
+                                                                               : a.dtype(),
                   rt_is_quant_op);
 
     // Row broadcast column group: 1 for small shares, kMaxColGroup for large; 0 = page order.

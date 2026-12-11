@@ -34,7 +34,7 @@ grid: finite values and +0, no -0, inf, or NaN. In-place ops share the range.
 
   op                    a                              b or weight
   ────────────────────  ─────────────────────────────  ──────────────────────────
-  ldexp                 full grid                      [-126, 127]
+  ldexp                 full grid                      [-126, 127], then the rest
   logaddexp             [-80, 80]                      [-80, 80]
   logaddexp2            [-120, 120]                    [-120, 120]
   squared_difference    [-1e19, 1e19]                  [-1e19, 1e19]
@@ -44,13 +44,13 @@ grid: finite values and +0, no -0, inf, or NaN. In-place ops share the range.
   prelu                 full grid                      full grid, one per channel
 
   Outside that range the chain has already flushed or overflowed, and a
-  separate test pins it: ldexp for b < -126 and b > 127, hypot on the full
-  grid, xlogy for b <= 0. The others stop at the bound.
+  separate test pins it: hypot on the full grid, xlogy for b <= 0. ldexp is
+  checked for b < -126 and b > 127 against the same exact product. The others
+  stop at the bound.
 
 Most of these are lowered to a pre-op / binary / post-op chain rather than a
 single SFPU instruction (see OpConfig::OpConfig in binary_ng_utils.cpp), so
-they inherit the domain of their pre-op. ldexp cannot see a scale factor its
-EXP2 pre-op cannot represent; logaddexp cannot see a sum its EXP pre-op
+they inherit the domain of their pre-op. logaddexp cannot see a sum its EXP pre-op
 overflowed; hypot cannot see an operand its SQUARE pre-op flushed to zero. The
 sweeps below are therefore restricted to the domain where the chain is defined,
 and each op's boundary behavior is pinned by its own test instead of being
@@ -60,7 +60,7 @@ because they carry the same absolute-error profile as the chains.
 
 Accuracy criteria
 ─────────────────
-  ldexp              : ULP <= 3 for b in [-126, 127]; see test_ldexp
+  ldexp              : ULP <= 1 against the exact product; see test_ldexp
   logaddexp          : ULP <= 1 for |golden| >= 1, else abs err <= 2^-6
   logaddexp2         : ULP <= 2 for |golden| >= 1, else abs err <= 2^-5
   squared_difference : ULP <= 3; see test_squared_difference
@@ -70,9 +70,7 @@ Accuracy criteria
   prelu              : exact, outside the product's underflow band
 
 The grids carry +0 but no -0/inf/NaN: these chains do not propagate non-finite
-values the way torch does, and inconsistently so — ldexp(inf, -1) comes back as
-max bfloat16 rather than inf, while ldexp(inf, inf) comes back as 0. Pinning
-that down is a separate contract from measuring accuracy. Ops are swept
+values the way torch does. Pinning that down is a separate contract from measuring accuracy. Ops are swept
 together with their in-place spelling, which shares the kernel and must
 therefore share the thresholds. Tensor-scalar overloads — every op here
 except hypot — are covered by test_tensor_scalar at those same thresholds.
@@ -86,17 +84,19 @@ except hypot — are covered by test_tensor_scalar at those same thresholds.
 # bfloat16 in dest rather than kept in fp32.
 UNDERFLOW_BAND = 2.0**-120
 
-# The exponents EXP2 can turn into a bfloat16 scale factor: outside
-# [-126, 127] the pre-op has already under/overflowed before the multiply
-# sees it.
+# The exponents for which 2**b alone is a normal bfloat16 value. test_ldexp
+# sweeps them; the exponent underflow and overflow tests cover the rest.
 LDEXP_MIN_EXPONENT = -126.0
 LDEXP_MAX_EXPONENT = 127.0
 
-# ldexp and squared_difference both round an intermediate to bfloat16 in dest
-# before the next op (fp32 dest accumulation is off for bf16). The golden
-# rounds that same intermediate — 2**b, or a - b — to bfloat16 on its side.
-# The third ULP is those two roundings, not an fp32 value the golden lacks.
-# Against an fp32 golden both hold at 2.
+# ldexp rounds 2**(b/2) once in fp32, uses it twice, then rounds to bfloat16.
+LDEXP_ULP = 1
+
+# squared_difference rounds an intermediate to bfloat16 in dest before the
+# next op (fp32 dest accumulation is off for bf16). The golden rounds that
+# same intermediate, a - b, to bfloat16 on its side. The third ULP is those
+# two roundings, not an fp32 value the golden lacks. Against an fp32 golden it
+# holds at 2.
 COMPOSITE_INTERMEDIATE_ULP = 3
 
 # SFPU log's error is absolute, not relative, near its zero crossing: it
@@ -143,114 +143,159 @@ def _assert_nonfinite_match(golden, result, desc):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ldexp — a * 2**b, lowered to EXP2(b) followed by an FPU multiply
+# ldexp — a * 2**b, a fused SFPU kernel: (a * 2**(b/2)) * 2**(b/2)
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _ldexp_exact(input_a, input_b):
+    """The float64 product a * 2**b rounded once to bfloat16. 2**b alone overflows float64 from b = 1024, where
+    0 * 2**b is still 0."""
+    product = input_a.double() * torch.exp2(input_b.double())
+    return torch.where(input_a == 0, input_a.double(), product).to(torch.bfloat16)
+
+
+def _check_ldexp(golden, result, desc):
+    """ULP <= 1 against the exactly rounded product, and the absolute tolerance below UNDERFLOW_BAND, where the
+    device flushes subnormals."""
+    _assert_nonfinite_match(golden, result, desc)
+    finite = torch.isfinite(golden)
+    underflow = finite & (golden.abs() < UNDERFLOW_BAND)
+    kept = finite & ~underflow
+    assert kept.any(), f"{desc}: expected some results outside the underflow band"
+    assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=LDEXP_ULP)
+    if underflow.any():
+        assert_allclose(
+            expected_result=golden[underflow], actual_result=result[underflow], rtol=0, atol=4 * SMALLEST_NORMAL_BF16
+        )
 
 
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 def test_ldexp(device, ttnn_op):
-    """a over the full grid, b over the exponents EXP2 can represent.
+    """a over the full grid, b in [-126, 127]; test_ldexp_exponent_underflow and _overflow cover the rest.
 
-    The third ULP is a bfloat16 rounding of the scale. Dest accumulation is
-    off, so EXP2's result is rounded to bfloat16 before the multiply, and
-    torch rounds 2**b to bfloat16 on the golden's side. For a = 5.995e-36 and
-    b = -0.9961 that rounds 2**b from 0.50272 to 0.5, so the golden halves a
-    exactly (2.9975e-36) where the device returns 3.0328e-36, and the true
-    3.0056e-36 sits between them. Against an fp32 golden the sweep holds at
-    2 ULP.
-
-    Both saturation directions are the FPU multiply's, already documented for
-    ttnn.multiply in category 1:
-
-    1) Overflow-to-zero: once the product's exponent runs past ~145 the FPU
-       dest packs +0 while torch saturates to ±inf (1716 pairs here, e.g.
-       a = 1.511e23 = 2^77 with b = 68).
-    2) Overflow-to-inf: the FPU overflows where IEEE RNE still returns ±max
-       bf16, because the exact product sits below the midpoint between max and
-       the next binade (8 pairs, all a = ±max bf16 with b ~= 0.0039, i.e.
-       a * 1.0027).
-
-    Below UNDERFLOW_BAND the product is only accurate to an absolute tolerance:
-    the worst case is a = ±2.342e-38 with b ~= -0.001, where the true result is
-    still the same normal value but the device packs +0 (2.64e-38 of error).
+    2**(b/2) rounds once in fp32 and counts twice, then the product rounds once to bfloat16, so a result lands within
+    one ULP of the exactly rounded product. Overflow gives ±inf where the product does, rather than the +0 the
+    EXP2-and-FPU-multiply lowering gave for an exponent past ~145 (1716 pairs here).
     """
     input_a, input_b = pairwise_from_values(
         binary_grid_values(), binary_grid_values(LDEXP_MIN_EXPONENT, LDEXP_MAX_EXPONENT)
     )
-    golden, result = run_binary(device, ttnn_op, input_a, input_b)
-
-    overflow_to_zero = torch.isinf(golden) & (result == 0)
-    # An empty mask rewrites nothing. The infs then match on sign and the finite
-    # slice drops them, so this saturation could disappear without a failure.
-    assert overflow_to_zero.any(), "expected the FPU overflow-to-zero pairs in this sweep"
-    result = torch.where(overflow_to_zero, golden, result)
-    overflow_to_inf = (
-        (golden.abs() == MAX_BF16) & torch.isinf(result) & (torch.signbit(golden) == torch.signbit(result))
-    )
-    assert overflow_to_inf.any(), "expected the FPU overflow-to-inf pairs in this sweep"
-    result = torch.where(overflow_to_inf, golden, result)
-    _assert_nonfinite_match(golden, result, ttnn_op.__name__)
-
-    finite = torch.isfinite(golden)
-    underflow = finite & (golden.abs() < UNDERFLOW_BAND)
-    assert underflow.any(), "expected the underflow band to be non-empty for this sweep"
-
-    assert_with_ulp(
-        expected_result=golden[finite & ~underflow],
-        actual_result=result[finite & ~underflow],
-        ulp_threshold=COMPOSITE_INTERMEDIATE_ULP,
-    )
-    assert_allclose(
-        expected_result=golden[underflow], actual_result=result[underflow], rtol=0, atol=4 * SMALLEST_NORMAL_BF16
-    )
+    _, result = run_binary(device, ttnn_op, input_a, input_b)
+    golden = _ldexp_exact(input_a, input_b)
+    assert torch.isinf(golden).any(), "expected overflowing products in this sweep"
+    _check_ldexp(golden, result, ttnn_op.__name__)
 
 
 def test_ldexp_exponent_underflow(device):
-    """b < -126 is outside EXP2's range, so the pre-op delivers 0 to the
-    multiply and ldexp returns exactly 0 for every a — including the 3251
-    pairs whose true result is a normal value as large as 1.4 (a = ±max bf16
-    with b = -127.5). This is a property of the lowering, not of the inputs,
-    which is why test_ldexp stops at -126 rather than masking it."""
+    """b < -126, where 2**b alone is 0 in bfloat16 although a * 2**b may not be: the 3251 pairs whose result is a
+    normal value, as large as 1.4 (a = ±max bf16 with b = -127.5), come back as that value."""
     input_a, input_b = pairwise_from_values(
         binary_grid_values(), binary_grid_values(high=LDEXP_MIN_EXPONENT - 0.5, include_zero=False)
     )
     result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
-
-    golden = torch.ldexp(input_a, input_b)
-    assert (golden != 0).any(), "expected some representable results in the EXP2 underflow region"
-    assert_equal(torch.zeros_like(result), result)
+    golden = _ldexp_exact(input_a, input_b)
+    assert (golden.abs() >= UNDERFLOW_BAND).any(), "expected normal results below b = -126"
+    _check_ldexp(golden, result, "ldexp exponent underflow")
 
 
 def test_ldexp_exponent_overflow(device):
-    """b > 127, the half of EXP2's range test_ldexp does not cover.
-
-    EXP2's bf16 path clamps the biased exponent at 255, so every b >= 128
-    delivers the same scale as b == 128. The product is ldexp(a, 128), not
-    ldexp(a, b): 2^-126 * 2^128 comes back as 4, while a standalone exp2(128)
-    is already +inf. 127.5 is the one grid value above 127 whose scale is
-    still the real 2^b.
-
-    Overflow-to-zero is the same FPU multiply case test_ldexp masks (golden
-    ±inf, device +0). Everything else, including the sign of the infs that
-    remain, matches that saturated golden exactly.
-    """
+    """b > 127, where 2**b alone is past the bfloat16 range although a * 2**b may not be: 2^-126 * 2^128 is 4."""
     input_a, input_b = pairwise_from_values(
         binary_grid_values(), binary_grid_values(low=LDEXP_MAX_EXPONENT + 0.5, include_zero=False)
     )
     result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = _ldexp_exact(input_a, input_b)
+    assert torch.isfinite(golden[input_b >= 128]).any(), "expected finite results above b = 127"
+    _check_ldexp(golden, result, "ldexp exponent overflow")
 
-    assert (input_b >= 128).any() and (input_b < 128).any(), "expected both the saturated and the 127.5 scales"
-    saturated_b = torch.where(input_b >= 128, torch.full_like(input_b, 128.0), input_b)
-    golden = torch.ldexp(input_a.double(), saturated_b.double()).to(torch.bfloat16)
 
-    overflow_to_zero = torch.isinf(golden) & (result == 0)
-    assert overflow_to_zero.any(), "expected the FPU overflow-to-zero pairs in this sweep"
-    result = torch.where(overflow_to_zero, golden, result)
-    _assert_nonfinite_match(golden, result, "ldexp exponent overflow")
+def test_ldexp_exponent_below_minus_252(device):
+    """b in [-254, -252] and below, where 2**(b/2) alone is subnormal: ldexp(2^127, -253) is the normal 2^-126,
+    not 0, and ldexp(±inf, b) stays ±inf."""
+    a_vals = torch.tensor(
+        [2.0**127, -(2.0**127), 3.0e38, -3.0e38, 2.0**126, 1.0, 0.0, float("inf"), -float("inf")]
+    )
+    b_vals = torch.tensor([-252.0, -253.0, -254.0, -1000.0])
+    input_a, input_b = pairwise_from_values(a_vals.to(torch.bfloat16), b_vals.to(torch.bfloat16))
+    result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = _ldexp_exact(input_a, input_b)
+    _assert_nonfinite_match(golden, result, "ldexp b <= -252")
+    normal = torch.isfinite(golden) & (golden.abs() >= SMALLEST_NORMAL_BF16)
+    assert normal[input_b == -253].any(), "expected normal results at b = -253"
+    assert torch.equal(result[normal], golden[normal]), "ldexp b <= -252: normal results"
+    assert (result[torch.isfinite(golden) & ~normal] == 0).all(), "ldexp b <= -252: subnormal results flush to 0"
 
-    finite = torch.isfinite(golden)
-    assert finite.any(), "expected some products to stay finite under the saturated scale"
-    assert_with_ulp(expected_result=golden[finite], actual_result=result[finite], ulp_threshold=0)
+
+def test_ldexp_nonfinite_exponent(device):
+    """A non-finite b gives the limit of a * 2**b over finite b: b = +inf scales a nonzero a to ±inf and keeps a
+    zero, b = -inf flushes a finite a to a zero and keeps ±inf. A bfloat16 DST holds no NaN, so 0 * 2**inf and
+    inf * 2**-inf are not NaN as in the float32 test."""
+    inf = float("inf")
+    a_vals = torch.tensor([0.0, -0.0, 1.0, -3.0, 2.0**-126, 3.0e38, inf, -inf])
+    b_vals = torch.tensor([inf, -inf, 0.0, -1000.0, 1000.0])
+    input_a, input_b = pairwise_from_values(a_vals.to(torch.bfloat16), b_vals.to(torch.bfloat16))
+    result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = torch.where(
+        torch.isinf(input_b) & ((input_a == 0) | torch.isinf(input_a)),
+        input_a,
+        _ldexp_exact(input_a, torch.nan_to_num(input_b, posinf=1000.0, neginf=-1000.0)),
+    )
+    _assert_nonfinite_match(golden, result, "ldexp non-finite b")
+    assert torch.equal(result[torch.isfinite(golden)], golden[torch.isfinite(golden)]), "ldexp non-finite b"
+
+
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+@pytest.mark.parametrize("scalar", [float("inf"), -float("inf"), 300.0, -300.0, 253.999, 0.00390625])
+def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
+    """A scalar outside [-126, 127], or one whose 2**scalar rounds to 1 in bfloat16, runs the fused kernel's float32
+    body, rounding once:
+    ldexp(±0, 253.999) stays 0 and ldexp(max bfloat16, 1/256) rounds to inf. The bfloat16 output holds no NaN and no
+    -0: 0 * 2**inf and inf * 2**-inf (NaN in float32) come back as inf, and a zero as +0."""
+    inf = float("inf")
+    bf16_max = torch.finfo(torch.bfloat16).max
+    specials = torch.tensor([0.0, -0.0, inf, -inf, bf16_max, -bf16_max], dtype=torch.bfloat16)
+    input_a = torch.cat([_ldexp_kernel_grid(), specials]).reshape(1, -1)
+    tt_a = to_tt_tensor(input_a, device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, scalar)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, scalar))
+    a = input_a.double()
+    golden = a * torch.tensor(scalar).double().exp2()
+    golden = torch.where(a == 0, a * (0.0 if scalar == -inf else 1.0), golden)
+    if scalar == inf:
+        golden = torch.where(a == 0, torch.full_like(a, inf), golden)
+    golden = golden.to(torch.bfloat16)
+    nan_golden = torch.isnan(golden)
+    assert torch.isinf(result[nan_golden]).all(), f"ldexp(tensor, {scalar}): a NaN product comes back as inf"
+    kept = ~nan_golden
+    if (torch.isfinite(golden[kept]) & (golden[kept].abs() >= UNDERFLOW_BAND)).any():
+        _check_ldexp(golden[kept], result[kept], f"{ttnn_op.__name__}(tensor, {scalar})")
+    else:
+        assert torch.equal(result[kept], golden[kept]), f"ldexp(tensor, {scalar}): every result flushes or is inf"
+
+
+def test_ldexp_mixed_dtype_rejected(device):
+    """LDEXP takes same-dtype pairs only, so every accepted pair reaches the fused kernel rather than EXP2 and a
+    multiply."""
+    tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
+    tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
+    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+        ttnn.ldexp(tt_a, tt_b)
+
+
+def test_ldexp_bfloat8_b(device):
+    """bfloat8_b operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact product of the
+    values the operands hold, written as bfloat16."""
+    generator = torch.Generator().manual_seed(0)
+    input_a = (torch.rand((64, 64), generator=generator) * 200 - 100).to(torch.bfloat16)
+    input_b = torch.randint(-140, 140, (64, 64), generator=generator).to(torch.bfloat16)
+    tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(input_b, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.ldexp(tt_a, tt_b, dtype=ttnn.bfloat16))
+    golden = _ldexp_exact(ttnn.to_torch(tt_a), ttnn.to_torch(tt_b))
+    _check_ldexp(golden, result, "ldexp bfloat8_b")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -586,26 +631,23 @@ def _run_scalar(device, ttnn_op, values, scalar):
     return input_a, golden, result
 
 
-def _check_ldexp_scalar(golden, result, desc, scalar):
-    # scalar == 127 is the only value in this sweep whose product overflows the
-    # FPU multiply (golden ±inf, device +0). scalar == -126 and scalar == 1 do
-    # not, and none of the three hit overflow-to-inf (golden at ±max bf16,
-    # device ±inf). Those empty masks are not rewritten: a rewrite would hide
-    # a saturation this sweep does not have.
-    if scalar == 127.0:
-        overflow_to_zero = torch.isinf(golden) & (result == 0)
-        assert overflow_to_zero.any(), f"{desc}: expected the FPU overflow-to-zero pairs in this sweep"
-        result = torch.where(overflow_to_zero, golden, result)
-    _assert_nonfinite_match(golden, result, desc)
-    finite = torch.isfinite(golden)
-    underflow = finite & (golden.abs() < UNDERFLOW_BAND)
-    kept = finite & ~underflow
-    assert kept.any(), f"{desc}: expected some results outside the underflow band"
-    assert underflow.any(), f"{desc}: expected the underflow band to be non-empty"
-    assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=COMPOSITE_INTERMEDIATE_ULP)
-    assert_allclose(
-        expected_result=golden[underflow], actual_result=result[underflow], rtol=0, atol=4 * SMALLEST_NORMAL_BF16
-    )
+def _ldexp_scalar_on_host(scalar):
+    """A scalar exponent in [-126, 127] is a multiply by 2**scalar on the host, unless 2**scalar rounds to 1 in
+    bfloat16 for a nonzero scalar; any other runs the fused kernel, which reads the exponent as float32 and so
+    computes in float32."""
+    return -126 <= scalar <= 127 and (scalar == 0 or torch.tensor(2.0**scalar).to(torch.bfloat16).item() != 1.0)
+
+
+def _ldexp_kernel_grid():
+    """The grid for a scalar on the fused kernel. A bfloat16 value below about 2^-115 does not reach its float32 DEST
+    as itself (#68872), so those inputs are left out, as in the float32-output tests."""
+    values = binary_grid_values()
+    return values[(values == 0) | (values.abs() >= 2.0**-112)]
+
+
+def _check_ldexp_scalar(input_a, result, desc, scalar):
+    # The host multiply and the fused kernel are both checked against the exactly rounded product.
+    _check_ldexp(_ldexp_exact(input_a, torch.tensor(scalar)), result, desc)
 
 
 def _check_logaddexp_scalar(golden, result, desc, ulp_threshold, small_atol):
@@ -659,6 +701,13 @@ def _check_prelu_scalar(input_a, golden, result):
         (ttnn.ldexp, "ldexp", -126.0),
         (ttnn.ldexp, "ldexp", 127.0),
         (ttnn.ldexp_, "ldexp", 1.0),
+        (ttnn.ldexp, "ldexp", 0.3),
+        (ttnn.ldexp, "ldexp", -127.5),
+        (ttnn.ldexp, "ldexp", 200.25),
+        (ttnn.ldexp_, "ldexp", -200.0),
+        (ttnn.ldexp, "ldexp", 230.5),
+        (ttnn.ldexp_, "ldexp", -245.5),
+        (ttnn.ldexp, "ldexp", 238.0),
         (ttnn.logaddexp, "logaddexp", -80.0),
         (ttnn.logaddexp, "logaddexp", 0.0),
         (ttnn.logaddexp_, "logaddexp", 80.0),
@@ -686,7 +735,7 @@ def test_tensor_scalar(device, ttnn_op, kind, scalar):
     has no scalar overload.
     """
     domains = {
-        "ldexp": binary_grid_values(),
+        "ldexp": binary_grid_values() if kind != "ldexp" or _ldexp_scalar_on_host(scalar) else _ldexp_kernel_grid(),
         "logaddexp": binary_grid_values(-80.0, 80.0),
         "logaddexp2": binary_grid_values(-120.0, 120.0),
         "squared_difference": binary_grid_values(-1.0e19, 1.0e19),
@@ -697,7 +746,7 @@ def test_tensor_scalar(device, ttnn_op, kind, scalar):
     input_a, golden, result = _run_scalar(device, ttnn_op, domains[kind], scalar)
     desc = f"{ttnn_op.__name__}(tensor, {scalar})"
     if kind == "ldexp":
-        _check_ldexp_scalar(golden, result, desc, scalar)
+        _check_ldexp_scalar(input_a, result, desc, scalar)
     elif kind == "logaddexp":
         _check_logaddexp_scalar(golden, result, desc, ulp_threshold=1, small_atol=2.0**-6)
     elif kind == "logaddexp2":

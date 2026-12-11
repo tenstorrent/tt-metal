@@ -254,10 +254,16 @@ OpConfig::OpConfig(
             process_rhs = unary::UnaryOpType::NEZ;
             postprocess = unary::UnaryOpType::NEZ;
             break;
-        // a * (2**b)
+        // a * (2**b), in the fused SFPU kernel, which adds b to a's exponent so that 2**b is never formed on its own.
+        // There is no FPU form: EXP2 of b and then a multiply is 0 below b = -126 and saturated from 128 even where
+        // a * 2**b is a normal value. LDEXP takes same-dtype float pairs only, all of which the SFPU gate accepts, so the
+        // throw keeps a future widening of either set from bringing that chain back.
         case BinaryOpType::LDEXP:
-            process_rhs = unary::UnaryOpType::EXP2;
-            binary_op = EnumT::MUL;
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::LDEXP;
+            } else {
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
+            }
             break;
         // max(a, b) + log1p(exp(-|a - b|)), in the fused SFPU kernel. There is no FPU form:
         // the composed log(exp(a) + exp(b)) overflows at |x| > 88.7 even though the result
@@ -509,6 +515,7 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
         case LCM: return {"lcm_tile_init();", "lcm_tile"};
         case LOGADDEXP: return {"logaddexp_binary_tile_init();", "logaddexp_binary_tile"};
         case LOGADDEXP2: return {"logaddexp2_binary_tile_init();", "logaddexp2_binary_tile"};
+        case LDEXP: return {"ldexp_binary_tile_init();", "ldexp_binary_tile"};
         case LEFT_SHIFT:
             return {
                 "binary_shift_tile_init();",
