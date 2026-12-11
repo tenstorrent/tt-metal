@@ -250,7 +250,7 @@ class ErgoMoE:
             emb_dim=hidden,
             cluster_axis=0,
             num_links=ccl_manager.num_links,
-            topology=ttnn.Topology.Linear,
+            topology=ccl_manager.topology,
             subdevice_id=dispatch_sub_device,
         )
         self.combine = TtCombineModule(
@@ -262,7 +262,7 @@ class ErgoMoE:
             seq_len_per_chip=seq_len_per_chip,
             cluster_axis=0,
             num_links=ccl_manager.num_links,
-            topology=ttnn.Topology.Linear,
+            topology=ccl_manager.topology,
             init_zeros=False,
         )
         self.reduce = TtReduceModule(
@@ -270,7 +270,7 @@ class ErgoMoE:
             topk_dim=3,
             cluster_axis=1,
             num_links=ccl_manager.num_links,
-            topology=ttnn.Topology.Linear,
+            topology=ccl_manager.topology,
         )
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(
