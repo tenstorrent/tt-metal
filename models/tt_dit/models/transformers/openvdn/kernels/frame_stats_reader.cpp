@@ -15,9 +15,11 @@
 //
 // Compile-time args: the tensor accessor args of key, value, beta.
 // Common runtime args: key, value, beta addresses.
-// Runtime args: first unit, number of units, S (rows), RT (row tiles), row_tile0,
-// stride_tiles, width (beta column tiles), units_per_frame, head0, heads (beta's real heads), batch (row tiles
-// read per barrier, dividing the compute's chunk).
+// Runtime args: S (rows), RT (row tiles), row_tile0, stride_tiles, width (beta column tiles), units_per_frame, head0,
+// heads (beta's real heads), batch (row tiles read per barrier, dividing the compute's chunk), number of segments,
+// then per segment (in the compute's order) unit, first row tile, row tiles, finish, partials received. After a
+// finishing segment the reader waits for each partial's semaphore (raised by the sender once its 26 tiles landed in
+// this core's inbox buffer) and hands the inbox to the compute.
 
 #include <stdint.h>
 
@@ -36,23 +38,24 @@ constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t FACE_BYTES = 512;  // 16 x 16 bf16
 constexpr uint32_t FACE_ELEMS = 256;
 constexpr uint32_t FACE_ROW_ELEMS = 16;
+constexpr uint32_t cb_in[2] = {26, 27};
+constexpr uint32_t ACC_TILES = 26;
 }  // namespace
 
 void kernel_main() {
     const uint32_t k_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t v_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t beta_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t first = get_arg_val<uint32_t>(0);
-    const uint32_t count = get_arg_val<uint32_t>(1);
-    const uint32_t rows = get_arg_val<uint32_t>(2);
-    const uint32_t rt = get_arg_val<uint32_t>(3);
-    const uint32_t row_tile0 = get_arg_val<uint32_t>(4);
-    const uint32_t stride_tiles = get_arg_val<uint32_t>(5);
-    const uint32_t width = get_arg_val<uint32_t>(6);
-    const uint32_t units_per_frame = get_arg_val<uint32_t>(7);
-    const uint32_t head0 = get_arg_val<uint32_t>(8);
-    const uint32_t heads = get_arg_val<uint32_t>(9);
-    const uint32_t BATCH = get_arg_val<uint32_t>(10);  // row tiles per barrier (<= 4: the scratch holds their faces)
+    const uint32_t rows = get_arg_val<uint32_t>(0);
+    const uint32_t rt = get_arg_val<uint32_t>(1);
+    const uint32_t row_tile0 = get_arg_val<uint32_t>(2);
+    const uint32_t stride_tiles = get_arg_val<uint32_t>(3);
+    const uint32_t width = get_arg_val<uint32_t>(4);
+    const uint32_t units_per_frame = get_arg_val<uint32_t>(5);
+    const uint32_t head0 = get_arg_val<uint32_t>(6);
+    const uint32_t heads = get_arg_val<uint32_t>(7);
+    const uint32_t BATCH = get_arg_val<uint32_t>(8);  // row tiles per barrier (<= 4: the scratch holds their faces)
+    const uint32_t segments = get_arg_val<uint32_t>(9);
 
     constexpr auto k_args = TensorAccessorArgs<0>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -81,7 +84,17 @@ void kernel_main() {
     scratch.reserve_back(1);  // the two beta faces holding the column, never pushed
     const auto* faces = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch.get_write_ptr());
 
-    for (uint32_t u = first; u < first + count; ++u) {
+    DataflowBuffer inbox0(cb_in[0]);
+    DataflowBuffer inbox1(cb_in[1]);
+    inbox0.reserve_back(ACC_TILES);  // the senders write into them; pushed once their tiles have landed
+    inbox1.reserve_back(ACC_TILES);
+
+    for (uint32_t g = 0; g < segments; ++g) {
+        const uint32_t u = get_arg_val<uint32_t>(10 + 5 * g);
+        const uint32_t s_first = get_arg_val<uint32_t>(11 + 5 * g);
+        const uint32_t s_end = s_first + get_arg_val<uint32_t>(12 + 5 * g);
+        const bool finish = get_arg_val<uint32_t>(13 + 5 * g) != 0;
+        const uint32_t partials = get_arg_val<uint32_t>(14 + 5 * g);
         const uint32_t head = head0 + u % units_per_frame;
         const bool real_head = head < heads;
         const uint32_t col = head % 32;
@@ -89,8 +102,8 @@ void kernel_main() {
         const uint32_t elem = col % 16;
         const uint32_t beta_row_tile = row_tile0 + (u / units_per_frame) * stride_tiles;
         // BATCH row tiles per barrier, so about BATCH x 17 KB are in flight per core.
-        for (uint32_t s0 = 0; s0 < rt; s0 += BATCH) {
-            const uint32_t n = rt - s0 < BATCH ? rt - s0 : BATCH;
+        for (uint32_t s0 = s_first; s0 < s_end; s0 += BATCH) {
+            const uint32_t n = s_end - s0 < BATCH ? s_end - s0 : BATCH;
             k_buf.reserve_back(n * HEAD_TILES);
             v_buf.reserve_back(n * HEAD_TILES);
             bt_buf.reserve_back(n);
@@ -135,6 +148,14 @@ void kernel_main() {
             k_buf.push_back(n * HEAD_TILES);
             v_buf.push_back(n * HEAD_TILES);
             bt_buf.push_back(n);
+        }
+        if (finish) {
+            for (uint32_t p = 0; p < partials; ++p) {
+                auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p));
+                noc_semaphore_wait(sem, 1);
+                noc_semaphore_set(sem, 0);
+                (p == 0 ? inbox0 : inbox1).push_back(ACC_TILES);
+            }
         }
     }
 }

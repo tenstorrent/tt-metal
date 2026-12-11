@@ -22,7 +22,12 @@
 // Rows are taken CHUNK row tiles at a time: prep of the chunk, then 7 DST groups of up to 4 fp32 tiles
 // (A_{0..3,3}; A_{0..2,2} + A_{0,0}; A_{0,1}, A_{1,1}; B_{0..3,J} for each J).
 //
-// Compile-time args: CHUNK (row tiles per chunk). Runtime args: number of units, RT (row tiles per unit).
+// The row tiles of all units are dealt to the cores in whole chunks, so a unit can span cores: each core works through
+// its segments (a run of chunks of one unit), the one holding a unit's last chunk finishes it, the others send it
+// their partial sums (writer) and it adds them before writing A and B. A core does its sending segment first, so the
+// partial sums arrive while the finishing core still works.
+//
+// Compile-time args: CHUNK (row tiles per chunk). Runtime args: see kernel_main.
 
 #include <cstdint>
 
@@ -53,7 +58,9 @@ constexpr uint32_t cb_lo = 9;
 constexpr uint32_t cb_vb = 10;
 // fp32
 constexpr uint32_t cb_out = 16;
-constexpr uint32_t cb_acc = 24;  // unpacked to DST
+constexpr uint32_t cb_acc = 24;   // a unit this core finishes; unpacked to DST
+constexpr uint32_t cb_part = 25;  // partial sums of a unit another core finishes (sent by the writer)
+constexpr uint32_t cb_in[2] = {26, 27};  // partial sums received from other cores; unpacked to DST
 
 // Accumulators: A_{I,J} (I <= J) at J (J + 1) / 2 + I, B_{I,J} at 10 + 4 J + I.
 constexpr uint32_t A_TILES = 10;
@@ -90,8 +97,6 @@ ALWI void mm_a(uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
     mm_rows<MathFidelity::HiFi3>(cb_hi, i0, j, d, rt, n);
     mm_rows<MathFidelity::LoFi>(cb_lo, i0, j, d, rt, n);
 }
-
-ALWI void pack_acc(uint32_t d, uint32_t index) { pack_tile<true>(d, cb_acc, index); }
 
 ALWI void copy_to(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -164,12 +169,13 @@ ALWI void prep_row(uint32_t s) {
     cb_pop_front(cb_bt, 1);
 }
 
-// The chunk's contribution to the 26 accumulators (overwriting them for the first chunk).
-ALWI void accumulate_chunk(uint32_t n, bool first) {
+// The chunk's contribution to the 26 accumulators in `acc` (overwriting them for the first chunk).
+ALWI void accumulate_chunk(uint32_t n, bool first, uint32_t acc) {
     DeviceZoneScopedN("STATS-MM");
+    const auto pack_acc = [acc](uint32_t d, uint32_t index) { pack_tile<true>(d, acc, index); };
     cb_wait_front(cb_lo, n * NT);
     cb_wait_front(cb_vb, n * NT);
-    pack_reconfig_data_format(cb_acc);
+    pack_reconfig_data_format(acc);
     pack_reconfig_l1_acc(first ? 0 : 1);
 
     tile_regs_acquire();
@@ -267,26 +273,57 @@ ALWI void emit_unit() {
     pack_reconfig_data_format(cb_hi);
 }
 
+// Add the partial sums another core sent (in `in`, pushed by the reader once they landed) to the accumulators.
+ALWI void add_partials(uint32_t in) {
+    DeviceZoneScopedN("STATS-REDUCE");
+    cb_wait_front(in, ACC_TILES);
+    pack_reconfig_data_format(cb_acc);
+    pack_reconfig_l1_acc(1);
+    for (uint32_t t = 0; t < ACC_TILES; ++t) {
+        tile_regs_acquire();
+        copy_to(in, t, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile<true>(0, cb_acc, t);
+        tile_regs_release();
+    }
+    pack_reconfig_l1_acc(0);
+    pack_reconfig_data_format(cb_hi);
+    reconfig_data_format_srca(cb_k);
+    cb_pop_front(in, ACC_TILES);
+}
+
 }  // namespace
 
+// Runtime args: number of segments, then per segment (in processing order) its chunks, whether this core finishes
+// the unit (1) or sends its partial sums to the core that does (0), and (finishing) how many partials it receives.
 void kernel_main() {
     constexpr uint32_t CHUNK = get_compile_time_arg_val(0);
-    const uint32_t count = get_arg_val<uint32_t>(0);
-    const uint32_t rt = get_arg_val<uint32_t>(1);
+    const uint32_t segments = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(cb_k, cb_bt, cb_hi);
     cb_wait_front(cb_zero, 1);
 
-    for (uint32_t u = 0; u < count; ++u) {
-        cb_reserve_back(cb_acc, ACC_TILES);
-        for (uint32_t s0 = 0; s0 < rt; s0 += CHUNK) {
-            const uint32_t n = rt - s0 < CHUNK ? rt - s0 : CHUNK;
-            for (uint32_t s = 0; s < n; ++s) {
+    for (uint32_t g = 0; g < segments; ++g) {
+        const uint32_t chunks = get_arg_val<uint32_t>(1 + 3 * g);
+        const bool finish = get_arg_val<uint32_t>(2 + 3 * g) != 0;
+        const uint32_t partials = get_arg_val<uint32_t>(3 + 3 * g);
+        const uint32_t acc = finish ? cb_acc : cb_part;
+        cb_reserve_back(acc, ACC_TILES);
+        for (uint32_t c = 0; c < chunks; ++c) {
+            for (uint32_t s = 0; s < CHUNK; ++s) {
                 prep_row(s);
             }
-            accumulate_chunk(n, s0 == 0);
+            accumulate_chunk(CHUNK, c == 0, acc);
         }
-        cb_push_back(cb_acc, ACC_TILES);
-        emit_unit();
+        if (finish) {
+            for (uint32_t p = 0; p < partials; ++p) {
+                add_partials(cb_in[p]);
+            }
+        }
+        cb_push_back(acc, ACC_TILES);
+        if (finish) {
+            emit_unit();
+        }
     }
 }

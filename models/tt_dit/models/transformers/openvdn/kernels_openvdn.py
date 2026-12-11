@@ -13,6 +13,7 @@ accumulated in fp32 DST at HiFi4; sums and scalings in fp32 on the SFPU; fp32 ti
 
 from __future__ import annotations
 
+import collections
 import math
 import os
 
@@ -210,7 +211,7 @@ def delta_solve(
 
 # ---------------------------------------------------------------------------------------------- frame statistics
 
-STATS_CHUNK = 8  # row tiles per chunk: the reader keeps two chunks of key ahead
+STATS_CHUNK = 4  # row tiles per chunk (the unit dealt to cores); the reader keeps two chunks of key ahead
 
 
 def frame_statistics(
@@ -297,28 +298,26 @@ def _frame_stats_mesh_program(
     """One program per head-split position (the whole mesh without `head_split`)."""
     device = key.device()
     frames, heads = key.shape[0], key.shape[1]
-    work = _split_work(device, frames * heads)
-    _, cores = _cores(device, len(work))
+    plan = _frame_stats_plan(device, frames * heads, rt // chunk)
+    _, cores = _cores(device, len(plan))
     row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
+    noc_xy = [device.worker_core_from_logical_core(core) for core, _ in plan]
 
     def program(first_head: int) -> ttnn.ProgramDescriptor:
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for core, first, n in work:
-            reader_rt[core.x][core.y] = [
-                first,
-                n,
-                rows,
-                rt,
-                row_tile0,
-                stride_tiles,
-                width,
-                units_per_frame,
-                first_head,
-                beta_heads,
-                batch,
-            ]
-            writer_rt[core.x][core.y] = [first, n]
-            compute_rt[core.x][core.y] = [n, rt]
+        for core, segments in plan:
+            reader = [rows, rt, row_tile0, stride_tiles, width, units_per_frame, first_head, beta_heads, batch]
+            reader.append(len(segments))
+            writer, compute = [len(segments)], [len(segments)]
+            for unit, c0, nc, finisher, slot, partials in segments:
+                finish = int(finisher is None)
+                reader += [unit, c0 * chunk, nc * chunk, finish, partials]
+                xy = (0, 0) if finish else (noc_xy[finisher].x, noc_xy[finisher].y)
+                writer += [unit, finish, *xy, slot]
+                compute += [nc, finish, partials]
+            reader_rt[core.x][core.y] = reader
+            writer_rt[core.x][core.y] = writer
+            compute_rt[core.x][core.y] = compute
         prog = _frame_stats_program(
             key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0
         )
@@ -354,8 +353,12 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
         _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
         _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
         _cb(16, f32, 32, cores),  # out: a whole unit, so the compute never waits on the writes
-        _cb(24, f32, 26, cores),  # accumulators
+        _cb(24, f32, 26, cores),  # accumulators of a unit this core finishes
+        _cb(25, f32, 26, cores),  # partial sums sent to the finishing core
+        _cb(26, f32, 26, cores),  # partial sums received, two senders at most
+        _cb(27, f32, 26, cores),
     ]
+    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)]
     # DRAM reads from cores spread over the grid are much faster on NoC 0 than on NoC 1 (one endpoint per channel
     # there): 138 against 231 us for this kernel at the production shape. So the reader takes NoC 0, the writer NoC 1.
     read_noc, write_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if reader_noc0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
@@ -382,10 +385,56 @@ def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, co
             core_ranges=cores,
             compile_time_args=[chunk, int(row_mop)],
             runtime_args=compute_rt,
-            config=_compute_config([24]),
+            config=_compute_config([24, 26, 27]),
         ),
     ]
-    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+
+
+def _frame_stats_plan(device: ttnn.MeshDevice, units: int, chunks_per_unit: int) -> list[tuple]:
+    """Deals the units' chunks (row-tile runs) evenly to the cores, in order. Per core `(core, segments)`, each segment
+    `(unit, first chunk, chunks, finisher, slot, partials)`: `finisher` None when this core holds the unit's last
+    chunk and writes A and B (`partials`: how many other cores send it partial sums), else the index into the plan of
+    the core that does, which receives this core's sums in inbox `slot`. A core's sending segment (it can only be its
+    last run) is moved first, so its sums are on their way early."""
+    grid = device.compute_with_storage_grid_size()
+    total = units * chunks_per_unit
+    # At least (C - 1) / 2 chunks a core, so a unit of C chunks spans three cores at most (two inboxes).
+    least = max(1, math.ceil((chunks_per_unit - 1) / 2))
+    count = max(1, min(total // least, grid.x * grid.y))
+    cores, _ = _cores(device, count)
+    base, extra = divmod(total, count)
+    ranges, start = [], 0
+    for i in range(count):
+        n = base + (1 if i < extra else 0)
+        ranges.append((start, start + n))
+        start += n
+    owner = {}  # unit -> index of the core holding its last chunk
+    for i, (lo, hi) in enumerate(ranges):
+        for unit in range(lo // chunks_per_unit, (hi - 1) // chunks_per_unit + 1):
+            if (unit + 1) * chunks_per_unit <= hi:
+                owner[unit] = i
+    received = collections.Counter()
+    plan = []
+    for i, (lo, hi) in enumerate(ranges):
+        segments = []
+        for unit in range(lo // chunks_per_unit, (hi - 1) // chunks_per_unit + 1):
+            c0 = max(lo, unit * chunks_per_unit)
+            c1 = min(hi, (unit + 1) * chunks_per_unit)
+            if owner[unit] == i:
+                segments.append([unit, c0 - unit * chunks_per_unit, c1 - c0, None, 0, 0])
+            else:
+                slot = received[unit]
+                received[unit] += 1
+                assert slot < 2, "frame_statistics: a unit spread over more than three cores"
+                segments.append([unit, c0 - unit * chunks_per_unit, c1 - c0, owner[unit], slot, 0])
+        segments.sort(key=lambda s: s[3] is None)  # the sending segment first
+        plan.append((cores[i], segments))
+    for _, segments in plan:
+        for s in segments:
+            if s[3] is None:
+                s[5] = received[s[0]]
+    return [(core, [tuple(s) for s in segments]) for core, segments in plan]
 
 
 # ---------------------------------------------------------------------------------------------- frame scan
