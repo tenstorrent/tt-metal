@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_common.py:581 x12
+    # models/experimental/bevformer/quasar/tt/tt_common.py:581 x12
     pytest.param(
         (
             T(
@@ -38,7 +38,7 @@ CALLS = [
         None,
         id="tt_common_581",
     ),
-    # tt_common.py:581 x12
+    # models/experimental/bevformer/quasar/tt/tt_common.py:581 x12
     pytest.param(
         (
             T(
@@ -59,7 +59,7 @@ CALLS = [
         None,
         id="tt_common_581_2",
     ),
-    # tt_common.py:581 x12
+    # models/experimental/bevformer/quasar/tt/tt_common.py:581 x12
     pytest.param(
         (
             T(
@@ -80,7 +80,7 @@ CALLS = [
         None,
         id="tt_common_581_3",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -100,7 +100,7 @@ CALLS = [
         None,
         id="tt_fpn_157",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -120,7 +120,7 @@ CALLS = [
         None,
         id="tt_fpn_157_2",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -140,7 +140,7 @@ CALLS = [
         None,
         id="tt_fpn_157_3",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -160,7 +160,7 @@ CALLS = [
         None,
         id="tt_fpn_157_4",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -180,7 +180,7 @@ CALLS = [
         None,
         id="tt_fpn_157_5",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -200,7 +200,7 @@ CALLS = [
         None,
         id="tt_fpn_157_6",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -220,7 +220,7 @@ CALLS = [
         None,
         id="tt_fpn_157_7",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -240,7 +240,7 @@ CALLS = [
         None,
         id="tt_fpn_157_8",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -260,7 +260,7 @@ CALLS = [
         None,
         id="tt_fpn_157_9",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -280,7 +280,7 @@ CALLS = [
         None,
         id="tt_fpn_157_10",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -300,7 +300,7 @@ CALLS = [
         None,
         id="tt_fpn_157_11",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -320,7 +320,7 @@ CALLS = [
         None,
         id="tt_fpn_157_12",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -340,7 +340,7 @@ CALLS = [
         None,
         id="tt_fpn_157_13",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -360,7 +360,7 @@ CALLS = [
         None,
         id="tt_fpn_157_14",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -380,7 +380,7 @@ CALLS = [
         None,
         id="tt_fpn_157_15",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -400,7 +400,7 @@ CALLS = [
         None,
         id="tt_fpn_157_16",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(
@@ -420,7 +420,7 @@ CALLS = [
         None,
         id="tt_fpn_157_17",
     ),
-    # tt_fpn.py:157 x2
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:157 x2
     pytest.param(
         (
             T(

@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import DEVICE, T, c
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="tt_common_453",
     ),
-    # tt_common.py:454 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x2
     pytest.param(
         (
             T(
@@ -55,7 +55,7 @@ CALLS = [
         None,
         id="tt_common_454",
     ),
-    # tt_common.py:453 x3
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x3
     pytest.param(
         (
             T(
@@ -74,7 +74,7 @@ CALLS = [
         None,
         id="tt_common_453_2",
     ),
-    # tt_common.py:454 x8, tt_modulated_deform_conv.py:61 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x8, models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:61 x2
     pytest.param(
         (
             T(
@@ -93,7 +93,7 @@ CALLS = [
         None,
         id="tt_common_454_2",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -112,7 +112,7 @@ CALLS = [
         None,
         id="tt_common_453_3",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -131,7 +131,7 @@ CALLS = [
         None,
         id="tt_common_453_4",
     ),
-    # tt_common.py:454 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x2
     pytest.param(
         (
             T(
@@ -150,7 +150,7 @@ CALLS = [
         None,
         id="tt_common_454_3",
     ),
-    # tt_common.py:453 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x2
     pytest.param(
         (
             T(
@@ -169,7 +169,7 @@ CALLS = [
         None,
         id="tt_common_453_5",
     ),
-    # tt_common.py:454 x5, tt_modulated_deform_conv.py:61 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x5, models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:61 x2
     pytest.param(
         (
             T(
@@ -188,7 +188,7 @@ CALLS = [
         None,
         id="tt_common_454_4",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -207,7 +207,7 @@ CALLS = [
         None,
         id="tt_common_453_6",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -226,7 +226,7 @@ CALLS = [
         None,
         id="tt_common_453_7",
     ),
-    # tt_common.py:453 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x2
     pytest.param(
         (
             T(
@@ -245,7 +245,7 @@ CALLS = [
         None,
         id="tt_common_453_8",
     ),
-    # tt_modulated_deform_conv.py:60 x2
+    # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:60 x2
     pytest.param(
         (
             T(
@@ -264,7 +264,7 @@ CALLS = [
         None,
         id="tt_modulated_deform_conv_60",
     ),
-    # tt_common.py:453 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x2
     pytest.param(
         (
             T(
@@ -283,7 +283,7 @@ CALLS = [
         None,
         id="tt_common_453_9",
     ),
-    # tt_common.py:454 x3
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x3
     pytest.param(
         (
             T(
@@ -302,7 +302,7 @@ CALLS = [
         None,
         id="tt_common_454_5",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -321,7 +321,7 @@ CALLS = [
         None,
         id="tt_common_453_10",
     ),
-    # tt_common.py:453 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x2
     pytest.param(
         (
             T(
@@ -340,7 +340,7 @@ CALLS = [
         None,
         id="tt_common_453_11",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -359,7 +359,7 @@ CALLS = [
         None,
         id="tt_common_453_12",
     ),
-    # tt_modulated_deform_conv.py:60 x2
+    # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:60 x2
     pytest.param(
         (
             T(
@@ -378,7 +378,7 @@ CALLS = [
         None,
         id="tt_modulated_deform_conv_60_2",
     ),
-    # tt_common.py:453 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x2
     pytest.param(
         (
             T(
@@ -397,7 +397,7 @@ CALLS = [
         None,
         id="tt_common_453_13",
     ),
-    # tt_common.py:454 x3
+    # models/experimental/bevformer/quasar/tt/tt_common.py:454 x3
     pytest.param(
         (
             T(
@@ -416,7 +416,7 @@ CALLS = [
         None,
         id="tt_common_454_6",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -435,7 +435,7 @@ CALLS = [
         None,
         id="tt_common_453_14",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -454,7 +454,7 @@ CALLS = [
         None,
         id="tt_common_453_15",
     ),
-    # tt_common.py:453 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:453 x1
     pytest.param(
         (
             T(
@@ -473,7 +473,7 @@ CALLS = [
         None,
         id="tt_common_453_16",
     ),
-    # tt_common.py:60 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x1
     pytest.param(
         (
             T((1, 1, 1, 10), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, None, choices=[0.0, 1.0]),
@@ -483,7 +483,7 @@ CALLS = [
         None,
         id="tt_common_60",
     ),
-    # tt_common.py:60 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x1
     pytest.param(
         (
             T((1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, None, choices=[0.0]),
@@ -493,7 +493,7 @@ CALLS = [
         None,
         id="tt_common_60_2",
     ),
-    # tt_common.py:60 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x1
     pytest.param(
         (
             T((32, 64), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, None, choices=[0.0, 1.0]),
@@ -503,7 +503,7 @@ CALLS = [
         None,
         id="tt_common_60_3",
     ),
-    # tt_common.py:60 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x2
     pytest.param(
         (
             T((1, 1, 32), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, None, choices=[0.0, 1.0]),
@@ -513,7 +513,7 @@ CALLS = [
         None,
         id="tt_common_60_4",
     ),
-    # tt_common.py:60 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x1
     pytest.param(
         (
             T((1, 32, 1, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, None, low=1.0, high=32.0, mean=16.5, std=9.381),
@@ -523,7 +523,7 @@ CALLS = [
         None,
         id="tt_common_60_5",
     ),
-    # tt_common.py:60 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:60 x1
     pytest.param(
         (
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, None, choices=[0.0, 1.0]),
@@ -533,7 +533,7 @@ CALLS = [
         None,
         id="tt_common_60_6",
     ),
-    # tt_perception_transformer.py:156 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:156 x1
     pytest.param(
         (
             T(
@@ -552,7 +552,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_156",
     ),
-    # tt_perception_transformer.py:156 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:156 x1
     pytest.param(
         (
             T(
@@ -571,7 +571,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_156_2",
     ),
-    # tt_perception_transformer.py:156 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:156 x1
     pytest.param(
         (
             T((1, 1, 1, 2), ttnn.DataType.FLOAT32, ttnn.Layout.ROW_MAJOR, None, choices=[0.0]),
@@ -581,7 +581,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_156_3",
     ),
-    # tt_perception_transformer.py:156 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:156 x1
     pytest.param(
         (
             T((1, 1, 1, 40000), ttnn.DataType.UINT32, ttnn.Layout.ROW_MAJOR, None, low=0, high=39999, unique=True),
@@ -591,7 +591,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_156_4",
     ),
-    # tt_perception_transformer.py:156 x1
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:156 x1
     pytest.param(
         (
             T((1, 40000, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, None, choices=[1.0]),

@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import DEVICE, chec
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_common.py:565 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
         (
             (
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="tt_common_565",
     ),
-    # tt_common.py:565 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
         (
             (
@@ -55,7 +55,7 @@ CALLS = [
         None,
         id="tt_common_565_2",
     ),
-    # tt_common.py:565 x3
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x3
     pytest.param(
         (
             (
@@ -74,7 +74,7 @@ CALLS = [
         None,
         id="tt_common_565_3",
     ),
-    # tt_common.py:565 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
         (
             (
@@ -93,7 +93,7 @@ CALLS = [
         None,
         id="tt_common_565_4",
     ),
-    # tt_common.py:565 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x1
     pytest.param(
         (
             (
@@ -112,7 +112,7 @@ CALLS = [
         None,
         id="tt_common_565_5",
     ),
-    # tt_common.py:565 x1
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x1
     pytest.param(
         (
             (
@@ -131,7 +131,7 @@ CALLS = [
         None,
         id="tt_common_565_6",
     ),
-    # tt_common.py:565 x2
+    # models/experimental/bevformer/quasar/tt/tt_common.py:565 x2
     pytest.param(
         (
             (

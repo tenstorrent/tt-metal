@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_nms_free_coder.py:209 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:209 x10
     pytest.param(
         (
             T(
@@ -47,7 +47,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op GE is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B",
         id="tt_nms_free_coder_209",
     ),
-    # tt_nms_free_coder.py:217 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:217 x10
     pytest.param(
         (
             T(
@@ -66,7 +66,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_217",
     ),
-    # tt_nms_free_coder.py:319 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:319 x4
     pytest.param(
         (
             T(
@@ -85,7 +85,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_319",
     ),
-    # tt_nms_free_coder.py:319 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:319 x2
     pytest.param(
         (
             T(

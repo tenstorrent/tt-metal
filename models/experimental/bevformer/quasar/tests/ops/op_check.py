@@ -11,7 +11,14 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.bevformer.quasar.tt.tt_host_fallback import _reason, _tensors, _to_torch, forced, qttnn
+from models.experimental.bevformer.quasar.tt.tt_host_fallback import (
+    _TORCH_DTYPES,
+    _reason,
+    _tensors,
+    _to_torch,
+    forced,
+    qttnn,
+)
 
 PCC = 0.99
 # Largest difference allowed, as a fraction of the largest host value: PCC alone misses a wrong scale or
@@ -20,15 +27,6 @@ MAX_DIFF = 0.1
 
 # Stands for the test's device in a call's arguments.
 DEVICE = object()
-
-_TORCH_DTYPES = {
-    ttnn.bfloat16: torch.bfloat16,
-    ttnn.float32: torch.float32,
-    ttnn.uint32: torch.int64,
-    ttnn.int32: torch.int32,
-    ttnn.uint16: torch.int32,
-    ttnn.uint8: torch.uint8,
-}
 
 
 class T:

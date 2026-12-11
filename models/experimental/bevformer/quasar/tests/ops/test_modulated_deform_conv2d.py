@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_modulated_deform_conv.py:82 x24
+    # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:82 x24
     pytest.param(
         (
             T(
@@ -84,7 +84,7 @@ CALLS = [
         None,
         id="tt_modulated_deform_conv_82",
     ),
-    # tt_modulated_deform_conv.py:82 x24
+    # models/experimental/bevformer/quasar/tt/tt_modulated_deform_conv.py:82 x24
     pytest.param(
         (
             T(

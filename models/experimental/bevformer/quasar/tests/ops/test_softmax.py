@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_ms_deformable_attention.py:85 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:85 x2
     pytest.param(
         (
             T(
@@ -35,7 +35,7 @@ CALLS = [
         "Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32)",
         id="tt_ms_deformable_attention_85",
     ),
-    # tt_ms_deformable_attention.py:531 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:531 x2
     pytest.param(
         (
             T(
@@ -53,7 +53,7 @@ CALLS = [
         "KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels",
         id="tt_ms_deformable_attention_531",
     ),
-    # tt_ms_deformable_attention.py:85 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:85 x2
     pytest.param(
         (
             T(

@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:236 x2
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:236 x2
     pytest.param(
         (
             T(

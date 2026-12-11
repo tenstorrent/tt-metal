@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:240 x2, tt_point_sampling_3d_2d.py:243 x2
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:240 x2, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:243 x2
     pytest.param(
         (
             T((1, 6, 1250, 256), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -27,7 +27,7 @@ CALLS = [
         None,
         id="tt_point_sampling_3d_2d_240",
     ),
-    # tt_spatial_cross_attention.py:240 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:240 x2
     pytest.param(
         (
             T((6, 1, 40000, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -37,7 +37,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_240",
     ),
-    # tt_spatial_cross_attention.py:321 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:321 x2
     pytest.param(
         (
             T(
@@ -56,7 +56,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_321",
     ),
-    # tt_spatial_cross_attention.py:323 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:323 x2
     pytest.param(
         (
             T(
@@ -74,7 +74,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_323",
     ),
-    # tt_spatial_cross_attention.py:47 x4
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:47 x4
     pytest.param(
         (
             T(
@@ -93,7 +93,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_47",
     ),
-    # tt_spatial_cross_attention.py:47 x4
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:47 x4
     pytest.param(
         (
             T(
@@ -112,7 +112,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_47_2",
     ),
-    # tt_spatial_cross_attention.py:367 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:367 x2
     pytest.param(
         (
             T(
@@ -128,7 +128,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_367",
     ),
-    # tt_nms_free_coder.py:190 x2, tt_nms_free_coder.py:279 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:190 x2, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:279 x2
     pytest.param(
         (
             T(
@@ -147,7 +147,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_190",
     ),
-    # tt_nms_free_coder.py:191 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:191 x2
     pytest.param(
         (
             T((1, 1, 1, 1), ttnn.DataType.BFLOAT16, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.74609375]),
@@ -157,7 +157,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_191",
     ),
-    # tt_nms_free_coder.py:282 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:282 x2
     pytest.param(
         (
             T(
@@ -175,7 +175,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_282",
     ),
-    # tt_nms_free_coder.py:83 x6
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:83 x6
     pytest.param(
         (
             T(
@@ -194,7 +194,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_83",
     ),
-    # tt_nms_free_coder.py:85 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
         (
             T(
@@ -213,7 +213,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_85",
     ),
-    # tt_nms_free_coder.py:89 x6
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:89 x6
     pytest.param(
         (
             T(
@@ -232,7 +232,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_89",
     ),
-    # tt_nms_free_coder.py:234 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:234 x2
     pytest.param(
         (
             T(
@@ -251,7 +251,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_234",
     ),
-    # tt_nms_free_coder.py:292 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:292 x2
     pytest.param(
         (
             T(
@@ -269,7 +269,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_292",
     ),
-    # tt_nms_free_coder.py:293 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:293 x2
     pytest.param(
         (
             T(
@@ -287,7 +287,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_293",
     ),
-    # tt_nms_free_coder.py:83 x6
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:83 x6
     pytest.param(
         (
             T(
@@ -306,7 +306,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_83_2",
     ),
-    # tt_nms_free_coder.py:85 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:85 x4
     pytest.param(
         (
             T(

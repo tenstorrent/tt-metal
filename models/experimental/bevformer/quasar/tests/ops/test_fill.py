@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_ms_deformable_attention.py:127 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:127 x1
     pytest.param(
         (
             T((1,), ttnn.DataType.UINT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1170563072]),
@@ -31,7 +31,7 @@ CALLS = [
         None,
         id="tt_ms_deformable_attention_127",
     ),
-    # tt_ms_deformable_attention.py:127 x1
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:127 x1
     pytest.param(
         (
             T((1,), ttnn.DataType.UINT32, ttnn.Layout.ROW_MAJOR, ttnn.DRAM_MEMORY_CONFIG, choices=[1066614727]),

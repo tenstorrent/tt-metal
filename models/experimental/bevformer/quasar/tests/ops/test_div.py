@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:233 x2
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:233 x2
     pytest.param(
         (
             T(
@@ -45,7 +45,7 @@ CALLS = [
         None,
         id="tt_point_sampling_3d_2d_233",
     ),
-    # tt_point_sampling_3d_2d.py:233 x2
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:233 x2
     pytest.param(
         (
             T(
@@ -70,7 +70,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op DIV is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_point_sampling_3d_2d_233_2",
     ),
-    # tt_nms_free_coder.py:292 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:292 x2
     pytest.param(
         (
             T(

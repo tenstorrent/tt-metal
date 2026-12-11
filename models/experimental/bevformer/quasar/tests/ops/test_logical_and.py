@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:234 x2, tt_point_sampling_3d_2d.py:236 x2
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:234 x2, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:236 x2
     pytest.param(
         (
             T((1, 6, 1250, 256), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -27,7 +27,7 @@ CALLS = [
         None,
         id="tt_point_sampling_3d_2d_234",
     ),
-    # tt_spatial_cross_attention.py:359 x4
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:359 x4
     pytest.param(
         (
             T((1, 1, 6, 40000), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -37,7 +37,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_359",
     ),
-    # tt_nms_free_coder.py:318 x6, tt_nms_free_coder.py:322 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:318 x6, models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:322 x4
     pytest.param(
         (
             T((1, 300, 1), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.L1_MEMORY_CONFIG, choices=[1.0]),

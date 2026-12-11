@@ -17,7 +17,7 @@ from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_cal
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # tt_point_sampling_3d_2d.py:221 x4, tt_point_sampling_3d_2d.py:222 x4
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:221 x4, models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:222 x4
     pytest.param(
         (
             T(
@@ -45,7 +45,7 @@ CALLS = [
         None,
         id="tt_point_sampling_3d_2d_221",
     ),
-    # tt_point_sampling_3d_2d.py:226 x4
+    # models/experimental/bevformer/quasar/tt/tt_point_sampling_3d_2d.py:226 x4
     pytest.param(
         (
             T(
@@ -64,7 +64,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_point_sampling_3d_2d_226",
     ),
-    # tt_resnet.py:919 x24
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
         (
             T(
@@ -96,7 +96,7 @@ CALLS = [
         None,
         id="tt_resnet_919",
     ),
-    # tt_resnet.py:919 x24
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
         (
             T(
@@ -128,7 +128,7 @@ CALLS = [
         None,
         id="tt_resnet_919_2",
     ),
-    # tt_resnet.py:919 x24
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
         (
             T(
@@ -160,7 +160,7 @@ CALLS = [
         None,
         id="tt_resnet_919_3",
     ),
-    # tt_resnet.py:919 x24
+    # models/experimental/bevformer/quasar/tt/tt_resnet.py:919 x24
     pytest.param(
         (
             T(
@@ -192,7 +192,7 @@ CALLS = [
         None,
         id="tt_resnet_919_4",
     ),
-    # tt_fpn.py:207 x12
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:207 x12
     pytest.param(
         (
             T(
@@ -220,7 +220,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE",
         id="tt_fpn_207",
     ),
-    # tt_fpn.py:207 x12
+    # models/experimental/bevformer/quasar/tt/tt_fpn.py:207 x12
     pytest.param(
         (
             T(
@@ -248,7 +248,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE",
         id="tt_fpn_207_2",
     ),
-    # tt_perception_transformer.py:201 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:201 x2
     pytest.param(
         (
             T(
@@ -276,7 +276,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_201",
     ),
-    # tt_perception_transformer.py:179 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
         (
             T(
@@ -304,7 +304,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_179",
     ),
-    # tt_perception_transformer.py:179 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
         (
             T(
@@ -332,7 +332,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_179_2",
     ),
-    # tt_perception_transformer.py:179 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
         (
             T(
@@ -360,7 +360,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_179_3",
     ),
-    # tt_perception_transformer.py:179 x2
+    # models/experimental/bevformer/quasar/tt/tt_perception_transformer.py:179 x2
     pytest.param(
         (
             T(
@@ -388,7 +388,7 @@ CALLS = [
         None,
         id="tt_perception_transformer_179_4",
     ),
-    # tt_spatial_cross_attention.py:327 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:327 x2
     pytest.param(
         (
             T(
@@ -407,7 +407,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B",
         id="tt_spatial_cross_attention_327",
     ),
-    # tt_spatial_cross_attention.py:338 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:338 x2
     pytest.param(
         (
             T(
@@ -432,7 +432,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B",
         id="tt_spatial_cross_attention_338",
     ),
-    # tt_spatial_cross_attention.py:356 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:356 x2
     pytest.param(
         (
             T(
@@ -457,7 +457,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B",
         id="tt_spatial_cross_attention_356",
     ),
-    # tt_spatial_cross_attention.py:361 x4
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:361 x4
     pytest.param(
         (
             T(
@@ -482,7 +482,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_361",
     ),
-    # tt_temporal_self_attention.py:233 x2
+    # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:233 x2
     pytest.param(
         (
             T(
@@ -510,7 +510,7 @@ CALLS = [
         None,
         id="tt_temporal_self_attention_233",
     ),
-    # tt_spatial_cross_attention.py:641 x2
+    # models/experimental/bevformer/quasar/tt/tt_spatial_cross_attention.py:641 x2
     pytest.param(
         (
             T(
@@ -538,7 +538,7 @@ CALLS = [
         None,
         id="tt_spatial_cross_attention_641",
     ),
-    # tt_decoder.py:66 x2
+    # models/experimental/bevformer/quasar/tt/tt_decoder.py:66 x2
     pytest.param(
         (
             T(
@@ -566,7 +566,7 @@ CALLS = [
         None,
         id="tt_decoder_66",
     ),
-    # tt_ms_deformable_attention.py:412 x2, tt_ms_deformable_attention.py:483 x2
+    # models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:412 x2, models/experimental/bevformer/quasar/tt/tt_ms_deformable_attention.py:483 x2
     pytest.param(
         (
             T(
@@ -594,7 +594,7 @@ CALLS = [
         None,
         id="tt_ms_deformable_attention_412",
     ),
-    # tt_decoder.py:187 x2
+    # models/experimental/bevformer/quasar/tt/tt_decoder.py:187 x2
     pytest.param(
         (
             T(
@@ -626,7 +626,7 @@ CALLS = [
         None,
         id="tt_decoder_187",
     ),
-    # tt_head.py:104 x2
+    # models/experimental/bevformer/quasar/tt/tt_head.py:104 x2
     pytest.param(
         (
             T(
@@ -651,7 +651,7 @@ CALLS = [
         "ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B",
         id="tt_head_104",
     ),
-    # tt_nms_free_coder.py:193 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:193 x2
     pytest.param(
         (
             T(
@@ -667,7 +667,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_193",
     ),
-    # tt_nms_free_coder.py:207 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:207 x10
     pytest.param(
         (
             T(
@@ -692,7 +692,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_207",
     ),
-    # tt_nms_free_coder.py:219 x10
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:219 x10
     pytest.param(
         (
             T(
@@ -714,7 +714,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_219",
     ),
-    # tt_nms_free_coder.py:98 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:98 x4
     pytest.param(
         (
             T(
@@ -742,7 +742,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_98",
     ),
-    # tt_nms_free_coder.py:232 x2
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:232 x2
     pytest.param(
         (
             T((1, 1, 320, 320), ttnn.DataType.FLOAT32, ttnn.Layout.TILE, ttnn.DRAM_MEMORY_CONFIG, choices=[0.0, 1.0]),
@@ -752,7 +752,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_232",
     ),
-    # tt_nms_free_coder.py:98 x4
+    # models/experimental/bevformer/quasar/tt/tt_nms_free_coder.py:98 x4
     pytest.param(
         (
             T(
@@ -780,7 +780,7 @@ CALLS = [
         None,
         id="tt_nms_free_coder_98_2",
     ),
-    # tt_temporal_self_attention.py:44 x1
+    # models/experimental/bevformer/quasar/tt/tt_temporal_self_attention.py:44 x1
     pytest.param(
         (
             T(
