@@ -80,9 +80,7 @@ uint32_t get_mpfe_port(const metal_SocDescriptor& soc_desc, const CoreCoord& sen
     const tt::umd::CoreCoord sender_subchannel = soc_desc.translate_coord_to(
         tt::umd::CoreCoord(sender_physical.x, sender_physical.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
         tt::CoordSystem::LOGICAL);
-    // MPFE P0 is tied off. Blackhole DRAM tiles D0..D2 (logical subchannels 0..2)
-    // enter through the register-map ports P1..P3.
-    return sender_subchannel.y + 1;
+    return blackhole_gddr_mpfe_port(soc_desc.dram_view_channels.at(sender_logical_core.x), sender_subchannel.y);
 }
 
 // Look up a Tensor Prefetcher benchmark environment variable by suffix.
@@ -896,7 +894,7 @@ void TensorPrefetcherManager::build_and_launch_programs(
                 dynamic_mpfe_weighting = mpfe_policy->dynamic;
                 // Logical DRAM y=0 is the harvest-stable NOC0 worker-endpoint role, not raw
                 // hardware subchannel 0. get_mpfe_port resolves that role through this device's
-                // physical subchannel and maps hardware subchannels 0..2 to MPFE P1..P3.
+                // physical subchannel and then to that subchannel's MPFE port.
                 ordinary_mpfe_port = get_mpfe_port(soc_desc, CoreCoord{bank_id, 0});
             }
 

@@ -347,6 +347,22 @@ std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device) {
     return telemetry->read_entry(kGddrMriscNoc2AxiPortTag);
 }
 
+uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel) {
+    constexpr size_t num_channels = 8;
+    constexpr size_t num_subchannels = 3;
+    constexpr size_t first_mirrored_channel = 4;
+    TT_FATAL(
+        physical_channel < num_channels && subchannel < num_subchannels,
+        "Blackhole GDDR has {} channels of {} subchannels, got channel {} subchannel {}",
+        num_channels,
+        num_subchannels,
+        physical_channel,
+        subchannel);
+    // MPFE P0 is tied off, so subchannels enter through P1..P3, in reverse order on channels 4..7.
+    return static_cast<uint32_t>(
+        physical_channel < first_mirrored_channel ? subchannel + 1 : num_subchannels - subchannel);
+}
+
 namespace {
 bool uses_relocated_dram_endpoints(
     const YAML::Node& device_descriptor_yaml,

@@ -225,6 +225,11 @@ TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignm
                 EXPECT_EQ(selected.dram_view_eth_cores.at(channel).at(noc), expected_coord)
                     << "channel " << channel << " noc" << noc << " eth core";
             }
+
+            // MRISC shares the NOC0 worker endpoint (SYS-1419), and noc2axi port N is MPFE port N + 1.
+            const uint32_t mrisc_noc2axi_port = (assignment.telemetry >> (4 * channel)) & 0xFu;
+            EXPECT_EQ(blackhole_gddr_mpfe_port(channel, static_cast<size_t>(expected.at(0))), mrisc_noc2axi_port + 1)
+                << "channel " << channel << " MPFE port of the NOC0 worker endpoint";
         }
     }
 
@@ -240,6 +245,21 @@ TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignm
 
     const uint32_t mixed_word = kRelocatedTelemetry & ~0xF0u;
     EXPECT_ANY_THROW(metal_SocDescriptor(soc_desc, tt::BoardType::UNKNOWN, mixed_word));
+}
+
+// Channels 4..7 mirror the port order: an MPFE weight on subchannel + 1 there throttles another subchannel.
+TEST(BlackholeGddrMpfePort, MirroredOnChannelsFourToSeven) {
+    for (size_t channel = 0; channel < kNumDramChannels; ++channel) {
+        SCOPED_TRACE(fmt::format("channel {}", channel));
+        const std::array<uint32_t, 3> expected =
+            channel < 4 ? std::array<uint32_t, 3>{1, 2, 3} : std::array<uint32_t, 3>{3, 2, 1};
+        for (size_t subchannel = 0; subchannel < expected.size(); ++subchannel) {
+            EXPECT_EQ(blackhole_gddr_mpfe_port(channel, subchannel), expected[subchannel])
+                << "subchannel " << subchannel;
+        }
+    }
+    EXPECT_ANY_THROW(blackhole_gddr_mpfe_port(kNumDramChannels, 0));
+    EXPECT_ANY_THROW(blackhole_gddr_mpfe_port(0, 3));
 }
 
 TEST_F(DramSubchannelHelperFixture, RejectsOutOfRangeBank) {

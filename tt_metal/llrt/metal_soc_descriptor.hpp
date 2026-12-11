@@ -34,6 +34,10 @@ std::string get_soc_description_file(
 // (CMFW older than 19.12) or there is no device to ask.
 std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device);
 
+// The GDDR controller MPFE port (1..3, for the P1..P3 registers) that Blackhole DRAM subchannel `subchannel` of
+// `physical_channel` (device-descriptor numbering, as in dram_view_channels) enters through.
+uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel);
+
 //! SocDescriptor contains information regarding the SOC configuration targeted.
 /*!
     Should only contain relevant configuration for SOC
