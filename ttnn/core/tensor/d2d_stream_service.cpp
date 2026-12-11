@@ -93,10 +93,10 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 namespace distributed = tt::tt_metal::distributed;
 namespace stream_service_common = tt::tt_metal::stream_service_common;
 
-// make_zero_host_tensor / ChunkPlan / derive_chunk_plan / core_range_size live
-// in stream_service_common.hpp, used only by this service; the H2D/D2H socket
-// services keep a separate copy (ttnn/core/services/socket_service_common.hpp)
-// that, unlike this one, rejects FP8_E4M3.
+// make_zero_host_tensor / ChunkPlan / derive_chunk_plan / core_range_size are
+// shared verbatim with the H2D service (socket_services.cpp); they live in
+// stream_service_common.hpp so the two services can't drift on the socket
+// wire-format or accepted dtypes.
 
 using stream_service_common::ChunkPlan;
 using stream_service_common::claim_service_cores;
@@ -392,8 +392,7 @@ MapperOutput run_mapper(D2DStreamConfig& cfg) {
         // TensorSpec argument, also find tt::tt_metal::make_zero_host_tensor
         // from socket_service_common.hpp (same Unity translation unit) and be ambiguous.
         const auto distributed_dummy = (*mapper)(stream_service_common::make_zero_host_tensor(global_spec));
-        mo.per_shard_specs.push_back(
-            stream_service_common::with_placeholder_dtype(distributed_dummy.tensor_spec(), global_spec));
+        mo.per_shard_specs.push_back(distributed_dummy.tensor_spec());
         mo.topologies.push_back(distributed_dummy.tensor_topology());
     };
     run_one(cfg.global_spec, cfg.mapper);
