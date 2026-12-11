@@ -38,6 +38,7 @@ constexpr uint32_t PLAN_FLAG_END = 0x80000000u;  // end-of-plan sentinel (first 
 // Page header (alignas rounds sizeof up to PLAN_L1_ALIGNMENT); entries follow immediately after.
 struct alignas(PLAN_L1_ALIGNMENT) PlanHeader {
     uint32_t entry_count;
+    uint32_t has_payload;  // 0: another sender group owns the batch
 };
 
 // Routing entry: 9 × u32 of payload, alignas rounds sizeof up to 48 B (12 B trailing pad)
@@ -61,7 +62,7 @@ struct alignas(PLAN_L1_ALIGNMENT) PlanEntry {
     uint32_t dst_chip;   // cross-device only (linearized dest device index; consumed by the 2D fabric route)
 };
 
-static_assert(sizeof(PlanHeader) == PLAN_L1_ALIGNMENT, "PlanHeader must be 1 u32 padded up to PLAN_L1_ALIGNMENT");
+static_assert(sizeof(PlanHeader) == PLAN_L1_ALIGNMENT, "PlanHeader must be 2 u32 padded up to PLAN_L1_ALIGNMENT");
 static_assert(alignof(PlanHeader) == PLAN_L1_ALIGNMENT, "PlanHeader must be PLAN_L1_ALIGNMENT-aligned");
 static_assert(sizeof(PlanEntry) == 48, "PlanEntry must be 48 bytes (9 u32 + 12B pad for 16B alignment)");
 static_assert(alignof(PlanEntry) == PLAN_L1_ALIGNMENT, "PlanEntry must be PLAN_L1_ALIGNMENT-aligned");

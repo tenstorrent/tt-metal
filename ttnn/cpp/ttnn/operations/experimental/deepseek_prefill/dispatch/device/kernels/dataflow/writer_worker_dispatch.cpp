@@ -20,11 +20,12 @@
 //   mailbox.  c_4 = route_info slots, c_5 = payload slots, c_6 = metadata slots.
 //
 // For each assigned batch:
-//   1. Wait for this batch's payload to be ready (cb_wait_front on cb_untilize_id):
-//      compute output on TILE, reader-filled rows on ROW_MAJOR.
-//   2. Wait for the reader RISC to publish this batch's route plan (cb_wait_front
+//   1. Wait for the reader RISC to publish this batch's route plan (cb_wait_front
 //      on cb_plan_id), then read it as PlanHeader + PlanEntry[] (layout shared
-//      with the reader via dispatch_plan.hpp).
+//      with the reader via dispatch_plan.hpp).  A batch another sender group owns
+//      has no payload and no entries: pop its plan page and move on.
+//   2. Wait for this batch's payload to be ready (cb_wait_front on cb_untilize_id):
+//      compute output on TILE, reader-filled rows on ROW_MAJOR.
 //   3. For each plan entry:
 //        - Local (PLAN_FLAG_LOCAL): NOC-write the token payload and its metadata
 //          straight to local DRAM, bypassing the sender.  Sources are unique per
@@ -371,6 +372,21 @@ void kernel_main() {
 
     // ===== Per-batch loop — drains the route plan published by the reader RISC =====
     for (uint32_t batch_idx = core_id; batch_idx < effective_total_batches; batch_idx += total_workers) {
+        // Wait for reader to publish the per-batch route plan
+        {
+            DeviceZoneScopedN("dsp_plan_wait");
+            cb_plan.wait_front(1);
+        }
+        uint32_t plan_addr = cb_plan.get_read_ptr();
+        volatile tt_l1_ptr PlanHeader* plan = reinterpret_cast<volatile tt_l1_ptr PlanHeader*>(plan_addr);
+        volatile tt_l1_ptr PlanEntry* entries =
+            reinterpret_cast<volatile tt_l1_ptr PlanEntry*>(plan_addr + sizeof(PlanHeader));
+        if (!plan->has_payload) {
+            cb_plan.pop_front(1);
+            continue;
+        }
+        uint32_t entry_count = plan->entry_count;
+
         // Wait for compute to finish untilizing this batch
         {
             DeviceZoneScopedN("dsp_payload_wait");
@@ -388,18 +404,7 @@ void kernel_main() {
         cur_scales_read_ptr = scales_read_ptr;
 #endif
 #endif
-
-        // Wait for reader to publish the per-batch route plan
-        {
-            DeviceZoneScopedN("dsp_plan_wait");
-            cb_plan.wait_front(1);
-        }
         DeviceZoneScopedN("dsp_drain");
-        uint32_t plan_addr = cb_plan.get_read_ptr();
-        volatile tt_l1_ptr PlanHeader* plan = reinterpret_cast<volatile tt_l1_ptr PlanHeader*>(plan_addr);
-        volatile tt_l1_ptr PlanEntry* entries =
-            reinterpret_cast<volatile tt_l1_ptr PlanEntry*>(plan_addr + sizeof(PlanHeader));
-        uint32_t entry_count = plan->entry_count;
         DPRINT_DISPATCH(
             "[W c={}] b={} draining plan entries={} produced_so_far={}\n",
             (uint32_t)core_id,
