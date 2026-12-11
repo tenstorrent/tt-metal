@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Compare static extraction (extract/<cluster>.json) with a graph-captured suite's CASES."""
 import ast, glob, json, sys, collections
 

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """LTX latent upsampler (models/tt_dit/models/upsampler/latent_upsampler_ltx.py) per-device trace."""
 import math
 from common import *

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """tt_dit_rest: traced static extraction for LTX-2.3, MiniMax-H3, Ideogram 4 and tt_dit common unit tests.
 
 Plain python; does not import ttnn. Mirrors tools/extract_generators/tt_dit conventions (common.py).

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 import yaml, shlex, re, os, glob, json, fnmatch, sys
 
 ROOT = "/localdev/bbradel/tt-metal"

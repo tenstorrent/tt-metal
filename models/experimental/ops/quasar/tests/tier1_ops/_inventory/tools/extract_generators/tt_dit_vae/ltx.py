@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """LTX-2 video VAE decoder (2K) + production encoder per-device trace (models/tt_dit/models/vae/vae_ltx.py)."""
 from common import *
 from wansim import conv3d_cfg, aligned

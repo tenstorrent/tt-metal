@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Shape-level simulation of models/tt_dit/models/vae/vae_wan2_1.py (per-device)."""
 import ast
 from common import *

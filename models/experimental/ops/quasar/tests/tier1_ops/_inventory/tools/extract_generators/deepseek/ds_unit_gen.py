@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 import json, math
 
 OUT = "/tmp/claude-1211405880/s/892938608155/scratchpad/unit_t3k.json"

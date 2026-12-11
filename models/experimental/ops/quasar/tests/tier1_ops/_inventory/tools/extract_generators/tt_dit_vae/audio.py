@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """LTX audio Stage A (MelDecoder, models/tt_dit/models/audio_vae/mel_decoder_ltx.py) per-device trace."""
 from common import *
 from wansim import conv3d_cfg, aligned

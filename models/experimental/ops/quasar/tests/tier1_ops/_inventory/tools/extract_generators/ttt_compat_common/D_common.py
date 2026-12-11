@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Static op records for models/common/tests (tt-transformers-common entry, wh_llmbox)."""
 import json
 

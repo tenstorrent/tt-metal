@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Classic tt_dit DiT blocks: blocks/transformer_block.py + blocks/attention.py (Flux.1)."""
 from common import *
 

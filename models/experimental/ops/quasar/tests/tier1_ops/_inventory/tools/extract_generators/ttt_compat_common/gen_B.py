@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 import json, math, copy
 
 OUT = "/tmp/claude-1211405880/s/892938608155/scratchpad/B_ttt_e2e.json"

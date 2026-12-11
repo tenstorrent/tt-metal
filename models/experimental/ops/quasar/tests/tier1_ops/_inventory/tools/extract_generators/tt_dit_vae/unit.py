@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """models/tt_dit/tests/unit/{test_conv2d,test_conv3d,test_normalization,test_planar_concat}.py per-device trace."""
 import math
 from common import *

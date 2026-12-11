@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """AST sweep: record every ttnn.* call site in a file as an unresolved-shape record (op recall)."""
 import ast
 from common import *

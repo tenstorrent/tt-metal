@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """encoders/transformer.py TransformerEncoder (Mistral3, Qwen2.5-VL text, SmolLM3, test_transformer, Qwen3-VL v2)."""
 from lib import *  # noqa
 

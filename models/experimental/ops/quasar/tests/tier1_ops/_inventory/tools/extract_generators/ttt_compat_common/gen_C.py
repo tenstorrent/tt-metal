@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
 """Generate C_tttv2.json: static op inventory for tt-transformers module tests (TTTv2)."""
 import json, math
 from collections import OrderedDict

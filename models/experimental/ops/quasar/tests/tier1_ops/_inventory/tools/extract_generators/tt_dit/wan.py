@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 from common import *
 
 AW = "models/tt_dit/models/transformers/wan2_2/attention_wan.py"

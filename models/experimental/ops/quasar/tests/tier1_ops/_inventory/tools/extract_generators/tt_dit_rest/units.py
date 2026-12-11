@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """tt_dit common unit tests (dit-common: wh_n150 1x1 + bh_quietbox_2 4xBH)."""
 from common import *  # noqa
 

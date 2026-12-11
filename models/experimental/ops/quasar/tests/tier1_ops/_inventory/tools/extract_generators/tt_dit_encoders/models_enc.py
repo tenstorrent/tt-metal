@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """CLIP, Qwen3VlTextEncoder, Gemma(LTX), vision towers."""
 from lib import *  # noqa
 import lib

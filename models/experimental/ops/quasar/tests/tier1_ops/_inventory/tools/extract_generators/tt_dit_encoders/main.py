@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Generate tt_dit_encoders.json (static trace of text / vision-language encoders)."""
 import sys
 

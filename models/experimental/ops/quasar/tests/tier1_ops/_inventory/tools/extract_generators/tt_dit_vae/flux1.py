@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Flux.1 pipeline VAE decode: models/tt_dit/models/vae/vae_sd35.py (VAEDecoder via VAEDecoderAdapter)."""
 from common import *
 from flux2 import F2

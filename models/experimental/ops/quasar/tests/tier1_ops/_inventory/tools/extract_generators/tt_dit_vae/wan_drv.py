@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Drivers: Wan VAE unit tests + Wan pipeline VAE decode / I2V encode."""
 from common import *
 from wansim import WanSim, Tn, aligned

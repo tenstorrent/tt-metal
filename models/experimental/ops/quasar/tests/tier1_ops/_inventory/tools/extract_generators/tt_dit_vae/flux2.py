@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """Flux.2 VAE (decoder + encoder) per-device trace: models/tt_dit/models/vae/{vae_flux2.py,vae.py}, layers/conv2d.py,
 layers/normalization.py (GroupNorm / DistributedGroupNorm), parallel/manager.py."""
 import ast
