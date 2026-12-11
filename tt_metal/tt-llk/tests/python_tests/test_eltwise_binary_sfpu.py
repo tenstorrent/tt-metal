@@ -11,7 +11,7 @@ from typing import Dict
 import numpy as np
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.data_format_inference import effective_dest_acc, unpacks_to_dest
@@ -243,6 +243,7 @@ _UNREGISTERED_BINARY_OPS = frozenset(
         MathOperation.SfpuRsubInt32,
         MathOperation.SfpuCopyDest,
         MathOperation.SfpuSiluGlu,
+        MathOperation.SfpuIntSumAdd,
     }
 )
 
@@ -2801,6 +2802,60 @@ def test_eltwise_binary_sfpu_int_extremes(formats, dest_acc, mathop):
         mathop,
         src_A_override=_build_int_extremes_src(),
         twos_complement=True,
+    )
+
+
+INT_SUM_ADD_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Int32]),
+    mathop=[MathOperation.SfpuIntSumAdd],
+    dest_acc=[DestAccumulation.Yes],
+)
+
+
+def _build_int_sum_add_src():
+    """Two-tile Int32 override: every pair of int32 specials, INT32_MIN included, plus pairs
+    whose wrapped sum is exactly INT32_MIN."""
+    vals = integer_specials(DataFormat.Int32)
+    int32_max = 2**31 - 1
+    to_min = [
+        (-(2**30), -(2**30)),
+        (int32_max, 1),
+        (_INT32_MIN, 0),
+        (0, _INT32_MIN),
+        (-1, _INT32_MIN + 1),
+    ]
+    return _build_paired_tile_override(
+        [(a, b) for a in vals for b in vals] + to_min, torch.int32
+    )
+
+
+@wormhole_only
+@parametrize(**INT_SUM_ADD_SWEEP)
+def test_eltwise_binary_sfpu_int_sum_add(formats, dest_acc, mathop, **run_kwargs):
+    """int_sum's add_int (Dest tile += the next tile) on two's-complement Int32, bit-exact.
+
+    INT32_MIN goes in raw and comes out as a wrapped sum, which a sign-magnitude Dest load or
+    store cannot represent.
+    """
+    out = sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        src_A_override=_build_int_sum_add_src(),
+        twos_complement=True,
+        check_contract=False,
+        **run_kwargs,
+    )
+    if out is None:
+        return
+    res_tensor, golden_tensor = (t.to(torch.int64) for t in out)
+    mismatch = torch.nonzero(res_tensor != golden_tensor).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {golden_tensor.numel()} words differ; first: "
+        + ", ".join(
+            f"[{i}] got {int(res_tensor[i]) & 0xFFFFFFFF:#x} want {int(golden_tensor[i]) & 0xFFFFFFFF:#x}"
+            for i in mismatch[:8].tolist()
+        )
     )
 
 

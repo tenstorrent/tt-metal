@@ -87,6 +87,7 @@ from helpers.test_variant_parameters import (
     SFPU_RELU_MIN_INT_THRESHOLD,
     SFPU_SHIFT_AMOUNT,
     SFPU_SOFTPLUS_PARAMS,
+    SFPU_UNARY_COMP_INT_SCALAR,
     STABLE_SORT,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -1457,6 +1458,82 @@ def test_eltwise_unary_sfpu_signbit_int32():
     )
 
 
+_SUM_INT_MIXED_VALUES = [_INT32_MIN, _INT32_MIN + 1, -100, -1, 0, 1, 7, 100, _INT32_MAX]
+
+
+def _sum_int_tile_stimuli() -> torch.Tensor:
+    """Four 32x32 Int32 tiles, one after another in L1 tile order.
+
+    Tile 0 cycles the int32 extremes with a stride coprime to the row length, so every
+    column and row mixes signs. The constant tiles make the reductions land on edges:
+    -2**28 sums to exactly INT32_MIN down a column (8 terms), -2**29 to exactly INT32_MIN
+    along a row (4 terms) and wraps to 0 down a column, INT32_MAX wraps both ways.
+    """
+    mixed = torch.tensor(_SUM_INT_MIXED_VALUES, dtype=torch.int32)
+    count = 32 * 32
+    tiles = [
+        mixed.repeat(count // mixed.numel() + 1)[:count].reshape(32, 32),
+        torch.full((32, 32), -(2**28), dtype=torch.int32),
+        torch.full((32, 32), -(2**29), dtype=torch.int32),
+        torch.full((32, 32), _INT32_MAX, dtype=torch.int32),
+    ]
+    return torch.cat([tile.flatten() for tile in tiles])
+
+
+@wormhole_only
+@pytest.mark.parametrize("mathop", [MathOperation.SumIntCol, MathOperation.SumIntRow])
+def test_eltwise_unary_sfpu_sum_int(mathop: MathOperation):
+    """int_sum's partial column / row reductions on two's-complement Int32 words, bit-exact.
+
+    INT32_MIN goes in raw (StimuliSpec would clamp it to INT32_MIN + 1) and comes out as an
+    exact sum, which a sign-magnitude Dest load or store cannot represent.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    dest_acc = DestAccumulation.Yes
+    input_dimensions = [32, 128]
+    src_A = _sum_int_tile_stimuli()
+
+    generate_golden = get_golden_generator(UnarySFPUGolden)
+    golden = src_A
+    for tile in range(input_dimensions[1] // 32):
+        golden = generate_golden(
+            mathop,
+            golden,
+            formats.output_format,
+            dest_acc,
+            formats.input_format,
+            input_dimensions,
+            dest_idx=tile,
+            skip_tilize=True,
+        )
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    golden = golden.to(torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {golden.numel()} words differ from {mathop.name}; first: "
+        + ", ".join(
+            f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i]) & UINT32_MASK:#x}"
+            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+        )
+    )
+
+
 # Words a float load/store could alter: both int32 extremes, -1, float NaN/inf/subnormal bit
 # patterns and mixed-byte words.
 _IDENTITY_INT32_VALUES = [
@@ -1513,6 +1590,65 @@ def test_eltwise_unary_sfpu_identity_int32():
     ), f"{mismatch.numel()} of {golden.numel()} words changed; first: " + ", ".join(
         f"[{i}] in {int(golden[i]):#x} got {int(res_tensor[i]):#x}"
         for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
+# Unary eq/ne on Int32 against an integer scalar; INT_MIN is the edge a sign-magnitude load loses.
+_UNARY_COMP_INT_SCALARS = [5, 0, -(2**31), -1, 2**31 - 1]
+
+
+def _unary_comp_int_values(scalar: int) -> torch.Tensor:
+    lo, hi = -(2**31), 2**31 - 1
+    candidates = [lo, lo + 1, -100, -5, -1, 0, 1, 5, 100, hi - 1, hi] + [
+        scalar + d for d in (-1, 0, 1)
+    ]
+    values = sorted({v for v in candidates if lo <= v <= hi})
+    return torch.tensor(values, dtype=torch.int32)
+
+
+@parametrize(
+    mathop=[MathOperation.UnaryEq, MathOperation.UnaryNe],
+    scalar=_UNARY_COMP_INT_SCALARS,
+)
+def test_eltwise_unary_sfpu_comp_int32_scalar(mathop: MathOperation, scalar: int):
+    """unary_eq / unary_ne on Int32 against *scalar*, including INT_MIN on both sides.
+
+    Built like test_eltwise_unary_sfpu_signbit_int32: the words go in as two's complement
+    (StimuliSpec would clamp INT_MIN to INT_MIN + 1), and the golden is the exact integer
+    compare, so every lane must be the 0 or 1 torch gives.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = _unary_comp_int_values(scalar)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        unary_comp_int_scalar=scalar,
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    compare = torch.eq if mathop == MathOperation.UnaryEq else torch.ne
+    golden = compare(src_A, torch.tensor(scalar, dtype=torch.int32)).to(torch.int64)
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {golden.numel()} words differ from {mathop.name} against {scalar}; first: "
+        + ", ".join(
+            f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
+            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+        )
     )
 
 
@@ -2035,6 +2171,7 @@ def eltwise_unary_sfpu(
     spec_A=None,
     shift_amount=None,
     relu_min_int_threshold=None,
+    unary_comp_int_scalar=None,
     relu_max_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
@@ -2178,6 +2315,7 @@ def eltwise_unary_sfpu(
         dest_sync=dest_sync,
         shift_amount=shift_amount,
         relu_min_int_threshold=relu_min_int_threshold,
+        unary_comp_int_scalar=unary_comp_int_scalar,
         relu_max_threshold=relu_max_threshold,
         polygamma_order=polygamma_order,
         softplus_beta=softplus_beta,
@@ -2260,6 +2398,7 @@ def build_eltwise_unary_sfpu_config(
     dest_sync=DestSync.Half,
     shift_amount=None,
     relu_min_int_threshold=None,
+    unary_comp_int_scalar=None,
     relu_max_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
@@ -2308,6 +2447,11 @@ def build_eltwise_unary_sfpu_config(
                 []
                 if relu_min_int_threshold is None
                 else [SFPU_RELU_MIN_INT_THRESHOLD(relu_min_int_threshold)]
+            ),
+            *(
+                []
+                if unary_comp_int_scalar is None
+                else [SFPU_UNARY_COMP_INT_SCALAR(unary_comp_int_scalar)]
             ),
             *(
                 []
