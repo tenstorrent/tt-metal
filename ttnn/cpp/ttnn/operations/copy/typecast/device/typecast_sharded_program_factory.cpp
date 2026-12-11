@@ -62,7 +62,8 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     // Use dimension-based tile count if either input or output is block format
     bool is_block_format =
         (input.dtype() == DataType::BFLOAT8_B || input.dtype() == DataType::BFLOAT4_B ||
-         output.dtype() == DataType::BFLOAT8_B || output.dtype() == DataType::BFLOAT4_B);
+         output.dtype() == DataType::BFLOAT8_B || output.dtype() == DataType::BFLOAT4_B || is_mx(input.dtype()) ||
+         is_mx(output.dtype()));
 
     if (is_block_format) {
         // For block formats, calculate tile count based on element dimensions
@@ -162,8 +163,10 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
 
     // Legacy set unpack_to_dest_mode[in_cb] = UnpackToDestFp32 when preserve_fp32_precision and left
     // every other CB at Default; the named equivalent is an UnpackToDest entry for the input DFB.
+    // On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
-    if (args.preserve_fp32_precision) {
+    if (args.preserve_fp32_precision ||
+        (input.device()->arch() == tt::ARCH::QUASAR && act_df == tt::DataFormat::Int32)) {
         unpack_modes.emplace(IN_DFB, tt::tt_metal::UnpackMode::UnpackToDest);
     } else if (args.fp32_dest_acc_en && act_df == tt::DataFormat::Float32) {
         // Metal 2.0 requires an explicit entry for a consumed Float32 DFB under a 32-bit Dest, where
@@ -183,7 +186,9 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = "ttnn/cpp/ttnn/operations/copy/typecast/device/kernels/compute/eltwise_typecast.cpp",
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        // OUT_SELF_LOOP: compute pops what it pushed to the self-looped output DFB, so the DFB is left
+        // empty at kernel exit (Quasar firmware waits there until every bound DFB is empty).
+        .compiler_options = {.defines = {{"OUT_SELF_LOOP", "1"}}, .opt_level = KernelBuildOptLevel::O3},
         // The output DFB has no other toucher — no writer kernel drains it, the borrowed output
         // buffer *is* the result — so compute binds it as both PRODUCER and CONSUMER (self-loop).
         .dfb_bindings =

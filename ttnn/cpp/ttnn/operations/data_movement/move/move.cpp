@@ -114,7 +114,7 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         }
     }
 
-    const uint32_t l1_base_addr = output_tensor.device()->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t l1_base_addr = ttnn::prim::move_l1_program_local_base(output_tensor);
     const uint32_t cb_limit = ttnn::prim::move_l1_cb_limit(ghost_input_tensor, output_tensor);
     bool fits_in_cb = (l1_base_addr + size_per_l1_bank) <= cb_limit;
 
