@@ -199,7 +199,8 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
-    // 0: no gate; 1: the gate multiply in its own pass (phase C); 2: folded into phase B.
+    // 0: no gate; 1: the gate multiply in its own pass (phase C); 2: folded into phase B, the gate to fp32 through
+    // phase A; 3: folded into phase B, the gate copied (SrcA) straight to DST.
     constexpr uint32_t GATE = get_compile_time_arg_val(2);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
@@ -304,20 +305,31 @@ void kernel_main() {
             DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }
-        if constexpr (GATE == 2) {
+        if constexpr (GATE == 3) {
+            // The FPU copies overwrite the w face: wait for the SFPU's RMSNorm first.
+            MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+            cb_wait_front(cb_g, HEAD_TILES);
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_g, c, 4 + c);
+            }
+        }
+        if constexpr (GATE >= 2) {
             // Times the gate (fp32, unpacked to DST tiles 4..7 over the w face), rounded to bf16 once: the stock
             // mul_binary_tile and typecast_tile (ttnn.typecast's rounding), as the unfused path.
             DeviceZoneScopedN("M-GATE");
-            cb_wait_front(cb_gf, HEAD_TILES);
-            copy_init_for(cb_gf);
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                copy_to(cb_gf, c, 4 + c);
+            if constexpr (GATE == 2) {
+                cb_wait_front(cb_gf, HEAD_TILES);
+                copy_init_for(cb_gf);
+                for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                    copy_to(cb_gf, c, 4 + c);
+                }
             }
             mul_binary_tile_init();
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 mul_binary_tile(c, 4 + c, c);
             }
-            if constexpr (!(SKIP & 16)) {  // probe 16: the packer's fp32 -> bf16 instead
+            if constexpr (!(SKIP & 16)) {  // 16 (pack_round): the packer's fp32 -> bf16 instead
                 typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
                 for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                     typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
@@ -331,6 +343,8 @@ void kernel_main() {
         cb_pop_front(cb_qn, HEAD_TILES);
         if constexpr (GATE == 2) {
             cb_pop_front(cb_gf, HEAD_TILES);
+        } else if constexpr (GATE == 3) {
+            cb_pop_front(cb_g, HEAD_TILES);
         }
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, GATE == 1 ? cb_x : cb_out);

@@ -208,7 +208,7 @@ def test_readout_fused_kernel(mesh_device):
     emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
     gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0):
+    def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0, gate_mode: int = 2):
         return lambda: kernels.readout_fused(
             q_tt,
             state_tt,
@@ -221,15 +221,17 @@ def test_readout_fused_kernel(mesh_device):
             swap_nocs=swap_nocs,
             head_major=head_major,
             skip=skip,
+            gate_mode=gate_mode,
         )
 
-    for swap_nocs, head_major, skip in ((True, 0, 0), (False, 1, 0), (False, 2, 0), (True, 1, 0), (True, 2, 0), (False, 0, 16)):
-        fused_gated(False, swap_nocs, head_major, skip)()
+    for gate_mode, skip in ((3, 0), (3, 16), (2, 16)):
+        swap_nocs, head_major = False, 0
+        fused_gated(False, swap_nocs, head_major, skip, gate_mode)()
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        variant_ms = _traced_ms(mesh_device, fused_gated(False, swap_nocs, head_major, skip))
+        variant_ms = _traced_ms(mesh_device, fused_gated(False, swap_nocs, head_major, skip, gate_mode))
         logger.info(
-            f"readout fused gated (swap_nocs={swap_nocs}, head_major={head_major}, skip={skip}): {variant_ms * 1e3:.1f} us "
+            f"readout fused gated (gate_mode={gate_mode}, skip={skip}): {variant_ms * 1e3:.1f} us "
             f"traced per launch; {int((gated != emulated).sum())} of {gated.numel()} differ from bf16(readout * gate)"
         )
     for gate_pass in (False, True):

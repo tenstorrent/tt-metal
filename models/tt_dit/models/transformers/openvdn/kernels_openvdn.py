@@ -1145,6 +1145,8 @@ def readout_fused(
     gate_pass: bool = False,
     swap_nocs: bool = False,
     head_major: int = 0,
+    gate_mode: int = 2,
+    pack_round: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1160,7 +1162,9 @@ def readout_fused(
     gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in.
     swap_nocs: the reader on NOC 0 and the writer on NOC 1 (the defaults the other way round).
     head_major: units in head-major order dealt to the cores sorted by column, ascending (1) or descending (2),
-    so each head's units (and their DRAM banks) sit on one side of the grid; 0: frame-major, row-major cores."""
+    so each head's units (and their DRAM banks) sit on one side of the grid; 0: frame-major, row-major cores.
+    gate_mode: 2 the gate to fp32 through L1 before it meets the readout in DST, 3 copied straight (bf16).
+    pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties)."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -1253,7 +1257,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip, 0 if gate is None else (1 if gate_pass else 2)],
+            compile_time_args=[int(lofi_lo), skip | (16 if pack_round else 0), 0 if gate is None else (1 if gate_pass else gate_mode)],
             runtime_args=compute_rt,
             config=config,
         ),
