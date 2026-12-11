@@ -2200,6 +2200,14 @@ void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
         my_eth_channel);
     // marks the target channel as having a static producer (it waits for this router to connect)
     const auto spec = target.build_connection_to_fabric_channel(0, absolute_channel_id, vc_relative_channel_id);
+    // a relayed packet goes whole, at this domain's size: only a router's own link splits for a peer with smaller ones
+    TT_FATAL(
+        spec.buffer_size_bytes == config.channel_buffer_size_bytes,
+        "inter-domain router {} chan {} relays {} B packets into {} B slots",
+        local_fabric_node_id,
+        my_eth_channel,
+        config.channel_buffer_size_bytes,
+        spec.buffer_size_bytes);
     inter_domain_relay_ = InterDomainRelay{
         .noc_x = static_cast<uint32_t>(target.get_noc_x()),
         .noc_y = static_cast<uint32_t>(target.get_noc_y()),

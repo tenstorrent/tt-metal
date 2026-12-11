@@ -51,9 +51,7 @@ using namespace tt::tt_metal;
 using namespace tt::tt_fabric::internal;
 namespace fs = std::filesystem;
 
-constexpr uint32_t kNumPackets = 4;  // per pair
-constexpr uint32_t kPacketSize = 1024;
-constexpr uint32_t kBytes = kNumPackets * kPacketSize;
+constexpr uint32_t kNumPackets = 4;  // per pair, each its domain's largest (domains' may differ)
 constexpr uint32_t kHeaderOffset = 0;
 constexpr uint32_t kSrcOffset = 4096;  // a sender's data, a pair after another
 constexpr uint32_t kDstOffset = 4096;  // on kCore, a slot per sending chip
@@ -62,6 +60,15 @@ const CoreCoord kCore{0, 0};           // receives; the senders are on the cores
 std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
     return v ? std::optional<uint32_t>(std::stoul(v)) : std::nullopt;
+}
+
+// TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's packet payload (the fabric's default otherwise)
+FabricRouterConfig router_config_from_env() {
+    FabricRouterConfig config{};
+    if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
+        config.max_packet_payload_size_bytes = *payload;
+    }
+    return config;
 }
 
 struct PortInfo {
@@ -77,10 +84,11 @@ struct RxInfo {
     uint32_t x = 0, y = 0, addr = 0;
     uint32_t mesh = 0, chip = 0;
 };
-// one process's side: its ports, its chips, and what it sent (from, the chip it landed on, to)
+// one process's side: its ports, its chips, its packets' payload, and what it sent (from, the chip it landed on, to)
 struct Side {
     std::vector<PortInfo> ports;
     std::map<uint64_t, RxInfo> rx;
+    uint32_t payload = 0;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> sent;
 };
 
@@ -109,6 +117,9 @@ std::string to_text(const Side& s) {
     for (const auto& [asic, r] : s.rx) {
         o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
     }
+    if (s.payload != 0) {
+        o << "payload " << s.payload << "\n";
+    }
     for (const auto& [from, via, to] : s.sent) {
         o << "sent " << from << " " << via << " " << to << "\n";
     }
@@ -130,6 +141,10 @@ void from_text(const fs::path& path, Side& s) {
             RxInfo r;
             in >> asic >> r.x >> r.y >> r.addr >> r.mesh >> r.chip;
             s.rx[asic] = r;
+        } else if (kind == "payload") {
+            uint32_t payload = 0;
+            in >> payload;
+            s.payload = std::max(s.payload, payload);
         } else {
             uint64_t from = 0, via = 0, to = 0;
             in >> from >> via >> to;
@@ -176,6 +191,8 @@ std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t> packets_sent(
 //     domain. A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh (TT_METAL_FABRIC_TELEMETRY=1).
+// Each domain sends its largest packets: where the other's are smaller (TT_INTER_DOMAIN_PAYLOAD_BYTES), its cable
+// routers split them.
 enum class Mode { Sanity, AllPairs, Routes };
 void run(Mode mode) {
     const bool all_at_once = mode != Mode::Sanity;
@@ -192,7 +209,20 @@ void run(Mode mode) {
     const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
     const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
     ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
-    SetFabricConfig(*fabric);
+    // TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's packet payload (the fabric's default otherwise); a peer with smaller
+    // packets gets each of this one's split. TT_INTER_DOMAIN_FUSED=1: each packet's write fused with a semaphore
+    // increment, the semaphore checked against the packets sent (and left at 0 otherwise).
+    const FabricRouterConfig router_config = router_config_from_env();
+    const bool fused = env_u32("TT_INTER_DOMAIN_FUSED").value_or(0) != 0;
+    const uint32_t expected_increments = fused ? kNumPackets : 0;
+    SetFabricConfig(
+        *fabric,
+        FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        std::nullopt,
+        FabricTensixConfig::DISABLED,
+        FabricUDMMode::DISABLED,
+        FabricManagerMode::DEFAULT,
+        router_config);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
     const auto& control_plane = MetalContext::instance().get_control_plane();
@@ -269,9 +299,24 @@ void run(Mode mode) {
             *node.mesh_id,
             node.chip_id};
     }
+    me.payload = static_cast<uint32_t>(control_plane.get_fabric_context().get_fabric_max_payload_size_bytes());
     write_file(mine("meta"), to_text(me));
     const Side mine_all = gather(*domain, "meta");
     const Side peer = gather(*peer_domain, "meta");
+    // what a chip of this domain sends each chip of the other, and receives from each; a slot per pair holds either
+    const uint32_t packet_size = me.payload;
+    const uint32_t peer_packet_size = peer.payload;
+    const uint32_t bytes = kNumPackets * packet_size;
+    const uint32_t peer_bytes = kNumPackets * peer_packet_size;
+    const uint32_t slot_bytes = std::max(bytes, peer_bytes);
+    log_info(
+        tt::LogTest,
+        "domain {}: {} B packets, domain {}'s {} B{}",
+        *domain,
+        packet_size,
+        *peer_domain,
+        peer_packet_size,
+        fused ? ", fused with a semaphore increment" : "");
 
     // every cable of this domain (the lower domain's lowest channel where chips have several), and the port where
     // this process has it
@@ -308,7 +353,11 @@ void run(Mode mode) {
     const bool check_routes =
         mode == Mode::Routes && MetalContext::instance().rtoptions().get_enable_fabric_telemetry();
 
-    const uint32_t region = static_cast<uint32_t>(peer.rx.size()) * kBytes;  // a slot per peer chip
+    // a slot per peer chip, then a semaphore per peer chip (16 B apart)
+    const uint32_t region = static_cast<uint32_t>(peer.rx.size()) * (slot_bytes + 16);
+    auto sem_offset = [&](size_t senders, uint32_t slot) {
+        return static_cast<uint32_t>(senders) * slot_bytes + slot * 16;
+    };
     const uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2);
     for (uint32_t round = 0; round < rounds; ++round) {
         // both domains' processes: a mesh can send over another's cable
@@ -433,7 +482,7 @@ void run(Mode mode) {
             const CoreCoord core{k % grid.x, k / grid.x};
             std::vector<uint32_t> data;
             for (uint64_t to : send.to) {
-                for (uint32_t i = 0; i < kBytes / 4; ++i) {
+                for (uint32_t i = 0; i < bytes / 4; ++i) {
                     data.push_back(pattern(*domain, send.from, to, round, i));
                 }
             }
@@ -460,7 +509,8 @@ void run(Mode mode) {
                 base + kSrcOffset,
                 base + kHeaderOffset,
                 kNumPackets,
-                kPacketSize,
+                packet_size,
+                static_cast<uint32_t>(fused),
                 route,
                 exit.chip,
                 exit.mesh,
@@ -468,8 +518,15 @@ void run(Mode mode) {
             args.push_back(static_cast<uint32_t>(send.to.size()));
             for (uint64_t to : send.to) {
                 const auto& rx = peer.rx.at(to);
+                const uint32_t slot = slot_of(mine_all, send.from);
                 args.insert(
-                    args.end(), {rx.x, rx.y, rx.addr + slot_of(mine_all, send.from) * kBytes, rx.mesh, rx.chip});
+                    args.end(),
+                    {rx.x,
+                     rx.y,
+                     rx.addr + slot * slot_bytes,
+                     rx.mesh,
+                     rx.chip,
+                     rx.addr + sem_offset(mine_all.rx.size(), slot)});
                 sent.sent.emplace(send.from, send.cable->peer.asic, to);
             }
             if (route == 0) {
@@ -520,27 +577,35 @@ void run(Mode mode) {
             if (!device_of.contains(to)) {
                 continue;
             }
+            // a packet of the peer's, or a piece of one where this domain's packets are smaller
+            const uint32_t piece_words = std::min(packet_size, peer_packet_size) / 4;
+            const uint32_t addr = me.rx.at(to).addr + slot_of(peer, from) * slot_bytes;
+            const uint32_t sem_addr = me.rx.at(to).addr + sem_offset(peer.rx.size(), slot_of(peer, from));
             uint32_t wrong = 0;
+            uint32_t increments = 0;
             while (true) {
                 std::vector<uint32_t> got;
+                std::vector<uint32_t> sem;
                 try {
-                    tt::tt_metal::detail::ReadFromDeviceL1(
-                        device_of.at(to), kCore, me.rx.at(to).addr + slot_of(peer, from) * kBytes, kBytes, got);
+                    tt::tt_metal::detail::ReadFromDeviceL1(device_of.at(to), kCore, addr, peer_bytes, got);
+                    tt::tt_metal::detail::ReadFromDeviceL1(device_of.at(to), kCore, sem_addr, 4, sem);
                 } catch (const std::exception& e) {
                     log_error(tt::LogTest, "{}: unreadable: {}", node_of.at(to), e.what());
-                    got.assign(kBytes / 4, 0);
+                    got.assign(peer_bytes / 4, 0);
+                    sem.assign(1, 0);
                 }
                 wrong = 0;
-                for (uint32_t i = 0; i < kBytes / 4; ++i) {
+                for (uint32_t i = 0; i < peer_bytes / 4; ++i) {
                     wrong += got[i] != pattern(*peer_domain, from, to, round, i);
                 }
-                if (wrong == 0) {
+                increments = sem[0];
+                if (wrong == 0 && increments == expected_increments) {
                     break;
                 }
                 if (std::chrono::steady_clock::now() > deadline) {
-                    // each wrong packet: stale (zero or last round's), or whose data it holds
+                    // each wrong piece: stale (zero or last round's), or whose data it holds
                     std::map<std::string, uint32_t> kinds;
-                    for (uint32_t p = 0; p < kBytes / 4; p += 256) {
+                    for (uint32_t p = 0; p < peer_bytes / 4; p += piece_words) {
                         if (got[p] == pattern(*peer_domain, from, to, round, p)) {
                             continue;
                         }
@@ -550,14 +615,14 @@ void run(Mode mode) {
                         }
                         for (const auto& [asic, _] : peer.rx) {
                             for (const auto& [dst, _] : mine_all.rx) {
-                                for (uint32_t j = 0; j < kBytes / 4; j += 256) {
+                                for (uint32_t j = 0; j < peer_bytes / 4; j += piece_words) {
                                     if (got[p] == pattern(*peer_domain, asic, dst, round, j)) {
-                                        kind = fmt::format("asic {} to asic {} packet {}", asic, dst, j / 256);
+                                        kind = fmt::format("asic {} to asic {} byte {}", asic, dst, j * 4);
                                     }
                                 }
                             }
                         }
-                        kinds[fmt::format("packet {}: {}", p / 256, kind)]++;
+                        kinds[fmt::format("byte {}: {}", p * 4, kind)]++;
                     }
                     for (const auto& [kind, n] : kinds) {
                         log_error(tt::LogTest, "chip {} from asic {}: {}", node_of.at(to), from, kind);
@@ -568,8 +633,11 @@ void run(Mode mode) {
             }
             ++checked;
             EXPECT_EQ(wrong, 0u) << "round " << round << ": chip " << to << " " << node_of.at(to) << " from asic "
-                                 << from << " landing on " << via << ": " << wrong << " of " << kBytes / 4
+                                 << from << " landing on " << via << ": " << wrong << " of " << peer_bytes / 4
                                  << " words wrong";
+            EXPECT_EQ(increments, expected_increments)
+                << "round " << round << ": chip " << to << " " << node_of.at(to) << " from asic " << from
+                << ": semaphore increments, one a fused packet sent";
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: checked {} sends", *domain, my_mesh, round, checked);
         if (mode != Mode::Routes) {
@@ -605,7 +673,9 @@ void run(Mode mode) {
                 while (y != dy || x != dx) {
                     const int ny = y != dy ? y + (dy > y ? 1 : -1) : y;
                     const int nx = y != dy ? x : x + (dx > x ? 1 : -1);
-                    predicted[{at_domain_chip.at(y * cols + x), at_domain_chip.at(ny * cols + nx)}] += kNumPackets;
+                    // a peer packet larger than this domain's arrives as pieces
+                    predicted[{at_domain_chip.at(y * cols + x), at_domain_chip.at(ny * cols + nx)}] +=
+                        kNumPackets * ((peer_packet_size + packet_size - 1) / packet_size);
                     y = ny;
                     x = nx;
                 }
@@ -671,6 +741,8 @@ void run(Mode mode) {
 
         for (const auto& [_, cable] : cables) {
             if (cable.port) {
+                EXPECT_EQ(get_inter_domain_oversized_drops(*cable.port), 0u)
+                    << "cable " << cable.port->node << " chan " << cable.port->eth_chan;
                 disconnect_inter_domain(*cable.port);
                 EXPECT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
             }
@@ -705,6 +777,9 @@ constexpr uint32_t kRelayBytes = kRelayPackets * kRelayPacketSize;
 constexpr uint32_t kRelaySrcOffset = 4096;
 constexpr uint32_t kRelayDstOffset = kRelaySrcOffset + kRelayBytes;
 constexpr uint32_t kRelayMaxSlots = 120;
+// after the slots, a semaphore per slot (16 B apart), for fused writes
+constexpr uint32_t kRelaySemOffset = kRelayMaxSlots * kRelayBytes;
+constexpr uint32_t kRelayRegionBytes = kRelaySemOffset + kRelayMaxSlots * 16;
 
 struct RoutedPort {
     uint64_t asic = 0;
@@ -821,12 +896,21 @@ TEST(InterDomain, RelayingPlanes) {
     }
     const fs::path dir(dir_env);
 
-    // scenario 3: this domain routes on fewer planes than it has links
+    // scenario 3: this domain routes on fewer planes than it has links. TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's
+    // packet payload (the fabric's default otherwise); its relay packets are no larger, and a peer with smaller packets
+    // gets them split, by the routers owning planes and their aux routers alike.
     const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(*domain)).c_str());
+    const FabricRouterConfig router_config = router_config_from_env();
+    // TT_INTER_DOMAIN_FUSED=1: each packet's write fused with an increment of its slot's semaphore
+    const bool fused = env_u32("TT_INTER_DOMAIN_FUSED").value_or(0) != 0;
     SetFabricConfig(
         FabricConfig::FABRIC_2D,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-        routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt);
+        routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt,
+        FabricTensixConfig::DISABLED,
+        FabricUDMMode::DISABLED,
+        FabricManagerMode::DEFAULT,
+        router_config);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
     const auto& mesh_graph = MetalContext::instance().get_control_plane().get_mesh_graph();
@@ -971,6 +1055,24 @@ TEST(InterDomain, RelayingPlanes) {
     const std::vector<RoutedPort> peer_slotted = into(peer_routed, domain_rx);
     ASSERT_LE(domain_slotted.size() * 3, kRelayMaxSlots);
     ASSERT_LE(peer_slotted.size() * 3, kRelayMaxSlots);
+    // each domain's relay packets: kRelayPacketSize, or its payload where smaller (a slot is its header and payload,
+    // the header the same in both domains); a stream is kRelayPackets of them
+    ASSERT_FALSE(mine_routed.empty() || peer_routed.empty());
+    const auto payload = static_cast<uint32_t>(
+        MetalContext::instance().get_control_plane().get_fabric_context().get_fabric_max_payload_size_bytes());
+    const uint32_t header_bytes = mine_routed.front().md.max_packet_size_bytes - payload;
+    const uint32_t peer_payload = peer_routed.front().md.max_packet_size_bytes - header_bytes;
+    const uint32_t relay_packet = std::min(kRelayPacketSize, payload);
+    const uint32_t relay_bytes = kRelayPackets * relay_packet;
+    const uint32_t peer_relay_bytes = kRelayPackets * std::min(kRelayPacketSize, peer_payload);
+    log_info(
+        tt::LogTest,
+        "domain {}: {} B payload, {} B relay packets; peer domain {}: {} B payload",
+        *domain,
+        payload,
+        relay_packet,
+        *peer_domain,
+        peer_payload);
     // a plane down: a relaying router in either domain (a domain whose down links are past its chips' planes has no
     // router on them, so none relays there)
     if (planes_down) {
@@ -1150,7 +1252,7 @@ TEST(InterDomain, RelayingPlanes) {
         IDevice* dev = device_of.at(pr.from_asic);
         const CoreCoord core{0, 1};
         const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-        std::vector<uint32_t> data(kRelayBytes / 4);
+        std::vector<uint32_t> data(relay_bytes / 4);
         for (uint32_t w = 0; w < data.size(); ++w) {
             data[w] = relay_pattern(*domain, slot, probe_round, w);
         }
@@ -1168,7 +1270,8 @@ TEST(InterDomain, RelayingPlanes) {
             base + kRelaySrcOffset,
             base + kHeaderOffset,
             kRelayPackets,
-            kRelayPacketSize,
+            relay_packet,
+            static_cast<uint32_t>(fused),
             0,  // straight out of its chip
             0,
             0,
@@ -1178,7 +1281,8 @@ TEST(InterDomain, RelayingPlanes) {
             to.y,
             to.addr + slot * kRelayBytes,
             to.mesh,
-            to.chip};
+            to.chip,
+            to.addr + kRelaySemOffset + slot * 16};
         append_inter_domain_connection_rt_args(*it, program, core, args);
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
@@ -1188,20 +1292,29 @@ TEST(InterDomain, RelayingPlanes) {
     auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
         // its bytes land first: then the landing chip has forwarded every packet
         uint32_t bad = 0;
+        uint32_t increments = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         do {
             std::vector<uint32_t> got;
+            std::vector<uint32_t> sem;
+            const uint32_t base = rx.at(pr.to_asic).addr;
             tt::tt_metal::detail::ReadFromDeviceL1(
-                device_of.at(pr.to_asic), kCore, rx.at(pr.to_asic).addr + slot * kRelayBytes, kRelayBytes, got);
+                device_of.at(pr.to_asic), kCore, base + slot * kRelayBytes, peer_relay_bytes, got);
+            tt::tt_metal::detail::ReadFromDeviceL1(
+                device_of.at(pr.to_asic), kCore, base + kRelaySemOffset + slot * 16, 4, sem);
             bad = 0;
-            for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+            for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                 bad += got[w] != relay_pattern(*peer_domain, slot, probe_round, w);
             }
-        } while (bad != 0 && std::chrono::steady_clock::now() < deadline);
+            increments = sem[0];
+        } while ((bad != 0 || (fused && increments != kRelayPackets)) && std::chrono::steady_clock::now() < deadline);
         const auto& landing = node_of.at(pr.landing_asic);
         const auto& to = node_of.at(pr.to_asic);
         EXPECT_EQ(bad, 0u) << "probe from asic " << pr.from_asic << " chan " << pr.from_chan << " into " << to
                            << " via " << landing << ": " << bad << " bad words";
+        if (fused) {
+            EXPECT_EQ(increments, kRelayPackets) << "probe into " << to << ": semaphore increments, one a packet sent";
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const auto after = packets_sent_by_asic(*mesh, {{pr.landing_asic, landing}});
         const auto delta = [&](uint32_t chan) -> std::optional<uint64_t> {
@@ -1268,7 +1381,7 @@ TEST(InterDomain, RelayingPlanes) {
             wait_all(std::to_string(round) + ".relay." + what);
         };
         for (const auto& [asic, dev] : device_of) {
-            std::vector<uint32_t> zeros(kRelayMaxSlots * kRelayBytes / 4, 0);
+            std::vector<uint32_t> zeros(kRelayRegionBytes / 4, 0);
             tt::tt_metal::detail::WriteToDeviceL1(dev, kCore, rx.at(asic).addr, zeros);
         }
         step("ready");
@@ -1311,7 +1424,7 @@ TEST(InterDomain, RelayingPlanes) {
                 const CoreCoord core{slot % grid.x, 1 + slot / grid.x};
                 ASSERT_LT(core.y, grid.y) << "more streams than worker cores";
                 const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-                std::vector<uint32_t> data(kRelayBytes / 4);
+                std::vector<uint32_t> data(relay_bytes / 4);
                 for (uint32_t w = 0; w < data.size(); ++w) {
                     data[w] = relay_pattern(*domain, slot, round, w);
                 }
@@ -1329,7 +1442,8 @@ TEST(InterDomain, RelayingPlanes) {
                     base + kRelaySrcOffset,
                     base + kHeaderOffset,
                     kRelayPackets,
-                    kRelayPacketSize,
+                    relay_packet,
+                    static_cast<uint32_t>(fused),
                     behind.has_value(),
                     behind ? behind->chip_id : 0,
                     behind ? *behind->mesh_id : 0,
@@ -1339,7 +1453,8 @@ TEST(InterDomain, RelayingPlanes) {
                     to.y,
                     to.addr + slot * kRelayBytes,
                     to.mesh,
-                    to.chip};
+                    to.chip,
+                    to.addr + kRelaySemOffset + slot * 16};
                 connect(program, core, args);
                 SetRuntimeArgs(program, kernel, core, args);
                 streams.push_back(Stream{to_asic, slot});
@@ -1438,18 +1553,22 @@ TEST(InterDomain, RelayingPlanes) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         for (const auto& [asic, slots] : expected) {
             std::map<uint32_t, uint32_t> bad;
+            std::map<uint32_t, uint32_t> increments;
             while (true) {
                 std::vector<uint32_t> got;
                 tt::tt_metal::detail::ReadFromDeviceL1(
-                    device_of.at(asic), kCore, rx.at(asic).addr, kRelayMaxSlots * kRelayBytes, got);
+                    device_of.at(asic), kCore, rx.at(asic).addr, kRelayRegionBytes, got);
                 bad.clear();
                 for (uint32_t slot : slots) {
-                    for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+                    for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                         bad[slot] += got[slot * kRelayBytes / 4 + w] != relay_pattern(*peer_domain, slot, round, w);
                     }
+                    increments[slot] = got[(kRelaySemOffset + slot * 16) / 4];
                 }
-                if (std::all_of(bad.begin(), bad.end(), [](const auto& b) { return b.second == 0; }) ||
-                    std::chrono::steady_clock::now() > deadline) {
+                const bool done = std::all_of(slots.begin(), slots.end(), [&](uint32_t slot) {
+                    return bad[slot] == 0 && (!fused || increments[slot] == kRelayPackets);
+                });
+                if (done || std::chrono::steady_clock::now() > deadline) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1457,6 +1576,10 @@ TEST(InterDomain, RelayingPlanes) {
             for (uint32_t slot : slots) {
                 EXPECT_EQ(bad[slot], 0u) << "round " << round << " asic " << asic << " slot " << slot << ": "
                                          << bad[slot] << " bad words";
+                if (fused) {
+                    EXPECT_EQ(increments[slot], kRelayPackets) << "round " << round << " asic " << asic << " slot "
+                                                               << slot << ": semaphore increments, one a packet sent";
+                }
                 ++checked;
             }
         }

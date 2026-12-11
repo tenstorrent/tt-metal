@@ -117,13 +117,19 @@ __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
-    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
+    // every VC sends into the peer's VC2 receiver channel, wherever its layout put it. Its slots may be smaller than
+    // this router's (a packet too large for one goes as pieces, as many slots as it takes) or larger.
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
-    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
-                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
+    const uint32_t slot_size = c->peer_max_packet_size_bytes;
+    bool connected = c->peer_domain_id != c->local_domain_id && slot_size > split_send::header_size &&
+                     PeerReceiverChannelProgress::encodable(first, slots, slot_size);
     if (connected) {
-        PeerReceiverChannelProgress::set_peer(first, slots);
+        const uint32_t most_pieces = split_send::set_peer(slot_size);
+        connected = slots >= most_slots_to_send + most_pieces - 1;
+    }
+    if (connected) {
+        PeerReceiverChannelProgress::set_peer(first, slots, slot_size);
         const auto& rt = l1_routing_table();
         const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
         if (c->local_domain_id < c->peer_domain_id) {
@@ -200,6 +206,7 @@ __attribute__((noinline, cold)) void return_forwarding_slots(
             tt::tt_fabric::worker_handshake_noc);
     }
     progress.sent = progress.completed = progress.first_level_acked = 0;
+    progress.pieces_completed = {};
 }
 
 __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
@@ -211,6 +218,9 @@ __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
             auto& state = carried_forwarding.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
+        }
+        if constexpr (is_sender_channel_serviced[CH]) {
+            split_send::clear(split_send::ledger_of<CH>());
         }
     });
 }

@@ -253,7 +253,15 @@ struct SenderChannelProgress {
     uint32_t sent;               // packets sent
     uint32_t completed;          // completions taken
     uint32_t first_level_acked;  // first-level acks taken (first-level-ack VCs only)
+    // the peer's completions taken, by the piece (an inter-domain router's: router_inter_domain_split.hpp)
+    [[no_unique_address]] Present<is_inter_domain_router, uint32_t, 0> pieces_completed{};
 };
+
+}  // namespace fabric_router::sender
+
+#include "router_inter_domain_split.hpp"
+
+namespace fabric_router::sender {
 
 // A sender channel's state: its progress, and its producer's link: a worker channel's connection state (the value its
 // connection semaphore holds while nothing changes), a forwarding channel's upstream router's free-slots register
@@ -558,9 +566,11 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Sends channel CH's next packet. Precondition: it has a packet and the remote receiver channel has room. Returns false
-// when the TX queue was busy (nothing sent). After a send, `completions` holds the completions since `completed` and,
-// on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not wait on
-// them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on forwards.
+// when the TX queue was busy, or the peer had too few slots for a split packet's pieces (nothing sent). After a send,
+// `completions` holds the completions since `completed` (not on an inter-domain router, whose visits take them by the
+// piece) and, on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not
+// wait on them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on
+// forwards.
 template <size_t CH>
 FORCE_INLINE bool send(
     uint32_t& next_slot_addr,
@@ -596,8 +606,25 @@ FORCE_INLINE bool send(
         channel_trimming_usage_recorder.update_sender_channel_packet_size(CH, static_cast<uint16_t>(size));
     }
 
-    internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
-    remote.take_slot();
+    // an inter-domain router's packet too large for a peer slot goes as pieces, one packets-received update for all
+    bool split = false;
+    if constexpr (is_inter_domain_router) {
+        if (payload_size > split_send::peer_payload) {
+            if (!split_send::send(
+                    slot_addr,
+                    payload_size,
+                    SenderChannel<CH>::remote_free_slots_to_send,
+                    remote,
+                    split_send::ledger_of<CH>()[sent])) {
+                return false;
+            }
+            split = true;
+        }
+    }
+    if (!split) {
+        internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
+        remote.take_slot();
+    }
     next_slot_addr = slot_addr == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr
                                                                     : slot_addr + channel_buffer_size;
 
@@ -620,7 +647,9 @@ FORCE_INLINE bool send(
         }
     }
     // The remote router's packets-received register +1: after the data, on the same TX queue.
-    remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
+    if (!split) {
+        remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
+    }
     sent++;
     if constexpr (telemetry::counts_sent) {
         telemetry::note_sent(size);
@@ -718,8 +747,9 @@ FORCE_INLINE void visit_worker(
     }
     // The visit's counters, unless the send read them, as one read group: completions, then acks (first-level-ack VCs),
     // so the acks seen are never fewer than the completions seen. (Measured without the group: some rows up to 3 cycles
-    // per packet faster, a VC1 router's 2-hop row 2 slower; it stays.)
-    const bool read_completions = !sent && progress.sent != progress.completed;
+    // per packet faster, a VC1 router's 2-hop row 2 slower; it stays.) An inter-domain router reads them after a send
+    // too: it takes them by the piece.
+    const bool read_completions = (!sent || is_inter_domain_router) && progress.sent != progress.completed;
     const bool read_acks = SenderChannel<CH>::first_level_ack && !sent && progress.sent != progress.first_level_acked;
     uint32_t reported_completions = 0;
     uint32_t reported_acks = sent_acks;
@@ -734,10 +764,22 @@ FORCE_INLINE void visit_worker(
     }
     end_read_group();
     if (read_completions) {
-        completions = reported_completions - progress.completed;
+        if constexpr (is_inter_domain_router) {
+            completions = split_send::take_completions(
+                reported_completions,
+                progress.pieces_completed,
+                progress.sent,
+                progress.completed,
+                split_send::ledger_of<CH>(),
+                remote);
+        } else {
+            completions = reported_completions - progress.completed;
+        }
     }
     if (completions != 0) {
-        remote.add_free_slots(completions);
+        if constexpr (!is_inter_domain_router) {
+            remote.add_free_slots(completions);
+        }
         progress.completed += completions;
         if constexpr (!SenderChannel<CH>::first_level_ack) {
             credit_slots<CH>(state, completions, progress.completed);
@@ -782,12 +824,21 @@ FORCE_INLINE void visit_channel_with_work(
             state.progress.sent = sent;
         }
     }
-    if (!did_send && sent != completed) {
-        completions =
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr) - completed;
+    // an inter-domain router takes its completions by the piece, after a send too
+    if ((!did_send || is_inter_domain_router) && sent != completed) {
+        const uint32_t reported =
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr);
+        if constexpr (is_inter_domain_router) {
+            completions = split_send::take_completions(
+                reported, state.progress.pieces_completed, sent, completed, split_send::ledger_of<CH>(), remote);
+        } else {
+            completions = reported - completed;
+        }
     }
     if (completions != 0) {
-        remote.add_free_slots(completions);
+        if constexpr (!is_inter_domain_router) {
+            remote.add_free_slots(completions);
+        }
         completed += completions;
         state.progress.completed = completed;
         if constexpr (!SenderChannel<CH>::first_level_ack) {
