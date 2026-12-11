@@ -66,8 +66,9 @@ ALWI void reduce_partial_statistics(
 }
 
 // Copies a group's statistic tile into an output CB, from which the writer stores the mean/rstd outputs.
-template <uint32_t stat_id, uint32_t out_id>
-void copy_stat_for_writer(DataflowBuffer& stat) {
+// Dfb is a template parameter because DataflowBuffer is a class template on Quasar.
+template <uint32_t stat_id, uint32_t out_id, typename Dfb>
+void copy_stat_for_writer(Dfb& stat) {
     DataflowBuffer out(out_id);
     ckl::eltwise_chain(
         ckl::IterationShape::one_tile(),
