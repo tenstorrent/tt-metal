@@ -33,9 +33,13 @@ def test_current_world_is_ttnns(world):
     assert world.size() == int(ttnn.distributed_context_get_size())
 
 
-def test_all_gather_int_returns_every_ranks_value_in_rank_order(world):
+def test_all_gather_int_returns_every_ranks_value_in_rank_order(world, expect_error):
     assert world.all_gather_int(world.rank() + 7) == [rank + 7 for rank in range(world.size())]
-    assert world.all_gather_int(-(2**31)) == [-(2**31)] * world.size()
+    for value in (-(2**63), 2**63 - 1):
+        assert world.all_gather_int(value) == [value] * world.size()
+    # Refused on the calling rank before the gather; here every rank passes it, so none is left waiting.
+    with expect_error(TypeError, r"all_gather_int\(\): incompatible function arguments"):
+        world.all_gather_int(2**63)
 
 
 def test_sub_context_of_this_rank_alone(world):

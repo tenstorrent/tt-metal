@@ -13,6 +13,7 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <ttnn/distributed/distributed_tensor.hpp>
@@ -387,16 +388,17 @@ void py_module(nb::module_& m) {
         });
         py_dist_ctx.def(
             "all_gather_int",
-            [](DistributedContext& self, int value) -> std::vector<int> {
-                std::vector<int> values(static_cast<std::size_t>(*self.size()));
+            [](DistributedContext& self, std::int64_t value) -> std::vector<std::int64_t> {
+                std::vector<std::int64_t> values(static_cast<std::size_t>(*self.size()));
                 {
                     nb::gil_scoped_release release;
-                    self.all_gather(ttsl::Span<int>(&value, 1), ttsl::Span<int>(values.data(), values.size()));
+                    self.all_gather(
+                        ttsl::Span<std::int64_t>(&value, 1), ttsl::Span<std::int64_t>(values.data(), values.size()));
                 }
                 return values;
             },
             nb::arg("value"),
-            "Collective: every rank's `value`, a signed 32-bit integer, in rank order. A value outside that range "
+            "Collective: every rank's `value`, a signed 64-bit integer, in rank order. A value outside that range "
             "raises TypeError on its own rank only, before the gather, and leaves the other ranks waiting in it.");
         py_dist_ctx.def(
             "create_sub_context",
