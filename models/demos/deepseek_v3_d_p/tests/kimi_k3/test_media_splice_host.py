@@ -144,7 +144,8 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
         raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
         assert decode_media_refs(raw, forward_chunks, max_refs) == refs
         hidden = 8
-        rows_of = media_rows_of(StubEmbeddingReader(hidden), hidden, refs)
+        _, rows_of, failed = fetch_media(StubEmbeddingReader(hidden), hidden, refs)
+        assert failed == {}
         plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
         assert int(plan.is_img.sum()) == forward_chunks * sum(image_tokens)
 
