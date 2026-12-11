@@ -12,10 +12,11 @@ in dispatch order:
   * c2c: completion-to-completion time on each chip (this program's end minus the chip's previous record's end), the
     median over chips. It charges each program only its exposed time, so a replay's c2c values sum to its span.
 
-The replay is one capture, so program k of every probe and repeat is the same program; ``--layers`` cuts the sequence
-into layers at each program whose label contains ``--layer-marker`` (the first program of each layer).
+The replay is one capture, so program k of every probe and repeat is the same program. ``--layer-starts`` lists the
+program index where each layer starts (its attention-norm program; a layer has two fused-RMSNorm programs, so the
+starts are given, not searched for) and, last, where the stage's output staging starts; ``--first-layer`` numbers them.
 
-Usage: analyze_stage_depth_profile.py <raw dir> [--layers N --layer-marker S] [--out <file prefix>]
+Usage: analyze_stage_depth_profile.py <raw dir> [--first-layer L --layer-starts i0,i1,...,tail] [--out <file prefix>]
 """
 
 from __future__ import annotations
@@ -116,21 +117,9 @@ def categories(progs: list[dict], layers: list[int]) -> list[str]:
     return out
 
 
-def layer_of(progs: list[dict], layers: int, marker: str) -> list[int]:
-    """Layer index of each program: a new layer starts at each program labelled with ``marker`` (-1 before the first)."""
-    idx, out = -1, []
-    for p in progs:
-        if marker and marker in p["label"] and idx < layers - 1:
-            idx += 1
-        out.append(idx)
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("raw", type=Path)
-    ap.add_argument("--layers", type=int, default=0)
-    ap.add_argument("--layer-marker", default="")
     ap.add_argument(
         "--layer-starts",
         default="",
@@ -156,8 +145,6 @@ def main():
         layers = [sum(1 for st in starts if st <= i) - 1 for i in range(len(ref))]
         tail = len(starts) - 1
         layers = [9999 - args.first_layer if lay == tail else lay for lay in layers]  # 9999: the stage tail
-    elif args.layers:
-        layers = layer_of(ref, args.layers, args.layer_marker)
     else:
         layers = [0] * len(ref)
     # per-program table: index, layer, label, then per probe dur_max / c2c
