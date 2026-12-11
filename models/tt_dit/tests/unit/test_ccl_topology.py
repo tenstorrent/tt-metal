@@ -65,7 +65,7 @@ _CELLS = [
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
 @pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
-def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
+def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis, expect_error) -> None:
     """The manager's topology on `axis` is the one the CCL ops resolve (`ttnn.get_usable_topology`), set_topology
     takes Ring only where that is Ring, and a reduce-scatter through the persistent buffers it sizes sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
@@ -78,7 +78,7 @@ def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shap
     if ops == Ring:
         manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     else:
-        with pytest.raises(ValueError, match="can't run"):
+        with expect_error(ValueError, "can't run"):
             manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     out = manager.reduce_scatter(tt_x, dim=3, mesh_axis=axis, use_persistent_buffer=True)
     expected = n * x.bfloat16().float()
