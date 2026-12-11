@@ -237,17 +237,26 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     return TransformerSettings(model_type, runner, length)
 
 
+def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
+    from ttml.common.config import MultiHostConfig
+
+    tc = yaml_config.get("training_config")
+    mh = tc.get("multihost_config") if isinstance(tc, Mapping) else None
+    return MultiHostConfig(mh).enabled if mh is not None else False
+
+
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
     """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ttml.training doesn't run yet
     is refused here, before a device opens."""
-    from ttml.common.config import DeviceConfig, resolve_multihost_config
+    from ttml.common.config import DeviceConfig
 
     device = DeviceConfig(dict(yaml_config))
     refused = {
         "device_config.enable_fsdp": device.enable_fsdp,
+        "device_config.enable_cp": device.enable_cp,
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,
-        "training_config.multihost_config": resolve_multihost_config(dict(yaml_config)).enabled,
+        "training_config.multihost_config": _multihost_enabled(yaml_config),
     }
     if on := [key for key, value in refused.items() if value]:
         raise ValueError(f"ttml.training doesn't run {', '.join(on)} yet: train on a data- or tensor-parallel mesh")
