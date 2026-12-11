@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <sstream>
 #include <stdexcept>
@@ -127,8 +128,9 @@ DistributedContextId DistributedContext::id() const { return id_; }
 
 /* -------------------- DistributedContext ID generation --------------------- */
 DistributedContextId DistributedContext::generate_unique_id() {
-    static std::size_t next_id = 0;
-    return DistributedContextId(next_id++);
+    // Atomic, so threads that make contexts at the same time get distinct ids.
+    static std::atomic<std::size_t> next_id{0};
+    return DistributedContextId(next_id.fetch_add(1, std::memory_order_relaxed));
 }
 
 /* -------------------- create_sub_context's rank list --------------------- */
