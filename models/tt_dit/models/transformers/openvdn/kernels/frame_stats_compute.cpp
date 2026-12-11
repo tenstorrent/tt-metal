@@ -27,14 +27,17 @@
 // their partial sums (writer) and it adds them before writing A and B. A core does its sending segment first, so the
 // partial sums arrive while the finishing core still works.
 //
-// Compile-time args: CHUNK (row tiles per chunk), ROW_MOP, uniform, chunks per unit. Runtime args: see kernel_main.
+// Compile-time args: CHUNK (row tiles per chunk), ROW_MOP, uniform, chunks per unit, SFPU_SPLIT. Runtime args: see
+// kernel_main.
 
 #include <cstdint>
 
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
@@ -44,6 +47,30 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
 #include "api/debug/kernel_profiler.hpp"
+
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+
+namespace ckernel::sfpu {
+
+// DST tiles 0, 1 (fp32) -> hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi (exact) in tiles 2, 3.
+__attribute__((noinline)) void stats_split_pair() {
+#pragma GCC unroll 1
+    for (int v = 0; v < 32; ++v) {
+#pragma GCC unroll 2
+        for (int t = 0; t < 2; ++t) {
+            const sfpi::vFloat x = sfpi::dst_reg[t * 32];
+            const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[t * 32] = hi;
+            sfpi::dst_reg[(t + 2) * 32] = x - hi;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+}  // namespace ckernel::sfpu
+#endif  // TRISC_MATH
 
 namespace {
 
@@ -79,6 +106,9 @@ ALWI void prep_mul_init() {
 // over the chunk's n row tiles. Both buffers hold the chunk row tile by row tile, NT tiles each.
 // ROW_MOP: each row tile's rt products run as one math MOP (bit-identical to one MOP per tile).
 constexpr bool ROW_MOP = get_compile_time_arg_val(1) != 0;
+// SFPU_SPLIT: the hi / lo split of (beta K)^T in DST on the SFPU (hi rounded to nearest) instead of a second multiply
+// and a subtraction of the packed hi.
+constexpr bool SFPU_SPLIT = get_compile_time_arg_val(4) != 0;
 
 template <MathFidelity fidelity>
 ALWI void mm_rows(uint32_t in0, uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
@@ -120,6 +150,44 @@ ALWI void prep_row(uint32_t s) {
         cb_wait_front(cb_bt, 1);
     }
     DeviceZoneScopedN("STATS-PREP");
+    if constexpr (SFPU_SPLIT) {
+        // (beta K)^T two tiles at a time, split into hi / lo in DST: 8 two-operand unpacks a row instead of 16.
+        for (uint32_t c0 = 0; c0 < NT; c0 += 2) {
+            prep_mul_init();
+            tile_regs_acquire();
+            mul_tiles_bcast_rows(cb_k, cb_bt, ks + c0, 0, 0);
+            mul_tiles_bcast_rows(cb_k, cb_bt, ks + c0 + 1, 0, 1);
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::stats_split_pair, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_hi, 2);
+            pack_tile(0, cb_hi);
+            pack_tile(1, cb_hi);
+            cb_push_back(cb_hi, 2);
+            cb_reserve_back(cb_lo, 2);
+            pack_tile(2, cb_lo);
+            pack_tile(3, cb_lo);
+            cb_push_back(cb_lo, 2);
+            tile_regs_release();
+        }
+        prep_mul_init();
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < NT; ++c) {
+            mul_tiles_bcast_rows(cb_v, cb_bt, c, 0, c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_vb, NT);
+        for (uint32_t c = 0; c < NT; ++c) {
+            pack_tile(c, cb_vb);
+        }
+        cb_push_back(cb_vb, NT);
+        tile_regs_release();
+        cb_pop_front(cb_v, NT);
+        cb_pop_front(cb_bt, 1);
+        return;
+    }
     prep_mul_init();
 
     tile_regs_acquire();

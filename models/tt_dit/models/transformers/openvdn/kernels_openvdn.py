@@ -373,6 +373,7 @@ def frame_statistics(
         row_mop,
         reader_noc0,
         spread,
+        _stats_sfpu_split(),
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -409,6 +410,11 @@ def frame_statistics(
     io = [key, beta, a, b] if l1 is not None else [key, value, beta, a, b]
     ttnn.generic_op(io, mesh)
     return a, b
+
+
+def _stats_sfpu_split() -> bool:
+    """`OPENVDN_STATS_SFPU_SPLIT=1`: the statistics' hi / lo split in DST on the SFPU (frame_stats_compute.cpp)."""
+    return os.environ.get("OPENVDN_STATS_SFPU_SPLIT", "0") == "1"
 
 
 #: frame-statistics mesh programs by shape and options; the device is held so its id is not reused.
@@ -541,7 +547,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks],
+            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split())],
             runtime_args=compute_rt,
             config=_compute_config([24, 26, 27]),
         ),

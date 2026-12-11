@@ -147,6 +147,77 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
         logger.info(f"frame_stats {name} [{tag}]: {ms:.3f} ms per launch ({reps} back to back)")
 
 
+def _env_variants() -> list[tuple[str, dict[str, str]]]:
+    """`OPENVDN_STATS_VARIANTS="name:K=V+K2=V2 name2:"`: env settings to run the timed kernel under (default: one run,
+    "default", with the environment as it is)."""
+    spec = os.environ.get("OPENVDN_STATS_VARIANTS", "default:")
+    out = []
+    for item in spec.split():
+        name, _, assigns = item.partition(":")
+        out.append((name, dict(a.split("=", 1) for a in assigns.split("+") if a)))
+    return out
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
+def test_frame_stats_l1_kernel(mesh_device):
+    """`frame_statistics` on features left in the conv cores' L1 (`conv_kv_features(..., l1=True)`), the block's
+    path, at the production per-device shape (35 frames of 24 x 42 tokens in 1024-row slots, 2 heads): fp32 bars vs
+    float64 statistics of the same bf16 features (`V beta` rounded to bf16, as the reference), and the device time per
+    call from a traced loop, for each `OPENVDN_STATS_VARIANTS` setting."""
+    gen = torch.Generator().manual_seed(31)
+    frames, (gh, gw), slot, heads = 35, (24, 42), 1024, 2
+    channels, s = heads * HEAD_DIM, gh * gw
+    row0 = 2 * slot
+    rows = row0 + (frames + 1) * slot
+    tt = {}
+    for name in ("k", "v"):
+        x = torch.randn(1, 1, rows, channels, generator=gen).bfloat16()
+        tt[name] = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+        sp = torch.randn(channels, 1, 5, 5, generator=gen) / 5
+        tm = torch.randn(channels, 1, 5, generator=gen) / 5**0.5
+        pages = kernels.conv_kv_pages(sp, tm)
+        tt[name + "_pages"] = ttnn.from_torch(pages, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    beta_t = torch.rand(1, 1, frames * slot, heads, generator=gen).bfloat16()
+    beta = ttnn.from_torch(beta_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    place = dict(frames=frames, frame_size=(gh, gw), row0=row0, frame_stride=slot)
+    args = (tt["k"], tt["v"], tt["k_pages"], tt["v_pages"])
+
+    key, value = kernels.conv_kv_features(*args, **place)
+    k_t, v_t = ttnn.to_torch(key), ttnn.to_torch(value)  # [F, H, S, 128] bf16
+    bt = beta_t[0, 0].reshape(frames, slot, heads)[:, :s].permute(0, 2, 1)  # [F, H, S]
+    a_ref, b_ref = _expected(k_t, v_t, bt)
+    features = kernels.conv_kv_features(*args, **place, l1=True)
+
+    for name, env in _env_variants():
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            a, b = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+            for part, got, exp in (("A", a, a_ref), ("B", b, b_ref)):
+                _check(f"frame_stats_l1[{name}] {part}", ttnn.to_torch(got).double(), exp)
+            ttnn.synchronize_device(mesh_device)
+            per_trace, replays = 10, 5
+            trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            for _ in range(per_trace):
+                kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+            ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            t0 = time.perf_counter()
+            for _ in range(replays):
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
+            ttnn.release_trace(mesh_device, trace_id)
+            logger.info(f"frame_stats_l1[{name}] {env}: {ms:.4f} ms per call (traced)")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize(("frames", "head0"), [(35, 12), (8, 13)], ids=["prod_rows", "pad_head"])
 def test_frame_stats_kernel_rows(mesh_device, frames, head0):
