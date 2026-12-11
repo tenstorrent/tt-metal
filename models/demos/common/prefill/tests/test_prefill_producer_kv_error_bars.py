@@ -269,3 +269,16 @@ def test_the_refresh_cli_writes_the_runs_window_and_refuses_mixed_windows(tmp_pa
     assert KvErrorBars(out).rows_of(0, 8192) == slice(0, 7680)
     with expect_error(ValueError, "different windows"):
         main([a, c, "--error-factor", "1.5", "--source", "test", "--out", str(out)])
+
+
+def test_the_whole_cache_pcc_keeps_the_full_span_while_the_bars_score_their_window(mla_slot):
+    # Noise on layer 0's positions [40, 48), outside the bars' window [0, 32): the bars pass, the whole-cache PCC sees it.
+    verify, bars = mla_slot
+    verify.device[2][:] /= 0.98
+    verify.device[0][40:48] = torch.randn(8, KV_LORA + ROPE, generator=torch.Generator().manual_seed(7))
+    bars(range(LAYERS), window=(0, 32))
+    ok, verdict = verify()
+    assert verdict["kv_error_bars"]["failures"] == []
+    assert verdict["kv_error_bars"]["measured"]["0"]["nope"]["pcc"] == pytest.approx(1.0, abs=1e-6)
+    assert verdict["per_cache"]["kvpe"] < 0.99
+    assert not ok and verdict["ok"] is False
