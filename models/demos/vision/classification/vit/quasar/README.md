@@ -86,7 +86,8 @@ grep -A100 "ops that ran on the host" vit_qsr.log
 ```
 
 The other tests of the file run one part of the model each (patch embeddings, embeddings, attention,
-MLP, one layer, the encoder): a shorter run to start with.
+MLP, one layer, the encoder): a shorter run to start with. Run one test per pytest process: each test
+opens the device again, and on ttsim the first program after a reopen in the same process hangs.
 
 `TT_METAL_DISABLE_SFPLOADMACRO` and `TT_METAL_QUASAR_NOC_API_VERSION=1` keep kernels off features
 ttsim does not implement (SFPLOADMACRO, NOC API v2, the default).
@@ -121,5 +122,6 @@ at `[0, 0]` on Blackhole: two cores are `3,2` on Quasar and `1,0` on Blackhole.
 
 `tests/ops/` holds a test per op, generated from a recorded model run (`test_vit`, 2 cores): each
 distinct call alone, the Quasar op against the host op. On Blackhole 30 of the 31 cases pass and the
-softmax is an xfail, its known Blackhole error. How to run
+softmax is an xfail, its known Blackhole error. On ttsim (3,2) 30 pass and the softmax hangs: no
+result in 600 s. How to run
 and regenerate them, and their last results: [tests/ops/README.md](tests/ops/README.md).

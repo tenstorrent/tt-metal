@@ -1,0 +1,157 @@
+{
+"models/demos/vision/classification/vit/quasar/tests/ops/test_add.py::test_add[ttnn_optimized_sharded_vit_quasar_316]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_concat.py::test_concat[ttnn_optimized_sharded_vit_quasar_312]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_concatenate_heads.py::test_concatenate_heads[ttnn_optimized_sharded_vit_quasar_409]": [
+"passed",
+"",
+"ttnn.transformer.concatenate_heads"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_fold.py::test_fold[ttnn_optimized_sharded_vit_quasar_274]": [
+"passed",
+"",
+"ttnn.experimental.quasar.fold"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_gelu.py::test_gelu[ttnn_optimized_sharded_vit_quasar_447]": [
+"passed",
+"",
+"ttnn.gelu"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_layer_norm.py::test_layer_norm[ttnn_optimized_sharded_vit_quasar_481]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_layer_norm.py::test_layer_norm[ttnn_optimized_sharded_vit_quasar_567]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_285]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_349]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_414]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_436]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_449]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_577]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_matmul.py::test_matmul[ttnn_optimized_sharded_vit_quasar_376]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_matmul.py::test_matmul[ttnn_optimized_sharded_vit_quasar_398]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_multiply_.py::test_multiply_[ttnn_optimized_sharded_vit_quasar_388]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply_"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_permute.py::test_permute[ttnn_optimized_sharded_vit_quasar_332]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_permute.py::test_permute[ttnn_optimized_sharded_vit_quasar_337]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reallocate.py::test_reallocate[ttnn_optimized_sharded_vit_quasar_374]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reallocate.py::test_reallocate[ttnn_optimized_sharded_vit_quasar_425]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_277]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_296]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_331]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_333]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_334]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_335]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_softmax.py::test_softmax[ttnn_optimized_sharded_vit_quasar_395]": [
+"failed",
+"hang: no result after 600 s (OP_TESTS_CASE_TIMEOUT)",
+"ttnn.experimental.quasar.softmax"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_280]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_295]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_315]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[ttnn_optimized_sharded_vit_quasar_278]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+]
+}

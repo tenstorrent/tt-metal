@@ -17,7 +17,7 @@ from models.demos.vision.classification.vit.quasar.tests.ops.op_check import T, 
 from models.demos.vision.classification.vit.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
-    # ttnn_optimized_sharded_vit_quasar.py:280 x1
+    # models/demos/vision/classification/vit/quasar/tt/ttnn_optimized_sharded_vit_quasar.py:280 x1
     pytest.param(
         ["ttnn_optimized_sharded_vit_quasar.py:280"],
         (
@@ -36,7 +36,7 @@ CALLS = [
         None,
         id="ttnn_optimized_sharded_vit_quasar_280",
     ),
-    # ttnn_optimized_sharded_vit_quasar.py:295 x1
+    # models/demos/vision/classification/vit/quasar/tt/ttnn_optimized_sharded_vit_quasar.py:295 x1
     pytest.param(
         ["ttnn_optimized_sharded_vit_quasar.py:295"],
         (
@@ -55,7 +55,7 @@ CALLS = [
         None,
         id="ttnn_optimized_sharded_vit_quasar_295",
     ),
-    # ttnn_optimized_sharded_vit_quasar.py:315 x1
+    # models/demos/vision/classification/vit/quasar/tt/ttnn_optimized_sharded_vit_quasar.py:315 x1
     pytest.param(
         ["ttnn_optimized_sharded_vit_quasar.py:315"],
         (

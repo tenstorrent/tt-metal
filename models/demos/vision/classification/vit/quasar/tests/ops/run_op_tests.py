@@ -8,6 +8,10 @@ does not run keeps its result from an earlier run; delete STATUS_<platform>.json
 
 pytest runs in a child process: ttsim aborts the process on a feature it lacks. A case that kills the
 child fails with the last error line it printed, and a new child goes on with the cases after it.
+ttsim also waits forever for a hung kernel: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600
+on ttsim, off elsewhere, where the operation timeout ends a hang) is killed the same way and fails as a hang.
+On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
+there the first program after a device is closed and opened again in the same process hangs.
 
 usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 """
@@ -22,6 +26,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 import pytest
 
@@ -31,6 +37,13 @@ _START = "[op test] "
 FALLBACK_MODULE = "models.demos.vision.classification.vit.quasar.tt.tt_host_fallback"
 # The port: its model sources hold the call sites the cases are named by.
 _PORT = os.path.dirname(os.path.dirname(HERE))
+# A simulator has no operation timeout: it waits for a hung kernel forever.
+_CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
+# ttsim hangs on the first program after the device is closed and opened again in one process, which the
+# function-scoped device fixture does between cases.
+_ONE_PER_PROCESS = (
+    os.environ.get("OP_TESTS_ONE_PER_PROCESS", "1" if os.environ.get("TT_METAL_SIMULATOR") else "0") == "1"
+)
 # The tt-metal checkout, cut from the paths in error messages.
 _ROOT = os.path.abspath(os.path.join(HERE, *[".."] * 8)) + os.sep
 
@@ -89,10 +102,15 @@ class _Results:
             stream.write(nodeid)
         print(f"\n{_START}{nodeid}", flush=True)
 
+    def pytest_sessionstart(self, session):
+        self.session = session
+
     def pytest_runtest_logfinish(self, nodeid):
         os.remove(os.environ["OP_TESTS_RUNNING"])
         with open(self.done, "a") as stream:
             stream.write(nodeid + "\n")
+        if _ONE_PER_PROCESS:
+            self.session.shouldstop = "one case per process"
 
     def pytest_runtest_logreport(self, report):
         if report.when != "call" and report.passed:
@@ -277,6 +295,20 @@ def _child(platform, pytest_args):
     return pytest.main(["-q", "-rfx", "-p", "no:benchmark", HERE, *pytest_args, *deselect], plugins=[results])
 
 
+def _watch(child, running, hung):
+    """Kills the child once one case has run _CASE_TIMEOUT seconds: the child writes ``running`` as a case starts."""
+    while child.poll() is None:
+        time.sleep(5)
+        try:
+            started = os.path.getmtime(running)
+        except FileNotFoundError:
+            continue
+        if time.time() - started > _CASE_TIMEOUT:
+            hung.set()
+            child.kill()
+            return
+
+
 def main(pytest_args):
     platform = "ttsim" if os.environ.get("TT_METAL_SIMULATOR") else os.environ.get("ARCH_NAME", "blackhole")
     if os.environ.get("OP_TESTS_RUNNING"):
@@ -286,6 +318,7 @@ def main(pytest_args):
         running, done = os.path.join(scratch, "running"), os.path.join(scratch, "done")
         # Unbuffered: the child's output reaches the job log as it runs.
         env = dict(os.environ, OP_TESTS_RUNNING=running, OP_TESTS_DONE=done, PYTHONUNBUFFERED="1")
+        ran_before = 0
         while True:
             child = subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__), *pytest_args],
@@ -295,14 +328,23 @@ def main(pytest_args):
                 text=True,
                 errors="replace",
             )
+            hung = threading.Event()
+            if _CASE_TIMEOUT > 0:
+                threading.Thread(target=_watch, args=(child, running, hung), daemon=True).start()
             case_output = []
             for line in child.stdout:
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 case_output = [] if line.startswith(_START) else case_output + [line]
             code = child.wait()
+            if not os.path.exists(running):
+                # The child ended between cases: all run, or one per process and more to go.
+                if _ONE_PER_PROCESS and len(_lines(done)) > ran_before:
+                    ran_before = len(_lines(done))
+                    continue
+                break
             # INTERRUPTED: Ctrl-C or pytest.exit, not a crash.
-            if not os.path.exists(running) or code == pytest.ExitCode.INTERRUPTED:
+            if code == pytest.ExitCode.INTERRUPTED:
                 break
             with open(running) as stream:
                 nodeid = stream.read()
@@ -310,19 +352,37 @@ def main(pytest_args):
             errors = [line for line in case_output if re.search(r"ERROR|TT_FATAL|TT_THROW", line)]
             errors = errors or [line for line in case_output if re.search(r"Fatal|Abort|Segmentation", line)]
             why = errors[-1].strip().lstrip(".") if errors else f"the process exited with code {code}"
-            print(f"{nodeid} killed the process: {why}; going on with the cases after it", flush=True)
+            if hung.is_set():
+                why = f"hang: no result after {_CASE_TIMEOUT:.0f} s (OP_TESTS_CASE_TIMEOUT)"
+            else:
+                why = f"killed the process: {why}"
+            print(f"{nodeid} {why}; going on with the cases after it", flush=True)
             # The next child writes the report: it sees the whole collection.
             results = _Results(platform, pytest_args)
-            results.record(nodeid, ("failed", f"killed the process: {why}", _device_op(_case(nodeid)[0])))
+            results.record(nodeid, ("failed", why, _device_op(_case(nodeid)[0])))
             results.save(report=False)
             os.remove(running)
             with open(done, "a") as stream:
                 stream.write(nodeid + "\n")
+            ran_before = len(_lines(done))
             crashed = True
+        ran = _lines(done)
     print(f"Results in {os.path.join(HERE, f'STATUS_{platform}.md')}")
+    if _ONE_PER_PROCESS:
+        # Every child stops after its case, which pytest reports as an interruption: the results tell.
+        cases = _Results(platform, pytest_args).cases
+        failed = any(cases.get(nodeid, ("failed",))[0] == "failed" for nodeid in ran)
+        return pytest.ExitCode.TESTS_FAILED if failed else pytest.ExitCode.OK
     if crashed and code in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
         return pytest.ExitCode.TESTS_FAILED
     return code
+
+
+def _lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path) as stream:
+        return stream.read().split()
 
 
 if __name__ == "__main__":
