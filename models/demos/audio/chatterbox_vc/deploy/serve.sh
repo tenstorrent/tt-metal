@@ -14,9 +14,9 @@ docker run -d --name chatterbox-vc --restart unless-stopped --ipc host \
   --mount type=bind,src=/dev/hugepages-1G,dst=/dev/hugepages-1G \
   -v $W/work:/work \
   -v $W/repo/chatterbox_vc:/home/container_app_user/tt-metal/models/demos/audio/chatterbox_vc:ro \
-  -e HOST=0.0.0.0 -e PORT=8090 -e ENVIRONMENT=development -e API_KEY=$(cat $W/secrets/api_key) -e CB_DEVICE=0 -e CB_LOG=1 -e CB_STEPS=${CB_STEPS:-3} \
+  -e HOST=0.0.0.0 -e PORT=8090 -e ENVIRONMENT=development -e API_KEY=$(cat $W/secrets/api_key) -e CB_DEVICE=0 -e TT_VISIBLE_DEVICES=0 -e CB_LOG=1 -e CB_STEPS=${CB_STEPS:-3} \
   -e HF_HOME=/work/hf -e TT_METAL_CACHE=/work/ttcache \
-  -e PYTHONPATH=/home/container_app_user/tt-metal:/work/extra -e PYTHONWARNINGS=ignore \
+  -e PYTHONPATH=/home/container_app_user/tt-metal:/work/extra:/work/asr_extra -e PYTHONWARNINGS=ignore \
   -p 127.0.0.1:8090:8090 \
   --workdir /work --entrypoint /home/container_app_user/tt-metal/python_env/bin/python \
   $IMG -m models.demos.audio.chatterbox_vc.server

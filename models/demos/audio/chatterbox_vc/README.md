@@ -78,3 +78,9 @@ python -m models.demos.audio.chatterbox_vc.tests.test_flow_e2e ref_out.pt
 ```
 
 `CB_MM_FID=HiFi4` selects HiFi4 matmuls (default HiFi2; PCC is the same to 4 digits).
+
+* Speech to text: `POST /v1/audio/transcriptions` (multipart `file`, optional `language`, `word_timestamps`) answers
+  `{text, language, duration, segments[, words]}`. It runs faster-whisper `small.en` (int8) on the host CPU
+  (`CB_ASR_MODEL`, `CB_ASR_THREADS`; `CB_ASR_MODEL=off` removes the route), about 0.9 s for 10 s of audio, one request
+  at a time. Install once: `uv pip install --target /work/asr_extra faster-whisper`, then delete `numpy`, `torch`,
+  `huggingface_hub` and `tokenizers` from it (the image's versions are used); `serve.sh` puts it last on `PYTHONPATH`.

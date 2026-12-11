@@ -5,6 +5,7 @@
 """Chatterbox voice conversion on a Tenstorrent device, following the tt-media-server API conventions.
 
     POST /v1/audio/voice-conversion   multipart: file (speech to convert), reference (voice sample); answers audio/wav
+    POST /v1/audio/transcriptions     multipart: file (audio), optional word_timestamps; answers JSON {text, segments[, words]}
     GET|HEAD /health                  200 {} when ready, 503 otherwise (vLLM / OpenAI compatible)
     GET|HEAD /tt-liveness             liveness + readiness payload, no auth
 
@@ -29,7 +30,7 @@ import time
 import soundfile
 import torch
 import uvicorn
-from fastapi import Depends, FastAPI, File, HTTPException, Response, Security, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, Security, UploadFile
 from fastapi.security import APIKeyHeader
 
 import ttnn
@@ -44,7 +45,13 @@ API_KEY = os.environ.get("API_KEY", "your-secret-key")
 NO_AUTH = os.environ.get("NO_AUTH", "").lower() in ("1", "true", "yes")
 api_key_header = APIKeyHeader(name="Authorization", auto_error=not NO_AUTH)
 
+ASR_MODEL = os.environ.get("CB_ASR_MODEL", "small.en")  # faster-whisper model; CB_ASR_MODEL=off disables the route
+ASR_THREADS = int(os.environ.get("CB_ASR_THREADS", "8"))
+MAX_ASR_UPLOAD = 25 << 20
+
 ready = threading.Event()
+asr_ready = threading.Event()
+asr_lock = threading.Lock()  # one transcription at a time: it is CPU-bound and shares the host with the voice stages
 state = {}
 
 
@@ -70,6 +77,17 @@ def load():
     state.update(vc=vc, voices=collections.OrderedDict())
     prime(vc)
     ready.set()
+
+
+def load_asr():
+    """Speech-to-text on the host CPU (faster-whisper, int8); the device stays with the voice conversion."""
+    from faster_whisper import WhisperModel  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    model = WhisperModel(ASR_MODEL, device="cpu", compute_type="int8", cpu_threads=ASR_THREADS)
+    state["asr"] = model
+    asr_ready.set()
+    print(f"asr {ASR_MODEL} loaded in {time.perf_counter() - t0:.0f}s", flush=True)
 
 
 def prime(vc):
@@ -112,11 +130,13 @@ app = FastAPI(
 @app.on_event("startup")
 def start_loading():
     threading.Thread(target=load, daemon=True).start()  # readiness answers 503 / 405 meanwhile
+    if ASR_MODEL != "off":
+        threading.Thread(target=load_asr, daemon=True).start()
 
 
 @app.api_route("/tt-liveness", methods=["GET", "HEAD"])
 def liveness():
-    return {"status": "alive", "model_ready": ready.is_set()}
+    return {"status": "alive", "model_ready": ready.is_set(), "asr_ready": asr_ready.is_set()}
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -162,6 +182,47 @@ def voice_conversion(
         print(f"Conversion failed: {error!r}", flush=True)
         raise HTTPException(status_code=500, detail="Voice conversion failed") from error
     return Response(content=out.getvalue(), media_type="audio/wav")
+
+
+@app.post("/v1/audio/transcriptions")
+def transcriptions(
+    file: UploadFile = File(..., description="Audio to transcribe (any format ffmpeg/PyAV reads)"),
+    language: str | None = Form(None, description="Language code; the default is English for an .en model, else detected"),
+    word_timestamps: bool = Form(False, description="Also return per-word start and end times"),
+    _key: str | None = Depends(get_api_key),
+):
+    if ASR_MODEL == "off":
+        raise HTTPException(status_code=404, detail="Transcription is not enabled")
+    if not asr_ready.is_set():
+        raise HTTPException(status_code=405, detail="Model is not ready")
+    data = file.file.read(MAX_ASR_UPLOAD + 1)
+    if len(data) > MAX_ASR_UPLOAD:
+        raise HTTPException(status_code=413, detail="Audio is larger than 25 MB")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "audio")
+            with open(path, "wb") as f:
+                f.write(data)
+            t0 = time.perf_counter()
+            with asr_lock:
+                segments, info = state["asr"].transcribe(
+                    path, language=language or ("en" if ASR_MODEL.endswith(".en") else None),
+                    beam_size=1, word_timestamps=word_timestamps)
+                segments = list(segments)
+            if os.environ.get("CB_LOG"):
+                print(f"request: transcribe {time.perf_counter() - t0:.3f}s audio {info.duration:.1f}s", flush=True)
+    except Exception as error:
+        print(f"Transcription failed: {error!r}", flush=True)
+        raise HTTPException(status_code=500, detail="Transcription failed") from error
+    out = {
+        "text": " ".join(s.text.strip() for s in segments),
+        "language": info.language,
+        "duration": info.duration,
+        "segments": [{"start": s.start, "end": s.end, "text": s.text.strip()} for s in segments],
+    }
+    if word_timestamps:
+        out["words"] = [{"start": w.start, "end": w.end, "word": w.word.strip()} for s in segments for w in s.words]
+    return out
 
 
 def main():
