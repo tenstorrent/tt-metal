@@ -10,6 +10,8 @@ import math
 import torch
 import ttnn
 
+from tests.ttnn.utils_for_testing import assert_equal
+
 # torch dtype of the values, the signed int dtype with the same bits, and the number of mantissa bits.
 _FLOATS = {
     ttnn.bfloat16: (torch.bfloat16, torch.int16, 7),
@@ -65,6 +67,14 @@ def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
     if dtype in _BLOCK_FLOATS:
         return torch.randn(shape, dtype=torch.float32)
     raise ValueError(f"no input for {dtype}")
+
+
+def one_exponent_input(shape, seed=0):
+    """Values in +-[1, 2) for a block float. They share one exponent, so values an op moves into another block of the
+    tile come back exactly."""
+    torch.manual_seed(seed)
+    magnitude = 1 + torch.rand(shape)
+    return torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
 
 
 def block_shards(shard_shape, grid_y, grid_x):
@@ -181,3 +191,95 @@ def height_sharded_l1_config(shape, num_cores):
         orientation=ttnn.ShardOrientation.ROW_MAJOR,
         use_height_and_width_as_shard_shape=True,
     )
+
+
+def _ramp_bf16(shape):
+    # Multiples of 1/8 in [-6, 6], exact in bfloat16, with a period that does not divide the row lengths used here.
+    return ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+
+
+def _core_grid(*ranges):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*a), ttnn.CoreCoord(*b)) for a, b in ranges})
+
+
+def _nd_shards(shard_shape, cores):
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape(shard_shape), cores, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    )
+    return ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
+
+
+def assert_output_memory_config(output, out_config):
+    """The output must be in the requested config, or stay sharded by default: a staged op that returned its
+    interleaved temporary would still compare equal by value."""
+    if out_config is not None:
+        assert output.memory_config() == out_config, f"{output.memory_config()} != {out_config}"
+    else:
+        assert output.memory_config().is_sharded(), f"expected a sharded output, got {output.memory_config()}"
+
+
+def _ragged_nd_shard_input(device, dtype, shape, shard_shape, grid):
+    if dtype == ttnn.int32:
+        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
+    else:
+        x = _ramp_bf16(shape)
+    config = _nd_shards(shard_shape, _core_grid(grid))
+    return x, ttnn.to_memory_config(
+        ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), config
+    )
+
+
+def run_ragged_nd_shard_transpose(device, op, dtype, out_config, shape, shard_shape, grid):
+    """Swaps the last two dims of a ROW_MAJOR tensor in ragged ND shards with ``op`` and compares exactly."""
+    x, t = _ragged_nd_shard_input(device, dtype, shape, shard_shape, grid)
+
+    if op == "transpose":
+        output = ttnn.transpose(t, -2, -1, memory_config=out_config)
+    elif op == "quasar_transpose":
+        output = ttnn.experimental.quasar.transpose(t, 2, 3, memory_config=out_config)
+    else:
+        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
+
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
+
+
+def run_prim_path_permute(device, dims, dtype, out_config, shape, shard_shape, grid):
+    """Permutes a ROW_MAJOR tensor in ragged ND shards by ``dims`` and compares exactly."""
+    x, t = _ragged_nd_shard_input(device, dtype, shape, shard_shape, grid)
+
+    output = ttnn.permute(t, dims, memory_config=out_config)
+
+    assert_equal(x.permute(dims), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
+
+
+def run_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard):
+    """Swaps the last two dims of a legacy HEIGHT_SHARDED ROW_MAJOR tensor with ``op`` and compares exactly."""
+    if dtype == ttnn.bfloat16:
+        x = _ramp_bf16(shape)
+    else:
+        x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape)
+        x = x.to(torch.int32 if dtype == ttnn.int32 else torch.float32)
+
+    def height_sharded(shard_shape):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(_core_grid(((0, 0), (0, 0))), shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    t = ttnn.from_torch(
+        x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=height_sharded(in_shard)
+    )
+    out_config = height_sharded(out_shard) if explicit_output_shard else None
+
+    if op == "transpose":
+        output = ttnn.transpose(t, 2, 3, memory_config=out_config)
+    elif op == "quasar_transpose":
+        output = ttnn.experimental.quasar.transpose(t, 2, 3, memory_config=out_config)
+    else:
+        output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
+
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)

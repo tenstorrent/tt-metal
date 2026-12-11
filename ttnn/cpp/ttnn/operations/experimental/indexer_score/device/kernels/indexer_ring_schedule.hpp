@@ -18,6 +18,32 @@ struct Geometry {
     uint32_t cols;
 };
 
+// Block maxima: each lane core of a q-group row assembles the maxima of one slice of the k-tiles (entries) of that
+// row's queries, sent by every lane of the row, and writes it to DRAM in long runs. Slice l is entries
+// [l * slice, (l + 1) * slice); a whole number of 16-byte NoC write-alignment words of bf16 entries, so a slice row
+// starts at the same offset in that word in L1 and in its DRAM page.
+// A slice holds the rows of at most two group phases: the slice core writes phase p out at the end of phase p + 1,
+// and a lane waits for that before sending phase p + 2 into the same rows.
+constexpr uint32_t block_max_slice_phases(uint32_t group_phases) { return group_phases < 2 ? group_phases : 2; }
+
+// Compute pools a q-row's block maxima into block_max_pooled_tiles(k_tiles) tiles (block_maxima_pool.hpp): k-tile c
+// takes rows_per_k_tile DEST rows, row 8c holding the maxima of query rows 0-15 and row 8c + 4 those of rows 16-31,
+// so query row r's maximum of k-tile c is datum block_max_datum(c, r) of the q-row's tiles.
+constexpr uint32_t block_max_rows_per_k_tile = 8;
+constexpr uint32_t block_max_k_tiles_per_tile = 64 / block_max_rows_per_k_tile;
+constexpr uint32_t block_max_pooled_tiles(uint32_t k_tiles) {
+    return (k_tiles + block_max_k_tiles_per_tile - 1) / block_max_k_tiles_per_tile;
+}
+constexpr uint32_t block_max_datum(uint32_t k_tile, uint32_t row) {
+    return (k_tile * block_max_rows_per_k_tile + (row / 16) * 4) * 16 + row % 16;
+}
+
+constexpr uint32_t block_max_slice_entries(uint32_t k_tiles, uint32_t lanes) {
+    constexpr uint32_t entries_per_word = 16 / sizeof(uint16_t);
+    const uint32_t per_lane = (k_tiles + lanes - 1) / lanes;
+    return (per_lane + entries_per_word - 1) / entries_per_word * entries_per_word;
+}
+
 // Global round-robin over arrival order: every (wave, unit, shard-of-wave) item gets one running index and
 // lane l takes the items whose index is l mod lane_count. Each wave starts where the previous one stopped, so
 // the lanes share the remainders of all waves and the busiest lane carries ceil(items / lanes) units. Restarting

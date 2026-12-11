@@ -27,7 +27,7 @@
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_flat_address_routing_table_generator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tools/scaleout/factory_system_descriptor/utils.hpp"
@@ -42,7 +42,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -51,16 +51,16 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder_impl.hpp"
 #include "tt_metal/fabric/serialization/router_port_directions.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/fsd_host_filter.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include "tt_metal/fabric/serialization/port_descriptor_serialization.hpp"
 #include "tt_metal/fabric/serialization/intermesh_connections_serialization.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"

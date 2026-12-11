@@ -61,6 +61,9 @@ enum class RouterRuntimeArg : uint8_t {
     INTER_DOMAIN_RELAY_REGISTRATION_ADDR,     // the relay sender's connection handshake word
     INTER_DOMAIN_RELAY_LOCATION_INFO_ADDR,    // the relay sender's location-info block for this connection
     INTER_DOMAIN_RELAY_TEARDOWN_WORD,         // the connection's teardown word on this router (never closed)
+    INTER_DOMAIN_RX_RELAY_NOC_X,              // a receive relay: the other router's NoC x
+    INTER_DOMAIN_RX_RELAY_NOC_Y,              // and y
+    INTER_DOMAIN_RX_RELAY_FIRST_SLOT,         // on an aux router: the owner's receive relay's first slot (0 on an owner)
 };
 
 // A word's label: what it is, and for the per-VC words which VC's block it's in (0 otherwise).
@@ -113,6 +116,15 @@ struct RouterInterDomainRelay {
     uint32_t teardown_word;
 };
 
+// The inter-domain receive relay block (routing plane mismatch, scenario 4): an aux router (a live link on no routing
+// plane) copies everything it receives over the NoC into the receive relay (the idle VC0 receiver channel) of a
+// same-side router owning a plane, which credits it back.
+struct RouterInterDomainReceiveRelay {
+    uint32_t noc_x;            // the other router's NoC coordinate: the owner's on an aux router, the aux's on an owner
+    uint32_t noc_y;
+    uint32_t first_slot_addr;  // on an aux router, the owner's receive relay's first slot; 0 on an owner
+};
+
 // All of a router's runtime args. MaxSenders sizes the per-sender-channel arrays, N0..N2 the VC downstream blocks
 // (the VC1 and VC2 blocks are present even when the walk doesn't visit them), and HasRelay picks the relay storage.
 template <size_t MaxSenders, size_t N0, size_t N1, size_t N2, bool HasRelay>
@@ -124,7 +136,8 @@ struct RouterRuntimeArgStorage {
     RouterDownstreamBlock<N2> vc2_args;
     std::array<uint32_t, MaxSenders> teardown_sems;
     [[no_unique_address]] std::conditional_t<HasRelay, RouterRelay, RouterNoRelay> relay;
-    RouterInterDomainRelay inter_domain_relay{};  // visited on a relaying inter-domain router only
+    RouterInterDomainRelay inter_domain_relay{};  // visited on a relaying or splitting inter-domain router only
+    RouterInterDomainReceiveRelay inter_domain_receive_relay{};  // visited on an aux router or its owner only
 };
 
 // Visits one VC's downstream block. `Block` is a RouterDownstreamBlock (const for a visitor that only reads values)
@@ -170,6 +183,15 @@ inline __attribute__((always_inline)) void walk_router_inter_domain_relay_block(
     visit.word({RouterRuntimeArg::INTER_DOMAIN_RELAY_TEARDOWN_WORD, 0}, r.teardown_word);
 }
 
+// Visits the inter-domain receive relay block. `Relay` is a RouterInterDomainReceiveRelay (const for a visitor that only
+// reads).
+template <typename Visitor, typename Relay>
+inline __attribute__((always_inline)) void walk_router_inter_domain_receive_relay_block(Visitor& visit, Relay& r) {
+    visit.word({RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_NOC_X, 0}, r.noc_x);
+    visit.word({RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_NOC_Y, 0}, r.noc_y);
+    visit.word({RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_FIRST_SLOT, 0}, r.first_slot_addr);
+}
+
 // Visits all of the router's runtime args, in the order they're packed. The router's shape sizes every block.
 //
 // `Args` is a RouterRuntimeArgStorage sized at least as large as the shape.
@@ -198,9 +220,14 @@ inline __attribute__((always_inline)) void walk_router_runtime_args(Visitor& vis
         walk_router_relay_block(visit, a.relay);
     }
 
-    // The inter-domain relay block (a relaying inter-domain router only).
+    // The inter-domain relay block (a relaying or splitting inter-domain router only).
     if (shape.inter_domain_relay) {
         walk_router_inter_domain_relay_block(visit, a.inter_domain_relay);
+    }
+
+    // The inter-domain receive relay block (an aux router or its owner only).
+    if (shape.inter_domain_receive_relay) {
+        walk_router_inter_domain_receive_relay_block(visit, a.inter_domain_receive_relay);
     }
 }
 

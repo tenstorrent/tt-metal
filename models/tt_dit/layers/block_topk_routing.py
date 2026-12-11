@@ -165,7 +165,6 @@ class BlockTopKRouting:
         assert self.kt * TILE <= self.n_blocks_pad, (k_max, self.n_blocks_pad)
         self.math_fidelity = math_fidelity
         self.topology = ccl_manager.topology
-        self.num_links = ccl_manager.num_links
         assert self.topology in (ttnn.Topology.Ring, ttnn.Topology.Linear), self.topology
 
         # One arrival slot per shard of the ring, living for the run: wait-then-decrement carries a fast peer's early
@@ -173,6 +172,10 @@ class BlockTopKRouting:
         # per core (slot s at +4 s): the pipeline keeps an instance per rung, and each page lowers the L1 top that
         # programs size their circular buffers against.
         nx, ny, cores = self._cores()
+        # The senders (a forward and a backward core per link) share the grid's last row with at least one pool core,
+        # so at most (nx - 1) // 2 links: the Wormhole 4x8's 4 CCL links on an 8-wide grid get 3. Only the pooled K/V
+        # shard push uses them.
+        self.num_links = min(ccl_manager.num_links, (nx - 1) // 2)
         self.arrived = from_torch(
             torch.zeros(nx * ny, self.sp_factor, dtype=torch.int32),
             device=mesh_device,
@@ -458,7 +461,7 @@ class BlockTopKRouting:
         cbs.append(self._cb(23, 1, cores, self.nb_pad * 4, ttnn.uint32))
         cbs.append(self._cb(31, pool_units + 1, cores, 16, ttnn.uint32))
         packet_tiles = min(4, ttnn.get_tt_fabric_max_payload_size_bytes() // TILE_BYTES_BF16)
-        assert DT <= packet_tiles, (DT, packet_tiles)
+        assert packet_tiles >= 1, packet_tiles
         cbs.append(self._cb(6, 2 * DT, send_cores, TILE_BYTES_BF16, bf16))
         cbs.append(self._cb(3, 1, send_cores, flag_bytes, ttnn.uint32))
         config = self._compute_config(full_sync=True)
@@ -486,7 +489,7 @@ class BlockTopKRouting:
         hi = self.mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(nx - 1, ny - 1))
         sender_nocs = [self.mesh_device.worker_core_from_logical_core(c) for c in senders]
         slots = [self.arrived.buffer_address() + 4 * s for s in range(self.sp_factor)]
-        send_ct = [H, RT, NBPT, NBGT, DT, ncores, L] + self._accessor_args(kv_g)
+        send_ct = [H, RT, NBPT, NBGT, DT, ncores, L, packet_tiles] + self._accessor_args(kv_g)
         queue_core = ttnn.CoreRangeSet([ttnn.CoreRange(senders[0], senders[0])])
         # The pool cores as two rectangles, each noc corners and core count: rows 0..ny-2, and the top row left of
         # the senders.
