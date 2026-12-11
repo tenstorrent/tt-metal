@@ -557,6 +557,9 @@ ComputeActivations get_compute_activations(
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
     // A cast from INT8 reads the lane as a byte, but the int8 wrap leaves the lane sign extended. So we mask the lane
     // to its low byte before such a cast.
+    // A cast to the op's own dtype only keeps the low byte of the lane. The wraps and the final mask already do that.
+    // We leave such a cast out. The ops after a cast are generated for the dtype it casts to. The lane is still an
+    // int32 lane here, and the ops after the cast need to stay int32 ops.
     if (int8_wrapping) {
         const auto append_wrap = [&](ttsl::SmallVector<unary::EltwiseUnaryWithParam>& chain) {
             if (a_dtype == DataType::INT8) {
@@ -575,6 +578,9 @@ ComputeActivations get_compute_activations(
         for (size_t i = 0; i < post_activations.size(); ++i) {
             const auto& activation = post_activations[i];
             const bool is_cast = activation.type() == unary::UnaryOpType::TYPECAST;
+            if (is_cast && unary::utils::typecast_target_dtype(activation) == a_dtype) {
+                continue;
+            }
             if (is_cast && !lane_is_float && unary::utils::typecast_source_dtype(activation) == DataType::INT8) {
                 wrapped_chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
             }
