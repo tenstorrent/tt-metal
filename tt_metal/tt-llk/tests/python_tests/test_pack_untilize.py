@@ -36,6 +36,7 @@ from helpers.test_variant_parameters import (
     PACK_UNTILIZE_DATUM_SIZES,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
+    UNTILIZE_ROW_DATUMS,
     generate_input_dim,
 )
 from helpers.utils import passed_test, result_tensor
@@ -72,6 +73,7 @@ def test_pack_untilize(
     block_ct_dim=None,
     compile_time_formats=False,
     benchmark=PackUntilizeBenchmark.Functional,
+    row_datums=32,
 ):
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
@@ -148,6 +150,10 @@ def test_pack_untilize(
     generate_golden = get_golden_generator(UntilizeGolden)
 
     golden_tensor = generate_golden(src_A, formats.output_format, input_dimensions)
+    if row_datums < 32:
+        golden_tensor = golden_tensor.reshape(
+            input_dimensions[0], input_dimensions[1] // 32, 32
+        )[:, :, :row_datums].flatten()
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
@@ -186,6 +192,7 @@ def test_pack_untilize(
             NUM_FACES(4),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
+            *([UNTILIZE_ROW_DATUMS(row_datums)] if row_datums < 32 else []),
             *(
                 [PACK_UNTILIZE_DATUM_SIZES(formats, dest_acc, unpack_to_dest)]
                 if get_chip_architecture() == ChipArchitecture.BLACKHOLE
@@ -219,6 +226,8 @@ def test_pack_untilize(
         return
 
     res_from_L1 = configuration.run().result
+    if row_datums < 32:
+        res_from_L1 = res_from_L1[: len(golden_tensor)]
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
@@ -263,6 +272,65 @@ def _row_block_ct_dim(input_dimensions):
             input_dimensions[1]
         ]
     ]
+
+
+# narrow_row: every tile row keeps its first row_datums datums; widths 5 and 21 give byte sizes mostly not a multiple of 16.
+_NARROW_DIMENSIONS = [[32, 32], [64, 32], [32, 64], [32, 128]]
+_NARROW_ROW_DATUMS = [5, 8, 16, 21, 24]
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=_SMOKE_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_ROW_DIMENSIONS,
+    block_ct_dim=_row_block_ct_dim,
+)
+def test_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim):
+    _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
+
+
+@pytest.mark.nightly
+@skip_for_wormhole
+@parametrize(
+    formats=_ALL_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_ROW_DIMENSIONS,
+    block_ct_dim=_row_block_ct_dim,
+)
+def test_pack_untilize_rows_all_formats(
+    formats, dest_acc, input_dimensions, block_ct_dim
+):
+    _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=_SMOKE_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_NARROW_DIMENSIONS,
+    row_datums=_NARROW_ROW_DATUMS,
+)
+def test_pack_untilize_narrow_row(formats, dest_acc, input_dimensions, row_datums):
+    test_pack_untilize(
+        formats, dest_acc, input_dimensions, DestSync.Half, 0, row_datums=row_datums
+    )
+
+
+@pytest.mark.nightly
+@skip_for_wormhole
+@parametrize(
+    formats=_ALL_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_NARROW_DIMENSIONS,
+    row_datums=_NARROW_ROW_DATUMS,
+)
+def test_pack_untilize_narrow_row_all_formats(
+    formats, dest_acc, input_dimensions, row_datums
+):
+    test_pack_untilize(
+        formats, dest_acc, input_dimensions, DestSync.Half, 0, row_datums=row_datums
+    )
 
 
 def _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim):

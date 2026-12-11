@@ -2566,6 +2566,14 @@ class TILE_DST_CT_OFFSET(TemplateParameter):
         )
 
 
+@dataclass
+class UNTILIZE_ROW_DATUMS(TemplateParameter):
+    untilize_row_datums: int = 32
+
+    def convert_to_cpp(self) -> str:
+        return f"#define PACK_UNTILIZE_ROW_DATUMS {self.untilize_row_datums}"
+
+
 @dataclass(init=False, repr=False)
 class PACK_UNTILIZE_DATUM_SIZES(TemplateParameter):
     """Bytes per datum of the pack source and output formats, for a pack untilize init built with run-time formats.
