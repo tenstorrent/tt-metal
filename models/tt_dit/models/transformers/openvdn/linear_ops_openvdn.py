@@ -2,55 +2,28 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""OpenVDN linear-branch operations on device: frame statistics, the vdn_solve delta rule, the bidirectional scan
-over frames and the boundary-state gather.
+"""OpenVDN linear-branch operations on device: frame statistics, fp32-grade split matmuls and the boundary-state
+gather (the solve and the scans are kernels, `kernels_openvdn`).
 
-Reference: OpenVDN/vdn-minimax-h3 @e262cb57, `src/models/linear_attention/{scan,delta_rule}.py` (mirrored in
-`reference_openvdn.py`). Correct first, not fast.
+Reference: OpenVDN/vdn-minimax-h3 @e262cb57, `src/models/linear_attention/{scan,delta_rule}.py`.
 
 Precision. The reference keeps `A`, the inverse and the scan in fp32. An fp32 multiply through the FPU keeps only
 ~11 significand bits (see `MiniMaxH3.md`, "Audio decode precision"), which is not enough to invert `I + A` with a
 condition number up to ~1000. Every fp32 product here is therefore split: an fp32 operand becomes `hi = bf16(x)`
 plus bf16 residuals, and the partial products are summed in fp32 (`split_matmul`). Measured on Blackhole, a
 bf16 x bf16 -> fp32 matmul is itself accurate only to ~3e-4 relative to |a||b| (not exact), which is the floor of
-everything here; see `spd_inverse`.
-
-Inverse. ttnn has no Cholesky, triangular solve or inverse. `I + A` is SPD with every eigenvalue in
-`[1, 1 + trace(A)]`, so a Newton-Schulz iteration from `X0 = c I` converges for any such matrix and needs only
-batched matmuls (`spd_inverse`).
+everything here.
 """
 
 from __future__ import annotations
 
-import math
-import os
-import time
 from collections.abc import Sequence
 
 import torch
-from loguru import logger
 
 import ttnn
 
 from ....utils import tensor
-
-_last_mark: list[float] = []
-
-
-def mark(device: ttnn.MeshDevice, name: str) -> None:
-    """With OPENVDN_SYNC_LOG=1: wait for the device and log the section's wall time since the previous mark (to place
-    a hang or time a section). With OPENVDN_PROFILE_FLUSH=1 also read the device profiler here, so no section
-    overflows its op buffer. Off by default: no sync."""
-    if os.environ.get("OPENVDN_SYNC_LOG") != "1":
-        return
-    ttnn.synchronize_device(device)
-    now = time.perf_counter()
-    elapsed = (now - _last_mark[0]) * 1e3 if _last_mark else 0.0
-    _last_mark[:] = [now]
-    logger.info(f"hybrid attention: {name} done ({elapsed:.1f} ms)")
-    if os.environ.get("OPENVDN_PROFILE_FLUSH") == "1":
-        ttnn.ReadDeviceProfiler(device)
-        _last_mark[:] = [time.perf_counter()]
 
 
 def compute_config(device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
@@ -103,31 +76,27 @@ def split_matmul(
 _constants: dict[tuple, tuple[ttnn.MeshDevice, ttnn.Tensor]] = {}
 
 
-def _cached(device: ttnn.MeshDevice, key: tuple, make) -> ttnn.Tensor:
+def cached(device: ttnn.MeshDevice, key: tuple, make) -> ttnn.Tensor:
     key = (id(device), *key)
     if key not in _constants:
         _constants[key] = (device, make())
     return _constants[key][1]
 
 
-def _constant(device: ttnn.MeshDevice, key: tuple, make, dtype: ttnn.DataType) -> ttnn.Tensor:
+def constant(device: ttnn.MeshDevice, key: tuple, make, dtype: ttnn.DataType) -> ttnn.Tensor:
     """A host-built constant uploaded once per device (no host writes per call, so a forward can be traced)."""
-    return _cached(device, (dtype, *key), lambda: tensor.from_torch(make(), device=device, dtype=dtype))
+    return cached(device, (dtype, *key), lambda: tensor.from_torch(make(), device=device, dtype=dtype))
 
 
 def zeros(
     device: ttnn.MeshDevice, shape: Sequence[int], dtype: ttnn.DataType, layout: ttnn.Layout = ttnn.TILE_LAYOUT
 ) -> ttnn.Tensor:
     """A zero tensor made once per device, shape, dtype and layout and reused (read-only)."""
-    return _cached(
+    return cached(
         device,
         ("zeros", tuple(shape), dtype, layout),
         lambda: ttnn.zeros(list(shape), dtype=dtype, layout=layout, device=device),
     )
-
-
-def identity(device: ttnn.MeshDevice, n: int) -> ttnn.Tensor:
-    return _constant(device, ("eye", n), lambda: torch.eye(n).reshape(1, 1, n, n), ttnn.float32)
 
 
 def _transpose(x: ttnn.Tensor) -> ttnn.Tensor:
@@ -160,145 +129,6 @@ def frame_statistics(
     value_beta = ttnn.multiply(value, beta)  # bf16, as the reference's `vf * beta`
     b = ttnn.matmul(_transpose(value_beta), key, dtype=ttnn.float32, compute_kernel_config=config)
     return a, b
-
-
-def newton_schulz_iterations(max_eig: float, tol: float = 1e-7, extra: int = 3) -> int:
-    """Iterations for `spd_inverse` to reach `tol` from the worst start, for eigenvalues in `[1, max_eig]`, plus
-    `extra` to settle at the rounding floor."""
-    r0 = 1.0 - 2.0 / (1.0 + max_eig)
-    if r0 <= 0.0:
-        return extra
-    return max(1, math.ceil(math.log2(math.log(tol) / math.log(r0)))) + extra
-
-
-def spd_inverse(
-    m: ttnn.Tensor, *, max_eig: float, config: ttnn.DeviceComputeKernelConfig, iterations: int | None = None
-) -> ttnn.Tensor:
-    """Batched inverse of SPD `m` `[..., n, n]` fp32 whose eigenvalues lie in `[1, max_eig]` (here `I + A`, `A`
-    PSD, `trace(A) <= max_eig - 1`).
-
-    Newton-Schulz in residual form: `E = I - M X`, `X <- X + X E`, from `X0 = c I` with
-    `c = 2 / (1 + lambda_max_bound)` per matrix, `lambda_max_bound = trace(M) - (n - 1)` (all other eigenvalues are
-    at least 1). Then `||I - M X0|| < 1` and convergence is quadratic. The count comes from the worst case
-    `max_eig`, so no host sync is needed.
-    """
-    n = m.shape[-1]
-    device = m.device()
-    eye = identity(device, n)
-    iterations = iterations or newton_schulz_iterations(max_eig)
-
-    trace = ttnn.sum(ttnn.sum(ttnn.multiply(m, eye), dim=-1, keepdim=True), dim=-2, keepdim=True)  # [..., 1, 1]
-    lam_max = ttnn.subtract(trace, float(n - 1))
-    scale = ttnn.multiply(ttnn.reciprocal(ttnn.add(lam_max, 1.0)), 2.0)
-    x = ttnn.multiply(ttnn.add(ttnn.multiply(m, 0.0), eye), scale)
-
-    # Floor: the residual `I - M X` is only as accurate as a device matmul, ~3e-4 relative to |M||X| even with exact
-    # bf16 operands (measured; a three-part split gives identical results), so the forward error is about that
-    # times the condition number: 2e-3 RMSE at cond ~430, 1.5e-2 at cond ~1000.
-    m_parts = split_bf16(m, 2)
-    for _ in range(iterations):
-        x_parts = split_bf16(x, 2)
-        e = ttnn.subtract(eye, split_matmul(m_parts, x_parts, config=config))
-        x = ttnn.add(x, split_matmul(x_parts, e, config=config))
-
-    return ttnn.multiply(ttnn.add(x, _transpose(x)), 0.5)
-
-
-def vdn_factor_apply(
-    alpha: ttnn.Tensor | None,
-    a: ttnn.Tensor,
-    b: ttnn.Tensor,
-    *,
-    max_eig: float,
-    config: ttnn.DeviceComputeKernelConfig,
-) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
-    """`VdnDelta.factor_apply`: `inv = (I + A)^-1`, `transition = Diag(alpha) inv`, `injection = B inv`.
-
-    alpha: `[F, H, 1, d]` fp32 (see `rows_to_heads`), or None for the text chunk (transition not needed).
-    a, b: `[F, H, d, d]` fp32. `inv` is symmetric, so `Diag(alpha) inv = (inv * alpha_row)^T`.
-    """
-    eye = identity(a.device(), a.shape[-1])
-    inv = spd_inverse(ttnn.add(a, eye), max_eig=max_eig, config=config)
-    injection = split_matmul(b, inv, config=config)
-    transition = None if alpha is None else _transpose(ttnn.multiply(inv, alpha))
-    return transition, injection
-
-
-def bidirectional_scan(
-    transition: ttnn.Tensor,
-    injection: ttnn.Tensor,
-    *,
-    text_state: ttnn.Tensor | None = None,
-    config: ttnn.DeviceComputeKernelConfig,
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """`_run_scans`: `state <- state @ transition[f] + injection[f]` forward over frames and in reverse, from
-    `text_state` `[1, H, d_v, d_k]` (or zero). Returns the prefix and suffix banks `[F, H, d_v, d_k]` fp32."""
-    num_frames, heads, dv, dk = transition.shape
-    t_parts = split_bf16(transition, 2)
-
-    def frame(bank: ttnn.Tensor, f: int) -> ttnn.Tensor:
-        return ttnn.slice(bank, [f, 0, 0, 0], [f + 1, heads, bank.shape[-2], bank.shape[-1]])
-
-    def run(order: Sequence[int]) -> list[ttnn.Tensor]:
-        state = text_state
-        states = {}
-        for f in order:
-            inj = frame(injection, f)
-            if state is None:
-                state = inj
-            else:
-                step = split_matmul(state, [frame(p, f) for p in t_parts], config=config)
-                state = ttnn.add(step, inj)
-            states[f] = state
-        return [states[f] for f in range(num_frames)]
-
-    prefix = ttnn.concat(run(range(num_frames)), dim=0)
-    suffix = ttnn.concat(run(range(num_frames - 1, -1, -1)), dim=0)
-    return prefix, suffix
-
-
-def parallel_bidirectional_scan(
-    transition: ttnn.Tensor,
-    injection: ttnn.Tensor,
-    *,
-    text_state: ttnn.Tensor | None = None,
-    config: ttnn.DeviceComputeKernelConfig,
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """`bidirectional_scan` in log2(F) batched levels instead of F sequential steps (Hillis-Steele). Each frame is
-    the affine map `s -> s T_f + I_f`; composing `a` then `b` gives `(T_a T_b, I_a T_b + I_b)`, so after the levels
-    frame f holds the composition of frames 0..f (forward) or F-1..f (reverse), applied once to the start state.
-    Same products as the sequential scan in another association order (fp32-grade split matmuls throughout)."""
-    num_frames = transition.shape[0]
-
-    def rows(t: ttnn.Tensor, start: int, end: int) -> ttnn.Tensor:
-        return ttnn.slice(t, [start, 0, 0, 0], [end, t.shape[1], t.shape[2], t.shape[3]])
-
-    def run(reverse: bool) -> ttnn.Tensor:
-        t, i = transition, injection
-        d = 1
-        while d < num_frames:
-            n = num_frames - d
-            # forward: frame f <- (frame f-d) then (frame f); reverse: frame f <- (frame f+d) then (frame f)
-            head, tail = (0, n), (d, num_frames)
-            earlier, later = (tail, head) if reverse else (head, tail)
-            earlier_t, earlier_i = rows(t, *earlier), rows(i, *earlier)
-            later_t, later_i = rows(t, *later), rows(i, *later)
-            later_parts = split_bf16(later_t, 2)
-            new_t = split_matmul(earlier_t, later_parts, config=config)
-            new_i = ttnn.add(split_matmul(earlier_i, later_parts, config=config), later_i)
-            if reverse:
-                t = ttnn.concat([new_t, rows(t, n, num_frames)], dim=0)
-                i = ttnn.concat([new_i, rows(i, n, num_frames)], dim=0)
-            else:
-                t = ttnn.concat([rows(t, 0, d), new_t], dim=0)
-                i = ttnn.concat([rows(i, 0, d), new_i], dim=0)
-            d *= 2
-        if text_state is None:
-            return i
-        start = ttnn.repeat(text_state, (num_frames, 1, 1, 1))
-        return ttnn.add(split_matmul(start, t, config=config), i)
-
-    return run(False), run(True)
 
 
 def gather_indices(bounds: Sequence[tuple[int, int]], num_frames: int) -> dict[str, list]:
@@ -368,7 +198,7 @@ def gather_linear_state(
     log_parts = split_bf16(log_alpha, 3)
     exps = []
     for side in (0, 1):
-        sel_tt = _constant(
+        sel_tt = constant(
             device,
             ("bridge", side, tuple(bounds), num_frames),
             lambda: bridge_matrices(bounds, num_frames)[side].reshape(1, 1, num_frames, num_frames),

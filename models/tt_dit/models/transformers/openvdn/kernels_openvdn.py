@@ -2,37 +2,35 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""OpenVDN fused device kernels for the linear branch (stage 4), run through `ttnn.generic_op`. The kernel sources are
-in `kernels/` and compile at first use like any ttnn kernel; nothing in ttnn is rebuilt.
+"""OpenVDN device kernels for the linear branch, run through `ttnn.generic_op`. The kernel sources are in `kernels/`
+and compile at first use like any ttnn kernel.
 
-`delta_solve`: `vdn_factor_apply` (`linear_ops_openvdn`) as one kernel, one 128x128 matrix pair per core.
+- `delta_solve`: `(I + A)^-1` by Newton-Schulz with the transition and injection products, one 128x128 matrix pair
+  per core (ttnn has no Cholesky, triangular solve or inverse; `I + A` is SPD with eigenvalues in `[1, max_eig]`).
+- `frame_scan`: the forward and reverse scans over frames.
+- `conv_spatial`, `conv_temporal_features`: the K/V short conv and the features, straight into the head layout.
+- `readout`: `RMSNorm(q . state^T) * w`, written token-major.
+- `copy_rows`: a tile-row copy into a larger tensor at a device-side offset.
 
-Precision is that of the composites they replace: fp32 operands split into bf16 hi/lo parts for every matmul,
-accumulated in fp32 DST at HiFi4; sums and scalings in fp32 on the SFPU; fp32 tiles enter DST unpacked (exact).
+Precision: fp32 operands split into bf16 hi/lo parts for every matmul, accumulated in fp32 DST at HiFi4; sums and
+scalings in fp32 on the SFPU; fp32 tiles enter DST unpacked (exact).
 """
 
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 
 import ttnn
 
+from ....utils import generic_op
 from . import linear_ops_openvdn as ops
 
 KERNEL_DIR = "models/tt_dit/models/transformers/openvdn/kernels"
 TILE = ttnn.TILE_SIZE
 FP32_TILE_BYTES = TILE * TILE * 4
 BF16_TILE_BYTES = TILE * TILE * 2
-MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
-
-
-def enabled(name: str) -> bool:
-    """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,readout")
-    return name in {s.strip() for s in selected.split(",")}
 
 
 def _cores(device: ttnn.MeshDevice, count: int) -> tuple[list[ttnn.CoreCoord], ttnn.CoreRangeSet]:
@@ -63,29 +61,18 @@ def _split_work(device: ttnn.MeshDevice, units: int) -> list[tuple[ttnn.CoreCoor
 
 def _cb(index: int, dtype: ttnn.DataType, tiles: int, cores: ttnn.CoreRangeSet) -> ttnn.CBDescriptor:
     page = FP32_TILE_BYTES if dtype == ttnn.float32 else BF16_TILE_BYTES
-    return ttnn.CBDescriptor(
-        total_size=tiles * page,
-        core_ranges=cores,
-        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
-    )
+    return generic_op.cb_descriptor(index, tiles, cores, page_size=page, dtype=dtype)
 
 
 def _compute_config(unpack_to_dest: list[int]) -> ttnn.ComputeConfigDescriptor:
-    config = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    """HiFi4, fp32 DST; the listed buffers unpack fp32 tiles straight to DST (exact)."""
+    return generic_op.compute_config(full_sync=False, unpack_to_dest_fp32=unpack_to_dest)
+
+
+def _kernel(name: str, cores: ttnn.CoreRangeSet, compile_time_args: list[int], runtime_args, config):
+    return generic_op.kernel_descriptor(
+        f"{KERNEL_DIR}/{name}.cpp", cores, compile_time_args, [], config, runtime_args=runtime_args
     )
-    modes = [ttnn.UnpackToDestMode.Default] * MAX_CBS
-    for i in unpack_to_dest:
-        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    config.unpack_to_dest_mode = modes
-    return config
-
-
-def _accessor_args(*tensors: ttnn.Tensor) -> list[int]:
-    args = []
-    for t in tensors:
-        args += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-    return args
 
 
 def _empty(device: ttnn.MeshDevice, shape: list[int]) -> ttnn.Tensor:
@@ -97,8 +84,9 @@ def _empty(device: ttnn.MeshDevice, shape: list[int]) -> ttnn.Tensor:
 
 def solve_start(max_eig: float) -> tuple[float, int]:
     """Newton-Schulz start `X0 = c I` and iteration count for SPD matrices with eigenvalues in `[1, max_eig]`.
-    `c` is `2 / (1 + max_eig)` rounded down to bf16 (so `X0` splits exactly and `c lambda < 2` still holds); the count
-    is `ops.newton_schulz_iterations`' rule for the resulting worst start `1 - c`."""
+    `c` is `2 / (1 + max_eig)` rounded down to bf16 (so `X0` splits exactly and `c lambda < 2` still holds). The
+    residual `1 - c lambda` squares every iteration, so the count reaches 1e-7 from the worst start `1 - c`, plus 3
+    to settle at the rounding floor."""
     c = torch.tensor(2.0 / (1.0 + max_eig), dtype=torch.float32)
     c = (c.view(torch.int32) & ~0xFFFF).view(torch.float32).item()
     r0, tol, extra = 1.0 - c, 1e-7, 3
@@ -110,7 +98,7 @@ def _solve_constants(device: ttnn.MeshDevice, c: float) -> ttnn.Tensor:
         eye = torch.eye(TILE)
         return torch.stack([eye, torch.zeros(TILE, TILE), c * eye]).reshape(1, 3, TILE, TILE)
 
-    return ops._constant(device, ("solve_constants", c), make, ttnn.float32)
+    return ops.constant(device, ("solve_constants", c), make, ttnn.float32)
 
 
 def delta_solve(
@@ -119,13 +107,11 @@ def delta_solve(
     alpha_rows: ttnn.Tensor | None,
     *,
     max_eig: float,
-    iterations: int | None = None,
 ) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
-    """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
+    """`VdnDelta.factor_apply`: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
     a, b: `[..., 128, 128]` fp32 tiled, interleaved. alpha_rows: `[..., 1, 128]` fp32 tiled (`ops.rows_to_heads`), or
-    None (no transition). Eigenvalues of `I + a` must lie in `[1, max_eig]`. `iterations` overrides the
-    Newton-Schulz count (tests)."""
+    None (no transition). Eigenvalues of `I + a` must lie in `[1, max_eig]`."""
     device = a.device()
     shape = list(a.shape)
     assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
@@ -135,8 +121,7 @@ def delta_solve(
     if has_alpha:
         assert list(alpha_rows.shape) == shape[:-2] + [1, 128] and alpha_rows.dtype == ttnn.float32
 
-    c, default_iterations = solve_start(max_eig)
-    iterations = default_iterations if iterations is None else iterations
+    c, iterations = solve_start(max_eig)
     constants = _solve_constants(device, c)
     injection = _empty(device, shape)
     transition = _empty(device, shape) if has_alpha else injection
@@ -177,30 +162,9 @@ def delta_solve(
     for x32, x_hi, x_lo in ((7, 10, 11), (20, 21, 22)):  # X, two sets
         cbs += [_cb(x32, f32, 16, cores), _cb(x_hi, bf16, 16, cores), _cb(x_lo, bf16, 16, cores)]
     kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/delta_solve_reader.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[int(has_alpha)] + _accessor_args(a, b, alpha, constants),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/delta_solve_writer.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[int(has_alpha)] + _accessor_args(transition, injection),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/delta_solve_compute.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=[iterations, int(has_alpha)],
-            runtime_args=compute_rt,
-            config=_compute_config([0, 1, 2, 3, 6, 7, 20]),
-        ),
+        _kernel("delta_solve_reader", cores, [int(has_alpha)] + generic_op.accessor_args(a, b, alpha, constants), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel("delta_solve_writer", cores, [int(has_alpha)] + generic_op.accessor_args(transition, injection), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel("delta_solve_compute", cores, [iterations, int(has_alpha)], compute_rt, _compute_config([0, 1, 2, 3, 6, 7, 20])),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
@@ -214,7 +178,7 @@ def delta_solve(
 def frame_scan(
     transition: ttnn.Tensor, injection: ttnn.Tensor, *, text_state: ttnn.Tensor | None = None
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """`ops.bidirectional_scan` fused: `state <- state @ T[f] + J[f]` forward and in reverse over the frames from
+    """`_run_scans`: `state <- state @ T[f] + J[f]` forward and in reverse over the frames from
     `text_state` `[1, H, 128, 128]` (or zero). transition, injection: `[F, H, 128, 128]` fp32 tiled. Returns the
     prefix and suffix banks, same shape. Work units are (head, direction, 32-row block of the state), spread over
     the cores."""
@@ -258,30 +222,9 @@ def frame_scan(
     for s32, s_hi, s_lo in ((7, 10, 11), (20, 21, 22)):  # state block, two sets
         cbs += [_cb(s32, f32, 4, core_set), _cb(s_hi, bf16, 4, core_set), _cb(s_lo, bf16, 4, core_set)]
     kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/frame_scan_reader.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[int(has_start)] + _accessor_args(transition, injection, start),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/frame_scan_writer.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=_accessor_args(prefix),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/frame_scan_compute.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[int(has_start)],
-            runtime_args=compute_rt,
-            config=_compute_config([0, 1, 2, 6, 7, 20]),
-        ),
+        _kernel("frame_scan_reader", core_set, [int(has_start)] + generic_op.accessor_args(transition, injection, start), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel("frame_scan_writer", core_set, generic_op.accessor_args(prefix), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel("frame_scan_compute", core_set, [int(has_start)], compute_rt, _compute_config([0, 1, 2, 6, 7, 20])),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     io = [transition, injection] + ([text_state] if has_start else []) + [prefix, suffix]
@@ -349,30 +292,9 @@ def conv_spatial(
         _cb(16, ttnn.float32, 2, core_set),  # out
     ]
     kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_spatial_reader.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[kernel, gh, gw, c_tiles] + _accessor_args(x, weights),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_spatial_writer.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[heads, rt] + _accessor_args(out),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_spatial_compute.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[taps],
-            runtime_args=compute_rt,
-            config=_compute_config([0]),
-        ),
+        _kernel("conv_spatial_reader", core_set, [kernel, gh, gw, c_tiles] + generic_op.accessor_args(x, weights), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel("conv_spatial_writer", core_set, [heads, rt] + generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel("conv_spatial_compute", core_set, [taps], compute_rt, _compute_config([0])),
     ]
     ttnn.generic_op([x, weights, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
@@ -435,46 +357,23 @@ def readout(
         _cb(16, f32, 2, core_set),  # out
     ]
     kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/readout_reader.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=_accessor_args(query, hi, lo, weight_rows, ones),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/readout_writer.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=_accessor_args(out),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/readout_compute.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=[],
-            runtime_args=compute_rt,
-            config=_compute_config([3, 6, 7, 10]),
-        ),
+        _kernel("readout_reader", core_set, generic_op.accessor_args(query, hi, lo, weight_rows, ones), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel("readout_writer", core_set, generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel("readout_compute", core_set, [], compute_rt, _compute_config([3, 6, 7, 10])),
     ]
     io = [query, hi, lo, weight_rows, ones, out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
 
-def copy_rows(src: ttnn.Tensor, dst: ttnn.Tensor, row0: int = 0, *, row_tiles: ttnn.Tensor | None = None) -> ttnn.Tensor:
-    """Writes src `[1, H, R, W]` into rows `[row0, row0 + R)` of dst `[1, H, Rd, W]` in place (tiled, same dtype,
-    row0 and R multiples of 32). Returns dst. `row_tiles`: instead of row0, a uint32 row-major `[1, 1, 1, 8]` tensor
-    whose first word is `row0 / 32`, read on device (it may differ per device of a mesh; the caller checks it is in
-    range)."""
+def copy_rows(src: ttnn.Tensor, dst: ttnn.Tensor, *, row_tiles: ttnn.Tensor) -> ttnn.Tensor:
+    """Writes src `[1, H, R, W]` into rows `[row0, row0 + R)` of dst `[1, H, Rd, W]` in place (tiled, same dtype, R a
+    multiple of 32) and returns dst. `row_tiles`: a uint32 row-major `[1, 1, 1, 8]` tensor whose first word is
+    `row0 / 32`, read on device, so it may differ per device of a mesh; the caller keeps it in range."""
     device = src.device()
     _, heads, rows, width = src.shape
     assert dst.shape[1] == heads and dst.shape[3] == width and src.dtype == dst.dtype
-    assert rows % TILE == 0 and row0 % TILE == 0 and row0 + rows <= dst.shape[2]
-    offset = src if row_tiles is None else row_tiles
+    assert rows % TILE == 0 and rows <= dst.shape[2]
     rt, wt = rows // TILE, width // TILE
     work = _split_work(device, heads * rt * wt)
     _, core_set = _cores(device, len(work))
@@ -488,35 +387,21 @@ def copy_rows(src: ttnn.Tensor, dst: ttnn.Tensor, row0: int = 0, *, row_tiles: t
             rt,
             dst.shape[2] // TILE,
             wt,
-            row0 // TILE,
-            offset.buffer_address(),
+            row_tiles.buffer_address(),
         ]
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=f"{KERNEL_DIR}/copy_rows.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        core_ranges=core_set,
-        compile_time_args=[int(row_tiles is not None)] + _accessor_args(src, dst, offset),
-        runtime_args=runtime,
-        config=ttnn.ReaderConfigDescriptor(),
+    kernel = _kernel(
+        "copy_rows", core_set, generic_op.accessor_args(src, dst, row_tiles), runtime, ttnn.ReaderConfigDescriptor()
     )
-    cbs = [_cb(0, src.dtype, 8, core_set)]
-    io = [src, dst]
-    if row_tiles is not None:
-        page = 32  # [1, 1, 1, 8] uint32, one row-major page
-        cbs.append(
-            ttnn.CBDescriptor(
-                total_size=page,
-                core_ranges=core_set,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.uint32, page_size=page)],
-            )
-        )
-        io = [src, row_tiles, dst]
-    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+    cbs = [
+        _cb(0, src.dtype, 8, core_set),
+        generic_op.cb_descriptor(1, 1, core_set, page_size=32, dtype=ttnn.uint32),  # [1, 1, 1, 8] uint32: one page
+    ]
+    ttnn.generic_op([src, row_tiles, dst], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
     return dst
 
 
 def _ones_tile(device: ttnn.MeshDevice) -> ttnn.Tensor:
-    return ops._constant(device, ("ones_tile",), lambda: torch.ones(1, 1, TILE, TILE), ttnn.bfloat16)
+    return ops.constant(device, ("ones_tile",), lambda: torch.ones(1, 1, TILE, TILE), ttnn.bfloat16)
 
 
 def conv_temporal_features(
@@ -585,30 +470,9 @@ def conv_temporal_features(
     ]
     flags = [int(temporal), int(l2), c_tiles]
     kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_temporal_reader.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=flags + [int(rows is not None)] + _accessor_args(y, w, ones),
-            runtime_args=reader_rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_temporal_writer.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=_accessor_args(out),
-            runtime_args=writer_rt,
-            config=ttnn.WriterConfigDescriptor(),
-        ),
-        ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/conv_temporal_compute.cpp",
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_set,
-            compile_time_args=flags,
-            runtime_args=compute_rt,
-            config=_compute_config(([0] if y.dtype == f32 else []) + [1, 3, 6, 7]),
-        ),
+        _kernel("conv_temporal_reader", core_set, flags + [int(rows is not None)] + generic_op.accessor_args(y, w, ones), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel("conv_temporal_writer", core_set, generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel("conv_temporal_compute", core_set, flags, compute_rt, _compute_config(([0] if y.dtype == f32 else []) + [1, 3, 6, 7])),
     ]
     ttnn.generic_op([y, w, ones, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
