@@ -499,6 +499,55 @@ inline void pad_last_tile_with_zeroes(uint32_t cb_id, uint32_t tile_index_in_res
     }
 }
 
+template <typename Elem>
+inline void zero_tile_padding_impl(
+    const Noc& noc, const uint32_t cb_id, const uint32_t tile_offset, const uint32_t rows, const uint32_t cols) {
+    using namespace tt::constants;
+    constexpr uint32_t row_bytes = FACE_WIDTH * sizeof(Elem);
+    constexpr uint32_t faces_per_tile_row = TILE_WIDTH / FACE_WIDTH;
+    for (uint32_t face = 0; face < TILE_HW / FACE_HW; ++face) {
+        const uint32_t face_offset = tile_offset + face * FACE_HW * sizeof(Elem);
+        const uint32_t first_row = (face / faces_per_tile_row) * FACE_HEIGHT;
+        const uint32_t first_col = (face % faces_per_tile_row) * FACE_WIDTH;
+        const uint32_t kept_cols = cols > first_col ? std::min(cols - first_col, FACE_WIDTH) : 0U;
+        const uint32_t kept_rows = (kept_cols > 0U && rows > first_row) ? std::min(rows - first_row, FACE_HEIGHT) : 0U;
+        if (kept_rows < FACE_HEIGHT) {
+            fill_zeros_async(noc, cb_id, (FACE_HEIGHT - kept_rows) * row_bytes, face_offset + kept_rows * row_bytes);
+        }
+        if (kept_cols < FACE_WIDTH) {
+            for (uint32_t r = 0; r < kept_rows; ++r) {
+                auto* row =
+                    reinterpret_cast<volatile tt_l1_ptr Elem*>(get_write_ptr(cb_id) + face_offset + r * row_bytes);
+                for (uint32_t c = kept_cols; c < FACE_WIDTH; ++c) {
+                    row[c] = 0;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Zero the padding of a 32x32 tile in the reserved block of a bf16 or fp32 CB: every element outside its first `rows`
+ * rows and `cols` columns. The runtime-size twin of pad_last_tile_with_zeroes, for tensors whose padding is only known
+ * at run time. Whole padded face rows are zeroed with NoC fills, so call noc.write_zeros_l1_barrier() before pushing
+ * the tile; partial face rows are zeroed with stores.
+ *
+ * @param tile_index_in_reserved_block  Index of the tile in the current cb_reserve_back region
+ */
+inline void zero_tile_padding(
+    const Noc& noc,
+    const uint32_t cb_id,
+    const uint32_t tile_index_in_reserved_block,
+    const uint32_t rows,
+    const uint32_t cols) {
+    const uint32_t tile_offset = tile_index_in_reserved_block * get_tile_size(cb_id);
+    if (get_dataformat(cb_id) == DataFormat::Float32) {
+        zero_tile_padding_impl<uint32_t>(noc, cb_id, tile_offset, rows, cols);
+    } else {
+        zero_tile_padding_impl<uint16_t>(noc, cb_id, tile_offset, rows, cols);
+    }
+}
+
 /**
  * Utility: write a block of tiles from CB to DRAM in row-major order.
  *
@@ -828,6 +877,54 @@ inline void all_gather_tile(
 inline void all_gather_tile_finish(const uint32_t sem_id) {
     noc_async_atomic_barrier();
     noc_semaphore_set(get_sem_ptr(sem_id), 0U);
+}
+
+/**
+ * A gather of one 4-byte value per core (e.g. its fp32 partial sum) into one tile of cb_gather on the origin, the core
+ * of index 0, for the origin's compute to reduce. cb_gather must sit at the same L1 address on every core. Every other
+ * core calls send_partial_to_origin with its index, and the origin calls gather_partials_at_origin. The origin then
+ * pushes a tile whose word i holds core i's value and whose words from num_cores on are zero. Semaphore `sem_id`
+ * counts the values that arrived.
+ */
+inline void send_partial_to_origin(
+    const uint32_t partial,
+    const uint32_t core_index,
+    const uint32_t origin_noc_x,
+    const uint32_t origin_noc_y,
+    const uint32_t cb_gather,
+    const uint32_t sem_id) {
+    ASSERT(core_index > 0U);  // word 0 is the origin's own
+    const uint64_t word_noc_addr =
+        get_noc_addr(origin_noc_x, origin_noc_y, get_write_ptr(cb_gather) + core_index * sizeof(uint32_t));
+    noc_inline_dw_write(word_noc_addr, partial);
+    // The value must land before the increment that announces it, and the increment before the kernel ends.
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(origin_noc_x, origin_noc_y, get_semaphore(sem_id)), 1U);
+    noc_async_atomic_barrier();
+}
+
+inline void gather_partials_at_origin(
+    const uint32_t partial, const uint32_t num_cores, const uint32_t cb_gather, const uint32_t sem_id) {
+    cb_reserve_back(cb_gather, onetile);
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gather));
+    words[0] = partial;
+    // The other cores write only words 1..num_cores - 1, so the rest is zeroed while they do: stores up to the first
+    // word a NoC fill can start at, then the fill.
+    constexpr uint32_t words_per_fill_alignment =
+        std::max<uint32_t>(1U, NOC_L1_READ_ALIGNMENT_BYTES / sizeof(uint32_t));
+    const uint32_t first_filled =
+        std::min(round_up(num_cores, words_per_fill_alignment), static_cast<uint32_t>(tt::constants::TILE_HW));
+    for (uint32_t i = num_cores; i < first_filled; ++i) {
+        words[i] = 0U;
+    }
+    const Noc noc;
+    fill_zeros_async(
+        noc, cb_gather, (tt::constants::TILE_HW - first_filled) * sizeof(uint32_t), first_filled * sizeof(uint32_t));
+    volatile tt_l1_ptr uint32_t* sem = get_sem_ptr(sem_id);
+    noc_semaphore_wait(sem, num_cores - 1U);
+    noc_semaphore_set(sem, 0U);
+    noc.write_zeros_l1_barrier();
+    cb_push_back(cb_gather, onetile);
 }
 
 // A row-slice core's place in its row-group: its slice, whether the group is one NOC column it can multicast to, and
