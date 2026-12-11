@@ -14,6 +14,10 @@ inputs:
   status:
     description: 'Status of the test run (success or failure)'
     required: true
+  details:
+    description: 'Extra line(s) for the message: no double quotes; separate lines with a literal \n'
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -24,6 +28,7 @@ runs:
       env:
         INPUT_TEST_NAME: ${{ inputs.test_name }}
         INPUT_STATUS: ${{ inputs.status }}
+        INPUT_DETAILS: ${{ inputs.details }}
         GH_SHA: ${{ github.sha }}
         GH_SERVER_URL: ${{ github.server_url }}
         GH_REPOSITORY: ${{ github.repository }}
@@ -45,6 +50,10 @@ runs:
         else
           MESSAGE=":alert: *${INPUT_TEST_NAME} failed* :alert:"
           MESSAGE="$MESSAGE\n\nThe scheduled run hit some test failures."
+        fi
+
+        if [ -n "$INPUT_DETAILS" ]; then
+          MESSAGE="$MESSAGE\n\n$INPUT_DETAILS"
         fi
 
         MESSAGE="$MESSAGE\n\nTriggered by: \`$TRIGGERER\`"

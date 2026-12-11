@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "impl/program/program_impl.hpp"
 
@@ -122,7 +122,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
 
     Program program(mesh_device, spec);
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     ProgramRunArgs params;
     for (std::size_t i = 0; i < p.inputs.size(); i++) {
         const Input& in = p.inputs[i];

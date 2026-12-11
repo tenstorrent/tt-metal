@@ -21,7 +21,8 @@ namespace ckernel {
 // clang-format off
 /**
  * Computes the input gradient grad * f'(x) of acosh over one tile, in BF16 DEST.
- * DEST tile idst holds x and tile idst + 1 holds grad; the result replaces x.
+ * DEST tile idst holds x and tile idst + 1 holds grad; the result replaces x, and tile idst + 1 is consumed: its
+ * contents afterwards are unspecified.
  *
  * Return value: None
  *
@@ -33,15 +34,14 @@ namespace ckernel {
 template <bool on_board = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void acosh_bw_tile([[maybe_unused]] uint32_t idst) {
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
-    // Dependent on the template parameter, so only a call fails to build in an FP32 DEST kernel, not an include
-    // (#61751 review).
+    // Dependent on the template parameter, so only a call fails to build in an FP32 DEST kernel, not an include.
     MATH(static_assert(!is_fp32_dest_acc_en, "acosh_bw_tile evaluates BF16 DEST"));
     // SFPU_UNARY_CALL checks idst alone; the kernel uses DEST tiles up to idst + 1.
     MATH(LLK_ASSERT(
         (idst + 2 <= get_dest_max_tiles_rt<DST_SYNC_MODE, DstTileShape::Tile32x32>()),
         "acosh_bw_tile needs DEST tiles idst to idst + 1"));
     MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_acosh_bw_bf16, (32 /*ITERATIONS*/), idst, VectorMode::None));
+        DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_acosh_bw_bf16, (32 /*ITERATIONS*/), idst, VectorMode::None));
 #else
     static_assert(on_board, "acosh_bw_tile: Blackhole and Wormhole only");
 #endif

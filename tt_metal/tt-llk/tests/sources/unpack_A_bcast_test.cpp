@@ -75,25 +75,30 @@ inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces)
 
 // Fakes the absent side's valids for `tiles` tiles: sets them in place of unpack, clears them in place of math.
 // COL must alternate its paired and SrcB-only valid per tile; every other type posts one kind, issued in one call.
-template <bool set_valids>
+template <bool set_valids, PerfRunType RUN_TYPE>
 inline void fake_src_valids(const std::uint32_t tiles, const std::uint32_t num_faces)
 {
-    const SrcValidsPerTile valids      = src_valids_per_tile(num_faces);
-    constexpr bool per_tile            = (BROADCAST_TYPE == ckernel::BroadcastType::COL);
-    const std::uint32_t calls          = per_tile ? tiles : 1;
-    const std::uint32_t tiles_per_call = per_tile ? 1 : tiles;
-    for (std::uint32_t call = 0; call < calls; ++call)
+    const SrcValidsPerTile valids = src_valids_per_tile(num_faces);
+    if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::COL)
     {
         if constexpr (set_valids)
         {
-            _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_unpack_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
         else
         {
-            _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_math_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
+    }
+    else if constexpr (set_valids)
+    {
+        _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_unpack_stream_set_valid<false /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
+    }
+    else
+    {
+        _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_math_stream_clear_valid<false /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
     }
 }
 
@@ -154,7 +159,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if (ckernel::unpacker::is_32bit_input(formats.unpack_A_src, formats.unpack_A_dst))
                     {
                         // Blackhole's _llk_unpack_A_ also hands math one SrcB bank per such tile; the datacopy waits for it.
-                        TTI_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+                        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
                     }
                 }
 #endif
@@ -162,7 +167,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            fake_src_valids<true /*set_valids*/>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
+            fake_src_valids<true /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
         }
         else
         {
@@ -211,8 +216,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<copy_type, is_fp32_dest_acc_en, BROADCAST_TYPE, false /*is_int_fpu_en*/, PackMode::Default>(
-            tensor_shape, formats.math);
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<
+            copy_type,
+            is_fp32_dest_acc_en,
+            BROADCAST_TYPE,
+            false /*is_int_fpu_en*/,
+            PackMode::Default,
+            false /*acc_to_dest*/,
+            EXACT_COL_BCAST>(tensor_shape, formats.math);
+        if constexpr (EXACT_COL_BCAST)
+        {
+            // MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            math::_configure_copy_zero_flag_state_(formats.math);
+        }
         PROFILER_SYNC();
     }
     {
@@ -249,7 +265,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            fake_src_valids<false /*set_valids*/>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
+            fake_src_valids<false /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
         }
         else
         {

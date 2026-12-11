@@ -7,8 +7,9 @@ import contextlib
 import json
 import os
 import signal
+import threading
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Optional
 
 import torch
@@ -24,24 +25,34 @@ from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_META
 from models.demos.common.prefill.prefill_chunk import (
     check_packed_forward_support,
     decode_forward_metadata,
+    decode_media_refs,
     forward_metadata_words,
+    media_refs_capacity,
     metadata_size_bytes,
     packed_forward_capabilities,
     sentinel_words,
     validate_chunks,
+    validate_media_refs,
 )
+from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners.hang_detector import arm_hang_detector
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
 from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
-from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionRingWriter
+from models.demos.common.prefill.runners.layer_completion_ring_writer import (
+    LayerCompletionRingWriter,
+    NullLayerCompletionSink,
+)
 from models.demos.common.prefill.runners.migration import (
     migration_file_export_enabled,
     migration_publish_enabled,
     migration_table_path,
     setup_kv_chunk_table,
 )
+from models.demos.common.prefill.runners.pass_schedule import builds_kv_chunk_table
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
+    SP_AXIS,
+    TP_AXIS,
     activation_global_spec,
     axis_mapper_config,
     build_h2d_service,
@@ -58,8 +69,10 @@ from models.demos.common.prefill.runners.runner_utils import (
     open_mesh_device,
     stage_mesh_shape,
 )
+from models.demos.common.prefill.runners.stage_layout import StageLayout, has_multi_host_stage, single_peer
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
@@ -111,10 +124,21 @@ MODEL_CFG = ADAPTER.model_config
 
 _sp = int(os.environ.get("PREFILL_SP", 8))
 _tp = int(os.environ.get("PREFILL_TP", 4))
-# Mesh axis SP runs on; TP takes the other. 1 for a 4x4 tray-half stage, whose only ring is axis 1.
-SP_AXIS = int(os.environ.get("PREFILL_SP_AXIS", 0))
-TP_AXIS = 1 - SP_AXIS
 GLOBAL_MESH_SHAPE = stage_mesh_shape(_sp, _tp, SP_AXIS)
+# A [RING,RING] seam stage's mesh spans two hosts: this process drives only its host's row block, so host reads of a
+# replicated tensor start at the first shard of that block (shards are listed row-major).
+_MULTI_HOST_STAGE = has_multi_host_stage()
+_LOCAL_FIRST_SHARD = None  # resolved on first use, once the distributed context is up
+
+
+def _local_first_shard() -> int:
+    global _LOCAL_FIRST_SHARD
+    if _LOCAL_FIRST_SHARD is None:
+        layout = StageLayout.from_env(int(ttnn.distributed_context_get_size()))
+        rank = int(ttnn.distributed_context_get_rank())
+        _LOCAL_FIRST_SHARD = layout.host_rows(rank, GLOBAL_MESH_SHAPE[0])[0] * GLOBAL_MESH_SHAPE[1]
+    return _LOCAL_FIRST_SHARD
+
 
 # Token ids shard over SP; the sequence (dim 2) of the D2D activation shards over SP and its embedding
 # (dim 3) over TP.
@@ -127,13 +151,93 @@ D2D_MAPPER_CONFIG = axis_mapper_config(
 # Indexer indices: rows (dim 2) over SP, top-k (dim 3) over TP.
 INDEX_MAPPER_CONFIG = axis_mapper_config(ttnn.PlacementShard(2), ttnn.PlacementShard(3), SP_AXIS)
 
+# (sp placement, its sharded dim or None, tp placement, its sharded dim or None) of each segment mapper above, so a
+# D2D service can be rebuilt over a row block of the stage mesh ([RING,RING] seam boundaries). The bindings do not
+# expose a MeshMapperConfig's placements, hence the table.
+_SEGMENT_PLACEMENTS = {
+    id(H2D_MAPPER_CONFIG): (lambda: ttnn.PlacementShard(0), 0, lambda: ttnn.PlacementReplicate(), None),
+    id(D2D_MAPPER_CONFIG): (
+        lambda: ttnn.PlacementShard(2),
+        2,
+        (
+            (lambda: ttnn.PlacementShard(3))
+            if ADAPTER.pipeline_activation_emb_tp_sharded
+            else (lambda: ttnn.PlacementReplicate())
+        ),
+        3 if ADAPTER.pipeline_activation_emb_tp_sharded else None,
+    ),
+    id(INDEX_MAPPER_CONFIG): (lambda: ttnn.PlacementShard(2), 2, lambda: ttnn.PlacementShard(3), 3),
+}
 
-NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", MODEL_CFG.NUM_LAYERS))
+
+def row_block_segment(mesh_device, spec: ttnn.TensorSpec, cfg, rows: tuple):
+    """(global spec, mapper) of one D2D segment restricted to mesh rows [lo, hi) of the stage mesh: the mapper covers
+    only those coordinates (mesh_shape_override + mesh_offset_override, coordinates kept), and the global shape is
+    cut along whichever dim mesh axis 0 shards, so every covered chip holds the same shard as under ``cfg``."""
+    lo, hi = rows
+    mesh_rows, mesh_cols = GLOBAL_MESH_SHAPE
+    sp_make, sp_dim, tp_make, tp_dim = _SEGMENT_PLACEMENTS[id(cfg)]
+    placements = [tp_make(), tp_make()]
+    placements[SP_AXIS] = sp_make()
+    axis0_dim = sp_dim if SP_AXIS == 0 else tp_dim
+    shape = list(spec.shape)
+    if axis0_dim is not None:
+        assert shape[axis0_dim] % mesh_rows == 0, f"dim {axis0_dim} of {shape} does not split over {mesh_rows} rows"
+        shape[axis0_dim] = shape[axis0_dim] // mesh_rows * (hi - lo)
+    block_spec = ttnn.TensorSpec(
+        shape=ttnn.Shape(shape), dtype=spec.dtype, layout=spec.layout, buffer_type=spec.memory_config.buffer_type
+    )
+    mapper = ttnn.create_mesh_mapper(
+        mesh_device,
+        ttnn.MeshMapperConfig(placements, ttnn.MeshShape(hi - lo, mesh_cols), ttnn.MeshCoordinate([lo, 0])),
+    )
+    return block_spec, mapper
+
+
+class D2DServiceGroup:
+    """One boundary channel made of row-block D2D services, one per peer rank: a stage boundary joining a one-host
+    and a two-host [RING,RING] stage. Every member lives on this rank's whole stage mesh and covers its own rows, so
+    the activation, metadata and extras stay whole-mesh tensors; the send and drain run once per member on them.
+    Reads that are the same for every member (backing specs, the mesh) go to the first."""
+
+    def __init__(self, services: list):
+        assert services, "a service group needs at least one service"
+        self.services = list(services)
+
+    def __getattr__(self, name):
+        return getattr(self.services[0], name)
+
+    def release_fabric_links(self):
+        for service in self.services:
+            service.release_fabric_links()
+
+    def wait_for_fabric_links(self):
+        for service in self.services:
+            service.wait_for_fabric_links()
+
+
+def _members(service) -> list:
+    return service.services if isinstance(service, D2DServiceGroup) else [service]
+
+
+def _send_op(outbound, payload, metadata):
+    for service in _members(outbound):
+        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(service, payload, metadata=metadata)
+
+
+# A looped model (GLM-5.4) is split over its layer PASSES, not its layers (pass_schedule.py): there NUM_LAYERS and
+# PREFILL_PP_LAYER_COUNTS count pass positions, and MODEL_POSITIONS is the pass count.
+PASS_SCHEDULE = ADAPTER.pipeline_schedule()
+MODEL_POSITIONS = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else MODEL_CFG.NUM_LAYERS
+NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", MODEL_POSITIONS))
 # Capacity probes: shift every rank's layers by this many, so a 2-rank run on one Galaxy stands in for two
 # later pipeline stages (SC4 4x4 stages 6 and 7: PREFILL_PP_LAYER_OFFSET=72 PREFILL_NUM_LAYERS=21
 # PREFILL_PP_LAYER_COUNTS=12,9). Rank 0 still takes the H2D input, so it also holds the embedding. When set,
 # only the model's real last layer is built KV-only, not the last layer of the run.
 PP_LAYER_OFFSET = os.environ.get("PREFILL_PP_LAYER_OFFSET")
+if PP_LAYER_OFFSET is not None and PASS_SCHEDULE is not None:
+    # Its ranks would ack under the ids of the positions they do not hold.
+    raise RuntimeError(f"{ADAPTER.name}: PREFILL_PP_LAYER_OFFSET is not supported for a looped model")
 CHUNK_SIZE = prefill_chunk_tokens()
 # Tokens per forward, a multiple of the chunk size: FORWARD_CHUNKS chunks per forward, metadata in prefill_chunk.
 FORWARD_TOKENS_BUDGET = int(os.environ.get("PREFILL_FORWARD_TOKENS_BUDGET", CHUNK_SIZE))
@@ -169,6 +273,11 @@ NUM_MTP_TOKENS = FORWARD_CHUNKS * NUM_MTP_TOKENS_PER_CHUNK
 TOKEN_ID_BYTES = 4
 _MTP_PAD_AS_INT32 = MTP_PAD_TOKEN_ID - (1 << 32)
 CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
+# Most media items the first rank's H2D metadata lists per forward; the engine must use the same value. Only that
+# metadata grows: D2D records, D2H acks and the indices channel keep their sizes.
+MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
+assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
 
 # With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
@@ -186,6 +295,16 @@ assert (
     not TP_SHARD_KV or ADAPTER.supports_tp_shard_kv
 ), f"PREFILL_TP_SHARD_KV=1: model {ADAPTER.name!r} does not support a TP-deduped KV cache"
 CHUNK_TIMEOUT_SECONDS = float(os.environ.get("TT_PREFILL_CHUNK_TIMEOUT_SECONDS", 0))
+# Floor on Metal's operation timeout through model build, compile/warm-up and trace capture (_with_warmup_timeout). On a
+# mesh two processes co-own (SC4 seam stages), one can wait in a collective while its peer is still building or
+# JIT-compiling the same ops, so CI's per-op value (120 s) would kill a healthy job. 0 keeps the armed value.
+WARMUP_TIMEOUT_SECONDS = float(os.environ.get("TT_PREFILL_WARMUP_TIMEOUT_SECONDS", 600))
+_armed_op_timeout_seconds = 0.0  # Metal's operation timeout at mesh open (main()); 0 = off
+# CI's dispatch-timeout hook writes its tt-triage report to TRIAGE_OUTPUT_DIR. tt-run does not forward that name to the
+# ranks, so the launcher passes it as TT_TRIAGE_OUTPUT_DIR (run_multirank_pcc.sh); restore it here, before anything can
+# time out, so the hook (a child of this process) writes where the job uploads instead of to this rank's /tmp.
+if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_DIR"):
+    os.environ["TRIAGE_OUTPUT_DIR"] = os.environ["TT_TRIAGE_OUTPUT_DIR"]
 # Env-overridable so re-bisecting does not need a rebuild. #54834's fix removed the AttnRes floor
 # that used to make this a narrow band; what is left is MLA's chunked-attention ceiling.
 _L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size))
@@ -199,6 +318,11 @@ USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
 # GLM KVPE cache: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16). Dense-MLA models get None.
 SCALED_FP8_KV_CACHE = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
+# PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
+# view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
+# boundary links free again (free); see _D2DStageClock for what each costs. The CI summary (ci/summarize_ci_run.py)
+# turns the lines into stage and boundary-transfer times.
+D2D_TIMING = os.environ.get("PREFILL_D2D_TIMING", "0") == "1"
 
 
 def _sparse_kv_cache_format():
@@ -210,6 +334,35 @@ def _sparse_kv_cache_format():
 _TRACE_REGION_SIZE = int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 * 1024)) if USE_TRACE else 0
 
 assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DFLASH=1 are mutually exclusive"
+assert (
+    not MEDIA_MAX_REFS or ADAPTER.supports_media
+), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
+# Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
+# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+assert not (
+    MEDIA_MAX_REFS
+    and USE_TRACE
+    and not (
+        getattr(ADAPTER, "supports_traced_media", False)
+        and FORWARD_CHUNKS > 1
+        and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    )
+), (
+    f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
+    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
+    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+)
+assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
+# The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
+# one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
+_H2D_PAGE_BYTES = (
+    int(make_h2d_spec(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, FORWARD_CHUNKS).shape[-1])
+    * TOKEN_ID_BYTES
+)
+assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES), (
+    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata must fit one {_H2D_PAGE_BYTES} B socket page, "
+    f"which holds at most {media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES)} refs"
+)
 
 check_packed_forward_support(
     FORWARD_CHUNKS,
@@ -232,7 +385,6 @@ assert not (DFLASH_ENABLED and not USE_TRACE), (
 )
 
 os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
-os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 _shutdown = False
 
@@ -240,6 +392,16 @@ _shutdown = False
 def _handle_sigterm(signum, frame):
     global _shutdown
     _shutdown = True
+
+
+def _first_local_shard(t: ttnn.Tensor) -> torch.Tensor:
+    """Host copy of a replicated tensor's first shard on a chip this process drives. On a mesh two hosts share (a
+    [RING,RING] seam stage) the first coordinates may be the other host's, whose shards cannot be read here."""
+    if not _MULTI_HOST_STAGE:
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+    for shard in ttnn.get_device_tensors(t)[_local_first_shard() :]:
+        return ttnn.to_torch(shard)
+    raise RuntimeError("no local shard to read")
 
 
 def _meta_from_words(words) -> dict:
@@ -264,11 +426,25 @@ def _no_provided_levels():
     return provided_levels_from_words([0] * max(MTP_LEVEL_WORDS, 1))
 
 
-def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False) -> dict:
-    # One D2H read; the words after the chunk metadata are MTP provided_levels, one per chunk.
-    m = ttnn.to_torch(ttnn.get_device_tensors(metadata_msg)[0]).view(torch.int32).flatten()
+def _attach_media_failure_sink(runtime, connect):
+    """With D2H layer acks, a first rank that takes media refs reports a chunk whose media cannot be served from the
+    host, into the ring beside the device's acks. connect() opens a producer on that ring; returns it, or None."""
+    if MEDIA_MAX_REFS and runtime.config.is_first_rank and getattr(runtime, "set_chunk_failure_sink", None) is not None:
+        producer = connect()
+        runtime.set_chunk_failure_sink(LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown))
+        return producer
+    return None
+
+
+def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
+    """The forward's metadata from one D2H read: the words after the chunk metadata are MTP provided_levels (one per
+    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
+    m = _first_local_shard(metadata_msg).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
+    if with_media and not meta["chunks"][0].is_sentinel:
+        meta["media_refs"] = decode_media_refs(m.numpy().tobytes(), FORWARD_CHUNKS, MEDIA_MAX_REFS)
+        validate_media_refs(meta["media_refs"], meta["chunks"])
     # Mirror _metadata_record_words: those words exist only when MTP is on.
     if with_provided_levels and m.numel() >= n + MTP_LEVEL_WORDS > n:
         meta["provided_levels"] = provided_levels_from_words(m[n : n + MTP_LEVEL_WORDS].tolist())
@@ -389,7 +565,7 @@ def _layer_ack_fifo_bytes(rank_record_count: int, use_trace: bool) -> int:
 def _h2d_drain_op(h2d_service, sockets, n_mtp: int):
     return ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
         h2d_service,
-        metadata_size_bytes=CHUNK_METADATA_SIZE_BYTES,
+        metadata_size_bytes=H2D_METADATA_SIZE_BYTES,
         overhang_size_bytes=n_mtp * TOKEN_ID_BYTES,
         metadata_out=sockets.persistent_metadata(),
         tokens_out=sockets.tokens,
@@ -397,16 +573,21 @@ def _h2d_drain_op(h2d_service, sockets, n_mtp: int):
     )
 
 
-def _socket_next(h2d_service, sockets, n_mtp: int = 0, stage_metadata=None) -> tuple:
+def _socket_next(h2d_service, sockets, n_mtp: int = 0, stage_metadata=None, before_read=None) -> tuple:
+    """``before_read``: called after the drain is enqueued, right before the blocking host read of its metadata."""
     if sockets.drain_trace is not None:
         sockets.drain_trace.replay()
         if stage_metadata is not None:
             stage_metadata(sockets.metadata)
-        return sockets.tokens, sockets.overhang, _decode_metadata(sockets.metadata)
+        if before_read is not None:
+            before_read()
+        return sockets.tokens, sockets.overhang, _decode_metadata(sockets.metadata, with_media=bool(MEDIA_MAX_REFS))
     outs = _h2d_drain_op(h2d_service, sockets, n_mtp)
     tokens, overhang = (outs[0], outs[1]) if n_mtp else (outs[0], None)
     sockets.metadata = outs[-1]
-    return tokens, overhang, _decode_metadata(sockets.metadata)
+    if before_read is not None:
+        before_read()
+    return tokens, overhang, _decode_metadata(sockets.metadata, with_media=bool(MEDIA_MAX_REFS))
 
 
 # Fabric lease groups (D2DStreamConfig::fabric_link_group). Services in one group take turns on the
@@ -438,13 +619,13 @@ class D2DBoundary:
     activation: Optional[object] = None
 
     def channels(self) -> list:
-        return [getattr(self, f.name) for f in fields(self) if getattr(self, f.name) is not None]
+        return [m for f in fields(self) if getattr(self, f.name) is not None for m in _members(getattr(self, f.name))]
 
 
 def build_d2d_pipeline_endpoints(
     mesh_device,
+    layout: StageLayout,
     rank: int,
-    num_ranks: int,
     d2d_rows: int,
     d2d_width: int,
     inbound_planes: int = 1,
@@ -460,7 +641,29 @@ def build_d2d_pipeline_endpoints(
     # Separate specs per direction: a model whose boundary payload grows with depth (Kimi-K3 carries
     # one AttnRes snapshot per completed block) sends more planes than it received. This rank's
     # outbound_planes must equal the next rank's inbound_planes or the rendezvous rejects the pair.
+    # layout names the peer ranks: the stage before and after this rank's stage.
+    mesh_rows = GLOBAL_MESH_SHAPE[0]
+    in_pairs = layout.inbound_pairs(rank, mesh_rows)
+    out_pairs = layout.outbound_pairs(rank, mesh_rows)
     workers = d2d_worker_cores(mesh_device)
+    whole = lambda pairs: len(pairs) == 1 and tuple(pairs[0].rows) == (0, mesh_rows)  # noqa: E731
+    if (in_pairs and not whole(in_pairs)) or (out_pairs and not whole(out_pairs)):
+        return _build_row_block_endpoints(
+            mesh_device,
+            rank,
+            in_pairs,
+            out_pairs,
+            workers,
+            d2d_rows,
+            d2d_width,
+            inbound_planes,
+            outbound_planes,
+            extra_specs,
+            inbound_tail,
+            outbound_tail,
+        )
+    sender_rank = single_peer(in_pairs, mesh_rows, "inbound", rank)
+    receiver_rank = single_peer(out_pairs, mesh_rows, "outbound", rank)
 
     def _common(planes, tail):
         extras = [(spec, H2D_MAPPER_CONFIG) for spec in extra_specs] + list(tail)
@@ -477,24 +680,24 @@ def build_d2d_pipeline_endpoints(
         )
 
     inbound = None
-    if rank > 0:
-        logger.info(f"[pp rank {rank}] [d2d] creating inbound receiver from rank {rank - 1}")
+    if sender_rank is not None:
+        logger.info(f"[pp rank {rank}] [d2d] creating inbound receiver from rank {sender_rank}")
         inbound = ttnn.D2DStreamService.create_receiver(
             receiver_mesh=mesh_device,
-            sender_rank=rank - 1,
+            sender_rank=sender_rank,
             receiver_rank=rank,
             fabric_link_group=D2D_INBOUND_LINK_GROUP,
             # A middle stage builds its outbound sender on this mesh next; the last stage builds none.
-            reserve_links_for_later_service=rank < num_ranks - 1,
+            reserve_links_for_later_service=receiver_rank is not None,
             **_common(inbound_planes, inbound_tail),
         )
     outbound = None
-    if rank < num_ranks - 1:
-        logger.info(f"[pp rank {rank}] [d2d] creating outbound sender to rank {rank + 1}")
+    if receiver_rank is not None:
+        logger.info(f"[pp rank {rank}] [d2d] creating outbound sender to rank {receiver_rank}")
         outbound = ttnn.D2DStreamService.create_sender(
             sender_mesh=mesh_device,
             sender_rank=rank,
-            receiver_rank=rank + 1,
+            receiver_rank=receiver_rank,
             fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
             **_common(outbound_planes, outbound_tail),
         )
@@ -504,6 +707,74 @@ def build_d2d_pipeline_endpoints(
         f"+{len(inbound_tail)}in/+{len(outbound_tail)}out, workers={workers}, fifo={D2D_FIFO_SIZE_BYTES}B)"
     )
     return inbound, outbound
+
+
+def _build_row_block_endpoints(
+    mesh_device,
+    rank,
+    in_pairs,
+    out_pairs,
+    workers,
+    d2d_rows,
+    d2d_width,
+    inbound_planes,
+    outbound_planes,
+    extra_specs,
+    inbound_tail,
+    outbound_tail,
+):
+    """A boundary between stages with different host counts: one D2D service per peer, each over the mesh rows this
+    rank shares with that peer (StageLayout.boundary_pairs), all on the whole stage mesh (row_block_segment)."""
+
+    def _kwargs(planes, tail, rows):
+        segments = [(activation_global_spec(d2d_rows, d2d_width, planes), D2D_MAPPER_CONFIG)]
+        segments += [(spec, H2D_MAPPER_CONFIG) for spec in extra_specs] + list(tail)
+        blocks = [row_block_segment(mesh_device, spec, cfg, rows) for spec, cfg in segments]
+        return dict(
+            global_spec=blocks[0][0],
+            mapper=blocks[0][1],
+            extra_tensors=blocks[1:],
+            fifo_size_bytes=D2D_FIFO_SIZE_BYTES,
+            sender_worker_cores=workers,
+            receiver_worker_cores=workers,
+            metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            share_fabric_links=True,
+            socket_buffer_type=ttnn.BufferType.L1,
+        )
+
+    receivers = []
+    for pair in in_pairs:
+        logger.info(f"[pp rank {rank}] [d2d] inbound row block {pair.rows} from rank {pair.sender_rank}")
+        receivers.append(
+            ttnn.D2DStreamService.create_receiver(
+                receiver_mesh=mesh_device,
+                sender_rank=pair.sender_rank,
+                receiver_rank=rank,
+                fabric_link_group=D2D_INBOUND_LINK_GROUP,
+                reserve_links_for_later_service=bool(out_pairs),
+                **_kwargs(inbound_planes, inbound_tail, tuple(pair.rows)),
+            )
+        )
+    senders = []
+    for pair in out_pairs:
+        logger.info(f"[pp rank {rank}] [d2d] outbound row block {pair.rows} to rank {pair.receiver_rank}")
+        senders.append(
+            ttnn.D2DStreamService.create_sender(
+                sender_mesh=mesh_device,
+                sender_rank=rank,
+                receiver_rank=pair.receiver_rank,
+                fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
+                **_kwargs(outbound_planes, outbound_tail, tuple(pair.rows)),
+            )
+        )
+    group = lambda services: (  # noqa: E731
+        None if not services else services[0] if len(services) == 1 else D2DServiceGroup(services)
+    )
+    logger.info(
+        f"[pp rank {rank}] [d2d] row-block endpoints up: inbound {[p.rows for p in in_pairs]} "
+        f"outbound {[p.rows for p in out_pairs]}"
+    )
+    return group(receivers), group(senders)
 
 
 def _stage_for(t: ttnn.Tensor, backing: ttnn.Tensor) -> ttnn.Tensor:
@@ -516,20 +787,29 @@ def _send_payload(segments: list):
 
 
 def _d2d_drain_op(inbound, sockets):
-    return ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
-        inbound,
-        metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
-        metadata_out=sockets.persistent_metadata(),
-        tokens_out=sockets.tokens,
-        extras_out=sockets.extras or [],
-    )
+    members = _members(inbound)
+    if len(members) > 1:
+        # Row-block members fill disjoint coordinates of the same whole-mesh destinations, so those must exist.
+        assert (
+            sockets.tokens is not None and sockets.persistent_metadata() is not None
+        ), "a row-block D2D boundary drains into persistent whole-mesh buffers (traced runtime)"
+    out = None
+    for service in members:
+        out = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
+            service,
+            metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            metadata_out=sockets.persistent_metadata(),
+            tokens_out=sockets.tokens,
+            extras_out=sockets.extras or [],
+        )
+    return out
 
 
-def _d2d_recv(inbound, sockets, stage_metadata=None) -> tuple:
+def _d2d_recv(inbound, sockets, stage_metadata=None, before_read=None) -> tuple:
     """Return ``(activation, extra segments, decoded metadata)``. The extras are the persistent
     ``sockets.extras`` when set, freshly allocated otherwise; the list itself is always the caller's.
     ``stage_metadata`` is handed the drained metadata before the blocking host read of it, once the
-    drain is traced (the runtime's capture exists by then)."""
+    drain is traced (the runtime's capture exists by then). ``before_read`` is called right before that read."""
     t0 = time.perf_counter()
     if sockets.drain_trace is not None:
         sockets.drain_trace.replay()
@@ -538,6 +818,8 @@ def _d2d_recv(inbound, sockets, stage_metadata=None) -> tuple:
         act, *extras, sockets.metadata = _d2d_drain_op(inbound, sockets)
     if stage_metadata is not None and sockets.drain_trace is not None:
         stage_metadata(sockets.metadata)
+    if before_read is not None:
+        before_read()
     meta = _decode_metadata(sockets.metadata, with_provided_levels=bool(MTP_LEVELS))
     where = f"[{meta['actual_start']},{meta['actual_end']}) slot={meta['slot_id']}{_chunks_str(meta)}"
     logger.info(f"[pp] RECV-d2d {where} [xfer] sync={(time.perf_counter() - t0) * 1000.0:.2f}ms")
@@ -566,6 +848,28 @@ def _device_record(words: torch.Tensor, dev) -> ttnn.Tensor:
 
 def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
     return _device_record(_metadata_record_words(meta), outbound.get_backing_tensor().device())
+
+
+def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
+    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
+    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
+    received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
+    chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
+    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
+    if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
+        words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
+        _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
+        return sockets.ack_record
+    if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
+        return sockets.metadata
+    words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
+    # Refilling in place is safe: _socket_next's blocking metadata read already waited for the previous forward,
+    # whose D2H ack read this record.
+    if sockets.ack_record is not None and sockets.ack_record.is_allocated():
+        _fill_record(sockets.ack_record, words)
+    else:
+        sockets.ack_record = _device_record(words, runtime.mesh_device)
+    return sockets.ack_record
 
 
 def _fill_record(record: ttnn.Tensor, words: torch.Tensor) -> None:
@@ -600,9 +904,7 @@ def _d2d_send(
         trace.replay()
     else:
         md_tensor = metadata_msg if metadata_msg is not None else _send_metadata_record(outbound, meta)
-        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
-            outbound, _send_payload(segments), metadata=md_tensor
-        )
+        _send_op(outbound, _send_payload(segments), md_tensor)
     if deallocate:
         for t in segments:
             ttnn.deallocate(t)
@@ -620,14 +922,18 @@ def _forward_shutdown(
     # `planes` must match this rank's OUTBOUND spec, not its inbound one.
     d2d_out = outbound.activation
     dev = d2d_out.get_backing_tensor().device()
-    dummy = ttnn.from_torch(
-        torch.zeros(1, planes, d2d_rows, d2d_width),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=dev,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
-    )
+    if _MULTI_HOST_STAGE:
+        # A host tensor cannot be distributed onto a mesh two hosts share; the sentinel's payload is never read.
+        dummy = ttnn.zeros_like(d2d_out.get_backing_tensor())
+    else:
+        dummy = ttnn.from_torch(
+            torch.zeros(1, planes, d2d_rows, d2d_width),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
+        )
     extras = [ttnn.zeros_like(b) for b in d2d_out.get_backing_tensors()[1:]]
     sentinel = {
         **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)),
@@ -651,9 +957,7 @@ def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_indices
     idx_src = runtime.outbound_indexer_indices if send_indices else None
     idx_staged = _stage_for(idx_src, d2d_out.get_backing_tensors()[-1]) if send_indices else None
     send_segments = segments + ([idx_staged] if send_indices else [])
-    ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
-        d2d_out, _send_payload(send_segments), metadata=md_tensor
-    )
+    _send_op(d2d_out, _send_payload(send_segments), md_tensor)
     d2d_out.release_fabric_links()
     d2d_out.wait_for_fabric_links()
     for t in segments:
@@ -683,7 +987,7 @@ def _lease_grant_receive(inbound: D2DBoundary) -> None:
 
 
 class SocketBuffers:
-    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None):
+    def __init__(self, metadata, tokens=None, overhang=None, send_record=None, extras=None, ack_record=None):
         self.metadata = metadata
         # Only a buffer handed in here is ours to reuse; `metadata` is rebound per chunk otherwise.
         self._metadata_is_persistent = metadata is not None
@@ -692,6 +996,8 @@ class SocketBuffers:
         # Persistent destinations of the inbound D2D extra segments, in segment order, or None.
         self.extras = extras
         self.send_record = send_record
+        # The first rank's media-free record (_ack_metadata). Traced packed: allocated here, before the capture.
+        self.ack_record = ack_record
         self.per_chunk = PerChunkBuffers()
         self.drain_trace = None
         self.send_trace = None
@@ -758,11 +1064,7 @@ def _capture_socket_ops(
     if send_skip is None:
         payload = _send_payload(segments + ([indices] if send_indices else []))
         call = CapturedCall(mesh_device)
-        call.capture(
-            lambda: ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
-                d2d_out, payload, metadata=forward_md
-            )
-        )
+        call.capture(lambda: _send_op(d2d_out, payload, forward_md))
         sockets.send_trace = call
 
     def _how(trace, skip):
@@ -781,6 +1083,19 @@ def _with_hang_timeout(mesh_device):
         return
     saved = ttnn.device.GetOperationTimeoutSeconds(mesh_device)
     ttnn.device.SetOperationTimeoutSeconds(mesh_device, CHUNK_TIMEOUT_SECONDS)
+    try:
+        yield
+    finally:
+        ttnn.device.SetOperationTimeoutSeconds(mesh_device, saved)
+
+
+@contextlib.contextmanager
+def _with_warmup_timeout(mesh_device):
+    """Metal's operation timeout as armed at mesh open, raised to WARMUP_TIMEOUT_SECONDS, for the scope; never arms
+    one that was off."""
+    saved = ttnn.device.GetOperationTimeoutSeconds(mesh_device)
+    armed = _armed_op_timeout_seconds
+    ttnn.device.SetOperationTimeoutSeconds(mesh_device, max(armed, WARMUP_TIMEOUT_SECONDS) if armed else 0)
     try:
         yield
     finally:
@@ -829,16 +1144,25 @@ def _write_chunk(bufs: PerChunkBuffers, act: ttnn.Tensor, k: int, rows: int, for
 
 
 def _prefill_chunks(
-    runtime, kv_caches, inp, chunks: list, request_id: int, bufs: PerChunkBuffers, d2h_service=None, free_input=True
+    runtime,
+    kv_caches,
+    inp,
+    chunks: list,
+    request_id: int,
+    bufs: PerChunkBuffers,
+    d2h_service=None,
+    free_input=True,
+    media_refs=(),
 ):
-    """A packed forward run one non-empty chunk at a time through prefill_chunk, chunk k as request_id + k.
-    Returns None on the last rank, else ``bufs.out``: the activation in the packed layout, empty chunks as
-    zero rows. ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
+    """A packed forward run one non-empty chunk at a time through prefill_chunk, chunk k as request_id + k, with
+    its own media refs as chunk 0. Returns None on the last rank, else ``bufs.out``: the activation in the packed
+    layout, empty chunks as zero rows. ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
     rows = CHUNK_SIZE // _sp
     dev = inp.device()
     last = runtime.config.is_last_rank
     real = [c for c in chunks if not c.is_empty]
     for k, chunk in enumerate(real):
+        refs = [replace(r, chunk_index=0) for r in media_refs if r.chunk_index == k]
         out = runtime.prefill_chunk(
             _chunk_rows(inp, k, rows),
             kv_caches,
@@ -848,6 +1172,7 @@ def _prefill_chunks(
             request_id=request_id + k,
             d2h_service=d2h_service,
             metadata_msg=_chunk_record(bufs, k, chunk, dev),
+            **({"media_refs": refs} if refs else {}),
         )
         if last:
             assert out is None, f"the last rank's prefill_chunk returned an activation for chunk {k}"
@@ -879,6 +1204,7 @@ def _compute_and_send(
     indices=None,
     send_indices: bool = False,
     mtp_id_segments=(),
+    loop_handoff=None,
 ) -> float:
     d2d_out = outbound.activation
     t_start = time.time()
@@ -888,6 +1214,7 @@ def _compute_and_send(
         f"provided={meta.get('provided_levels')}{_chunks_str(meta)}"
     )
 
+    media_kwargs = {"media_refs": meta["media_refs"]} if meta.get("media_refs") else {}
     with _with_hang_timeout(runtime.mesh_device):
         if PER_CHUNK_FORWARDS:
             out = _prefill_chunks(
@@ -899,6 +1226,7 @@ def _compute_and_send(
                 sockets.per_chunk,
                 d2h_service=d2h_service,
                 free_input=sockets.tokens is None,
+                media_refs=meta.get("media_refs", ()),
             )
             if sockets.persistent_metadata() is None:
                 ttnn.deallocate(sockets.metadata)
@@ -918,8 +1246,9 @@ def _compute_and_send(
                 meta["chunks"],
                 request_id=c,
                 d2h_service=d2h_service,
-                metadata_msg=sockets.metadata,
+                metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
+                **media_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
             )
         else:
@@ -940,9 +1269,11 @@ def _compute_and_send(
                 actual_end=meta["actual_end"],
                 request_id=c,
                 d2h_service=d2h_service,
-                metadata_msg=sockets.metadata,
+                metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
+                **media_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
+                **({"loop_handoff": loop_handoff} if loop_handoff is not None else {}),
             )
     forward_md = None
     if not runtime.config.is_last_rank:
@@ -977,6 +1308,47 @@ def _compute_and_send(
     return t_start
 
 
+class _D2DStageClock:
+    """PREFILL_D2D_TIMING's stamps for one chunk on this rank: host time.perf_counter() seconds at which the host saw
+    the device reach each point. Waiting for post costs nothing: the host blocks on the metadata read right after.
+    Waiting for free holds the forward's dispatch until the fence passes, where it would otherwise already sit
+    queued behind the fence: one trace replay's dispatch latency added per chunk.
+
+    post: this rank's previous chunk done -- its forward, its send handed to the outbound service with the link
+          granted, and the next receive granted. A sender's transfer and a receiver's wait start here.
+    recv: this chunk's inbound drain done (the host read of its metadata returned).
+    free: the lease fence passed: every inbound and outbound service is off its links, so the previous chunk's
+          outbound transfer has landed. The forward starts here.
+    """
+
+    def __init__(self, mesh_device):
+        self._mesh_device = mesh_device
+        self._post_event = None
+        self.post = self.recv = self.free = None
+
+    def mark_post(self) -> None:
+        self._post_event = ttnn.record_event(self._mesh_device)
+
+    def wait_post(self) -> None:
+        ttnn.event_synchronize(self._post_event)
+        self.post = time.perf_counter()
+
+    def mark_recv(self) -> None:
+        self.recv = time.perf_counter()
+
+    def wait_free(self) -> None:
+        ttnn.event_synchronize(ttnn.record_event(self._mesh_device))
+        self.free = time.perf_counter()
+
+    def log(self, rank: int, c: int, meta: Optional[dict] = None) -> None:
+        """One line per chunk; ``meta`` None marks the shutdown sentinel, whose post ends the last chunk."""
+        where = f"slot={meta['slot_id']} start={meta['actual_start']}" if meta is not None else "slot=- start=-"
+        logger.info(
+            f"[pp rank {rank}] D2D_TIMING c={c} {where} "
+            f"post={self.post:.6f} recv={self.recv:.6f} free={self.free:.6f}"
+        )
+
+
 def _drain_and_log_e2e(runtime, rank: int, outbound: D2DBoundary, first_compute_start, n_done: int, t0: float) -> None:
     for service in outbound.channels():
         service.wait_for_fabric_links()
@@ -1004,8 +1376,10 @@ def run_request_loop(
     sockets=None,
     recv_indices: bool = False,
     send_indices: bool = False,
+    recv_handoff: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
-) -> None:
+) -> dict:
+    """Serve forwards until the shutdown sentinel. Returns each slot's served extent (largest actual_end)."""
     inbound = inbound or D2DBoundary()
     outbound = outbound or D2DBoundary()
     cfg = runtime.config
@@ -1020,6 +1394,7 @@ def run_request_loop(
     t0 = time.perf_counter()
     c = 0
     first = None
+    extents = {}
     # Staging the traced runtime's metadata ahead of the host read puts its dispatch in the wait for
     # the upstream rank instead of between the read and the replay.
     stage_metadata = getattr(runtime, "stage_metadata", None) if FORWARD_CHUNKS == 1 else None
@@ -1028,13 +1403,19 @@ def run_request_loop(
         if outbound.activation is not None:
             _forward_shutdown(outbound, rank, d2d_rows, d2d_width, outbound_planes)
 
+    clock = _D2DStageClock(runtime.mesh_device) if D2D_TIMING and num_ranks > 1 else None
     _lease_grant_receive(inbound)  # fill: grant the first receive
     while not _shutdown:
         inp = mtp_tokens = None
         mtp_id_segments = []
+        if clock is not None:
+            clock.mark_post()
+        before_read = clock.wait_post if clock is not None else None
         try:
             if cfg.is_first_rank:
-                inp, mtp_tokens, meta = _socket_next(h2d_service, sockets, NUM_MTP_TOKENS, stage_metadata)
+                inp, mtp_tokens, meta = _socket_next(
+                    h2d_service, sockets, NUM_MTP_TOKENS, stage_metadata, before_read=before_read
+                )
                 meta["provided_levels"] = (
                     _no_provided_levels() if _is_shutdown_sentinel(meta) else mtp_provided_levels(mtp_tokens, meta)
                 )
@@ -1047,8 +1428,12 @@ def run_request_loop(
                         max_seq_len=MAX_SEQ_LEN,
                     )
             else:
-                inp, mtp_id_segments, meta = _d2d_recv(inbound.activation, sockets, stage_metadata)
+                inp, mtp_id_segments, meta = _d2d_recv(
+                    inbound.activation, sockets, stage_metadata, before_read=before_read
+                )
                 mtp_tokens = None
+            if clock is not None:
+                clock.mark_recv()
         except BaseException:
             # Release the downstream ranks before failing, whatever stopped this one.
             if inp is not None:
@@ -1062,9 +1447,15 @@ def run_request_loop(
             _lease_reclaim(D2DBoundary(), outbound)
             forward_shutdown()
             raise
-        # The top-k is the inbound's last segment; what is left are the MTP ids.
+        # The GLM-5.4 loop handoff is the inbound's tail, the top-k the segment before it; what is left are the MTP ids.
+        loop_handoff = None
+        if recv_handoff:
+            n_handoff = len(runtime.loop_handoff_segments())
+            loop_handoff, mtp_id_segments = mtp_id_segments[-n_handoff:], mtp_id_segments[:-n_handoff]
         indices = mtp_id_segments.pop() if recv_indices else None
         _lease_reclaim(inbound, outbound)
+        if clock is not None:
+            clock.wait_free()
         warmup = _is_warmup_sentinel(meta)
         if stage_metadata is not None and (warmup or _is_shutdown_sentinel(meta)):
             runtime.discard_staged_metadata()
@@ -1073,6 +1464,8 @@ def run_request_loop(
             if hang_detector is not None:
                 hang_detector.stop()
             logger.info(f"[pp rank {rank}] SHUTDOWN sentinel received after {c} forwards; exiting request loop")
+            if clock is not None:
+                clock.log(rank, c)  # the last chunk's end (post) for the summary
             if sockets.tokens is None:
                 ttnn.deallocate(inp)
             # A sentinel chunk runs no prefill_chunk, so a drain-allocated record has no other owner.
@@ -1081,7 +1474,7 @@ def run_request_loop(
             if mtp_tokens is not None and sockets.overhang is None:
                 ttnn.deallocate(mtp_tokens)
             if sockets.extras is None:
-                for t in mtp_id_segments + ([indices] if indices is not None else []):
+                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
                     ttnn.deallocate(t)
             forward_shutdown()
             break
@@ -1091,7 +1484,7 @@ def run_request_loop(
             if sockets.persistent_metadata() is None:
                 ttnn.deallocate(sockets.metadata)
             if sockets.extras is None:
-                for t in mtp_id_segments + ([indices] if indices is not None else []):
+                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
                     ttnn.deallocate(t)
         if before_first_chunk is not None:
             before_first_chunk()
@@ -1114,6 +1507,7 @@ def run_request_loop(
                 indices=indices,
                 send_indices=send_indices,
                 mtp_id_segments=mtp_id_segments,
+                loop_handoff=loop_handoff,
             )
         except BaseException:
             # The next rank waits in _d2d_recv for this forward; the shutdown sentinel releases it. The
@@ -1124,23 +1518,29 @@ def run_request_loop(
             forward_shutdown()
             raise
         _lease_grant_receive(inbound)
+        for chunk in meta["chunks"]:
+            if not chunk.is_empty:
+                extents[chunk.slot_id] = max(extents.get(chunk.slot_id, 0), chunk.actual_end)
+        if clock is not None:
+            clock.log(rank, c, meta)
         if first is None:
             first = t
         c += 1
         if layer_ack_service is not None:
             layer_ack_service.check()  # a lost D2H record is fatal for the run; surface it here, not at exit
     _drain_and_log_e2e(runtime, rank, outbound, first, c, t0)
+    return extents
 
 
 def _print_config() -> None:
     rows = [
         ("PREFILL_MODEL", ADAPTER.name),
-        ("PREFILL_HF_MODEL", os.environ.get("PREFILL_HF_MODEL", ADAPTER.hf_model_default)),
+        ("resolved checkpoint", ADAPTER.hf_model_path),
         ("PREFILL_TTNN_CACHE", os.environ.get("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)),
         ("resolved weight_cache_path", str(ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS))),
         ("PREFILL_SP", str(_sp)),
         ("PREFILL_TP", str(_tp)),
-        ("PREFILL_SP_AXIS", f"{SP_AXIS} (mesh shape {GLOBAL_MESH_SHAPE})"),
+        ("mesh shape", f"{GLOBAL_MESH_SHAPE} (SP on axis {SP_AXIS})"),
         ("PREFILL_NUM_LAYERS", str(NUM_LAYERS)),
         ("PREFILL_PP_LAYER_COUNTS", os.environ.get("PREFILL_PP_LAYER_COUNTS", "<even split>")),
         ("PREFILL_PP_LAYER_OFFSET", os.environ.get("PREFILL_PP_LAYER_OFFSET", "<unset>")),
@@ -1151,10 +1551,12 @@ def _print_config() -> None:
         ),
         ("PREFILL_MTP_LEVELS", f"{MTP_LEVELS} (adapter.supports_mtp={ADAPTER.supports_mtp})"),
         ("PREFILL_MTP_DECODE_LEVELS", str(MTP_DECODE_LEVELS)),
+        ("PREFILL_MEDIA_MAX_REFS", f"{MEDIA_MAX_REFS} (H2D metadata {H2D_METADATA_SIZE_BYTES} B)"),
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
         ("PREFILL_HYBRID_PAGE_POOL_V2", str(int(HYBRID_PAGE_POOL_V2))),
         ("PREFILL_LAYER_ACK_D2H", os.environ.get("PREFILL_LAYER_ACK_D2H", "0")),
+        ("PREFILL_D2D_TIMING", str(int(D2D_TIMING))),
         ("PREFILL_CHUNK_SIZE", str(CHUNK_SIZE)),
         (
             "PREFILL_FORWARD_TOKENS_BUDGET",
@@ -1165,7 +1567,10 @@ def _print_config() -> None:
         ("PREFILL_NUM_USERS", str(NUM_USERS)),
         ("PREFILL_CAPACITY_FACTOR", str(CAPACITY_FACTOR)),
         ("PREFILL_GATE_FALLBACK_MODE", _gate_mode_name),
-        ("PREFILL_FABRIC_MODE", os.environ.get("PREFILL_FABRIC_MODE", "2d_torus_xy")),
+        (
+            "PREFILL_FABRIC_MODE",
+            os.environ.get("PREFILL_FABRIC_MODE", "<unset: the mesh graph descriptor's RING axes>"),
+        ),
         ("PREFILL_PP_D2D_FIFO_BYTES", str(D2D_FIFO_SIZE_BYTES)),
         (
             "TT_METAL_FABRIC_DISABLE_INTERMESH_VC",
@@ -1189,6 +1594,16 @@ def _print_config() -> None:
     logger.info("\n" + "\n".join(lines))
 
 
+def _check_media_first_stage_hosts(layout: StageLayout) -> None:
+    """Each host of the first stage decides on its own which chunks' media failed, so the hosts of one shared mesh
+    could disagree (#68209)."""
+    if MEDIA_MAX_REFS and layout.hosts_per_stage[0] > 1:
+        raise RuntimeError(
+            f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} needs the first stage on one host, not "
+            f"{layout.hosts_per_stage[0]} (PREFILL_STAGE_HOSTS); see #68209"
+        )
+
+
 def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     if num_ranks <= 1:
         return
@@ -1210,7 +1625,10 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
+        "PREFILL_MEDIA_MAX_REFS": MEDIA_MAX_REFS,
         "PREFILL_MASTER_RANK": int(os.environ.get("PREFILL_MASTER_RANK", "0")),
+        # Only the master rank writes it, and a rank started without it would skip the write unnoticed.
+        model_descriptor.PATH_ENV: os.environ.get(model_descriptor.PATH_ENV, ""),
     }
     fingerprint = "|".join(f"{k}={v}" for k, v in fields.items())
     digest = zlib.crc32(fingerprint.encode()) & 0x7FFFFFFF
@@ -1229,6 +1647,24 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     )
 
 
+def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
+    """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
+    failing hook is logged, so the serve error is the one raised."""
+
+    def release_trace():
+        getattr(runtime, "release_trace", lambda: None)()
+
+    try:
+        _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
+    except BaseException:
+        try:
+            release_trace()
+        except Exception:
+            logger.exception("[prefill] release_trace after a failed serve")
+        raise
+    release_trace()
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
@@ -1241,30 +1677,50 @@ def main() -> None:
         ttnn.init_distributed_context()
     rank = int(ttnn.distributed_context_get_rank())
     num_ranks = int(ttnn.distributed_context_get_size())
+    layout = StageLayout.from_env(num_ranks)
+    stage = layout.stage_of(rank)
+    num_stages = layout.num_stages
     _assert_ranks_agree_on_config(rank, num_ranks)
+    if os.environ.get(model_descriptor.PATH_ENV) and rank == int(os.environ.get("PREFILL_MASTER_RANK", "0")):
+        model_descriptor.remove(os.environ[model_descriptor.PATH_ENV])
+    _check_media_first_stage_hosts(layout)
     check_packed_forward_support(
         FORWARD_CHUNKS,
-        indexer_indices=num_ranks > 1 and ADAPTER.passes_indexer_indices,
+        indexer_indices=num_stages > 1 and ADAPTER.passes_indexer_indices,
         **packed_forward_capabilities(ADAPTER),
     )
 
     layer_split = compute_layer_split(
-        NUM_LAYERS, num_ranks, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
+        NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
     )
-    first_layer_idx, num_my_layers = layer_split[rank]
-    is_first_rank = rank == 0
-    is_last_rank = rank == num_ranks - 1
+    first_layer_idx, num_my_layers = layer_split[stage]
+    is_first_rank = stage == 0
+    is_last_rank = stage == num_stages - 1
     kv_only_last_layer = is_last_rank and not MTP_LEVELS
     if PP_LAYER_OFFSET is not None:
         first_layer_idx += int(PP_LAYER_OFFSET)
         assert (
-            first_layer_idx + num_my_layers <= MODEL_CFG.NUM_LAYERS
-        ), f"PREFILL_PP_LAYER_OFFSET={PP_LAYER_OFFSET} puts rank {rank} past layer {MODEL_CFG.NUM_LAYERS}"
-        kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_CFG.NUM_LAYERS
+            first_layer_idx + num_my_layers <= MODEL_POSITIONS
+        ), f"PREFILL_PP_LAYER_OFFSET={PP_LAYER_OFFSET} puts rank {rank} past layer {MODEL_POSITIONS}"
+        kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
+    loop_passes = None
+    positions = ""
+    if PASS_SCHEDULE is not None:
+        # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
+        first_pos, num_pos = first_layer_idx, num_my_layers
+        rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
+        first_layer_idx, num_my_layers, loop_passes = (
+            rank_slice.first_layer,
+            rank_slice.num_layers,
+            rank_slice.loop_passes,
+        )
+        positions = f"passes=[{first_pos}, {first_pos + num_pos}) loop_passes={loop_passes} "
     print(
-        f"[pp rank {rank}/{num_ranks}] mesh={GLOBAL_MESH_SHAPE} layers=[{first_layer_idx}, "
+        f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
+        f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
         f"{first_layer_idx + num_my_layers}) is_first={is_first_rank} is_last={is_last_rank} "
-        f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS}",
+        f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
+        f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
         flush=True,
     )
 
@@ -1273,11 +1729,7 @@ def main() -> None:
         _FABRIC_PAYLOAD_SIZE,
         l1_small_size=_L1_SMALL_SIZE,
         trace_region_size=_TRACE_REGION_SIZE,
-        sp_axis=SP_AXIS,
     )
-
-    if CHUNK_TIMEOUT_SECONDS:
-        ttnn.device.SetOperationTimeoutSeconds(mesh_device, 0)
 
     hf_config = ADAPTER.load_hf_config()
     hf_config.max_seq_len = MAX_SEQ_LEN
@@ -1301,6 +1753,7 @@ def main() -> None:
         mtp_levels=MTP_LEVELS,
         mtp_decode_levels=MTP_DECODE_LEVELS,
         forward_chunks=FORWARD_CHUNKS,
+        media_max_refs=MEDIA_MAX_REFS,
         weight_cache_path=ADAPTER.weight_cache_path(GLOBAL_MESH_SHAPE, sp_axis=SP_AXIS),
         tp_shard_kv=TP_SHARD_KV,
         sp_axis=SP_AXIS,
@@ -1308,35 +1761,66 @@ def main() -> None:
         sparse_kv_cache_format=_sparse_kv_cache_format(),
         use_trace=USE_TRACE,
         overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
+        loop_passes=loop_passes,
     )
 
-    runtime = ADAPTER.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    if USE_TRACE and getattr(runtime, "capture_trace", None) is None:
-        raise RuntimeError(
-            f"PREFILL_USE_TRACE=1 but runtime {type(runtime).__name__} does not implement "
-            "capture_trace(kv_caches); run with PREFILL_USE_TRACE=0."
-        )
-    if FORWARD_CHUNKS > 1 and hasattr(runtime, "prefill_forward") != ADAPTER.supports_packed_forward:
-        raise RuntimeError(
-            f"PREFILL_FORWARD_TOKENS_BUDGET of {FORWARD_CHUNKS} chunks: adapter {ADAPTER.name!r} sets "
-            f"supports_packed_forward={ADAPTER.supports_packed_forward}, but runtime {type(runtime).__name__} "
-            f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
-        )
-    kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    runtime.compile(kv_caches)
+    # Model build and compile/warm-up run under the warm-up timeout: see WARMUP_TIMEOUT_SECONDS.
+    global _armed_op_timeout_seconds
+    _armed_op_timeout_seconds = ttnn.device.GetOperationTimeoutSeconds(mesh_device)
+    with _with_warmup_timeout(mesh_device):
+        runtime = ADAPTER.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        if USE_TRACE and getattr(runtime, "capture_trace", None) is None:
+            raise RuntimeError(
+                f"PREFILL_USE_TRACE=1 but runtime {type(runtime).__name__} does not implement "
+                "capture_trace(kv_caches); run with PREFILL_USE_TRACE=0."
+            )
+        if FORWARD_CHUNKS > 1 and hasattr(runtime, "prefill_forward") != ADAPTER.supports_packed_forward:
+            raise RuntimeError(
+                f"PREFILL_FORWARD_TOKENS_BUDGET of {FORWARD_CHUNKS} chunks: adapter {ADAPTER.name!r} sets "
+                f"supports_packed_forward={ADAPTER.supports_packed_forward}, but runtime {type(runtime).__name__} "
+                f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
+            )
+        kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        # Every rank has built its model, and with it the cross-chip state its modules make at construction
+        # (global semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a
+        # blocking write on this rank's own chips only. On a mesh several ranks drive, nothing else orders one
+        # rank's construction before another rank's first op that writes into it; a late rank's reset would erase
+        # what an early one already sent.
+        ttnn.distributed_context_barrier()
+        runtime.compile(kv_caches)
 
-    _serve_request(runtime, kv_caches, mesh_device, hf_config, rank, num_ranks, is_first_rank)
-
-    _release_trace = getattr(runtime, "release_trace", None)
-    if _release_trace is not None:
-        _release_trace()
+    _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     ttnn.close_mesh_device(mesh_device)
     logger.info(f"[pp rank {rank}] shutdown complete")
 
 
-def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ranks: int, is_first_rank: bool) -> None:
+def _write_model_descriptor(service_id: str, ack_shm_name: str) -> None:
+    path = os.environ[model_descriptor.PATH_ENV]
+    doc = model_descriptor.prefill_descriptor(
+        model_id=ADAPTER.hf_model_path,
+        max_slots=NUM_USERS,
+        kv_depth=MAX_SEQ_LEN,
+        num_layers=NUM_LAYERS,
+        page_tokens=ttnn.TILE_SIZE,
+        chunk_size=CHUNK_SIZE,
+        sp_factor=_sp,
+        max_chunks_per_batch=FORWARD_CHUNKS,
+        num_mtp_tokens=MTP_LEVELS,
+        service_id=service_id,
+        ack_shm_name=ack_shm_name,
+    )
+    model_descriptor.write(path, doc)
+    logger.info(f"[prefill] model descriptor -> {path}")
+
+
+def _serve_request(
+    runtime, kv_caches, mesh_device, hf_config, layout: StageLayout, rank: int, is_first_rank: bool
+) -> None:
+    stage = layout.stage_of(rank)
+    num_stages = layout.num_stages
+    reports = layout.is_leader(rank)
     d2d_activation_rows = FORWARD_TOKENS_BUDGET
     # The drafter partial rides beside the hidden, as a 2H width or as its own plane (the adapter's choice).
     dflash_plane = int(DFLASH_ENABLED and ADAPTER.dflash_partial_separate_plane)
@@ -1351,6 +1835,14 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
 
     ttnn.distributed_context_barrier()
 
+    # Metal's operation timeout (CI arms it, with tt-triage as the hook) stays on through model build and
+    # compile/warm-up (raised to the warm-up timeout), where nothing waits on a request. Turn it off only now: from
+    # here a rank can sit in a device op waiting for input (the stream services' socket ops), which that timer would
+    # take for a hang. A chunk's compute re-arms it as TT_PREFILL_CHUNK_TIMEOUT_SECONDS (_with_hang_timeout), and the
+    # deferred trace capture before the first chunk as the warm-up timeout (_capture_trace).
+    if CHUNK_TIMEOUT_SECONDS:
+        ttnn.device.SetOperationTimeoutSeconds(mesh_device, 0)
+
     h2d_service = None
     if is_first_rank:
         mesh_device.clear_loaded_sub_device_manager()
@@ -1361,7 +1853,7 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
                 global_spec=global_spec,
                 mapper_config=H2D_MAPPER_CONFIG,
                 worker_cores=SYNC_WORKER_CORES,
-                metadata_size_bytes=CHUNK_METADATA_SIZE_BYTES,
+                metadata_size_bytes=H2D_METADATA_SIZE_BYTES,
             )
             path = service.export_descriptor(name)
             logger.info(
@@ -1377,8 +1869,8 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
 
     inbound, outbound = D2DBoundary(), D2DBoundary()
     socket_receivers_file = None
-    recv_indices = send_indices = False
-    if num_ranks > 1:
+    recv_indices = send_indices = recv_handoff = False
+    if num_stages > 1:
         recv_indices = getattr(runtime, "receives_indexer_indices", False)
         send_indices = getattr(runtime, "forwards_indexer_indices", False)
         check_packed_forward_support(
@@ -1390,11 +1882,18 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         if recv_indices or send_indices:
             idx_spec = indexer_indices_global_spec(runtime.indexer_indices_shape(), (_sp, _tp))
             idx_tail = ((idx_spec, INDEX_MAPPER_CONFIG),)
+        # GLM-5.4 loop handoff (pass 1 -> pass 2): KVPE rows + the top-k sets ride after the activation.
+        recv_handoff = getattr(runtime, "receives_loop_handoff", False)
+        send_handoff = getattr(runtime, "sends_loop_handoff", False)
+        handoff_tail = tuple(runtime.loop_handoff_segments()) if recv_handoff or send_handoff else ()
+        assert not (
+            handoff_tail and FORWARD_CHUNKS > 1
+        ), "the GLM-5.4 loop handoff is sent per chunk: one chunk per forward"
         mesh_device.clear_loaded_sub_device_manager()
         inbound.activation, outbound.activation = build_d2d_pipeline_endpoints(
             mesh_device,
+            layout,
             rank,
-            num_ranks,
             d2d_activation_rows,
             d2d_activation_width,
             d2d_in_planes,
@@ -1403,14 +1902,17 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             extra_specs=mtp_id_segment_specs(
                 GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, forward_chunks=FORWARD_CHUNKS
             ),
-            inbound_tail=idx_tail if recv_indices else (),
-            outbound_tail=idx_tail if send_indices else (),
+            inbound_tail=(idx_tail if recv_indices else ()) + (handoff_tail if recv_handoff else ()),
+            outbound_tail=(idx_tail if send_indices else ()) + (handoff_tail if send_handoff else ()),
         )
         ttnn.distributed_context_barrier()
 
     service_id = os.environ.get("PREFILL_H2D_SERVICE_ID", "ds_prefill")
     ack_shm_name = scheduler_shm_name(service_id)
     master_rank = int(os.environ.get("PREFILL_MASTER_RANK", "0"))
+    if not layout.is_leader(master_rank):
+        raise ValueError(f"PREFILL_MASTER_RANK={master_rank} must be the first rank of its stage")
+    master_stage = layout.stage_of(master_rank)
     if HYBRID_PAGE_POOL_V2:
         # Published even on a single rank, so the engine always finds the file.
         boundaries = [inbound.channels()] if inbound.channels() else []
@@ -1440,84 +1942,145 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
     from ttnn._experimental.layer_completion import LayerCompletionQueue, LayerCompletionRouter
 
     ring_base = os.environ.get("PREFILL_LAYER_COMPLETION_RING", "/tt_prefill_layer_completion_ring")
-    ring_shm_name = f"{ring_base}_{rank}"
-    _unlink_stale_shm(ring_shm_name)
-    if rank == master_rank:
-        _unlink_stale_shm(ack_shm_name)
+    ring_shm_name = f"{ring_base}_{stage}"
     # Record layout (layer_completion_layout.py); the migration block below uses layer space.
     layer_split = compute_layer_split(
-        NUM_LAYERS, num_ranks, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
+        NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
     )
-    first_layer_idx, num_my_layers = layer_split[rank]
+    first_layer_idx, num_my_layers = layer_split[stage]
     extra_layers = runtime.layer_ack_layers(0, 0)[0] if getattr(runtime, "layer_ack_layers", None) else 0
-    layout = layer_completion_layout(
+    ack_layout = layer_completion_layout(
         layer_split,
-        rank,
+        stage,
         extra_layers=extra_layers,
+        pass_schedule=PASS_SCHEDULE,
     )
-    router = LayerCompletionRouter(
-        rank=rank,
-        world_size=num_ranks,
-        master_rank=master_rank,
-        ring_shm_name=ring_shm_name,
-        scheduler_shm_name=ack_shm_name if rank == master_rank else "",
-        completions_per_chunk=layout.completions_per_chunk,
-        teardown_timeout_ms=30000,
-    )
-    if use_d2h:
-        fifo_size_bytes = _layer_ack_fifo_bytes(layout.rank_record_count, runtime.config.use_trace)
+    # A packed forward acks every one of its chunks on a layer before the next layer.
+    open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
+    if reports:
+        _unlink_stale_shm(ring_shm_name)
+        if stage == master_stage:
+            _unlink_stale_shm(ack_shm_name)
+        router = LayerCompletionRouter(
+            rank=rank,
+            world_size=layout.num_ranks,
+            master_rank=master_rank,
+            participant_ranks=layout.leader_ranks(),
+            ring_shm_name=ring_shm_name,
+            scheduler_shm_name=ack_shm_name if stage == master_stage else "",
+            completions_per_chunk=ack_layout.completions_per_chunk,
+            teardown_timeout_ms=30000,
+        )
+        if use_d2h:
+            fifo_size_bytes = _layer_ack_fifo_bytes(ack_layout.rank_record_count, runtime.config.use_trace)
+            d2h_service = ttnn.D2HStreamService(
+                mesh_device,
+                global_spec=None,
+                fifo_size_bytes=fifo_size_bytes,
+                worker_cores=SYNC_WORKER_CORES,
+                metadata_size_bytes=_layer_ack_record_bytes(stage),
+                metadata_ring=True,
+            )
+            # The D2H record is the chunk's metadata {slot_id, actual_start, actual_end}; LayerAckService labels it
+            # and detects a dropped record from it.
+            layer_ack_service = ttnn.LayerAckService(
+                d2h_service,
+                ring_shm_name,
+                first_record=ack_layout.rank_first_record,
+                record_count=ack_layout.rank_record_count,
+                layer_ids=ack_layout.rank_layer_ids,
+                open_chunks=open_chunks,
+            )
+            if runtime.config.use_trace:
+                runtime.set_d2h_ack_service(d2h_service)
+            else:
+                layer_ack_service.start()
+            producer = _attach_media_failure_sink(
+                runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+            )
+            source_desc = "D2H device records"
+        else:
+            # Host-callback transport (PREFILL_LAYER_ACK_D2H=0).
+            if getattr(runtime, "set_layer_completion_sink", None) is None:
+                raise RuntimeError(
+                    f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
+                    "which the layer-ack path requires at every rank count "
+                    "(see docs/ADDING_A_PREFILL_MODEL.md)."
+                )
+            producer = LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+            sink = LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown)
+            runtime.set_layer_completion_sink(sink)
+            source_desc = "host on_layer_complete callback"
+    elif use_d2h:
+        # A stage's other hosts run the same model code, so only the leader reports the stage's layers. With D2H acks
+        # they still build the same D2H service and ack records, so both hosts of the shared mesh allocate the same
+        # lockstep buffers and capture the same ops (an asymmetric allocation shifts every later address on one host
+        # and deadlocks the cross-host collectives). Their records go to a private local ring that a thread empties.
+        mirror_name = f"{ring_shm_name}_mirror_r{rank}"
+        _unlink_stale_shm(mirror_name)
+        mirror_queue = LayerCompletionQueue.create(mirror_name, completions_per_chunk=ack_layout.completions_per_chunk)
+        fifo_size_bytes = _layer_ack_fifo_bytes(ack_layout.rank_record_count, runtime.config.use_trace)
         d2h_service = ttnn.D2HStreamService(
             mesh_device,
             global_spec=None,
             fifo_size_bytes=fifo_size_bytes,
             worker_cores=SYNC_WORKER_CORES,
-            metadata_size_bytes=_layer_ack_record_bytes(rank),
+            metadata_size_bytes=_layer_ack_record_bytes(stage),
             metadata_ring=True,
         )
-        # The D2H record is the chunk's metadata {slot_id, actual_start, actual_end}; LayerAckService labels it
-        # and detects a dropped record from it.
         layer_ack_service = ttnn.LayerAckService(
             d2h_service,
-            ring_shm_name,
-            first_record=layout.rank_first_record,
-            record_count=layout.rank_record_count,
-            layer_ids=layout.rank_layer_ids,
+            mirror_name,
+            first_record=ack_layout.rank_first_record,
+            record_count=ack_layout.rank_record_count,
+            layer_ids=ack_layout.rank_layer_ids,
+            open_chunks=open_chunks,
         )
         if runtime.config.use_trace:
             runtime.set_d2h_ack_service(d2h_service)
         else:
             layer_ack_service.start()
-        source_desc = "D2H device records"
+
+        def _discard_mirror_records():
+            while not _shutdown:
+                if mirror_queue.try_pop() is None:
+                    time.sleep(0.001)
+
+        threading.Thread(target=_discard_mirror_records, name="d2h-ack-mirror-drain", daemon=True).start()
+        source_desc = "D2H records mirrored and discarded (non-leader host of a multi-host stage)"
     else:
-        # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.
-        if getattr(runtime, "set_layer_completion_sink", None) is None:
-            raise RuntimeError(
-                f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
-                "which the layer-ack path requires at every rank count "
-                "(see docs/ADDING_A_PREFILL_MODEL.md)."
-            )
-        producer = LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
-        sink = LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown)
-        runtime.set_layer_completion_sink(sink)
-        source_desc = "host on_layer_complete callback"
+        # A stage's other hosts run the same model code, so only the leader reports the stage's layers.
+        if getattr(runtime, "set_layer_completion_sink", None) is not None:
+            runtime.set_layer_completion_sink(NullLayerCompletionSink())
+        source_desc = "none (non-leader host of a multi-host stage)"
     logger.info(
         f"[migration] layer-completion routing up: "
-        f"rank={rank}/{num_ranks} master={master_rank} "
+        f"rank={rank}/{layout.num_ranks} stage={stage}/{num_stages} master_stage={master_stage} "
         f"ring={ring_shm_name} source={source_desc} "
-        + (f"(owns scheduler shm {ack_shm_name})" if rank == master_rank else "(subordinate -> master)")
+        + (f"(owns scheduler shm {ack_shm_name})" if stage == master_stage else "(subordinate -> master)")
     )
 
-    migration_endpoint = setup_kv_chunk_table(
-        runtime,
-        kv_caches,
-        mesh_device,
-        GLOBAL_MESH_SHAPE,
-        rank=rank,
-        num_ranks=num_ranks,
-        # The table's layer space, from 0. Under PREFILL_PP_LAYER_OFFSET no table is built (setup_kv_chunk_table).
-        first_layer_idx=first_layer_idx,
-        num_my_layers=num_my_layers,
-    )
+    if not builds_kv_chunk_table(
+        PASS_SCHEDULE,
+        migration_requested=migration_publish_enabled() or migration_file_export_enabled(),
+        model_name=ADAPTER.name,
+    ):
+        # A looped model: G2's copy of pass 1's KV (bank A) can never be published as a layer's KV.
+        logger.info(f"[migration] rank {rank}: looped model, no KV chunk table")
+        migration_endpoint = None
+    else:
+        migration_endpoint = setup_kv_chunk_table(
+            runtime,
+            kv_caches,
+            mesh_device,
+            GLOBAL_MESH_SHAPE,
+            rank=rank,
+            num_ranks=layout.num_ranks,
+            stage_layout=layout,
+            # The table's layer space, from 0. Under PREFILL_PP_LAYER_OFFSET no table is built (setup_kv_chunk_table).
+            first_layer_idx=first_layer_idx,
+            num_my_layers=num_my_layers,
+        )
 
     traced = bool(getattr(runtime, "capture_trace", None)) and runtime.config.use_trace
 
@@ -1530,7 +2093,7 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         # message, so a drain-allocated one would outlive the capture and be live across the replay.
         metadata=(
             _make_socket_metadata_buffer(
-                mesh_device, CHUNK_METADATA_SIZE_BYTES if is_first_rank else D2D_METADATA_SIZE_BYTES
+                mesh_device, H2D_METADATA_SIZE_BYTES if is_first_rank else D2D_METADATA_SIZE_BYTES
             )
             if _claim_input is not None
             else None
@@ -1550,6 +2113,12 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
             else None
         ),
+        # A traced packed first rank's media-free chunk record (_ack_metadata), allocated before the capture.
+        ack_record=(
+            _make_socket_metadata_buffer(mesh_device, CHUNK_METADATA_SIZE_BYTES)
+            if traced and MEDIA_MAX_REFS and is_first_rank and FORWARD_CHUNKS > 1
+            else None
+        ),
     )
     logger.info(
         f"[pp rank {rank}] input destination = "
@@ -1562,7 +2131,21 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         # send_warmup_inputs() tensors. The writers are _prepare_trace(), back in compile(), and prefill_chunk().
         if outbound.activation is not None:
             _forward_send_warmup(runtime, outbound, rank, send_indices)
-        runtime.capture_trace(kv_caches)
+        # The capture's warm forwards and collectives are device work like compile()'s, so they run under the warm-up
+        # timeout; the send warm-up above and the socket-op captures below wait on peer stages and stay outside it.
+        with _with_warmup_timeout(mesh_device):
+            runtime.capture_trace(kv_caches)
+        # DRAM headroom per bank once caches, weights and the trace are resident: compared across ranks at the
+        # same num_users, it shows which stage limits the slot count. print, as the ranks may log at ERROR.
+        dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        mib = 1 << 20
+        print(
+            f"[pp rank {rank}/{layout.num_ranks}] DRAM after trace capture, num_users={NUM_USERS}: "
+            f"free {dram.total_bytes_free_per_bank / mib:.1f} MiB/bank, "
+            f"largest free block {dram.largest_contiguous_bytes_free_per_bank / mib:.1f} MiB/bank, "
+            f"bank {dram.total_bytes_per_bank / mib:.1f} MiB",
+            flush=True,
+        )
         _capture_socket_ops(
             sockets,
             mesh_device,
@@ -1581,6 +2164,9 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
             layer_ack_service.start()
 
+    if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
+        _write_model_descriptor(service_id, ack_shm_name)
+
     logger.info(f"[pp rank {rank}] setup complete, entering request loop")
 
     hang_detector = arm_hang_detector(
@@ -1590,18 +2176,18 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
         d2d_in=inbound.activation,
         d2d_out=outbound.activation,
         d2h=d2h_service,
-        acks_per_chunk=layout.rank_record_count,
+        acks_per_chunk=ack_layout.rank_record_count,
         # What _capture_trace will do before the first real chunk.
         sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
         warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
         layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
     )
     try:
-        run_request_loop(
+        extents = run_request_loop(
             runtime,
             kv_caches,
-            rank,
-            num_ranks,
+            stage,
+            num_stages,
             d2d_rows=d2d_activation_rows,
             d2d_width=d2d_activation_width,
             outbound_planes=d2d_out_planes,
@@ -1614,8 +2200,23 @@ def _serve_request(runtime, kv_caches, mesh_device, hf_config, rank: int, num_ra
             sockets=sockets,
             recv_indices=recv_indices,
             send_indices=send_indices,
+            recv_handoff=recv_handoff,
             hang_detector=hang_detector,
         )
+        if output_check.enabled() and runtime.config.is_last_rank:
+            kv = kv_caches.kvpe
+            num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+            output_check.check_output_finite(
+                rank,
+                kv,
+                mesh_device,
+                layer=num_cache_layers - 1,
+                num_layers=num_cache_layers,
+                slot_extents=extents,
+                chunk_size=CHUNK_SIZE,
+                sp_axis=SP_AXIS,
+                tp_axis=TP_AXIS,
+            )
     finally:
         if hang_detector is not None:
             hang_detector.stop()

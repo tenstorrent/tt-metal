@@ -25,7 +25,7 @@ namespace combine_formats {
 //   | row data: W bf16 values | trailer: 8 x uint32            | padding                   |
 //   +-------------------------+--------------------------------+---------------------------+
 //
-// The trailer (written by the flat expert's column-0 y writer, y_row_major.hpp, next to the row's first segment):
+// The trailer (written after the row's H bf16 by one of the flat expert's y writers, taking turns: y_row_major.hpp):
 //
 //   word | contents
 //   -----+----------------------------------------------------------------------------------------------

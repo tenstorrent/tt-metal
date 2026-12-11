@@ -17,7 +17,6 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
-    ApproximationMode,
     BlocksCalculationAlgorithm,
     DestAccumulation,
     DestSync,
@@ -29,14 +28,12 @@ from helpers.llk_params import (
 from helpers.logger import logger
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
-    input_output_formats,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_domains import generated_nan_sign_is_asserted, specials_safe
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
-    APPROX_MODE,
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_OP,
@@ -65,7 +62,7 @@ UINT32_BIT31 = 2**31  # 0x80000000
 
 MAX_MIN_POOLS = [ReducePool.Min, ReducePool.Max]
 
-dimension_combinations = [
+INPUT_DIMENSIONS = [
     [m, n]
     for m in range(TILE_DIM, max_tiles * TILE_DIM + 1, TILE_DIM)
     for n in range(TILE_DIM, max_tiles * TILE_DIM + 1, TILE_DIM)
@@ -85,6 +82,15 @@ def get_format_input_bounds(formats: InputOutputFormat) -> list[tuple[int, int]]
 def get_supported_reduce_axioms(
     pool_type: ReducePool, formats: InputOutputFormat
 ) -> list[MathOperation]:
+    # UInt16 MAX/MIN is column-only. Wormhole rejects a row reduce outright, at the REDUCE_COL
+    # static_assert in calculate_reduce_max_min_uint16. Blackhole compiles it but is no better off:
+    # without a 32-bit dest the UINT16 load trips the row MAX/MIN static_assert, and with one it
+    # routes through the INT32 sign-magnitude row path, which never masks UInt16's high bits.
+    if (
+        pool_type in (ReducePool.Max, ReducePool.Min)
+        and formats.input_format == DataFormat.UInt16
+    ):
+        return [MathOperation.ReduceColumn]
     # Row reduce (REDUCE_ROW) supports SUM/MAX/MIN for every format and AVG for float formats only
     # (the row AVG divisor is the runtime column count, which only the float reciprocal-multiply
     # divides exactly; integer AVG stays column-only). See ckernel_sfpu_reduce.h::calculate_reduce.
@@ -100,12 +106,62 @@ def get_supported_reduce_axioms(
     return [MathOperation.ReduceColumn]
 
 
+# Base data formats exercised by the reduce suite.
+REDUCE_BASE_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+    DataFormat.Float16_b,
+]
+
+# Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take separate
+# kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so they are timed too
+# rather than assumed to track their signed twins. Float16_b shares the Float32 paths, so it is left
+# to the functional suite.
+REDUCE_PERF_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+]
+
+
+def reduce_format_pairs(
+    pool_type: ReducePool, base_formats: list[DataFormat]
+) -> list[InputOutputFormat]:
+    """Input/output format pairs for the reduce suite.
+
+    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
+    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
+    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
+    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
+    Every other case keeps input == output.
+    """
+    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
+    return [
+        (
+            InputOutputFormat(fmt, DataFormat.UInt32)
+            if (widening and fmt == DataFormat.UInt16)
+            else InputOutputFormat(fmt, fmt)
+        )
+        for fmt in base_formats
+    ]
+
+
+def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    return reduce_format_pairs(pool_type, REDUCE_BASE_FORMATS)
+
+
+def get_reduce_perf_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    """Perf sweep pairs. Same widening as the functional suite, so every timed case is one that
+    test_sfpu_reduce validates: a UInt16 Sum timed as UInt16->UInt16 would use a store mode
+    (pack_low16) that nothing checks for correctness."""
+    return reduce_format_pairs(pool_type, REDUCE_PERF_FORMATS)
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
-    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce.
-    formats=input_output_formats(
-        [DataFormat.Float32, DataFormat.Int32],
-        same=True,
-    ),
+    formats=get_reduce_perf_formats,
     dest_acc=[DestAccumulation.Yes],
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
@@ -119,14 +175,13 @@ def use_int32_twos_complement(
 
     This matches how ttnn feeds the device: Int32 reduce operands sit in DEST as two's-complement.
 
-    Both the column and the row MAX/MIN paths expect two's-complement operands. On Wormhole they now
-    load with plain ``INT32`` (bits preserved) and correct the ordering in software via a signed
-    compare-and-swap, so INT32_MIN is handled over the full range (see ckernel_sfpu_reduce.h). On
-    Blackhole they still cast two's-complement -> sign-magnitude explicitly around the sign-magnitude
-    ``SFPSWAP(VEC_MIN_MAX)`` comparator (tt-isa ``SFPSWAP.md``). Either way they expect two's-complement
-    operands. Row MAX must agree with the column path because a multi-axis reduce chains
-    column-then-row over the same DEST (the column path leaves two's-complement there), so the row
-    path consumes and produces two's-complement just like the column path.
+    Both the column and the row MAX/MIN paths expect two's-complement operands. On both arches they
+    load with plain ``INT32`` (bits preserved) and map each operand into the order of the
+    sign-magnitude ``SFPSWAP(VEC_MIN_MAX)`` comparator (``int32_to_swap_order``), so INT32_MIN is
+    handled over the full range (see ckernel_sfpu_reduce.h and tt-isa ``SFPSWAP.md``). Row MAX must
+    agree with the column path because a multi-axis reduce chains column-then-row over the same DEST
+    (the column path leaves two's-complement there), so the row path consumes and produces
+    two's-complement just like the column path.
 
     SUM loads with plain ``INT32`` so the word reaches ``SFPIADD`` (a two's-complement adder)
     unchanged. Sign-magnitude stimuli would hide the SUM bug where ``INT32_2S_COMP`` corrupts
@@ -172,7 +227,6 @@ def _sfpu_reduce_config_kwargs(
         "formats": formats,
         "templates": [
             generate_input_dim(input_dimensions, input_dimensions),
-            APPROX_MODE(ApproximationMode.No),
             # The kernel only syncs Dest in halves.
             DEST_SYNC(DestSync.Half),
             MATH_OP(mathop=mathop, pool_type=pool_type),
@@ -290,7 +344,7 @@ def get_reduce_extents(
     mathop: MathOperation,
     pool_type: ReducePool,
     formats: InputOutputFormat,
-    dimension_combinations: list[int],
+    input_dimensions: list[int],
 ) -> list[int]:
     """Number of real (unpadded) rows on the column-reduce axis.
 
@@ -307,43 +361,13 @@ def get_reduce_extents(
     full = [TILE_DIM]
     if (
         mathop != MathOperation.ReduceColumn
-        or dimension_combinations != [TILE_DIM, TILE_DIM]
+        or input_dimensions != [TILE_DIM, TILE_DIM]
         or pool_type == ReducePool.Average
     ):
         return full
     if formats.input_format == DataFormat.Int32:
         return [1, 13, 15, 16, 17, 30, 31, TILE_DIM]
     return [15, TILE_DIM]  # thin sanity slice for non-Int32 formats
-
-
-# Base data formats exercised by the reduce suite.
-REDUCE_BASE_FORMATS = [
-    DataFormat.Float32,
-    DataFormat.Int32,
-    DataFormat.UInt32,
-    DataFormat.UInt16,
-    DataFormat.Float16_b,
-]
-
-
-def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
-    """Input/output format pairs for the reduce suite.
-
-    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
-    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
-    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
-    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
-    Every other case keeps input == output.
-    """
-    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
-    return [
-        (
-            InputOutputFormat(fmt, DataFormat.UInt32)
-            if (widening and fmt == DataFormat.UInt16)
-            else InputOutputFormat(fmt, fmt)
-        )
-        for fmt in REDUCE_BASE_FORMATS
-    ]
 
 
 # Relative precision (unit roundoff) of the floating-point dest/output formats.
@@ -418,9 +442,9 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     input_bounds=get_format_input_bounds,
     pool_type=[ReducePool.Min, ReducePool.Max, ReducePool.Sum, ReducePool.Average],
-    dimension_combinations=lambda mathop, dest_acc, formats: [
+    input_dimensions=lambda mathop, dest_acc, formats: [
         dim
-        for dim in dimension_combinations
+        for dim in INPUT_DIMENSIONS
         if is_valid_reduce_dimension(mathop, dest_acc, formats, dim)
     ],
     reduced_extent=get_reduce_extents,
@@ -431,23 +455,11 @@ def test_sfpu_reduce(
     mathop,
     pool_type,
     input_bounds,
-    dimension_combinations,
+    input_dimensions,
     reduced_extent,
 ):
 
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
-
-    if (
-        mathop == MathOperation.ReduceRow
-        and pool_type in (ReducePool.Max, ReducePool.Min)
-        and formats.input_format == DataFormat.UInt16
-    ):
-        pytest.skip(
-            reason="UInt16 row MAX/MIN is unsupported by the kernel: without a 32-bit dest it loads "
-            "with UINT16 (rejected by the row MAX/MIN static_assert), and with a 32-bit dest it routes "
-            "through the INT32 sign-magnitude row path, which does not mask UInt16's high bits and "
-            "returns garbage. Column UInt16 MAX/MIN (the ttnn-exercised path) is still covered."
-        )
 
     if (
         formats.input_format == DataFormat.UInt16
@@ -460,7 +472,6 @@ def test_sfpu_reduce(
         )
 
     min_value, max_value = input_bounds
-    input_dimensions = dimension_combinations
     torch_format = format_dict[formats.input_format]
 
     # STIMULI GENERATION
@@ -471,7 +482,7 @@ def test_sfpu_reduce(
         DestSync.Half,
         dest_acc,
         formats,
-        dimension_combinations,
+        input_dimensions,
         TILE_DIMENSIONS,
         BlocksCalculationAlgorithm.Standard,
     )
@@ -672,10 +683,8 @@ def _run_integer_reduce(
     return golden_tensor[:, 0], res_tensor[:, 0]
 
 
-# Green on both arches. The Blackhole INT32_MIN divergence this was written against is fixed: #49589
-# routes Int32 MAX/MIN through calculate_reduce_max_min_int32_col and perform_reduce_row_max_min_int32,
-# dedicated two's-complement compare-and-swap paths correct over the full Int32 range, rather than the
-# sign-magnitude cast around a plain SFPSWAP that ranked INT32_MIN as 0.
+# Int32 MAX/MIN maps operands through the swap-order map (int32_to_swap_order) before a plain SFPSWAP,
+# so the full Int32 range orders correctly, including INT32_MIN.
 #
 @pytest.mark.parametrize(
     "mathop", [MathOperation.ReduceColumn, MathOperation.ReduceRow]
@@ -795,9 +804,10 @@ class SignBoundaryRow:
     others: tuple[int, ...]
 
 
-# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Blackhole's row MAX/MIN
-# remaps negative Int32 values so that SFPSWAP orders them correctly (see int32_to_swap_order); that
-# turns -1 into -0, which only works if -0 is ranked just below 0. Random data almost never tests it.
+# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN reduce, rows and
+# columns on both arches, remaps negative values so that SFPSWAP orders them correctly (see
+# int32_to_swap_order); that turns -1 into -0, which only works if -0 is ranked just below 0. Random data
+# almost never tests it.
 SIGN_BOUNDARY_ROWS = [
     SignBoundaryRow(fill=-1, others=(0,)),  # max 0, min -1
     SignBoundaryRow(fill=0, others=(-1,)),  # max 0, min -1

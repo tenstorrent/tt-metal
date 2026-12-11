@@ -14,7 +14,7 @@ from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_bla
 from tests.ttnn.utils_for_testing import assert_with_pcc, generate_all_bfloat16_bitpatterns
 
 
-# Test added for issue #6583
+# Test added for issue #6583 and issue #60821
 @pytest.mark.parametrize(
     "in_val, grad_val",
     [
@@ -24,6 +24,13 @@ from tests.ttnn.utils_for_testing import assert_with_pcc, generate_all_bfloat16_
         (0.5, 0.5),
         (1.0, 0.5),
         (0.0, 0.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (-1.5, -2.0),
+        (-2.0, 1.0),
+        (-5.0, 1.0),
+        (2.0, 1.0),
     ],
 )
 def test_bw_acosh_edge_cases(in_val, grad_val, device):
@@ -99,7 +106,7 @@ def _acosh_bw_grad_like(x, grad):
     return torch.full(x.shape, float(grad), dtype=torch.bfloat16)
 
 
-def _acosh_bw_torch_reference(grad, x, flush):
+def _acosh_bw_reference(grad, x, flush):
     with torch.enable_grad():
         x64, g = x.to(torch.float64), grad.to(torch.float64)
         if flush:
@@ -107,15 +114,6 @@ def _acosh_bw_torch_reference(grad, x, flush):
         x64.requires_grad_(True)
         torch.acosh(x64).backward(g)
         return x64.grad.detach()
-
-
-def _acosh_bw_reference(grad, x, flush):
-    """Torch, except: 0 where |x| >= 2^64, where Q(x) = x * x - 1.0 leaves the FP32 range (the composite's BF16
-    Q overflows there too)."""
-    result = _acosh_bw_torch_reference(grad, x, flush)
-    x32 = x.to(torch.float32)
-    result = torch.where(((x32.abs() >= 1.8446744073709552e19)) & torch.isfinite(x32), torch.zeros_like(result), result)
-    return result
 
 
 def _acosh_bw_round_to_bfloat16(t):
@@ -142,8 +140,8 @@ def _acosh_bw_versus_torch(g, x, output):
     """The largest pure ULP error against torch over lanes of torch's stored class, and the number
     of lanes of another class."""
     ulp = torch.minimum(
-        _acosh_bw_pure_ulp(_acosh_bw_torch_reference(g, x, False), output),
-        _acosh_bw_pure_ulp(_acosh_bw_torch_reference(g, x, True), output),
+        _acosh_bw_pure_ulp(_acosh_bw_reference(g, x, False), output),
+        _acosh_bw_pure_ulp(_acosh_bw_reference(g, x, True), output),
     )
     mismatched = torch.isinf(ulp)
     return (ulp[~mismatched].max().item() if (~mismatched).any() else 0.0), int(mismatched.sum())
@@ -214,6 +212,8 @@ ACOSH_BW_FUSED_CALLS = (
     "sharded_to_interleaved",
     "interleaved_to_sharded",
     "mixed_placements",
+    "unaligned",
+    "unaligned_height_sharded",
 )
 
 
@@ -240,7 +240,8 @@ def _acosh_bw_device_operations(call):
 
 def _acosh_bw_placements(shape):
     """Per call, the grad's and the input's memory configs and the output config it passes, if any."""
-    height, width = shape[0] * shape[1] * shape[2], shape[3]
+    rows, columns = (-(-extent // 32) * 32 for extent in shape[2:])
+    height, width = shape[0] * shape[1] * rows, columns
     L1, DRAM = ttnn.BufferType.L1, ttnn.BufferType.DRAM
     layout = ttnn.TensorMemoryLayout
 
@@ -252,7 +253,7 @@ def _acosh_bw_placements(shape):
 
     def nd(buffer, grid):
         spec = ttnn.NdShardSpec(
-            ttnn.Shape([1, 1, shape[2], shape[3] // 2]),
+            ttnn.Shape([1, 1, rows, columns // 2]),
             grid,
             ttnn.ShardOrientation.ROW_MAJOR,
             ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
@@ -277,6 +278,7 @@ def _acosh_bw_placements(shape):
         "mixed_placements": (height_l1, width_dram, l1),
         "grad_in_l1": (l1, dram, None),
         "sharded_output_without_spec": (height_l1, height_l1, ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG),
+        "unaligned_height_sharded": (height_l1, height_l1, None),
     }
 
 
@@ -296,7 +298,7 @@ def _acosh_bw_placements(shape):
 def test_acosh_bw_runs_the_fused_program_only_where_it_applies(call, device):
     """BF16 tiles of one shape, interleaved or sharded in L1 or DRAM, with one placement or an output config, run
     the fused program and match torch; every other call keeps the composite."""
-    shape = (1, 2, 64, 128)
+    shape = (1, 1, 33, 65) if call.startswith("unaligned") else (1, 2, 64, 128)
     generator = torch.Generator().manual_seed(0)
     x = (4 * torch.randn(shape, generator=generator)).to(torch.bfloat16)
     g = torch.randn((1, 1, 64, 128) if call == "broadcast_grad" else shape, generator=generator).to(torch.bfloat16)
@@ -325,6 +327,7 @@ def test_acosh_bw_runs_the_fused_program_only_where_it_applies(call, device):
             assert_with_pcc(expected[finite], ttnn.to_torch(result).float()[finite], 0.999)
         return
     assert error is None, error
+    assert list(result.shape) == list(shape)
     expected = _acosh_bw_torch_gradient(g, x)
     assert_with_pcc(expected, ttnn.to_torch(result).float(), 0.999)
     if call != "interleaved_tiles":
@@ -336,8 +339,19 @@ def test_acosh_bw_runs_the_fused_program_only_where_it_applies(call, device):
                 g, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=output_memory
             ).memory_config()
         assert result.memory_config() == placement
+        # The interleaved call takes whole tiles: where an unaligned shape leaves padding it holds NaN, so
+        # the two agree only if no padding lane reaches a logical one.
+        whole = (0, -shape[3] % 32, 0, -shape[2] % 32)
         interleaved = ttnn.acosh_bw(
-            ttnn.from_torch(g, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device),
-            ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device),
+            *(
+                ttnn.from_torch(
+                    torch.nn.functional.pad(t, whole, value=torch.nan),
+                    dtype=dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                )
+                for t in (g, x)
+            ),
         )[0]
-        assert torch.equal(ttnn.to_torch(result).view(torch.int16), ttnn.to_torch(interleaved).view(torch.int16))
+        interleaved = ttnn.to_torch(interleaved)[..., : shape[2], : shape[3]]
+        assert torch.equal(ttnn.to_torch(result).view(torch.int16), interleaved.contiguous().view(torch.int16))

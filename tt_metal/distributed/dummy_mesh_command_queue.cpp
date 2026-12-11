@@ -5,9 +5,9 @@
 #include "dummy_mesh_command_queue.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include "tt_metal/impl/threading/thread_pool.hpp"
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
-#include <mesh_workload.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 namespace tt::tt_metal::distributed {
 
@@ -32,7 +32,8 @@ bool DummyMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& /*region*/,
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/,
     std::shared_ptr<experimental::PinnedMemory> /*pinned_memory*/,
-    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/) {
+    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/,
+    uint64_t /*host_page_stride*/) {
     // No-op for inactive rank; no pinned memory used
     return false;
 }

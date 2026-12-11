@@ -13,16 +13,17 @@
 #include "mx_host_packing.hpp"
 #include "tensor_impl.hpp"
 
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
-#include <tt-metalium/tensor/tensor_types.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include "tt_metal/distributed/mesh_command_queue_base.hpp"
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "pinned_upload.hpp"
 #include <tt_stl/concepts.hpp>
@@ -36,8 +37,15 @@ namespace tt::tt_metal {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-bool should_use_pinned_write_path(distributed::MeshDevice& mesh_device, size_t size_bytes) {
-    if (size_bytes <= pinned_upload::k_pin_write_threshold_bytes) {
+bool should_use_pinned_write_path(
+    distributed::MeshDevice& mesh_device,
+    distributed::MeshCommandQueue& cq,
+    const distributed::MeshBuffer& buffer,
+    size_t local_bytes,
+    size_t max_shard_bytes) {
+    const auto* queue = dynamic_cast<const distributed::MeshCommandQueueBase*>(&cq);
+    TT_FATAL(queue != nullptr, "MeshCommandQueue is not a MeshCommandQueueBase");
+    if (!queue->should_pin_write(buffer, local_bytes, max_shard_bytes)) {
         return false;
     }
     const auto params = experimental::GetMemoryPinningParameters(mesh_device);
@@ -102,7 +110,12 @@ MeshTensor distributed::MeshCommandQueue::enqueue_write_tensor(
             old_spec.tensor_layout().get_alignment()));
     auto result =
         allocate_mesh_tensor_on_device_with_topology(mesh_device, tensor_spec, get_tensor_topology(host_tensor));
-    enqueue_write_tensor(host_tensor, result);
+    // The memory config can add padding, such as a ROW_MAJOR shard width beyond the tensor width.
+    if (host_tensor.padded_shape() != tensor_spec.padded_shape()) {
+        enqueue_write_tensor(tensor_impl::to_padding_of(host_tensor, tensor_spec), result);
+    } else {
+        enqueue_write_tensor(host_tensor, result);
+    }
     return result;
 }
 
@@ -155,11 +168,7 @@ void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_
         is_uniform_write(host_tensor, device_tensor.device()),
         "Incompatible shape between source host tensor and target MeshDevice. For non-uniform transfers, use the "
         "non-uniform data movement APIs.");
-    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
-    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
-    TT_FATAL(
-        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
-        "Host tensor has different page config");
+    tensor_impl::validate_host_tensor_matches(host_tensor, device_tensor);
 
     auto mesh_buffer = device_tensor.impl().raw_mesh_buffer();
     const auto& distributed_host_buffer = host_tensor.buffer();
@@ -167,7 +176,8 @@ void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_
     auto* mesh_device = mesh_buffer->device();
     auto local_shards = tensor_impl::select_local_host_shards(distributed_host_buffer, *mesh_device);
 
-    const bool use_pinned = CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(*device(), local_shards.size_bytes);
+    const bool use_pinned = CMAKE_UNIQUE_NAMESPACE::should_use_pinned_write_path(
+        *device(), *this, *mesh_buffer, local_shards.size_bytes, local_shards.max_shard_bytes);
 
     if (use_pinned) {
         std::vector<distributed::ShardDataTransfer> transfers;

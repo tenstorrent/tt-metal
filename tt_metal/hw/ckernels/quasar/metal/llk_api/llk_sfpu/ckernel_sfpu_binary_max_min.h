@@ -8,25 +8,18 @@
 #include "ckernel_addrmod.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// imm12 bit 11 = 1: SFPSETCC interprets src_c as two's-complement INT32, not FP32/SMAG32
+// imm12 bit 11 = 1: SFPSETCC interprets src_c as FP32/SMAG32 (bit 11 = 0 selects two's-complement INT32), per
+// SFPSETCC in instructions/assembly.yaml and cc::FP32_SM32_EN in ckernel_instr_params.h. With LT0 this tests the
+// sign bit (bit 31) of the word.
 constexpr std::uint32_t SFPSETCC_INT32_SIGNBIT = 0x800;
 
 // 9-instruction recorded body: 2 loads + SFPSWAP + SFPNOP + 2 SFPSETCC + SFPSWAP + SFPENCC + SFPSTORE.
 constexpr std::uint32_t BINARY_MAX_MIN_REPLAY_LEN = 9;
-
-// Int32 uses sfpmem::INT32; all float and MX formats use sfpmem::DEFAULT.
-// DEFAULT lets SFPLOAD resolve the format at runtime via ALU_ACC_CTRL_SFPU_Fp32_enabled
-// and the SrcB format register, which the unpacker already programs from formats.math.
-template <DataFormat FMT>
-inline constexpr std::uint32_t _binary_max_min_sfpmem_mode_() {
-    return (FMT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
-}
 
 // Programs ADDR_MOD_6 with dest.incr=2 so the SFPSTORE in the replayed body
 // auto-advances the dest counter by one SFP-row pair per iteration. Quasar's
@@ -78,7 +71,7 @@ inline void calculate_binary_max_min(
             FMT == DataFormat::Int32,
         "Unsupported DataFormat for calculate_binary_max_min().");
 
-    constexpr std::uint32_t SFPMEM_MODE = _binary_max_min_sfpmem_mode_<FMT>();
+    constexpr std::uint32_t SFPMEM_MODE = trisc::sfpu_dest_sfpmem_mode<FMT>();
 
     // Tile-base offsets relative to the dest counter start set by _llk_math_eltwise_binary_sfpu_params_.
     // Per-row stride comes from ADDR_MOD_6's dest.incr=2 on SFPSTORE, not from these offsets.
@@ -87,7 +80,7 @@ inline void calculate_binary_max_min(
     const std::uint32_t offset1 = dst_index_in1 * tile_stride;
     const std::uint32_t offset2 = dst_index_out * tile_stride;
 
-    lltt::record(0, BINARY_MAX_MIN_REPLAY_LEN);
+    TTI_REPLAY(0, BINARY_MAX_MIN_REPLAY_LEN, 0, 0, 0, 1);
     TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, offset0);
     TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, offset1);
 
@@ -110,7 +103,7 @@ inline void calculate_binary_max_min(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        lltt::replay(0, BINARY_MAX_MIN_REPLAY_LEN);
+        TTI_REPLAY(0, BINARY_MAX_MIN_REPLAY_LEN, 0, 0, 0, 0);
     }
 }
 

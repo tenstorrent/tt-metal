@@ -72,8 +72,9 @@ def clear_tt_ccl_cache():
     """Release registered sparse-MLA managers, then clear the cache (for testing)."""
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
-        if tt_ccl.sparse_kv_push_planner is not None:
-            tt_ccl.sparse_kv_push_planner.release()
+        tt_ccl.release_all_to_all_matmul_resources()
+        if tt_ccl.sparse_kv_dispatch_planner is not None:
+            tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
 
 
@@ -190,7 +191,8 @@ class TT_CCL:
         # each model built on the mesh would leave the previous one pinned in L1_SMALL beside it.
         self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
 
-        self.sparse_kv_push_planner = None  # SparseKvPushPlanner, created on first use
+        self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
+        self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
         # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
@@ -200,8 +202,11 @@ class TT_CCL:
         self.combine_forwarding_buffers = {}
         # dispatch_fabric2d's forwarding and staging buffers, one pair per shape; see get_dispatch_fabric2d_buffers.
         self.dispatch_fabric2d_buffers = {}
-        # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
+        # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
+        # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
+        # get_all_to_all_matmul_resources.
+        self.all_to_all_matmul_resources = {}
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -249,6 +254,22 @@ class TT_CCL:
             resources = {"pairs": pairs, "next": 0}
             self.fused_rmsnorm_resources[key] = resources
         return resources
+
+    def get_all_to_all_matmul_resources(self, key, x, weight, **kwargs):
+        """ttnn.experimental.all_to_all_matmul_resources for a call site (`key`: the site and its input and weight
+        shapes), made on its first use and shared by every layer: their calls run one after another, and the op's
+        semaphores are counters whose values carry from one call to the next. They hold only those global semaphores (in
+        L1, the op's default); its landing ring is a circular buffer of each call's program."""
+        resources = self.all_to_all_matmul_resources.get(key)
+        if resources is None:
+            resources = self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(
+                x, weight, **kwargs
+            )
+        return resources
+
+    def release_all_to_all_matmul_resources(self):
+        """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
+        self.all_to_all_matmul_resources.clear()
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
@@ -522,18 +543,26 @@ class TT_CCL:
             )
         return self.mla_chunked_kv_buffers[key]
 
-    def get_sparse_kv_push_planner(self, links: int):
-        """The sparse KVPE push planner; layers run serially and share it."""
-        if self.sparse_kv_push_planner is None:
-            # Imported here: the tt.mla package imports this module.
-            from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SparseKvPushPlanner
+    def get_layer_shared(self, key, build):
+        """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers
+        share (they run serially). ``key`` names the owner and every input ``build`` depends on."""
+        if key not in self.layer_shared:
+            self.layer_shared[key] = build()
+        return self.layer_shared[key]
 
-            self.sparse_kv_push_planner = SparseKvPushPlanner(self.mesh_device, links)
-        if self.sparse_kv_push_planner.links != links:
+    def get_sparse_kv_dispatch_planner(self, links: int):
+        """The sparse KVPE dispatch planner; layers run serially and share it."""
+        if self.sparse_kv_dispatch_planner is None:
+            # Imported here: the tt.mla package imports this module.
+            from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
+
+            self.sparse_kv_dispatch_planner = SparseKvDispatchPlanner(self.mesh_device, links)
+        if self.sparse_kv_dispatch_planner.links != links:
             raise ValueError(
-                f"every MLA layer must use one push link count: {self.sparse_kv_push_planner.links}, then {links}"
+                "every MLA layer must use one dispatch link count: "
+                f"{self.sparse_kv_dispatch_planner.links}, then {links}"
             )
-        return self.sparse_kv_push_planner
+        return self.sparse_kv_dispatch_planner
 
     def get_mla_sparse_kv_gather_buffer(self, *, seq_len, row_width, dtype, layout):
         """Return the full-capacity output scratch for sparse MLA's SP KV-prefix gather.
@@ -558,7 +587,7 @@ class TT_CCL:
         return self.mla_sparse_kv_gather_buffers[key]
 
     def get_mla_high_bw_all_gather_buffer(self, *, name, shape, dtype, layout):
-        """Return an MLA TP all-gather output allocated during model construction.
+        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's gathers), made on first use.
 
         Layers execute serially, so one buffer for each fixed activation shape can be shared across the
         model.  ``shape`` is the maximum (fixed) prefill chunk shape seen by the corresponding gather.
@@ -574,8 +603,28 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
+    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis):
+        """``t`` gathered along ``dim`` over ``cluster_axis``, in mesh order.
+
+        high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
+        a gather adds no L1_SMALL of its own. The result is borrowed: it holds until the next gather into the same
+        buffer; callers consume it and do not deallocate it (nor a view of it).
+        """
+        shape = list(t.shape)
+        shape[dim] *= self.mesh_device.shape[cluster_axis]
+        output = self.get_mla_high_bw_all_gather_buffer(name=name, shape=shape, dtype=t.dtype, layout=t.layout)
+        ready_semaphore, data_valid_semaphore = self.get_mla_high_bw_gather_semaphores()
+        return ttnn.experimental.high_bw_all_gather(
+            t,
+            dim=dim,
+            output_tensor=output,
+            cluster_axis=cluster_axis,
+            ready_semaphore=ready_semaphore,
+            data_valid_semaphore=data_valid_semaphore,
+        )
+
     def get_mla_high_bw_gather_semaphores(self):
-        """ready and data_valid counters shared by MLA's TP high_bw_all_gather calls.
+        """ready and data_valid counters shared by the model's serial high_bw_all_gather calls (MLA, MTP).
 
         Without them each gather program allocates its own pair on its first (cache-miss) call, mid-forward, under
         whatever L1 activation is live at that moment; that pair outlives the activation and can land inside a later

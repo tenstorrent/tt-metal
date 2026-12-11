@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "../utils/helpers.h"
+#include "../utils/operation.h"
 #include "../utils/validate.h"
 #include "ckernel.h"
 
@@ -33,6 +34,13 @@ enum class Op : std::uint8_t
     Increment,       ///< See @ref Increment.
     AdvanceAndReset, ///< See @ref AdvanceAndReset.
     IncrementAndSave ///< See @ref IncrementAndSave.
+};
+
+/** @brief Instruction choice for an update that fits SETRWC and INCRWC; see MathCounter::flexible. */
+enum class Encoding : std::uint8_t
+{
+    Setrwc, ///< SETRWC.
+    Incrwc  ///< INCRWC.
 };
 
 /** @brief Select source operands whose banks SETRWC flips. */
@@ -161,6 +169,14 @@ public:
     bool clear_fidelity = false; ///< Reset the fidelity phase to zero while issuing SETRWC.
 
     /**
+     * @brief Instruction for an update whose fields all fit either instruction (AdvanceAndReset only).
+     *
+     * SETRWC by default, as production writes these updates; on Blackhole a Dest step issued as INCRWC
+     * slows the reduce MOP. Pick INCRWC only where production issues INCRWC.
+     */
+    Encoding flexible = Encoding::Setrwc;
+
+    /**
      * @brief Encode the update as one instruction without issuing it.
      *
      * @return The encoded SETRWC or INCRWC instruction.
@@ -168,7 +184,7 @@ public:
      *       need SETRWC and INCRWC, so issue them with set(). Invalid descriptors fail constant
      *       evaluation, or LLK_ASSERT at runtime.
      */
-    [[nodiscard]] constexpr std::uint32_t operation() const;
+    [[nodiscard]] constexpr hal::Operation operation() const;
 };
 
 namespace detail
@@ -272,7 +288,7 @@ inline __attribute__((always_inline)) constexpr bool is_flexible(const Instr enc
  *
  * 1. Fields require SETRWC and INCRWC: issue both; flexible fields join SETRWC (see owner()).
  * 2. Fields require one instruction: issue it; flexible fields join it.
- * 3. Only flexible fields: issue INCRWC.
+ * 3. Only flexible fields: issue the descriptor's flexible encoding (SETRWC unless it asks for INCRWC).
  * 4. Nothing to update: issue nothing; the descriptor is invalid.
  *
  * @return The issued instructions, issued in the order SETRWC, INCRWC.
@@ -292,7 +308,7 @@ inline __attribute__((always_inline)) constexpr Instr plan(const MathCounter& de
     }
     if (is_flexible(flip) || is_flexible(fidelity) || is_flexible(src_a) || is_flexible(src_b) || is_flexible(dest))
     {
-        return Instr::Incrwc;
+        return descriptor.flexible == Encoding::Incrwc ? Instr::Incrwc : Instr::Setrwc;
     }
     return Instr::None;
 }
@@ -383,14 +399,14 @@ inline __attribute__((always_inline)) constexpr std::uint32_t incrwc(const MathC
 
 } // namespace detail
 
-inline constexpr __attribute__((always_inline)) std::uint32_t MathCounter::operation() const
+inline constexpr __attribute__((always_inline)) hal::Operation MathCounter::operation() const
 {
     const detail::Instr issued = detail::plan(*this);
     hal::detail::require(
         issued != (detail::Instr::Setrwc | detail::Instr::Incrwc),
         "MathCounter::operation() encodes one instruction, but this descriptor needs SETRWC and INCRWC; issue it with counters::set()");
     hal::detail::require(issued != detail::Instr::None, "math-counter descriptor must update a counter, flip a bank, or clear the fidelity phase");
-    return issued == detail::Instr::Setrwc ? detail::setrwc(*this, issued) : detail::incrwc(*this, issued);
+    return hal::detail::make_operation(issued == detail::Instr::Setrwc ? detail::setrwc(*this, issued) : detail::incrwc(*this, issued));
 }
 
 /**
@@ -406,13 +422,11 @@ inline __attribute__((always_inline)) void set()
     static_assert(issued != detail::Instr::None, "math-counter descriptor must update a counter, flip a bank, or clear the fidelity phase");
     if constexpr (detail::issues(issued, detail::Instr::Setrwc))
     {
-        constexpr std::uint32_t word = detail::setrwc(Descriptor, issued);
-        TTI_INSN(word);
+        hal::detail::run_immediate<detail::setrwc(Descriptor, issued)>();
     }
     if constexpr (detail::issues(issued, detail::Instr::Incrwc))
     {
-        constexpr std::uint32_t word = detail::incrwc(Descriptor, issued);
-        TTI_INSN(word);
+        hal::detail::run_immediate<detail::incrwc(Descriptor, issued)>();
     }
 }
 
@@ -430,11 +444,11 @@ inline __attribute__((always_inline)) void set(const MathCounter descriptor)
     hal::detail::require(issued != detail::Instr::None, "math-counter descriptor must update a counter, flip a bank, or clear the fidelity phase");
     if (detail::issues(issued, detail::Instr::Setrwc))
     {
-        TT_INSN(detail::setrwc(descriptor, issued));
+        hal::run(hal::detail::make_operation(detail::setrwc(descriptor, issued)));
     }
     if (detail::issues(issued, detail::Instr::Incrwc))
     {
-        TT_INSN(detail::incrwc(descriptor, issued));
+        hal::run(hal::detail::make_operation(detail::incrwc(descriptor, issued)));
     }
 }
 

@@ -42,7 +42,7 @@
 #include "common/executor.hpp"
 #include "common/stable_hash.hpp"
 #include "common/env_lib.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "llrt/hal.hpp"
 #include "hostdev/profiler_common.h"
 #include "llrt/rtoptions.hpp"
@@ -414,6 +414,41 @@ void JitBuildEnv::init(
                 perf_counter_mode);
         }
         this->defines_ += "-DPROFILE_PERF_COUNTERS=" + std::to_string(perf_counter_mode) + " ";
+    }
+    if (rtoptions.get_profiler_riscv_pmc_enabled()) {
+        // The hooks are in the Tensix kernel entries and the ethernet and Quasar firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        TT_FATAL(
+            this->arch_ == tt::ARCH::BLACKHOLE || this->arch_ == tt::ARCH::QUASAR,
+            "TT_METAL_PROFILE_RISCV_PMC is only supported on Blackhole and Quasar, not {}",
+            tt::arch_to_str(this->arch_));
+        this->defines_ += "-DPROFILE_RISCV_PMC=1 ";
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV3={}u ", rtoptions.get_profiler_riscv_pmc_event3());
+        this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_EV4={}u ", rtoptions.get_profiler_riscv_pmc_event4());
+        if (this->arch_ == tt::ARCH::QUASAR) {
+            for (const auto& [name, select] : {
+                     std::pair{"DM_EV3", rtoptions.get_profiler_riscv_pmc_dm_event3()},
+                     std::pair{"DM_EV4", rtoptions.get_profiler_riscv_pmc_dm_event4()},
+                     std::pair{"DM_EV5", rtoptions.get_profiler_riscv_pmc_dm_event5()},
+                     std::pair{"DM_EV6", rtoptions.get_profiler_riscv_pmc_dm_event6()},
+                 }) {
+                this->defines_ += fmt::format("-DPROFILE_RISCV_PMC_{}={}u ", name, select);
+            }
+        }
+    }
+
+    if (rtoptions.get_profiler_noc_counters_enabled()) {
+        // The capture is in the BRISC kernel entry and the Quasar DM0 firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        this->defines_ +=
+            "-DPROFILE_NOC_COUNTERS=" + std::to_string(rtoptions.get_profiler_noc_counters_groups()) + " ";
+    }
+
+    if (rtoptions.get_profiler_router_counters_enabled()) {
+        // The capture is in the BRISC kernel entry and the Quasar DM0 firmware, so every build gets it.
+        TT_ASSERT(rtoptions.get_profiler_enabled());
+        this->defines_ +=
+            "-DPROFILE_ROUTER_COUNTERS=" + std::to_string(rtoptions.get_profiler_router_counters_mask()) + "u ";
     }
 
     if (rtoptions.get_watcher_enabled()) {
@@ -830,7 +865,9 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     std::string cflags = recipe.cflags;
     if (env_.get_rtoptions().get_build_map_enabled()) {
-        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
+        // disable address error as -save-temps macro expansion makes
+        // it trigger
+        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all -Wno-error=address";
     }
 
     // Add the machine-local PCH here so exported recipes remain portable.
