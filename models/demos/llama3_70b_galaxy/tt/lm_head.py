@@ -84,7 +84,7 @@ class LMHead(LightweightModule):
             memory_config = (
                 ttnn.DRAM_MEMORY_CONFIG
                 if args.dim == 2048
-                else args.create_dram_sharded_mem_config(k=args.dim // 4, n=self.padded_vocab_size // 8)
+                else ttnn.dram_sharded_memory_config(args.mesh_device, (args.dim // 4, self.padded_vocab_size // 8))
             )
 
         for i in range(num_splits):

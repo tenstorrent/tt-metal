@@ -88,17 +88,6 @@ def test_compute_kernel_config_hifi2():
     assert cfg.fp32_dest_acc_en is False
 
 
-def test_create_dram_sharded_mem_config():
-    """Test _create_dram_sharded_mem_config produces valid MemoryConfig."""
-    from models.experimental.llama32_1b_quasar.modules.lm_head.lm_head_1d import _create_dram_sharded_mem_config
-
-    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})
-    mc = _create_dram_sharded_mem_config(k=4096, n=16032, dram_grid=dram_grid, dram_cores=12)
-    assert mc.is_sharded()
-    assert mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
-    assert mc.buffer_type == ttnn.BufferType.DRAM
-
-
 def test_from_model_args_rejects_galaxy(expect_error):
     """Test from_model_args raises for Galaxy devices."""
     from unittest.mock import MagicMock
