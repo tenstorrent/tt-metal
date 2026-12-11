@@ -9,10 +9,10 @@
 //
 // The loop (DATA and L1 modes). The staging slots form a ring of groups of TEST_SERVICE_GROUP slots, tracked by three
 // counts that only grow (as mux v2 tracks its transaction-ID ring): groups filled, sent and retired. Each pass:
-// - retire: while a sent group's writes are acknowledged (one transaction-ID poll), its slots are free and the requests
-//   whose last packet it carried are published as consumed;
-// - send: the oldest filled group whose reads landed (one transaction-ID poll) goes to the router back to back, under
-//   one write transaction ID, with router slots taken from a cached count;
+// - retire: while a sent group's posted writes have left L1 (one transaction-ID poll), its slots are free and the
+//   requests whose last packet it carried are published as consumed;
+// - send: the oldest filled group whose reads landed (one transaction-ID poll) goes to the router back to back, as
+//   posted writes under one write transaction ID, with router slots taken from a cached count;
 // - fill: while a group is free, it is filled from one channel: per packet the header (see below) and the read of its
 //   payload into the staging slot, all under the group's read transaction ID.
 // Only the newest transfer on a command buffer can still be untaken (every later issue waits for the buffer), so a
@@ -87,6 +87,9 @@ static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY || MOD
 constexpr bool READS = MODE == MODE_DATA || MODE == MODE_READONLY;
 
 constexpr bool ROUTE_EACH_REQUEST = TEST_SERVICE_ROUTE_EACH_REQUEST != 0;
+// Router data writes are posted and a group is retired once its writes left L1 (mux v2's pattern); REPLAY's
+// credit-only path stays non-posted.
+constexpr bool POSTED = MODE != MODE_REPLAY;
 constexpr bool PMC = TEST_SERVICE_PMC_EV3 != 0 || TEST_SERVICE_PMC_EV4 != 0;
 constexpr uint32_t PMC_FIRST = 1000;
 constexpr uint32_t PMC_LAST = 51000;
@@ -249,7 +252,7 @@ uint32_t stateful_cmd_bufs_channel = NO_CHANNEL;
 FORCE_INLINE void forget_stateful_cmd_bufs() { stateful_cmd_bufs_channel = NO_CHANNEL; }
 FORCE_INLINE void use_stateful_cmd_bufs(uint32_t c) {
     if (stateful_cmd_bufs_channel != c) {
-        state(c).conn.setup_stateful_send_cmd_bufs(noc_index);
+        state(c).conn.setup_stateful_send_cmd_bufs<POSTED>(noc_index);
         stateful_cmd_bufs_channel = c;
     }
 }
@@ -319,6 +322,7 @@ FORCE_INLINE bool flush_for(const abi::Request& r) {
 FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     StepScope scope(S_REQ);
     if (s.loaded == s.produced_seen) {
+        invalidate_l1_cache();  // the pass does not fence: see the host's latest produced count
         s.produced_seen = channels[c].produced;
         if (s.loaded == s.produced_seen) {
             if (!starving && packets_started != 0) {
@@ -612,7 +616,7 @@ void send_group(uint32_t n) {
             }
         }
         StepScope write_scope(S_WRITE);
-        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
+        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid<POSTED>(
             slot.staging, slot.bytes, write_trid(n), noc_index);
         any = true;
     }
@@ -627,7 +631,12 @@ FORCE_INLINE bool writes_done(uint32_t n) {
         !noc_took_request(state(groups[group_of(n)].channel).conn.get_stateful_send_data_noc_cmd_buf())) {
         return false;
     }
-    return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid(n));
+    if constexpr (POSTED) {
+        // Its data left L1 (the outgoing count drops when the NoC has read it): the staging slots are free.
+        return ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, write_trid(n));
+    } else {
+        return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid(n));
+    }
 }
 
 void window_pass() {
@@ -635,13 +644,17 @@ void window_pass() {
         StepScope retire_scope(S_RETIRE);
         while (retired != sent && writes_done(retired)) {
             const Group& grp = groups[group_of(retired)];
-            ChannelState& s = state(grp.channel);
-            s.consumed += grp.requests_done;
-            channels[grp.channel].consumed = s.consumed;
+            if (grp.requests_done != 0) {
+                ChannelState& s = state(grp.channel);
+                s.consumed += grp.requests_done;
+                channels[grp.channel].consumed = s.consumed;
+            }
             last_retire = get_timestamp_32b();
             retired++;
         }
     }
+    // One group per pass: sending every landed group back to back spins on full router slots instead of filling
+    // (exp 13, +11%).
     if (sent != filled && reads_landed(sent)) {
         send_group(sent);
         sent++;
@@ -721,6 +734,9 @@ void open_channel(uint32_t c) {
 }
 
 void close_channel(uint32_t c) {
+    if constexpr (POSTED) {
+        noc_async_posted_writes_flushed(noc_index);  // posted packets ahead of the teardown
+    }
     state(c).conn.close();
     forget_stateful_cmd_bufs();
 }
@@ -774,8 +790,13 @@ void kernel_main() {
 
     uint32_t pass = 0;
     while (true) {
-        invalidate_l1_cache();
+        // The host's words (terminate, active flags) every 64 passes, behind a fence; `produced` is read behind its
+        // own fence; router credits and transaction IDs are registers.
         if ((pass++ & 63) == 0) {
+            invalidate_l1_cache();
+            if (header->terminate != 0) {
+                break;
+            }
             header->heartbeat = pass;
             open_or_close_channels_by_active_flag();
         }
@@ -788,9 +809,9 @@ void kernel_main() {
             StepScope pass_scope(S_PASS);
             window_pass();
         }
-        if (header->terminate != 0) {
-            break;
-        }
+    }
+    if constexpr (POSTED) {
+        noc_async_posted_writes_flushed(noc_index);
     }
     noc_async_full_barrier();
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
