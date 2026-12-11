@@ -517,7 +517,6 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     const DFBSpecName DFB_EX{"ex"};
     const DFBSpecName DFB_EX_GLOBAL_FP32{"ex_global_fp32"};
     const DFBSpecName DFB_EX2PE{"ex2pe"};
-    const DFBSpecName DFB_EX2PE_FP32{"ex2pe_fp32"};
     const DFBSpecName DFB_ONES{"ones"};
     const DFBSpecName DFB_ROWVALID{"rowvalid"};
     const DFBSpecName DFB_MASK_LAST{"mask_last"};
@@ -890,8 +889,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     // Register in0_welford / in_welford as UnpackToDest aliases of the input DFBs so transpose_tile can
     // consume them during statistics and the fused SFPU normalizer can consume them during finalization.
     // The primary in0 / in DFBs retain the default unpack mode for the non-FP32 FPU fallback.
-    // ex_global_fp32 / ex2pe_fp32 similarly alias the mean and inverse-standard-deviation state consumed
-    // by the fused finalizer; no intermediate (x - mean) DFB is required on that path.
+    // ex_global_fp32 similarly aliases the mean consumed by the fused finalizer. The finalizer is the only
+    // reader of ex2pe (1/std), so ex2pe itself unpacks to DEST on that path and needs no alias; that keeps
+    // ROW_MAJOR fp32 within Quasar's 8 compute-only DFBs. No intermediate (x - mean) DFB is required.
     const bool welford_fp32_alias = use_welford && fp32_dest_acc_en && in_data_format == tt::DataFormat::Float32;
     const bool fp32_sfpu_normalizer = welford_fp32_alias;
     // The welford-fp32 aliases select compute's alias DFB bindings, so they reach the kernel as
@@ -1144,11 +1144,6 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     // ex2pe
     add_dfb(DFB_EX2PE, static_cb.ex2pe_CB_size, single_tile_size, dfb_data_format);
     self_loop_computes(DFB_EX2PE, "ex2pe");
-    if (fp32_sfpu_normalizer) {
-        add_dfb(DFB_EX2PE_FP32, static_cb.ex2pe_CB_size, single_tile_size, dfb_data_format);
-        self_loop_computes(DFB_EX2PE_FP32, "ex2pe_fp32");
-        alias_group({DFB_EX2PE, DFB_EX2PE_FP32});
-    }
 
     // ones: no welford kernel references it.
     if (!use_welford) {
@@ -1166,7 +1161,8 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         self_loop_computes(DFB_MASK_LAST, "mask_last");
     }
 
-    // Unpack modes. The welford-fp32 aliases unpack to DEST; every other Float32 DFB compute consumes
+    // Unpack modes. The welford-fp32 aliases (and ex2pe, under the fp32 SFPU normalizer) unpack to DEST; every
+    // other Float32 DFB compute consumes
     // keeps the default (unpack to SrcA/B), which Metal 2.0 requires to be stated under fp32 DEST.
     for (KernelSpec* compute : {&compute_sender_spec, &compute_receiver_spec}) {
         auto& compute_hw = std::get<ComputeHardwareConfig>(compute->hw_config);
@@ -1174,7 +1170,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             compute_hw.unpack_modes[DFB_IN0_WELFORD] = UnpackMode::UnpackToDest;
             compute_hw.unpack_modes[DFB_IN_WELFORD] = UnpackMode::UnpackToDest;
             compute_hw.unpack_modes[DFB_EX_GLOBAL_FP32] = UnpackMode::UnpackToDest;
-            compute_hw.unpack_modes[DFB_EX2PE_FP32] = UnpackMode::UnpackToDest;
+        }
+        if (fp32_sfpu_normalizer) {
+            compute_hw.unpack_modes[DFB_EX2PE] = UnpackMode::UnpackToDest;
         }
         if (fp32_dest_acc_en) {
             for (const auto& binding : compute->dfb_bindings) {

@@ -13,7 +13,6 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
 
@@ -186,9 +185,12 @@ void kernel_main() {
     constexpr std::uint32_t src0_tile_bytes = get_tile_size(dfb_in0_id);
 
     constexpr uint32_t local_stride = 2;
-    // Cross-core stats packed at NOC alignment; element stride = byte gap / element size.
+    // Each core's statistic goes in its own slot, one NoC read apart. A slot must also hold a whole value:
+    // Quasar's NoC read alignment is 1 byte, smaller than a bf16 / fp32 statistic.
     constexpr uint32_t stats_elem_size = stats_is_fp32 ? 4 : 2;
-    constexpr uint32_t global_stride = NOC_L1_READ_ALIGNMENT_BYTES / stats_elem_size;
+    constexpr uint32_t stats_slot_bytes =
+        NOC_L1_READ_ALIGNMENT_BYTES > stats_elem_size ? NOC_L1_READ_ALIGNMENT_BYTES : stats_elem_size;
+    constexpr uint32_t global_stride = stats_slot_bytes / stats_elem_size;
 
     // Combine overload picked by pointer type: const float* -> fp32 combine, volatile uint16_t* -> bf16.
     using stats_read_t = std::conditional_t<stats_is_fp32, const float, volatile uint16_t>;
@@ -364,14 +366,14 @@ void kernel_main() {
                     const UnicastEndpoint remote_ep;
                     noc.async_read(
                         remote_ep,
-                        CoreLocalMem<std::uint32_t>(global_means_ptr + (i * NOC_L1_READ_ALIGNMENT_BYTES)),
-                        NOC_L1_READ_ALIGNMENT_BYTES,
+                        CoreLocalMem<std::uint32_t>(global_means_ptr + (i * stats_slot_bytes)),
+                        stats_slot_bytes,
                         {.noc_x = noc_coord_x[i], .noc_y = noc_coord_y[i], .addr = global_means_ptr},
                         {});
                     noc.async_read(
                         remote_ep,
-                        CoreLocalMem<std::uint32_t>(global_vars_ptr + (i * NOC_L1_READ_ALIGNMENT_BYTES)),
-                        NOC_L1_READ_ALIGNMENT_BYTES,
+                        CoreLocalMem<std::uint32_t>(global_vars_ptr + (i * stats_slot_bytes)),
+                        stats_slot_bytes,
                         {.noc_x = noc_coord_x[i], .noc_y = noc_coord_y[i], .addr = global_vars_ptr},
                         {});
                 }
@@ -395,17 +397,17 @@ void kernel_main() {
             // per-core local, so the cross-device Chan merge sees full per-device statistics.
             stick_u16[m * 2 + 0] = global_result.mean;
             stick_u16[m * 2 + 1] = global_result.variance;
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the NoC write to the forwarder reads this stick.
-            (void)ckernel::load_blocking(&stick_u16[m * 2]);
-            (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
+            // A RISC-V store can retire before it lands in L1. welford_store_drain makes the mean and
+            // variance stores land before the NoC write to the forwarder reads this stick.
+            welford_store_drain(&stick_u16[m * 2]);
+            welford_store_drain(&stick_u16[m * 2 + 1]);
 #endif
 
 #ifndef GN_DISTRIBUTED_AG
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the NoC multicast reads this L1.
-            (void)ckernel::load_blocking(p_global_means);
-            (void)ckernel::load_blocking(p_global_vars);
+            // A RISC-V store can retire before it lands in L1. welford_store_drain makes the mean and
+            // variance stores land before the NoC multicast reads this L1.
+            welford_store_drain(p_global_means);
+            welford_store_drain(p_global_vars);
 
             if constexpr (num_mcast_cores > 1) {
                 // mcast to other cores
@@ -538,10 +540,10 @@ void kernel_main() {
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
             p_out_vars[0] = merged.variance;
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the multicast reads this L1.
-            (void)ckernel::load_blocking(p_out_means);
-            (void)ckernel::load_blocking(p_out_vars);
+            // A RISC-V store can retire before it lands in L1. welford_store_drain makes the mean and
+            // variance stores land before the multicast reads this L1.
+            welford_store_drain(p_out_means);
+            welford_store_drain(p_out_vars);
             out_ptr += 2 * single_tile_size_bytes;
         }
         dfb_stats_gathered.pop_front(ring_size);
