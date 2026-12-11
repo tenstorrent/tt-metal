@@ -18,7 +18,7 @@ descriptors the JIT build generates are written here with operands 0 and 1 as Mx
 * 4-row, MxFp4 vs Float16_b operands: the math init is instruction for instruction the same; the unpack inits
   and the uninit emit the same number of tensix instructions, so no MxFp4_2x_B reconfig is left in.
 * 4-row, LLK asserts on: the inits and the uninit with MxFp4 operands carry no assert failure, except a
-  transposed MxFp4 operand, which no run has exercised on 4-row and which asserts there.
+  transposed MxFp4 operand, which asserts.
 * base Quasar: the MxFp4 operands still take the 2x path (they do not match the Float16_b reference).
 """
 
@@ -306,7 +306,6 @@ def test_trinity_math_init_mxfp4_does_not_assert(build):
 
 
 def test_trinity_transposed_unpack_mxfp4_asserts(build):
-    # Nothing has run a transposed MxFp4 matmul on 4-row: the assert stays until a run confirms it.
     assert build("trinity", "MxFp4", True).ebreaks("probe_unpack_t") > 0
     assert build("trinity", "Float16_b", True).ebreaks("probe_unpack_t") == 0
 

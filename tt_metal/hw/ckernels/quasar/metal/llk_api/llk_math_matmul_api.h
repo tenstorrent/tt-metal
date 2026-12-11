@@ -6,7 +6,6 @@
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
-#include "llk_matmul_operand_api.h"
 
 /*************************************************************************
  * LLK MATMUL
@@ -28,10 +27,6 @@
 * Input 0 dim = [rt_dim, 1], Input 1 dim = [1, ct_dim]
 * Output is a matrix block of dimension [rt_dim, ct_dim]
 * Operand tile shapes are read from circular-buffer metadata. The 2x path requires full 32x32 tiles.
-*
-* @note Known limit, 4-row variant: an MxFp4 operand runs on the table format (Float16_b), see matmul_operand_is_2x.
-* No run has exercised a matmul on the 4-row variant (the functional simulator cannot run one), so this path is
-* unverified. The paired llk_unpack_AB_matmul_init rejects a transposed MxFp4 operand there.
 */
 template <ckernel::MathFidelity math_fidelity>
 inline void llk_math_matmul_init(
@@ -41,14 +36,12 @@ inline void llk_math_matmul_init(
     const std::uint32_t rt_dim = 1) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
-    // An MxFp4 operand fed to matmul is unpacked as the 2x-packed src-register format (MxFp4_2x_B) on base Quasar,
-    // where there is no non-2x MxFp4 matmul, and keeps the table format (Float16_b) on the 4-row variant, which has
-    // no MxFp4_2x formats (matmul_operand_is_2x). The generated unpack_dst_format[] table keeps the op-agnostic MX
-    // default (Float16_b), so derive the effective src-register format from the L1 (src) format here; the matching
-    // unpacker OUT_DATA_FORMAT override lives in llk_unpack_AB_matmul_init. On base Quasar this reaches the same HW
-    // state the old host-side remap produced.
+    // MxFp4 fed to matmul is unpacked as the 2x-packed src-register format (MxFp4_2x_B) where it exists (base Quasar;
+    // see is_operand_mxfp4_2x). The generated unpack_dst_format[] table keeps the op-agnostic MX default (Float16_b),
+    // so derive the effective src-register format here; the matching unpacker OUT_DATA_FORMAT override lives in
+    // llk_unpack_AB_matmul_init.
     const auto matmul_src_reg_format = [](const std::uint32_t op_id) -> DataFormat {
-        return matmul_operand_is_2x(op_id) ? DataFormat::MxFp4_2x_B
+        return is_operand_mxfp4_2x(op_id) ? DataFormat::MxFp4_2x_B
                                            : static_cast<DataFormat>(get_operand_dst_format(op_id));
     };
     const DataFormat srcB_format = matmul_src_reg_format(operandA_id);
