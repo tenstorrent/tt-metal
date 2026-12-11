@@ -36,7 +36,8 @@ void bind_moreh_clip_grad_norm_operation(nb::module_& mod) {
             Clips gradient norm of an iterable of tensors.
 
             .. deprecated:: 0.85
-               Use ``ttml.core.clip_grad_norm`` from tt-train instead.
+               For tt-train model parameters, use ``ttml.core.clip_grad_norm``.
+               There is no drop-in replacement for a list of ``ttnn.Tensor`` objects.
 
             This operation computes the total norm of gradients across all input tensors and clips
             them to a maximum value. It is commonly used in training to prevent exploding gradients.
