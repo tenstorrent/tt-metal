@@ -73,7 +73,7 @@ TEST_F(ProgramSpecFabric1DTest, CPU_ConnectionArgsAreSetWithoutSettingRunArgs) {
     ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
         MakeFabricConnectionForTest(experimental::Fabric1DTargets{fixture_neighbour_direction()}));
     distributed::MeshWorkload workload(fixture_device(), spec);
-    distributed::EnqueueMeshWorkload(fixture_device().mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(fixture_device().mesh_command_queue(0), workload, false);
     EXPECT_EQ(
         WriterRuntimeArgsForTest(workload, NodeCoord{0, 0}),
         LegacyConnectionArgsForTest(fixture_device(), fixture_neighbour_fabric_node_id()));
@@ -188,7 +188,7 @@ TEST_F(ProgramSpecFabric1DMeshTest, CPU_ProgramConstructorConnectsEachDeviceThro
         experimental::Fabric1DTargets{fixture_direction(second, distributed::MeshCoordinate(1, 1))}));
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(top_row->shape()), Program(*top_row, spec));
-    distributed::EnqueueMeshWorkload(top_row->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(top_row->mesh_command_queue(0), workload, false);
     const uint32_t second_router =
         LegacyConnectionArgsForTest(*top_row, fixture_fabric_node_id(distributed::MeshCoordinate(1, 1)), second)[0];
     EXPECT_THAT(WriterRuntimeArgsOnDeviceForTest(workload, second, NodeCoord{0, 0}), ElementsAre(second_router, _, _));
