@@ -6,8 +6,8 @@
 // (HAS_ALPHA), then B's 16 tiles. A and B are `[..., 128, 128]` fp32 tiled, so matrix m is pages 16 m .. 16 m + 15;
 // alpha is `[..., 1, 128]` fp32 tiled (row 0 of 4 tiles per matrix, pages 4 m .. 4 m + 3).
 //
-// Compile-time args: has_alpha, units, main cores, grid width, L1_IN, HALF_ALPHA, then the tensor accessor args of a,
-// b, alpha, constants.
+// Compile-time args: has_alpha, units, main cores, grid width, L1_IN, then the tensor accessor args of a, b, alpha,
+// constants.
 // Common runtime args: a, b, alpha, constants addresses, then a, b, constants of the extra set (see delta_solve).
 // No per-core args: core i of the grid (row-major) takes the main set's matrices first .. first + count - 1 as
 // `_split_work` deals them, or, from i = main cores on, extra matrix i - main cores.
@@ -49,10 +49,7 @@ void kernel_main() {
     // a's address + 4096 (32 slot + t) (A) and + 4096 (32 slot + 16 + t) (B) on the core of common arg 7 + m
     // (x | y << 8 | slot << 16).
     constexpr bool L1_IN = get_compile_time_arg_val(4) != 0;
-    // HALF_ALPHA: the broadcast alpha tiles hold alpha / 2 (exact: one less in the exponent), the compute's
-    // symmetrisation (X + X^T) / 2 then needs no separate halving.
-    constexpr bool HALF_ALPHA = get_compile_time_arg_val(5) != 0;
-    constexpr auto a_args = TensorAccessorArgs<6>();
+    constexpr auto a_args = TensorAccessorArgs<5>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto alpha_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<alpha_args.next_compile_time_args_offset()>();
@@ -117,11 +114,11 @@ void kernel_main() {
                 alpha_buf.reserve_back(1);
                 auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(alpha_buf.get_write_ptr());
                 for (uint32_t r = 0; r < 32; ++r) {
+                    // alpha / 2, exact (one less in the exponent; |alpha| < 2^-125 gives 0): the compute's symmetrisation
+                    // (X + X^T) / 2 then needs no separate halving.
                     uint32_t value = r < 16 ? row[r] : row[256 + r - 16];
-                    if constexpr (HALF_ALPHA) {
-                        const uint32_t exponent = (value >> 23) & 0xFF;
-                        value = exponent > 1 ? value - (1u << 23) : (value & 0x80000000u);  // |alpha| < 2^-125: 0
-                    }
+                    const uint32_t exponent = (value >> 23) & 0xFF;
+                    value = exponent > 1 ? value - (1u << 23) : (value & 0x80000000u);
                     const uint32_t base = 256 * (2 * (r >= 16)) + 16 * (r % 16);
                     for (uint32_t c = 0; c < 16; ++c) {
                         out[base + c] = value;

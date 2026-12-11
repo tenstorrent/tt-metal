@@ -27,17 +27,14 @@
 // their partial sums (writer) and it adds them before writing A and B. A core does its sending segment first, so the
 // partial sums arrive while the finishing core still works.
 //
-// Compile-time args: CHUNK (row tiles per chunk), ROW_MOP, uniform, chunks per unit, SFPU_SPLIT. Runtime args: see
-// kernel_main.
+// Compile-time args: CHUNK (row tiles per chunk), uniform, chunks per unit. Runtime args: see kernel_main.
 
 #include <cstdint>
 
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
-#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
@@ -46,31 +43,8 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
-#include "api/debug/kernel_profiler.hpp"
 
-#ifdef TRISC_MATH
-#include "llk_math_eltwise_unary_sfpu_macros.h"
-#include "sfpi.h"
-
-namespace ckernel::sfpu {
-
-// DST tiles 0, 1 (fp32) -> hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi (exact) in tiles 2, 3.
-__attribute__((noinline)) void stats_split_pair() {
-#pragma GCC unroll 1
-    for (int v = 0; v < 32; ++v) {
-#pragma GCC unroll 2
-        for (int t = 0; t < 2; ++t) {
-            const sfpi::vFloat x = sfpi::dst_reg[t * 32];
-            const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
-            sfpi::dst_reg[t * 32] = hi;
-            sfpi::dst_reg[(t + 2) * 32] = x - hi;
-        }
-        sfpi::dst_reg++;
-    }
-}
-
-}  // namespace ckernel::sfpu
-#endif  // TRISC_MATH
+#include "vdn_zones.h"
 
 namespace {
 
@@ -95,24 +69,7 @@ constexpr uint32_t ACC_TILES = A_TILES + NT * NT;
 constexpr uint32_t a_index(uint32_t i, uint32_t j) { return j * (j + 1) / 2 + i; }
 constexpr uint32_t b_index(uint32_t i, uint32_t j) { return A_TILES + NT * j + i; }
 
-// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds), 32 no
-// prep packs, 64 no emit work (the out tiles pushed as they are), 128 no partial-sum adds.
-constexpr uint32_t SKIP = get_compile_time_arg_val(5);
-
-// Timing probe 32: the prep pushes its buffers without packing.
-ALWI void prep_pack(uint32_t d, uint32_t cb) {
-    if constexpr ((SKIP & 32) == 0) {
-        pack_tile(d, cb);
-    }
-}
-
 // SrcA = transpose(tile), SrcB = row 0 of beta^T broadcast; exact product (HiFi4).
-ALWI void prep_mul(uint32_t a, uint32_t b, uint32_t ta, uint32_t tb, uint32_t d) {
-    if constexpr ((SKIP & 2) == 0) {
-        mul_tiles_bcast_rows(a, b, ta, tb, d);
-    }
-}
-
 ALWI void prep_mul_init() {
     UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(cb_k, cb_bt, ckernel::Transpose::Both)));
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MathFidelity::HiFi4>(
@@ -121,25 +78,16 @@ ALWI void prep_mul_init() {
 
 // in0 tiles (row tile s, column tile i0 + r) times K (row tile s, column tile j) into DST d + r, r < rt, summed
 // over the chunk's n row tiles. Both buffers hold the chunk row tile by row tile, NT tiles each.
-// ROW_MOP: each row tile's rt products run as one math MOP (bit-identical to one MOP per tile).
-constexpr bool ROW_MOP = get_compile_time_arg_val(1) != 0;
-// SFPU_SPLIT: the hi / lo split of (beta K)^T in DST on the SFPU (hi rounded to nearest) instead of a second multiply
-// and a subtraction of the packed hi.
-constexpr bool SFPU_SPLIT = get_compile_time_arg_val(4) != 0;
-
 template <MathFidelity fidelity>
 ALWI void mm_rows(uint32_t in0, uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
-    if constexpr ((SKIP & 1) != 0) {
-        return;
-    }
     UNPACK((llk_unpack_AB_matmul_init(in0, cb_k, 0, 1, rt, 1)));
-    MATH((llk_math_matmul_init<fidelity, MM_THROTTLE, ROW_MOP>(in0, cb_k, 0, 1, rt)));
+    MATH((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0, cb_k, 0, 1, rt)));
     UNPACK(({
         for (uint32_t s = 0; s < n; ++s) {
             llk_unpack_AB_matmul(in0, cb_k, s * NT + i0, s * NT + j, 1, rt, 1);
         }
     }));
-    MATH((llk_math_matmul<fidelity, MM_THROTTLE, ROW_MOP>(d, 1, rt, n)));
+    MATH((llk_math_matmul<fidelity, MM_THROTTLE>(d, 1, rt, n)));
 }
 
 // Both split terms of A's column block j for rows i0 .. i0 + rt - 1.
@@ -164,76 +112,36 @@ ALWI void pack_out(uint32_t dst) {
 ALWI void prep_row(uint32_t s) {
     const uint32_t ks = s * NT;
     {
-        DeviceZoneScopedN("STATS-WAIT");
+        VDN_ZONE("STATS-WAIT");
         cb_wait_front(cb_k, ks + NT);
         cb_wait_front(cb_v, NT);
         cb_wait_front(cb_bt, 1);
     }
-    DeviceZoneScopedN("STATS-PREP");
-    if constexpr (SFPU_SPLIT) {
-        // (beta K)^T two tiles at a time, split into hi / lo in DST: 8 two-operand unpacks a row instead of 16.
-        for (uint32_t c0 = 0; c0 < NT; c0 += 2) {
-            prep_mul_init();
-            tile_regs_acquire();
-            prep_mul(cb_k, cb_bt, ks + c0, 0, 0);
-            prep_mul(cb_k, cb_bt, ks + c0 + 1, 0, 1);
-            if constexpr ((SKIP & 2) == 0) {
-                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::stats_split_pair, 0, VectorMode::RC_custom)));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(cb_hi, 2);
-            pack_tile(0, cb_hi);
-            pack_tile(1, cb_hi);
-            cb_push_back(cb_hi, 2);
-            cb_reserve_back(cb_lo, 2);
-            pack_tile(2, cb_lo);
-            pack_tile(3, cb_lo);
-            cb_push_back(cb_lo, 2);
-            tile_regs_release();
-        }
-        prep_mul_init();
-        tile_regs_acquire();
-        for (uint32_t c = 0; c < NT; ++c) {
-            prep_mul(cb_v, cb_bt, c, 0, c);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        cb_reserve_back(cb_vb, NT);
-        for (uint32_t c = 0; c < NT; ++c) {
-            pack_tile(c, cb_vb);
-        }
-        cb_push_back(cb_vb, NT);
-        tile_regs_release();
-        cb_pop_front(cb_v, NT);
-        cb_pop_front(cb_bt, 1);
-        return;
-    }
+    VDN_ZONE("STATS-PREP");
     prep_mul_init();
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_mul(cb_k, cb_bt, ks + c, 0, c);
+        mul_tiles_bcast_rows(cb_k, cb_bt, ks + c, 0, c);
     }
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_hi, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_pack(c, cb_hi);
+        pack_tile(c, cb_hi);
     }
     cb_push_back(cb_hi, NT);
     tile_regs_release();
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_mul(cb_v, cb_bt, c, 0, c);
+        mul_tiles_bcast_rows(cb_v, cb_bt, c, 0, c);
     }
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_vb, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_pack(c, cb_vb);
+        pack_tile(c, cb_vb);
     }
     cb_push_back(cb_vb, NT);
     tile_regs_release();
@@ -241,18 +149,18 @@ ALWI void prep_row(uint32_t s) {
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_mul(cb_k, cb_bt, ks + c, 0, c);
+        mul_tiles_bcast_rows(cb_k, cb_bt, ks + c, 0, c);
     }
     sub_init(cb_zero, cb_hi, true);
     cb_wait_front(cb_hi, ks + NT);
-    for (uint32_t c = 0; c < NT && (SKIP & 2) == 0; ++c) {
+    for (uint32_t c = 0; c < NT; ++c) {
         sub_tiles(cb_zero, cb_hi, 0, ks + c, c);
     }
     tile_regs_commit();
     tile_regs_wait();
     cb_reserve_back(cb_lo, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        prep_pack(c, cb_lo);
+        pack_tile(c, cb_lo);
     }
     cb_push_back(cb_lo, NT);
     tile_regs_release();
@@ -261,12 +169,8 @@ ALWI void prep_row(uint32_t s) {
 
 // The chunk's contribution to the 26 accumulators in `acc` (overwriting them for the first chunk).
 ALWI void accumulate_chunk(uint32_t n, bool first, uint32_t acc) {
-    DeviceZoneScopedN("STATS-MM");
-    const auto pack_acc = [acc](uint32_t d, uint32_t index) {
-        if constexpr ((SKIP & 256) == 0) {
-            pack_tile<true>(d, acc, index);
-        }
-    };
+    VDN_ZONE("STATS-MM");
+    const auto pack_acc = [acc](uint32_t d, uint32_t index) { pack_tile<true>(d, acc, index); };
     cb_wait_front(cb_lo, n * NT);
     cb_wait_front(cb_vb, n * NT);
     pack_reconfig_data_format(acc);
@@ -322,16 +226,8 @@ ALWI void accumulate_chunk(uint32_t n, bool first, uint32_t acc) {
 
 // A (symmetrised, row-major tiles) then B to the writer.
 ALWI void emit_unit() {
-    DeviceZoneScopedN("STATS-EMIT");
+    VDN_ZONE("STATS-EMIT");
     cb_wait_front(cb_acc, ACC_TILES);
-    if constexpr ((SKIP & 64) != 0) {
-        for (uint32_t t = 0; t < 2 * NT * NT; ++t) {
-            cb_reserve_back(cb_out, 1);
-            cb_push_back(cb_out, 1);
-        }
-        cb_pop_front(cb_acc, ACC_TILES);
-        return;
-    }
     pack_reconfig_data_format(cb_out);
     for (uint32_t i = 0; i < NT; ++i) {
         for (uint32_t j = 0; j < NT; ++j) {
@@ -377,12 +273,8 @@ ALWI void emit_unit() {
 
 // Add the partial sums another core sent (in `in`, pushed by the reader once they landed) to the accumulators.
 ALWI void add_partials(uint32_t in) {
-    DeviceZoneScopedN("STATS-REDUCE");
+    VDN_ZONE("STATS-REDUCE");
     cb_wait_front(in, ACC_TILES);
-    if constexpr ((SKIP & 128) != 0) {
-        cb_pop_front(in, ACC_TILES);
-        return;
-    }
     pack_reconfig_data_format(cb_acc);
     pack_reconfig_l1_acc(1);
     for (uint32_t t = 0; t < ACC_TILES; ++t) {
@@ -405,12 +297,9 @@ ALWI void add_partials(uint32_t in) {
 // processing order) its chunks, whether this core finishes the unit (1) or sends its partial sums to the core that
 // does (0), and (finishing) how many partials it receives.
 void kernel_main() {
-    if constexpr ((SKIP & 512) != 0) {
-        return;
-    }
     constexpr uint32_t CHUNK = get_compile_time_arg_val(0);
-    constexpr bool uniform = get_compile_time_arg_val(2) != 0;
-    constexpr uint32_t unit_chunks = get_compile_time_arg_val(3);
+    constexpr bool uniform = get_compile_time_arg_val(1) != 0;
+    constexpr uint32_t unit_chunks = get_compile_time_arg_val(2);
     const uint32_t segments = uniform ? 1 : get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(cb_k, cb_bt, cb_hi);

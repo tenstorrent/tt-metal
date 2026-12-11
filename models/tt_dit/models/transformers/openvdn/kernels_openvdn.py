@@ -163,8 +163,6 @@ def delta_solve(
     iterations: int | None = None,
     extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
     split_transition: bool = False,
-    e_split: bool = True,
-    dst_split: bool | None = None,
     stop: bool | None = None,
 ) -> tuple:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
@@ -181,22 +179,12 @@ def delta_solve(
     `split_transition`: the transition comes out as its bf16 hi / lo parts (a pair of `[..., 128, 128]` bf16 tensors,
     the split the scan's matmuls take), so `frame_scan` need not split it again at every step on every core.
 
-    `e_split=False`: the update `X E` takes E as bf16 only (the residual form corrects it). Measured (job 272398): no
-    faster per launch, and at the worst conditioning the transition 1.546e-2 RMSE/std against 1.53e-2 split, so the
-    default keeps the split.
+    `a` may be a `StatsL1` (`frame_statistics(..., l1_out=True)`), `b` then None: A and B are read from the L1 of the
+    statistics cores.
 
-    `dst_split` (default on, `OPENVDN_SOLVE_DST_SPLIT=0` turns it off): E and X split into bf16 hi / lo in DST on the
-    SFPU, X kept as hi + an fp32 lo, instead of through L1.
-
-    `stop` (with dst_split; default on, `OPENVDN_SOLVE_STOP=0` turns it off): each core of the main set ends its
-    iterations one after the residual `E = I - M X` has Frobenius norm <= 2^-6 (then `|E|_2 <= 2^-24` at the end),
-    instead of always running the count for the worst start; the count stays the upper bound, and the extra set keeps
-    it. Measured: on the test statistics (correlated, random, strong) the residual gets there only in the last
-    iterations, results bit-identical to the full count, and the check costs ~3 us an iteration (0.771 against 0.717
-    ms per launch, job 272538); in the traced block the launch takes 666 against 698 us (median over the 32 devices,
-    jobs 272538 / 272632), the block output unchanged."""
-    if dst_split is None:
-        dst_split = os.environ.get("OPENVDN_SOLVE_DST_SPLIT", "1") != "0"
+    `stop` (default on, `OPENVDN_SOLVE_STOP=0` turns it off): each core of the main set ends its iterations one after
+    the residual `E = I - M X` has Frobenius norm <= 2^-6 (then `|E|_2 <= 2^-24` at the end), checking from half the
+    count on; the count for the worst start stays the upper bound, and the extra set runs it in full."""
     # `a` may be a `StatsL1` (frame_statistics(..., l1_out=True)), b then None: A and B read from the statistics
     # cores' L1.
     stats_l1 = a if isinstance(a, StatsL1) else None
@@ -205,7 +193,6 @@ def delta_solve(
         a = b = stats_l1.buffer
     if stop is None:
         stop = os.environ.get("OPENVDN_SOLVE_STOP", "1") != "0"
-    stop = stop and dst_split
     device = a.device()
     if stats_l1 is not None:
         shape = list(stats_l1.shape)
@@ -244,20 +231,27 @@ def delta_solve(
         constants2 = _solve_constants(device, c2)
         injection2 = _empty(device, shape2)
     iterations = default_iterations if iterations is None else iterations
-    iterations = int(os.environ.get("OPENVDN_SOLVE_ITERS", iterations))  # timing probe only
 
     # No per-core runtime args (in eager mode each core's args are host dispatch time on every device): core i of the
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
-    key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None,
-           _solve_skip(), *(_solve_flag(n) for n in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")),
-           os.environ.get("OPENVDN_SOLVE_UNROLL", "2"), _solve_stop_from(iterations))
+    key = (
+        id(device),
+        tuple(shape),
+        None if shape2 is None else tuple(shape2),
+        has_alpha,
+        split,
+        iterations,
+        stop,
+        stats_l1 is not None,
+        _fidelity("solve", ttnn.MathFidelity.HiFi4),
+    )
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
             _delta_solve_program(
                 a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations,
-                has_alpha, split, e_split, dst_split, stop, stats_l1 is not None,
+                has_alpha, split, stop, stats_l1 is not None,
             ),
         )
     prog = _solve_programs[key][1]
@@ -281,32 +275,13 @@ def delta_solve(
     return out, injection
 
 
-def _solve_skip() -> int:
-    """`OPENVDN_SOLVE_SKIP` (timing probes only, wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits,
-    4 no DST seeds, 8 no packs."""
-    return int(os.environ.get("OPENVDN_SOLVE_SKIP", "0"))
-
-
-def _solve_stop_from(iterations: int) -> int:
-    """The converged stop's first residual check (`OPENVDN_SOLVE_STOP_FROM`, default half the count): the check costs
-    ~2 us an iteration, and the residual is not near 2^-6 in the first half of the worst-start count."""
-    return int(os.environ.get("OPENVDN_SOLVE_STOP_FROM", iterations // 2))
-
-
-def _solve_flag(name: str) -> bool:
-    """`OPENVDN_SOLVE_<name>=0/1` for the delta solve's options (see delta_solve_compute.cpp): ONE_INIT (one matmul
-    init per half block), GROUP_SEED (seed copies grouped by buffer), FAST_ONCE (the once-per-matrix splits in DST),
-    EYE_MM (E's identity by a matmul instead of seed copies). Default on; all bit-identical to off (job 273122)."""
-    return os.environ.get(f"OPENVDN_SOLVE_{name}", "1") == "1"
-
-
 #: delta-solve programs by shape and options; the device is held so its id is not reused.
 _solve_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
 
 
 def _delta_solve_program(
     a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations, has_alpha,
-    split, e_split, dst_split, stop, l1_in=False,
+    split, stop, l1_in=False,
 ) -> ttnn.ProgramDescriptor:
     device = a.device()
     grid = device.compute_with_storage_grid_size()
@@ -321,8 +296,7 @@ def _delta_solve_program(
         _cb(3, f32, 3, cores),  # constants
         _cb(4, f32, 1, cores),  # reader scratch
         _cb(5, f32, 1, cores),  # the residual's sums of squares (stop)
-        _cb(23, bf16, 3, cores),  # [I, 0, I] (EYE_MM)
-        _cb(6, f32, 16, cores),  # fp32 staging
+        _cb(23, bf16, 3, cores),  # [I, 0, I]
         _cb(8, bf16, 16, cores),  # M hi
         _cb(9, bf16, 16, cores),  # M lo
         _cb(12, bf16, 16, cores),  # E hi
@@ -334,15 +308,15 @@ def _delta_solve_program(
         _cb(18, bf16, 16, cores),  # transition hi out (split_transition)
         _cb(19, bf16, 16, cores),  # transition lo out
     ]
-    for x32, x_hi, x_lo in ((7, 10, 11), (20, 21, 22)):  # X, two sets
-        cbs += [_cb(x32, f32, 16, cores), _cb(x_hi, bf16, 16, cores), _cb(x_lo, bf16, 16, cores)]
+    for x_rem, x_hi, x_lo in ((7, 10, 11), (20, 21, 22)):  # X: remainder x - hi (fp32), hi, lo; two sets
+        cbs += [_cb(x_rem, f32, 16, cores), _cb(x_hi, bf16, 16, cores), _cb(x_lo, bf16, 16, cores)]
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/delta_solve_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             # (with l1_in, a and b are read over the NoC: an fp32 DRAM tensor's accessor args for the layout)
-            compile_time_args=[int(has_alpha)] + place + [int(l1_in), int(_solve_flag("FAST_ONCE"))]
+            compile_time_args=[int(has_alpha)] + place + [int(l1_in)]
             + _accessor_args(*([_empty(device, [1, 1, TILE, TILE])] * 2 if l1_in else [a, b]), alpha, constants),
             runtime_args=ttnn.RuntimeArgs(),
             config=ttnn.ReaderConfigDescriptor(),
@@ -359,12 +333,10 @@ def _delta_solve_program(
             kernel_source=f"{KERNEL_DIR}/delta_solve_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place
-            + [int(dst_split), int(stop), _solve_skip()]
-            + [int(_solve_flag(name)) for name in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")]
-            + [int(os.environ.get("OPENVDN_SOLVE_UNROLL", "2")), _solve_stop_from(iterations)],
+            # stop checks from half the count on (each costs ~2 us an iteration)
+            compile_time_args=[iterations, int(has_alpha), int(split)] + place + [int(stop), iterations // 2],
             runtime_args=ttnn.RuntimeArgs(),
-            config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
+            config=_compute_config([0, 1, 2, 3, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),
     ]
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -386,8 +358,6 @@ def frame_statistics(
     head0: int = 0,
     head_split: tuple[int, int] | None = None,
     chunk: int = STATS_CHUNK,
-    row_mop: bool = False,
-    reader_noc0: bool = True,
     read_batch: int = 1,
     spread: bool = False,
     l1_out: bool = False,
@@ -403,16 +373,14 @@ def frame_statistics(
 
     Work: the units' rows in chunks of `chunk` row tiles, dealt to the cores in order (`_frame_stats_plan`). Without
     `spread`, whole units per core when there are at most as many units as cores; with it, all cores, a unit's rows
-    then split over up to three cores with a reduction. At the production shape both are DRAM-bound and the whole
-    units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail).
+    then split over up to three cores with a reduction (the DRAM path is read-bound, and takes whole units by default).
 
     `l1_out`: A and B stay in the L1 of the cores that finish each unit (`StatsL1`, for `delta_solve`) instead of
-    going to DRAM: the DRAM writes were the kernel's tail (all units finish together at the end)."""
+    going to DRAM, where the writes would be the kernel's tail (all units finish together at the end)."""
     l1 = None
     if isinstance(key, ConvKVL1):
         # key and value in the conv cores' L1 (`conv_kv_features(..., l1=True)`): read over the NoC by
-        # frame_stats_l1_reader.cpp. All cores (spread) and one row tile per barrier: 0.102 ms at the production
-        # shape, against 0.145 for whole units and 0.117 / 0.131 for 2 / 4 row tiles per barrier (job 272491).
+        # frame_stats_l1_reader.cpp, on all cores (spread) and one row tile per barrier by default.
         l1, key = key, key.buffer
         value = key
         frames, heads, rows = l1.frames, l1.heads, l1.rows
@@ -426,10 +394,8 @@ def frame_statistics(
     device = key.device()
     rt = math.ceil(rows / TILE)
     # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
-    if l1 is not None:
-        chunk = int(os.environ.get("OPENVDN_STATS_L1_CHUNK", str(chunk)))
     chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
-    # The reader's row tiles per barrier: 1 measured fastest (138 us against 152 for 4 at the production shape).
+    # The reader's row tiles per barrier.
     batch = max(b for b in (1, 2, 4) if chunk % b == 0 and b <= read_batch)
     if beta_rows is None:
         assert head_split is None and head0 == 0
@@ -450,33 +416,21 @@ def frame_statistics(
         table, slots = _stats_tables[table_key][1:]
         grid = device.compute_with_storage_grid_size()
         words = slots * 2 * 16 * FP32_TILE_BYTES // 4
-        # OPENVDN_STATS_L1_KEEP=1: one buffer kept for every call (no allocation per call; its L1 held throughout).
-        # Isolated it saves ~90 us of host time per eager call, but in the block another op's buffers no longer fit
-        # (job 273015), so it is off.
-        keep = os.environ.get("OPENVDN_STATS_L1_KEEP", "0") == "1"
-        buffer_key = (id(device), words)
-        if keep and buffer_key in _stats_buffers:
-            out = _stats_buffers[buffer_key][1]
-        else:
-            out = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([grid.x * grid.y, words]),
-                ttnn.uint32,
-                ttnn.ROW_MAJOR_LAYOUT,
-                device,
-                ttnn.MemoryConfig(
-                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                    ttnn.BufferType.L1,
-                    ttnn.ShardSpec(
-                        ttnn.CoreRangeSet(
-                            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
-                        ),
-                        [1, words],
-                        ttnn.ShardOrientation.ROW_MAJOR,
-                    ),
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([grid.x * grid.y, words]),
+            ttnn.uint32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            device,
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(
+                    ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]),
+                    [1, words],
+                    ttnn.ShardOrientation.ROW_MAJOR,
                 ),
-            )
-            if keep:
-                _stats_buffers[buffer_key] = (device, out)
+            ),
+        )
         a = b = out
     else:
         a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
@@ -492,14 +446,9 @@ def frame_statistics(
         head_split,
         chunk,
         batch,
-        row_mop,
-        reader_noc0,
         spread,
-        _stats_sfpu_split(),
-        _stats_skip(),
-        _stats_l1_depth(),
-        _stats_l1_order(),
         l1_out,
+        tuple(_zone_defines()),
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -517,8 +466,6 @@ def frame_statistics(
                 head_split,
                 chunk,
                 batch,
-                row_mop,
-                reader_noc0,
                 spread,
                 (frames, heads),
                 l1 is not None,
@@ -538,7 +485,7 @@ def frame_statistics(
     io += [] if l1_out else [b]
     ttnn.generic_op(io, mesh)
     if l1_out:
-        return StatsL1(a, table, [frames, heads, 128, 128], keep)
+        return StatsL1(a, table, [frames, heads, 128, 128])
     return a, b
 
 
@@ -546,15 +493,10 @@ def frame_statistics(
 _stats_tables: dict[tuple, tuple] = {}
 
 
-#: kept `StatsL1` buffers (OPENVDN_STATS_L1_KEEP) by device and size; the device is held so its id is not reused.
-_stats_buffers: dict[tuple, tuple] = {}
-
-
-class StatsL1(collections.namedtuple("StatsL1", "buffer table shape kept")):
+class StatsL1(collections.namedtuple("StatsL1", "buffer table shape")):
     """A and B of `frame_statistics(..., l1_out=True)` in the L1 of the cores that finished each unit: unit u's 32
     fp32 tiles (A row-major, then B) at `buffer`'s shard + 4096 (32 slot + t) on core `table[u]` = x | y << 8 | slot <<
-    16 (NoC coordinates). `shape` the statistics' `[F, H, 128, 128]`. Unless `kept`, deallocate `buffer` once the
-    solve ran."""
+    16 (NoC coordinates). `shape` the statistics' `[F, H, 128, 128]`. Deallocate `buffer` once the solve ran."""
 
 
 def _stats_owner_table(device, plan, units: int) -> tuple[list[int], int]:
@@ -573,28 +515,10 @@ def _stats_owner_table(device, plan, units: int) -> tuple[list[int], int]:
     return table, slots
 
 
-def _stats_sfpu_split() -> bool:
-    """`OPENVDN_STATS_SFPU_SPLIT=1`: the statistics' hi / lo split in DST on the SFPU (frame_stats_compute.cpp)."""
-    return os.environ.get("OPENVDN_STATS_SFPU_SPLIT", "0") == "1"
-
-
-def _stats_l1_depth() -> int:
-    """`OPENVDN_STATS_L1_DEPTH` (default 0): rows of feature reads the L1 reader keeps in flight (0: BATCH rows per
-    barrier, beta read per row)."""
-    return int(os.environ.get("OPENVDN_STATS_L1_DEPTH", "0"))
-
-
-def _stats_l1_order() -> int:
-    """`OPENVDN_STATS_L1_ORDER` bits (with a read depth): 1 each core starts its rows at a core-dependent row, 2 the v
-    tiles over the other NoC."""
-    return int(os.environ.get("OPENVDN_STATS_L1_ORDER", "0"))
-
-
-def _stats_skip() -> int:
-    """`OPENVDN_STATS_SKIP` (timing probes only, wrong results): 1 no matmuls, 2 no prep arithmetic, 4 the L1 reader
-    reads no features (pushes its buffers as they are), 8 no beta, 16 the writer writes no outputs, 32 no prep packs,
-    64 no emit work, 128 no partial-sum adds, 256 no accumulator packs, 512 every kernel returns at once."""
-    return int(os.environ.get("OPENVDN_STATS_SKIP", "0"))
+def _zone_defines() -> list[tuple[str, str]]:
+    """Kernel defines turning on the profiler zones of the statistics, alpha and solve kernels (`OPENVDN_KERNEL_ZONES=1`,
+    kernels/vdn_zones.h); without them the streaming profiler's per-op times are the kernels' own."""
+    return [("VDN_ZONES", "1")] if os.environ.get("OPENVDN_KERNEL_ZONES") == "1" else []
 
 
 #: frame-statistics mesh programs by shape and options; the device is held so its id is not reused.
@@ -614,8 +538,6 @@ def _frame_stats_mesh_program(
     head_split,
     chunk,
     batch,
-    row_mop,
-    reader_noc0,
     spread,
     shape,
     l1=False,
@@ -655,8 +577,7 @@ def _frame_stats_mesh_program(
                 compute_rt[core.x][core.y] = compute
         place = [int(uniform), grid_x]
         prog = _frame_stats_program(
-            key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place,
-            unit_chunks, l1, l1_out,
+            key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, place, unit_chunks, l1, l1_out
         )
         if not l1:  # addresses (the first three) are set per call
             prog.kernels[0].common_runtime_args = [0, 0, 0] + [
@@ -681,23 +602,19 @@ def _frame_stats_mesh_program(
 
 
 def _frame_stats_program(
-    key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place, unit_chunks,
-    l1=False,
-    l1_out=False,
+    key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, place, unit_chunks, l1=False, l1_out=False
 ):
     """The frame-statistics program for the given runtime args (see `frame_statistics`); `l1`: key and value in the
     conv cores' L1 (kernels/frame_stats_l1_reader.cpp)."""
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        # key: two chunks (the matmuls index a chunk's tiles from the front, so a chunk must not wrap: a whole number
-        # of chunks); value and beta^T: two chunks (the L1 reader: 2 rows, the prep takes them row by row)
+        # key, value, beta^T: two chunks (the matmuls index a chunk's tiles from the front, so a chunk must not wrap)
         _cb(0, bf16, 2 * chunk * 4, cores),
-        _cb(1, bf16, 2 * 4 if l1 else 2 * chunk * 4, cores),
-        _cb(2, bf16, 2 if l1 else 2 * chunk, cores),
+        _cb(1, bf16, 2 * chunk * 4, cores),
+        _cb(2, bf16, 2 * chunk, cores),
         _cb(3, bf16, 1, cores),  # zeros
-        # reader scratch: beta faces of 4 row tiles, or (L1 reader with a read depth) of a whole segment, 1 KB a row
-        _cb(4, bf16, max(2, math.ceil(unit_chunks * chunk / 2)) if l1 and _stats_l1_depth() else 2, cores),
+        _cb(4, bf16, 2, cores),  # reader scratch (beta faces of 4 row tiles)
         _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
         _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
         _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
@@ -708,35 +625,36 @@ def _frame_stats_program(
         _cb(27, f32, 26, cores),
     ]
     semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)]
-    # DRAM reads from cores spread over the grid are much faster on NoC 0 than on NoC 1 (one endpoint per channel
-    # there): 138 against 231 us for this kernel at the production shape. So the reader takes NoC 0, the writer NoC 1.
-    read_noc, write_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if reader_noc0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
+    # The reader on NoC 0 (DRAM reads from cores spread over the grid are much faster there), the writer on NoC 1.
+    zones = _zone_defines()
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=_accessor_args(beta) + [((_stats_skip() >> 2) & 3) | ((_stats_skip() >> 7) & 4), _stats_l1_depth(), _stats_l1_order()] if l1 else place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
+            defines=zones,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/frame_stats_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=place
-            + [2 if _stats_skip() & 512 else (_stats_skip() >> 4) & 1, int(l1_out)]
+            + [int(l1_out)]
             # (with l1_out the writer does not use them: an fp32 DRAM tensor's, for the argument layout)
             + (_accessor_args(*[_empty(a.device(), [1, 1, TILE, TILE])] * 2) if l1_out else _accessor_args(a, b)),
             runtime_args=writer_rt,
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
         ),
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 0x3E3],
+            compile_time_args=[chunk, place[0], unit_chunks],
             runtime_args=compute_rt,
+            defines=zones,
             config=_compute_config([24, 26, 27], _fidelity("stats", ttnn.MathFidelity.HiFi4)),
         ),
     ]
@@ -843,7 +761,7 @@ def frame_alpha(
     alpha = ttnn.empty([frames, heads, 1, 128], ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     la = ttnn.empty([1, 3, 2 * TILE, heads * 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
 
-    key = (id(device), tuple(mean.shape), tuple(up.shape), first, frames, heads, axis)
+    key = (id(device), tuple(mean.shape), tuple(up.shape), first, frames, heads, axis, tuple(_zone_defines()))
     if key not in _alpha_programs:
         cores, core_set = _cores(device, senders + ALPHA_COLUMNS)
         xy = []
@@ -886,6 +804,7 @@ def frame_alpha(
                     compile_time_args=[senders, kg, kt, grid_x] + _accessor_args(mean, down, up, dt_bias, scale),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=reader_common,
+                    defines=_zone_defines(),
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
                     ),
@@ -907,6 +826,7 @@ def frame_alpha(
                     core_ranges=core_set,
                     compile_time_args=[kg, senders, grid_x],
                     runtime_args=ttnn.RuntimeArgs(),
+                    defines=_zone_defines(),
                     config=_compute_config([0, 5, 6, 17, 18, 24, 25], _fidelity("alpha", ttnn.MathFidelity.HiFi3)),
                 ),
             ]
