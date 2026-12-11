@@ -1274,3 +1274,242 @@ def test_the_layer_completion_sink_also_takes_chunk_failures():
     assert runtime._layer_completion_sink is sink and runtime.model.chunk_failure_sink is sink
     runtime.set_chunk_failure_sink(d2h_sink)
     assert runtime.model.chunk_failure_sink is d2h_sink
+
+
+# --- Eager splice on a 4x4 mesh, per chip, with no device ----------------------------------------------
+#
+# The traced host tests above run TP=2 with SP on mesh axis 1. A 1x1 device (and that layout) hides the
+# bugs a 4x4 stage hits: eager buffers sized for one SP rank, by_position left off, lookup sharded on the
+# TP axis, is_img replicated, and each chip written another chip's columns or addressed with the axes
+# swapped. This section is the 4x4 stage's host view of those writes. KimiMediaSplice.plan/apply are the
+# entry points, so the checks do not depend on fetch_media's signature.
+
+
+_HOST_TP = 4  # production TP on mesh axis 1; SP stays the module-level SP (axis 0)
+_HOST_HIDDEN = 16  # splits over _HOST_TP, and every column differs
+
+
+class _MeshTensor:
+    """One tensor the way the mesh holds it: a shard per chip, plus the dims it was sharded with."""
+
+    def __init__(self, shards, topology, name=""):
+        self.shards, self.topology, self.name = shards, topology, name
+
+    def tensor_topology(self):
+        return self.topology
+
+    def update_tensor_topology(self, topology):
+        self.topology = topology
+
+
+def _shard_over_mesh(tensor, mesh_shape, dims):
+    """ShardTensor2dMesh: dims[axis] is the tensor dim split across mesh_shape[axis], or None to replicate."""
+    chips = {}
+    for coord in np.ndindex(*mesh_shape):
+        sl = [slice(None)] * tensor.ndim
+        for axis, dim in enumerate(dims):
+            if dim is None:
+                continue
+            n = mesh_shape[axis]
+            if tensor.shape[dim] % n:
+                raise RuntimeError(f"dim {dim} of {tuple(tensor.shape)} does not split over {n} on mesh axis {axis}")
+            step = tensor.shape[dim] // n
+            sl[dim] = slice(coord[axis] * step, (coord[axis] + 1) * step)
+        chips[coord] = tensor[tuple(sl)].contiguous().clone()
+    return chips
+
+
+def _install_4x4_ttnn(monkeypatch):
+    """ttnn's mesh calls, kept on host. copy_host_to_device_tensor replaces the topology, as the device call does,
+    and copy_host_to_device_tensor_regions snapshots the rows it is given (a later fetch must not change them)."""
+    import ttnn
+
+    mesh = (SP, _HOST_TP)
+
+    def from_torch(t, mesh_mapper, **kwargs):
+        return _MeshTensor(_shard_over_mesh(t, mesh, mesh_mapper), tuple(mesh_mapper))
+
+    def allocate(shape, dtype, layout, mesh_device, memory_config):
+        _, height, cols = shape
+        shards = {c: np.full((height, cols), 7, np.int16) for c in np.ndindex(*mesh_device.shape)}
+        return _MeshTensor(shards, None, "table")
+
+    def write_regions(table, regions):
+        for coord, offset, rows in regions:
+            chip = table.shards[coord]
+            row, rest = divmod(int(offset), chip.shape[1] * 2)
+            if rest or rows.shape[1] != chip.shape[1]:
+                raise AssertionError(f"region {coord} offset {offset} rows {rows.shape} chip {chip.shape}")
+            # Snapshot, the way copy_host_to_device_tensor_regions does: rows may be a view of the reader's buffer.
+            chip[row : row + len(rows)] = np.array(rows, copy=True).view(np.int16)
+
+    def copy(host, dst):
+        for coord, shard in host.shards.items():
+            got, want = tuple(shard.shape), tuple(dst.shards[coord].shape)
+            if got != want:
+                raise RuntimeError(f"{dst.name} on chip {coord}: host shard {got} != buffer {want}")
+            dst.shards[coord] = shard.clone()
+        dst.topology = "replaced"  # copy_host_to_device_tensor drops the declared topology
+
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda mesh_device, dims, mesh_shape: dims)
+    monkeypatch.setattr(ttnn, "from_torch", from_torch)
+    monkeypatch.setattr(ttnn, "Shape", list)
+    monkeypatch.setattr(ttnn, "MeshCoordinate", lambda *coord: coord)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", allocate)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor_regions", write_regions)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
+
+
+def _eager_4x4_splice(monkeypatch, reader=None):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3 import media_splice as media_splice_module
+
+    _install_4x4_ttnn(monkeypatch)
+    monkeypatch.setattr(media_splice_module, "splice_media", lambda emb, buffers: emb)
+    return KimiMediaSplice(
+        SimpleNamespace(shape=(SP, _HOST_TP)),
+        hidden=_HOST_HIDDEN,
+        sp=SP,
+        mesh_shape=(SP, _HOST_TP),
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
+        reader=reader,
+    )
+
+
+def _image_rows(hidden):
+    """Distinct per key, row and column, so a swapped rank, a swapped TP slice or an off-by-one cannot match."""
+
+    def rows_of(ref):
+        seed = int.from_bytes(ref.media_key[:4], "little") % 10007
+        idx = np.arange(ref.num_tokens * hidden, dtype=np.int32)
+        return ((idx + seed) % 20000 + 1).astype(np.int16).reshape(ref.num_tokens, hidden)
+
+    return rows_of
+
+
+def _assert_4x4_shards(splice, chunks, refs, rows_of, text):
+    """Each chip's lookup, is_img and table columns, read back the way a 4x4 replay would, against the rows the
+    refs name. ``text`` is the token embeddings in chip-major order, [sp, s_local, hidden]."""
+    import math
+
+    import ttnn
+
+    b = splice.buffers
+    s_local = len(chunks) * CHUNK_LOCAL
+    cols = _HOST_HIDDEN // _HOST_TP
+    # by_position: lookup dim 0 and the is_img sequence dim are sharded on the SP axis, restored after the copy.
+    lookup_dims, is_img_dims = [None, None], [None, None]
+    lookup_dims[SP_AXIS], is_img_dims[SP_AXIS] = 0, 2
+    assert b.lookup.topology == tuple(lookup_dims), b.lookup.topology
+    assert b.is_img.topology == tuple(is_img_dims), b.is_img.topology
+    for coord, shard in b.lookup.shards.items():
+        assert tuple(shard.shape) == (1, 1, s_local), (coord, tuple(shard.shape))
+    for coord, shard in b.is_img.shards.items():
+        assert tuple(shard.shape) == (1, 1, s_local, 1), (coord, tuple(shard.shape))
+    table_h = next(iter(b.table.shards.values())).shape[0]
+    assert table_h == math.ceil((s_local + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    for chip in b.table.shards.values():
+        assert not chip[0].any()  # row 0 is the zero row, on every chip
+
+    def chip(sp_row, tp):
+        coord = [0, 0]
+        coord[SP_AXIS], coord[TP_AXIS] = sp_row, tp
+        return tuple(coord)
+
+    positions = chip_major_positions(chunks, SP, CHUNK_LOCAL)
+    for r in range(SP):
+        parts = []
+        for t in range(_HOST_TP):
+            lookup = b.lookup.shards[chip(r, t)].reshape(-1)
+            is_img = b.is_img.shards[chip(r, t)].reshape(-1)
+            table = b.table.shards[chip(r, t)]
+            out = np.empty((s_local, cols), np.int16)
+            for i in range(s_local):
+                out[i] = table[int(lookup[i])] if int(is_img[i]) else text[r, i, t * cols : (t + 1) * cols]
+            parts.append(out)
+        got = np.concatenate(parts, axis=1)
+        for i in range(s_local):
+            k, pos = i // CHUNK_LOCAL, int(positions[r, i])
+            c = chunks[k]
+            want = text[r, i]
+            if not c.is_empty:
+                for ref in refs:
+                    if ref.chunk_index == k and max(ref.start_pos, c.actual_start) <= pos < min(
+                        ref.end_pos, c.actual_end
+                    ):
+                        want = rows_of(ref)[pos - ref.start_pos]
+                        break
+            elif int(b.is_img.shards[chip(r, 0)].reshape(-1)[i]):
+                raise AssertionError(f"empty chunk {k} spliced at SP rank {r}")
+            np.testing.assert_array_equal(got[i], want, err_msg=f"SP rank {r} local {i} (chunk {k} pos {pos})")
+
+
+def _four_chunk_forward():
+    """Two chunks of slot 0 (an image crossing the boundary), slot 1 with its own image at overlapping positions,
+    and an empty chunk that must stay text."""
+    ch = SP * CHUNK_LOCAL
+    chunks = [
+        PrefillChunk(0, 0, ch),
+        PrefillChunk(0, ch, 2 * ch),
+        PrefillChunk(1, 0, ch),
+        PrefillChunk(9, 0, 0),
+    ]
+    span = stub_media_key(20, 1)
+    refs = [
+        MediaRef(0, 10, 26, stub_media_key(16, 0)),
+        MediaRef(0, 120, 140, span),
+        MediaRef(1, 120, 140, span),
+        MediaRef(2, 4, 12, stub_media_key(8, 3)),
+    ]
+    return chunks, refs
+
+
+def test_eager_4x4_splice_matches_each_chips_shard(monkeypatch):
+    """Eager apply on SP axis 0, TP axis 1. The buffers cover every SP rank, lookup and is_img are sharded on SP,
+    and each chip's columns are that chip's slice of the image row. A second, smaller forward must not keep the
+    first forward's image positions."""
+    chunks, refs = _four_chunk_forward()
+    rows_of = _image_rows(_HOST_HIDDEN)
+    s_local = len(chunks) * CHUNK_LOCAL
+    text = np.random.default_rng(0).integers(-20000, -1, (SP, s_local, _HOST_HIDDEN)).astype(np.int16)
+    splice = _eager_4x4_splice(monkeypatch)
+    emb = SimpleNamespace(shape=(1, 1, s_local, _HOST_HIDDEN // _HOST_TP))
+    assert splice.apply(emb, chunks, refs, rows_of=rows_of) is emb
+    _assert_4x4_shards(splice, chunks, refs, rows_of, text)
+
+    # One image, eight tokens, on the same buffers: the other positions are text again.
+    small = [MediaRef(0, 30, 38, stub_media_key(8, 5))]
+    assert splice.apply(emb, chunks, small, rows_of=rows_of) is emb
+    _assert_4x4_shards(splice, chunks, small, rows_of, text)
+    assert splice.buffers is not None and splice._s_local == s_local
+
+
+def test_staged_rows_survive_the_reader_buffer_being_reused(monkeypatch):
+    """The reader contract: a view is valid only until the next fetch. After apply returns, overwriting the buffer
+    the reader just handed out must not change the rows staged for this forward."""
+    hidden = _HOST_HIDDEN
+    n = 8
+    key = stub_media_key(n, 7)
+    original = (np.arange(n * hidden, dtype=np.uint16) + 11).reshape(n, hidden)
+    buf = bytearray(service_format.stored_nbytes(n, hidden))
+    current = {"rows": original}
+
+    def fetch_batch(reqs):
+        view = memoryview(buf)
+        service_format.Header("image").write(view)
+        service_format.embeddings(view, hidden)[:] = current["rows"]
+        return [view]
+
+    splice = _eager_4x4_splice(monkeypatch, reader=SimpleNamespace(fetch_batch=fetch_batch))
+    chunks = [PrefillChunk(0, 0, SP * CHUNK_LOCAL)]
+    ref = MediaRef(0, 8, 16, key)
+    emb = SimpleNamespace(shape=(1, 1, CHUNK_LOCAL, hidden // _HOST_TP))
+    splice.apply(emb, chunks, [ref])
+    staged = {coord: chip.copy() for coord, chip in splice.buffers.table.shards.items()}
+    # The image actually landed: not the allocate fill (7s) left in place.
+    assert any((chip[1:] != 7).any() for chip in staged.values())
+    current["rows"] = np.full_like(original, 99)
+    fetch_batch([None])  # the next fetch reuses buf; the staged rows were copied out before this
+    for coord, chip in splice.buffers.table.shards.items():
+        np.testing.assert_array_equal(chip, staged[coord])
