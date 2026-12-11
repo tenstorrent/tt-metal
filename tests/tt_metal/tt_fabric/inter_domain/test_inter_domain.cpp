@@ -62,6 +62,15 @@ std::optional<uint32_t> env_u32(const char* name) {
     return v ? std::optional<uint32_t>(std::stoul(v)) : std::nullopt;
 }
 
+// TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's packet payload (the fabric's default otherwise)
+FabricRouterConfig router_config_from_env() {
+    FabricRouterConfig config{};
+    if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
+        config.max_packet_payload_size_bytes = *payload;
+    }
+    return config;
+}
+
 struct PortInfo {
     uint64_t asic = 0;
     uint32_t chan = 0;
@@ -202,12 +211,10 @@ void run(Mode mode) {
     ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
     // TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's packet payload (the fabric's default otherwise); a peer with smaller
     // packets gets each of this one's split. TT_INTER_DOMAIN_FUSED=1: each packet's write fused with a semaphore
-    // increment, the semaphore checked against the packets sent.
-    FabricRouterConfig router_config{};
-    if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
-        router_config.max_packet_payload_size_bytes = *payload;
-    }
+    // increment, the semaphore checked against the packets sent (and left at 0 otherwise).
+    const FabricRouterConfig router_config = router_config_from_env();
     const bool fused = env_u32("TT_INTER_DOMAIN_FUSED").value_or(0) != 0;
+    const uint32_t expected_increments = fused ? kNumPackets : 0;
     SetFabricConfig(
         *fabric,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
@@ -503,7 +510,7 @@ void run(Mode mode) {
                 base + kHeaderOffset,
                 kNumPackets,
                 packet_size,
-                fused ? 1u : 0u,
+                static_cast<uint32_t>(fused),
                 route,
                 exit.chip,
                 exit.mesh,
@@ -592,7 +599,7 @@ void run(Mode mode) {
                     wrong += got[i] != pattern(*peer_domain, from, to, round, i);
                 }
                 increments = sem[0];
-                if (wrong == 0 && (!fused || increments == kNumPackets)) {
+                if (wrong == 0 && increments == expected_increments) {
                     break;
                 }
                 if (std::chrono::steady_clock::now() > deadline) {
@@ -628,11 +635,9 @@ void run(Mode mode) {
             EXPECT_EQ(wrong, 0u) << "round " << round << ": chip " << to << " " << node_of.at(to) << " from asic "
                                  << from << " landing on " << via << ": " << wrong << " of " << peer_bytes / 4
                                  << " words wrong";
-            if (fused) {
-                EXPECT_EQ(increments, kNumPackets)
-                    << "round " << round << ": chip " << to << " " << node_of.at(to) << " from asic " << from
-                    << ": semaphore increments, one a packet sent";
-            }
+            EXPECT_EQ(increments, expected_increments)
+                << "round " << round << ": chip " << to << " " << node_of.at(to) << " from asic " << from
+                << ": semaphore increments, one a fused packet sent";
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: checked {} sends", *domain, my_mesh, round, checked);
         if (mode != Mode::Routes) {
@@ -895,10 +900,7 @@ TEST(InterDomain, RelayingPlanes) {
     // packet payload (the fabric's default otherwise); its relay packets are no larger, and a peer with smaller packets
     // gets them split, by the routers owning planes and their aux routers alike.
     const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(*domain)).c_str());
-    FabricRouterConfig router_config{};
-    if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
-        router_config.max_packet_payload_size_bytes = *payload;
-    }
+    const FabricRouterConfig router_config = router_config_from_env();
     // TT_INTER_DOMAIN_FUSED=1: each packet's write fused with an increment of its slot's semaphore
     const bool fused = env_u32("TT_INTER_DOMAIN_FUSED").value_or(0) != 0;
     SetFabricConfig(
@@ -1269,7 +1271,7 @@ TEST(InterDomain, RelayingPlanes) {
             base + kHeaderOffset,
             kRelayPackets,
             relay_packet,
-            fused ? 1u : 0u,
+            static_cast<uint32_t>(fused),
             0,  // straight out of its chip
             0,
             0,
@@ -1441,7 +1443,7 @@ TEST(InterDomain, RelayingPlanes) {
                     base + kHeaderOffset,
                     kRelayPackets,
                     relay_packet,
-                    fused ? 1u : 0u,
+                    static_cast<uint32_t>(fused),
                     behind.has_value(),
                     behind ? behind->chip_id : 0,
                     behind ? *behind->mesh_id : 0,
