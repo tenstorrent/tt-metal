@@ -317,9 +317,11 @@ void kernel_main() {
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 mul_binary_tile(c, 4 + c, c);
             }
-            typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+            if constexpr (!(SKIP & 16)) {  // probe 16: the packer's fp32 -> bf16 instead
+                typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+                for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                    typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+                }
             }
         }
         {

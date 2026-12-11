@@ -1144,6 +1144,7 @@ def readout_fused(
     gate: ttnn.Tensor | None = None,
     gate_pass: bool = False,
     swap_nocs: bool = False,
+    head_major: int = 0,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1157,7 +1158,9 @@ def readout_fused(
     gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); then `out` is bf16 and holds
     `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path.
     gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in.
-    swap_nocs: the reader on NOC 0 and the writer on NOC 1 (the defaults the other way round)."""
+    swap_nocs: the reader on NOC 0 and the writer on NOC 1 (the defaults the other way round).
+    head_major: units in head-major order dealt to the cores sorted by column, ascending (1) or descending (2),
+    so each head's units (and their DRAM banks) sit on one side of the grid; 0: frame-major, row-major cores."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -1172,6 +1175,9 @@ def readout_fused(
 
     work = _split_work(device, frames * heads * rt)
     _, core_set = _cores(device, len(work))
+    if head_major:
+        order = sorted((c for c, _, _ in work), key=lambda c: (c.x if head_major == 1 else -c.x, c.y))
+        work = [(core, first, n) for core, (_, first, n) in zip(order, work)]
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for core, first, n in work:
         reader_rt[core.x][core.y] = [
@@ -1185,8 +1191,18 @@ def readout_fused(
             row0 // TILE,
             frame_stride // TILE,
             0 if gate is None else gate.buffer_address(),
+            frames,
         ]
-        writer_rt[core.x][core.y] = [out.buffer_address(), first, n, heads, rt, row0 // TILE, frame_stride // TILE]
+        writer_rt[core.x][core.y] = [
+            out.buffer_address(),
+            first,
+            n,
+            heads,
+            rt,
+            row0 // TILE,
+            frame_stride // TILE,
+            frames,
+        ]
         compute_rt[core.x][core.y] = [n, first, rt]
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
@@ -1215,7 +1231,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[q_batch, int(gate is not None)]
+            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0)]
             + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate),
             runtime_args=reader_rt,
             config=reader_config,
@@ -1224,7 +1240,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[w_batch] + _accessor_args(out),
+            compile_time_args=[w_batch, int(head_major != 0)] + _accessor_args(out),
             runtime_args=writer_rt,
             config=writer_config,
         ),

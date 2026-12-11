@@ -50,10 +50,13 @@ void kernel_main() {
     const uint32_t row_tile0 = get_arg_val<uint32_t>(7);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(8);
     const uint32_t g_addr = get_arg_val<uint32_t>(9);
+    const uint32_t frames = get_arg_val<uint32_t>(10);
 
     constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
     constexpr bool GATE = get_compile_time_arg_val(1) != 0;
-    constexpr auto q_args = TensorAccessorArgs<2>();
+    // HEAD_MAJOR: unit u = (head F + f) RT + rt instead of (f h + head) RT + rt.
+    constexpr bool HEAD_MAJOR = get_compile_time_arg_val(2) != 0;
+    constexpr auto q_args = TensorAccessorArgs<3>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -114,7 +117,8 @@ void kernel_main() {
         for (uint32_t u = u0; u < u0 + n; ++u) {
             if (u == first || u % rt_count == 0) {
                 DeviceZoneScopedN("RD-S");
-                const uint32_t group = u / rt_count;
+                const uint32_t g = u / rt_count;
+                const uint32_t group = HEAD_MAJOR ? (g % frames) * heads + g / frames : g;
                 s_buf.reserve_back(STATE_TILES);
                 for (uint32_t t = 0; t < STATE_TILES; ++t) {
                     noc.async_read(
@@ -134,9 +138,9 @@ void kernel_main() {
         DeviceZoneScopedN("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
-            const uint32_t group = u / rt_count;
-            const uint32_t f = group / heads;
-            const uint32_t head = group % heads;
+            const uint32_t g = u / rt_count;
+            const uint32_t f = HEAD_MAJOR ? g % frames : g / heads;
+            const uint32_t head = HEAD_MAJOR ? g / frames : g % heads;
             const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 noc.async_read(
