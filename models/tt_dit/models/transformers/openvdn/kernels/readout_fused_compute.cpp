@@ -305,12 +305,11 @@ void kernel_main() {
             cb_pop_front(cb_g, HEAD_TILES);
         } else if constexpr (GATE) {
             DeviceZoneScopedN("M-RMS");
-            using namespace ckernel::sfpu;
-            MATH((_llk_math_eltwise_unary_sfpu_params_(vdn_row_norm<true>, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
             if constexpr (!(SKIP & 32)) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(vdn_gate_tile<0, 5>, 0, VectorMode::RC_custom)));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(vdn_gate_tile<1, 6>, 0, VectorMode::RC_custom)));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(vdn_gate_tile<2, 7>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<0, 5>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<1, 6>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<2, 7>, 0, VectorMode::RC_custom)));
             }
             // Slot 5 is reused for gate tile 3: wait for the SFPU's reads of gate tile 0 first.
             MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
@@ -318,7 +317,7 @@ void kernel_main() {
             copy_to(cb_g, 3, 5);
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             if constexpr (!(SKIP & 32)) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(vdn_gate_tile<3, 5>, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_tile<3, 5>, 0, VectorMode::RC_custom)));
             }
             cb_pop_front(cb_g, HEAD_TILES);
         } else if constexpr (!(SKIP & 2)) {
