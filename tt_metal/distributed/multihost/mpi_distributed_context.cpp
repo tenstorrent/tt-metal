@@ -8,14 +8,18 @@
 #include <mpi.h>
 #include <mpi-ext.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
@@ -615,21 +619,48 @@ ContextPtr MPIContext::split(Color color, Key key) const {
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, const char* string_tag) const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+// The string tag MPI_Comm_create_from_group gets: the caller's, then a digest of the members' MPI_COMM_WORLD ranks in
+// list order. Open MPI names the group after the tag, the group's first member and its size alone, so two groups that
+// share those would meet under one name and their creations hang; with the members in the tag, each group's is its own.
+static std::string group_string_tag(std::string_view string_tag, MPI_Group group) {
+    int size = 0;
+    mpi_check(MPI_Group_size(group, &size), "MPI_Group_size");
+    std::vector<int> ranks(static_cast<std::size_t>(size));
+    std::iota(ranks.begin(), ranks.end(), 0);
+    std::vector<int> world_ranks(ranks.size());
+    MPI_Group world_group = MPI_GROUP_NULL;
+    mpi_check(MPI_Comm_group(MPI_COMM_WORLD, &world_group), "MPI_Comm_group");
+    const int rc = MPI_Group_translate_ranks(group, size, ranks.data(), world_group, world_ranks.data());
+    MPI_Group_free(&world_group);
+    mpi_check(rc, "MPI_Group_translate_ranks");
+    std::uint64_t digest = 14695981039346656037ULL;  // FNV-1a over the ranks' bytes
+    for (const int world_rank : world_ranks) {
+        for (int byte = 0; byte < 4; ++byte) {
+            digest ^= (static_cast<std::uint32_t>(world_rank) >> (8 * byte)) & 0xFFU;
+            digest *= 1099511628211ULL;
+        }
+    }
+    return fmt::format("{}#{:016x}", string_tag, digest);
+}
+#endif
+
+ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const {
     check_sub_context_ranks(ranks, *size(), *rank());
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
     const char* call = "MPI_Comm_create_group";
     int rc = MPI_SUCCESS;
-    if (string_tag == nullptr) {
+    if (!string_tag) {
         rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
     } else {
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
         // Agrees on the communicator through the runtime, under the string tag, not with point-to-point messages on
         // comm_ as MPI_Comm_create_group does, so it cannot match a message sent between the members.
         call = "MPI_Comm_create_from_group";
-        rc = MPI_Comm_create_from_group(sub_grp, string_tag, MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
+        const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
+        rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
 #endif
     }
     MPI_Group_free(&sub_grp);
@@ -642,14 +673,14 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, const char* strin
     return std::make_shared<MPIContext>(sub_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const { return make_sub_context(ranks, nullptr); }
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const { return make_sub_context(ranks, std::nullopt); }
 
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
     check_sub_context_tag(tag);
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
-    static_assert(kMaxSubContextTagLength < MPI_MAX_STRINGTAG_LEN);
-    const std::string tag_string(tag);  // NUL-terminated for MPI
-    return make_sub_context(ranks, tag_string.c_str());
+    // The caller's tag, '#' and 16 hex digits, and the NUL.
+    static_assert(kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
+    return make_sub_context(ranks, tag);
 #else
     TT_THROW(
         "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5), which this MPI library "

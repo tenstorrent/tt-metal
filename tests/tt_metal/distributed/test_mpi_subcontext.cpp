@@ -468,6 +468,28 @@ TEST(MpiSubContext, CreateSubContextWithTagOfSomeRanksOnly) {
     job_world->barrier();
 }
 
+TEST(MpiSubContext, CreateSubContextWithOneTagForGroupsThatShareTheirFirstRank) {
+    // One tag for {0, 1} and {0, 2}, made at once on ranks 1 and 2 while rank 0 makes one then the other: Open MPI
+    // names a group after its tag, first member and size alone, so without the members in the tag these two would meet
+    // under one name and hang.
+    auto job_world = multihost::DistributedContext::get_world_context();
+    if (*job_world->size() < 3) {
+        GTEST_SKIP() << "needs three ranks or more";
+    }
+    const int me = *job_world->rank();
+    for (const int other : {1, 2}) {
+        if (me == 0 || me == other) {
+            std::array<int, 2> members = {0, other};
+            auto sub =
+                job_world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-share");
+            EXPECT_EQ(*sub->size(), 2);
+            EXPECT_EQ(*sub->rank(), me == 0 ? 0 : 1);
+            sub->barrier();
+        }
+    }
+    job_world->barrier();
+}
+
 TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     const auto& world = multihost::DistributedContext::get_current_world();
     const int size = *world->size();
