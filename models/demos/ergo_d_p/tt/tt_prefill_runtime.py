@@ -23,6 +23,7 @@ forward: the plan from two chunks back is applied before it, and its route ledge
 after it (``expert_placement``). The warm-up builds every move program and then drops its reads and plans, so
 zero-token chunks never place experts. ``expert_replicas`` adds a spare slot per chip to every MoE layer, so the plans
 also copy hot experts into spares.
+A model without MoE layers runs no ``OnlineExpertSwaps``.
 """
 
 from typing import Optional
@@ -73,7 +74,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             movable_experts=self.online_expert_swaps,
             expert_replicas=self.expert_replicas,
         )
-        self.expert_swaps = OnlineExpertSwaps(self.model) if self.online_expert_swaps else None
+        self.expert_swaps = OnlineExpertSwaps(self.model) if self.model.expert_labels is not None else None
         self.metadata = allocate_chunk_metadata(self.mesh_device)
         self.ring_end = {}
         self.model_built = True

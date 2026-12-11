@@ -24,6 +24,7 @@ The label table is written once after all of a boundary's moves, all on the one 
 sees new weights and new labels together. ``warm_expert_moves`` builds every move program before capture: a program
 built later would allocate its kernel binaries where a replay writes. Each forward ends with the MoE layers' per-label
 counts concatenated into ``route_ledger``, one row per MoE layer, which a captured trace keeps writing.
+A model without MoE layers has no experts to move and builds none of this.
 
 The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, experts] on the host: token row t of
 a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
@@ -112,8 +113,9 @@ class ErgoModel:
         self.route_ledger = None
         labels_rows = {}
         spare_slots = int(expert_replicas)
+        self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
+        movable_experts = movable_experts and bool(self.moe_layer_ids)
         if movable_experts:
-            self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
             labels_rows = {layer_id: row * LABEL_SLICES for row, layer_id in enumerate(self.moe_layer_ids)}
             homes_per_chip = config.num_experts // mesh_device.get_num_devices()
             home = torch.arange(config.num_experts)
