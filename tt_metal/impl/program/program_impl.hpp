@@ -1014,6 +1014,8 @@ private:
     std::vector<Semaphore> semaphores_;
 
     std::unordered_set<uint64_t> compiled_;
+    // tensix_kernel_cores() of the compiled program.
+    CoreRangeSet compiled_tensix_kernel_cores_;
     bool local_circular_buffer_allocation_needed_{false};
     bool local_dataflow_buffer_allocation_needed_{false};
 
