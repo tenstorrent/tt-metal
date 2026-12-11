@@ -1800,8 +1800,8 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
 
         // TT_METAL_WORKLOAD_FAN_OUT
-        // EnqueueMeshWorkload writes all devices in one parallel_for on the dispatch pool. Costs CPU: the workers poll
-        // between back-to-back enqueues.
+        // EnqueueMeshWorkload, trace replay and event waits write all devices in one parallel_for on the dispatch pool.
+        // Costs CPU: the workers poll between back-to-back enqueues.
         // Accepts exactly 0 or 1.
         // Default: false (the caller writes each device in turn)
         // Usage: export TT_METAL_WORKLOAD_FAN_OUT=1

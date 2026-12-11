@@ -94,6 +94,23 @@ std::optional<uint32_t> config_ring_sync_count(const program_dispatch::ProgramDi
     return std::nullopt;
 }
 
+// Calls fn(device) for each device; with `fan_out`, in one parallel_for on `pool`.
+template <typename Fn>
+void for_each_device(ThreadPool& pool, bool fan_out, const std::vector<Device*>& devices, const Fn& fn) {
+    if (!fan_out || devices.size() < 2) {
+        for (auto* device : devices) {
+            fn(*device);
+        }
+        return;
+    }
+    static thread_local std::vector<uint32_t> device_ids;
+    device_ids.clear();
+    for (const auto* device : devices) {
+        device_ids.push_back(device->id());
+    }
+    pool.parallel_for(device_ids, [&](size_t i) { fn(*devices[i]); });
+}
+
 // Only a profiler reads the recorded sub-device mapping back, and the values that decide whether to
 // record are constant across every program in a launch. Resolve them once, then record per program.
 class SubDeviceRecorder {
@@ -1303,12 +1320,19 @@ void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     auto lock = lock_api_function_();
     in_use_ = true;
     TT_FATAL(!trace_id_.has_value(), "Event Synchronization is not supported during trace capture.");
+    static thread_local std::vector<Device*> devices;
+    devices.clear();
     for_each_local(mesh_device_, sync_event.impl().device_range(), [&](const auto& coord) {
-        event_dispatch::issue_wait_for_event_commands(
-            host_cq(*mesh_device_->impl().get_device(coord), id_),
-            sync_event.impl().mesh_cq_id(),
-            sync_event.impl().id());
+        devices.push_back(mesh_device_->impl().get_device(coord));
     });
+    for_each_device(
+        *dispatch_thread_pool_,
+        mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out(),
+        devices,
+        [&](Device& device) {
+            event_dispatch::issue_wait_for_event_commands(
+                host_cq(device, id_), sync_event.impl().mesh_cq_id(), sync_event.impl().id());
+        });
     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
     for (auto& sub_device_entry : sub_device_cq_owner) {
         sub_device_entry.waited_for_event(sync_event.impl().id(), sync_event.impl().mesh_cq_id(), this->id_);
@@ -1982,14 +2006,18 @@ void FDMeshCommandQueue::submit_replay_buffer(
         buffer.num_pages(),
         buffer.address());
 
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        trace_dispatch::issue_trace_commands(
-            mesh_device_,
-            host_cq(*device, id_),
-            dispatch_md,
-            expected_num_workers_completed_,
-            cq_shared_state_->worker_launch_message_buffer_state);
-    }
+    for_each_device(
+        *dispatch_thread_pool_,
+        mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out(),
+        mesh_device_->impl().get_devices(),
+        [&](Device& device) {
+            trace_dispatch::issue_trace_commands(
+                mesh_device_,
+                host_cq(device, id_),
+                dispatch_md,
+                expected_num_workers_completed_,
+                cq_shared_state_->worker_launch_message_buffer_state);
+        });
 
     // The replayed exec buffer bypasses normal host cache tracking, so subsequent program enqueues must start from an
     // empty host-side view of the prefetcher cache.
