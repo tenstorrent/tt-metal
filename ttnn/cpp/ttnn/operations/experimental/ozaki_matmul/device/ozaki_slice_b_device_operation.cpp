@@ -14,8 +14,6 @@ using namespace tt::tt_metal;
 
 namespace {
 
-constexpr uint32_t kMaxBitsB = 7;
-
 void validate_slice_b_common(const OzakiSliceBParams& operation_attributes, const OzakiSliceBInputs& tensor_args) {
     const auto& weight = tensor_args.weight_tensor;
 
@@ -55,11 +53,6 @@ void validate_slice_b_common(const OzakiSliceBParams& operation_attributes, cons
         "ozaki_slice_weight num_slices_b must be in [1, {}], got {}",
         kMaxSlicesB,
         operation_attributes.num_slices_b);
-    TT_FATAL(
-        operation_attributes.bits_b >= 1 && operation_attributes.bits_b <= kMaxBitsB,
-        "ozaki_slice_weight bits_b must be in [1, {}], got {}",
-        kMaxBitsB,
-        operation_attributes.bits_b);
     TT_FATAL(
         !operation_attributes.output_mem_config.is_sharded(),
         "ozaki_slice_weight output memory_config must be interleaved");
@@ -116,7 +109,6 @@ std::tuple<OzakiSliceBDeviceOperation::operation_attributes_t, OzakiSliceBDevice
 OzakiSliceBDeviceOperation::invoke(
     const Tensor& weight_tensor,
     uint32_t num_slices_b,
-    uint32_t bits_b,
     bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -133,7 +125,6 @@ OzakiSliceBDeviceOperation::invoke(
     return {
         OzakiSliceBParams{
             .num_slices_b = num_slices_b,
-            .bits_b = bits_b,
             .transpose_b = transpose_b,
             .output_mem_config = output_mem_config,
             .worker_core_grid = resolved_worker_grid,

@@ -22,7 +22,6 @@ namespace ttnn::experimental {
 ttnn::Tensor ozaki_slice_weight(
     const ttnn::Tensor& weight_tensor,
     uint32_t num_slices_b = operations::experimental::ozaki_matmul::kDefaultNumSlicesB,
-    uint32_t bits_b = operations::experimental::ozaki_matmul::kDefaultBitsB,
     bool transpose_b = false,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);

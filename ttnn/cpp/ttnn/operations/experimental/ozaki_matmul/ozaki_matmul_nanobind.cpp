@@ -22,10 +22,10 @@ void bind_ozaki_matmul(nb::module_& mod) {
     ttnn::bind_function<"ozaki_slice_weight", "ttnn.experimental.">(
         mod,
         R"doc(
-        ozaki_slice_weight(weight_tensor, *, num_slices_b=6, bits_b=5, transpose_b=False, memory_config=None, sub_core_grids=None)
+        ozaki_slice_weight(weight_tensor, *, num_slices_b=6, transpose_b=False, memory_config=None, sub_core_grids=None)
 
         Slices a FLOAT32 TILE matrix B on Blackhole into an exact-FP32 Ozaki distinct-slice
-        BFLOAT16 TILE stack of shape [..., num_slices_b * ceil32(K), N] with exact power-of-two
+        5-bit BFLOAT16 TILE stack of shape [..., num_slices_b * ceil32(K), N] with exact power-of-two
         per-column scales folded into every slice.
 
         When ``transpose_b=True``, ``weight_tensor`` has shape [..., N, K] and is transposed on-the-fly
@@ -37,7 +37,6 @@ void bind_ozaki_matmul(nb::module_& mod) {
         nb::arg("weight_tensor"),
         nb::kw_only(),
         nb::arg("num_slices_b") = kDefaultNumSlicesB,
-        nb::arg("bits_b") = kDefaultBitsB,
         nb::arg("transpose_b") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("sub_core_grids") = nb::none());

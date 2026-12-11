@@ -1242,25 +1242,3 @@ def test_reduce_max_min_bfloat8_b_tile_padding(device, op, dim, shape):
     assert result.shape == expected.shape
     assert (result != 0).all(), f"{(result == 0).sum()} of {result.numel()} reduced values came back as 0"
     torch.testing.assert_close(result, expected, atol=0.039, rtol=0.032)
-
-
-@pytest.mark.parametrize(
-    "shape,keepdim",
-    [
-        ((1, 8, 8192, 512), True),  # col_groups=128 (tall H, wave-balanced H-split on 120c)
-        ((1, 8, 16384, 64), False),  # col_groups=16, Ht=512
-        ((1, 4, 8200, 130), True),  # Non-tile-aligned tall H with wave-balanced H-split
-    ],
-)
-def test_sum_tall_h_wave_balanced(device, shape, keepdim):
-    torch.manual_seed(0)
-    torch_input = torch.randn(*shape, dtype=torch.float32) * 0.05
-    expected = torch.sum(torch_input, dim=2, keepdim=keepdim)
-
-    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    tt_output = ttnn.sum(tt_input, dim=2, keepdim=keepdim)
-    result = ttnn.to_torch(tt_output)
-
-    assert result.shape == expected.shape
-    rel_l2 = torch.norm((result - expected).double()) / torch.norm(expected.double())
-    assert rel_l2 < 1e-5, f"tall-H sum {shape} keepdim={keepdim}: rel_l2={rel_l2:.3e}"

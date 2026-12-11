@@ -11,13 +11,12 @@ namespace ttnn::experimental {
 ttnn::Tensor ozaki_slice_weight(
     const ttnn::Tensor& weight_tensor,
     uint32_t num_slices_b,
-    uint32_t bits_b,
     bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::ozaki_matmul::OzakiSliceBDeviceOperation::invoke(
-            weight_tensor, num_slices_b, bits_b, transpose_b, memory_config, sub_core_grids);
+            weight_tensor, num_slices_b, transpose_b, memory_config, sub_core_grids);
     return ttnn::device_operation::launch<operations::experimental::ozaki_matmul::OzakiSliceBDeviceOperation>(
         operation_attributes, tensor_args);
 }
@@ -94,7 +93,6 @@ ttnn::Tensor ozaki_matmul(
         b_input = ozaki_slice_weight(
             weight_tensor,
             num_slices_b,
-            operations::experimental::ozaki_matmul::kDefaultBitsB,
             transpose_b,
             weight_tensor.memory_config(),
             sub_core_grids);

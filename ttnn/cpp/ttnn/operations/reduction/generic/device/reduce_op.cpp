@@ -105,52 +105,16 @@ static constexpr uint32_t k_min_ht_per_slice_rm = 1;
 static constexpr uint32_t k_min_ht_per_slice_tile = 1;
 
 // H-axis slice count; 1 leaves the reduce un-split.
-// Fill the grid when col_groups < grid_cores, and also split tall-H shapes whose un-split column
-// count causes significant wave imbalance across grid_cores (e.g. 128 cols on 120 cores -> 2 waves).
+// Fill the grid, but never so thinly that a slice has fewer than min_ht_per_slice tiles. Extra
+// slices past that would add partial rows and stage-2 work without more parallelism.
 static uint32_t compute_h_slices(
     uint32_t col_groups, uint32_t Ht, uint32_t grid_cores, uint32_t min_ht_for_split, uint32_t min_ht_per_slice) {
-    if (col_groups == 0 || Ht < min_ht_for_split || grid_cores <= 1) {
+    if (col_groups == 0 || col_groups >= grid_cores || Ht < min_ht_for_split) {
         return 1;
     }
-
-    uint32_t best_slices = 1u;
-    if (col_groups < grid_cores) {
-        const uint32_t slices_to_fill_grid = grid_cores / col_groups;  // slices that keep the grid filled
-        const uint32_t slices_at_min_work = Ht / min_ht_per_slice;     // floor => slice_Ht >= min_ht_per_slice
-        best_slices = std::max(std::min(slices_to_fill_grid, slices_at_min_work), 1u);
-        if (col_groups * best_slices == grid_cores) {
-            return best_slices;
-        }
-    }
-
-    // For tall-H reductions (Ht >= 256), check whether a small multi-wave H split (<= 32 slices)
-    // eliminates severe core-wave imbalance (e.g. col_groups = 64 or 128 on 120 cores).
-    constexpr uint32_t kMinHtForWaveBalance = 256u;
-    constexpr uint32_t kMinHtPerWaveSlice = 64u;
-    constexpr uint32_t kMaxWaveBalanceSlices = 32u;
-    if (Ht >= kMinHtForWaveBalance) {
-        const uint64_t base_max_tiles =
-            uint64_t(tt::div_up(col_groups * best_slices, grid_cores)) * uint64_t(tt::div_up(Ht, best_slices));
-        const uint32_t max_cand_slices = std::min(kMaxWaveBalanceSlices, Ht / kMinHtPerWaveSlice);
-        uint64_t best_max_tiles = base_max_tiles;
-        uint32_t wave_slices = best_slices;
-
-        for (uint32_t s = 2u; s <= max_cand_slices; ++s) {
-            const uint64_t cand_max_tiles =
-                uint64_t(tt::div_up(col_groups * s, grid_cores)) * uint64_t(tt::div_up(Ht, s));
-            // Require a meaningful reduction (>= 2% over current best) so smaller stage-2 heights win ties.
-            if (cand_max_tiles * 100ULL < best_max_tiles * 98ULL) {
-                best_max_tiles = cand_max_tiles;
-                wave_slices = s;
-            }
-        }
-        // Only adopt a wave-balancing split if it cuts worst-core work by at least 15% over the baseline.
-        if (best_max_tiles * 100ULL <= base_max_tiles * 85ULL) {
-            return wave_slices;
-        }
-    }
-
-    return best_slices;
+    const uint32_t slices_to_fill_grid = grid_cores / col_groups;  // slices that keep the grid filled
+    const uint32_t slices_at_min_work = Ht / min_ht_per_slice;     // floor => slice_Ht >= min_ht_per_slice
+    return std::max(std::min(slices_to_fill_grid, slices_at_min_work), 1u);
 }
 
 Tensor reduce(

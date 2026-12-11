@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ozaki_slice_b_program_factory.hpp"
+#include "ozaki_common.hpp"
 
 #include <algorithm>
 #include <map>
@@ -59,7 +60,7 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
         static_cast<uint32_t>(weight.physical_volume() / (weight_padded_shape[-2] * weight_padded_shape[-1]));
     const uint32_t total_tiles = total_batches * k_tiles * n_tiles;
     const uint32_t num_slices = operation_attributes.num_slices_b;
-    const uint32_t bits_per_slice = operation_attributes.bits_b;
+    const uint32_t bits_per_slice = kDefaultBitsB;
 
     const auto worker_cores = corerange_to_cores(operation_attributes.worker_core_grid, std::nullopt, true);
     const uint32_t num_cores = static_cast<uint32_t>(worker_cores.size());
