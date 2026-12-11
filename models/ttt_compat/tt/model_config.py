@@ -2647,10 +2647,10 @@ class ModelArgs:
         if max_prefill_chunk_size_div1024 is None:
             # TODO Improve this to be more general to more devices and models
             MAX_PREFILL_CHUNK_SIZES_DIV1024 = {
-                "Llama-3.2-1B": {"N150": 128, "N300": 128, "T3K": 128, "TG": 128, "P150x4": 128},
-                "Llama-3.2-3B": {"N150": 8, "N300": 128, "T3K": 128, "TG": 128, "P150x4": 128},
-                "Llama-3.1-8B": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P150x4": 128},
-                "Llama-3.2-11B": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P150x4": 128},
+                "Llama-3.2-1B": {"N150": 128, "N300": 128, "T3K": 128, "TG": 128, "P150": 128, "P150x4": 128},
+                "Llama-3.2-3B": {"N150": 8, "N300": 128, "T3K": 128, "TG": 128, "P150": 128, "P150x4": 128},
+                "Llama-3.1-8B": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P100": 32, "P150": 64, "P150x4": 128},
+                "Llama-3.2-11B": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P150": 64, "P150x4": 128},
                 "Llama-3.1-70B": {"N150": None, "N300": None, "T3K": 32, "TG": 128, "P150x4": 128},
                 "Llama-3.2-90B": {"N150": None, "N300": None, "T3K": 32, "TG": 128, "P150x4": 128},
                 "DeepSeek-R1-Distill-Llama-70B": {"N150": None, "N300": None, "T3K": 32, "TG": 128, "P150x4": 128},
@@ -3997,16 +3997,20 @@ class ModelArgs:
         return 1  # Fallback to 1 if no divisor found
 
     def get_dram_sharded_matmul_num_workers(self, tensor_group: TensorGroup, n: int) -> int:
-        """Return the validated P150 reader count for a Llama 3.1 8B decode projection."""
-        if self.base_model_name != "Llama-3.1-8B" or self.device_name != "P150":
+        """Return the validated P150 reader count for Llama decode projections (1B–11B)."""
+        # P150 DRAM-sharded decode: Llama 3.1 8B + 3.2 1B/3B/11B (Meta-Llama aliases via base_model_name).
+        _p150_llama = ("Llama-3.1-8B", "Llama-3.2-1B", "Llama-3.2-3B", "Llama-3.2-11B")
+        if self.device_name != "P150" or not any(x in self.base_model_name for x in _p150_llama):
             return 1
 
         if tensor_group not in (TensorGroup.FF1_FF3, TensorGroup.FF2, TensorGroup.WQKV, TensorGroup.WO):
             return 1
 
-        num_workers = 2
         shard_width_tiles = math.ceil(n / (ttnn.TILE_SIZE * self.dram_grid_size.x))
-        return num_workers if shard_width_tiles % num_workers == 0 else 1
+        for num_workers in (3, 2):
+            if shard_width_tiles % num_workers == 0:
+                return num_workers
+        return 1
 
     def dram_matmul_config(
         self,
