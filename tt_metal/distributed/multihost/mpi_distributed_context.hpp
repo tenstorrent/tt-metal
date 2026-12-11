@@ -112,6 +112,8 @@ public:
     /* ------------- communicator management ------------- */
     [[nodiscard]] ContextPtr duplicate() const override;
     [[nodiscard]] ContextPtr split(Color color, Key key) const override;
+    // Keeps the base's deleted (ranks, int) overload visible, so a literal 0 is refused here too.
+    using DistributedContext::create_sub_context;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const override;
     [[nodiscard]] bool supports_tagged_sub_context() const override;

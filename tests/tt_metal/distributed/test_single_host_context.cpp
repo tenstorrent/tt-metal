@@ -107,8 +107,8 @@ concept TakesStringTag =
 template <typename Context>
 concept TakesLiteralZeroTag =
     requires(const Context& context, ttsl::Span<int> ranks) { context.create_sub_context(ranks, 0); };
-static_assert(TakesStringTag<DistributedContext>);
-static_assert(!TakesLiteralZeroTag<DistributedContext>);
+static_assert(TakesStringTag<DistributedContext> && TakesStringTag<SingleHostContext>);
+static_assert(!TakesLiteralZeroTag<DistributedContext> && !TakesLiteralZeroTag<SingleHostContext>);
 
 TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     const SingleHostContext single_host_context;

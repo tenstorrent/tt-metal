@@ -31,6 +31,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <llrt/tt_cluster.hpp>
 #include "impl/context/metal_context.hpp"
+#include "tt_metal/distributed/multihost/mpi_distributed_context.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <array>
 #include <cstdlib>
@@ -413,6 +414,13 @@ TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
     EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, MeshCoordinate::zero_coordinate(mesh->shape().dims())));
     mesh->close();
 }
+
+// A literal 0, which would convert to a null std::string_view, is not a string tag on MPIContext either, whose own
+// overloads would otherwise hide the base's deleted one. (A template, so that the call is checked as a requirement.)
+template <typename Context>
+concept TakesLiteralZeroTag =
+    requires(const Context& context, ttsl::Span<int> ranks) { context.create_sub_context(ranks, 0); };
+static_assert(!TakesLiteralZeroTag<multihost::MPIContext>);
 
 // create_sub_context(ranks, string_tag): the members agree on the new context under a string tag instead of with
 // point-to-point messages under tag 0, so a tag-0 message outstanding between them reaches its receiver as sent. These
