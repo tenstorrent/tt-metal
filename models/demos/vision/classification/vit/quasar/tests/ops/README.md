@@ -102,7 +102,8 @@ child goes on with the next cases. A run too long for one sitting splits with `-
 have run on ttsim. A run updates the cases it runs, so `-k` parts add up, also when they run at the
 same time: each save writes the run's own cases over the json as it is on disk then. Delete the json
 to start over without regenerating. The md lists the counts per op and every failed, xfail or not
-run case with why. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
+run case with why; each op links to its test file, each case to its pytest.param and to the
+model line it was recorded at. Each case also keeps the device op it called (`ttnn.experimental.quasar.softmax`,
 `ttnn.concat`): `qttnn` takes the Quasar fork op where the build has one, so a rebase that adds a fork op
 moves its cases to it; the md names each op by the device op, so it shows which one a result belongs to.
 

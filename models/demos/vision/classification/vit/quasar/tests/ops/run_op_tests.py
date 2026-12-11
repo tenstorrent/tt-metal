@@ -29,6 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The child prints it before each case: the parent keeps only the running case's output.
 _START = "[op test] "
 FALLBACK_MODULE = "models.demos.vision.classification.vit.quasar.tt.tt_host_fallback"
+# The port: its model sources hold the call sites the cases are named by.
+_PORT = os.path.dirname(os.path.dirname(HERE))
 # The tt-metal checkout, cut from the paths in error messages.
 _ROOT = os.path.abspath(os.path.join(HERE, *[".."] * 8)) + os.sep
 
@@ -152,6 +154,42 @@ def _device_op(op):
     return getattr(qttnn, op).device_name
 
 
+@functools.cache
+def _model_files():
+    """File name -> path of the port's model sources, for links to call sites. A call site names its file
+    without the directory, so a name two files share gets no link."""
+    found = collections.defaultdict(list)
+    for root, dirs, files in os.walk(_PORT):
+        dirs[:] = [d for d in dirs if d not in ("tests", "__pycache__")]
+        for name in files:
+            if name.endswith(".py"):
+                found[name].append(os.path.join(root, name))
+    return {name: paths[0] for name, paths in found.items() if len(paths) == 1}
+
+
+def _case_param(test_file, case):
+    """The line of the case's pytest.param in its test file, and the model call sites the param lists first."""
+    lines = _source(test_file).splitlines()
+    for end, line in enumerate(lines):
+        if re.search(rf"""\bid=["']{re.escape(case)}["']""", line):
+            starts = [i for i in range(end) if "pytest.param(" in lines[i]]
+            if not starts:
+                return None, []
+            sites = "\n".join(lines[starts[-1] : end]).split("]")[0]
+            return starts[-1] + 1, re.findall(r"""["']([\w.]+\.py:\d+)["']""", sites)
+    return None, []
+
+
+def _link(text, path, line=None):
+    return f"[{text}]({os.path.relpath(path, HERE)}{f'#L{line}' if line else ''})"
+
+
+def _site_link(site):
+    name, line = site.split(":")
+    path = _model_files().get(name)
+    return _link(site, path, line) if path else site
+
+
 def _why(message):
     """A device error without its backtrace, which runs to kilobytes, and with paths from the
     checkout: what failed and its info line."""
@@ -204,26 +242,31 @@ def _report(results):
         "|---|" + "---|" * len(outcomes),
     ]
     lines += [
-        f"| {', '.join(sorted(device_ops[op])) or op} | " + " | ".join(str(c[o] or "") for o in outcomes) + " |"
+        f"| {_link(', '.join(sorted(device_ops[op])) or op, os.path.join(HERE, f'test_{op}.py'))} | "
+        + " | ".join(str(c[o] or "") for o in outcomes)
+        + " |"
         for op, c in sorted(by_op.items())
     ]
     not_passed = sorted(
-        ((device_op or _case(nodeid)[0], _case(nodeid)[1]), outcome, why)
+        (device_op or _case(nodeid)[0], _case(nodeid)[1], nodeid, outcome, why)
         for nodeid, (outcome, why, device_op) in cases.items()
+        if outcome in ("failed", "xfail", "not run")
     )
-    not_passed = [
-        (case, outcome, why) for case, outcome, why in not_passed if outcome in ("failed", "xfail", "not run")
-    ]
     if not_passed:
         lines += [
             "",
-            "Failed, xfail and not run cases; case is the call site in the model (`ttnn_optimized_sharded_vit_quasar_395` = `ttnn_optimized_sharded_vit_quasar.py:395`),"
-            " why is the device error or the mismatch:",
+            "Failed, xfail and not run cases. The case links to its pytest.param, the call site to the model line"
+            " it records; why is the device error or the mismatch:",
             "",
-            "| op | case | result | why |",
-            "|---|---|---|---|",
+            "| op | case | call site | result | why |",
+            "|---|---|---|---|---|",
         ]
-        lines += [f"| {op} | {case} | {outcome} | {_cell(why)} |" for (op, case), outcome, why in not_passed]
+        for op, case, nodeid, outcome, why in not_passed:
+            test_file = os.path.basename(nodeid.split("::")[0])
+            line, sites = _case_param(test_file, case)
+            case_cell = _link(case, os.path.join(HERE, test_file), line) if line else case
+            sites_cell = ", ".join(_site_link(site) for site in sites)
+            lines.append(f"| {op} | {case_cell} | {sites_cell} | {outcome} | {_cell(why)} |")
     return "\n".join(lines) + "\n"
 
 
