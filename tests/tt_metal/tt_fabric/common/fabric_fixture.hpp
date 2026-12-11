@@ -13,7 +13,7 @@
 #include <hostdevcommon/common_values.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "common/tt_backend_api_types.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
@@ -155,7 +155,7 @@ public:
 
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void WaitForSingleProgramDone(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device) {
-        tt::tt_metal::distributed::Finish(device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(device->mesh_command_queue(0));
         pending_async_workloads_.erase(device.get());
     }
 

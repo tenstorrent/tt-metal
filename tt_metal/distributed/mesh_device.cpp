@@ -42,16 +42,16 @@
 #include "tt-metalium/mesh/mesh_config.hpp"
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
-#include <experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "impl/threading/thread_pool.hpp"
 #include "device/device_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/topology_mapper.hpp>
-#include <experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
@@ -1004,10 +1004,7 @@ tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate&
     return view_->get_fabric_node_id(coord);
 }
 
-MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1019,10 +1016,7 @@ MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_i
     return *command_queue;
 }
 
-MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -2509,8 +2503,10 @@ std::shared_ptr<MeshDevice> MeshDevice::create_submesh(
 std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const MeshShape& submesh_shape) {
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
+MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    return pimpl_->mesh_command_queue(cq_id);
+    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
+    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));

@@ -20,7 +20,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"
@@ -1013,8 +1013,8 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
     const auto num_enabled_risc_cores = get_configured_risc_count();
 
     for (uint32_t risc_id = 0; risc_id < num_enabled_risc_cores; risc_id++) {
-        // Get compile-time args (positional + named) and append cluster-wide coordination info
-        auto [ct_args, named_ct_args] = erisc_builder_->get_compile_time_args(risc_id);
+        // Get the named compile-time args and append cluster-wide coordination info
+        auto named_ct_args = erisc_builder_->get_compile_time_args(risc_id);
 
         const auto is_master_risc_core = (eth_chan == ctx.master_router_chan) && (risc_id == 0);
         named_ct_args["IS_LOCAL_HANDSHAKE_MASTER"] = is_master_risc_core;
@@ -1040,7 +1040,7 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             tt::tt_metal::EthernetConfig{
                 .noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc(),
                 .processor = proc,
-                .compile_args = ct_args,
+                .compile_args = {},
                 .defines = defines,
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});

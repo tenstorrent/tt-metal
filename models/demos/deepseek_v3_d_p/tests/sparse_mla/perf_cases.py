@@ -260,6 +260,8 @@ class SparsePerfCase:
     # The previous layer's record of the prefix it sent for this layer (timed in the full-layer case).
     prefix_entry: tuple | None = None
     distinct_historical_rows_chip0: int | None = None
+    # The trace-safe path's (slot, chunk start, chunk end) device scalars, when set (forwards read them on device).
+    metadata: tuple | None = None
 
     def forward(self, start: int) -> ttnn.Tensor:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
@@ -273,6 +275,7 @@ class SparsePerfCase:
             cache_layer_idx=self.cache_layer_idx,
             index_kv_cache=self.index_kv_cache,
             indexer_indices=self.indexer_indices,
+            metadata=self.metadata,
         )
 
 

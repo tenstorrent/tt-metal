@@ -4,13 +4,14 @@ This guide explains how to configure and run distributed training with TTML, cov
 
 ## Overview
 
-TTML supports four types of distributed parallelism:
+TTML supports three types of distributed parallelism:
 - **Data Parallel (DP/DDP)**: Replicate model across devices, shard data, synchronize gradients
 - **Tensor Parallel (TP)**: Shard model parameters across devices, gather/reduce as needed
 - **Context Parallel (CP)**: Shard sequence length across devices for long-context training
-- **Pipeline Parallel (PP)**: Shard layers sequentially across devices (multi-host)
 
 These can be combined (e.g., TP + DDP, or CP + TP) to scale training across large device meshes.
+Pipeline parallelism (PP) is not supported; [#66216](https://github.com/tenstorrent/tt-metal/issues/66216) tracks
+adding it.
 
 ---
 
@@ -325,70 +326,6 @@ For each device d holding Q_local, K_local, V_local:
 
 ---
 
-### Pipeline Parallelism (PP)
-
-**Concept**: Shard model layers sequentially across devices (typically across hosts). Each device processes a subset of layers, passing activations to the next device.
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                  Pipeline Parallelism (PP)                  │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│   Model: 24 Transformer Blocks                              │
-│                                                             │
-│   ┌─────────────────────────────────────────────────────┐   │
-│   │  Host 0       Host 1       Host 2       Host 3      │   │
-│   │  (Rank 0)     (Rank 1)     (Rank 2)     (Rank 3)    │   │
-│   │  ┌───────┐    ┌───────┐    ┌───────┐    ┌───────┐   │   │
-│   │  │Embed  │    │Block  │    │Block  │    │Block  │   │   │
-│   │  │Block  │    │6-11   │    │12-17  │    │18-23  │   │   │
-│   │  │0-5    │    │       │    │       │    │LM Head│   │   │
-│   │  └───┬───┘    └───┬───┘    └───┬───┘    └───┬───┘   │   │
-│   │      │            │            │            │       │   │
-│   │      │   Send     │   Send     │   Send     │       │   │
-│   │      │───────────→│───────────→│───────────→│       │   │
-│   │      │ activations│ activations│ activations│       │   │
-│   │      │            │            │            │       │   │
-│   │      │←───────────│←───────────│←───────────│       │   │
-│   │      │   Send     │   Send     │   Send     │       │   │
-│   │      │ gradients  │ gradients  │ gradients  │       │   │
-│   └─────────────────────────────────────────────────────┘   │
-│                                                             │
-│   Forward: Input → Rank 0 → Rank 1 → Rank 2 → Rank 3 → Loss │
-│   Backward: Loss → Rank 3 → Rank 2 → Rank 1 → Rank 0        │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
-
-**Configuration**:
-```yaml
-multihost_config:
-  enabled: true
-  num_workers: 4
-  socket_type: "fabric"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6   # Embedding + Blocks 0-5
-      1: 6   # Blocks 6-11
-      2: 6   # Blocks 12-17
-      3: 6   # Blocks 18-23 + LM Head
-```
-
-**When to Use**:
-- Model too large for single host (multiple hosts needed)
-- Want to scale across many hosts
-- Can tolerate pipeline bubbles
-
-**Tradeoffs**:
-| Pros | Cons |
-|------|------|
-| Scales across hosts | Pipeline bubbles reduce efficiency |
-| Each host has subset of layers | Complex gradient flow |
-| Can combine with TP within host | Requires careful load balancing |
-
----
-
 ## Tradeoffs Summary
 
 | Strategy | Memory Efficiency | Communication | Complexity | Best For |
@@ -396,7 +333,6 @@ multihost_config:
 | **DDP** | Low (full model replicated) | Gradient all-reduce | Low | Small-medium models, scaling batch size |
 | **TP** | High (params sharded) | All-gather, reduce-scatter | Medium | Large models, single-host multi-device |
 | **CP** | High (sequence sharded) | Ring communication | Medium | Very long sequences |
-| **PP** | High (layers sharded) | Activation/gradient transfer | High | Multi-host, very large models |
 
 ### Combining Strategies
 
@@ -405,15 +341,12 @@ Common combinations:
   - Use when model needs TP for memory, but want more parallelism
 - **CP + TP** (`mesh_shape: [4, 8]` with CP on axis 0): 4 CP devices × 8 TP devices
   - Use for long sequences with large models
-- **PP + TP** (multi-host): Pipeline across hosts, TP within each host
-  - Use for very large models across many hosts
 
 ### Decision Guide
 
 ```
 Is your model too large for one device?
 ├── Yes → Use Tensor Parallelism (TP)
-│         └── Still too large? → Add Pipeline Parallelism (PP)
 └── No  → Is your sequence too long?
           ├── Yes → Use Context Parallelism (CP)
           └── No  → Use Data Parallelism (DDP)
@@ -519,7 +452,6 @@ In the device config, you can specify which parallelism strategies to use:
 - **`enable_tp`**: Enable tensor parallelism (shard model parameters). With DP and without `enable_sp`, dropout on the residual stream, which is replicated across TP ranks and sharded across DP ranks, draws the same mask on every DP rank until dropout can seed per mesh axis (#55947).
 - **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
-- **`enable_pp`**: Enable pipeline parallelism (shard layers sequentially)
 - **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
 - **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
 - **`cp_sharding`**: How CP splits the sequence: `contiguous` (default) gives device d block d of N; `zigzag` gives it blocks d and 2N−1−d of 2N, which balances causal ring attention. Needs `enable_cp: true`, a sequence length divisible by 2 × cp_size with a tile-aligned half per device (local sequence a multiple of 64). Design and results: [CONTEXT_PARALLEL_ZIGZAG.md](CONTEXT_PARALLEL_ZIGZAG.md)
@@ -710,7 +642,7 @@ python tt-train/sources/examples/train/train.py \
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., `DistributedLlama`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
@@ -791,6 +723,6 @@ Check that your mesh graph descriptor specifies the correct topology
 ## Additional Resources
 
 - **MGD Format Documentation**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/MGD_README.md`
-- **Multihost Training Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
+- **Multihost Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
 - **Device Config Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/`
 - **TP+DP Example (Python)**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/linear_regression_tp_dp/linear_regression_tp_dp.py` - Complete example demonstrating combined Tensor Parallelism and Data Parallelism with proper mesh configuration, parallelism context initialization, and distributed tensor mapping
