@@ -12,7 +12,6 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::operations::examples {
 
@@ -21,8 +20,6 @@ struct ExampleDeviceOperation {
     struct operation_attributes_t {
         bool attribute;
         int some_other_attribute;
-        // LLK 2.0 switch demo: read at launch (Switch::at_launch), so it is in the program-cache key.
-        tt::tt_metal::experimental::llk2::Switch llk2;
     };
 
     // Define the tensor arguments. This is used to store all tensors passed in and/or out of the operation.

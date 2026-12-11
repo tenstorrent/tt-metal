@@ -12,7 +12,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 ProgramDescriptor ExampleDeviceOperation::MultiCore::create_descriptor(
-    const operation_attributes_t& operation_attributes,
+    const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
     const auto& input_tensor = tensor_args.input_tensor;
@@ -93,13 +93,6 @@ ProgramDescriptor ExampleDeviceOperation::MultiCore::create_descriptor(
         .math_fidelity = MathFidelity::HiFi4,
         .math_approx_mode = false,
     };
-    // LLK 2.0 switch demo: the kernels.json id of the 1.0 kernel this launch would compile; with the switch on (and
-    // the id not in TT_LLK2_KEEP_1_0) swap only the compute kernel source for its 2.0 version.
-    const std::string llk2_kernel_id =
-        tt::tt_metal::experimental::llk2::kernel_id(ttsl::get_type_name<ExampleDeviceOperation>(), compute_desc);
-    if (operation_attributes.llk2.use_llk2(llk2_kernel_id)) {
-        compute_desc.kernel_source = "tt_metal/tt-llk/llk2/kernels/eltwise_sfpu_switch_demo.cpp";
-    }
 
     // Runtime args per core
     for (uint32_t i = 0, num_tiles_written = 0; i < num_cores; i++) {
