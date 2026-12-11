@@ -35,7 +35,7 @@ void add_group_norm_mean_rstd_spec(
             writer->runtime_arg_schema.runtime_arg_names.end(),
             {"stats_owner", "stats_first_batch", "stats_first_group", "stats_width_tiles"});
     }
-    for (const auto [stat, name, define] :
+    for (const auto& [stat, name, define] :
          {std::tuple{&tensor_args.mean, "mean", "MEAN_OUT"}, std::tuple{&tensor_args.rstd, "rstd", "RSTD_OUT"}}) {
         if (!stat->has_value()) {
             continue;
