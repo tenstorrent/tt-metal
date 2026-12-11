@@ -305,8 +305,8 @@
 #define MEM_SEM_CACHED_POOL_BASE MEM_DISPATCH_DM_CACHED_SEM_BASE
 #define MEM_SEM_CACHED_LOCK_BASE MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE
 #elif defined(COMPILE_FOR_DRISC)
-#define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
-#define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
+#define MEM_SEM_CAS_RET_BASE MEM_CCE_NOC_CAS_RET_BASE
+#define MEM_SEM_LOCK_BASE MEM_CCE_NOC_SEM_LOCK_BASE
 #define MEM_SEM_CACHED_POOL_BASE MEM_CCE_SEM_CACHED_POOL_BASE
 #define MEM_SEM_CACHED_LOCK_BASE MEM_CCE_SEM_CACHED_LOCK_BASE
 #else
@@ -322,15 +322,9 @@
 #define MEM_SEM_CACHED_LOCK_ROW MEM_DM_CACHED_SEM_LOCK_ROW
 #define MEM_SEM_CACHED_LOCK_SIZE MEM_DM_CACHED_SEM_LOCK_SIZE
 
-// Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block. A CCE's pool
-// and lock rows are not next to the other two regions, so a CCE zeroes its pool and lock rows alone.
-#if defined(COMPILE_FOR_DRISC)
-#define MEM_SEM_REGIONS_BASE MEM_SEM_CACHED_POOL_BASE
-#define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CACHED_POOL_BASE)
-#else
+// Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block.
 #define MEM_SEM_REGIONS_BASE MEM_SEM_CAS_RET_BASE
 #define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CAS_RET_BASE)
-#endif
 
 // Only DM0 needs an init-local staging area on a dispatch engine. RTA/semaphore kernel config overlays its start.
 #define MEM_DISPATCH_KERNEL_CONFIG_SIZE (2 * 1024)
@@ -540,17 +534,21 @@
 #define MEM_CCE_LOCAL_BASE (MEM_CCE_GLOBAL_BASE + MEM_CCE_GLOBAL_SIZE * (MEM_CCE_LOCAL_HARTS + 1))
 #define MEM_CCE_MAP_END (MEM_CCE_LOCAL_BASE + (MEM_CCE_LOCAL_SIZE * MEM_CCE_LOCAL_HARTS))
 #define MEM_CCE_INIT_LOCAL_L1_BASE_SCRATCH MEM_CCE_MAP_END
-// The top of the scratch holds the cached semaphore pool and its lock rows.
-#define MEM_CCE_INIT_LOCAL_L1_SCRATCH_SIZE (1 * 1024 + MEM_DM_CACHED_SEM_LOCK_SIZE)
+// The top of the scratch holds the semaphore regions.
+#define MEM_CCE_SEM_REGIONS_SIZE \
+    (MEM_NOC_CAS_RET_SIZE + MEM_NOC_SEM_LOCK_SIZE + MEM_DM_CACHED_SEM_SIZE + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_CCE_INIT_LOCAL_L1_SCRATCH_SIZE (1 * 1024 + MEM_CCE_SEM_REGIONS_SIZE)
 #define MEM_CCE_BANK_TO_NOC_SCRATCH (MEM_CCE_INIT_LOCAL_L1_BASE_SCRATCH + MEM_CCE_INIT_LOCAL_L1_SCRATCH_SIZE)
 #define MEM_CCE_BANK_TO_NOC_SIZE (MEM_BANK_TO_NOC_XY_SIZE + MEM_BANK_OFFSET_SIZE)
-// Cached semaphore pool (DM_LOCAL_CACHED) and its lock rows, in the top of the init-local scratch, laid out as on
-// worker cores: pool first, lock directly after it. The loader only copies init data there for sections linked at
-// MEM_LOCAL_BASE, and a CCE build links none.
-#define MEM_CCE_SEM_CACHED_LOCK_BASE (MEM_CCE_BANK_TO_NOC_SCRATCH - MEM_DM_CACHED_SEM_LOCK_SIZE)
-#define MEM_CCE_SEM_CACHED_POOL_BASE (MEM_CCE_SEM_CACHED_LOCK_BASE - MEM_DM_CACHED_SEM_SIZE)
-#if (MEM_CCE_SEM_CACHED_POOL_BASE % 64 != 0) || (MEM_CCE_SEM_CACHED_LOCK_BASE % 64 != 0)
-#error "Mimir CCE cached semaphore regions must start on a 64B cache line"
+// The four semaphore regions as one block in the top of the init-local scratch, in the order worker and dispatch
+// cores use: NoC CAS return slots, EXTERNAL lock words, cached pool, cached lock rows. The loader only copies
+// init data there for sections linked at MEM_LOCAL_BASE, and a CCE build links none.
+#define MEM_CCE_NOC_CAS_RET_BASE (MEM_CCE_BANK_TO_NOC_SCRATCH - MEM_CCE_SEM_REGIONS_SIZE)
+#define MEM_CCE_NOC_SEM_LOCK_BASE (MEM_CCE_NOC_CAS_RET_BASE + MEM_NOC_CAS_RET_SIZE)
+#define MEM_CCE_SEM_CACHED_POOL_BASE (MEM_CCE_NOC_SEM_LOCK_BASE + MEM_NOC_SEM_LOCK_SIZE)
+#define MEM_CCE_SEM_CACHED_LOCK_BASE (MEM_CCE_SEM_CACHED_POOL_BASE + MEM_DM_CACHED_SEM_SIZE)
+#if (MEM_CCE_NOC_CAS_RET_BASE % 64 != 0)
+#error "Mimir CCE semaphore regions must start on a 64B cache line"
 #endif
 // Written by the host after drisc.cc has copied the bank tables out of the preceding scratch
 // range. It is persistent CCE-kernel configuration, not boot code or mailbox storage.
