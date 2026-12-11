@@ -153,8 +153,14 @@ void kernel_main() {
     constexpr uint32_t TILE_HEIGHT = get_compile_time_arg_val(28);
     // Byte size of one row-major x element: x is bf16 in the row-major path.
     constexpr uint32_t X_RM_ELEM_BYTES = get_compile_time_arg_val(29);
+#ifdef UNGATED
+    // No gate read here, so this RISC reads `up`.
+    constexpr bool reads_up = true;
+#else
+    constexpr bool reads_up = reader_reads_up != 0;
+#endif
     // UP_SPLIT iff the reader multicasts up but does not read it from DRAM.
-    constexpr bool up_split = (reader_mcasts_up != 0) && (reader_reads_up == 0);
+    constexpr bool up_split = (reader_mcasts_up != 0) && !reads_up;
 
     constexpr uint32_t g_in1_block_num_tiles = per_core_N_gu * in0_block_w_gu;
     // CB block sizes are the compile-time MAX and never vary with the runtime
@@ -891,7 +897,7 @@ void kernel_main() {
                 if constexpr (reader_mcasts_up) {
                     up_block_start = cb_in1_up_obj.get_write_ptr();
                 }
-                if constexpr (reader_reads_up) {
+                if constexpr (reads_up) {
                     uint32_t l1_w_up = up_block_start;
                     // N-OOB hidden padding columns left unwritten: same rationale as the gate
                     // read above, and `up` shares gate's N split so it shares the bounds.

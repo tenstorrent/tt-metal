@@ -94,6 +94,12 @@ void kernel_main() {
     constexpr uint32_t in0_block_w_gu = get_compile_time_arg_val(17);
     constexpr uint32_t K_gate_tiles = get_compile_time_arg_val(18);
     constexpr uint32_t writer_split_up = get_compile_time_arg_val(19);
+#ifdef UNGATED
+    // The reader reads `up`; this RISC only multicasts it.
+    constexpr bool writer_reads_up = false;
+#else
+    constexpr bool writer_reads_up = true;
+#endif
     // DOWN_SPLIT: this RISC reads [down_split_k, in0_block_w_d) of each down K-block on
     // NoC 1 while the reader reads [0, down_split_k) on NoC 0. Split rather than handed
     // over wholesale because the reads are issue-bound: two RISCs issuing half each beat
@@ -309,26 +315,28 @@ void kernel_main() {
                     const uint32_t up_slot_bytes = g_in1_block_num_tiles * up_tile_bytes;
                     for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
                         ++up_seq;
-                        up_go_sem.wait_min(up_seq);
                         const uint32_t up_slot_offset = ((up_seq - 1) % kUpNumSlots) * up_slot_bytes;
-                        uint32_t l1_w_up = cb_in1_up_buf.get_write_ptr() + up_slot_offset;
-                        // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
-                        // a down K position the down matmul never reduces (the compute bounds
-                        // its K-loop by real_k_tiles), so stale L1 is dropped.
-                        for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                            GuRuns::read(
-                                noc_up,
-                                up_acc,
-                                kb * in0_block_w_gu + k,
-                                N_gate_tiles_full,
-                                up_col0,
-                                up_col_end,
-                                l1_w_up,
-                                up_tile_bytes);
-                            l1_w_up += per_core_N_gu * up_tile_bytes;
+                        if constexpr (writer_reads_up) {
+                            up_go_sem.wait_min(up_seq);
+                            uint32_t l1_w_up = cb_in1_up_buf.get_write_ptr() + up_slot_offset;
+                            // N-OOB hidden padding columns left UNWRITTEN: their up output lands on
+                            // a down K position the down matmul never reduces (the compute bounds
+                            // its K-loop by real_k_tiles), so stale L1 is dropped.
+                            for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
+                                GuRuns::read(
+                                    noc_up,
+                                    up_acc,
+                                    kb * in0_block_w_gu + k,
+                                    N_gate_tiles_full,
+                                    up_col0,
+                                    up_col_end,
+                                    l1_w_up,
+                                    up_tile_bytes);
+                                l1_w_up += per_core_N_gu * up_tile_bytes;
+                            }
+                            noc_up.async_read_barrier();
+                            up_done_sem.set(up_seq);
                         }
-                        noc_up.async_read_barrier();
-                        up_done_sem.set(up_seq);
 
                         // IN1_WRITER_MCAST: wait for the reader's gate read (mcast_go), then
                         // for the receivers to free their slots (in1_ready), multicast
