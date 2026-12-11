@@ -746,9 +746,14 @@ class OpenVDNLinearBranch(Module):
             bounds = [(lo - 1, hi - 1) for lo, hi in bounds[1 : num_frames - 1]]
         row0 = video_row + first * frame_stride
         place = dict(row0=row0, frame_stride=frame_stride)
-        # q has no conv: the feature kernel reads its whole frame slots in place (so q . state covers the slots' pad
-        # rows too, which the attention zeroes at the end).
-        query = kernels.conv_temporal_features(q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride))
+        # q has no conv: its features are computed in the fused readout (or, without it, by the feature kernel), from
+        # whole frame slots read in place (so q . state covers the slots' pad rows too, which the attention zeroes at
+        # the end).
+        fused_readout = kernels.enabled("readout")
+        if not fused_readout:
+            query = kernels.conv_temporal_features(
+                q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride)
+            )
         key = self.fused_features(k_heads, "k", frames, frame_size, **place)
         value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
@@ -769,12 +774,12 @@ class OpenVDNLinearBranch(Module):
         mark("state gather")
 
         total = q_heads.shape[-2]
-        if kernels.enabled("readout"):
-            # One kernel from q and the state to the token-major rows; the rows outside the frames stay zero in a
-            # buffer kept for the purpose (each call overwrites the same frame rows).
-            state_t = ops.split_bf16(ttnn.transpose(state, -2, -1), 2)
-            out = self._readout_rows(total, query.shape[1] * self.head_dim)
-            kernels.readout(query, state_t, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
+        if fused_readout:
+            # One kernel from the raw q rows and the fp32 state to the token-major rows (q features, the state's
+            # hi / lo split and transpose, q . state^T, RMSNorm); the rows outside the frames stay zero in a buffer
+            # kept for the purpose (each call overwrites the same frame rows).
+            out = self._readout_rows(total, q_heads.shape[-1])
+            kernels.readout_fused(q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
             mark("readout")
             return out
 

@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The fused readout from the raw q rows (stage 4: `kernels.readout_fused`) vs float64, and its device time against
+the path it replaces (q features kernel, state transpose + bf16 split, `kernels.readout`), both traced.
+test_ops_openvdn.py imports the test, so the `ops` job step runs it (`PYTEST_K=readout_fused`).
+
+Run (one chip): pytest models/tt_dit/tests/models/openvdn/test_kernels_readout_openvdn.py -s --tb=short
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.tt_dit.models.transformers.openvdn import linear_ops_openvdn as ops
+from models.tt_dit.utils import tensor
+
+FP32_PCC, FP32_RMSE = 0.99999, 0.005  # stages/README.md, as test_ops_openvdn.py
+HEAD_DIM = 128
+
+
+def _metrics(out: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    a, b = expected.detach().flatten().double(), out.detach().flatten().double()
+    cov = torch.cov(torch.stack([a, b]))
+    pcc = (cov[0, 1] / (cov[0, 0].sqrt() * cov[1, 1].sqrt())).item()
+    return pcc, (torch.nn.functional.mse_loss(a, b).sqrt() / cov[0, 0].sqrt()).item()
+
+
+def _check(name: str, out: torch.Tensor, expected: torch.Tensor, *, pcc: float, rmse: float) -> None:
+    pcc_found, rmse_found = _metrics(out, expected)
+    passed = not math.isnan(pcc_found) and pcc_found >= pcc and rmse_found <= rmse
+    logger.info(f"{name}: PCC {pcc_found:.7f} (>= {pcc}), RMSE/std {rmse_found:.2e} (<= {rmse})")
+    path = os.environ.get("OPENVDN_CHECKS")
+    if path:
+        with open(path, "a") as f:
+            for metric, value, threshold in (("pcc", pcc_found, pcc), ("rel_rmse", rmse_found, rmse)):
+                f.write(json.dumps(dict(name=name, metric=metric, value=value, threshold=threshold, passed=passed)) + "\n")
+    assert passed, f"{name}: PCC {pcc_found:.7f} < {pcc} or RMSE/std {rmse_found:.2e} > {rmse}"
+
+
+def _log_compare(name: str, out: torch.Tensor, other: torch.Tensor) -> None:
+    pcc, rmse = _metrics(out, other)
+    logger.info(f"{name}: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
+
+
+def _to_device(x: torch.Tensor, device, dtype=ttnn.float32) -> ttnn.Tensor:
+    return tensor.from_torch(x, device=device, dtype=dtype)
+TRACED_ONE_CHIP = pytest.mark.parametrize(
+    ("mesh_device", "device_params"), [((1, 1), {"trace_region_size": 200_000_000})], indirect=True
+)
+
+
+def _traced_ms(device, fn, launches: int = 20, replays: int = 5) -> float:
+    """Device time of one `fn` call: `launches` calls captured in one trace, replayed `replays` times (includes the
+    op-to-op gaps of a traced block)."""
+    fn()
+    ttnn.synchronize_device(device)
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    for _ in range(launches):
+        fn()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    start = time.perf_counter()
+    for _ in range(replays):
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+    ttnn.synchronize_device(device)
+    ms = (time.perf_counter() - start) * 1e3 / (launches * replays)
+    ttnn.release_trace(device, trace_id)
+    return ms
+
+
+@TRACED_ONE_CHIP
+def test_readout_fused_kernel(mesh_device):
+    """Production per-device shape on the frame-aligned layout: 35 frames of 1024-row slots from row 1536 of a
+    38400-row buffer, 2 heads. q is the raw projection (bf16), the state fp32; the reference rounds the normalized
+    q features to bf16 and reads out in float64. fp32 bars. Rows outside the frames must stay zero."""
+    from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    gen = torch.Generator().manual_seed(13)
+    f, h, slot, row0, total = 35, 2, 1024, 1536, 38400
+    q_rows = torch.randn(1, 1, total, h * HEAD_DIM, generator=gen).bfloat16()
+    state = torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5
+    weight = 1.0 + 0.1 * torch.randn(HEAD_DIM, generator=gen)
+
+    q = q_rows[0, 0, row0 : row0 + f * slot].double().reshape(f, slot, h, HEAD_DIM).permute(0, 2, 1, 3)
+    s = torch.nn.functional.silu(q)
+    query = torch.nn.functional.normalize(s, dim=-1, eps=1e-6).bfloat16().double()
+    x = query @ state.double().transpose(-2, -1)
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * weight.double()
+    expected = torch.zeros(total, h * HEAD_DIM, dtype=torch.float64)
+    expected[row0 : row0 + f * slot] = x.permute(0, 2, 1, 3).reshape(f * slot, h * HEAD_DIM)
+
+    q_tt = _to_device(q_rows, mesh_device, ttnn.bfloat16)
+    state_tt = _to_device(state, mesh_device)
+    w_tt = _to_device(weight.reshape(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous(), mesh_device)
+    out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    base_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused():
+        return kernels.readout_fused(q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot)
+
+    def base():  # what forward_aligned ran before: three launches and the TTNN glue around the state
+        query_tt = kernels.conv_temporal_features(q_tt, None, l2=True, rows=(f, slot, row0, slot))
+        state_t = ops.split_bf16(ttnn.transpose(state_tt, -2, -1), 2)
+        return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
+
+    fused()
+    ttnn.synchronize_device(mesh_device)
+    out = ttnn.to_torch(out_tt).double().reshape(total, -1)
+    base()
+    ttnn.synchronize_device(mesh_device)
+    base_out = ttnn.to_torch(base_tt).double().reshape(total, -1)
+
+    fused_ms = _traced_ms(mesh_device, fused)
+    base_ms = _traced_ms(mesh_device, base)
+    grid = mesh_device.compute_with_storage_grid_size()
+    logger.info(
+        f"readout fused F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, "
+        f"base (features + transpose/split + readout) {base_ms * 1e3:.1f} us, grid {grid.x}x{grid.y}"
+    )
+    _log_compare("readout_fused vs base path", out, base_out)
+    assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
+    _check("readout_fused_kernel", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+    _check("readout_base_path", base_out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
