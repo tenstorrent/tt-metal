@@ -130,8 +130,9 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
 
 void kernel_main() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
-    constexpr bool has_alpha = get_compile_time_arg_val(1) != 0;
     const uint32_t num_matrices = get_arg_val<uint32_t>(0);
+    // A core of the second set of matrices (no alpha, see delta_solve's `extra`) computes no transition.
+    const bool has_alpha = get_compile_time_arg_val(1) != 0 && get_arg_val<uint32_t>(1) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
@@ -212,7 +213,7 @@ void kernel_main() {
 
         // transition = Diag(alpha) (X + X^T) / 2 (symmetrised as the composite does; the transposed tile is transposed
         // in DST, exact): row-tile i scaled by alpha's column-broadcast tile i (fp32, exact product).
-        if constexpr (has_alpha) {
+        if (has_alpha) {
             cb_wait_front(cb_alpha, NT);
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t j = 0; j < NT; ++j) {

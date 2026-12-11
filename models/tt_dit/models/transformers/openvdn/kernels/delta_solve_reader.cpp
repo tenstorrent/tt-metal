@@ -33,8 +33,10 @@ void kernel_main() {
     const uint32_t const_addr = get_arg_val<uint32_t>(3);
     const uint32_t first = get_arg_val<uint32_t>(4);
     const uint32_t count = get_arg_val<uint32_t>(5);
+    // A core of the second set of matrices (no alpha, see delta_solve's `extra`) reads no alpha.
+    const bool alpha_here = get_arg_val<uint32_t>(6) != 0;
 
-    constexpr bool has_alpha = get_compile_time_arg_val(0) != 0;
+    const bool has_alpha = get_compile_time_arg_val(0) != 0 && alpha_here;
     constexpr auto a_args = TensorAccessorArgs<1>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto alpha_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
@@ -70,7 +72,7 @@ void kernel_main() {
 
     for (uint32_t m = first; m < first + count; ++m) {
         stream(a_buf, a, m * TILES);
-        if constexpr (has_alpha) {
+        if (has_alpha) {
             // Tile i of the alpha row holds alpha[32 i + c] in row 0, column c. The broadcast tile for rows 32 i ..
             // 32 i + 31 of the transition holds alpha[32 i + r] at every (r, c). Tiles are four 16x16 faces, row-major
             // within a face: (r, c) is at 256 * (2 (r >= 16) + (c >= 16)) + 16 (r % 16) + c % 16.

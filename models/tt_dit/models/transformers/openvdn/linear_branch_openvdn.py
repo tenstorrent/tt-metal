@@ -491,6 +491,20 @@ class OpenVDNLinearBranch(Module):
         """`_text_state`: `TEXT_STATE_SCALE * (B (I + A)^-1)` over all prompt rows as one chunk, `[1, H, d_v, d_k]`
         fp32 (`head_split`: this device's heads only, see `_head_split`). `text_beta` (`RowInputs`) replaces
         `text_x`. `channels_local`: the raw rows already hold only this device's channels of the head split."""
+        a, b = self.text_statistics(text_x, text_k_raw, text_v_raw, head_split, text_beta, channels_local)
+        _, injection = self.factor_apply(None, a, b, max_eig=1.0 + text_k_raw.shape[-2])
+        return ttnn.multiply(injection, self.TEXT_STATE_SCALE)
+
+    def text_statistics(
+        self,
+        text_x: ttnn.Tensor | None,
+        text_k_raw: ttnn.Tensor,
+        text_v_raw: ttnn.Tensor,
+        head_split: bool = False,
+        text_beta: ttnn.Tensor | None = None,
+        channels_local: bool = False,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`text_state`'s statistics `A, B` `[1, H, d, d]` fp32 (its solve left to the caller; same arguments)."""
         length = text_k_raw.shape[-2]
         local = local_channels = lambda t: t  # noqa: E731
         if head_split:
@@ -511,8 +525,7 @@ class OpenVDNLinearBranch(Module):
         else:
             beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
             a, b = self.statistics(key, value, local(beta))
-        _, injection = self.factor_apply(None, a, b, max_eig=1.0 + length)
-        return ttnn.multiply(injection, self.TEXT_STATE_SCALE)
+        return a, b
 
     def readout(
         self,
@@ -777,17 +790,18 @@ class OpenVDNLinearBranch(Module):
         local_heads = -(-self.num_local_heads // factor)
         per_frame = frame_size[0] * frame_size[1]
 
-        text_state = None
+        # The text state's statistics here; its solve rides in the frames' delta-solve launch (on cores of its own) when
+        # that is the fused kernel, instead of a launch of its own on two cores.
+        text_state = text_ab = None
+        joint_text = text is not None and kernels.enabled("solve")
         if text is not None:
             ts, te = text
-            text_state = self.text_state(
-                None,
-                rows_slice(k_heads, ts, te),
-                rows_slice(v_heads, ts, te),
-                head_split=True,
-                text_beta=rows.text_beta,
-                channels_local=True,
-            )
+            text_args = (None, rows_slice(k_heads, ts, te), rows_slice(v_heads, ts, te))
+            text_kw = dict(head_split=True, text_beta=rows.text_beta, channels_local=True)
+            if joint_text:
+                text_ab = self.text_statistics(*text_args, **text_kw)
+            else:
+                text_state = self.text_state(*text_args, **text_kw)
         mark("text state")
 
         first = 1 if skip_ends else 0
@@ -842,7 +856,14 @@ class OpenVDNLinearBranch(Module):
             alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
             alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
-        transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
+        if joint_text:
+            ta, tb = text_ab
+            transition, injection, text_injection = kernels.delta_solve(
+                a, b, alpha, max_eig=1.0 + per_frame, extra=(ta, tb, 1.0 + (text[1] - text[0]))
+            )
+            text_state = ttnn.multiply(text_injection, self.TEXT_STATE_SCALE)
+        else:
+            transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         mark("inverse")
         prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
