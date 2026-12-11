@@ -2030,3 +2030,30 @@ layer norm (fp32 DST).
 |---|---|---|---|---|---|---|
 | h to B | 74.5 ms | 49.9 | 24.6 | 52.9 | 0.99921 (0.99928) | 0.99956 |
 | **+ bf16-DST layer norms (2 frames)** | **73.9** (min 73.7) | **49.3** | 24.6 | **52.1** | **0.99923 (0.99932)** | 0.99957 |
+
+### 2026-12-11: fast-approximate GELU on the chips holding only past frames (full policy 73.9 -> 72.4 ms)
+
+The 2-frame fc1 is 96 us of matmul plus 78 us of fused GELU epilogue (the sigmoid-form tanh GELU, PACK thread,
+unoverlapped). Alone, [2048, 1152] x [1152, 4608] on 12 x 10, traced:
+
+| fc1 variant | us | PCC vs torch tanh GELU |
+|---|---|---|
+| fused tanh GELU, fp32 DST (was) | 175 | 1.000000 |
+| fused tanh GELU, bf16 DST | 200 | 0.99991 |
+| matmul, then `ttnn.gelu(variant=Tanh)` | 215 | 1.000000 |
+| matmul, then `ttnn.gelu(variant=FastLut)` | 129 | 0.99941 |
+| **fused GELU, fast approximate** | **110** | 0.99959 |
+| fused GELU, exact erf | 282 | 1.000000 |
+| matmul alone | 96 | |
+
+The tower-wide fast GELU was rejected before (image tokens 0.981 -> 0.967). Here it runs only on the chips whose frames
+are all past frames (`MemLayout.stop_at_drop`: C and D). Those frames reach the output only through their temporal K/V,
+and C / D carry the MEM critical path. The newest frame (B), A and the single-chip layout keep the tanh GELU
+(`PI07_MEM_GELU_PAST=0` restores it on C / D).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf16-DST layer norms | 73.9 ms | 49.3 | 24.6 | 52.1 | 0.99923 (0.99932) | 0.99957 |
+| **+ fast GELU on past-frame chips** | **72.4** (min 72.2) | **47.8** | 24.6 | **51.0** | 0.99916 (0.99920) | 0.99949 |
+
+The PCC cost (-0.00007) is about the spread between runs of earlier changes (0.99913-0.99923).

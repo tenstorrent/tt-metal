@@ -47,6 +47,14 @@ _LN2_CFG = (
 )
 
 
+# chips holding only past frames (MemLayout.stop_at_drop) run fc1 with the fast-approximate GELU instead of the tanh
+# form: 175 -> 110 us per 2-frame fc1 on the MEM critical path; those frames reach the output only through their
+# temporal-layer K/V. PI07_MEM_GELU_PAST=0 keeps the tanh GELU there.
+_GELU_PAST = (
+    ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0) if os.environ.get("PI07_MEM_GELU_PAST", "1") == "1" else None
+)
+
+
 def _chunks_env(name, default):
     """PI07_MEM_SDPA_PLAIN / _TEMPORAL = "frames:q,k;frames:q,k" ("" = the tower's / old defaults)"""
     v = os.environ.get(name)
@@ -112,6 +120,7 @@ class TtMemVision:
             layout = MemLayout.pairs(K, pairs, batch) if pairs else MemLayout(K, [0])
         self.tower, self.cfg, self.K, self.device, self.lay = tower, cfg, num_frames, device, layout
         self._mc_own = {}  # _mcs for chunk sizes off the tower's grid
+        self.gelu = (_GELU_PAST if layout.stop_at_drop else None) or sg._SIGLIP_GELU_ACT  # the 2-frame fc1's
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -279,7 +288,7 @@ class TtMemVision:
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=mi,
             compute_kernel_config=m.compute_kernel_config,
-            program_config=self._pc(b, self.W // 32, n, act=sg._SIGLIP_GELU_ACT),
+            program_config=self._pc(b, self.W // 32, n, act=self.gelu),
         )
         y = ttnn.linear(
             x,
