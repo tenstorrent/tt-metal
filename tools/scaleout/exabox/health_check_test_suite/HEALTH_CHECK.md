@@ -88,7 +88,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + didt_runner_daily (~7 min) | host_side + device_side | — | yes, if installed | — | ~12 min + triage + ~7 min | The scheduled fleet run |
-| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~59 min + triage + ~7 min (up to ~175 min when DIDT screens fail; tier limit 180 min); over the 30-minute fleet wall | Every test, less often |
+| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_runner_weekly (~22-32 min, up to its 120 min step timeout when ND chips get a VF sweep); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~63 min + triage + ~7 min (up to ~175 min when DIDT screens fail; tier limit 180 min); over the 30-minute fleet wall | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
@@ -165,9 +165,12 @@ recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 `daily` ends with `didt_runner_daily` and `weekly` and `full` with `didt_runner_weekly`: each runs
 [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
 `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
+determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+(`nd:noc-integrity-*`: the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in
+`tests/didt/test_noc_integrity.py`). A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
-throttled rerun after a hang). The runner resets the galaxy before each of its attempts, which is why it runs after
+throttled rerun after a hang; for the NOC screens only the VF sweep, which sweeps their non-determinism, while
+a NOC hang is reported as HANG and not swept). The runner resets the galaxy before each of its attempts, which is why it runs after
 the gtests. Its output is `<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF,
 tray and ASIC, and its hung or non-deterministic cores; the check's `details` and `data.status_json` point there.
 The check passes only when the runner exits 0, its `status.json` exists, at least one screen passed and none
@@ -175,8 +178,9 @@ failed or hung; a run that wrote no `status.json` or ran nothing is a FAIL. `pas
 The step has its own timeout (45 min daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads,
 then SIGKILL.
 
-**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
-every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
+**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~32 min when
+every screen passes (the NOC screens ~2 min each with their reset; a NOC hang adds ~3 min: its launch wait, 158 s, or less when
+the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
 only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The

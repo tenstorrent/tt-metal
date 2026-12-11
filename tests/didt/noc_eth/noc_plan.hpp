@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
+
+#include "tt_metal/tt_metal/deployment/kernels/noc_integrity_types.hpp"
+
+// What the NOC integrity test's Ethernet-source cases run, as tests/didt/test_noc_integrity.py plans it (_plan): the
+// NOC_TEST_* settings, each chip's sources and destinations, the core layouts, and the slots, waves and batches. The
+// kernel ABI comes from noc_integrity_types.hpp; the constants here mirror the Python test's.
+namespace tt::tt_metal::noc_eth {
+
+inline constexpr const char* KERNEL = "tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp";
+// Written over every result before a pass: a kernel that never starts cannot pass on old data
+inline constexpr uint32_t STATUS_STALE = 0xBAD0BAD0;
+inline constexpr uint32_t ALL_TXNS = (1u << NOC_TXNS) - 1;
+inline constexpr uint32_t NUM_ANY_TXNS = 2 * NOC_TXNS;  // a record's failing-types word: unicast or multicast types
+inline constexpr uint32_t MAX_DESTS = 64;               // destinations per kernel launch
+inline constexpr uint32_t ALIGN = 64;
+inline constexpr size_t RECORD_WORDS = NOC_RESULT_WORDS;
+inline constexpr uint32_t RECORD_BYTES = RECORD_WORDS * sizeof(uint32_t);
+inline constexpr std::array<int, 2> UNUSED_GALAXY_ETH_CHANNELS = {10, 11};  // unused by design on a Blackhole Galaxy
+inline constexpr int EXIT_WEDGED = 3;                                       // process exit code when a chip wedges
+inline constexpr int RELEASE_S = 60;  // how long a wedged run waits for the VF sweep's forces to be released
+// Multicast types 16-31 (NOC_TXN_MCAST); eth_mcast runs those without loopback, since an Ethernet sender is never
+// inside a Tensix rectangle
+inline constexpr uint32_t MCAST_TXNS = ALL_TXNS << NOC_TXNS;
+inline constexpr uint32_t MCAST_ETH_TXNS = 0x33330000;
+// An Ethernet kernel takes far more runtime args than a Tensix one, so an Ethernet sender reads its whole grid back in
+// one launch
+inline constexpr uint32_t MCAST_ETH_MAX_DESTS = 256;
+
+using Record = std::array<uint32_t, RECORD_WORDS>;
+
+enum class Case { ETH, ETH_TXNS, ETH_MCAST };
+std::string_view case_name(Case test_case);
+
+// The NOC_TEST_* settings the case reads, named, defaulted, parsed (Python's int(text, 0)) and checked as
+// test_noc_integrity.py does
+struct Settings {
+    Case test_case = Case::ETH;
+    // eth_mcast: the NOC_MCAST_SYNC_* its multicasts send around their data (NOC_TEST_MCAST_FLAGS, _ATOMICS)
+    uint32_t mcast_sync = 0;
+    int64_t iterations = 1;
+    int64_t slice_size = 4096;
+    int64_t timeout_ms = 2000;
+    int64_t packet_size = 2048;
+    int64_t burst = 8;
+    int64_t vc = 2;
+    int64_t tensix_rows = 0;
+    int64_t dram_all_nius = 0;
+    int64_t pcie = 2;
+    int64_t arc = 2;
+    int64_t x280 = 2;
+    std::optional<std::set<int64_t>> eth_channels;  // none: every channel
+    int64_t txn_mask = 0;
+    int64_t inject_txn = NOC_INJECT_ANY;
+    int64_t inject_chip = -1;
+    std::array<int64_t, 2> inject_xy = {NOC_INJECT_ANY, NOC_INJECT_ANY};
+    std::optional<std::string> inject_dest;  // NOC_TEST_INJECT_DEST as given
+    bool dry_run = false;
+    bool exit_on_hang = true;
+};
+
+// Throws on a value Python's int() rejects and on a failed check, with the Python test's message
+Settings read_settings(Case test_case);
+
+// NOC_TEST_WAIT_S as Python's float() reads it, or none when unset or empty
+std::optional<double> read_wait_s();
+
+// A destination. x, y are what the kernel gets: a core's virtual coordinate, (NOC_DEST_DRAM_BANK, bank) for a DRAM
+// bank through the firmware's bank table, NOC_DEST_PCIE for host memory, with NOC_DEST_* flags in x. Kind "mcast" is a
+// core read back after a multicast (the Python test's McastEntry).
+struct Dest {
+    std::string kind;  // "tensix", "eth", "dram", "pcie", "arc", "x280" or "mcast"
+    uint32_t x = 0;
+    uint32_t y = 0;
+    std::string label;
+    int channel = -1;  // Ethernet channel
+    std::string via;   // how a multicast reached it (" by <shape>"), after the destination in the log lines
+    // A multicast entry: its shape, e.g. "grid" ("grid leak" for the core outside that must keep its poison), its
+    // NOC_MCAST_* flags, the acks (the cores of its rectangle other than the sender) and the rectangle (virtual
+    // x0, y0, x1, y1 in NoC0 order)
+    std::string shape;
+    uint32_t flags = 0;
+    uint32_t acks = 0;
+    std::array<uint32_t, 4> rect{};
+
+    // The destination's runtime words in the kernel's argument list: NOC_MCAST_ENTRY_WORDS for a multicast entry
+    std::vector<uint32_t> words(uint32_t addr) const {
+        if (kind == "mcast") {
+            return {x | flags, y | acks << 16, addr, rect[0] | rect[1] << 8 | rect[2] << 16 | rect[3] << 24};
+        }
+        return {x, y, addr};
+    }
+};
+
+// One destination of a source, at the address this source writes there (its slot)
+struct Target {
+    std::shared_ptr<const Dest> dest;
+    uint32_t addr = 0;
+};
+
+struct Source {
+    std::string kind = "eth";
+    CoreCoord logical;
+    CoreCoord virtual_core;
+    bool active = false;
+    int channel = -1;
+    std::string name;   // as the log lines name it, e.g. "eth ch 4 [active, logical 0-4]"
+    uint32_t slot = 0;  // this source's slot in every destination, within its wave (eth_mcast: its index)
+    uint32_t wave = 0;
+    std::array<std::vector<Target>, 2> targets;  // per NOC: the destinations, then the endpoints targeted on that NOC
+};
+
+struct ChipPlan {
+    ChipId id = 0;
+    distributed::MeshCoordinate coord;
+    std::vector<Source> sources;
+    std::vector<uint32_t> golden;  // what a read-only destination (ARC) must return, after the destinations
+};
+
+// One kernel launch per NOC: a window of its senders' destinations, and the launch's name in the log lines
+struct Window {
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    std::optional<std::set<int>> senders;  // the Ethernet channels that send in the launch; none: every source
+    std::string label;
+};
+
+// Addresses on a source or destination core (core_layout): per NOC kernel a progress block, source pattern and
+// readback buffer (the same address for both NOCs unless both NOCs' kernels run at once), the result records of both
+// NOCs, and the destination slots
+struct CoreLayout {
+    std::array<uint64_t, 2> progress{};
+    uint64_t results = 0;
+    std::array<uint64_t, 2> src{};
+    std::array<uint64_t, 2> readback{};
+    uint64_t dest = 0;
+    uint64_t end = 0;
+};
+CoreLayout core_layout(
+    uint64_t base,
+    uint64_t max_dests,
+    uint64_t slice_size,
+    uint64_t num_slots,
+    uint64_t slot_bytes = 0,
+    uint32_t nocs = 1);
+
+// The Ethernet RISCs a kernel may use, from the HAL
+struct EthRisc {
+    bool active_fw_cooperative = false;
+    uint32_t active_eth_riscs = 0;
+    uint32_t idle_eth_riscs = 0;
+};
+
+struct Plan {
+    Settings p;
+    CoreCoord grid;
+    EthRisc eth_risc;
+    bool blackhole_galaxy = false;
+    std::vector<ChipId> device_ids;  // mesh order, as OpTestBase's device_ids
+    std::vector<ChipPlan> chips;     // mesh coordinate order
+    std::map<ChipId, size_t> chip_index;
+    uint32_t txn_mask = 0;
+    bool mcast = false;          // eth_mcast: every Ethernet core multicasts to the Tensix grid
+    uint32_t mcast_sync = 0;     // what the multicasts send around their data (NOC_MCAST_SYNC_*)
+    bool nocs_together = false;  // each launch runs its NOC0 and NOC1 kernels at once
+    uint32_t role_slots = 0;     // eth_mcast: a slot per source in every Tensix core, per NOC when both run at once
+    uint32_t slot_bytes = 0;     // a slot: the slice, and the multicast flag and counter after it
+    uint32_t max_dests = 0;
+    uint32_t num_slots = 0;
+    uint32_t num_waves = 0;
+    std::array<std::vector<Window>, 2> windows;
+    CoreLayout eth_layout;
+    CoreLayout tensix_layout;
+    uint32_t dram_base = 0;
+    // The Tensix L1 and DRAM regions, alive for the whole test
+    std::shared_ptr<distributed::MeshBuffer> tensix_buffer;
+    std::shared_ptr<distributed::MeshBuffer> dram_buffer;
+
+    const ChipPlan& chip(ChipId id) const { return chips.at(chip_index.at(id)); }
+    // (source index, its destination count in the batch) for the sources of a wave with work in this batch
+    std::vector<std::pair<size_t, uint32_t>> batch_sources(
+        const ChipPlan& chip, uint32_t noc, uint32_t wave, uint32_t batch) const;
+    // Where an Ethernet source's kernel on noc records its first result of the batch
+    uint64_t results_addr(uint32_t noc, uint32_t batch) const;
+    // (processor, NOC) of an Ethernet kernel in pass noc
+    std::pair<uint32_t, uint32_t> eth_risc_noc(bool active, uint32_t noc) const;
+    uint32_t kernel_noc(const Source& s, uint32_t noc) const { return eth_risc_noc(s.active, noc).second; }
+    // A pair's "noc <pass>", plus the NOC its kernel used where that is the other one
+    std::string noc_label(const Source& s, uint32_t noc) const;
+    // The NOCs whose launches start a pass's loop (NOC0 alone when both run at once), and those a launch runs on
+    std::vector<uint32_t> pass_nocs() const;
+    std::vector<uint32_t> launch_nocs(uint32_t noc) const;
+    // "pass <p> NOC<n>[ wave <w>/<W>] batch <b>[ (<label>)]" (b from 0); "NOC0+1" for a launch on both NOCs
+    std::string where(int64_t passes, const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const;
+    std::string where(int64_t passes, uint32_t noc, uint32_t wave, uint32_t batch) const {
+        return where(passes, std::vector<uint32_t>{noc}, wave, batch);
+    }
+    // "batch <b>/<n>[ (<label>)]" (b from 1)
+    std::string batch_str(uint32_t noc, uint32_t batch) const;
+    // A pair on an Ethernet channel a Blackhole Galaxy leaves unused by design: only a warning
+    bool unused(const Source& s, const Dest& d) const;
+};
+
+// Plans the case on mesh, allocates its Tensix L1 and DRAM regions and logs the run's description
+Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings);
+
+}  // namespace tt::tt_metal::noc_eth
