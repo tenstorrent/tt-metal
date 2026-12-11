@@ -883,16 +883,28 @@ class OpenVDNLinearBranch(Module):
             alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
             alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
+        # The one-tile-per-core scan takes the transition already split by the delta solve.
+        split_scan = kernels.enabled("solve") and kernels.enabled("scan") and kernels.enabled("scan2")
         if joint_text:
             ta, tb = text_ab
             transition, injection, text_injection = kernels.delta_solve(
-                a, b, alpha, max_eig=1.0 + per_frame, extra=(ta, tb, 1.0 + (text[1] - text[0]))
+                a,
+                b,
+                alpha,
+                max_eig=1.0 + per_frame,
+                extra=(ta, tb, 1.0 + (text[1] - text[0])),
+                split_transition=split_scan,
             )
             text_state = ttnn.multiply(text_injection, self.TEXT_STATE_SCALE)
+        elif split_scan:
+            transition, injection = kernels.delta_solve(a, b, alpha, max_eig=1.0 + per_frame, split_transition=True)
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         mark("inverse")
-        prefix, suffix = self.scan(transition, injection, text_state)
+        if split_scan:
+            prefix, suffix = kernels.frame_scan_split(transition, injection, text_state=text_state)
+        else:
+            prefix, suffix = self.scan(transition, injection, text_state)
         mark("scans")
         if fused_alpha:
             state = kernels.state_gather(prefix, suffix, log_alpha, bounds, first=first, text_state=text_state)

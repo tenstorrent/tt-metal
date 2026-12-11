@@ -32,7 +32,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,convkv,readout,stats,alpha")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -122,7 +122,8 @@ def delta_solve(
     max_eig: float,
     iterations: int | None = None,
     extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
-) -> tuple[ttnn.Tensor | None, ttnn.Tensor] | tuple[ttnn.Tensor | None, ttnn.Tensor, ttnn.Tensor]:
+    split_transition: bool = False,
+) -> tuple:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
     a, b: `[..., 128, 128]` fp32 tiled, interleaved. alpha_rows: `[..., 1, 128]` fp32 tiled (`ops.rows_to_heads`), or
@@ -132,7 +133,10 @@ def delta_solve(
     `extra = (a2, b2, max_eig2)`: a second set of matrices without alpha (the text state's), solved in the same launch
     on cores of their own (each with its own start `c`, all with the larger iteration count: the count only depends
     on the worst start `1 - c`, so the second set converges no later); `b2 inv2` is returned third. One launch instead
-    of two, and the second set rides beside the first instead of running alone on a few cores."""
+    of two, and the second set rides beside the first instead of running alone on a few cores.
+
+    `split_transition`: the transition comes out as its bf16 hi / lo parts (a pair of `[..., 128, 128]` bf16 tensors,
+    the split the scan's matmuls take), so `frame_scan` need not split it again at every step on every core."""
     device = a.device()
     shape = list(a.shape)
     assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
@@ -145,7 +149,13 @@ def delta_solve(
     c, default_iterations = solve_start(max_eig)
     constants = _solve_constants(device, c)
     injection = _empty(device, shape)
-    transition = _empty(device, shape) if has_alpha else injection
+    split = split_transition and has_alpha
+    if split:
+        transition = ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        transition_lo = ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        transition = _empty(device, shape) if has_alpha else injection
+        transition_lo = injection  # unused
     alpha = alpha_rows if has_alpha else constants
 
     work = _split_work(device, units)
@@ -179,7 +189,14 @@ def delta_solve(
                 n,
                 alpha_here,
             ]
-            writer_rt[core.x][core.y] = [str_.buffer_address(), sinj.buffer_address(), first, n, alpha_here]
+            writer_rt[core.x][core.y] = [
+                str_.buffer_address(),
+                sinj.buffer_address(),
+                first,
+                n,
+                alpha_here,
+                transition_lo.buffer_address(),
+            ]
             compute_rt[core.x][core.y] = [n, alpha_here]
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
@@ -198,6 +215,8 @@ def delta_solve(
         _cb(15, bf16, 16, cores),  # B lo
         _cb(16, f32, 2, cores),  # transition out
         _cb(17, f32, 2, cores),  # injection out
+        _cb(18, bf16, 16, cores),  # transition hi out (split_transition)
+        _cb(19, bf16, 16, cores),  # transition lo out
     ]
     for x32, x_hi, x_lo in ((7, 10, 11), (20, 21, 22)):  # X, two sets
         cbs += [_cb(x32, f32, 16, cores), _cb(x_hi, bf16, 16, cores), _cb(x_lo, bf16, 16, cores)]
@@ -214,7 +233,7 @@ def delta_solve(
             kernel_source=f"{KERNEL_DIR}/delta_solve_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[int(has_alpha)] + _accessor_args(transition, injection),
+            compile_time_args=[int(has_alpha), int(split)] + _accessor_args(transition, injection, transition_lo),
             runtime_args=writer_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -222,19 +241,21 @@ def delta_solve(
             kernel_source=f"{KERNEL_DIR}/delta_solve_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[iterations, int(has_alpha)],
+            compile_time_args=[iterations, int(has_alpha), int(split)],
             runtime_args=compute_rt,
             config=_compute_config([0, 1, 2, 3, 6, 7, 20]),
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
+    io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + ([transition_lo] if split else [])
+    io += [injection]
     if extra is not None:
         io += [a2, b2, constants2, injection2]
     ttnn.generic_op(io, program)
+    out = (transition, transition_lo) if split else (transition if has_alpha else None)
     if extra is not None:
-        return (transition if has_alpha else None), injection, injection2
-    return (transition if has_alpha else None), injection
+        return out, injection, injection2
+    return out, injection
 
 
 # ---------------------------------------------------------------------------------------------- frame statistics
@@ -723,6 +744,100 @@ def state_gather(
 
 
 # ---------------------------------------------------------------------------------------------- frame scan
+
+_scan_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
+
+
+def frame_scan_split(
+    transition: tuple[ttnn.Tensor, ttnn.Tensor],
+    injection: ttnn.Tensor,
+    *,
+    text_state: ttnn.Tensor | None = None,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """`frame_scan` with one output tile per core: core (head, direction, row block, column tile) carries one tile of
+    the state through the frames, the four cores of a row block exchanging their new tiles every step
+    (`frame_scan2_*.cpp`). transition: the delta solve's `split_transition` parts `[F, H, 128, 128]` bf16 hi, lo;
+    injection `[F, H, 128, 128]` fp32; text_state `[1, H, 128, 128]` fp32 or None. Returns the prefix and suffix
+    banks, fp32. Same arithmetic as `frame_scan`."""
+    t_hi, t_lo = transition
+    device = injection.device()
+    shape = list(injection.shape)
+    frames, heads = shape[0], shape[1]
+    assert shape[2:] == [128, 128] and list(t_hi.shape) == list(t_lo.shape) == shape
+    assert t_hi.dtype == t_lo.dtype == ttnn.bfloat16 and injection.dtype == ttnn.float32
+    has_start = text_state is not None
+    updates = frames if has_start else frames - 1
+    units = heads * 2 * 16
+    grid = device.compute_with_storage_grid_size()
+    assert units <= grid.x * grid.y, f"frame_scan_split: {units} cores needed"
+    prefix, suffix = _empty(device, shape), _empty(device, shape)
+    start = text_state if has_start else injection
+
+    key = (id(device), tuple(shape), has_start)
+    if key not in _scan_programs:
+        cores, core_set = _cores(device, units)
+        noc = [device.worker_core_from_logical_core(core) for core in cores]
+        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, core in enumerate(cores):
+            head, rest = divmod(i, 32)
+            reverse, rc = divmod(rest, 16)
+            r, c = divmod(rc, 4)
+            common = [head, reverse, r, c, frames, heads, updates]
+            reader_rt[core.x][core.y] = common
+            row0 = i - c
+            peers = []
+            for p in range(4):
+                peers += [noc[row0 + p].x, noc[row0 + p].y]
+            writer_rt[core.x][core.y] = common + peers
+            compute_rt[core.x][core.y] = [updates]
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        cbs = [
+            _cb(0, bf16, 16, core_set),  # T column, two updates
+            _cb(1, f32, 2, core_set),  # J tile
+            _cb(2, f32, 1, core_set),  # seed tile
+            _cb(3, bf16, 16, core_set),  # inbox, two halves (written by the row peers)
+            _cb(6, f32, 1, core_set),  # new tile
+            _cb(8, bf16, 1, core_set),  # new tile hi
+            _cb(9, bf16, 1, core_set),  # new tile lo
+            _cb(16, f32, 2, core_set),  # bank out
+        ]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/frame_scan2_reader.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(has_start)] + _accessor_args(t_hi, t_lo, injection, start),
+                runtime_args=reader_rt,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/frame_scan2_writer.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(has_start)] + _accessor_args(prefix),
+                runtime_args=writer_rt,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/frame_scan2_compute.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(has_start)],
+                runtime_args=compute_rt,
+                config=_compute_config([1, 2, 6]),
+            ),
+        ]
+        semaphores = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+        prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+        _scan_programs[key] = (device, prog)
+    prog = _scan_programs[key][1]
+    prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (t_hi, t_lo, injection, start)]
+    # The forward cores write the prefix bank, the reverse ones the suffix (the writer picks by its direction).
+    prog.kernels[1].common_runtime_args = [prefix.buffer_address(), suffix.buffer_address()]
+    io = [t_hi, t_lo, injection] + ([text_state] if has_start else []) + [prefix, suffix]
+    ttnn.generic_op(io, prog)
+    return prefix, suffix
 
 
 def frame_scan(
