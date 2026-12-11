@@ -28,8 +28,11 @@
 #      layers, none below 78); HEAD (bf16 | bfp8: the drafter's step head, default bf16); BLOCK_MAX (7); PASS_BASE_MS
 #      (27.2) and PASS_ROW_MS (0.5: measured decode pass plane in the serving loop, ms); ACCEPT (hy4_s4: the acceptance
 #      histogram the row rule's gains are of, the plugin's ACCEPT_HIST); DFLY_D0_S (0.0031) and DFLY_STEP_S (0: draft
-#      section cost in the serving loop, s); GRID (512); PARK (1 | 0); OUT (default $HY4_HOST_ROOT/hy4/serve_runs/<log-name>/server); EXTRA_ENV ("HY4_A=1 HY4_B=2":
-#      switches set after the form's); HY4_KBUILD and HY4_PLUGIN (serve_engine_board.sh's and the plugin finder's).
+#      section cost in the serving loop, s); GRID (512); PARK (1 | 0); OUT (default $HY4_HOST_ROOT/hy4/serve_runs/<log-name>/server);
+#      SWITCHES (model-build switches file, default hy4.env beside this file; "none": no switch file, the build's
+#      defaults; exported for both forms before EXTRA_ENV; if the caller's shell sets one of its names to another
+#      value, the file wins and the script prints one line); EXTRA_ENV ("HY4_A=1 HY4_B=2": switches set after the
+#      form's and SWITCHES); HY4_KBUILD and HY4_PLUGIN (serve_engine_board.sh's and the plugin finder's).
 #      DRY=1: print the environment this script sets and the server's command, start nothing.
 #      Every other HY4_* variable of the caller's shell (a switch of the preview's form of record, r30.env's, ...)
 #      passes into the build: DRY prints each as "inherited NAME=value", a start as one line; HY4_MLP2_PRE without
@@ -72,6 +75,20 @@ if [ "$FORM" = dfly2 ]; then
     export HY4_DM_WALK=1 HY4_DM_PACK=1
     SET+=(HY4_DM_WALK HY4_DM_PACK)
 fi
+SWITCHES=${SWITCHES:-$HERE/hy4.env}
+OVERRIDDEN=()
+if [ "$SWITCHES" != none ]; then
+    [ -r "$SWITCHES" ] || { echo "[hy4] no switch file $SWITCHES (SWITCHES)"; exit 2; }
+    while IFS= read -r kv || [ -n "$kv" ]; do
+        case "$kv" in '' | '#'*) continue ;; esac
+        k=${kv%%=*}; v=${kv#*=}
+        if [ -n "${!k+x}" ] && [ "${!k}" != "$v" ]; then
+            OVERRIDDEN+=("$k:${!k}->$v")
+        fi
+        export "$kv"; SET+=("$k")
+    done < "$SWITCHES"
+fi
+[ ${#OVERRIDDEN[@]} = 0 ] || echo "[hy4] $SWITCHES overrode the caller's shell (use EXTRA_ENV to override): ${OVERRIDDEN[*]}"
 for kv in ${EXTRA_ENV:-}; do export "$kv"; SET+=("${kv%%=*}"); done
 if [ "${HY4_MLP2_PRE:-0}" != 0 ] && [ -z "${HY4_MLP2_PRE_TABLE:-}" ]; then
     echo "[hy4] HY4_MLP2_PRE=$HY4_MLP2_PRE without HY4_MLP2_PRE_TABLE: the default table holds the preview's pick counts;" \

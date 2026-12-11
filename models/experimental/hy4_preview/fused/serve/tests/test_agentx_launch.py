@@ -95,8 +95,8 @@ def dry(tmp_path, more=(), **env):
     return envs, cmd
 
 
-def switch_file():
-    lines = [line.strip() for line in (AGENTX / "r30.env").read_text().splitlines()]
+def switch_file(name="r30.env"):
+    lines = [line.strip() for line in (AGENTX / name).read_text().splitlines()]
     return dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
 
 
@@ -294,13 +294,24 @@ export HY4_DM_SPLIT=tp8g4 PREFILL_TTNN_CACHE=$HY4_HOST_ROOT/prefill-cache-hy4
 unset HY4_MTP_STREAMS HY4_MTP_SHARED_STREAMS HY4_MTP_TABLE_DIR HY4_MLP2_PRE HY4_MLP2_PRE_TABLE
 """
 HY4_CALLERS = CALLERS + ("FORM", "HEAD", "LAYERS", "SHARED", "BLOCK_MAX", "MAX_POSITIONS", "ACCEPT", "HY4_FAMILY")
-HY4_CALLERS += ("HY4_HF_MODEL", "HY4_FAMILY_KEEP", "PASS_BASE_MS", "PASS_ROW_MS", "DFLY_D0_S", "DFLY_STEP_S")
+HY4_CALLERS += (
+    "HY4_HF_MODEL",
+    "HY4_FAMILY_KEEP",
+    "PASS_BASE_MS",
+    "PASS_ROW_MS",
+    "DFLY_D0_S",
+    "DFLY_STEP_S",
+    "SWITCHES",
+)
 
 
 def dry_hy4(tmp_path, more=(), **env):
     family = tmp_path / "family.sh"
     family.write_text(FAMILY)
-    base = {k: v for k, v in os.environ.items() if k not in HY4_CALLERS and not k.startswith("HY4_DFLY")}
+    hy4_sw = set(switch_file("hy4.env"))
+    base = {
+        k: v for k, v in os.environ.items() if k not in HY4_CALLERS and k not in hy4_sw and not k.startswith("HY4_DFLY")
+    }
     # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
     # bearer:disable python_lang_os_command_injection
     run = subprocess.run(
@@ -333,12 +344,21 @@ def test_the_hy4_serve_script(tmp_path):
     server as serve_r30.sh's; the DFly2 form (the drafter on the device, blocks of up to 7 rows, the walk and the
     packs) by default, the plain form without drafts; 6 layers without shared layers."""
     envs, cmd, engine, cfg = dry_hy4(tmp_path)
+    hy4_switches = switch_file("hy4.env")
+    assert len(hy4_switches) == 16 and all(envs[k] == v for k, v in hy4_switches.items())
     assert envs["HY4_FAMILY"] == "hy4" and envs["HY4_HF_MODEL"] == f"{tmp_path}/models/Hy4"
     assert envs["HY4_MOE_STREAMS"] == f"{tmp_path}/w/moe" and envs["HY4_SHARED_STREAMS"] == f"{tmp_path}/w/moe_shared"
     assert (
         envs["HY4_DM_WALK"] == "1" and envs["HY4_DM_PACK"] == "1" and envs["HY4_DFLY2_WEIGHTS"] == f"{tmp_path}/w/dfly2"
     )
-    assert not {"HY4_MTP_SHARED_STREAMS", "HY4_MTP_TABLE_DIR", "HY4_MLP2_PRE_TABLE", "HY4_PROMPT_ENTRIES"} & set(envs)
+    assert not {
+        "HY4_MTP_SHARED_STREAMS",
+        "HY4_MTP_TABLE_DIR",
+        "HY4_MLP2_PRE_TABLE",
+        "HY4_PROMPT_ENTRIES",
+        "HY4_SITE_SPLIT",
+        "HY4_MLP2_PRE",
+    } & set(envs)
     assert cmd[0].endswith("/serve_engine_board.sh") and cmd[1:3] == ["hy4_test", "18998"]
     assert "draft_steps" not in engine and engine["dfly2"] == "bf16" and engine["block_max"] == "7"
     assert engine["layers"] == "78" and engine["max_positions"] == "1048576"
@@ -358,9 +378,16 @@ def test_the_hy4_serve_script(tmp_path):
     assert (ov_engine["pass_base_ms"], ov_engine["pass_row_ms"]) == ("25.2", "0.501")
     assert (ov_cfg["accept"], ov_cfg["dfly_d0_s"], ov_cfg["dfly_step_s"]) == ("hy4_s123", "0.0023", "0.00035")
     envs, cmd, engine, cfg = dry_hy4(tmp_path, FORM="plain", LAYERS="6", HEAD="bfp8")
+    assert all(envs[k] == v for k, v in hy4_switches.items())
     assert "HY4_DM_WALK" not in envs and not {"dfly2", "block_max", "draft_steps", "shared_layers"} & set(engine)
     assert engine["layers"] == "6" and (engine["pass_base_ms"], engine["pass_row_ms"]) == ("27.2", "0.5")
     assert cfg["block_max"] == "1" and not {"dfly2", "accept", "dfly_d0_s", "dfly_step_s"} & set(cfg)
+    none_envs, _, _, _ = dry_hy4(tmp_path, SWITCHES="none")
+    assert not (set(hy4_switches) & set(none_envs))
+    assert none_envs["HY4_DM_WALK"] == "1" and none_envs["HY4_DM_PACK"] == "1"
+    ov_envs, _, _, _ = dry_hy4(tmp_path, EXTRA_ENV="HY4_LINK2=2 HY4_PREFILL_SHORT=512")
+    assert ov_envs["HY4_LINK2"] == "2" and ov_envs["HY4_PREFILL_SHORT"] == "512"
+    assert all(ov_envs[k] == v for k, v in hy4_switches.items() if k not in ("HY4_LINK2", "HY4_PREFILL_SHORT"))
     _, cmd, engine, _ = dry_hy4(tmp_path, more=("--engine-arg", "layers=6"), LAYERS="6", HEAD="bfp8", SHARED="1,2")
     assert engine["dfly2"] == "bfp8" and engine["shared_layers"] == "[1,2]" and cmd[-2:] == ["--engine-arg", "layers=6"]
 
@@ -373,7 +400,11 @@ def test_the_hy4_serve_script_refuses_what_it_does_not_know(tmp_path):
     family = tmp_path / "family.sh"
     family.write_text(FAMILY)
     base = {k: v for k, v in os.environ.items() if k not in HY4_CALLERS}
-    for env, text in (({"FORM": "mtp"}, "FORM=mtp: dfly2 or plain"), ({"HEAD": "fp8"}, "HEAD=fp8: bf16 or bfp8")):
+    for env, text in (
+        ({"FORM": "mtp"}, "FORM=mtp: dfly2 or plain"),
+        ({"HEAD": "fp8"}, "HEAD=fp8: bf16 or bfp8"),
+        ({"SWITCHES": str(tmp_path / "missing.env")}, "no switch file"),
+    ):
         # bearer:disable python_lang_os_command_injection
         run = subprocess.run(
             ["bash", str(AGENTX / "serve_hy4.sh"), "hy4_test", "18998"],
@@ -421,7 +452,12 @@ def test_the_hy4_serve_script_and_the_callers_shell(tmp_path):
     listed ("inherited"); HY4_MLP2_PRE without a table of its own is refused."""
     family = tmp_path / "family.sh"
     family.write_text(FAMILY_STRICT)
-    base = {k: v for k, v in os.environ.items() if k not in HY4_CALLERS and not k.startswith(("HY4_DFLY", "HY4_LINK"))}
+    hy4_sw = set(switch_file("hy4.env"))
+    base = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in HY4_CALLERS and k not in hy4_sw and k != "HY4_SITE_SPLIT" and not k.startswith("HY4_DFLY")
+    }
 
     def run(**env):
         # bearer:disable python_lang_os_command_injection
@@ -436,10 +472,17 @@ def test_the_hy4_serve_script_and_the_callers_shell(tmp_path):
     other = run(HY4_HF_MODEL="/elsewhere/Hy4-preview")
     assert other.returncode == 2 and "unbound" not in other.stderr, other.stdout + other.stderr
     assert "[family] HY4_FAMILY=hy4 but HY4_HF_MODEL=/elsewhere/Hy4-preview" in other.stdout
-    kept = run(HY4_HF_MODEL="/elsewhere/Hy4-preview", HY4_FAMILY_KEEP="HY4_HF_MODEL", HY4_LINK2="1")
+    kept = run(HY4_HF_MODEL="/elsewhere/Hy4-preview", HY4_FAMILY_KEEP="HY4_HF_MODEL", HY4_SITE_SPLIT="1", HY4_LINK2="1")
     assert kept.returncode == 0, kept.stdout + kept.stderr
-    assert "env HY4_HF_MODEL=/elsewhere/Hy4-preview" in kept.stdout and "inherited HY4_LINK2=1" in kept.stdout
+    assert "env HY4_HF_MODEL=/elsewhere/Hy4-preview" in kept.stdout and "inherited HY4_SITE_SPLIT=1" in kept.stdout
+    assert "env HY4_LINK2=4" in kept.stdout and "inherited HY4_LINK2" not in kept.stdout
+    assert "overrode the caller's shell" in kept.stdout and "HY4_LINK2:1->4" in kept.stdout
     assert "inherited HY4_HF_MODEL" not in kept.stdout and "inherited HY4_FAMILY_KEEP" not in kept.stdout
+    same = run(HY4_LINK2="4")
+    assert same.returncode == 0 and "env HY4_LINK2=4" in same.stdout
+    assert "inherited HY4_LINK2" not in same.stdout and "overrode the caller's shell" not in same.stdout
+    no_sw = run(SWITCHES="none", HY4_LINK2="1")
+    assert no_sw.returncode == 0 and "inherited HY4_LINK2=1" in no_sw.stdout and "env HY4_LINK2=" not in no_sw.stdout
     pre = run(EXTRA_ENV="HY4_MLP2_PRE=6")
     assert pre.returncode == 2 and "HY4_MLP2_PRE=6 without HY4_MLP2_PRE_TABLE" in pre.stdout, pre.stdout
     table = run(EXTRA_ENV=f"HY4_MLP2_PRE=6 HY4_MLP2_PRE_TABLE={tmp_path}/t.pt")

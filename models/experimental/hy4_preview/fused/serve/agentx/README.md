@@ -42,7 +42,8 @@ The model-build switches are the same 35, and the scheduler's settings are the s
 | `serve_r30.sh` | starts the server: the model-build switches, the engine arguments, the scheduler's settings |
 | `r30.env` | the 35 model-build switches of the form, r29's (a 36th, `HY4_MLP2_PRE_TABLE`, is set by `serve_r30.sh`) |
 | `run_r30.sh` | one run: the store cleared, the settings read back from `/stats` (set through `/admin` only where they differ), then the client |
-| `serve_hy4.sh`, `run_hy4.sh` | the `tencent/Hy4` companions (DFly2 or plain; `run_hy4.sh` keeps the server's `block_max` and logs `draft_stats.py`) |
+| `serve_hy4.sh`, `run_hy4.sh` | the `tencent/Hy4` companions (DFly2 or plain; `serve_hy4.sh` loads `SWITCHES`, default `hy4.env`, for both forms before `EXTRA_ENV`, `SWITCHES=none` for none; `run_hy4.sh` keeps the server's `block_max` and logs `draft_stats.py`) |
+| `hy4.env` | the 16 default model-build switches for `tencent/Hy4` (5 prefill, 11 decode; measured 2026-12-10 at 78 layers, `dfly2`: 74.4 tokens/s/user, 50.6 E2E) |
 | `draft_stats.py` | speculative-decoding / walk summary line and result table across preview MTP, official DFly2, and plain run directories |
 | `agentx_client.sh` | the client command with every argument written out (no helper of another kit) |
 | `prepare_mtp_shared.py` | writes the draft (MTP) layer's expert files in the shared order (needed) |
