@@ -256,17 +256,55 @@ def frame_statistics(
         beta_layout = (row0 // TILE, stride // TILE, math.ceil(beta.shape[-1] / TILE), heads, beta.shape[-1])
     a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
 
+    # The programs depend only on shapes and options; buffer addresses go in as common runtime args, set per call, so
+    # an eager call does not rebuild one descriptor per head-split position.
+    cache_key = (
+        id(device),
+        tuple(key.shape),
+        tuple(beta.shape),
+        beta_layout,
+        head0,
+        head_split,
+        chunk,
+        batch,
+        row_mop,
+        reader_noc0,
+    )
+    if cache_key not in _frame_stats_programs:
+        _frame_stats_programs[cache_key] = (
+            device,
+            _frame_stats_mesh_program(
+                key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0
+            ),
+        )
+    mesh = _frame_stats_programs[cache_key][1]
+    reader_common = [key.buffer_address(), value.buffer_address(), beta.buffer_address()]
+    writer_common = [a.buffer_address(), b.buffer_address()]
+    for _, prog in mesh:
+        prog.kernels[0].common_runtime_args = reader_common
+        prog.kernels[1].common_runtime_args = writer_common
+    ttnn.generic_op([key, value, beta, a, b], mesh)
+    return a, b
+
+
+#: frame-statistics mesh programs by shape and options; the device is held so its id is not reused.
+_frame_stats_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.MeshProgramDescriptor]] = {}
+
+
+def _frame_stats_mesh_program(
+    key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0
+) -> ttnn.MeshProgramDescriptor:
+    """One program per head-split position (the whole mesh without `head_split`)."""
+    device = key.device()
+    frames, heads = key.shape[0], key.shape[1]
     work = _split_work(device, frames * heads)
     _, cores = _cores(device, len(work))
+    row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
 
     def program(first_head: int) -> ttnn.ProgramDescriptor:
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
         for core, first, n in work:
             reader_rt[core.x][core.y] = [
-                key.buffer_address(),
-                value.buffer_address(),
-                beta.buffer_address(),
                 first,
                 n,
                 rows,
@@ -279,26 +317,27 @@ def frame_statistics(
                 beta_heads,
                 batch,
             ]
-            writer_rt[core.x][core.y] = [a.buffer_address(), b.buffer_address(), first, n]
+            writer_rt[core.x][core.y] = [first, n]
             compute_rt[core.x][core.y] = [n, rt]
-        return _frame_stats_program(
+        prog = _frame_stats_program(
             key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0
         )
+        prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+        return prog
 
-    io = [key, value, beta, a, b]
-    if head_split is None:
-        ttnn.generic_op(io, program(head0))
-        return a, b
-    axis, per_position = head_split
     shape = list(device.shape)
     mesh = ttnn.MeshProgramDescriptor()
+    if head_split is None:
+        whole = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))
+        mesh[whole] = program(head0)
+        return mesh
+    axis, per_position = head_split
     for p in range(shape[axis]):
         lo, hi = [0, 0], [shape[0] - 1, shape[1] - 1]
         lo[axis] = hi[axis] = p
         where = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*lo), ttnn.MeshCoordinate(*hi))
         mesh[where] = program(head0 + p * per_position)
-    ttnn.generic_op(io, mesh)
-    return a, b
+    return mesh
 
 
 def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0):

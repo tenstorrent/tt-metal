@@ -5,7 +5,8 @@
 // Writer for frame_stats_compute.cpp: per unit u, A's 16 fp32 tiles (row-major) then B's 16, into `[F, H, 128, 128]`
 // fp32 tiled a and b (unit u = f H + h, pages u 16 ..).
 //
-// Compile-time args: the tensor accessor args of a, b. Runtime args: a, b addresses, first unit, number of units.
+// Compile-time args: the tensor accessor args of a, b. Common runtime args: a, b addresses. Runtime args: first unit,
+// number of units.
 
 #include <stdint.h>
 
@@ -20,10 +21,10 @@ constexpr uint32_t TILES = 16;
 }  // namespace
 
 void kernel_main() {
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t b_addr = get_arg_val<uint32_t>(1);
-    const uint32_t first = get_arg_val<uint32_t>(2);
-    const uint32_t count = get_arg_val<uint32_t>(3);
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t first = get_arg_val<uint32_t>(0);
+    const uint32_t count = get_arg_val<uint32_t>(1);
 
     constexpr auto a_args = TensorAccessorArgs<0>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();

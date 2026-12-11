@@ -14,7 +14,8 @@
 // frame slot. Only the two faces holding the column are read.
 //
 // Compile-time args: the tensor accessor args of key, value, beta.
-// Runtime args: key, value, beta addresses, first unit, number of units, S (rows), RT (row tiles), row_tile0,
+// Common runtime args: key, value, beta addresses.
+// Runtime args: first unit, number of units, S (rows), RT (row tiles), row_tile0,
 // stride_tiles, width (beta column tiles), units_per_frame, head0, heads (beta's real heads), batch (row tiles
 // read per barrier, dividing the compute's chunk).
 
@@ -38,20 +39,20 @@ constexpr uint32_t FACE_ROW_ELEMS = 16;
 }  // namespace
 
 void kernel_main() {
-    const uint32_t k_addr = get_arg_val<uint32_t>(0);
-    const uint32_t v_addr = get_arg_val<uint32_t>(1);
-    const uint32_t beta_addr = get_arg_val<uint32_t>(2);
-    const uint32_t first = get_arg_val<uint32_t>(3);
-    const uint32_t count = get_arg_val<uint32_t>(4);
-    const uint32_t rows = get_arg_val<uint32_t>(5);
-    const uint32_t rt = get_arg_val<uint32_t>(6);
-    const uint32_t row_tile0 = get_arg_val<uint32_t>(7);
-    const uint32_t stride_tiles = get_arg_val<uint32_t>(8);
-    const uint32_t width = get_arg_val<uint32_t>(9);
-    const uint32_t units_per_frame = get_arg_val<uint32_t>(10);
-    const uint32_t head0 = get_arg_val<uint32_t>(11);
-    const uint32_t heads = get_arg_val<uint32_t>(12);
-    const uint32_t BATCH = get_arg_val<uint32_t>(13);  // row tiles per barrier (<= 4: the scratch holds their faces)
+    const uint32_t k_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t v_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t beta_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t first = get_arg_val<uint32_t>(0);
+    const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t rows = get_arg_val<uint32_t>(2);
+    const uint32_t rt = get_arg_val<uint32_t>(3);
+    const uint32_t row_tile0 = get_arg_val<uint32_t>(4);
+    const uint32_t stride_tiles = get_arg_val<uint32_t>(5);
+    const uint32_t width = get_arg_val<uint32_t>(6);
+    const uint32_t units_per_frame = get_arg_val<uint32_t>(7);
+    const uint32_t head0 = get_arg_val<uint32_t>(8);
+    const uint32_t heads = get_arg_val<uint32_t>(9);
+    const uint32_t BATCH = get_arg_val<uint32_t>(10);  // row tiles per barrier (<= 4: the scratch holds their faces)
 
     constexpr auto k_args = TensorAccessorArgs<0>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
