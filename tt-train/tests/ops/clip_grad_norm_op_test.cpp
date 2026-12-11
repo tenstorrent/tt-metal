@@ -38,6 +38,7 @@ class ClipGradNormOpTest : public test_utils::DeviceSuiteTest {};
 
 std::vector<ttnn::Tensor> make_mixed_grads(ttnn::DataType dtype, uint32_t seed) {
     std::vector<ttnn::Tensor> grads;
+    grads.reserve(test_utils::kMixedGradShapes.size());
     for (uint32_t i = 0; i < test_utils::kMixedGradShapes.size(); ++i) {
         grads.push_back(test_utils::make_padded_grad(test_utils::kMixedGradShapes[i], dtype, seed + i));
     }
