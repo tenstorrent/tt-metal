@@ -12,7 +12,7 @@
     export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP='argmax|topk|sampling|embedding|sort'; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|sampling|embedding|sort"; fi
       TT_METAL_CACHE=/tmp/cache8b_$arm timeout -k 30 900 pytest --timeout 800 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_8b-2-131072-2-10-1-1-False" > $out/llama8b_$arm.txt 2>&1 || true
       mkdir -p $out/$arm; cp generated/profiler/ttt-device-perf-decode/reports/*/ops_perf_results_*.csv $out/$arm/ || true
       rm -rf generated/profiler/ttt-device-perf-decode
@@ -24,5 +24,133 @@
     bh_p150:
       timeout: 60
   owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: Llama 3.1-8B LLK null
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+    out=$PWD/generated/test_reports/null_llama3_8b
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      for m in prefill decode; do
+        k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
+        mkdir -p $out/$arm/$m
+        TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
+        cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
+        rm -rf generated/profiler/ttt-device-perf-$m
+        grep -c "TT_LLK_NULL:" $out/$arm/$m/run.log || true; tail -3 $out/$arm/$m/run.log
+      done
+    done
+    ls -R $out
+  model: llk-null
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: Llama 3.3-70B LLK null
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
+    out=$PWD/generated/test_reports/null_llama3_70b
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      for m in prefill decode; do
+        k=$([ $m = prefill ] && echo "prefill-llama3_70b-2-131072-2-2-1-1-False" || echo "decode-llama3_70b-2-131072-2-10-1-1-False")
+        mkdir -p $out/$arm/$m
+        TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
+        cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
+        rm -rf generated/profiler/ttt-device-perf-$m
+        grep -c "TT_LLK_NULL:" $out/$arm/$m/run.log || true; tail -3 $out/$arm/$m/run.log
+      done
+    done
+    ls -R $out
+  model: llk-null
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: Qwen3-32B LLK null
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=Qwen/Qwen3-32B
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
+    out=$PWD/generated/test_reports/null_qwen3_32b
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      for m in prefill decode; do
+        k=$([ $m = prefill ] && echo "prefill-qwen3_32b-2-32768-2-2-1-1-False" || echo "decode-qwen3_32b-2-32768-2-10-1-1-False")
+        mkdir -p $out/$arm/$m
+        TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
+        cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
+        rm -rf generated/profiler/ttt-device-perf-$m
+        grep -c "TT_LLK_NULL:" $out/$arm/$m/run.log || true; tail -3 $out/$arm/$m/run.log
+      done
+    done
+    ls -R $out
+  model: llk-null
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: Qwen3.8-27B ISL128 LLK null
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_HOME=/mnt/MLPerf/huggingface
+    export TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
+    export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
+    out=$PWD/generated/test_reports/null_qwen38_isl128
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      mkdir -p $out/$arm
+      TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
+      find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
+      rm -rf $out/$arm/profiler
+      grep -c "TT_LLK_NULL:" $out/$arm/run.log || true; tail -3 $out/$arm/run.log
+    done
+    ls -R $out
+  model: llk-null
+  skus:
+    bh_quietbox_2:
+      timeout: 70
+  owner_id: U08BGTAMU1W
+  team: models
+  budget_type: device_perf
+
+- name: Qwen3.8-27B ISL8192 LLK null
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_HOME=/mnt/MLPerf/huggingface
+    export TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
+    export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
+    out=$PWD/generated/test_reports/null_qwen38_isl8192
+    for arm in base null; do
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      mkdir -p $out/$arm
+      TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 8192 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
+      find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
+      rm -rf $out/$arm/profiler
+      grep -c "TT_LLK_NULL:" $out/$arm/run.log || true; tail -3 $out/$arm/run.log
+    done
+    ls -R $out
+  model: llk-null
+  skus:
+    bh_quietbox_2:
+      timeout: 70
+  owner_id: U08BGTAMU1W
   team: models
   budget_type: device_perf
