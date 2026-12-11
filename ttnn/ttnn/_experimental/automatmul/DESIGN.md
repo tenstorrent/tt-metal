@@ -6073,6 +6073,36 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     2 / 16 at 58.7, 1 / 4 at 25.2). The deep-block head-of-line loss stays open: il_q27 m128 2 / 16 measures 69.7 vs tt
     67.9 on d1-d3 (272351; IL0 prices it 58.7) and il_head on the Galaxy chip picks ibw 16 (§4 IBW-1).
   Device check pending.
+- **Round 16 (PWR): the release compared our fp32 Dst with tt's bf16 Dst; the case's compute config closes
+  l70_ff2_p4k.** The release harness (cmp4r / cmp7r) called amm.matmul with no compute_kernel_config, so our side ran
+  its default fp32 Dst (`dst_fp32 = True`), while tt ran each case's own config (ckc: fp32_dest_acc_en = the case's).
+  Fidelity matched everywhere; the Dst did not on the 11 of 93 release cells whose case asks a bf16 Dst (INT B
+  l70_ff1, l70_wo_p1k, l70_ff1_p2k; INT A l70_wo_p1k, l70_ff1_p2k, l70_ff2_p4k, l8_qkv_p1k, l8_down_p1k, g31_up_p1k,
+  ttt8_ff1_p512). None mismatches the other way. The op honors a caller's config natively (fp32_dest_acc_en False:
+  `with_dst(False)`, a bf16 Dst and bf16 partials), so the protocol changes, not the op: from 2026-12-11 both sides get
+  the case's compute config (AMM_CKC=1 in cmp4r / cmp7r; release_2026-11-27/docs/RELEASE_PROTOCOL.md).
+  - **Device (exabox 273108, QB2 p03t06 d0-d3, sust40, in place, each arm its own process, il0 8cb3b26c023).**
+    l70_ff2_p4k (M 4096, K 3584, N 2048, bf8 HiFi2, case bf16 Dst), our pick pcm 13 pcn 6 ibw 8 1 x 3 in0 tt: fp32
+    Dst 333.6-369.6 us at 0.863-0.955 GHz (d0-d3 1.034 / 1.063 / 1.028 / 1.075 of tt); bf16 Dst 333.5-333.6 on 11 of
+    12 samples (one 348.9) at 0.929-0.930 GHz (1.000 / 0.971 / 0.943 / 1.000); tt's 2d g11x10 ibw8 tr0 (1 x 6, bf16
+    Dst) 333.6-359.2 at 0.971-1.049 GHz. Our 2D forced to tt's geometry (13 / 6 ibw 8 1 x 6, bf16 Dst, one chunk
+    outside the planner: grid_subs never builds sw > 4) runs (PCC 0.999868, as 1 x 3) at 333.6 (one 343.2), 0.918
+    GHz: the subblock does not move the time; the Dst does. With the case's config three more cells move 3-7 % (vs tt,
+    fp32 -> bf16 Dst, d0-d3): l70_ff1_p2k 0.823-0.862 -> 0.795-0.827, l8_down_p1k 0.848-0.872 -> 0.809-0.832,
+    ttt8_ff1_p512 0.926-0.938 -> 0.867-0.874.
+  - **333.6 us is the limiter's replay step, not a bound.** 10 calls x 333.6 = 3,336 us = 4 x 834 and 40 calls =
+    13,344 = 16 x 834: the QB2 limiter's ~834 us step (ISR-7: a TDP-limited replay snaps to it). Ours at 0.918-0.930
+    GHz and tt at 1.049 GHz land on it exactly, so each runs at or under 333.6 and sust40 cannot rank them there; a
+    long replay (cmp4r `AMM_CMP_LONG_R`) resolves it. No DRAM-side term binds at 333.6 (the cell's 53.9 MB at 333.6 us
+    is 162 GB/s, a third of the channels' 506).
+  - **The price.** il0's model for our pick with a bf16 Dst: clock 0.934 GHz (measured 0.929-0.930: +0.5 %), price
+    361.3 us = 337 k cycles at its clock; measured at most 333.6 x 0.930 = 310 k: the cycles are at least 9 % high (the
+    fp32-Dst price 363.9 at 0.929 GHz against 0.86-0.96 measured hides the same excess behind a clock 6 % high). Which
+    cycle term is high needs the long-replay time; not attributed here.
+  - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
+    the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
+    subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
+    no faster than 1 x 3 here (both on the step), so it is not urgent for this cell.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
