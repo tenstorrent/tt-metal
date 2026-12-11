@@ -2156,3 +2156,17 @@ QKV 59, O 24), SDPA ~120, 2 layer norms 42, head split 30.
 
 Also measured, not kept: the expert attention on 10 key chunks at 1,920 keys instead of 12 (alone 33.3 -> 31.1 us,
 full policy 66.3 vs 66.1 ms).
+
+### 2026-12-11: bf8 temporal attention on the past-frame chips (65.3 -> 64.7 ms)
+
+The temporal layers on C / D still ran bf16 q / k / v: HiFi4 fp32-DST SDPA over 1,056 keys (~310 us for 2 frames),
+two K / V typecasts (50 us) and two bf16 marker-key concats (75 us). `mem_merge` read q / o as bf16 (fixed CB
+formats). Now its q, o and output CBs follow the q / o dtype (the reader reads the bf16 validity tiles with their own
+tile size), so on C / D the temporal qkv matmul writes bf8, the marker keys are bf8 (-85, -30000 and 1 are exact
+enough), the SDPA uses the past-chip config (HiFi2, bf16 DST) and the K / V need no typecast
+(`PI07_MEM_TEMPORAL_BF8=0` restores bf16 there). `test_tt_mem_vision.py` (bf16 path) unchanged: 0.95383.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| bf8 fc1, bf16-DST LoFi, h-only drop layer | 65.3 ms | 41.9 | 23.5 | 43.6 | 0.99925 (0.99934) | 0.99959 |
+| **+ bf8 temporal attention on C / D** | **64.7** (min 64.6) | **41.2** | 23.5 | **43.2** | 0.99923 (0.99932) | 0.99959 |

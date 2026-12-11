@@ -69,8 +69,10 @@ def mem_merge(kv, qo, valid, *, scale, mu, marker_dim):
         )
 
     f32 = ttnn.float32
-    cbs = [cb(0, 2 * Dt), cb(1, 2 * Dt), cb(2, K * Dt, kvdt), cb(3, K * Dt, kvdt), cb(4, K), cb(5, 1), cb(6, 1)]
-    cbs += [cb(7, 1, f32), cb(8, Dt, f32), cb(16, 2 * Dt), cb(24, 1), cb(25, 1, f32), cb(26, 1, f32)]
+    qdt = qo[0][0].dtype  # q / o (and the merged output, written over o) bf16 or bf8
+    assert all(t.dtype == qdt for q, o, _ in qo for t in (q, o)) and qdt in (ttnn.bfloat16, ttnn.bfloat8_b)
+    cbs = [cb(0, 2 * Dt, qdt), cb(1, 2 * Dt, qdt), cb(2, K * Dt, kvdt), cb(3, K * Dt, kvdt), cb(4, K), cb(5, 1)]
+    cbs += [cb(6, 1), cb(7, 1, f32), cb(8, Dt, f32), cb(16, 2 * Dt, qdt), cb(24, 1), cb(25, 1, f32), cb(26, 1, f32)]
     cbs += [cb(27, 2, f32), cb(28, Dt), cb(29, 1, f32), cb(30, 1, f32), cb(31, 2 * Dt, f32)]
     ta = list(ttnn.TensorAccessorArgs(kv[0][0]).get_compile_time_args())
     ccfg = ttnn.ComputeConfigDescriptor(

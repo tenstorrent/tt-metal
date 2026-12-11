@@ -30,11 +30,12 @@ void kernel_main() {
 
     // constants: validity tiles (one per frame), ones (row-sum scaler), marker-column selector
     {
-        const auto acc = TensorAccessor(ta, valid_addr, tb);
+        const uint32_t tbv = get_tile_size(cb_valid);  // bf16 (q / o may be bf8)
+        const auto acc = TensorAccessor(ta, valid_addr, tbv);
         cb_reserve_back(cb_valid, K);
         const uint32_t p = get_write_ptr(cb_valid);
         for (uint32_t j = 0; j < K; ++j) {
-            noc_async_read_page(j, acc, p + j * tb);
+            noc_async_read_page(j, acc, p + j * tbv);
         }
         cb_reserve_back(cb_ones, 1);
         cb_reserve_back(cb_sel, 1);

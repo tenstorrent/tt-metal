@@ -145,6 +145,12 @@ class TtMemVision:
         sdpa_past = layout.stop_at_drop and os.environ.get("PI07_MEM_SDPA_PAST", "1") == "1"
         self.qkv_dt = ttnn.bfloat8_b if sdpa_past else sg._SIGLIP_ACT_DTYPE
         self.sdpa_ck = _SDPA_PAST if sdpa_past else None
+        # temporal layers too (q / o bf8 through mem_merge); PI07_MEM_TEMPORAL_BF8=0 keeps them bf16
+        self.tq_dt = (
+            ttnn.bfloat8_b
+            if sdpa_past and os.environ.get("PI07_MEM_TEMPORAL_BF8", "1") == "1"
+            else sg._SIGLIP_ACT_DTYPE
+        )
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -188,8 +194,10 @@ class TtMemVision:
         kx[..., 0, CONST_DIM] = KXV
         kx[..., 1:, CONST_DIM] = -30000.0
         vx[..., 0, MARKER_DIM] = 1
-        self.kx = {n: rep(kx.expand(n, -1, -1, -1).contiguous()) for n in {b - a for a, b in self.chunks}}
-        self.vx = {n: rep(vx.expand(n, -1, -1, -1).contiguous()) for n in {b - a for a, b in self.chunks}}
+        # marker keys in the temporal q / k / v dtype (bf8 on past-frame chips: -85, -30000 and 1 survive)
+        nks = {b - a for a, b in self.chunks}
+        self.kx = {n: rep(kx.expand(n, -1, -1, -1).contiguous(), self.tq_dt) for n in nks}
+        self.vx = {n: rep(vx.expand(n, -1, -1, -1).contiguous(), self.tq_dt) for n in nks}
         self.mu = float(torch.tensor(self.scale, dtype=torch.float32) * KXV)
         # temporal layers: q bias 1 in the constant dim of every head
         self.bqkv = {}
@@ -384,7 +392,7 @@ class TtMemVision:
             h,
             at.wqkv,
             bias=self.bqkv[i],
-            dtype=sg._SIGLIP_ACT_DTYPE,
+            dtype=self.tq_dt,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             compute_kernel_config=self._ck(at.compute_kernel_config_hifi4),
             program_config=pc,
@@ -420,7 +428,8 @@ class TtMemVision:
             is_causal=False,
             scale=self.scale,
             program_config=pcfg,
-            compute_kernel_config=at.compute_kernel_config_sdpa,
+            compute_kernel_config=(self.sdpa_ck if self.tq_dt == ttnn.bfloat8_b else None)
+            or at.compute_kernel_config_sdpa,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(k2)
