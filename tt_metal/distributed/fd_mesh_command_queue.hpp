@@ -89,15 +89,12 @@ private:
         Device* device = nullptr;
         ProgramCommandSequence* program_cmd_seq = nullptr;     // nullptr: a go signal sequence
         tt::tt_metal::detail::ProgramImpl* program = nullptr;  // set: the worker updates program_cmd_seq first
-        const vector_aligned<uint32_t>* packed = nullptr;      // nullptr: write the fragments
-        uint32_t packed_size = 0;
         // Per-device runtime args: the fields, patched in with their values at coord_index.
         const std::vector<ResolvedPerDeviceRuntimeArgsField>* resolved = nullptr;
         uint32_t coord_index = 0;
     };
     std::vector<ProgramWrite> program_writes_;
     std::vector<uint32_t> program_write_device_ids_;
-    std::vector<vector_aligned<uint32_t>> packed_programs_;
     // For a given MeshWorkload, a subgrid is unused if no programs are run on it. Dispatch sequences
     // must be sent to this subgrid to ensure consistent global state across the Virtual Mesh.
     // This function generates and writes dispatch commands forwarding go signal sequences to
