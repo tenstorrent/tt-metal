@@ -32,17 +32,15 @@ from tests.ttnn.utils_for_testing import check_with_pcc
 
 CHUNK = 32  # the phased op's supported chunk size (Ct=1); 64 splits the WY matrix (see fused_chunk.py)
 
-# The simulator runs are much slower than silicon (roughly x100),
-# so the long cases run on hardware only.
-_SIM = bool(os.environ.get("TT_METAL_SIMULATOR"))
-_hw_only = pytest.mark.skipif(_SIM, reason="hardware test only: too slow on the simulator for the coverage it adds")
 # The chunk-64 phased prep program (Ct=2) exceeds the kernel-config buffer when the watcher is compiled in: its three
 # compute binaries alone are 62 KB of the 69 KB there. The production chunk size is 32.
 _no_watcher = pytest.mark.skipif(
     bool(os.environ.get("TT_METAL_WATCHER")),
     reason="chunk-64 prep binaries exceed the kernel-config buffer under the watcher",
 )
-REPEATS = 0 if _SIM else 8  # extra multicast runs per shape, to give a non-deterministic race a chance to show
+REPEATS = (
+    8  # extra multicast runs per shape in test_scan_mcast_repeats, to give a non-deterministic race a chance to show
+)
 
 # Measured:
 PCC_O = 0.99999
@@ -87,8 +85,8 @@ _REGIME_SHAPES = [
     pytest.param(1, 16, 48, 128, 128, id="single_dev"),  # Qwen3.6-27B single-device shape (GQA group 3)
     pytest.param(1, 12, 12, 128, 128, id="no_gqa"),  # no GQA: group 1, so the head-map is the identity
     pytest.param(2, 4, 12, 128, 128, id="batch2"),  # batch > 1: BH = 24 independent scans
-    pytest.param(8, 4, 12, 128, 128, id="batch8", marks=_hw_only),  # BH = 96: more heads than one program holds
-    pytest.param(16, 4, 12, 128, 128, id="batch16", marks=_hw_only),  # BH = 192: more heads than the grid has cores
+    pytest.param(8, 4, 12, 128, 128, id="batch8"),  # BH = 96: more heads than one program holds
+    pytest.param(16, 4, 12, 128, 128, id="batch16"),  # BH = 192: more heads than the grid has cores
     pytest.param(1, 4, 12, 128, 64, id="v64"),  # Small V: V=64
     pytest.param(1, 4, 12, 128, 32, id="v32"),  # Small V: V=32
 ]
@@ -233,9 +231,7 @@ def _gated_delta_attn_seq_inputs(batch_heads, num_chunks, with_initial_state, se
     return inputs, initial_state
 
 
-@pytest.mark.parametrize(
-    "num_chunks", [1, 2, pytest.param(3, marks=_hw_only), pytest.param(4, marks=_hw_only)], ids=lambda n: f"NC{n}"
-)
+@pytest.mark.parametrize("num_chunks", [1, 2, 3, 4], ids=lambda n: f"NC{n}")
 @pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
 def test_gated_delta_attn_seq_vs_golden(device, num_chunks, with_initial_state):
     """Device gated_delta_attn_seq vs its golden.
@@ -293,7 +289,7 @@ def _const_tiles(device, chunk_size=CHUNK):
 
 @pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
 @pytest.mark.parametrize("batch, num_k_heads, num_v_heads, key_dim, val_dim", _REGIME_SHAPES)
-@pytest.mark.parametrize("seq_len", [CHUNK, 128, pytest.param(256, marks=_hw_only)], ids=lambda v: f"T{v}")
+@pytest.mark.parametrize("seq_len", [CHUNK, 128, 256], ids=lambda v: f"T{v}")
 @pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
 def test_chunk_vs_recurrent_reference(
     device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, with_initial_state
@@ -308,7 +304,7 @@ def test_chunk_vs_recurrent_reference(
 @pytest.mark.parametrize("batch, num_k_heads, num_v_heads, key_dim, val_dim", _QWEN_FAMILY_SHAPES)
 @pytest.mark.parametrize(
     "seq_len",
-    [CHUNK, pytest.param(128, marks=_hw_only), pytest.param(256, marks=_hw_only)],
+    [CHUNK, 128, 256],
     ids=lambda v: f"T{v}",
 )
 @pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
@@ -460,34 +456,24 @@ def _run_op(device, tensors, const_tiles, initial_state, chunk_size, use_mcast):
 # The last three rows are the branches the shared-input transfer counts actually differ on --
 # K != V changes the ck/kc counts, chunk_size=64 makes Ct=2, and T == chunk_size makes NC==1 a
 # single-chunk handshake with no steady state. All three are supported and verified bit-exact.
-@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
-@pytest.mark.parametrize(
-    "batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast",
-    [
-        (1, 4, 12, 128, 128, 256, 32, True),  # TP-4 per-device shape: BH=12 -> NV=4, fan-out 3
-        (1, 16, 48, 128, 128, 128, 32, True),  # single-device Qwen3.6 shape: BH=48 -> NV=2, fan-out 1
-        pytest.param(
-            2, 16, 48, 128, 128, 256, 32, False, marks=_hw_only
-        ),  # batched prefill: BH=96 -> NV=1, plain reader
-        (1, 4, 12, 64, 128, 256, 32, True),  # K != V: kd/q_decay/k_dec_t shrink, v_beta does not
-        pytest.param(
-            1, 4, 12, 128, 128, 256, 64, True, marks=_no_watcher
-        ),  # chunk_size=64 -> Ct=2: two tile-rows per chunk
-        (1, 4, 12, 128, 128, 32, 32, True),  # T == chunk_size -> NC==1: single-chunk handshake
-        (1, 4, 12, 128, 64, 256, 32, True),  # small V: Ct*Vt < 3, the prep mask-slot capacity regime
-    ],
-    ids=[
-        "tp4",
-        "single_dev",
-        "nv1_plain",
-        "k_ne_v",
-        "chunk64_ct2",
-        "nc1",
-        "small_v",
-    ],
-)
-@pytest.mark.parametrize("with_initial_state", [False, True])
-def test_scan_mcast_bit_exact(
+_SCAN_MCAST_CASES = [
+    pytest.param(1, 4, 12, 128, 128, 256, 32, True, id="tp4"),  # TP-4 per-device shape: BH=12 -> NV=4, fan-out 3
+    pytest.param(
+        1, 16, 48, 128, 128, 128, 32, True, id="single_dev"
+    ),  # single-device Qwen3.6: BH=48 -> NV=2, fan-out 1
+    pytest.param(2, 16, 48, 128, 128, 256, 32, False, id="nv1_plain"),  # batched prefill: BH=96 -> NV=1, plain reader
+    pytest.param(1, 4, 12, 64, 128, 256, 32, True, id="k_ne_v"),  # K != V: kd/q_decay/k_dec_t shrink, v_beta does not
+    pytest.param(
+        1, 4, 12, 128, 128, 256, 64, True, id="chunk64_ct2", marks=_no_watcher
+    ),  # chunk_size=64 -> Ct=2: two tile-rows per chunk
+    pytest.param(1, 4, 12, 128, 128, 32, 32, True, id="nc1"),  # T == chunk_size -> NC==1: single-chunk handshake
+    pytest.param(1, 4, 12, 128, 64, 256, 32, True, id="small_v"),  # small V: Ct*Vt < 3, the prep mask-slot regime
+]
+_SCAN_MCAST_PARAMS = "batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast"
+
+
+def _check_scan_mcast(
+    repeats,
     device,
     batch,
     num_k_heads,
@@ -556,10 +542,33 @@ def test_scan_mcast_bit_exact(
     # deterministic (verified: 12 identical-config runs are bit-identical), so re-running only the
     # multicast arm against the same plain-reader reference is the cheap way to buy that power —
     # every repeat is a program-cache hit.
-    for rep in range(REPEATS):
+    for rep in range(repeats):
         o_rep, fs_rep = _run_op(device, tensors, const_tiles, s0, chunk, use_mcast=True)
         assert torch.equal(o_on, o_rep), f"multicast o not reproducible on repeat {rep + 1}: race"
         assert torch.equal(fs_on, fs_rep), f"multicast final_state not reproducible on repeat {rep + 1}: race"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
+@pytest.mark.parametrize(_SCAN_MCAST_PARAMS, _SCAN_MCAST_CASES)
+@pytest.mark.parametrize("with_initial_state", [False, True])
+def test_scan_mcast_bit_exact(
+    device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast, with_initial_state
+):
+    """Multicast on vs off: bit-identical o and final state, and the toggle recompiles only the scan prim."""
+    shape = (batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast)
+    _check_scan_mcast(0, device, *shape, with_initial_state)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
+@pytest.mark.parametrize(_SCAN_MCAST_PARAMS, _SCAN_MCAST_CASES)
+@pytest.mark.parametrize("with_initial_state", [False, True])
+def test_scan_mcast_repeats(
+    device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast, with_initial_state
+):
+    """test_scan_mcast_bit_exact, then the multicast arm REPEATS more times against its first result: a semaphore race
+    is non-deterministic, so one comparison has little power. The simulator legs leave it out (ttsim-skip-list.yaml)."""
+    shape = (batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast)
+    _check_scan_mcast(REPEATS, device, *shape, with_initial_state)
 
 
 # The kernels run one arithmetic (HiFi4, fp32 destination accumulation, no approx) on every path;

@@ -1066,6 +1066,7 @@ def _sdpa_single_chunk(tt_q, tt_k, tt_v, config, seq_len, sliding_window, comput
                 sliding_window=None,
                 num_heads=int(tt_q.shape[1]),
                 device_grid=sdpa_device_grid(tt_q),
+                masked=True,
             ),
             compute_kernel_config=compute_kernel_config,
         )

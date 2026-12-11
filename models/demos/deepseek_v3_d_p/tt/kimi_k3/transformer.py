@@ -18,6 +18,7 @@ swaps in a walk. Nothing in the layer loop changes between them, which is the po
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -35,7 +36,12 @@ from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext, build_attention, build_kda_scalars
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.block import TtKimiK3Block
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, TracedMediaSplice
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import (
+    KimiMediaSplice,
+    TracedMediaSplice,
+    fetch_media,
+    report_failed,
+)
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import mark_layer_cached
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
@@ -157,6 +163,9 @@ class TtKimiK3Transformer(LightweightModule):
         # into forward / forward_packed do not name media_refs. None leaves the token embedding as-is.
         self.media_embedding_reader = None
         self.media_refs_hook = None
+        # Where a chunk whose media can't be served is reported (report_failed); None raises instead.
+        self.chunk_failure_sink = None
+        self.media_failures = Counter()
         self._media_splice: Optional[KimiMediaSplice] = None
         # A traced packed forward's splice (enable_traced_media): persistent buffers the runtime stages before each
         # replay, applied by every traced forward_packed. None: a traced forward splices nothing.
@@ -459,13 +468,23 @@ class TtKimiK3Transformer(LightweightModule):
 
         ``hidden`` is the 1D embedding, ``[1, 1, rows, emb/tp]``. DeepSeek's embedding looks up each SP rank's own
         positions, so the splice is ``by_position`` (no extra collective). ``rows_of(ref)`` gives a ref's rows; by
-        default they are read from ``media_embedding_reader``.
+        default they are read from ``media_embedding_reader``, and a chunk whose media can't be served fails alone
+        (fetch_media, report_failed).
         """
         if not media_refs:
             return hidden
         self._check_media(media_refs)
-        if rows_of is None and self.media_embedding_reader is None:
-            raise ValueError("media refs need a media_embedding_reader")
+        failed = {}
+        if rows_of is None:
+            if self.media_embedding_reader is None:
+                raise ValueError("media refs need a media_embedding_reader")
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                self.embed.emb_dim,
+                media_refs,
+                self.chunk_failure_sink,
+                self.media_failures,
+            )
         if self._media_splice is None:
             shape = tuple(self.mesh_device.shape)
             self._media_splice = KimiMediaSplice(
@@ -477,7 +496,9 @@ class TtKimiK3Transformer(LightweightModule):
                 tp_axis=self.tp_axis,
                 reader=self.media_embedding_reader,
             )
-        return self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+        out = self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return out
 
     def enable_traced_media(self, s_total: int) -> TracedMediaSplice:
         """Allocate the traced splice's persistent buffers for a packed forward of ``s_total`` positions. First rank
