@@ -341,9 +341,9 @@ MODELS = {
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
     # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): bit-identical on repeat and on both 4x4
     # tray halves, so each bar is the worst clean row's error (1 - PCC, NRMSE) rounded up to two significant digits: PCC
-    # 0.999818, NRMSE 0.01905 (gain 0.99941, reported). The PCC floor fails the picks' softmax scores left
+    # 0.999818, NRMSE 0.01905. The PCC floor fails the picks' softmax scores left
     # un-renormalized (0.9875); the block's output scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 /
-    # 0.036; gain 0.968 / 1.030).
+    # 0.036).
     "mistral_large_4": BlockModel(
         "mistral_large_4",
         MistralLarge4Config,

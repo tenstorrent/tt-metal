@@ -640,7 +640,7 @@
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest models/demos/deepseek_v3_d_p/tests/test_prefill_placeholder_distribution.py -vvv --tb=short || exit_code=$?
     # Mistral Large 4 host contracts on a mock Galaxy (no device): config and layer schedules, stage layout and DRAM
     # capacity, weight shapes and cache rules, start-up cache completeness, LeRoPE/SSMax tables, the checkpoint reader on
-    # hand-made files, the KV migration table, the per-layer KV error bars, the accuracy metrics (gain) and the MoE
+    # hand-made files, the KV migration table, the per-layer KV error bars, the accuracy metrics and the MoE
     # router weight packing. Its result is recorded and the device tests still run. The tests that read the real
     # checkpoint, the serving golden or a prepared weight cache are deselected by node id: CI stages none of them. A skip fails the step, so a test that starts skipping cannot pass green.
     T=models/demos/deepseek_v3_d_p/tests

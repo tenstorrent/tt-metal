@@ -85,9 +85,7 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
 # Gates per case: top-k recall, the main gate, and the scores' PCC (structural) and NRMSE (precision) against the
 # oracle. The clean values are bit-identical on repeat and on both 4x4 tray halves, so each is the case's worst clean
 # chunk with only the log's rounding as margin: its error (1 - recall, 1 - PCC, NRMSE) rounded up to two significant
-# digits; the clean value is beside it. The scores' fitted gain is logged, not gated: it sits at
-# 0.971 .. 0.973 on every clean row, top-k cannot see a uniform scale, and every fault below moves PCC first. The
-# faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
+# digits; the clean value is beside it. The faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
 SCORE_BARS = {
     "reduced": {"pcc_threshold": 0.99949, "nrmse_threshold": 0.043},  # 0.99950, 0.04234
     "ml4": {"pcc_threshold": 0.99968, "nrmse_threshold": 0.038},  # 0.99969, 0.03714
@@ -240,13 +238,13 @@ def _check_chunk(case, label, positions, k, device_topk, device_logits, expected
     )
     logger.info(
         f"{label}: top-k recall {recall:.4f} over {len(rows)} rows (misses in the oracle's top half "
-        f"{top_half:.2f}), score PCC {scores.pcc:.5f}, NRMSE {scores.nrmse:.5f}, gain {scores.gain:.5f} over "
+        f"{top_half:.2f}), score PCC {scores.pcc:.5f}, NRMSE {scores.nrmse:.5f} over "
         f"{int(causal.sum())} causal columns"
     )
     failures = list(scores.failures)
     if not recall >= RECALL_GATE[case]:
         failures.append(f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE[case]}")
-    assert not failures, "; ".join(failures) + f" (score gain {scores.gain:.5f}; {label})"
+    assert not failures, "; ".join(failures) + f" ({label})"
 
 
 def _build_window(mesh_device, device_params, config, chunk, layers, device_weights, weight_cache_path=None):
@@ -398,7 +396,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
                 nrmse_threshold=None,
             )
             logger.info(
-                f"{label}: attention output PCC {result.pcc:.5f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f} "
+                f"{label}: attention output PCC {result.pcc:.5f}, NRMSE {result.nrmse:.5f} "
                 f"({time.perf_counter() - t0:.1f}s)"
             )
             assert result.ok, "; ".join(result.failures) + f" ({label})"

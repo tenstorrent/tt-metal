@@ -418,7 +418,7 @@ case "${MODEL}" in
     # leaves ~0.01 below rank 1's minimum for one.
     PCC_THRESHOLD=0.97
     # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
-    # held to their own PCC and NRMSE, measured on clean runs of this leg (gain is reported, not gated).
+    # held to their own PCC and NRMSE, measured on clean runs of this leg.
     KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
     # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
     REQUEST_LEN=7680
@@ -434,7 +434,7 @@ case "${MODEL}" in
     # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed, check
     # it on demand with PREFILL_SCALED_FP8_KV_CACHE=0 on this leg. It still gates on the scaled-FP8 bars above: a
     # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
-    # PCC, NRMSE and gain land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
+    # PCC and NRMSE land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
     ;;
   mistral4)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"

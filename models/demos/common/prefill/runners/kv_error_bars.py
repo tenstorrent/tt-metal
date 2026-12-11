@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-layer KV-cache error bars: PCC and NRMSE of each cache half gated per layer, its fitted gain reported beside.
+"""Per-layer KV-cache error bars: PCC and NRMSE of each cache half gated per layer.
 
 One PCC floor for the whole cache is set by its deepest layer and hides a regression on a shallow one, and PCC cannot
 see a uniform scale error. A launcher leg opts in by pointing ``PREFILL_KV_ERROR_BARS`` at a bar file; unset, the
 producer scores its whole-cache PCC only, exactly as before. The metrics are the long-context accuracy definitions
-(``windowed_errors``), pooled over every row of the half: ``pcc``, ``nrmse = ‖x − y‖ / ‖y‖`` and ``gain = Σxy / Σyy``
-of the device values x on the golden y. As in the long-context scorer's tiers, PCC and NRMSE are gated (tier 1) and
-the gain is a diagnostic (tier 2): it is recorded in the verdict, printed beside every breach and summarised on pass,
-and has no bar.
+(``windowed_errors``), pooled over every row of the half: ``pcc`` and ``nrmse = ‖x − y‖ / ‖y‖`` of the device
+values x on the golden y.
 
 A bar file holds the window of sequence positions its bars were derived on and one entry per layer the leg scores,
 keyed by the device layer (a KV-sharing consumer's entry scores its slot against its source's golden, as its PCC
@@ -37,7 +35,7 @@ from pathlib import Path
 
 import torch
 
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import SUM_YY, gain, nrmse, pcc, row_sums
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse, pcc, row_sums
 
 ENV = "PREFILL_KV_ERROR_BARS"
 HALVES = ("nope", "pe")
@@ -52,21 +50,19 @@ def _fmt(value: float | None) -> str:
 class HalfErrors:
     pcc: float | None  # None: the golden half is constant (a NoPE layer's all-zero pe half), so no PCC is defined
     nrmse: float
-    gain: float | None  # None: the golden half is all zero, so no gain is defined
 
     def __str__(self) -> str:
-        return f"pcc={_fmt(self.pcc)} nrmse={self.nrmse:.5f} gain={_fmt(self.gain)}"
+        return f"pcc={_fmt(self.pcc)} nrmse={self.nrmse:.5f}"
 
 
 def half_errors(expected: torch.Tensor, actual: torch.Tensor) -> HalfErrors:
-    """PCC, NRMSE and fitted gain of one cache half [rows, cols] against its golden. Against an all-zero golden the
-    NRMSE is 0 when the device half is zero too and inf otherwise, and PCC and gain are undefined (None)."""
+    """PCC and NRMSE of one cache half [rows, cols] against its golden. Against an all-zero golden the NRMSE is 0 when
+    the device half is zero too and inf otherwise, and PCC is undefined (None)."""
     sums = row_sums(expected, actual)
     constant = expected.numel() == 0 or bool((expected == expected.reshape(-1)[0]).all())
     return HalfErrors(
         pcc=None if constant else pcc(sums),
         nrmse=nrmse(sums),
-        gain=gain(sums) if sums[:, SUM_YY].sum() > 0 else None,
     )
 
 
@@ -137,8 +133,7 @@ class KvErrorBars:
         return cls(path) if path else None
 
     def check(self, layer: int, halves) -> dict[str, HalfErrors]:
-        """Score one layer's (golden, device) halves, in ``HALVES`` order, and record any breach with the half's
-        diagnostic gain beside it. A layer the file has no bar for is a breach: the leg would otherwise gate fewer
+        """Score one layer's (golden, device) halves, in ``HALVES`` order, and record any breach. A layer the file has no bar for is a breach: the leg would otherwise gate fewer
         layers than it scores."""
         errors = {half: half_errors(*pair) for half, pair in zip(HALVES, halves)}
         self.measured[layer] = errors
@@ -147,9 +142,7 @@ class KvErrorBars:
             self.failures.append(f"layer {layer}: no bar in {self.path}")
             return errors
         for half in HALVES:
-            self.failures += [
-                f"layer {layer} {half} {b} (gain {_fmt(errors[half].gain)})" for b in bars[half].breaches(errors[half])
-            ]
+            self.failures += [f"layer {layer} {half} {b}" for b in bars[half].breaches(errors[half])]
         return errors
 
     def rows_of(self, start: int, length: int) -> slice:
@@ -168,14 +161,6 @@ class KvErrorBars:
     def layers_checked(self) -> list[int]:
         return sorted(self.measured)
 
-    def gain_summary(self) -> str:
-        """The diagnostic gain's range per half over the layers scored: ``nope gain [lo, hi], pe gain [lo, hi]``."""
-        parts = []
-        for half in HALVES:
-            gains = [errors[half].gain for errors in self.measured.values() if errors[half].gain is not None]
-            parts.append(f"{half} gain [{min(gains):.5f}, {max(gains):.5f}]" if gains else f"{half} gain undefined")
-        return ", ".join(parts)
-
     def verdict(self) -> dict:
         """The verdict file's record: the bar file, the window scored, the layers scored, every breach, and the
         measured values."""
@@ -185,7 +170,7 @@ class KvErrorBars:
             "layers": self.layers_checked,
             "failures": list(self.failures),
             "measured": {
-                str(layer): {half: {"pcc": e.pcc, "nrmse": e.nrmse, "gain": e.gain} for half, e in errors.items()}
+                str(layer): {half: {"pcc": e.pcc, "nrmse": e.nrmse} for half, e in errors.items()}
                 for layer, errors in sorted(self.measured.items())
             },
         }

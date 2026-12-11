@@ -363,10 +363,10 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
         nrmse_threshold=m.nrmse,
     )
     logger.info(
-        f"ACCURACY {case.id}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f} over "
+        f"ACCURACY {case.id}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f} over "
         f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
     )
-    assert result.ok, "\n".join(result.failures) + f" (gain {result.gain:.5f})"
+    assert result.ok, "\n".join(result.failures)
 
 
 @PARAMS

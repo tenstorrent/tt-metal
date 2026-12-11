@@ -15,7 +15,6 @@ from models.demos.deepseek_v3_d_p.tests.measure.accuracy import (
     Accuracy,
     assert_accurate,
     assert_equal,
-    gain,
     measure_accuracy,
     nrmse,
     pcc,
@@ -76,7 +75,7 @@ def test_measure_accuracy_reports_metadata_failure_with_nan_metrics() -> None:
         torch.zeros(2), torch.tensor([0.0, math.nan]), name="t", pcc_threshold=0.0, nrmse_threshold=None
     )
     assert not result.ok
-    assert math.isnan(result.pcc) and math.isnan(result.nrmse) and math.isnan(result.gain) and math.isnan(result.linf)
+    assert math.isnan(result.pcc) and math.isnan(result.nrmse) and math.isnan(result.linf)
     assert result.failures == ("t actual finiteness: non_finite=1/2, nan=1/2, +inf=0/2, -inf=0/2",)
 
 
@@ -101,7 +100,7 @@ def test_measure_accuracy_passes_a_close_result() -> None:
 
 
 def test_accuracy_is_frozen(expect_error) -> None:
-    result = Accuracy(pcc=1.0, nrmse=0.0, gain=1.0, linf=0.0, failures=("failed",))
+    result = Accuracy(pcc=1.0, nrmse=0.0, linf=0.0, failures=("failed",))
     with expect_error(dataclasses.FrozenInstanceError, "pcc"):
         result.pcc = 0.0
     assert not result.ok
@@ -130,7 +129,7 @@ def test_assert_equal_name_is_required(expect_error) -> None:
 
 def test_measure_accuracy_of_empty_tensors_passes() -> None:
     result = measure_accuracy(torch.zeros(0, 4), torch.zeros(0, 4), name="t", pcc_threshold=1.0, nrmse_threshold=0.0)
-    assert result == Accuracy(pcc=1.0, nrmse=0.0, gain=1.0, linf=0.0, failures=())
+    assert result == Accuracy(pcc=1.0, nrmse=0.0, linf=0.0, failures=())
 
 
 # --- PCC ---------------------------------------------------------------------------------------------------------
@@ -293,7 +292,7 @@ def test_nrmse_rejects_non_finite_and_mismatched_shapes(expect_error) -> None:
         nrmse(torch.zeros(2, 3), torch.zeros(3, 2))
 
 
-@pytest.mark.parametrize("metric", [pcc, nrmse, gain])
+@pytest.mark.parametrize("metric", [pcc, nrmse])
 @pytest.mark.parametrize("slice_dim", [2, -3])
 def test_metrics_reject_an_out_of_range_slice_dim(metric, slice_dim: int, expect_error) -> None:
     with expect_error(ValueError, "slice_dim"):
@@ -311,31 +310,6 @@ def test_measure_accuracy_rejects_an_out_of_range_slice_dim(shape: tuple[int, ..
             nrmse_threshold=None,
             slice_dim=len(shape),
         )
-
-
-# --- fitted gain ---------------------------------------------------------------------------------------------------
-
-
-def test_gain_is_the_fitted_scale() -> None:
-    assert gain(torch.tensor([1.0, 2.0]), torch.tensor([2.0, 4.0])).item() == pytest.approx(2.0, rel=1e-15)
-    # <[3, 5], [3, 4]> / <[3, 4], [3, 4]> = 29 / 25
-    assert gain(torch.tensor([3.0, 4.0]), torch.tensor([3.0, 5.0])).item() == pytest.approx(1.16, rel=1e-15)
-
-
-def test_measure_accuracy_reports_the_gain_farthest_from_one_and_never_gates_it() -> None:
-    expected = torch.ones(4, 8)
-    actual = expected * torch.tensor([[1.0], [1.01], [0.95], [1.03]])
-    torch.testing.assert_close(
-        gain(expected, actual, slice_dim=0), torch.tensor([1.0, 1.01, 0.95, 1.03], dtype=torch.float64)
-    )
-    result = measure_accuracy(expected, actual, name="t", pcc_threshold=None, nrmse_threshold=None, slice_dim=0)
-    assert result.ok
-    assert result.gain == pytest.approx(0.95)
-
-
-def test_gain_of_an_all_zero_golden_is_one_only_when_exact() -> None:
-    assert gain(torch.zeros(3), torch.zeros(3)).item() == 1.0
-    assert gain(torch.zeros(3), torch.tensor([0.0, 1.0, 0.0])).item() == math.inf
 
 
 # --- relative L-inf ------------------------------------------------------------------------------------------------

@@ -537,7 +537,7 @@ _CHUNKED_DEVICE_PARAMS = {"l1_small_size": 1152, "trace_region_size": 16 * 1024 
 
 def _gate_accuracy(pairs: dict, bars: dict) -> None:
     """Gate each (reference, device) pair of ``pairs`` on its bar in ``bars`` (name -> measure_accuracy's PCC and NRMSE
-    thresholds) after logging every metric with the fitted gain; a bar without a measurement or a measurement without a
+    thresholds) after logging every metric; a bar without a measurement or a measurement without a
     bar fails."""
     failures = [f"{name}: no measurement" for name in bars.keys() - pairs.keys()]
     failures += [f"{name}: no bar" for name in pairs.keys() - bars.keys()]
@@ -545,7 +545,7 @@ def _gate_accuracy(pairs: dict, bars: dict) -> None:
     for name, (expected, actual) in pairs.items():
         if name in bars:
             result = measure_accuracy(expected.float(), actual.float(), name=name, **bars[name])
-            report.append(f"{name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f}")
+            report.append(f"{name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}")
             logger.info(f"  {report[-1]}")
             failures += result.failures
     assert not failures, "\n".join(failures) + "\nmeasured: " + "; ".join(report)
@@ -582,7 +582,7 @@ def _run_chunked_prefill(
     `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
     `accuracy_bars` gates the full measured output (``output``) and the KV cache's halves (``k_nope``, ``k_pe``)
     against the reference: name -> measure_accuracy's thresholds (``pcc_threshold``, ``nrmse_threshold``),
-    for one user; the fitted gain is reported beside them. None leaves them to the 0.98 PCC gates.
+    for one user. None leaves them to the 0.98 PCC gates.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one.
 
@@ -1606,14 +1606,14 @@ _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
 # Accuracy bars per case against the CPU reference (_run_chunked_prefill's accuracy_bars): the attention output and the
 # KV cache's latent (k_nope) and rotated key (k_pe; none on the NoPE row). PCC is the structural gate and NRMSE the
-# precision gate, which the 0.98 PCC gate cannot see; the fitted gain is reported beside them, not gated. The clean
+# precision gate, which the 0.98 PCC gate cannot see. The clean
 # values are bit-identical on repeat, across heads and on both 4x4 tray halves, so each bar is the case's worst clean
 # row with only the log's rounding as margin: its error (1 - PCC, NRMSE) rounded up to two significant digits; the clean
-# value and gain are beside it. NRMSE^2 ~ (g - 1)^2 + g^2 (1 / PCC^2 - 1) on these streams.
+# value is beside it (with the fitted scale measured then, after the NRMSE).
 # SSMax terms from chunk-local positions (the query gate's fault) also fail the output's NRMSE:
 # 0.050 (reduced), 0.114 (ml4).
 SSMAX_LEROPE_BARS = {
-    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE; gain
+    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE; scale
         "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03194, 1.00573 .. 1.00719
         "k_nope": dict(pcc_threshold=0.999938, nrmse_threshold=0.012),  # 0.999939, 0.01128, 1.00167
         "k_pe": dict(pcc_threshold=0.999947, nrmse_threshold=0.011),  # 0.999948, 0.01082, 1.00344

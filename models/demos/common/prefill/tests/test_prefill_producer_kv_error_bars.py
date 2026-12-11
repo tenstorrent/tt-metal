@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The producer's opt-in per-layer KV error bars (PREFILL_KV_ERROR_BARS): PCC and NRMSE per cache half gated, gain
-reported."""
+"""The producer's opt-in per-layer KV error bars (PREFILL_KV_ERROR_BARS): PCC and NRMSE per cache half gated."""
 
 import json
 import math
@@ -29,21 +28,19 @@ def _bar_file(tmp_path, layers: dict) -> KvErrorBars:
 def test_half_errors_of_a_uniform_scale_by_hand():
     golden = torch.arange(1.0, 13.0, dtype=torch.float64).reshape(3, 4)
     errors = half_errors(golden, 0.98 * golden)
-    # ‖0.98y − y‖ / ‖y‖ = 0.02 and Σxy / Σyy = 0.98, whatever y is; a scale leaves PCC at 1.
+    # ‖0.98y − y‖ / ‖y‖ = 0.02, whatever y is; a scale leaves PCC at 1.
     assert errors.pcc == pytest.approx(1.0, abs=1e-12)
     assert errors.nrmse == pytest.approx(0.02, abs=1e-12)
-    assert errors.gain == pytest.approx(0.98, abs=1e-12)
 
 
-def test_pcc_fails_a_swap_that_nrmse_allows_and_the_breach_carries_the_gain(tmp_path):
-    # y = [1, 2, 3, 4] read back as [1, 2, 4, 3]: PCC = 4 / 5 = 0.8, NRMSE = sqrt(2 / 30) = 0.258, gain = 29 / 30.
+def test_pcc_fails_a_swap_that_nrmse_allows(tmp_path):
+    # y = [1, 2, 3, 4] read back as [1, 2, 4, 3]: PCC = 4 / 5 = 0.8, NRMSE = sqrt(2 / 30) = 0.258.
     golden = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
     swapped = torch.tensor([[1.0, 2.0, 4.0, 3.0]])
     bars = _bar_file(tmp_path, {"0": {h: {"pcc_min": 0.9, "nrmse_max": 0.3} for h in ("nope", "pe")}})
     errors = bars.check(0, ((golden, swapped), (golden, golden)))
-    assert (errors["nope"].pcc, errors["nope"].gain) == (pytest.approx(0.8), pytest.approx(29 / 30))
-    assert bars.failures == ["layer 0 nope PCC 0.800000 < 0.9 (gain 0.96667)"]
-    assert bars.gain_summary() == "nope gain [0.96667, 0.96667], pe gain [1.00000, 1.00000]"
+    assert errors["nope"].pcc == pytest.approx(0.8)
+    assert bars.failures == ["layer 0 nope PCC 0.800000 < 0.9"]
 
 
 @pytest.mark.parametrize(
@@ -87,7 +84,7 @@ def test_the_window_maps_to_rows_of_a_covering_span_and_refuses_any_other(tmp_pa
             bars.rows_of(start, length)
 
 
-def test_an_all_zero_golden_half_has_no_pcc_or_gain_and_must_stay_zero(tmp_path):
+def test_an_all_zero_golden_half_has_no_pcc_and_must_stay_zero(tmp_path):
     # A NoPE layer's pe half: zero in the golden, so only an exactly zero device half meets NRMSE <= 0.
     bars = _bar_file(
         tmp_path,
@@ -95,10 +92,10 @@ def test_an_all_zero_golden_half_has_no_pcc_or_gain_and_must_stay_zero(tmp_path)
     )
     golden = torch.cat([torch.arange(12.0).reshape(4, 3), torch.zeros(4, 2)], dim=-1)
     errors = bars.check(0, ((golden[:, :3], golden[:, :3]), (golden[:, 3:], golden[:, 3:])))
-    assert (errors["pe"].pcc, errors["pe"].nrmse, errors["pe"].gain, bars.failures) == (None, 0.0, None, [])
+    assert (errors["pe"].pcc, errors["pe"].nrmse, bars.failures) == (None, 0.0, [])
     bars.check(0, ((golden[:, :3], golden[:, :3]), (golden[:, 3:], golden[:, 3:] + 1e-3)))
-    assert bars.failures == ["layer 0 pe NRMSE inf > 0.0 (gain undefined)"]
-    assert bars.verdict()["measured"]["0"]["pe"] == {"pcc": None, "nrmse": math.inf, "gain": None}
+    assert bars.failures == ["layer 0 pe NRMSE inf > 0.0"]
+    assert bars.verdict()["measured"]["0"]["pe"] == {"pcc": None, "nrmse": math.inf}
 
 
 class _Table:
@@ -182,10 +179,10 @@ def test_bars_fail_the_scaled_layer_and_name_it(mla_slot):
     assert verdict["kv_error_bars"]["window"] == [0, ROWS]
     assert verdict["kv_error_bars"]["layers"] == [0, 1, 2]
     assert verdict["kv_error_bars"]["failures"] == [
-        "layer 2 nope NRMSE 0.02000 > 0.01 (gain 0.98000)",
-        "layer 2 pe NRMSE 0.02000 > 0.01 (gain 0.98000)",
+        "layer 2 nope NRMSE 0.02000 > 0.01",
+        "layer 2 pe NRMSE 0.02000 > 0.01",
     ]
-    assert verdict["kv_error_bars"]["measured"]["2"]["nope"]["gain"] == pytest.approx(0.98)
+    assert verdict["kv_error_bars"]["measured"]["2"]["nope"]["nrmse"] == pytest.approx(0.02)
 
 
 def test_bars_met_pass_and_a_layer_without_a_bar_fails(mla_slot):
@@ -215,13 +212,13 @@ def test_bars_score_their_window_of_a_longer_request(mla_slot):
     bars(range(LAYERS), window=(0, 32))
     ok, verdict = verify()
     assert ok and verdict["kv_error_bars"]["window"] == [0, 32] and verdict["kv_error_bars"]["failures"] == []
-    assert verdict["kv_error_bars"]["measured"]["2"]["nope"]["gain"] == pytest.approx(1.0)
+    assert verdict["kv_error_bars"]["measured"]["2"]["nope"]["nrmse"] == pytest.approx(0.0, abs=1e-6)
 
     bars(range(LAYERS), window=(32, ROWS))
     ok, verdict = verify()
     assert not ok and verdict["kv_error_bars"]["failures"] == [
-        "layer 2 nope NRMSE 0.02000 > 0.01 (gain 0.98000)",
-        "layer 2 pe NRMSE 0.02000 > 0.01 (gain 0.98000)",
+        "layer 2 nope NRMSE 0.02000 > 0.01",
+        "layer 2 pe NRMSE 0.02000 > 0.01",
     ]
 
 

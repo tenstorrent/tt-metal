@@ -868,7 +868,7 @@ def _read_slot_kv_and_check_pcc(
     table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None, error_bars=None
 ):
     """Per-cache minimum PCC of one slot. ``error_bars`` (a ``KvErrorBars``) also scores each KVPE layer's halves (PCC
-    and NRMSE gated, gain reported) into it; only the MLA path has those bars, so any other model rejects them."""
+    and NRMSE gated) into it; only the MLA path has those bars, so any other model rejects them."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
@@ -1860,10 +1860,7 @@ def _verify_resident_slots(
     if dflash_failures:
         logger.error(f"[producer] drafter KV PCC below {dflash_threshold} for (slot, real_len, pcc): {dflash_failures}")
     if bar_failures:
-        logger.error(
-            f"[producer] KV error bars ({error_bars.path}) breached: {'; '.join(bar_failures)}"
-            f" (diagnostic: {error_bars.gain_summary()})"
-        )
+        logger.error(f"[producer] KV error bars ({error_bars.path}) breached: {'; '.join(bar_failures)}")
     if failures or dflash_failures or bar_failures:
         return False
     if not checked:
@@ -1877,8 +1874,7 @@ def _verify_resident_slots(
     if error_bars is not None:
         logger.success(
             f"[producer] KV error bars (PCC, NRMSE) PASSED on layers {error_bars.layers_checked} over positions"
-            f" [{error_bars.window[0]},{error_bars.window[1]}) ({error_bars.path});"
-            f" diagnostic: {error_bars.gain_summary()}"
+            f" [{error_bars.window[0]},{error_bars.window[1]}) ({error_bars.path})"
         )
     if min_dflash_overall is not None:
         logger.success(

@@ -1832,7 +1832,7 @@
 
 # Mistral Large 4, launched as the GLM-5.3 SC1 job above: all 72 layers as two 4x4 stages (35 + 37 layers at the
 # default cut), one per tray half (the only layout the adapter accepts). One launch, batch 1, against the serving
-# golden: 7680 tokens (three 2,560-token chunks), every layer's KV held to its own PCC and NRMSE bars (gain reported);
+# golden: 7680 tokens (three 2,560-token chunks), every layer's KV held to its own PCC and NRMSE bars;
 # chunk time, TTFT and tok/s at @8k held to the perf_baselines.json 14kw band (two-sided), so the job runs on the
 # high-power pool like GLM-5.3's, and a missing baseline fails the job. No 1M request.
 # Reads the prepared 4x4 weight cache and the serving golden under /mnt/weka/model-cache/scratch/mistralai/

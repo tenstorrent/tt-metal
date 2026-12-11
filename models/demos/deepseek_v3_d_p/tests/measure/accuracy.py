@@ -21,7 +21,7 @@ from loguru import logger
 
 from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 
-__all__ = ["Accuracy", "measure_accuracy", "assert_accurate", "assert_equal", "pcc", "nrmse", "gain"]
+__all__ = ["Accuracy", "measure_accuracy", "assert_accurate", "assert_equal", "pcc", "nrmse"]
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,6 @@ class Accuracy:
 
     pcc: float
     nrmse: float
-    gain: float
     linf: float
     failures: tuple[str, ...]
 
@@ -147,23 +146,6 @@ def nrmse(
     return torch.where(error == 0, torch.zeros_like(error), error / norm.clamp_min(floor))
 
 
-def gain(expected: torch.Tensor, actual: torch.Tensor, *, slice_dim: int | None = None) -> torch.Tensor:
-    """Fitted gain ``<actual, expected> / <expected, expected>`` in FP64: the scale that best maps ``expected`` onto
-    ``actual``, a 0-d tensor or one value per index along ``slice_dim``.
-
-    1 when the result has the golden's scale. It isolates a uniform scale error, which leaves PCC at 1 and adds to an
-    NRMSE whose bar must also hold the result's own noise. A slice with zero expected norm scores 1 when it matches
-    exactly and inf otherwise. Raises ``ValueError`` on a shape mismatch or a non-finite value.
-    """
-    expected, actual, reduce = _metric_inputs(expected, actual, slice_dim)
-    cross = _sum(actual * expected, reduce)
-    norm = _sum(expected.square(), reduce)
-    exact = _sum((actual - expected).square(), reduce) == 0
-    return torch.where(
-        norm == 0, torch.where(exact, 1.0, math.inf), cross / norm.clamp_min(torch.finfo(norm.dtype).tiny)
-    )
-
-
 def _relative_linf(expected: torch.Tensor, actual: torch.Tensor, slice_dim: int | None) -> torch.Tensor:
     """``max|actual − expected| / RMS(expected)`` in FP64 per slice; zero golden RMS gives 0 when exact, else inf."""
     expected, actual, reduce = _metric_inputs(expected, actual, slice_dim)
@@ -191,7 +173,7 @@ def measure_accuracy(
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
 ) -> Accuracy:
-    """Check metadata and finiteness, measure PCC, NRMSE and relative L-inf against their thresholds, report the gain.
+    """Check metadata and finiteness, then measure PCC, NRMSE and relative L-inf against their thresholds.
 
     Never raises for a failed gate: a shape or dtype mismatch or a non-finite value is a failure with NaN metrics, and
     each metric past its threshold is a failure. With ``slice_dim`` every metric is per slice and the gates apply to
@@ -204,9 +186,6 @@ def measure_accuracy(
       error (a state decayed 5% too much keeps PCC 1.0).
     - NRMSE (``nrmse``) is gated at ``nrmse_threshold``; ``None`` skips it explicitly. It sees scale errors and
       precision regressions.
-    - The fitted gain (``gain``) is always measured and reported (``Accuracy.gain``, the slice farthest from 1), never
-      gated: a diagnostic beside the gated PCC and NRMSE that tells how much of an NRMSE is a uniform scale (a norm
-      weight, a softmax scale, a dequantised expert), which leaves PCC at 1.
     - Relative L-inf, ``max|actual − expected| / RMS(expected)``, is always measured and gated only at
       ``linf_threshold``. PCC and NRMSE both average: eleven wrong rows in 1280 held PCC at 0.9996 and lifted NRMSE
       only from 1.3e-2 to 1.6e-2, inside the BF16 output's own noise, while relative L-inf went from 1.6e-2 when
@@ -225,20 +204,16 @@ def measure_accuracy(
     actual_failures, actual_summary = _finiteness(f"{name} actual", actual)
     failures += expected_failures + actual_failures
     if failures:
-        return Accuracy(pcc=math.nan, nrmse=math.nan, gain=math.nan, linf=math.nan, failures=tuple(failures))
+        return Accuracy(pcc=math.nan, nrmse=math.nan, linf=math.nan, failures=tuple(failures))
     logger.debug(expected_summary)
     logger.debug(actual_summary)
 
     if expected.numel() == 0:
         pcc_value, pcc_slice, nrmse_value, nrmse_slice, linf_value, linf_slice = 1.0, None, 0.0, None, 0.0, None
-        gain_value, gain_slice = 1.0, None
     else:
         pcc_value, pcc_slice = _worst(pcc(expected, actual, slice_dim=slice_dim), highest=False)
         nrmse_value, nrmse_slice = _worst(nrmse(expected, actual, slice_dim=slice_dim), highest=True)
         linf_value, linf_slice = _worst(_relative_linf(expected, actual, slice_dim), highest=True)
-        gains = gain(expected, actual, slice_dim=slice_dim)
-        _, gain_slice = _worst((gains - 1).abs(), highest=True)
-        gain_value = float(gains if gain_slice is None else gains[gain_slice])
 
     def where(index: int | None) -> str:
         if index is None:
@@ -247,7 +222,6 @@ def measure_accuracy(
 
     logger.debug(
         f"{name}: PCC={pcc_value:.6f}{where(pcc_slice)}, NRMSE={nrmse_value:.3e}{where(nrmse_slice)}, "
-        f"gain={gain_value:.6f}{where(gain_slice)}, "
         f"rel_Linf={linf_value:.3e}{where(linf_slice)}"
     )
     if pcc_threshold is not None and not pcc_value >= pcc_threshold:
@@ -259,7 +233,7 @@ def measure_accuracy(
             f"{name} relative L-inf {linf_value:.3e}{where(linf_slice)} > {linf_threshold:.3e} -- "
             "a localised fault, typically a few rows given the wrong carry"
         )
-    return Accuracy(pcc=pcc_value, nrmse=nrmse_value, gain=gain_value, linf=linf_value, failures=tuple(failures))
+    return Accuracy(pcc=pcc_value, nrmse=nrmse_value, linf=linf_value, failures=tuple(failures))
 
 
 def assert_accurate(
