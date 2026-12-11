@@ -10,9 +10,13 @@ id, which is `<model>/<case>/<machine>[/vs_<name>]`:
 
     pytest models/tt_dit/tests/test_model_perf.py -k "wan2_2 and wh-galaxy-4x8"
 
-The mesh comes from the conftest `mesh_device` fixture at the config's `machine_spec.mesh_shape`, with
-the runner's device parameters. References are read from the cache; CI never reruns them, so they must
-be there (see TT_DIT_PERF_CACHE). result.json goes to $TT_DIT_PERF_OUT (default `runs/`).
+The harness opens the config's `machine_spec.mesh_shape` with the runner's device parameters and
+closes it before the metrics, as the command line does; the `mesh_device` fixture is not used, because
+the device VBench scorer needs the chips for a mesh of its own. On a multi-host run the scored metrics
+are left pending and the test passes on everything else; score them afterwards with
+`python -m models.tt_dit.model_perf --score_run <dir>`. References are read from the cache; CI never
+reruns them, so they must be there (see TT_DIT_PERF_CACHE). result.json goes to $TT_DIT_PERF_OUT
+(default `runs/`).
 """
 
 from __future__ import annotations
@@ -24,7 +28,6 @@ import pytest
 from loguru import logger
 
 from models.tt_dit.perf import harness, machine
-from models.tt_dit.perf.runners import runner_for
 from models.tt_dit.perf.spec import SPECS_ROOT, ReferenceFreeModelPerfSpec, is_tt_machine, load_perf_spec
 
 
@@ -36,34 +39,27 @@ def _discover() -> list:
         spec = ReferenceFreeModelPerfSpec.from_json(test_config)
         if not is_tt_machine(spec.machine_spec):
             continue
-        device_params = runner_for(spec).device_params()
-        mesh_shape = tuple(spec.machine_spec["mesh_shape"])
-        params.append(pytest.param(test_config, None, mesh_shape, device_params, id=base_id))
+        params.append(pytest.param(test_config, None, id=base_id))
         for reference_dir in sorted(test_config.parent.glob("vs_*")):
-            params.append(
-                pytest.param(
-                    test_config, reference_dir, mesh_shape, device_params, id=f"{base_id}/{reference_dir.name}"
-                )
-            )
+            params.append(pytest.param(test_config, reference_dir, id=f"{base_id}/{reference_dir.name}"))
     return params
 
 
 @pytest.mark.timeout(10800)
-@pytest.mark.parametrize(
-    ("test_config", "reference_dir", "mesh_device", "device_params"),
-    _discover(),
-    indirect=["mesh_device", "device_params"],
-)
-def test_model_perf(test_config: Path, reference_dir: Path | None, mesh_device, request) -> None:
+@pytest.mark.parametrize(("test_config", "reference_dir"), _discover())
+def test_model_perf(test_config: Path, reference_dir: Path | None, request) -> None:
     test = ReferenceFreeModelPerfSpec.from_json(test_config)
     reference = reference_perf_spec = None
     if reference_dir is not None:
         reference = ReferenceFreeModelPerfSpec.from_json(reference_dir / "reference_config.json")
         reference_perf_spec = load_perf_spec(reference_dir / "reference_perf_spec.json")
     output_dir = Path(os.environ.get("TT_DIT_PERF_OUT", "runs")) / request.node.callspec.id.replace("/", "__")
-    result = harness.run(test, reference, reference_perf_spec, mesh_device=mesh_device, output_dir=output_dir)
+    result = harness.run(test, reference, reference_perf_spec, output_dir=output_dir)
     if os.environ.get("CI") == "true" and machine.is_rank_zero() and result.verdict != "error":
         _report_benchmark(test, result)
+    if result.verdict == "pending":
+        logger.warning(f"{result.summary()}\nresult: {output_dir / 'result.json'}")
+        return
     assert result.verdict == "pass", f"{result.summary()}\nresult: {output_dir / 'result.json'}"
 
 

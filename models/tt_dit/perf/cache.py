@@ -88,7 +88,9 @@ def store(spec: ReferenceFreeModelPerfSpec, output: Output, meta: dict[str, Any]
         if output.kind == "tensor":
             import torch
 
-            tensor = output.tensor if isinstance(output.tensor, torch.Tensor) else torch.as_tensor(np.asarray(output.tensor))
+            tensor = (
+                output.tensor if isinstance(output.tensor, torch.Tensor) else torch.as_tensor(np.asarray(output.tensor))
+            )
             torch.save(tensor.detach().cpu(), staging / "output.pt")
         else:
             for index, clip in enumerate(output.clips):

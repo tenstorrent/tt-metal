@@ -39,6 +39,29 @@ hand, in the same PR as the change that moved the numbers; the tool never edits 
 
 Reference outputs are cached in `$TT_DIT_PERF_CACHE` (default `~/.cache/tt_dit_perf`).
 
+The harness opens the config's mesh itself, from the CLI and from pytest alike, and closes it before
+computing metrics.
+
+## VBench and CLIP
+
+`quality.vbench.*` and `quality.clip` are scored by `models/tt_dit/vbench_tt` (see its README) from
+the clips written as MP4. On a Blackhole machine they run on the device; elsewhere VBench's own CPU
+models run. `VBENCH_SCORER=cpu|tt` overrides the choice. The device scorer opens a mesh of its own,
+which needs L1_SMALL, so it cannot share the model's mesh:
+
+- Single host: the harness closes the model's mesh, then scores in the same process.
+- Multi-host (e.g. `bh-quad-4x32`), or when the caller passes its own mesh: the run writes the clips and
+  `pending_scores.json`, and its verdict is `pending` (exit code 0). Finish the run on the first host,
+  once every rank has exited:
+
+  ```bash
+  python -m models.tt_dit.model_perf --score_run runs/<test id>/<timestamp>
+  ```
+
+  This scores the clips, checks their bounds and rewrites `result.json` with the final verdict and exit
+  code. In CI the step follows the `tt-run` command, as `vbench_bundle evaluate` does for the Wan2.2
+  tests.
+
 ## Config fields
 
 | Field | Meaning |
@@ -58,6 +81,8 @@ Reference outputs are cached in `$TT_DIT_PERF_CACHE` (default `~/.cache/tt_dit_p
 - `time.<section>_s` for every pipeline section, `time.total_s` for the whole call; always collected.
 - `sanity.shape_ok`, `sanity.std`, `sanity.mean_frame_delta`, `sanity.first_frame_pcc` (i2v).
 - `quality.clip`, `quality.vbench.<dimension>`, `quality.colorfulness`, `quality.lab_b`.
+  `quality.vbench.*` means the dimensions bounded in `perf_spec`, else all five; `quality.*` does not
+  include VBench.
 - Comparison (reference-based only): `acc.pcc`, `acc.ccc`, `acc.rmse_rel` for tensors;
   `quality.psnr`, `quality.pcc`, `quality.lab_b_delta`, `quality.colorfulness_delta` for video;
   `time.speedup` and `time.speedup_<section>` when both sides ran on the same machine.

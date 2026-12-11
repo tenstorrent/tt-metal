@@ -80,7 +80,9 @@ _INDEXED_SECTION = re.compile(r"_\d+$")
 def _preset(spec) -> dict[str, Any]:
     name = spec.machine_spec["name"]
     if name not in PRESETS:
-        raise SpecError(f"{spec.source or spec.id}: Wan2.2 has no preset for machine {name!r}; presets: {sorted(PRESETS)}")
+        raise SpecError(
+            f"{spec.source or spec.id}: Wan2.2 has no preset for machine {name!r}; presets: {sorted(PRESETS)}"
+        )
     return PRESETS[name]
 
 
@@ -534,7 +536,9 @@ class Wan22TransformerBlockRunner(Runner):
             durations.append(time.perf_counter() - start)
         concat_dims = [None, None]
         concat_dims[sp_axis], concat_dims[tp_axis] = 2, 3
-        out = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, dims=concat_dims, mesh_shape=tuple(mesh.shape)))
+        out = ttnn.to_torch(
+            out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, dims=concat_dims, mesh_shape=tuple(mesh.shape))
+        )
         out = out[:, :, :n, :].squeeze(0)
         return Output(kind="tensor", tensor=out.float(), timings={"run": float(np.mean(durations))})
 
@@ -542,4 +546,3 @@ class Wan22TransformerBlockRunner(Runner):
         if self.is_tt:
             return dict(self.spec.accuracy_mode)
         return {"dtype": "fp32", **self.spec.accuracy_mode}
-

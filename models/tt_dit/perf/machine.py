@@ -134,6 +134,16 @@ def is_rank_zero() -> bool:
     return not ttnn.distributed_context_is_initialized() or int(ttnn.distributed_context_get_rank()) == 0
 
 
+def is_multihost() -> bool:
+    """More than one process in the distributed context: rank 0 cannot open its chips on its own."""
+    ttnn = _ttnn_runtime()
+    return (
+        ttnn is not None
+        and bool(ttnn.distributed_context_is_initialized())
+        and int(ttnn.distributed_context_get_size()) > 1
+    )
+
+
 def barrier() -> None:
     ttnn = _ttnn_runtime()
     if ttnn is not None and ttnn.using_distributed_env():

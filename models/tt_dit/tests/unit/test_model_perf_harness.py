@@ -112,8 +112,8 @@ def test_ids():
         ({"machine_spec": "no-such-machine"}, "not in machines.json"),
     ],
 )
-def test_spec_errors(changes, message):
-    with pytest.raises(SpecError, match=message):
+def test_spec_errors(changes, message, expect_error):
+    with expect_error(SpecError, message):
         make_spec(**changes)
 
 
@@ -123,21 +123,21 @@ def test_machine_by_name():
     assert spec.machine_spec["arch"] == "wormhole_b0"
 
 
-def test_reference_pairing_rules():
+def test_reference_pairing_rules(expect_error):
     test = make_spec()
     ReferenceBasedModelPerfSpec(make_spec(accuracy_mode={"scale": 2}), test, {})
-    with pytest.raises(SpecError, match="input_spec differ"):
+    with expect_error(SpecError, "input_spec differ"):
         ReferenceBasedModelPerfSpec(make_spec(input_spec={"case": "n64", "n": 65, "seed": 0}), test, {})
-    with pytest.raises(SpecError, match="component"):
+    with expect_error(SpecError, "component"):
         ReferenceBasedModelPerfSpec(make_spec(model_component={"name": "other"}), test, {})
 
 
-def test_runner_validation():
-    with pytest.raises(SpecError, match="accuracy_mode keys"):
+def test_runner_validation(expect_error):
+    with expect_error(SpecError, "accuracy_mode keys"):
         runners.runner_for(make_spec(accuracy_mode={"bogus": 1}))
-    with pytest.raises(SpecError, match="input_spec keys"):
+    with expect_error(SpecError, "input_spec keys"):
         runners.runner_for(make_spec(input_spec={"case": "x", "bogus": 1}))
-    with pytest.raises(SpecError, match="override"):
+    with expect_error(SpecError, "override"):
         runners.runner_for(make_spec(model_component={"name": "scale", "overrides": {"sdpa": "ring"}}))
 
 
@@ -208,18 +208,46 @@ def test_tensor_comparison_matches_utils_check():
     assert values["acc.rmse_rel"] == pytest.approx(np.sqrt(np.mean((a - b) ** 2)) / a.std(ddof=1), rel=1e-9)
 
 
-def test_reference_free_metrics_expand_wildcards(tmp_path):
+def test_reference_free_metrics_expand_wildcards(expect_error):
     rng = np.random.default_rng(0)
     clip = rng.integers(0, 256, (3, 8, 8, 3), dtype=np.uint8)
     spec = make_spec(output_spec={"kind": "video", "metrics": ["sanity.*", "quality.lab_b"]})
     out = Output(kind="video", clips=[clip], timings={"run": 1.0, "vae": 0.25}, extra={"expected_shape": (3, 8, 8, 3)})
-    values = metrics.reference_free(spec, out, tmp_path)
+    values = metrics.reference_free(spec, out)
     assert values["time.total_s"] == 1.0 and values["time.vae_s"] == 0.25
     assert values["sanity.shape_ok"] == 1.0
     assert {"sanity.std", "sanity.mean_frame_delta", "quality.lab_b"} <= set(values)
     assert "sanity.first_frame_pcc" not in values  # no seed image: not applicable
-    with pytest.raises(metrics.MetricError, match="unknown metrics"):
-        metrics.reference_free(make_spec(output_spec={"kind": "video", "metrics": ["quality.nope"]}), out, tmp_path)
+    with expect_error(metrics.MetricError, "unknown metrics"):
+        metrics.reference_free(make_spec(output_spec={"kind": "video", "metrics": ["quality.nope"]}), out)
+
+
+def test_scored_dimensions(monkeypatch, expect_error):
+    def video_spec(requested, perf_spec=None):
+        return make_spec(output_spec={"kind": "video", "metrics": requested}, perf_spec=perf_spec or {})
+
+    assert metrics.scored_dimensions(video_spec(["sanity.*"])) == []
+    assert metrics.scored_dimensions(video_spec(["quality.vbench.*"])) == list(metrics.VBENCH_DIMENSIONS)
+    bounded = {"quality.vbench.imaging_quality": {"low": 0.5}, "quality.vbench.subject_consistency": {"low": 0.9}}
+    assert metrics.scored_dimensions(video_spec(["quality.vbench.*", "quality.clip"], bounded)) == [
+        "subject_consistency",
+        "imaging_quality",
+        "clip_score",
+    ]
+    # VBench is slow, so only a quality.vbench.* pattern asks for it; quality.* means the cheap ones and CLIP.
+    assert metrics.scored_dimensions(video_spec(["quality.*"])) == ["clip_score"]
+    with expect_error(metrics.MetricError, "unknown VBench dimensions"):
+        metrics.scored_dimensions(video_spec(["quality.vbench.aesthetic_quality"]))
+
+    monkeypatch.delenv("VBENCH_SCORER", raising=False)
+    assert metrics.scorer_backend({"arch": "blackhole"}) == "tt"
+    assert metrics.scorer_backend({"arch": "wormhole_b0"}) == "cpu"
+    assert metrics.scorer_backend({"arch": "cpu"}) == "cpu"
+    monkeypatch.setenv("VBENCH_SCORER", "cpu")
+    assert metrics.scorer_backend({"arch": "blackhole"}) == "cpu"
+    monkeypatch.setenv("VBENCH_SCORER", "gpu")
+    with expect_error(metrics.MetricError, "VBENCH_SCORER"):
+        metrics.scorer_backend({"arch": "blackhole"})
 
 
 # ----------------------------------------------------------------------------- run()
@@ -283,7 +311,7 @@ def write_config(path: Path, spec: ReferenceFreeModelPerfSpec) -> Path:
     return path
 
 
-def test_cli_exit_codes(tmp_path):
+def test_cli_exit_codes(tmp_path, expect_error):
     good = write_config(tmp_path / "good.json", make_spec())
     bad = write_config(tmp_path / "bad.json", make_spec(perf_spec={"time.total_s": {"high": 0.1}}))
     broken = tmp_path / "broken.json"
@@ -291,5 +319,103 @@ def test_cli_exit_codes(tmp_path):
     assert model_perf.main(["--test_config", str(good), "--output_dir", str(tmp_path / "1")]) == 0
     assert model_perf.main(["--test_config", str(bad), "--output_dir", str(tmp_path / "2")]) == 1
     assert model_perf.main(["--test_config", str(broken)]) == 2
-    with pytest.raises(SystemExit):
+    with expect_error(SystemExit, "2"):
         model_perf.main(["--test_config", str(good), "--reference_config", str(good)])
+    with expect_error(SystemExit, "2"):
+        model_perf.main(["--test_config", str(good), "--score_run", str(tmp_path)])
+
+
+# ----------------------------------------------------------------------------- scored metrics
+
+
+@runners.register("fake", "video")
+class FakeVideoRunner(runners.Runner):
+    """Four random 5-frame clips at 32x32, with a prompt, like a video pipeline."""
+
+    TORCH_ACCURACY_KEYS = frozenset()
+    INPUT_KEYS = frozenset({"seeds"})
+    SUPPORTS_TORCH = True
+
+    def build(self, mesh_device) -> None:
+        pass
+
+    def run(self) -> Output:
+        rng = np.random.default_rng(0)
+        clips = [rng.integers(0, 256, (5, 32, 32, 3), dtype=np.uint8) for _ in self.spec.input_spec["seeds"]]
+        return Output(kind="video", clips=clips, timings={"run": 1.0}, prompt="a cat", seeds=[0, 1])
+
+
+@pytest.fixture
+def fake_scorer(monkeypatch):
+    """Replace the VBench scorer: each clip scores its index / 10 on every metric, and calls are recorded."""
+    pytest.importorskip("torch")
+    pytest.importorskip("av")
+    from models.tt_dit.vbench_tt import scorer
+
+    calls = {"score": [], "close": []}
+
+    def score_clip(path, *, prompt, dimensions, backend):
+        calls["score"].append((Path(path).name, prompt, tuple(dimensions), backend))
+        index = int(Path(path).stem.split("_")[-1])
+        return {dim: index / 10 for dim in dimensions}
+
+    monkeypatch.setattr(scorer, "score_clip", score_clip)
+    monkeypatch.setattr(scorer, "close_scorer", lambda backend: calls["close"].append(backend))
+    monkeypatch.delenv("VBENCH_SCORER", raising=False)
+    return calls
+
+
+def video_spec(**changes) -> ReferenceFreeModelPerfSpec:
+    data = {
+        "model_component": {"name": "video"},
+        "input_spec": {"case": "two", "seeds": [0, 1]},
+        "output_spec": {"kind": "video", "save": False, "metrics": ["quality.vbench.*", "quality.clip"]},
+        "perf_spec": {"quality.vbench.imaging_quality": {"low": 0.01}, "quality.clip": {"low": 0.0}},
+    }
+    data.update(changes)
+    return make_spec(**data)
+
+
+def test_run_scores_in_process(tmp_path, fake_scorer):
+    result = harness.run(video_spec(), output_dir=tmp_path)
+    assert result.verdict == "pass", result.errors
+    values = {m.name: m.value for m in result.metrics}
+    assert values["quality.vbench.imaging_quality"] == pytest.approx(0.05)  # mean of clips 0 and 1
+    assert values["quality.clip"] == pytest.approx(0.05)
+    assert result.info["scorer"] == "cpu"
+    assert fake_scorer["score"][0] == ("scored_0.mp4", "a cat", ("imaging_quality", "clip_score"), "cpu")
+    assert fake_scorer["close"] == ["cpu"]
+    assert not (tmp_path / harness.PENDING_SCORES).exists()
+
+
+def test_run_defers_device_scoring_then_finishes(tmp_path, fake_scorer, monkeypatch):
+    from models.tt_dit.perf import machine
+
+    monkeypatch.setenv("VBENCH_SCORER", "tt")
+    monkeypatch.setattr(machine, "is_multihost", lambda: True)
+    result = harness.run(video_spec(), output_dir=tmp_path)
+    assert result.verdict == "pending" and result.exit_code == 0, result.errors
+    assert fake_scorer["score"] == []
+    assert "quality.clip" not in {m.name for m in result.metrics}
+    assert (tmp_path / harness.PENDING_SCORES).is_file()
+    assert json.loads((tmp_path / "result.json").read_text())["verdict"] == "pending"
+
+    monkeypatch.setattr(machine, "is_multihost", lambda: False)
+    assert model_perf.main(["--score_run", str(tmp_path)]) == 0
+    written = json.loads((tmp_path / "result.json").read_text())
+    assert written["verdict"] == "pass"
+    statuses = {m["name"]: m["status"] for m in written["metrics"]}
+    assert statuses["quality.vbench.imaging_quality"] == "pass" and statuses["quality.clip"] == "pass"
+    assert statuses["time.total_s"] == "unbounded"  # the run's own metrics are kept
+    assert "pending_scoring" not in written and "scored_after_run" in written
+    assert {call[3] for call in fake_scorer["score"]} == {"tt"}
+    assert not (tmp_path / harness.PENDING_SCORES).exists()
+    assert model_perf.main(["--score_run", str(tmp_path)]) == 2  # nothing left to score
+
+
+def test_finish_scoring_fails_on_bound(tmp_path, fake_scorer, monkeypatch):
+    monkeypatch.setenv("VBENCH_SCORER", "tt")
+    spec = video_spec(perf_spec={"quality.vbench.imaging_quality": {"low": 0.5}})
+    assert harness.run(spec, mesh_device=object(), output_dir=tmp_path).verdict == "pending"
+    finished = harness.finish_scoring(tmp_path)
+    assert finished.verdict == "fail" and finished.exit_code == 1
