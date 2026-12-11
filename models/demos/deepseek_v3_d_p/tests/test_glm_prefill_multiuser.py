@@ -1715,10 +1715,9 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
         for first, n in split
     ]
     del state_dict
-    assert ranks[0].outbound_tails == ["indexer_indices"] and ranks[1].inbound_tails == ["indexer_indices"]
+    assert ranks[0].forwards_indexer_indices and ranks[1].receives_indexer_indices
     assert (
-        ranks[1].tail_spec("indexer_indices")[0][2]
-        == FORWARD_CHUNKS * ranks[1].model.layers[0].mla.indexer_indices_shape()[2]
+        ranks[1].indexer_indices_shape()[2] == FORWARD_CHUNKS * ranks[1].model.layers[0].mla.indexer_indices_shape()[2]
     )
 
     ref_caches = (
@@ -1754,7 +1753,7 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
         if traced:
             # The runner's send warm-up (prefill_runner._forward_send_warmup) reads the packed top-k between compile()
             # and capture_trace(): compile() must leave it on the model.
-            (sent,) = ranks[0].outbound_tail_tensors
+            sent = ranks[0].outbound_indexer_indices
             assert sent is not None, "compile() left no packed top-k for the send warm-up"
             assert sent.is_allocated(), "compile() left a freed packed top-k for the send warm-up"
             sent.memory_config()  # what the runner's _stage_for reads
@@ -1769,10 +1768,10 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
             logger.info(f"[pipeline {'traced' if traced else 'eager'}] forward {f}: {chunks}")
             out = ranks[0].prefill_forward(tokens(ranks[0], chunks), rank_caches[0], chunks, d2h_service=d2h)
             # What the D2D sockets deliver: copies of rank 0's per-chip activation and packed indices.
-            act, idx = ttnn.clone(out), ttnn.clone(ranks[0].outbound_tail_tensors[0])
+            act, idx = ttnn.clone(out), ttnn.clone(ranks[0].outbound_indexer_indices)
             if not traced:
                 ttnn.deallocate(out)
-            assert ranks[1].prefill_forward(act, rank_caches[1], chunks, tails=[idx]) is None
+            assert ranks[1].prefill_forward(act, rank_caches[1], chunks, indexer_indices=idx) is None
             # Layer by layer in pack order. The full-capture fallback (short of trace region) sends
             # (INVALID_SLOT, 0, 0) for empty positions; skip those as the LayerAckService does.
             want = [

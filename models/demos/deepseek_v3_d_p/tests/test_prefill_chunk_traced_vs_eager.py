@@ -324,19 +324,16 @@ def test_prefill_chunk_traced_matches_eager(
 # The same comparison on the model's own serving path: prefill_chunk on a 4x4 tray-half stage (SP on axis 0, the
 # scaled-FP8 KV cache, the weight cache's real layers), against runtime.model.forward on the same runtime. ML4 adds
 # seams a capture must carry: the SSMax position terms (one pre-built buffer per chunk offset, copied in before each
-# replay), the KV-sharing record crossing a stage boundary (staged into the persistent seed _trace_tails_in, left in
-# _trace_tails_out), the top-k indices a stage starting on a shared indexer layer takes, and the NoPE layers.
+# replay), the KV-sharing record passed from source to consumer within the stage, the top-k a full indexer layer hands
+# to the shared-indexer layers after it, and the NoPE layers.
 #
-# Rows (each a list of (first layer, layer count) stages, run one runtime at a time, the activation and tails handed
-# stage to stage on the host, as the runner's D2D sockets would):
+# Rows (one (first layer, layer count) stage each):
 # * L0-3: the first stage's layers: the embedding, dense layer 0, MoE layers 1-3, NoPE layer 3, full indexers.
-# * L35-39: [35, 37) takes the vLLM trace's layer-35 input, holds the KV source 35 (NoPE) and sends its KV record and
-#   layer 36's top-k; [37, 40) takes both, runs shared-indexer layers 37 and 38 on the received top-k, KV consumer 39
-#   on the relayed record, and passes the record on (consumers 43..71 are downstream).
+# * L35-39: the second stage's first layers on the vLLM trace's layer-35 input: the KV source 35 (NoPE), full-indexer
+#   layer 36, shared-indexer layers 37 and 38 on 36's top-k, and KV consumer 39 on 35's record.
 #
 # Every stage replays twice and runs eager twice, each pass into its own KV slot, so the same checks give traced ==
-# eager and run-to-run determinism: every KV and indexer-key slot, every chunk's output activation and outgoing tails,
-# byte for byte. Traced and eager run the same programs on the same device; the traced ones read the per-chunk scalars
+# eager and run-to-run determinism: every KV and indexer-key slot and every chunk's output activation, byte for byte. Traced and eager run the same programs on the same device; the traced ones read the per-chunk scalars
 # and the SSMax terms from device buffers, so any difference is a capture or staging fault, not rounding.
 
 ML4_CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
@@ -349,14 +346,7 @@ ML4_TRACED_SLOTS = (1, 2)
 ML4_EAGER_SLOTS = (3, 4)
 ML4_NUM_USERS = 5
 ML4_TRACE_REGION_SIZE = 256 * 1024 * 1024  # the runner's PREFILL_TRACE_REGION_SIZE default
-ML4_STAGES = {"L0-3": [(0, 4)], "L35-39": [(35, 2), (37, 3)]}
-# The boundary tails each stage takes and sends (TtPrefillRuntime.inbound_tails / outbound_tails): the seams the rows
-# are chosen to cross.
-ML4_TAILS = {
-    0: ([], []),
-    35: ([], ["indexer_indices", "kv_record"]),
-    37: (["indexer_indices", "kv_record"], ["kv_record"]),
-}
+ML4_STAGES = {"L0-3": (0, 4), "L35-39": (35, 5)}
 
 
 def _ml4_device_params():
@@ -392,9 +382,8 @@ def _ml4_layer_slot(cache_slot: torch.Tensor, layer: int) -> torch.Tensor:
 
 def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk_inputs: list) -> dict:
     """Build stage [first, first + n) traced, replay its chunks twice and run them eager twice (each pass into its own
-    KV slot), then release it. ``chunk_inputs[c]`` is (input maker, inbound tails maker), each returning fresh device
-    tensors. Returns per slot, per chunk, the outputs as host tensors (``activation`` and each outgoing tail), and the
-    KVPE / indexer-key cache slots."""
+    KV slot), then release it. ``chunk_inputs[c]`` is an input maker returning a fresh device tensor. Returns per slot,
+    per chunk, the output activation as a host tensor, and the KVPE / indexer-key cache slots."""
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import STAGE_SP_AXIS
 
     runtime, caches = _build(
@@ -419,10 +408,6 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
     model = runtime.model
     label = f"[ml4 traced L{first}-{first + n - 1}]"
     try:
-        assert (runtime.inbound_tails, runtime.outbound_tails) == ML4_TAILS[first], (
-            runtime.inbound_tails,
-            runtime.outbound_tails,
-        )
         mesh_device.enable_program_cache()
         t0 = time.perf_counter()
         runtime.compile(caches)
@@ -433,7 +418,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         outputs = {}
         for slot in ML4_TRACED_SLOTS:
             outputs[slot] = []
-            for c, (make_input, make_tails) in enumerate(chunk_inputs):
+            for c, make_input in enumerate(chunk_inputs):
                 start, end = c * ML4_CHUNK, (c + 1) * ML4_CHUNK
                 msg = _packed_metadata_msg(mesh_device, slot, start, end)
                 out = runtime.prefill_chunk(
@@ -444,20 +429,16 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                     actual_end=end,
                     request_id=c,
                     metadata_msg=msg,
-                    tails=make_tails(),
                 )
                 ttnn.deallocate(msg)
                 if first_call_programs is None:
                     first_call_programs = mesh_device.num_program_cache_entries() - programs_after_capture
-                # The persistent buffers the next replay overwrites: copied to the host now.
-                sent = dict(zip(runtime.outbound_tails, runtime.outbound_tail_tensors))
-                outputs[slot].append(
-                    {"activation": ttnn.from_device(out), **{k: ttnn.from_device(v) for k, v in sent.items()}}
-                )
+                # The persistent buffer the next replay overwrites: copied to the host now.
+                outputs[slot].append({"activation": ttnn.from_device(out)})
             logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
-        # compile() warms every staging copy prefill_chunk runs (the chunk offset's SSMax terms into the captured buffer,
-        # the received tails into their persistent seeds): a program compiled after the capture can land on trace
+        # compile() warms every staging copy prefill_chunk runs (the chunk offset's SSMax terms into the captured
+        # buffer): a program compiled after the capture can land on trace
         # memory, so no traced call, the first included, may compile one.
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
         logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
@@ -467,13 +448,12 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         ), f"{label} {new_programs - first_call_programs} program(s) compiled by later replays"
 
         # Eager reference on the same runtime: prefill_chunk dispatches on config.use_trace, so mirror its eager branch
-        # (the model with host scalars, the inbound tails as seeds).
+        # (the model with host scalars).
         for slot in ML4_EAGER_SLOTS:
             outputs[slot] = []
-            for c, (make_input, make_tails) in enumerate(chunk_inputs):
+            for c, make_input in enumerate(chunk_inputs):
                 start, end = c * ML4_CHUNK, (c + 1) * ML4_CHUNK
                 x = make_input(runtime)
-                seeds = dict(zip(runtime.inbound_tails, make_tails()))
                 out = model.forward(
                     x,
                     caches.kvpe,
@@ -482,16 +462,10 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                     actual_end=end,
                     cache_user_id=slot,
                     index_kv_cache=caches.index,
-                    **{f"seed_{k}": v for k, v in seeds.items()},
                 )
                 ttnn.deallocate(x)
-                sent = {k: getattr(model, f"last_{k}") for k in runtime.outbound_tails}
-                outputs[slot].append(
-                    {"activation": ttnn.from_device(out), **{k: ttnn.from_device(v) for k, v in sent.items()}}
-                )
-                # A seed the stage passes on is its outgoing tail: free each buffer once.
-                for t in {id(t): t for t in [out, *sent.values(), *seeds.values()]}.values():
-                    ttnn.deallocate(t)
+                outputs[slot].append({"activation": ttnn.from_device(out)})
+                ttnn.deallocate(out)
             logger.info(f"{label} eager pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
 
@@ -575,17 +549,16 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
 
     if MOCK:
         pytest.skip("device test")
-    # Short stages of the model's layers: check_binding admits only the first and last stage of a two-stage Galaxy, and
-    # L35-39's stages are middle ones.
+    # Short stages of the model's layers: check_binding admits only the model's two stages.
     monkeypatch.setattr(mistral_large_4, "is_galaxy_stage", lambda first, count, model_layers: True)
     if not (TRACE_DIR / "metadata.json").is_file():
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)
     cache = _cache_path()
-    for first, n in ML4_STAGES[stages]:
-        for layer in range(first, first + n):
-            if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
-                pytest.skip(f"layer {layer} is not in the weight cache {cache}")
+    first, n = ML4_STAGES[stages]
+    for layer in range(first, first + n):
+        if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
+            pytest.skip(f"layer {layer} is not in the weight cache {cache}")
 
     tokens = ML4_CHUNKS * ML4_CHUNK
     # The trace's prompt and completion: the 8193 rows its KV holds.
@@ -596,35 +569,12 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
     def chunk_rows(c):
         return slice(c * ML4_CHUNK, (c + 1) * ML4_CHUNK)
 
-    first, _ = ML4_STAGES[stages][0]
     if first == 0:
-        chunk_inputs = [
-            (lambda rt, c=c: rt.make_chunk_input(token_ids[chunk_rows(c)]), lambda: []) for c in range(ML4_CHUNKS)
-        ]
+        chunk_inputs = [lambda rt, c=c: rt.make_chunk_input(token_ids[chunk_rows(c)]) for c in range(ML4_CHUNKS)]
     else:
         hidden = _trace().get_decoder_input(first, rows=slice(0, tokens)).float()
-        chunk_inputs = [
-            (lambda rt, c=c: _to_mesh(mesh_device, hidden[chunk_rows(c)]), lambda: []) for c in range(ML4_CHUNKS)
-        ]
+        chunk_inputs = [lambda rt, c=c: _to_mesh(mesh_device, hidden[chunk_rows(c)]) for c in range(ML4_CHUNKS)]
 
-    failures = []
-    for first, n in ML4_STAGES[stages]:
-        result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs)
-        failures += _ml4_check_stage(first, n, result, mesh_device)
-        # The next stage takes this one's first eager pass (equal to every other pass when the checks hold), uploaded
-        # per call from the host as the D2D sockets deliver it.
-        sent = result["outputs"][ML4_EAGER_SLOTS[0]]
-        chunk_inputs = [
-            (
-                lambda rt, out=out: ttnn.to_device(
-                    out["activation"], mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
-                ),
-                lambda out=out, names=ML4_TAILS[first][1]: [
-                    ttnn.to_device(out[k], mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for k in names
-                ],
-            )
-            for out in sent
-        ]
-        del result
-
+    result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs)
+    failures = _ml4_check_stage(first, n, result, mesh_device)
     assert not failures, f"{len(failures)} mismatch(es):\n" + "\n".join(failures)

@@ -10,12 +10,11 @@ has no KV branch of its own (no ``kv_a_proj_with_mqa`` / ``kv_a_layernorm``).
 
 Prefill keeps one cache slot per layer, consumers included (the decode KV table has a row per layer). Per chunk, the
 source layer packs its chunk's KV rows in the cache's storage format into a *KV record* and writes its own slot from
-it; every consumer writes the same record into its own slot and attends over that slot. A consumer on a later pipeline
-stage than its source receives the record across each stage boundary in between, after the activation, as the top-k
-indices travel (``kv_record_crosses``).
+it; every consumer writes the same record into its own slot and attends over that slot. The record passes from layer to
+layer within one stage only: no stage cut may separate a source from its consumers (``kv_record_crosses``).
 
-These helpers are pure functions of the config and a stage's layer range, shared by the model, its runtime, the runner
-wiring and the adapter's bind checks, so they cannot disagree on which stage sends or receives the record.
+These helpers are pure functions of the config and a stage's layer range, shared by the model and the adapter's bind
+checks.
 """
 
 from __future__ import annotations
@@ -36,11 +35,11 @@ def owns_kv(config, layer_idx: int) -> bool:
 
 
 def check_kv_schedule(config) -> None:
-    """Refuse a ``kv_source_layers`` schedule prefill cannot run: one source layer (the model tracks one live record,
-    and a stage boundary carries one), every consumer reads an earlier layer (the record exists only once its source
-    has run on the chunk), that layer computes its own KV (records are not relayed twice), and both store the same
-    record (both NoPE or both RoPE: a NoPE layer's record has zero rope columns, a RoPE layer's rotated ones; the
-    record width is the model's, the same on every layer)."""
+    """Refuse a ``kv_source_layers`` schedule prefill cannot run: one source layer (the model tracks one live record),
+    every consumer reads an earlier layer (the record exists only once its source has run on the chunk), that layer
+    computes its own KV (records are not relayed twice), and both store the same record (both NoPE or both RoPE: a
+    NoPE layer's record has zero rope columns, a RoPE layer's rotated ones; the record width is the model's, the same
+    on every layer)."""
     sources = getattr(config, "kv_source_layers", None)
     if sources is None:
         return
@@ -66,7 +65,7 @@ def check_kv_schedule(config) -> None:
             )
     record_sources = sorted({s for layer, s in enumerate(sources) if s != layer})
     if len(record_sources) > 1:
-        raise ValueError(f"KV sharing: layers {record_sources} are each attended to; prefill relays one KV source")
+        raise ValueError(f"KV sharing: layers {record_sources} are each attended to; prefill runs one KV source")
 
 
 def kv_shared_source(config) -> Optional[int]:
@@ -77,9 +76,9 @@ def kv_shared_source(config) -> Optional[int]:
 
 
 def kv_record_crosses(config, boundary: int) -> bool:
-    """Whether the KV record crosses the cut just before layer ``boundary`` (between layers ``boundary - 1`` and
-    ``boundary``): a source below the cut has a consumer at or above it. A stage starting at ``first`` takes the record
-    exactly when it crosses ``first``, and a stage ending before ``end`` hands it on exactly when it crosses ``end``;
-    never at the model's ends (0, or the layer count), as no layer lies on both sides there."""
+    """Whether the cut just before layer ``boundary`` (between layers ``boundary - 1`` and ``boundary``) separates a
+    source from a consumer: a source below the cut has a consumer at or above it. Never at the model's ends (0, or the
+    layer count), as no layer lies on both sides there. A stack starting at such a cut cannot run: the record does not
+    cross stages."""
     sources = getattr(config, "kv_source_layers", None) or ()
     return any(s < boundary <= layer for layer, s in enumerate(sources) if s != layer)

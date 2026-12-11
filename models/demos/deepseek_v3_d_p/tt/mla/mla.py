@@ -735,7 +735,7 @@ class ttMLA:
         ttMLA.check_supported(model_config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
         # KV sharing (kv_sharing.py): a layer that attends to another layer's KV has no KV stem; it writes that
         # layer's KV record (forward's kv_record) into its own slot. A layer other layers attend to packs its chunk's
-        # record once, writes its own slot from it and leaves it in last_kv_record for the caller to hand on.
+        # record once, writes its own slot from it and leaves it in last_kv_record for the consumer layers of its stack.
         self._owns_kv = kv_sharing.owns_kv(model_config, layer_idx)
         self.is_kv_source = layer_idx == kv_sharing.kv_shared_source(model_config)
         self.last_kv_record = None
@@ -2383,7 +2383,7 @@ class ttMLA:
         A KV source's stem output is its packed record (_kv_stem), kept in last_kv_record for its consumers.
         Returns (values to write, the unpacked latent or None, kv_intermediates or None)."""
         if kv_record is not None:
-            # The record is the source's packed row of the same cache format (TtPrefillTransformer.kv_record_spec).
+            # The record is the source's packed row of the same cache format (the source's take_kv_record).
             assert kvpe_cache.format == self.sparse_kv_cache_format and (
                 kv_record.dtype,
                 kv_record.layout,

@@ -14,7 +14,7 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
 * ``kv_post_transform_layer_L`` (layers that own a cache): the latent (512, after kv_a_layernorm) and the rotated key
   (64; zero on a NoPE layer) from the layer's BF16 KVPE cache, TP-deduped as the model allocates it. A layer that
   attends to another layer's KV (39, 43, ..., 71 read layer 35's) owns no KV stream in the trace: it is given the
-  source's trace KV as its chunk's KV record (as a stage boundary relays it) and its slot must hold that record
+  source's trace KV as its chunk's KV record (as its source layer hands it on) and its slot must hold that record
   exactly;
 * ``dsa_topk_indices`` (full indexer layers): the fraction of the trace's selected (query, key) pairs the device also
   selected, over query rows ``>= index_topk`` only (an earlier row selects all its keys either way). A shared layer
@@ -255,7 +255,7 @@ def _indices_to_mesh(mesh_device, selection: torch.Tensor, shape: tuple):
 
 def _kv_record_to_mesh(mesh_device, kv: torch.Tensor, rows_per_chip: int):
     """A chunk's trace KV ``[chunk, 576]`` (latent || rotated key in HF's half-split order) as the KV record a KV
-    source's stem leaves for its consumers (TtPrefillTransformer.kv_record_spec, BF16 row-major cache format): the
+    source's stem leaves for its consumers (ttMLA.take_kv_record, BF16 row-major cache format): the
     chunk's rows over SP, TP-replicated (the stem all-gathers over TP), the rotated key in the cache's interleaved
     order."""
     lora = CONFIG.kv_lora_rank

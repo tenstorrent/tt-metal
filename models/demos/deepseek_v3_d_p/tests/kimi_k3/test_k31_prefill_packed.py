@@ -897,7 +897,7 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
     )
     try:
         for rt, caches in ranks:
-            assert not rt.outbound_tails, "a K3.1 rank passes no boundary tails (indexer indices, KV records)"
+            assert not rt.forwards_indexer_indices, "a K3.1 rank passes no indexer indices"
             rt.compile(caches)
         acks_per_chunk = ranks[0][0]._packed_ack_count()
         if traced:

@@ -305,12 +305,12 @@ def _schedule(edit):
         pytest.param(
             # Layer 41 (a RoPE layer, as is 40) attends to layer 40: a second source next to layer 35.
             lambda s: s.__setitem__(41, 40),
-            "layers \\[35, 40\\] are each attended to; prefill relays one KV source",
+            "layers \\[35, 40\\] are each attended to; prefill runs one KV source",
             id="two-sources",
         ),
     ],
 )
-def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expect_error):
+def test_binding_rejects_a_kv_schedule_prefill_cannot_run(edit, message, expect_error):
     with expect_error(ValueError, message):
         get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM, _schedule(edit))
 

@@ -55,13 +55,13 @@ from models.demos.common.prefill.runners.runner_utils import (
     TP_AXIS,
     activation_global_spec,
     axis_mapper_config,
-    boundary_tail_global_spec,
     build_h2d_service,
     compute_layer_split,
 )
 from models.demos.common.prefill.runners.runner_utils import d2d_activation_width as d2d_width
 from models.demos.common.prefill.runners.runner_utils import (
     export_d2d_pipeline_descriptor,
+    indexer_indices_global_spec,
     install_crash_diagnostics,
     make_h2d_spec,
     mtp_id_segment_specs,
@@ -148,9 +148,8 @@ D2D_MAPPER_CONFIG = axis_mapper_config(
     ttnn.PlacementShard(3) if ADAPTER.pipeline_activation_emb_tp_sharded else ttnn.PlacementReplicate(),
     SP_AXIS,
 )
-# Boundary tails (the runtime's outbound_tails / inbound_tails: GLM-5.3's indexer indices, a KV-sharing record):
-# every chip's own per-chip tensor, rows (dim 2) over SP, the last dim over TP.
-TAIL_MAPPER_CONFIG = axis_mapper_config(ttnn.PlacementShard(2), ttnn.PlacementShard(3), SP_AXIS)
+# Indexer indices: rows (dim 2) over SP, top-k (dim 3) over TP.
+INDEX_MAPPER_CONFIG = axis_mapper_config(ttnn.PlacementShard(2), ttnn.PlacementShard(3), SP_AXIS)
 
 # (sp placement, its sharded dim or None, tp placement, its sharded dim or None) of each segment mapper above, so a
 # D2D service can be rebuilt over a row block of the stage mesh ([RING,RING] seam boundaries). The bindings do not
@@ -167,7 +166,7 @@ _SEGMENT_PLACEMENTS = {
         ),
         3 if ADAPTER.pipeline_activation_emb_tp_sharded else None,
     ),
-    id(TAIL_MAPPER_CONFIG): (lambda: ttnn.PlacementShard(2), 2, lambda: ttnn.PlacementShard(3), 3),
+    id(INDEX_MAPPER_CONFIG): (lambda: ttnn.PlacementShard(2), 2, lambda: ttnn.PlacementShard(3), 3),
 }
 
 
@@ -638,8 +637,8 @@ def build_d2d_pipeline_endpoints(
 ):
     # extra_specs: global specs of further segments sent with the activation, sharded like the H2D ids.
     # inbound_tail / outbound_tail: (spec, mapper config) segments after those, in one direction only;
-    # the boundary tails ride there (indexer top-k, KV record), since only some boundaries carry each. A rank's
-    # outbound tail must match the next rank's inbound tail, in order, as the activation planes must.
+    # the indexer top-k rides there, since only some boundaries carry it. A rank's outbound tail must
+    # match the next rank's inbound tail, in order, as the activation planes must.
     # Separate specs per direction: a model whose boundary payload grows with depth (Kimi-K3 carries
     # one AttnRes snapshot per completed block) sends more planes than it received. This rank's
     # outbound_planes must equal the next rank's inbound_planes or the rendezvous rejects the pair.
@@ -936,10 +935,7 @@ def _forward_shutdown(
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
         )
-    # The receiver reads no segment of the SHUTDOWN sentinel (it frees them and exits, run_request_loop), so each extra
-    # segment goes as an unfilled tensor of its backing's spec: the send op takes exactly that spec and a buffer of its
-    # own (not the backing), and zeros_like cannot fill an FP8_E4M3 tail (the scaled-FP8 KV record).
-    extras = [ttnn.allocate_tensor_on_device(b.spec, dev) for b in d2d_out.get_backing_tensors()[1:]]
+    extras = [ttnn.zeros_like(b) for b in d2d_out.get_backing_tensors()[1:]]
     sentinel = {
         **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)),
         "provided_levels": _no_provided_levels(),
@@ -949,24 +945,7 @@ def _forward_shutdown(
     logger.info(f"[pp rank {rank}] forwarded SHUTDOWN sentinel to rank {rank + 1}")
 
 
-def _staged_tails(runtime, d2d_out, n_tails: int) -> tuple:
-    """(the runtime's outgoing boundary tails, each staged into its D2D backing's memory config): the last
-    ``n_tails`` segments of the send."""
-    if not n_tails:
-        return [], []
-    srcs = list(runtime.outbound_tail_tensors)
-    assert len(srcs) == n_tails, f"{len(srcs)} outgoing boundary tails for {n_tails} tail segments"
-    backings = d2d_out.get_backing_tensors()[-n_tails:]
-    return srcs, [_stage_for(src, backing) for src, backing in zip(srcs, backings)]
-
-
-def _release_staged_tails(srcs: list, staged: list) -> None:
-    for src, t in zip(srcs, staged):
-        if t is not src:
-            ttnn.deallocate(t)
-
-
-def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_tails: int = 0) -> None:
+def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_indices: bool = False) -> None:
     """Compile the traced send before this rank's capture; the next rank drops the record."""
     d2d_out = outbound.activation
     get_inputs = getattr(runtime, "send_warmup_inputs", None)
@@ -976,13 +955,16 @@ def _forward_send_warmup(runtime, outbound: D2DBoundary, rank: int, send_tails: 
         return
     segments, md_tensor = inputs
     segments = list(segments) if isinstance(segments, (list, tuple)) else [segments]
-    tail_srcs, tails_staged = _staged_tails(runtime, d2d_out, send_tails)
-    _send_op(d2d_out, _send_payload(segments + tails_staged), md_tensor)
+    idx_src = runtime.outbound_indexer_indices if send_indices else None
+    idx_staged = _stage_for(idx_src, d2d_out.get_backing_tensors()[-1]) if send_indices else None
+    send_segments = segments + ([idx_staged] if send_indices else [])
+    _send_op(d2d_out, _send_payload(send_segments), md_tensor)
     d2d_out.release_fabric_links()
     d2d_out.wait_for_fabric_links()
     for t in segments:
         ttnn.deallocate(t)
-    _release_staged_tails(tail_srcs, tails_staged)
+    if idx_staged is not idx_src:
+        ttnn.deallocate(idx_staged)
     ttnn.deallocate(md_tensor)
     logger.info(f"[pp rank {rank}] forwarded send warm-up record to rank {rank + 1}")
 
@@ -1034,7 +1016,7 @@ class SocketBuffers:
 
 
 def _capture_socket_ops(
-    sockets: SocketBuffers, mesh_device, runtime, rank: int, *, h2d_service, d2d_in, d2d_out, send_tails: int = 0
+    sockets: SocketBuffers, mesh_device, runtime, rank: int, *, h2d_service, d2d_in, d2d_out, send_indices=False
 ) -> None:
     is_first = runtime.config.is_first_rank
     inbound = h2d_service if is_first else d2d_in
@@ -1066,26 +1048,22 @@ def _capture_socket_ops(
     forward_md = (
         sockets.send_record if sockets.send_record is not None else getattr(runtime, "trace_metadata_msg", None)
     )
-    tails = list(runtime.outbound_tail_tensors) if send_tails else []
+    indices = runtime.outbound_indexer_indices if send_indices else None
     if d2d_out is None:
         send_skip = "last rank, nothing to forward"
     elif segments is None or forward_md is None:
         send_skip = "the forward keeps no persistent output/metadata pair"
     elif MTP_LEVELS and is_first and sockets.send_record is None:
         send_skip = "MTP's first rank has no persistent outgoing record"
-    elif send_tails and (
-        len(tails) != send_tails
-        or any(
-            t is None or t.memory_config() != backing.memory_config()
-            for t, backing in zip(tails, d2d_out.get_backing_tensors()[-send_tails:])
-        )
+    elif send_indices and (
+        indices is None or indices.memory_config() != d2d_out.get_backing_tensors()[-1].memory_config()
     ):
         # A staging copy made inside the capture would be freed once the capture returns.
-        send_skip = "a boundary tail has no persistent buffer in the socket's memory config"
+        send_skip = "the indexer top-k has no persistent buffer in the socket's memory config"
     else:
         send_skip = None
     if send_skip is None:
-        payload = _send_payload(segments + tails)
+        payload = _send_payload(segments + ([indices] if send_indices else []))
         call = CapturedCall(mesh_device)
         call.capture(lambda: _send_op(d2d_out, payload, forward_md))
         sockets.send_trace = call
@@ -1224,8 +1202,8 @@ def _compute_and_send(
     sockets: SocketBuffers,
     d2h_service=None,
     mtp_tokens=None,
-    tails=(),
-    send_tails: int = 0,
+    indices=None,
+    send_indices: bool = False,
     mtp_id_segments=(),
     loop_handoff=None,
 ) -> float:
@@ -1272,7 +1250,7 @@ def _compute_and_send(
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
                 **media_kwargs,
-                **({"tails": list(tails)} if tails else {}),
+                **({"indexer_indices": indices} if indices is not None else {}),
             )
         else:
             mtp_kwargs = (
@@ -1295,7 +1273,7 @@ def _compute_and_send(
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **mtp_kwargs,
                 **media_kwargs,
-                **({"tails": list(tails)} if tails else {}),
+                **({"indexer_indices": indices} if indices is not None else {}),
                 **({"loop_handoff": loop_handoff} if loop_handoff is not None else {}),
             )
     forward_md = None
@@ -1307,11 +1285,13 @@ def _compute_and_send(
         elif sockets.send_record is not None:
             _fill_send_record(sockets.send_record, meta)
         segments = list(out) if isinstance(out, (list, tuple)) else [out]
-        # The captured send already carries the persistent tails.
-        tail_srcs, tails_staged = _staged_tails(runtime, d2d_out, send_tails if sockets.send_trace is None else 0)
+        # The captured send already carries the persistent top-k.
+        stage = send_indices and sockets.send_trace is None
+        idx_src = runtime.outbound_indexer_indices if stage else None
+        idx_staged = _stage_for(idx_src, d2d_out.get_backing_tensors()[-1]) if stage else None
         _d2d_send(
             d2d_out,
-            segments + tails_staged,
+            segments + ([idx_staged] if stage else []),
             rank,
             meta,
             deallocate=False,
@@ -1322,7 +1302,8 @@ def _compute_and_send(
         if not (runtime.config.use_trace or PER_CHUNK_FORWARDS):
             for t in segments:
                 ttnn.deallocate(t)
-        _release_staged_tails(tail_srcs, tails_staged)
+        if idx_staged is not idx_src:
+            ttnn.deallocate(idx_staged)
     if d2d_out is not None:
         d2d_out.release_fabric_links()
     return t_start
@@ -1394,8 +1375,8 @@ def run_request_loop(
     layer_ack_service=None,
     before_first_chunk=None,
     sockets=None,
-    recv_tails: int = 0,
-    send_tails: int = 0,
+    recv_indices: bool = False,
+    send_indices: bool = False,
     recv_handoff: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
 ) -> dict:
@@ -1467,14 +1448,12 @@ def run_request_loop(
             _lease_reclaim(D2DBoundary(), outbound)
             forward_shutdown()
             raise
-        # The GLM-5.4 loop handoff is the inbound's tail, the boundary tails the segments before it; what is left are
-        # the MTP ids.
+        # The GLM-5.4 loop handoff is the inbound's tail, the top-k the segment before it; what is left are the MTP ids.
         loop_handoff = None
         if recv_handoff:
             n_handoff = len(runtime.loop_handoff_segments())
             loop_handoff, mtp_id_segments = mtp_id_segments[-n_handoff:], mtp_id_segments[:-n_handoff]
-        tails = mtp_id_segments[len(mtp_id_segments) - recv_tails :]
-        del mtp_id_segments[len(mtp_id_segments) - recv_tails :]
+        indices = mtp_id_segments.pop() if recv_indices else None
         _lease_reclaim(inbound, outbound)
         if clock is not None:
             clock.wait_free()
@@ -1496,7 +1475,7 @@ def run_request_loop(
             if mtp_tokens is not None and sockets.overhang is None:
                 ttnn.deallocate(mtp_tokens)
             if sockets.extras is None:
-                for t in mtp_id_segments + tails + (loop_handoff or []):
+                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
                     ttnn.deallocate(t)
             forward_shutdown()
             break
@@ -1506,7 +1485,7 @@ def run_request_loop(
             if sockets.persistent_metadata() is None:
                 ttnn.deallocate(sockets.metadata)
             if sockets.extras is None:
-                for t in mtp_id_segments + tails + (loop_handoff or []):
+                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
                     ttnn.deallocate(t)
         if before_first_chunk is not None:
             before_first_chunk()
@@ -1526,8 +1505,8 @@ def run_request_loop(
                 sockets,
                 d2h_service=d2h_service,
                 mtp_tokens=mtp_tokens,
-                tails=tails,
-                send_tails=send_tails,
+                indices=indices,
+                send_indices=send_indices,
                 mtp_id_segments=mtp_id_segments,
                 loop_handoff=loop_handoff,
             )
@@ -1891,25 +1870,20 @@ def _serve_request(
 
     inbound, outbound = D2DBoundary(), D2DBoundary()
     socket_receivers_file = None
-    recv_tails, send_tails = [], []
-    recv_handoff = False
+    recv_indices = send_indices = recv_handoff = False
     if num_stages > 1:
-        # Runtimes without boundary tails (they keep no inbound_tails / outbound_tails) carry none.
-        recv_tails = list(getattr(runtime, "inbound_tails", ()))
-        send_tails = list(getattr(runtime, "outbound_tails", ()))
+        recv_indices = getattr(runtime, "receives_indexer_indices", False)
+        send_indices = getattr(runtime, "forwards_indexer_indices", False)
         check_packed_forward_support(
             FORWARD_CHUNKS,
-            indexer_indices="indexer_indices" in recv_tails + send_tails,
-            kv_record="kv_record" in recv_tails + send_tails,
+            indexer_indices=recv_indices or send_indices,
             **packed_forward_capabilities(ADAPTER),
         )
-
-        def _tail_segments(names):
-            return tuple(
-                (boundary_tail_global_spec(runtime.tail_spec(name), (_sp, _tp)), TAIL_MAPPER_CONFIG) for name in names
-            )
-
-        # GLM-5.4 loop handoff (pass 1 -> pass 2): KVPE rows + the top-k sets ride after the boundary tails.
+        idx_tail = ()
+        if recv_indices or send_indices:
+            idx_spec = indexer_indices_global_spec(runtime.indexer_indices_shape(), (_sp, _tp))
+            idx_tail = ((idx_spec, INDEX_MAPPER_CONFIG),)
+        # GLM-5.4 loop handoff (pass 1 -> pass 2): KVPE rows + the top-k sets ride after the activation.
         recv_handoff = getattr(runtime, "receives_loop_handoff", False)
         send_handoff = getattr(runtime, "sends_loop_handoff", False)
         handoff_tail = tuple(runtime.loop_handoff_segments()) if recv_handoff or send_handoff else ()
@@ -1929,8 +1903,8 @@ def _serve_request(
             extra_specs=mtp_id_segment_specs(
                 GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, forward_chunks=FORWARD_CHUNKS
             ),
-            inbound_tail=_tail_segments(recv_tails) + (handoff_tail if recv_handoff else ()),
-            outbound_tail=_tail_segments(send_tails) + (handoff_tail if send_handoff else ()),
+            inbound_tail=(idx_tail if recv_indices else ()) + (handoff_tail if recv_handoff else ()),
+            outbound_tail=(idx_tail if send_indices else ()) + (handoff_tail if send_handoff else ()),
         )
         ttnn.distributed_context_barrier()
 
@@ -2157,7 +2131,7 @@ def _serve_request(
         # only reads _trace_input (via _forward_traced) and _forward_send_warmup works on its own
         # send_warmup_inputs() tensors. The writers are _prepare_trace(), back in compile(), and prefill_chunk().
         if outbound.activation is not None:
-            _forward_send_warmup(runtime, outbound, rank, len(send_tails))
+            _forward_send_warmup(runtime, outbound, rank, send_indices)
         # The capture's warm forwards and collectives are device work like compile()'s, so they run under the warm-up
         # timeout; the send warm-up above and the socket-op captures below wait on peer stages and stay outside it.
         with _with_warmup_timeout(mesh_device):
@@ -2181,7 +2155,7 @@ def _serve_request(
             h2d_service=h2d_service,
             d2d_in=inbound.activation,
             d2d_out=outbound.activation,
-            send_tails=len(send_tails),
+            send_indices=send_indices,
         )
         if use_d2h and layer_ack_service is not None:
             n_warm = getattr(runtime, "warmup_ack_count", lambda: 0)()
@@ -2225,8 +2199,8 @@ def _serve_request(
             layer_ack_service=layer_ack_service,
             before_first_chunk=_capture_trace if traced else None,
             sockets=sockets,
-            recv_tails=len(recv_tails),
-            send_tails=len(send_tails),
+            recv_indices=recv_indices,
+            send_indices=send_indices,
             recv_handoff=recv_handoff,
             hang_detector=hang_detector,
         )

@@ -5,8 +5,8 @@
 """Host-only tests of the KV-sharing helpers (tt/mla/kv_sharing.py): which layers own KV and which layer shares it, for
 a hand-made schedule and for models without one; and the model's refusal of a packed forward under KV sharing. Mistral
 Large 4's schedule itself (layers 39, 43, ..., 71 attend to layer 35) is test_mistral_large_4_config.py's, as are the
-schedule refusals (check_binding); which stage boundaries the record crosses is test_mistral_large_4_layout.py's and
-test_kv_sharing_pipeline.py's.
+schedule refusals (check_binding); that no stage cut of the model's one layout separates a source from its consumers is
+test_mistral_large_4_layout.py's.
 """
 
 import types
