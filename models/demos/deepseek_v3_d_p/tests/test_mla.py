@@ -1592,35 +1592,6 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
 _NOPE_LAYER = 3
 
 
-@_ML4_STAGE_4X4
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
-@pytest.mark.timeout(0)
-def test_mla_single_shot_nope_and_rope_layers_share_ring_buffers(mesh_device, device_params):
-    """Single-shot (not chunked) dense layers share one set of ring-attention K/V buffers (TT_CCL), a per-layer
-    NoPE layer included: its wider q heads (qk_nope + 2 * qk_rope) change only the empty joint_q."""
-    _, _, chunk, _ = _DIRECT_Q_CASES["reduced"]
-    layers = {}
-    for layer_idx in (0, _NOPE_LAYER):
-        config, weights = direct_q_config_weights("reduced", layer_idx)
-        config.max_seq_len = chunk
-        layers[layer_idx] = ttMLA(
-            config,
-            weights,
-            mesh_device,
-            layer_idx=layer_idx,
-            seq_len=chunk,
-            sp_axis=0,
-            tp_axis=1,
-            topology=per_axis_topology(device_params["fabric_config"]),
-            has_indexer=False,
-        )
-    rope, nope = layers[0], layers[_NOPE_LAYER]
-    assert nope.qk_head_dim > rope.qk_head_dim, (nope.qk_head_dim, rope.qk_head_dim)
-    for name in ("persistent_k_output_buffer", "persistent_v_output_buffer", "joint_kv", "joint_v"):
-        assert getattr(nope, name) is getattr(rope, name), f"{name} is not shared"
-    assert nope.joint_q.shape[-1] == nope.qk_head_dim and rope.joint_q.shape[-1] == rope.qk_head_dim
-
-
 # ---------------------------------------------------------------------------------------------------
 # SSMax query scaling and LeRoPE (Mistral Large 4). The CPU reference is MLAReference, checked against the HF
 # classes during bring-up (that check is not in the tree).

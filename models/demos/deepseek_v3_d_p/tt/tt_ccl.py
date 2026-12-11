@@ -159,7 +159,6 @@ class TT_CCL:
         # Persistent ring-attention buffers shared by every layer's MLA, keyed by their shape
         # signature. One set for the whole model. See get_mla_ring_attention_buffers.
         self.mla_ring_attention_buffers: dict[tuple, dict] = {}
-        self.mla_ring_joint_q: dict[tuple, ttnn.Tensor] = {}  # their empty joint_q, also keyed by qk_head_dim
 
         # Persistent chunked-prefill (ring_mla) gathered-KV scratch buffers shared by every layer's
         # MLA, keyed by shape signature. See get_mla_chunked_kv_buffer.
@@ -476,13 +475,12 @@ class TT_CCL:
         config + seq_len + mesh, so a single set is reused at a stable address across layers -- layers
         run sequentially (no in-flight overlap), and the fixed address also keeps the op's fabric
         reduction order identical for bit-exact determinism. Cached by shape signature so distinct
-        configs/seq_lens on the same mesh get their own set. Only the empty joint_q depends on qk_head_dim
-        (a per-layer NoPE layer's is wider than a RoPE layer's), so it is keyed apart and such layers share
-        the K/V buffers. Returns a dict of ttnn.Tensor."""
+        configs/seq_lens on the same mesh get their own set. Returns a dict of ttnn.Tensor."""
         import torch
 
-        key = (seq_len, kv_lora_rank, qk_rope_head_dim, v_head_dim, num_heads, tp_axis, dtype)
-        joint_q_key = key + (qk_head_dim,)
+        key = (seq_len, kv_lora_rank, qk_rope_head_dim, qk_head_dim, v_head_dim, num_heads, tp_axis, dtype)
+        if key in self.mla_ring_attention_buffers:
+            return self.mla_ring_attention_buffers[key]
 
         mesh_shape = tuple(self.mesh_device.shape)
         num_heads_local = num_heads // self.mesh_device.shape[tp_axis]
@@ -507,16 +505,6 @@ class TT_CCL:
                 mesh_mapper=mapper,
             )
 
-        def _joint_q():
-            if joint_q_key not in self.mla_ring_joint_q:
-                self.mla_ring_joint_q[joint_q_key] = _alloc(
-                    torch.zeros(1, num_heads, 0, qk_head_dim), shard_dims=joint_shard_dims
-                )
-            return self.mla_ring_joint_q[joint_q_key]
-
-        if key in self.mla_ring_attention_buffers:
-            return {**self.mla_ring_attention_buffers[key], "joint_q": _joint_q()}
-
         assert num_heads_local * self.mesh_device.shape[tp_axis] == num_heads
         buffers = {
             "persistent_k_output_buffer": _alloc(
@@ -525,11 +513,11 @@ class TT_CCL:
             "persistent_v_output_buffer": _alloc(
                 torch.zeros(1, num_heads, seq_len, v_head_dim), shard_dims=v_shard_dims
             ),
-            "joint_q": _joint_q(),  # allocated in this order, as before the split key
+            "joint_q": _alloc(torch.zeros(1, num_heads, 0, qk_head_dim), shard_dims=joint_shard_dims),
             "joint_kv": _alloc(torch.zeros(1, 1, 0, kv_lora_rank + qk_rope_head_dim), replicate=True),
             "joint_v": _alloc(torch.zeros(1, num_heads, 0, v_head_dim), shard_dims=joint_shard_dims),
         }
-        self.mla_ring_attention_buffers[key] = {name: t for name, t in buffers.items() if name != "joint_q"}
+        self.mla_ring_attention_buffers[key] = buffers
         return buffers
 
     def get_mla_chunked_kv_buffer(self, *, cache_batch, seq_len, kvpe_dim, dtype=ttnn.bfloat8_b):
