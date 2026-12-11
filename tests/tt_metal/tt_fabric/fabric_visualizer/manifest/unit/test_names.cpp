@@ -55,18 +55,18 @@ TEST(ManifestNames, KeysAndPathsParseBack) {
 
     // Sender channel paths.
     const manifest::SenderChannelRef channel{.router = router, .vc = 1, .channel = 3};
-    EXPECT_EQ(manifest::sender_channel_path(channel), "M1/C7/W2/channels/senders/vc1/ch3");
+    EXPECT_EQ(manifest::sender_channel_path(channel), "M1/C7/W2/vcs/vc1/senders/ch3");
     const manifest::SenderChannelRef parsed_channel =
-        manifest::parse_sender_channel_path("M1/C7/W2/channels/senders/vc1/ch3");
+        manifest::parse_sender_channel_path("M1/C7/W2/vcs/vc1/senders/ch3");
     EXPECT_EQ(parsed_channel.router, router);
     EXPECT_EQ(parsed_channel.vc, 1u);
     EXPECT_EQ(parsed_channel.channel, 3u);
     for (const std::string_view bad :
          {"M1/C7/W2",
-          "M1/C7/W2/channels/receivers/vc1/ch3",
-          "M1/C7/W2/channels/senders/vc1",
-          "M1/C7/W2/channels/senders/ch3/vc1",
-          "M1/C7/W2/channels/senders/vc1/ch3/"}) {
+          "M1/C7/W2/vcs/vc1/receivers/ch3",
+          "M1/C7/W2/vcs/vc1/senders",
+          "M1/C7/W2/vcs/senders/vc1/ch3",
+          "M1/C7/W2/vcs/vc1/senders/ch3/"}) {
         EXPECT_ANY_THROW(manifest::parse_sender_channel_path(bad)) << bad;
     }
 }

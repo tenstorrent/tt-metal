@@ -23,13 +23,13 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-umd/types/arch.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
+#include "tt_metal/fabric/builder/router_channel_layouts.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
@@ -225,12 +225,6 @@ enum class CreditCounterArray : uint8_t {
     RECEIVER_COMPLETION,
 };
 
-// What carries a VC's sender credits on a mesh.
-enum class CreditBacking : uint8_t {
-    STREAM_REGISTER,
-    L1_COUNTER,
-};
-
 // Whose sender channel each element of a credit counter array belongs to. Elements are indexed by sender channel,
 // numbered densely across the router's VCs (its compact index).
 enum class CreditCounterIndexedBy : uint8_t {
@@ -336,14 +330,6 @@ struct EthLink {
     bool dispatch_link = false;
 };
 
-// The structure of a router beyond its channels (RouterChannels has the VCs and the channels on each): its active
-// ERISCs and its extensions.
-struct RouterStructure {
-    uint32_t num_active_eriscs = 0;
-    bool channel_trimming_overrides_applied = false;
-    bool has_tensix_extension = false;
-};
-
 // The group a fields member belongs to, set by its source table entry. The manifest writes each member's in
 // field_categories, so decode and the UI can group fields by it.
 enum class FieldCategory : uint8_t {
@@ -372,6 +358,7 @@ struct RouterFields {
 
     // Kernel parameters
     eth_chan_directions my_direction{};
+    bool has_tensix_extension = false;
     bool wait_for_host_signal = false;
     bool idle_context_switching = false;
     uint32_t context_switch_interval = 0;
@@ -399,8 +386,6 @@ struct RouterFields {
     bool local_handshake_master = false;
     bool handshake_enabled = false;
     bool context_switch_enabled = false;
-    bool opens_vc0_downstream_connections = false;
-    bool opens_vc1_downstream_connections = false;
     uint32_t teardown_check_iterations = 0;
     uint32_t telemetry_stats_mask = 0;
     bool telemetry_enabled = false;
@@ -411,21 +396,28 @@ struct RouterFields {
     bool intermesh_router = false;
     bool intermesh_edge = false;
     bool intramesh_edge = false;
-    uint32_t vc0_downstream_edm_size = 0;
-    uint32_t vc1_downstream_edm_size = 0;
     // Fed only on 2D fabric.
     std::optional<uint32_t> mesh_x_size;
     std::optional<uint32_t> mesh_y_size;
 };
 
+// What each ERISC is fed for one VC of a router, one member per entry of its source table
+// (SourceTable<RouterVcFields>, fabric_manifest_fields.hpp).
+struct RouterVcFields {
+    bool first_level_ack = false;
+    // How many free slots the peer's receiver must have before an injection channel sends.
+    std::optional<uint32_t> injection_min_free_slots;
+    bool forwarding_disabled = false;
+    uint32_t downstream_sender_num_slots = 0;
+    // Fed for every VC with a downstream array (VC0, VC1, and forwarding VC2); null on non-forwarding VC2.
+    std::optional<bool> opens_downstream_connections;
+    std::optional<uint32_t> downstream_edm_size;
+};
+
 // What each ERISC is fed for a sender channel, one member per entry of its source table
 // (SourceTable<SenderChannelFields>, fabric_manifest_fields.hpp).
 struct SenderChannelFields {
-    bool first_level_ack = false;
     bool is_injection_channel = false;
-    // How many free slots the peer's receiver must have before an injection channel sends. Fed once per VC, and only
-    // with deadlock avoidance on; VC2 has no bubble flow control, so its senders leave it null.
-    std::optional<uint32_t> injection_min_free_slots;
     std::optional<StreamReg<uint32_t>> free_slots;
     uint32_t producer_credit_return_noc = 0;
     FabricEriscDatamoverConfig::NocCmdBuf producer_credit_return_cmd_buf{};
@@ -439,13 +431,11 @@ struct SenderChannelFields {
 // What each ERISC is fed for a receiver channel, one member per entry of its source table
 // (SourceTable<ReceiverChannelFields>, fabric_manifest_fields.hpp).
 struct ReceiverChannelFields {
-    bool forwarding_disabled = false;
     // Fed only on 2D fabric.
     std::optional<bool> intermesh_ingress;
     uint32_t forward_noc = 0;
     FabricEriscDatamoverConfig::NocCmdBuf forward_data_cmd_buf{};
     FabricEriscDatamoverConfig::NocCmdBuf forward_sync_cmd_buf{};
-    uint32_t downstream_sender_num_slots = 0;
     uint32_t local_write_noc = 0;
     FabricEriscDatamoverConfig::NocCmdBuf local_write_cmd_buf{};
     std::optional<StreamReg<uint32_t>> pkts_sent;
@@ -467,13 +457,6 @@ struct SenderChannel {
     std::vector<SenderChannelFields> fields;
 };
 
-// The slots of a receiver channel on the link peer, as this router is told them. Plain numbers, not a region: the slots
-// are in the peer's L1.
-struct PeerReceiverSlots {
-    uint32_t base_address = 0;
-    uint32_t num_slots = 0;
-};
-
 // A receiver channel that takes packets from the peer's senders over Ethernet, delivers them locally, and forwards
 // them to sibling routers' senders.
 struct ReceiverChannel {
@@ -485,16 +468,11 @@ struct ReceiverChannel {
     std::vector<std::optional<uint32_t>> forwards_on_vc;
     // Null when the channel has no slots.
     std::optional<RingBuffer> ring_buffer;
-    // The peer's receiver channel at the same index, which the senders writing over Ethernet on its VC fill.
-    std::vector<PeerReceiverSlots> peer_receiver_slots;
+    // The peer's receiver channel at the same index, which the senders writing over Ethernet on its VC fill. Plain
+    // numbers, not a region: the slots are in the peer's L1.
+    std::vector<RouterChannelLayout::Channel> peer_receiver_slots;
     // What each ERISC is fed for the channel.
     std::vector<ReceiverChannelFields> fields;
-};
-
-// A router's channels, on each of its VCs: the sizes are the router's VC and channel counts.
-struct RouterChannels {
-    std::vector<std::vector<SenderChannel>> senders;
-    std::vector<std::vector<ReceiverChannel>> receivers;
 };
 
 // What each ERISC is fed for a downstream edge, one member per entry of its source table
@@ -524,18 +502,20 @@ struct DownstreamEdge {
     std::vector<DownstreamEdgeFields> fields;
 };
 
-// The VCs the kernel has a downstream array for (VC<v>_DOWNSTREAM_EDM_SIZE): the others never forward to a sibling.
-// Their lower_enum_names are the VCs' keys, vc0 and vc1.
-enum class DownstreamArrayVc : uint8_t {
-    VC0,
-    VC1,
+// One VC of a router: its channels, its intra-chip downstream edges, its live downstream directions, and what each
+// ERISC is fed for the VC.
+struct RouterVc {
+    std::vector<SenderChannel> senders;
+    std::vector<ReceiverChannel> receivers;
+    // This VC's edges, ordered by edge.
+    std::vector<DownstreamEdge> intra_chip_downstream_edges;
+    // The directions the router forwards packets to on this VC, in enum order, each once. The router ignores a packet's
+    // action for any other direction. Null in 1D (where a packet's route says only whether to forward, to the router's
+    // one downstream) and on a VC without a downstream array (non-forwarding VC2).
+    std::optional<std::vector<eth_chan_directions>> live_downstreams;
+    // What each ERISC is fed for this VC.
+    std::vector<RouterVcFields> fields;
 };
-
-inline constexpr uint32_t k_num_vcs_with_downstream_array = enchantum::count<DownstreamArrayVc>;
-
-// For each VC with a downstream array, the directions the router forwards packets to on it. Indexed by
-// DownstreamArrayVc rather than a vector: it always has both, whatever VCs the router has.
-using LiveDownstreams = ByEnum<DownstreamArrayVc, std::vector<eth_chan_directions>>;
 
 // One RISC the router's kernel runs on.
 struct Erisc {
@@ -553,16 +533,12 @@ struct Router {
     RouterKey key;
     RouterPlacement placement;
     EthLink link;
-    RouterStructure shape;
-    // Always reserved, although not always used. Whether a VC uses them is its mesh's credit_transport backing.
+    // Whether a channel trimming override profile was applied when building this router.
+    bool channel_trimming_overrides_applied = false;
+    // Always reserved, although not always used. Whether a VC uses them is FabricInfo::credit_transport.
     L1CreditCounters credit_counters;
-    RouterChannels channels;
-    // Each of the router's VCs' edges, ordered by edge.
-    std::vector<std::vector<DownstreamEdge>> intra_chip_downstream_edges;
-    // The directions the router forwards packets to on each VC with a downstream array, in enum order, each once. The
-    // router ignores a packet's action for any other direction. Null in 1D, where a packet's route says only whether
-    // to forward, to the router's one downstream.
-    std::optional<LiveDownstreams> live_downstreams;
+    // Each of the router's VCs, indexed by VC.
+    std::vector<RouterVc> vcs;
     // What each ERISC is fed for the router as a whole.
     std::vector<RouterFields> fields;
     // The RISCs the router's kernel runs on.
@@ -582,18 +558,12 @@ struct LocalSync {
     uint32_t router_channels_mask = 0;
 };
 
-// A 64-bit id written as 0x and 16 hex digits (make_asic_id_text), such as an ASIC id.
-struct HexU64 {
-    uint64_t value = 0;
-    bool operator==(const HexU64&) const = default;
-};
-
 // What only a chip this rank drives has: its ids and what its routers are.
 struct LocalChip {
     // Process-local id for the chip.
     ChipId physical_chip_id = 0;
     // Hardware id for the chip.
-    HexU64 asic_id;
+    tt::tt_metal::AsicID asic_id{0};
     ZPortRole z_port_role = ZPortRole::NONE;
     // Null when the chip has no routers.
     std::optional<LocalSync> local_sync;
@@ -613,12 +583,6 @@ struct Chip {
     std::optional<LocalChip> local;
 };
 
-// What carries one VC's sender credits on a mesh.
-struct VcCreditTransport {
-    uint32_t vc = 0;
-    CreditBacking backing = CreditBacking::STREAM_REGISTER;
-};
-
 // Which axes of a 2D mesh wrap around.
 struct MeshTorus {
     bool y = false;
@@ -631,12 +595,9 @@ struct Mesh {
     std::vector<uint32_t> shape;
     // Which axes wrap, as the mesh graph connects the mesh.
     MeshTorus torus;
-    bool express_routing = false;
-    // The axis the express links run along (the router's FABRIC_EXPRESS_AXIS define). Null when express routing is off.
-    std::optional<Fabric2DAxis> express_axis;
-    // Each VC's credit transport, in VC order. VCs no router has senders on are left out. Null on a mesh on another
-    // host, which this host plans no credits for.
-    std::optional<std::vector<VcCreditTransport>> credit_transport;
+    // The axis the express links run along (the router's FABRIC_EXPRESS_AXIS define), or NONE when express routing is
+    // off.
+    ExpressAxis express_axis = ExpressAxis::NONE;
     std::vector<Chip> chips;
 };
 
@@ -688,8 +649,8 @@ struct CoreRegisters {
     CoreRegister wall_clock_high;
 };
 
-// The whole L1 of the Ethernet core a router runs on: size_bytes bytes from address.
-struct EthCoreL1 {
+// A contiguous byte range in a router Ethernet core's L1: size_bytes bytes from address.
+struct L1Range {
     uint32_t address = 0;
     uint32_t size_bytes = 0;
 };
@@ -706,7 +667,8 @@ struct NocAddressLayout {
 // What the manifest describes of the architecture the routers run on.
 struct Arch {
     tt::ARCH name = tt::ARCH::Invalid;
-    EthCoreL1 l1;
+    // The whole L1 of the Ethernet core a router runs on.
+    L1Range l1;
     ArchAreas l1_areas;
     HeartbeatProtocol heartbeat_protocol;
     CoreRegisters core_registers;
@@ -742,53 +704,36 @@ struct RunInfo {
     visualizer::BuildIdentity build;
 };
 
-// The settings fabric was set up with: SetFabricConfig's arguments.
-struct FabricSettings {
-    FabricConfig fabric_config = FabricConfig::DISABLED;
-    FabricReliabilityMode reliability_mode = FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
-    // The most routing planes fabric opens per link. Null when it opens all of them.
-    std::optional<uint8_t> num_routing_planes;
-    FabricTensixConfig tensix_config = FabricTensixConfig::DISABLED;
-    FabricUDMMode udm_mode = FabricUDMMode::DISABLED;
-    FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT;
-    FabricRouterConfig router_config;
+// 1D routing's packet header sizing.
+struct Routing1D {
+    uint32_t extension_words = 0;
 };
 
-// The fabric's inter-mesh VC setup (FabricBuilderContext::get_intermesh_vc_config()), which decides whether routers
-// have VC1 and VC2.
-struct IntermeshVc {
-    IntermeshVCMode mode = IntermeshVCMode::DISABLED;
-    bool requires_vc1 = false;
-    bool requires_vc2 = false;
-    // TT_METAL_FABRIC_DISABLE_INTERMESH_VC: inter-mesh traffic lands on VC0 instead of VC1.
-    bool intermesh_vc_disabled = false;
+// 2D routing's packet header sizing.
+struct Routing2D {
+    uint32_t route_buffer_size = 0;
 };
 
-// One range of router L1 that fabric init zeroes before launch.
-struct HostClear {
-    uint32_t address = 0;
-    uint32_t size_bytes = 0;
-};
+// The fabric's routing mode and its packet header sizing.
+using Routing = std::variant<Routing1D, Routing2D>;
 
 // This run's fabric: the settings it was set up with, and what FabricContext derived from them.
 struct FabricInfo {
-    FabricSettings config;
+    tt::tt_metal::FabricSettings config;
     Topology topology = Topology::Linear;
-    bool is_2d_routing = false;
+    Routing routing = Routing1D{};
     // The registered name of the packet header type the run's routers use (packet_header_types.hpp).
     std::string packet_header;
     // The bytes a packet's header takes: the type's size, plus the UDMControlFields that follow it in UDM mode.
     size_t packet_header_size_bytes = 0;
     size_t max_payload_size_bytes = 0;
     size_t channel_buffer_size_bytes = 0;
-    // 2D routing only.
-    std::optional<uint32_t> routing_2d_route_buffer_size;
-    // 1D routing only.
-    std::optional<uint32_t> routing_1d_extension_words;
     bool multi_txq = false;
     // What fabric init zeroes in every router's L1 before launch (configure_fabric_cores).
-    std::vector<HostClear> host_clears;
-    IntermeshVc intermesh_vc;
+    std::vector<L1Range> host_clears;
+    IntermeshVCConfig intermesh_vc;
+    // Which VCs carry receiver-to-sender ack and completion credits in L1 counters rather than stream registers.
+    CreditTransportPlan credit_transport;
 };
 
 // Everything the sources read for one rank's manifest, one member per block they fill.

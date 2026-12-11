@@ -61,7 +61,7 @@ void visit_optional_region(std::string_view path, const std::optional<Region>& r
 // writes them. `region` is the model's member: an `L1At<T>` or a `StreamReg<T>`, or a `RingBuffer` for a channel's ring
 // buffer, whose header type the run picks. A callback taking `const content::L1&` and `const content::StreamReg&` takes
 // them all. `path` is the region's path below the router without a leading
-// slash, such as "fields/erisc0/edm_status" or "channels/senders/vc0/ch1/ring_buffer". Fields that hold a number, flag
+// slash, such as "fields/erisc0/edm_status" or "vcs/vc0/senders/ch1/ring_buffer". Fields that hold a number, flag
 // or enum, or no content, aren't regions and are skipped. A stream register named by several fields comes once per
 // field.
 template <typename OnRegion>
@@ -79,33 +79,28 @@ void for_each_router_region(const Router& router, OnRegion&& on_region) {
             on_region);
         detail::visit_typed_field_regions(channel_path, channel.fields, on_region);
     };
-    for (uint32_t vc = 0; vc < router.channels.senders.size(); ++vc) {
-        for (uint32_t channel = 0; channel < router.channels.senders[vc].size(); ++channel) {
-            visit_channel(
-                router.channels.senders[vc][channel], {.is_receiver = false, .vc = vc, .channel = channel});
+    for (uint32_t vc = 0; vc < router.vcs.size(); ++vc) {
+        const RouterVc& router_vc = router.vcs[vc];
+        for (uint32_t channel = 0; channel < router_vc.senders.size(); ++channel) {
+            visit_channel(router_vc.senders[channel], {.is_receiver = false, .vc = vc, .channel = channel});
         }
-    }
-    for (uint32_t vc = 0; vc < router.channels.receivers.size(); ++vc) {
-        for (uint32_t channel = 0; channel < router.channels.receivers[vc].size(); ++channel) {
-            visit_channel(
-                router.channels.receivers[vc][channel], {.is_receiver = true, .vc = vc, .channel = channel});
+        for (uint32_t channel = 0; channel < router_vc.receivers.size(); ++channel) {
+            visit_channel(router_vc.receivers[channel], {.is_receiver = true, .vc = vc, .channel = channel});
         }
-    }
-    for (uint32_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
-        for (const DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
+        for (const DownstreamEdge& edge : router_vc.intra_chip_downstream_edges) {
             const std::string edge_path = format_edge_region_path({.vc = vc, .number = edge.number});
             detail::visit_typed_field_regions(edge_path, edge.fields, on_region);
         }
+        detail::visit_typed_field_regions(format_vc_region_path(vc), router_vc.fields, on_region);
     }
     detail::visit_typed_field_regions("", router.fields, on_region);
-    detail::visit_optional_region(
-        visualizer::get_member_name<&Router::leftover_l1>(), router.leftover_l1, on_region);
+    detail::visit_optional_region(visualizer::get_member_name<&Router::leftover_l1>(), router.leftover_l1, on_region);
 }
 
 // Calls `on_area(name, area)` for every area the architecture has, in ArchAreas' member order, which is the order the
-// writer writes them. `area` is the model's `L1At<T>`. `name` is the area's key in the arch block's l1_areas, its member
-// name, such as "heartbeat" or "routing_table". The manifest describes these areas once, but every router core has its
-// own copy.
+// writer writes them. `area` is the model's `L1At<T>`. `name` is the area's key in the arch block's l1_areas, its
+// member name, such as "heartbeat" or "routing_table". The manifest describes these areas once, but every router core
+// has its own copy.
 template <typename OnArea>
 void for_each_arch_area(const Arch& arch, OnArea&& on_area) {
     reflect::for_each(

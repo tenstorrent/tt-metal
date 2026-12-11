@@ -66,4 +66,4 @@ flowchart LR
 ## Vetted Constraints
 
 - **Write-only untagged variant alternatives.** Allowing untagged scalars, `Serializer` types, or nested variants inside `std::variant` keeps write-only output schemas (such as heterogeneous decoded values) clean without artificial wrapper structs. `read_json` rejects such variants at compile time because untagged values cannot be disambiguated on parse; wrap alternatives in tagged structs whenever round-trip reading is required.
-- **Flat TypeScript declaration namespace.** `emit_ts` hoists every reflectable struct and enum into a single top-level `.d.ts` namespace (folding template arguments into the generated name) and fails at generation time if two distinct types resolve to the same name.
+- **Flat TypeScript declaration namespace.** `emit_ts` hoists every reflectable struct and enum into a single top-level `.d.ts` namespace (folding template arguments into the generated name) and fails at generation time if two distinct types resolve to the same name. Specialize `visualizer::TsName<T>` when a nested or generic type needs a distinct top-level declaration name.

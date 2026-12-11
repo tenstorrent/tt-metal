@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The manifest's own serializers (fabric_manifest_serialize.hpp), written and read back: MeshId, RouterRef,
-// SenderChannelRef, L1At, StreamReg, RingBuffer, and HexU64. The generic rules they build on are tested with the
-// serializer, in common/unit/test_serialize.cpp. What parse_manifest_json adds on top is test_reader.cpp's.
+// The manifest's own serializers (fabric_manifest_serialize.hpp), written and read back: MeshId, MeshHostRankId,
+// RouterRef, SenderChannelRef, L1At, StreamReg, RingBuffer, and AsicID. The generic rules they build on are tested with
+// the serializer, in common/unit/test_serialize.cpp. What parse_manifest_json adds on top is test_reader.cpp's.
 
 #include <gtest/gtest.h>
 #include <fmt/format.h>
@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
@@ -47,13 +48,37 @@ TEST(ManifestSerialize, WritesAndReadsMeshId) {
     expect_read_fails_with<std::vector<MeshId>>(R"(["M0"])", R"(Test: /0 is "M0", not an unsigned integer)");
 }
 
+// MeshHostRankId writes MESH_HOST_RANK_UNSET as null and any other value as its uint32_t; reading rejects the raw
+// sentinel so round-tripping stays bijective.
+TEST(ManifestSerialize, WritesAndReadsMeshHostRankId) {
+    expect_json(visualizer::write_json(MeshHostRankId{2}), "2");
+    expect_json(visualizer::write_json(MESH_HOST_RANK_UNSET), "null");
+    expect_reads_back(MeshHostRankId{0});
+    expect_reads_back(MeshHostRankId{5});
+    expect_reads_back(MESH_HOST_RANK_UNSET);
+    expect_read_fails_with<std::vector<MeshHostRankId>>(
+        fmt::format("[{}]", *MESH_HOST_RANK_UNSET), "which is the unset sentinel");
+    expect_read_fails_with<std::vector<MeshHostRankId>>(R"(["0"])", R"(Test: /0 is "0", not an unsigned integer)");
+}
+
+// Routing writes each mode as a tagged struct and reads it back strictly.
+TEST(ManifestSerialize, WritesAndReadsRouting) {
+    const Routing routing_1d = Routing1D{.extension_words = 2};
+    const Routing routing_2d = Routing2D{.route_buffer_size = 32};
+    expect_json(visualizer::write_json(routing_1d), R"({"kind": "routing1d", "extension_words": 2})");
+    expect_json(visualizer::write_json(routing_2d), R"({"kind": "routing2d", "route_buffer_size": 32})");
+    EXPECT_EQ(std::get<Routing1D>(read_back<Routing>(visualizer::write_json(routing_1d))).extension_words, 2u);
+    EXPECT_EQ(std::get<Routing2D>(read_back<Routing>(visualizer::write_json(routing_2d))).route_buffer_size, 32u);
+    expect_read_fails_with<Routing>(R"({"kind": "routing3d"})", R"(Test: /kind is "routing3d")");
+}
+
 // A router and a sender channel are written as their paths, read back, and a string that isn't one fails naming where.
 TEST(ManifestSerialize, WritesAndReadsRefsAsPaths) {
     const RouterRef router{.node = FabricNodeId(MeshId{0}, 7), .key = {.direction = eth_chan_directions::NORTH}};
     const SenderChannelRef channel{.router = router, .vc = 1, .channel = 2};
 
     expect_json(visualizer::write_json(router), R"("M0/C7/N0")");
-    expect_json(visualizer::write_json(channel), R"("M0/C7/N0/channels/senders/vc1/ch2")");
+    expect_json(visualizer::write_json(channel), R"("M0/C7/N0/vcs/vc1/senders/ch2")");
 
     expect_reads_back(router);
     expect_reads_back(channel);
@@ -64,8 +89,8 @@ TEST(ManifestSerialize, WritesAndReadsRefsAsPaths) {
         R"(["M0/C7"])", R"(Test: /0 is "M0/C7", which is not a router path)");
     // Receiver instead of sender channel
     expect_read_fails_with<std::vector<SenderChannelRef>>(
-        R"(["M0/C7/N0/channels/receivers/vc1/ch2"])",
-        R"(Test: /0 is "M0/C7/N0/channels/receivers/vc1/ch2", which is not a sender channel path)");
+        R"(["M0/C7/N0/vcs/vc1/receivers/ch2"])",
+        R"(Test: /0 is "M0/C7/N0/vcs/vc1/receivers/ch2", which is not a sender channel path)");
 }
 
 // A typed field's region and register are written as their content, and read back only with their member's type.
@@ -103,19 +128,33 @@ TEST(ManifestSerialize, WritesARingBufferAsItsContent) {
         fmt::format(R"(Test: /0 has type "{}", which isn't a packet header type)", get_manifest_type_name<uint32_t>()));
 }
 
-// A HexU64 is written as 0x and 16 hex digits, and reads back only from that spelling.
-TEST(ManifestSerialize, WritesAndReadsAHexU64) {
-    expect_json(visualizer::write_json(HexU64{0x1234}), R"("0x0000000000001234")");
-    expect_reads_back(HexU64{0xfedcba9876543210});
-    expect_read_fails_with<std::vector<HexU64>>(R"(["0x1234"])", R"(Test: /0 is "0x1234", not 0x and 16 hex digits)");
-    expect_read_fails_with<std::vector<HexU64>>(R"([4660])", "Test: /0 is");
+// AsicID is written as 0x and 16 hex digits, and reads back only from that spelling.
+TEST(ManifestSerialize, WritesAndReadsAsicID) {
+    expect_json(visualizer::write_json(tt::tt_metal::AsicID{0x1234}), R"("0x0000000000001234")");
+    expect_reads_back(tt::tt_metal::AsicID{0xfedcba9876543210});
+    expect_read_fails_with<std::vector<tt::tt_metal::AsicID>>(
+        R"(["0x1234"])", R"(Test: /0 is "0x1234", not 0x and 16 hex digits)");
+    expect_read_fails_with<std::vector<tt::tt_metal::AsicID>>(R"([4660])", "Test: /0 is");
+}
+
+// RouterChannelLayout::Channel emits under its TsName override rather than colliding as Channel.
+TEST(ManifestSerialize, EmitsRouterChannelSlotsTsName) {
+    EXPECT_EQ(
+        visualizer::emit_ts<RouterChannelLayout::Channel>("RouterChannelSlots"),
+        "export interface RouterChannelSlots {\n"
+        "    base_address: number;\n"
+        "    num_slots: number;\n"
+        "}\n");
 }
 
 // Chips serialize as plain objects in an array, and a remote chip writes its local part as null.
 TEST(ManifestSerialize, WritesAndReadsChips) {
     const std::vector<Chip> chips{
         Chip{.chip_id = 3, .mesh_coord = {0, 3}, .host_rank = 1},
-        Chip{.chip_id = 7, .mesh_coord = {1, 3}, .local = LocalChip{.physical_chip_id = 2, .asic_id = {0xab}}},
+        Chip{
+            .chip_id = 7,
+            .mesh_coord = {1, 3},
+            .local = LocalChip{.physical_chip_id = 2, .asic_id = tt::tt_metal::AsicID{0xab}}},
     };
     const visualizer::SerializedJson written = visualizer::write_json(chips);
     expect_json(written.at(0), R"({"chip_id": 3, "mesh_coord": [0, 3], "host_rank": 1, "local": null})");
@@ -127,7 +166,7 @@ TEST(ManifestSerialize, WritesAndReadsChips) {
     EXPECT_EQ(read.at(1).chip_id, 7);
     ASSERT_TRUE(read.at(1).local.has_value());
     EXPECT_EQ(read.at(1).local->physical_chip_id, 2);
-    EXPECT_EQ(read.at(1).local->asic_id, HexU64{0xab});
+    EXPECT_EQ(read.at(1).local->asic_id, tt::tt_metal::AsicID{0xab});
 }
 
 }  // namespace

@@ -25,6 +25,9 @@ struct SiblingRouter {};
 struct EDMChannelWorkerLocationInfo {};
 struct L1Elements {};
 struct HTML {};
+struct Routing1D {};
+struct Routing2D {};
+struct Vc2Domain {};
 
 // A member whose constructor can't run at compile time, as a member the lookup never builds.
 struct NodeId {
@@ -55,6 +58,9 @@ TEST(VisualizerNames, Spellings) {
     EXPECT_EQ(kind_name<EDMChannelWorkerLocationInfo>(), "edm_channel_worker_location_info");
     EXPECT_EQ(kind_name<L1Elements>(), "l1_elements");
     EXPECT_EQ(kind_name<HTML>(), "html");
+    EXPECT_EQ(kind_name<Routing1D>(), "routing1d");
+    EXPECT_EQ(kind_name<Routing2D>(), "routing2d");
+    EXPECT_EQ(kind_name<Vc2Domain>(), "vc2_domain");
 }
 
 // An enum's spelling parses back, and a number only where no enumerator names the value.

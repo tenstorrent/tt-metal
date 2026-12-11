@@ -72,7 +72,7 @@ struct MemberPointerClass<Member Class::*> {
 
 }  // namespace detail
 
-// The reflected name of the member `Member` points to, such as "senders" for &RouterChannels::senders: the key the
+// The reflected name of the member `Member` points to, such as "senders" for &RouterVc::senders: the key the
 // serializer writes the member under. Code that needs a member's key names the member rather than spelling its key, so
 // a rename fails to compile there, and once fixed, the key follows the member.
 template <auto Member>

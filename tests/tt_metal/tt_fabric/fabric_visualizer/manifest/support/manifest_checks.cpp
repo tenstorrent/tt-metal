@@ -46,16 +46,17 @@ bool lies_within(const void* part, const Whole& whole) {
 }
 
 // `region`, which the walk gave at `path` below `router`, is a member of what the path's parts name: the fields of the
-// ERISC find_region_path_erisc gives, of the channel or edge find_region_path_channel or find_region_path_edge gives,
-// or else of the router itself.
+// ERISC find_region_path_erisc gives, of the channel, edge, or VC that find_region_path_* gives, or else of the router
+// itself.
 template <typename Region>
 void expect_path_names_owner(const Router& router, std::string_view path, const Region& region) {
     const std::optional<RegionPathChannel> channel = find_region_path_channel(path);
     const std::optional<RegionPathEdge> edge = find_region_path_edge(path);
+    const std::optional<uint32_t> vc = find_region_path_vc(path);
     const std::optional<uint32_t> erisc = find_region_path_erisc(path);
     ASSERT_FALSE(channel.has_value() && edge.has_value());
 
-    // Checks the region against `owner`, a router, channel or edge, whose fields the ERISC indexes.
+    // Checks the region against `owner`, a router, VC, channel, or edge, whose fields the ERISC indexes.
     const auto expect_member_of = [&](const auto& owner) {
         if (!erisc.has_value()) {
             EXPECT_TRUE(lies_within(&region, owner)) << "isn't a member of what its path names";
@@ -64,52 +65,59 @@ void expect_path_names_owner(const Router& router, std::string_view path, const 
         ASSERT_LT(*erisc, owner.fields.size()) << "names an ERISC its owner has no fields for";
         EXPECT_TRUE(lies_within(&region, owner.fields[*erisc])) << "isn't a member of its ERISC's fields";
     };
-    // Checks the region against the channel the path names, among `by_vc`, the router's senders or receivers.
-    const auto expect_member_of_channel = [&](const auto& by_vc) {
-        ASSERT_LT(channel->vc, by_vc.size());
-        ASSERT_LT(channel->channel, by_vc[channel->vc].size());
-        expect_member_of(by_vc[channel->vc][channel->channel]);
-    };
     if (channel.has_value()) {
+        ASSERT_LT(channel->vc, router.vcs.size());
+        const RouterVc& router_vc = router.vcs[channel->vc];
         if (channel->is_receiver) {
-            expect_member_of_channel(router.channels.receivers);
+            ASSERT_LT(channel->channel, router_vc.receivers.size());
+            expect_member_of(router_vc.receivers[channel->channel]);
         } else {
-            expect_member_of_channel(router.channels.senders);
+            ASSERT_LT(channel->channel, router_vc.senders.size());
+            expect_member_of(router_vc.senders[channel->channel]);
         }
         EXPECT_TRUE(path.starts_with(format_channel_region_path(*channel) + "/"));
     } else if (edge.has_value()) {
-        ASSERT_LT(edge->vc, router.intra_chip_downstream_edges.size());
-        const auto& edges = router.intra_chip_downstream_edges[edge->vc];
+        ASSERT_LT(edge->vc, router.vcs.size());
+        const auto& edges = router.vcs[edge->vc].intra_chip_downstream_edges;
         const auto found = std::ranges::find_if(
             edges, [&](const DownstreamEdge& candidate) { return candidate.number == edge->number; });
         ASSERT_NE(found, edges.end()) << "names an edge the router doesn't have";
         expect_member_of(*found);
         EXPECT_TRUE(path.starts_with(format_edge_region_path(*edge) + "/"));
+    } else if (vc.has_value()) {
+        ASSERT_LT(*vc, router.vcs.size());
+        expect_member_of(router.vcs[*vc]);
+        EXPECT_TRUE(path.starts_with(format_vc_region_path(*vc) + "/"));
     } else {
         expect_member_of(router);
     }
 }
 
-// Resolves `path` (e.g. "channels/senders/vc0/ch0/ring_buffer" or "fields/erisc0/edm_status") inside a router's
-// manifest JSON object.
+// Resolves `path` (e.g. "vcs/vc0/senders/ch0/ring_buffer" or "fields/erisc0/edm_status") inside a router's manifest
+// JSON object.
 const json* find_router_region_json(const json& router_json, std::string_view path) {
     const std::optional<RegionPathChannel> channel = find_region_path_channel(path);
     const std::optional<RegionPathEdge> edge = find_region_path_edge(path);
+    const std::optional<uint32_t> vc = find_region_path_vc(path);
     const std::optional<uint32_t> erisc = find_region_path_erisc(path);
     const json* owner = &router_json;
     if (channel.has_value()) {
-        const auto& by_vc = router_json.at("channels").at(channel->is_receiver ? "receivers" : "senders");
-        if (channel->vc >= by_vc.size() || channel->channel >= by_vc[channel->vc].size()) {
+        const auto& vcs = router_json.at("vcs");
+        if (channel->vc >= vcs.size()) {
             return nullptr;
         }
-        owner = &by_vc[channel->vc][channel->channel];
+        const auto& channels = vcs[channel->vc].at(channel->is_receiver ? "receivers" : "senders");
+        if (channel->channel >= channels.size()) {
+            return nullptr;
+        }
+        owner = &channels[channel->channel];
     } else if (edge.has_value()) {
-        const auto& by_vc = router_json.at("intra_chip_downstream_edges");
-        if (edge->vc >= by_vc.size()) {
+        const auto& vcs = router_json.at("vcs");
+        if (edge->vc >= vcs.size()) {
             return nullptr;
         }
         const json* found = nullptr;
-        for (const auto& candidate : by_vc[edge->vc]) {
+        for (const auto& candidate : vcs[edge->vc].at("intra_chip_downstream_edges")) {
             if (candidate.at("number") == edge->number) {
                 found = &candidate;
                 break;
@@ -119,6 +127,12 @@ const json* find_router_region_json(const json& router_json, std::string_view pa
             return nullptr;
         }
         owner = found;
+    } else if (vc.has_value()) {
+        const auto& vcs = router_json.at("vcs");
+        if (*vc >= vcs.size()) {
+            return nullptr;
+        }
+        owner = &vcs[*vc];
     }
     if (erisc.has_value()) {
         const size_t last_slash = path.rfind('/');

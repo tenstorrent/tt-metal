@@ -68,6 +68,12 @@ using SerializedJson = nlohmann::ordered_json;
 template <typename T>
 struct Serializer;
 
+// Customization point for the top-level TypeScript declaration name (`export interface` / `export type`) emitted for
+// T. Specialize with `static constexpr std::string_view value = "...";` when a nested or generic type's reflected short
+// name would be ambiguous or collide in the flat .d.ts namespace.
+template <typename T>
+struct TsName;
+
 namespace detail {
 
 template <typename E>
@@ -218,17 +224,26 @@ inline std::string make_upper_camel_name(std::string_view name) {
 }
 
 template <typename T>
+concept has_ts_name = requires {
+    { TsName<T>::value } -> std::convertible_to<std::string_view>;
+};
+
+template <typename T>
 inline constexpr char type_identity_tag = 0;
 
 template <typename T>
 std::string make_definition_name() {
-    std::string name = make_upper_camel_name(reflect::type_name<T>());
-    using Arguments = typename TemplateArguments<T>::type;
-    [&]<typename... Argument>(std::type_identity<std::tuple<Argument...>>) {
-        bool first = true;
-        ((name += (std::exchange(first, false) ? "Of" : "And") + make_definition_name<Argument>()), ...);
-    }(std::type_identity<Arguments>{});
-    return name;
+    if constexpr (has_ts_name<T>) {
+        return std::string(TsName<T>::value);
+    } else {
+        std::string name = make_upper_camel_name(reflect::type_name<T>());
+        using Arguments = typename TemplateArguments<T>::type;
+        [&]<typename... Argument>(std::type_identity<std::tuple<Argument...>>) {
+            bool first = true;
+            ((name += (std::exchange(first, false) ? "Of" : "And") + make_definition_name<Argument>()), ...);
+        }(std::type_identity<Arguments>{});
+        return name;
+    }
 }
 
 // ============ Strict JSON read helpers ============

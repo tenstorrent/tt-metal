@@ -63,7 +63,7 @@ Once fabric compilation and configuration finish, `write_fabric_manifest` invoke
 - **Run:** pulled from the distributed context (job-wide world and any sub-context), the physical system descriptor, and compile-time build identity.
 - **Fabric:** pulled from the control plane, fabric context, and builder context.
 - **Arch:** pulled from the HAL and UMD architecture tables (marking architecture-fixed regions that capture must multi-sample).
-- **Meshes & Chips:** walked from the mesh graph in deterministic mesh order; host-local meshes query credit transport from the builder context, and local chips pull their pre-built `LocalChip` from `PublishedChips` and attach physical/ASIC IDs from the control plane.
+- **Meshes & Chips:** walked from the mesh graph in deterministic mesh order; local chips pull their pre-built `LocalChip` from `PublishedChips` and attach physical/ASIC IDs from the control plane.
 
 ---
 

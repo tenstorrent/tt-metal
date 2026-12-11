@@ -40,10 +40,9 @@ const FabricNodeId k_node{MeshId{0}, 3};
 // `landings`.
 Router make_router(eth_chan_directions direction, std::vector<SenderChannelRef> landings = {}) {
     Router router{.key = {.direction = direction}};
-    router.channels.senders = {std::vector<SenderChannel>(1)};
-    router.intra_chip_downstream_edges.resize(1);
+    router.vcs.push_back(RouterVc{.senders = std::vector<SenderChannel>(1)});
     for (uint32_t edge = 0; edge < landings.size(); ++edge) {
-        router.intra_chip_downstream_edges[0].push_back({.number = edge + 1, .downstream_channel = landings[edge]});
+        router.vcs[0].intra_chip_downstream_edges.push_back({.number = edge + 1, .downstream_channel = landings[edge]});
     }
     return router;
 }
@@ -59,15 +58,15 @@ TEST(ManifestDescribeChip, SetsSiblingProducersFromEdges) {
         make_router(eth_chan_directions::WEST),
         make_router(eth_chan_directions::NORTH, {sender_of(eth_chan_directions::EAST)}),
     };
-    routers[2].intra_chip_downstream_edges[0][0].through_tensix_mux = true;
+    routers[2].vcs[0].intra_chip_downstream_edges[0].through_tensix_mux = true;
     describe_sibling_producers(routers, k_node);
 
-    const auto& west_producer = routers[1].channels.senders[0][0].producer;
+    const auto& west_producer = routers[1].vcs[0].senders[0].producer;
     ASSERT_TRUE(west_producer.has_value());
     const RouterRef east{.node = k_node, .key = {.direction = eth_chan_directions::EAST}};
     EXPECT_EQ(std::get<SiblingRouter>(*west_producer).router, east);
-    EXPECT_FALSE(routers[0].channels.senders[0][0].producer.has_value());
-    EXPECT_FALSE(routers[2].channels.senders[0][0].producer.has_value());
+    EXPECT_FALSE(routers[0].vcs[0].senders[0].producer.has_value());
+    EXPECT_FALSE(routers[2].vcs[0].senders[0].producer.has_value());
 }
 
 // An edge that lands on no channel the chip has, or on a channel that already has a producer, fails.
@@ -92,7 +91,7 @@ TEST(ManifestDescribeChip, RejectsAnEdgeItCannotLand) {
          make_router(eth_chan_directions::WEST)}));
     // A channel the local worker feeds
     auto worker_fed = make_router(eth_chan_directions::WEST);
-    worker_fed.channels.senders[0][0].producer = Worker{};
+    worker_fed.vcs[0].senders[0].producer = Worker{};
     EXPECT_ANY_THROW(
         describe({make_router(eth_chan_directions::EAST, {sender_of(eth_chan_directions::WEST)}), worker_fed}));
 }

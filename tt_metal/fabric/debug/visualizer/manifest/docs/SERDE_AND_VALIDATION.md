@@ -25,7 +25,7 @@ flowchart LR
 2. **Manifest-specific Wire serializers (`fabric_manifest_serialize.hpp`):** Plain model structs, enums, and variants serialize automatically through `common/`. This layer supplies thin Wire-type `Serializer<T>` specializations only for non-plain manifest types (typed region wrappers checking their registered type name, `RingBuffer` checking packet-header membership, path-formatted references, and fixed-width hex IDs).
 3. **Strict parsing & self-consistency validation (`parse_manifest_json`, `validate_manifest`):** Reading back a manifest checks the envelope and exact `BuildIdentity` match, strictly rejects missing/extra keys or wrong scalar types, and then runs `validate_manifest` to verify three categories of internal coherence:
    - **Reference & ID integrity:** unique mesh, chip, router, and edge identifiers; peer links, sibling producers, downstream edges, and local-sync masters resolve to real entities.
-   - **Dimensional & region alignment:** per-ERISC and per-VC lists match router counts; ERISC indices are in bounds; credit counters cover sender channels; inactive regions are never marked multi-sampled.
+   - **Dimensional & region alignment:** per-ERISC lists match router counts; ERISC indices are in bounds; credit counters cover sender channels; inactive regions are never marked multi-sampled.
    - **Cross-part agreement:** ERISCs servicing the same receiver agree on shared routing flags; routers on the same routing plane face distinct directions; host-cleared ranges align with described router regions.
 
 ---

@@ -53,25 +53,27 @@ flowchart TD
 
     subgraph GLOBAL["Global Context"]
         RUN["Run<br/>process, rank &amp; build identity"]
-        FAB["Fabric<br/>routing mode, packet sizing &amp; init setup"]
+        FAB["Fabric<br/>routing mode, packet sizing, credit transport &amp; init setup"]
         ARCH["Arch<br/>hardware L1 bounds, fixed areas &amp; core registers"]
     end
 
     subgraph GRAPH["Spatial &amp; Wiring Graph"]
-        MESH["Mesh<br/>grid geometry, torus wraps &amp; credit transport"]
+        MESH["Mesh<br/>grid geometry, torus wraps &amp; express axis"]
         CHIP["Chip<br/>mesh placement &amp; rank ownership"]
         LCHIP["LocalChip (rank-owned only)<br/>physical/ASIC identity, local sync &amp; Z-port role"]
         RTR["Router<br/>direction + routing plane on an Eth core"]
 
         LINK["Peer Link<br/>off-chip link to peer router"]
         ERISC["ERISCs<br/>active RISCs &amp; per-ERISC router fields"]
-        SND["Sender Channels (by VC)<br/>producer + ring buffer + per-ERISC fields"]
-        RCV["Receiver Channels (by VC)<br/>forwarding VC + ring buffer + per-ERISC fields"]
-        EDGE["Intra-Chip Downstream Edges (by VC)<br/>target sibling sender / mux + 2D live downstreams"]
+        VC["Router VCs (vcs[])<br/>per-VC fields &amp; 2D live downstreams"]
+        SND["Sender Channels<br/>producer + ring buffer + per-ERISC fields"]
+        RCV["Receiver Channels<br/>forwarding VC + ring buffer + per-ERISC fields"]
+        EDGE["Intra-Chip Downstream Edges<br/>target sibling sender / mux + per-ERISC fields"]
         CRED["L1 Credit Counters<br/>ack &amp; completion counter arrays"]
 
         MESH --> CHIP --> LCHIP --> RTR
-        RTR --> LINK & ERISC & SND & RCV & EDGE & CRED
+        RTR --> LINK & ERISC & VC & CRED
+        VC --> SND & RCV & EDGE
         EDGE -. "forwards into sibling sender" .-> SND
     end
 
@@ -80,7 +82,7 @@ flowchart TD
 
 - **Global context (`run`, `fabric`, `arch`):** Captures who wrote the manifest and under what build, how the fabric run was configured (routing mode, packet header and buffer sizing, host init clears), and the architecture-fixed hardware map (Ethernet core L1 bounds, HAL-fixed L1 areas such as heartbeat/telemetry/routing tables, and core registers).
 - **Spatial hierarchy (`meshes → chips → local → routers`):** Every mesh and chip in the mesh graph is placed spatially, while only chips owned by this rank carry a `LocalChip` with physical/ASIC identity, chip-wide sync, and built routers.
-- **Router wiring & dataflow:** Each router runs on an Ethernet core with one off-chip peer link and one or more ERISCs. Traffic enters a **sender channel** (fed by a local worker, a tensix mux, or a sibling router) to travel over Ethernet to the peer's **receiver channel**; on arrival, a receiver delivers locally or forwards through an **intra-chip downstream edge** onto a sibling router's sender channel. Flow control rides either stream registers or **L1 credit counter** arrays depending on the mesh's credit transport.
+- **Router wiring & dataflow:** Each router runs on an Ethernet core with one off-chip peer link and one or more ERISCs. Traffic enters a **sender channel** (fed by a local worker, a tensix mux, or a sibling router) to travel over Ethernet to the peer's **receiver channel**; on arrival, a receiver delivers locally or forwards through an **intra-chip downstream edge** onto a sibling router's sender channel. Flow control rides either stream registers or **L1 credit counter** arrays depending on the fabric's credit transport plan.
 
 ### Typed Region Wrappers
 

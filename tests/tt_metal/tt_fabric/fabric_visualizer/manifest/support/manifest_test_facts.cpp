@@ -62,26 +62,30 @@ Router make_intermesh_router(FabricNodeId peer_node) {
             {.edge_capability = EdgeCapability::INTERMESH,
              .peer = RouterRef{.node = peer_node, .key = {.direction = eth_chan_directions::Z}},
              .cross_host = true},
-        .shape = {.num_active_eriscs = 1},
         .credit_counters = make_credit_counters(0x100, true),
-        .channels =
-            {.senders = {{
-                 SenderChannel{
-                     .serviced_by_eriscs = {0},
-                     .producer = TensixMux{},
-                     .ring_buffer = ring_buffer_at(0x20000, 4),
-                     .fields = {{}}},
-                 SenderChannel{
-                     .status = ChannelStatus::MUX, .serviced_by_eriscs = {}, .producer = std::nullopt, .fields = {{}}},
-             }},
-             .receivers = {{ReceiverChannel{
-                 .status = ChannelStatus::TRIMMED,
-                 .serviced_by_eriscs = {},
-                 .forwards_on_vc = {std::nullopt},
-                 .peer_receiver_slots = {{}},
-                 .fields = {{}}}}}},
-        .intra_chip_downstream_edges = {{}},
-        .live_downstreams = std::nullopt,
+        .vcs = {RouterVc{
+            .senders =
+                {
+                    SenderChannel{
+                        .serviced_by_eriscs = {0},
+                        .producer = TensixMux{},
+                        .ring_buffer = ring_buffer_at(0x20000, 4),
+                        .fields = {{}}},
+                    SenderChannel{
+                        .status = ChannelStatus::MUX,
+                        .serviced_by_eriscs = {},
+                        .producer = std::nullopt,
+                        .fields = {{}}},
+                },
+            .receivers = {ReceiverChannel{
+                .status = ChannelStatus::TRIMMED,
+                .serviced_by_eriscs = {},
+                .forwards_on_vc = {std::nullopt},
+                .peer_receiver_slots = {{}},
+                .fields = {{}}}},
+            .live_downstreams = std::nullopt,
+            .fields = {{}},
+        }},
         .fields = {{RouterFields{.my_direction = eth_chan_directions::Z}}},
         .eriscs = {Erisc{.processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .physical_erisc = 0}},
         .leftover_l1 = std::nullopt,
@@ -113,18 +117,18 @@ ManifestFacts make_facts() {
         .key = {.direction = eth_chan_directions::EAST, .routing_plane = 0},
         .placement = {.eth_chan = 0},
         .link = {.peer = RouterRef{.node = remote_node, .key = {.direction = eth_chan_directions::WEST}}},
-        .shape = {.num_active_eriscs = 1},
         // VC0 takes its credits through stream registers here, so nothing writes the counters.
         .credit_counters = make_credit_counters(0x100, false),
-        .channels =
-            {.senders = {{SenderChannel{
-                 .serviced_by_eriscs = {0},
-                 .producer = Worker{},
-                 .fields = {{}},
-             }}},
-             .receivers = {{ReceiverChannel{
-                 .serviced_by_eriscs = {0}, .forwards_on_vc = {0}, .peer_receiver_slots = {{}}, .fields = {{}}}}}},
-        .intra_chip_downstream_edges = {{}},
+        .vcs = {RouterVc{
+            .senders = {SenderChannel{
+                .serviced_by_eriscs = {0},
+                .producer = Worker{},
+                .fields = {{}},
+            }},
+            .receivers = {ReceiverChannel{
+                .serviced_by_eriscs = {0}, .forwards_on_vc = {0}, .peer_receiver_slots = {{}}, .fields = {{}}}},
+            .fields = {{}},
+        }},
         // An L1 region, a stream register nothing writes (no ERISC context switches), an enum, and a diagnostic buffer
         // the builder didn't allocate (perf_telemetry, left null).
         .fields = {{RouterFields{
@@ -152,7 +156,7 @@ ManifestFacts make_facts() {
         .local =
             LocalChip{
                 .physical_chip_id = 0,
-                .asic_id = {0x1234},
+                .asic_id = tt::tt_metal::AsicID{0x1234},
                 .local_sync =
                     LocalSync{
                         .master = RouterRef{.node = local_node, .key = {.direction = eth_chan_directions::EAST}},
@@ -168,10 +172,10 @@ ManifestFacts make_facts() {
         .run = {.build = visualizer::get_build_identity()},
         .fabric =
             {.config = {.fabric_config = FabricConfig::FABRIC_1D},
+             .routing = Routing1D{.extension_words = 0},
              .packet_header = std::string(get_manifest_type_name<LowLatencyPacketHeaderT<0>>()),
              .packet_header_size_bytes = sizeof(LowLatencyPacketHeaderT<0>),
              .channel_buffer_size_bytes = 0x1000,
-             .routing_1d_extension_words = 0,
              .host_clears = {{.address = 0x100, .size_bytes = 4}}},
         .arch =
             {.name = tt::ARCH::WORMHOLE_B0,
@@ -184,8 +188,6 @@ ManifestFacts make_facts() {
             .mesh_id = MeshId{0},
             .shape = {1, 2},
             .torus = MeshTorus{},
-            .express_routing = false,
-            .credit_transport = std::vector<VcCreditTransport>{{.vc = 0}},
             .chips = {local_chip, remote_chip},
         }},
     };
@@ -194,9 +196,11 @@ ManifestFacts make_facts() {
 ManifestFacts make_facts_with_every_part() {
     auto facts = make_facts();
     facts.run.subcontext = Subcontext{.id = 1, .rank = 0, .size = 2};
-    facts.fabric.routing_2d_route_buffer_size = 32;
-    facts.fabric.intermesh_vc =
-        IntermeshVc{.mode = IntermeshVCMode::FULL_MESH, .requires_vc1 = true, .requires_vc2 = false};
+    facts.fabric.config.num_routing_planes = 2;
+    facts.fabric.config.host_rank = MeshHostRankId{0};
+    facts.fabric.routing = Routing2D{.route_buffer_size = 32};
+    facts.fabric.intermesh_vc = IntermeshVCConfig::full_mesh();
+    facts.fabric.credit_transport = CreditTransportPlan{.vc0_uses_counters = true, .vc1_uses_counters = true};
 
     facts.arch.name = tt::ARCH::BLACKHOLE;
     facts.arch.core_registers.soft_reset.reset_masks.push_back(0x1000);
@@ -210,7 +214,6 @@ ManifestFacts make_facts_with_every_part() {
 
     auto& mesh = facts.meshes.at(0);
     mesh.torus = MeshTorus{.y = true, .x = true};
-    mesh.credit_transport->push_back(VcCreditTransport{.vc = 1, .backing = CreditBacking::L1_COUNTER});
 
     const FabricNodeId other_mesh_node{MeshId{1}, 0};
     const FabricNodeId node = get_fabric_node_id(mesh, mesh.chips.at(0));
@@ -227,16 +230,23 @@ ManifestFacts make_facts_with_every_part() {
     for (L1At<uint32_t>& counters : router.credit_counters.entries) {
         counters.active = true;
     }
-    router.shape = {.num_active_eriscs = 1};
 
     // Z0 feeds this channel (its edge, below), so the local worker doesn't.
-    auto& sender = router.channels.senders.at(0).at(0);
+    auto& vc0 = router.vcs.at(0);
+    vc0.fields.at(0) = RouterVcFields{
+        .first_level_ack = true,
+        .injection_min_free_slots = 2,
+        .forwarding_disabled = false,
+        .downstream_sender_num_slots = 8,
+        .opens_downstream_connections = true,
+        .downstream_edm_size = 4,
+    };
+    auto& sender = vc0.senders.at(0);
     sender.producer.reset();
     sender.ring_buffer = ring_buffer_at(0x10000, 8);
     // Every kind of member: flags, a number, an enum, L1 regions, a stream register, and a region the builder didn't
     // allocate (buffer_index_sem, on a channel whose producer keeps no cursor).
     sender.fields.at(0) = SenderChannelFields{
-        .first_level_ack = true,
         .is_injection_channel = true,
         .free_slots = StreamReg<uint32_t>{stream_reg_at(22, 0xffb58000, StreamRole::SENDER_FREE_SLOTS)},
         .producer_credit_return_noc = 1,
@@ -249,22 +259,17 @@ ManifestFacts make_facts_with_every_part() {
         .static_connection = false,
         .live_check_skip = true,
     };
-    router.channels.senders.resize(2);
-    router.channels.senders.at(1).push_back(SenderChannel{
-        .status = ChannelStatus::VC_NOT_SERVICED, .serviced_by_eriscs = {}, .producer = std::nullopt, .fields = {{}}});
 
-    auto& receiver = router.channels.receivers.at(0).at(0);
+    auto& receiver = vc0.receivers.at(0);
     receiver.ring_buffer = ring_buffer_at(0x18000, 8);
     // The peer's VC0 receiver, where E0's VC0 sender writes over Ethernet.
-    receiver.peer_receiver_slots.at(0) = PeerReceiverSlots{.base_address = 0x18000, .num_slots = 8};
+    receiver.peer_receiver_slots.at(0) = RouterChannelLayout::Channel{.base_address = 0x18000, .num_slots = 8};
     // A 2D router's receiver: its gated intermesh_ingress is fed.
     receiver.fields.at(0) = ReceiverChannelFields{
-        .forwarding_disabled = false,
         .intermesh_ingress = false,
         .forward_noc = 1,
         .forward_data_cmd_buf = FabricEriscDatamoverConfig::NocCmdBuf::WR_CMD_BUF,
         .forward_sync_cmd_buf = FabricEriscDatamoverConfig::NocCmdBuf::AT_CMD_BUF,
-        .downstream_sender_num_slots = 8,
         .local_write_noc = 0,
         .local_write_cmd_buf = FabricEriscDatamoverConfig::NocCmdBuf::WR_CMD_BUF,
         .pkts_sent = StreamReg<uint32_t>{stream_reg_at(23, 0xffb5c000, StreamRole::RECEIVER_PKTS_SENT)},
@@ -272,13 +277,22 @@ ManifestFacts make_facts_with_every_part() {
         .num_trids = 4,
         .trid_start = 0,
     };
-    router.channels.receivers.resize(2);
-    router.channels.receivers.at(1).push_back(ReceiverChannel{
-        .serviced_by_eriscs = {1},
-        .forwards_on_vc = {std::nullopt},
-        .ring_buffer = ring_buffer_at(0x1c000, 4),
-        .peer_receiver_slots = {{}},
-        .fields = {{}}});
+
+    router.vcs.push_back(RouterVc{
+        .senders = {SenderChannel{
+            .status = ChannelStatus::VC_NOT_SERVICED,
+            .serviced_by_eriscs = {},
+            .producer = std::nullopt,
+            .fields = {{}}}},
+        .receivers = {ReceiverChannel{
+            .serviced_by_eriscs = {1},
+            .forwards_on_vc = {std::nullopt},
+            .ring_buffer = ring_buffer_at(0x1c000, 4),
+            .peer_receiver_slots = {{}},
+            .fields = {{}}}},
+        .live_downstreams = std::vector<eth_chan_directions>{},
+        .fields = {{}},
+    });
 
     // A second ERISC, with its own opt level, which runs only VC1's receiver and forwards it on VC1.
     const uint32_t erisc1 = add_erisc(
@@ -287,7 +301,7 @@ ManifestFacts make_facts_with_every_part() {
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .physical_erisc = 1,
             .opt_level = tt::tt_metal::KernelBuildOptLevel::Os});
-    router.channels.receivers.at(1).at(0).forwards_on_vc.at(erisc1) = 1;
+    router.vcs.at(1).receivers.at(0).forwards_on_vc.at(erisc1) = 1;
     // The two ERISCs' router fields differ: each its own block.
     router.fields.at(erisc1).speedy_vc0 = false;
 
@@ -298,10 +312,8 @@ ManifestFacts make_facts_with_every_part() {
             .free_slots = StreamReg<uint32_t>{stream_reg_at(22, 0xffb58000, StreamRole::DOWNSTREAM_FREE_SLOTS)},
             .teardown_sem = word_at(0x9200),
         };
-    router.live_downstreams = LiveDownstreams{{{
-        {eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH, eth_chan_directions::Z},
-        {},
-    }}};
+    router.vcs.at(0).live_downstreams = std::vector<eth_chan_directions>{
+        eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH, eth_chan_directions::Z};
 
     router.fields.at(0).speedy_vc0 = true;
     // A sampled register: the router runs two ERISCs now, so the ERISC sync is written.
@@ -318,8 +330,7 @@ ManifestFacts make_facts_with_every_part() {
     facts.meshes.push_back(Mesh{
         .mesh_id = MeshId{1},
         .shape = {1, 1},
-        .express_routing = true,
-        .express_axis = Fabric2DAxis::X,
+        .express_axis = ExpressAxis::X,
         .chips = {Chip{.chip_id = other_mesh_node.chip_id, .mesh_coord = {0, 0}, .host_rank = 1}},
     });
     return facts;
@@ -364,25 +375,22 @@ Router& get_router(ManifestFacts& facts, std::string_view path) { return get_rou
 uint32_t add_erisc(Router& router, const Erisc& erisc) {
     const auto id = static_cast<uint32_t>(router.eriscs.size());
     router.eriscs.push_back(erisc);
-    router.shape.num_active_eriscs = static_cast<uint32_t>(router.eriscs.size());
     router.fields.emplace_back();
-    for (auto& senders : router.channels.senders) {
-        for (auto& sender : senders) {
+    for (auto& router_vc : router.vcs) {
+        for (auto& sender : router_vc.senders) {
             sender.fields.emplace_back();
         }
-    }
-    for (auto& receivers : router.channels.receivers) {
-        for (auto& receiver : receivers) {
+        for (auto& receiver : router_vc.receivers) {
             receiver.forwards_on_vc.emplace_back(std::nullopt);
             receiver.peer_receiver_slots.push_back(
-                receiver.peer_receiver_slots.empty() ? PeerReceiverSlots{} : receiver.peer_receiver_slots.front());
+                receiver.peer_receiver_slots.empty() ? RouterChannelLayout::Channel{}
+                                                     : receiver.peer_receiver_slots.front());
             receiver.fields.emplace_back();
         }
-    }
-    for (auto& edges : router.intra_chip_downstream_edges) {
-        for (auto& edge : edges) {
+        for (auto& edge : router_vc.intra_chip_downstream_edges) {
             edge.fields.emplace_back();
         }
+        router_vc.fields.emplace_back();
     }
     return id;
 }
@@ -390,9 +398,7 @@ uint32_t add_erisc(Router& router, const Erisc& erisc) {
 DownstreamEdge& add_sibling_edge(
     ManifestFacts& facts, const RouterRef& from, const SenderChannelRef& to, uint32_t edge, bool through_tensix_mux) {
     Router& source = get_router(facts, from);
-    // Every VC the router has, as describe_router gives them.
-    source.intra_chip_downstream_edges.resize(source.channels.senders.size());
-    auto& edges = source.intra_chip_downstream_edges.at(to.vc);
+    auto& edges = source.vcs.at(to.vc).intra_chip_downstream_edges;
     // Ordered by edge, as describe_router orders them.
     const auto position =
         std::ranges::upper_bound(edges, edge, {}, [](const DownstreamEdge& other) { return other.number; });

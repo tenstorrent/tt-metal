@@ -18,10 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "impl/context/metal_context.hpp"
@@ -50,7 +52,10 @@ void check_top_level(const FixtureManifest& fixture_manifest) {
     const auto& facts = fixture_manifest.facts;
     const std::filesystem::path& manifest_path = fixture_manifest.path;
     EXPECT_EQ(facts.fabric.config.fabric_config, fixture_manifest.fabric_config);
-    EXPECT_EQ(facts.fabric.is_2d_routing, is_2d_fabric_config(fixture_manifest.fabric_config));
+    EXPECT_NE(facts.fabric.config.num_routing_planes, std::numeric_limits<uint8_t>::max());
+    EXPECT_EQ(
+        std::holds_alternative<manifest::Routing2D>(facts.fabric.routing),
+        is_2d_fabric_config(fixture_manifest.fabric_config));
     EXPECT_GE(std::filesystem::last_write_time(manifest_path), fixture_manifest.suite_start);
 
     // The run id is a UTC time and 8 hex digits, and it names the folder the manifest is in.
@@ -104,9 +109,7 @@ void check_router_link(const manifest::ManifestFacts& facts, const std::vector<R
         EXPECT_EQ(
             router.link.edge_capability,
             capability_in_direction(
-                control_plane(),
-                entry.node,
-                control_plane().eth_direction_to_routing_direction(router.key.direction)));
+                control_plane(), entry.node, control_plane().eth_direction_to_routing_direction(router.key.direction)));
 
         const auto cabled_to = control_plane().try_get_connected_mesh_chip_chan_ids(entry.node, entry.eth_chan);
         if (!cabled_to.has_value()) {
@@ -227,18 +230,15 @@ void check_router_stream_registers(const std::vector<RouterEntry>& routers) {
             }
         };
         expect_in_register_space(router.fields);
-        for (const auto& senders : router.channels.senders) {
-            for (const auto& sender : senders) {
+        for (const auto& router_vc : router.vcs) {
+            expect_in_register_space(router_vc.fields);
+            for (const auto& sender : router_vc.senders) {
                 expect_in_register_space(sender.fields);
             }
-        }
-        for (const auto& receivers : router.channels.receivers) {
-            for (const auto& receiver : receivers) {
+            for (const auto& receiver : router_vc.receivers) {
                 expect_in_register_space(receiver.fields);
             }
-        }
-        for (const auto& edges : router.intra_chip_downstream_edges) {
-            for (const auto& edge : edges) {
+            for (const auto& edge : router_vc.intra_chip_downstream_edges) {
                 expect_in_register_space(edge.fields);
             }
         }

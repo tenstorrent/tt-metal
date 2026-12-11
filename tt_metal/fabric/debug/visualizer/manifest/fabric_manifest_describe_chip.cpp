@@ -72,14 +72,13 @@ void set_producer_from_edge(std::vector<Router>& routers, const RouterRef& sourc
         router_path(source),
         edge.number,
         sender_channel_path(landing));
-    auto& senders = target->channels.senders;
     TT_FATAL(
-        landing.vc < senders.size() && landing.channel < senders[landing.vc].size(),
+        landing.vc < target->vcs.size() && landing.channel < target->vcs[landing.vc].senders.size(),
         "Fabric manifest: {}'s edge{} lands on {}, a sender channel its router doesn't have",
         router_path(source),
         edge.number,
         sender_channel_path(landing));
-    auto& producer = senders[landing.vc][landing.channel].producer;
+    auto& producer = target->vcs[landing.vc].senders[landing.channel].producer;
     TT_FATAL(
         !producer.has_value(),
         "Fabric manifest: {}'s edge{} lands on {}, which already has a producer",
@@ -92,10 +91,8 @@ void set_producer_from_edge(std::vector<Router>& routers, const RouterRef& sourc
 void describe_sibling_producers(std::vector<Router>& routers, FabricNodeId node) {
     for (const auto& router : routers) {
         const RouterRef source{.node = node, .key = router.key};
-        // `intra_chip_downstream_edges` contains a list per active vc, so edges is the list
-        // for one particular vc
-        for (const auto& edges : router.intra_chip_downstream_edges) {
-            for (const auto& edge : edges) {
+        for (const auto& router_vc : router.vcs) {
+            for (const auto& edge : router_vc.intra_chip_downstream_edges) {
                 set_producer_from_edge(routers, source, edge);
             }
         }

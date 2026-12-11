@@ -69,20 +69,31 @@ struct FieldIndex {
 // which has no bubble flow control.
 inline constexpr std::uint32_t k_bubble_flow_control_vcs = 2;
 
+// How the builder decides whether to feed a compile-time argument:
+// - AlwaysEmitted: always fed; missing is a bug (read_erisc_arg).
+// - EmittedWhen: fed iff the named router-wide compile-time argument is nonzero (read_gated_erisc_arg); missing gate
+//   is a bug, and feeding when the gate is off or omitting when it is on is a bug.
+// - OptionalArg: fed only in configs where the kernel reads it with has_named_ct_arg / NAMED_CT_ARG_OR
+//   (read_optional_erisc_arg); absent leaves the member null.
+struct AlwaysEmitted {};
+struct EmittedWhen {
+    std::string_view gate;
+};
+struct OptionalArg {};
+using ArgEmission = std::variant<AlwaysEmitted, EmittedWhen, OptionalArg>;
+
 // A compile-time argument, e.g. "EDM_STATUS_PTR_ADDR", or "SENDER_CH_{}_IS_INJECTION" for each channel.
 struct CompileTimeArg {
     template <std::size_t N>
     constexpr CompileTimeArg(
         const char (&name)[N],
         ArgIndex index = ArgIndex::NONE,
-        std::optional<std::string_view> emitted_when = std::nullopt,
+        ArgEmission emission = AlwaysEmitted{},
         std::uint32_t fed_vcs = static_cast<std::uint32_t>(builder_config::MAX_NUM_VCS)) :
-        name(name, N - 1), index(index), emitted_when(emitted_when), fed_vcs(fed_vcs) {}
+        name(name, N - 1), index(index), emission(emission), fed_vcs(fed_vcs) {}
     std::string_view name;
     ArgIndex index;
-    // The compile-time argument whose nonzero value makes the builder emit this one, e.g. "IS_2D_FABRIC". Null: the
-    // builder always emits it.
-    std::optional<std::string_view> emitted_when;
+    ArgEmission emission;
     // For an ArgIndex::VC argument, how many VCs the builder feeds it for, from VC0 up. Parts on a later VC are never
     // fed it, so their member stays null instead of failing the gate.
     std::uint32_t fed_vcs;
@@ -139,7 +150,7 @@ struct Required {
 //   bool                           a flag, 0 or 1
 //   an enum                        a configuration enum's value, which must name an enumerator
 //   std::optional<any of the last three>   the same, for an input fed only in some configs
-//                                          (CompileTimeArg::emitted_when): null when it isn't fed
+//                                          (EmittedWhen / OptionalArg / partial fed_vcs): null when it isn't fed
 
 // Where one member of a typed fields struct comes from, and what it is.
 struct MemberSource {
@@ -157,9 +168,10 @@ struct MemberSource {
 };
 
 // What one set of a source table's fields belongs to. It decides how the table's arguments are indexed: the router's
-// take no index, a channel's `ArgIndex::COMPACT` arguments are indexed by that kind of channel, and an edge's by the
-// edge. Its lower_enum_name is the fields' key in the manifest's field_categories.
-enum class FieldsOwner : uint8_t { ROUTER, SENDER_CHANNEL, RECEIVER_CHANNEL, DOWNSTREAM_EDGE };
+// take no index, a VC's take ArgIndex::VC, a channel's take ArgIndex::COMPACT (and ArgIndex::FABRIC_POSITION for
+// senders), and an edge's take ArgIndex::VC_AND_EDGE. Its lower_enum_name is the fields' key in the manifest's
+// field_categories.
+enum class FieldsOwner : uint8_t { ROUTER, VC, SENDER_CHANNEL, RECEIVER_CHANNEL, DOWNSTREAM_EDGE };
 
 // A typed fields struct's source table:
 //   - `static constexpr FieldsOwner owner`: what the fields belong to.
@@ -203,10 +215,12 @@ consteval MemberKind member_kind() {
 template <typename Fields, std::size_t Index>
 using fields_member_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::declval<Fields&>()))>;
 
-// Whether the builder feeds `source` only in some configs.
+// Whether the builder feeds `source` only in some configs (value-gated, presence-gated, or only on a prefix of VCs).
 constexpr bool is_gated(const Source& source) {
     const auto* arg = std::get_if<CompileTimeArg>(&source);
-    return arg != nullptr && arg->emitted_when.has_value();
+    return arg != nullptr &&
+           (!std::holds_alternative<AlwaysEmitted>(arg->emission) ||
+            (arg->index == ArgIndex::VC && arg->fed_vcs < static_cast<std::uint32_t>(builder_config::MAX_NUM_VCS)));
 }
 
 // Whether every enumerator of a stream register's value type fits under its role's read mask: otherwise the router
@@ -240,11 +254,12 @@ constexpr bool source_fits_member(
             return false;
         }
 
-        // A gate is one compile-time argument for the whole router, so it names no channel or edge.
-        if (const auto* arg = std::get_if<CompileTimeArg>(&candidate_source.source);
-            arg != nullptr && arg->emitted_when.has_value() &&
-            (arg->emitted_when->empty() || arg->emitted_when->find("{}") != std::string_view::npos)) {
-            return false;
+        // A value gate is one compile-time argument for the whole router, so it names no channel or edge.
+        if (const auto* arg = std::get_if<CompileTimeArg>(&candidate_source.source); arg != nullptr) {
+            if (const auto* gated = std::get_if<EmittedWhen>(&arg->emission);
+                gated != nullptr && (gated->gate.empty() || gated->gate.find("{}") != std::string_view::npos)) {
+                return false;
+            }
         }
 
         // Role is only used for stream registers.
@@ -380,6 +395,11 @@ struct SourceTable<RouterFields> {
                 .category = KERNEL_PARAMS,
             },
             {
+                .member = "has_tensix_extension",
+                .source = "FABRIC_TENSIX_EXTENSION_MUX_MODE",
+                .category = KERNEL_PARAMS,
+            },
+            {
                 .member = "wait_for_host_signal",
                 .source = "WAIT_FOR_HOST_SIGNAL",
                 .category = KERNEL_PARAMS,
@@ -471,7 +491,7 @@ struct SourceTable<RouterFields> {
                     CompileTimeArg{
                         "RESOURCE_USAGE_CAPTURE_OUTPUT_L1_ADDRESS",
                         ArgIndex::NONE,
-                        "ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE"},
+                        EmittedWhen{"ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE"}},
                 .category = DIAGNOSTICS,
                 .active_when = "channel_trimming_capture_enabled",
             },
@@ -492,16 +512,6 @@ struct SourceTable<RouterFields> {
                 .member = "context_switch_enabled",
                 .source = "ENABLE_CONTEXT_SWITCH",
                 .category = KERNEL_PARAMS,
-            },
-            {
-                .member = "opens_vc0_downstream_connections",
-                .source = "OPEN_DOWNSTREAM_VC0_CONNECTIONS",
-                .category = LIFECYCLE,
-            },
-            {
-                .member = "opens_vc1_downstream_connections",
-                .source = "OPEN_DOWNSTREAM_VC1_CONNECTIONS",
-                .category = LIFECYCLE,
             },
             {
                 .member = "teardown_check_iterations",
@@ -554,23 +564,13 @@ struct SourceTable<RouterFields> {
                 .category = KERNEL_PARAMS,
             },
             {
-                .member = "vc0_downstream_edm_size",
-                .source = "VC0_DOWNSTREAM_EDM_SIZE",
-                .category = KERNEL_PARAMS,
-            },
-            {
-                .member = "vc1_downstream_edm_size",
-                .source = "VC1_DOWNSTREAM_EDM_SIZE",
-                .category = KERNEL_PARAMS,
-            },
-            {
                 .member = "mesh_x_size",
-                .source = CompileTimeArg{"MESH_X_SIZE", ArgIndex::NONE, "IS_2D_FABRIC"},
+                .source = CompileTimeArg{"MESH_X_SIZE", ArgIndex::NONE, EmittedWhen{"IS_2D_FABRIC"}},
                 .category = KERNEL_PARAMS,
             },
             {
                 .member = "mesh_y_size",
-                .source = CompileTimeArg{"MESH_Y_SIZE", ArgIndex::NONE, "IS_2D_FABRIC"},
+                .source = CompileTimeArg{"MESH_Y_SIZE", ArgIndex::NONE, EmittedWhen{"IS_2D_FABRIC"}},
                 .category = KERNEL_PARAMS,
             },
         });
@@ -579,8 +579,8 @@ struct SourceTable<RouterFields> {
 static_assert(sources_match_members<RouterFields>());
 
 template <>
-struct SourceTable<SenderChannelFields> {
-    static constexpr FieldsOwner owner = FieldsOwner::SENDER_CHANNEL;
+struct SourceTable<RouterVcFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::VC;
     static constexpr auto sources = [] {
         using enum FieldCategory;
         return std::to_array<MemberSource>({
@@ -590,18 +590,50 @@ struct SourceTable<SenderChannelFields> {
                 .category = FLOW_CONTROL,
             },
             {
-                .member = "is_injection_channel",
-                .source = CompileTimeArg{"SENDER_CH_{}_IS_INJECTION", ArgIndex::COMPACT},
-                .category = FLOW_CONTROL,
-            },
-            {
                 .member = "injection_min_free_slots",
                 .source =
                     CompileTimeArg{
                         "BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS_VC{}",
                         ArgIndex::VC,
-                        "ENABLE_DEADLOCK_AVOIDANCE",
+                        EmittedWhen{"ENABLE_DEADLOCK_AVOIDANCE"},
                         k_bubble_flow_control_vcs},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "forwarding_disabled",
+                .source = CompileTimeArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC},
+                .category = KERNEL_PARAMS,
+            },
+            // Fed once per VC (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY).
+            {
+                .member = "downstream_sender_num_slots",
+                .source = CompileTimeArg{"VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", ArgIndex::VC},
+                .category = FLOW_CONTROL,
+            },
+            {
+                .member = "opens_downstream_connections",
+                .source = CompileTimeArg{"OPEN_DOWNSTREAM_VC{}_CONNECTIONS", ArgIndex::VC, OptionalArg{}},
+                .category = LIFECYCLE,
+            },
+            {
+                .member = "downstream_edm_size",
+                .source = CompileTimeArg{"VC{}_DOWNSTREAM_EDM_SIZE", ArgIndex::VC, OptionalArg{}},
+                .category = KERNEL_PARAMS,
+            },
+        });
+    }();
+};
+static_assert(sources_match_members<RouterVcFields>());
+
+template <>
+struct SourceTable<SenderChannelFields> {
+    static constexpr FieldsOwner owner = FieldsOwner::SENDER_CHANNEL;
+    static constexpr auto sources = [] {
+        using enum FieldCategory;
+        return std::to_array<MemberSource>({
+            {
+                .member = "is_injection_channel",
+                .source = CompileTimeArg{"SENDER_CH_{}_IS_INJECTION", ArgIndex::COMPACT},
                 .category = FLOW_CONTROL,
             },
             {
@@ -660,13 +692,10 @@ struct SourceTable<ReceiverChannelFields> {
         using enum FieldCategory;
         return std::to_array<MemberSource>({
             {
-                .member = "forwarding_disabled",
-                .source = CompileTimeArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC},
-                .category = KERNEL_PARAMS,
-            },
-            {
                 .member = "intermesh_ingress",
-                .source = CompileTimeArg{"IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS", ArgIndex::COMPACT, "IS_2D_FABRIC"},
+                .source =
+                    CompileTimeArg{
+                        "IS_RECEIVER_CHANNEL_{}_INTERMESH_INGRESS", ArgIndex::COMPACT, EmittedWhen{"IS_2D_FABRIC"}},
                 .category = KERNEL_PARAMS,
             },
             // A NoC is a number, not an enum: NOC's RISCV_*_default aliases share its values, so they have no unique
@@ -685,12 +714,6 @@ struct SourceTable<ReceiverChannelFields> {
                 .member = "forward_sync_cmd_buf",
                 .source = CompileTimeArg{"RX_CH_{}_FWD_SYNC_CMD_BUF_ID", ArgIndex::COMPACT},
                 .category = KERNEL_PARAMS,
-            },
-            // Fed once per VC, the receiver channel being the VC's (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY).
-            {
-                .member = "downstream_sender_num_slots",
-                .source = CompileTimeArg{"VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", ArgIndex::VC},
-                .category = FLOW_CONTROL,
             },
             {
                 .member = "local_write_noc",
@@ -800,23 +823,27 @@ constexpr size_t count_placeholders(std::string_view name) {
 }
 
 // Whether a table's sources agree with how its owner indexes them: an argument's name has as many {} as its index
-// fills; only a channel's or edge's table has indexed arguments or runtime arguments; a COMPACT index is a channel's;
-// and a runtime argument is a sender channel's, by COMPACT index, or an edge's, by VC_AND_EDGE, since those are the
-// parts parse_runtime_args labels values by.
+// fills, each owner uses only its own ArgIndex values, and runtime arguments appear only on sender channels (COMPACT)
+// and downstream edges (VC_AND_EDGE), since those are the parts parse_runtime_args labels values by.
 constexpr bool sources_match_indexing(SourceTableRows sources, FieldsOwner owner) {
-    const bool is_indexed = owner != FieldsOwner::ROUTER;
-    const bool is_channel = owner == FieldsOwner::SENDER_CHANNEL || owner == FieldsOwner::RECEIVER_CHANNEL;
     for (const MemberSource& source : sources) {
         const bool valid = std::visit(
             [&]<typename Arg>(const Arg& arg) {
-                const size_t placeholders = count_placeholders(arg.name);
+                if (count_placeholders(arg.name) != num_placeholders(arg.index)) {
+                    return false;
+                }
                 constexpr bool is_runtime_arg = std::is_same_v<Arg, RuntimeArg>;
-                const bool is_compact = arg.index == ArgIndex::COMPACT;
-                const bool is_runtime_part =
-                    (is_compact && owner == FieldsOwner::SENDER_CHANNEL) ||
-                    (arg.index == ArgIndex::VC_AND_EDGE && owner == FieldsOwner::DOWNSTREAM_EDGE);
-                return placeholders == num_placeholders(arg.index) && (placeholders > 0) == is_indexed &&
-                       (!is_compact || is_channel) && (!is_runtime_arg || is_runtime_part);
+                switch (owner) {
+                    case FieldsOwner::ROUTER: return !is_runtime_arg && arg.index == ArgIndex::NONE;
+                    case FieldsOwner::VC: return !is_runtime_arg && arg.index == ArgIndex::VC;
+                    case FieldsOwner::SENDER_CHANNEL:
+                        return is_runtime_arg
+                                   ? arg.index == ArgIndex::COMPACT
+                                   : (arg.index == ArgIndex::COMPACT || arg.index == ArgIndex::FABRIC_POSITION);
+                    case FieldsOwner::RECEIVER_CHANNEL: return !is_runtime_arg && arg.index == ArgIndex::COMPACT;
+                    case FieldsOwner::DOWNSTREAM_EDGE: return arg.index == ArgIndex::VC_AND_EDGE;
+                }
+                return false;
             },
             source.source);
         if (!valid) {
@@ -828,7 +855,8 @@ constexpr bool sources_match_indexing(SourceTableRows sources, FieldsOwner owner
 
 // Every typed fields struct that has a source table. A new table is added here, and code that covers every table
 // (for_each_source_table) picks it up.
-using SourcedFieldsTypes = std::tuple<RouterFields, SenderChannelFields, ReceiverChannelFields, DownstreamEdgeFields>;
+using SourcedFieldsTypes =
+    std::tuple<RouterFields, RouterVcFields, SenderChannelFields, ReceiverChannelFields, DownstreamEdgeFields>;
 
 // Calls visit(std::type_identity<Fields>{}) for each Fields in SourcedFieldsTypes, in order. Its table is
 // SourceTable<Fields>.

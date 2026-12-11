@@ -58,8 +58,8 @@ Router& get_router(ManifestFacts& facts, std::string_view path);
 Router& get_router(ManifestFacts& facts, const RouterRef& router);
 // ============ Changing parts that must agree ============
 
-// Adds `erisc` to `router`, and an entry for it to every per-ERISC list: no fields and a null forwards_on. Sets the
-// shape's num_active_eriscs. Returns the new ERISC's id.
+// Adds `erisc` to `router`, and an entry for it to every per-ERISC list: no fields and a null forwards_on. Returns the
+// new ERISC's id.
 uint32_t add_erisc(Router& router, const Erisc& erisc);
 
 // Adds a downstream edge numbered `edge` to the router `from`, on `to`'s VC, landing on the sender channel `to`, with
