@@ -50,6 +50,8 @@ namespace tt::tt_metal {
 namespace {
 
 constexpr const char* kRvvKernelPath = "tests/tt_metal/tt_metal/test_kernels/compute/trisc2_rvv_vadd.cpp";
+// The GGUF grid lookup kernel (experimental/gguf_lookup_rvv.h), IQ2_S.
+constexpr const char* kGgufLookupKernelPath = "tests/tt_metal/tt_metal/test_kernels/compute/gguf_lookup_rvv.cpp";
 // Matches the flags HalJitBuildQueryBlackHole::rvv_compile_flags emits.
 constexpr const char* kBhVectorTensixMcpu = "-mcpu=tt-bh-vector-tensix";
 // Arbitrary values; compile-only, never dispatched.
@@ -139,6 +141,18 @@ protected:
         return program.impl().get_kernel(handle);
     }
 
+    std::shared_ptr<Kernel> compile_gguf_lookup_kernel(bool enable_trisc2_rvv) {
+        distributed::MeshDevice* device = this->devices_.at(0).get();
+        Program program = CreateProgram(*device);
+        KernelHandle handle = CreateKernel(
+            program,
+            kGgufLookupKernelPath,
+            CoreCoord{0, 0},
+            ComputeConfig{.enable_trisc2_rvv = enable_trisc2_rvv, .defines = {{"GGUF_FMT", "17"}}});
+        program.impl().compile(device);
+        return program.impl().get_kernel(handle);
+    }
+
     std::shared_ptr<Kernel> compile_rvv_kernel_metal2_knob_off() {
         KernelSpec kernel_spec{
             .unique_id = KernelSpecName{"trisc2_rvv_vadd"},
@@ -220,6 +234,20 @@ TYPED_TEST(Trisc2RvvFixture, VaddKernelCompilesToVectorCode) {
     auto kernel_off = this->compile_rvv_kernel(/*enable_trisc2_rvv=*/false);
     EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_off, 2))
         << "knob-off TRISC2 ELF unexpectedly contains vector instructions";
+}
+
+TYPED_TEST(Trisc2RvvFixture, GgufLookupKernelCompilesToVectorCode) {
+    JIT_BUILD_SKIP_ON_QUASAR(kQuasarBlackholeOnly);
+    if (!sfpi_supports_bh_vector_tensix()) {
+        GTEST_SKIP() << "bundled sfpi toolchain does not accept " << kBhVectorTensixMcpu;
+    }
+    auto kernel_on = this->compile_gguf_lookup_kernel(/*enable_trisc2_rvv=*/true);
+    EXPECT_TRUE(this->kernel_elf_has_vector_code(kernel_on, 2)) << "lookup_grid_rvv compiled to no vector instructions";
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 0));
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_on, 1));
+
+    auto kernel_off = this->compile_gguf_lookup_kernel(/*enable_trisc2_rvv=*/false);
+    EXPECT_FALSE(this->kernel_elf_has_vector_code(kernel_off, 2));
 }
 
 }  // namespace tt::tt_metal
