@@ -43,9 +43,10 @@ struct ReceiverChannelCounterBasedResponseCreditSender {
         completion_counters_base_ptr[src_id] = c;
     }
 
-    // One more first-level ack for sender channel src_id, sent with the next flush (as accumulate_completion_credit).
-    FORCE_INLINE void accumulate_ack_credit(uint8_t src_id) {
-        const uint32_t c = ack_counters[src_id] + 1;
+    // One more first-level ack (or num_acks units) for sender channel src_id, sent with the next flush (as
+    // accumulate_completion_credit).
+    FORCE_INLINE void accumulate_ack_credit(uint8_t src_id, uint32_t num_acks = 1) {
+        const uint32_t c = ack_counters[src_id] + num_acks;
         ack_counters[src_id] = c;
         ack_counters_base_ptr[src_id] = c;
     }

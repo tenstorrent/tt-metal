@@ -246,14 +246,17 @@ private:
     FORCE_INLINE const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(words.data()); }
 };
 
-// PackedChannels VC0 slot metadata (64 B in ReceiverChannelState; 0 B global .bss): records source channel and
-// exact quanta consumed per retired packet across the 32-entry uncredited TRID window.
+// PackedChannels VC0 slot metadata (in ReceiverChannelState; 0 B global .bss): records source channel and exact
+// quanta consumed per retired packet across the 32-entry uncredited TRID window, plus running ack_slot_addr for
+// first-level-ack (torus/ring) channels.
+template <uint32_t FIRST_SLOT_ADDR>
 struct PackedSlotSources {
     static constexpr uint32_t RING_CAP = 32;
     static constexpr uint32_t RING_MASK = RING_CAP - 1;
 
     alignas(4) uint8_t src_ch[RING_CAP];
     alignas(4) uint8_t units[RING_CAP];
+    uint32_t ack_slot_addr = FIRST_SLOT_ADDR;
 
     FORCE_INLINE void set(uint32_t seq, uint8_t source, uint32_t q) {
         const uint32_t slot = seq & RING_MASK;
@@ -302,7 +305,7 @@ constexpr ReceiverChannelProgress progress_start() {
 template <size_t VC>
 using SlotSourcesOf = std::conditional_t<
     ReceiverChannel<VC>::is_packed,
-    PackedSlotSources,
+    PackedSlotSources<ReceiverChannel<VC>::first_slot_addr>,
     SlotSources<ReceiverChannel<VC>::num_slots>>;
 
 template <size_t VC>
@@ -342,18 +345,37 @@ using Credits = ReceiverChannelCounterBasedResponseCreditSender;
 // remote sender credits their slots to its producers on the ack. The register is consumed here, not at retire. Returns
 // whether it acked.
 template <size_t VC>
-FORCE_INLINE bool accumulate_first_level_acks(ReceiverChannelProgress& progress, Credits& credits, uint32_t arrived) {
+FORCE_INLINE bool accumulate_first_level_acks(
+    ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, Credits& credits, uint32_t arrived) {
     if (arrived == 0) {
         return false;
     }
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-static_cast<int32_t>(arrived));
-    uint32_t index = index_add<ReceiverChannel<VC>::num_slots>(progress.next_index, progress.packets_ready);
-    for (uint32_t i = 0; i < arrived; i++) {
-        const auto* header =
-            reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
-        credits.accumulate_ack_credit(source_channel(header->src_ch_id));
-        index = index_add<ReceiverChannel<VC>::num_slots>(index, 1);
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        uint32_t addr = sources.ack_slot_addr;
+        for (uint32_t i = 0; i < arrived; i++) {
+            const auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
+            const uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
+            const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
+            const uint32_t units = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::units_of(
+                packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
+            credits.accumulate_ack_credit(source_channel(packet.src_ch_id), units);
+            addr = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::advance_addr(
+                addr,
+                ReceiverChannel<VC>::logical_end_addr,
+                ReceiverChannel<VC>::logical_span_bytes,
+                units);
+        }
+        sources.ack_slot_addr = addr;
+    } else {
+        uint32_t index = index_add<ReceiverChannel<VC>::num_slots>(progress.next_index, progress.packets_ready);
+        for (uint32_t i = 0; i < arrived; i++) {
+            const auto* header =
+                reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
+            credits.accumulate_ack_credit(source_channel(header->src_ch_id));
+            index = index_add<ReceiverChannel<VC>::num_slots>(index, 1);
+        }
     }
     progress.packets_ready += arrived;
     return true;
@@ -651,7 +673,7 @@ FORCE_INLINE bool receive(
     const ChipCoordinates& my_chip) {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     if constexpr (ReceiverChannel<VC>::is_packed) {
-        if (progress.uncredited >= PackedSlotSources::RING_CAP) {
+        if (progress.uncredited >= SlotSourcesOf<VC>::RING_CAP) {
             return false;
         }
     }
@@ -790,7 +812,7 @@ FORCE_INLINE bool credit_completions(
         if (waiting == 0) {
             return false;
         }
-        const uint32_t first_slot = (progress.next_index - waiting) & PackedSlotSources::RING_MASK;
+        const uint32_t first_slot = (progress.next_index - waiting) & SlotSourcesOf<VC>::RING_MASK;
         if constexpr (kGroupSize == 1) {
             const uint32_t first_units = sources.units[first_slot];
             if constexpr (!ReceiverChannel<VC>::first_level_ack) {
@@ -811,7 +833,7 @@ FORCE_INLINE bool credit_completions(
                     const uint32_t max_count = std::min(waiting - static_cast<uint32_t>(handled_packet), batch);
                     uint32_t credited = 0;
                     while (credited < max_count) {
-                        const uint32_t slot = (first_slot + credited) & PackedSlotSources::RING_MASK;
+                        const uint32_t slot = (first_slot + credited) & SlotSourcesOf<VC>::RING_MASK;
                         if (!trid_writes_sent(ReceiverChannel<VC>::CompletionTrids::of_slot(slot))) {
                             break;
                         }
@@ -927,7 +949,7 @@ FORCE_INLINE void step(
     const ChipCoordinates& my_chip) {
     const uint32_t arrived = arrived_raw & stream_count_mask;
     if constexpr (ReceiverChannel<VC>::first_level_ack) {
-        credit_frame_due |= accumulate_first_level_acks<VC>(progress, credits, arrived);
+        credit_frame_due |= accumulate_first_level_acks<VC>(progress, sources, credits, arrived);
     }
     NamedProfiler<
         CodeProfilingTimerType::RECEIVER_CHANNEL_FORWARD,

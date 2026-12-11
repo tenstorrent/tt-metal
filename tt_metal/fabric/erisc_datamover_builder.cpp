@@ -147,10 +147,6 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
     TT_FATAL(
         !vc0_packed || (arch == tt::ARCH::BLACKHOLE && num_active_eriscs == 2 && is_2d && !udm_mode && !tensix_mux_mode),
         "PackedChannels on VC0 requires Blackhole 2-ERISC 2D routers without UDM or Tensix mux");
-    // Phase 2: 2D mesh support on VC0; torus/ring (bubble flow control / first-level ack) is Phase 3.
-    TT_FATAL(
-        !vc0_packed || !deadlock_avoidance,
-        "PackedChannels on torus/ring (ENABLE_DEADLOCK_AVOIDANCE) is deferred to Phase 3");
 }
 
 // No two credit or bookkeeping regions of a router may overlap, nor the far receivers it writes into, nor two roles
@@ -1381,17 +1377,31 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
                 peer_layout.receivers[vc].empty()) {
                 continue;
             }
+            const bool vc_packed = fabric_context.is_vc_packed_channel(vc);
             const size_t remote_slots = peer_layout.receivers[vc].at(k_receiver_channel).num_slots;
-            TT_FATAL(
-                remote_slots >= builder_config::bubble_flow_control_protected_receiver_min_slots,
-                "Bubble flow control is enabled on VC{} but its downstream receiver has only {} buffer slot(s); at "
-                "least {} are required or injection channels can never send.",
-                vc,
-                remote_slots,
-                builder_config::bubble_flow_control_protected_receiver_min_slots);
-            bubble_flow_control_injection_min_free_slots[vc] =
-                builder_config::bubble_flow_control_injection_min_free_slots(
-                    static_cast<uint32_t>(remote_slots), config.arch);
+            if (vc_packed) {
+                const size_t q_max = packed_channel_q_max(config.channel_buffer_size_bytes);
+                TT_FATAL(
+                    remote_slots >= 2 * q_max,
+                    "Bubble flow control is enabled on packed VC{} but its downstream receiver has only {} logical "
+                    "quanta; at least {} (2 * q_max) are required or injection channels can never send.",
+                    vc,
+                    remote_slots,
+                    2 * q_max);
+                // Injection channels require remote_free_quanta >= units + q_max so a full max-size bubble remains.
+                bubble_flow_control_injection_min_free_slots[vc] = static_cast<uint32_t>(q_max);
+            } else {
+                TT_FATAL(
+                    remote_slots >= builder_config::bubble_flow_control_protected_receiver_min_slots,
+                    "Bubble flow control is enabled on VC{} but its downstream receiver has only {} buffer slot(s); at "
+                    "least {} are required or injection channels can never send.",
+                    vc,
+                    remote_slots,
+                    builder_config::bubble_flow_control_protected_receiver_min_slots);
+                bubble_flow_control_injection_min_free_slots[vc] =
+                    builder_config::bubble_flow_control_injection_min_free_slots(
+                        static_cast<uint32_t>(remote_slots), config.arch);
+            }
         }
     }
     // Preserve the existing explicit single-sender behavior, allow the same

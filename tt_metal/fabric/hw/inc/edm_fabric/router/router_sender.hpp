@@ -46,6 +46,59 @@ inline relay::Target* split_target = nullptr;
 // Packets split off so far (a round that splits is not idle: total_sent).
 inline uint32_t split_count = 0;
 
+// Deadlock-free Two-Tier anti-starvation for PackedChannels on torus/ring (enable_deadlock_avoidance):
+// - Tier 1: straight-through CH_thru (non-injection) blocked K_STARVE_THRU times pauses all injection channels until
+//   CH_thru sends (ring drains monotonically -> deadlock-free).
+// - Tier 2: an injection channel blocked K_STARVE_INJ times pauses other injection channels (never CH_thru) until it
+//   sends (bounds 8 KB injection wait against small-packet streams -> deadlock-free).
+// Unreferenced on FIXED_SLOT and 2D mesh (stripped to 0 B .bss / 0 insns by LTO).
+struct PackedTorusReservation {
+    static constexpr uint8_t K_STARVE_THRU = 4;
+    static constexpr uint8_t K_STARVE_INJ = 8;
+    static constexpr uint8_t NONE = 0xFFu;
+
+    uint8_t thru_blocked = 0;
+    uint8_t inj_blocked = 0;
+    uint8_t reserved_inj = NONE;
+    bool reserve_thru = false;
+
+    template <bool IS_INJECTION, size_t CH>
+    FORCE_INLINE bool paused() const {
+        if constexpr (!IS_INJECTION) {
+            return false;
+        } else {
+            return reserve_thru || (reserved_inj != NONE && reserved_inj != static_cast<uint8_t>(CH));
+        }
+    }
+
+    template <bool IS_INJECTION, size_t CH>
+    FORCE_INLINE void note_blocked() {
+        if constexpr (!IS_INJECTION) {
+            if (!reserve_thru && ++thru_blocked >= K_STARVE_THRU) {
+                reserve_thru = true;
+            }
+        } else {
+            if (reserved_inj == NONE && !reserve_thru && ++inj_blocked >= K_STARVE_INJ) {
+                reserved_inj = static_cast<uint8_t>(CH);
+            }
+        }
+    }
+
+    template <bool IS_INJECTION, size_t CH>
+    FORCE_INLINE void note_sent() {
+        if constexpr (!IS_INJECTION) {
+            thru_blocked = 0;
+            reserve_thru = false;
+        } else {
+            if (reserved_inj == static_cast<uint8_t>(CH)) {
+                reserved_inj = NONE;
+                inj_blocked = 0;
+            }
+        }
+    }
+};
+inline PackedTorusReservation packed_torus_reservation{};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Channels and their features
 // ---------------------------------------------------------------------------------------------------------------------
@@ -619,9 +672,14 @@ FORCE_INLINE bool send(
     // receiver channel has (or it could never send).
     static_assert(
         !SenderChannel<CH>::bubble_flow_control_injection ||
-            (SenderChannel<CH>::remote_free_slots_to_send >= 2 &&
-             SenderChannel<CH>::remote_free_slots_to_send <= RemoteReceiverChannel<VC>::num_slots),
-        "an injection channel sends with at least two and at most all of the remote receiver channel's slots free");
+            (SenderChannel<CH>::is_packed
+                 ? (SenderChannel<CH>::remote_free_slots_to_send >= ChannelBufferTraits<VC, true>::q_max &&
+                    SenderChannel<CH>::remote_free_slots_to_send + ChannelBufferTraits<VC, true>::q_max <=
+                        RemoteReceiverChannel<VC>::num_slots)
+                 : (SenderChannel<CH>::remote_free_slots_to_send >= 2 &&
+                    SenderChannel<CH>::remote_free_slots_to_send <= RemoteReceiverChannel<VC>::num_slots)),
+        "an injection channel sends with at least the bubble reserve and at most all of the remote receiver channel's "
+        "capacity free");
     const uint32_t slot_addr = next_slot_addr;
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
 
@@ -630,7 +688,13 @@ FORCE_INLINE bool send(
     const uint32_t size = payload_size + sizeof(PACKET_HEADER_TYPE);
     const uint32_t units = ChannelBufferTraits<VC>::units_of(size);
     if constexpr (SenderChannel<CH>::is_packed) {
-        if (__builtin_expect(!remote.has_room(units), 0)) {
+        const uint32_t required = SenderChannel<CH>::bubble_flow_control_injection
+                                      ? (units + SenderChannel<CH>::remote_free_slots_to_send)
+                                      : units;
+        if (__builtin_expect(!remote.has_room(required), 0)) {
+            if constexpr (enable_deadlock_avoidance) {
+                packed_torus_reservation.template note_blocked<SenderChannel<CH>::bubble_flow_control_injection, CH>();
+            }
             return false;
         }
     }
@@ -684,6 +748,9 @@ FORCE_INLINE bool send(
     completions = reported - completed;
     if constexpr (SenderChannel<CH>::first_level_ack) {
         acks = reported_acks;
+    }
+    if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
+        packed_torus_reservation.template note_sent<SenderChannel<CH>::bubble_flow_control_injection, CH>();
     }
     return true;
 }
@@ -768,8 +835,14 @@ FORCE_INLINE void visit_worker(
             has_packet = false;
         }
     }
-    const bool can_send =
-        SenderChannel<CH>::is_packed ? has_packet : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    bool can_send = SenderChannel<CH>::is_packed
+                        ? has_packet
+                        : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
+        if (packed_torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
+            can_send = false;
+        }
+    }
     if (can_send) {
         sent = send<CH>(
             progress.next_slot_addr, remote, progress.sent, progress.completed, completions, sent_acks, send_yielded);
@@ -832,8 +905,14 @@ FORCE_INLINE void visit_channel_with_work(
     uint32_t completions = 0;
     uint32_t sent_acks = 0;  // the ack count the send read (first-level-ack VCs)
     bool did_send = false;
-    const bool can_send =
-        SenderChannel<CH>::is_packed ? has_packet : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    bool can_send = SenderChannel<CH>::is_packed
+                        ? has_packet
+                        : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
+        if (packed_torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
+            can_send = false;
+        }
+    }
     if (can_send) {
         uint32_t next_slot_addr = state.progress.next_slot_addr;
         did_send = send<CH>(next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded);
@@ -1251,6 +1330,9 @@ __attribute__((noinline)) void run() {
         }
     }();
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
+    if constexpr (vc_packed_channel_enabled[0] && enable_deadlock_avoidance) {
+        packed_torus_reservation = {};
+    }
 
     SenderRound round;
     while (!terminating() && !disconnect_requested()) {
