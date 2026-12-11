@@ -160,7 +160,10 @@ class FpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if self.unpacker is None or config.perf_run_type == PerfRunType.PACK_ISOLATE:
+        if self.unpacker is None or config.perf_run_type in (
+            PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
+        ):
             return ""
         block.tile_id_src_a = call.in0
         block.tile_id_src_b = call.in1
@@ -196,7 +199,10 @@ class FpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if config.perf_run_type == PerfRunType.PACK_ISOLATE:
+        if config.perf_run_type in (
+            PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
+        ):
             return ""
         block.tile_id_src_a = call.in0
         block.tile_id_src_b = call.in1

@@ -121,8 +121,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
-        // matmul_block_init's ALU config, before the matmul init.
-        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
             static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), CT_DIM, rt_block);
         PROFILER_SYNC();
@@ -168,6 +166,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_sfpu/ckernel_sfpu_exp.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
+#include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
 #include "sfpu_srcs_test_helpers.h"
@@ -200,6 +199,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
         dispatch_sfpu_srcs_op<op::Exp<APPROX_MODE>, EXP_IMPL>(
             unpack_S_dst,

@@ -70,10 +70,9 @@ struct SenderChannel {
     static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
     // Bubble flow control: on a deadlock-avoiding ring or torus an injection channel (the worker channel; on a torus a
     // channel fed from the other axis, a turn) sends only with the host's count of free remote slots, at least two
-    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one. (The
-    // untrimmed array: GCC rejects the trimmed one's operator[] in this constant expression.)
+    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one.
     static constexpr bool bubble_flow_control_injection =
-        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[CH];
+        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[CH];
     static constexpr uint32_t remote_free_slots_to_send =
         bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc] : 1;
     // The NoC of its producer's credits and connection handshake (the library's, from SENDER_CH_<i>_ACK_NOC_ID).
@@ -1215,11 +1214,9 @@ __attribute__((noinline)) void run() {
 
 // Before the Ethernet handshake and any producer connects (both ERISCs, before their first sync), every sender channel,
 // serviced or not: its free-slots register at its slot count, its first-level-ack and completion registers at 0 where
-// its VC takes stream credits. Positions past the router's own channels (arrays sized for the widest router) have none.
+// its VC takes stream credits.
 __attribute__((noinline)) void init_channel_streams() {
-    constexpr size_t own_channels =
-        ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
-    for_each_index<own_channels>([](auto ch) {
+    for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
         init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
