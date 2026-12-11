@@ -25,15 +25,17 @@ a neighbour along it, which a 1xN mesh does not have.
 
 Numerics policy: LoFi, bf16 dest accumulation, bf8 activations, bf4 weights except the layers in
 ROUTED_PREFILL_BF8_LAYERS (layers 0 and 1), which hold bf8 weights. unified_routed_expert_moe hardcodes
-LoFi and bf16 dest (kFp32DestAccEn = false in unified_routed_expert_ffn_program_factory.cpp) and ignores
-compute_kernel_config, so this module does not pass one.
+LoFi and bf16 dest (FP32_DEST_ACC_EN = False in routed_ffn/plan.py, the port of the ttnn op's
+unified_routed_expert_ffn_program_factory.cpp kFp32DestAccEn) and rejects any other compute_kernel_config, so this
+module does not pass one.
 
 Only one sequence per call (batch 1, leading dims all 1); anything else runs the dense prefill path.
 
 TP mode (the batch-1 fused decode model, MLP.indexed_decode with the GPTQ split decode streams): the routed experts
 hold no weights of their own. Every device runs all experts on its TP quarter of the intermediate dimension (768
 padded columns at TP 4), reading the rounded (GPTQ, tile-transposed bfloat4_b) part of the decode experts' gate|up
-and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages). Every
+and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages, run by the
+model's own generic_op port of the op, routed_ffn/op.py, whose kernels live in routed_ffn/kernels). Every
 device computes every (token, expert) pair; its outputs are partial sums over its intermediate quarter, and the same
 closing reduction (all-reduce / reduce-scatter / per-user reduce) sums them. The down bias is non-zero on device 0
 only, so the sum adds it once. Placement (prefill_routed_placement.py) does not apply. The bf16 biases are the values
@@ -64,6 +66,8 @@ from models.demos.gpt_oss.settings import flag, setting
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
+from .combine import post_combine_reduce as combine_reduce
+from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
 
 ROUTED_PREFILL_ENV = "GPT_OSS_ROUTED_PREFILL"
@@ -1406,7 +1410,12 @@ class RoutedPrefillExperts:
         # Fresh ROW_MAJOR bf16 buffer out (output_row_major): the op untilizes its down-matmul output itself, so the
         # combine reads rows with no untilize of the whole buffer. Rows outside the expert regions stay uninitialized
         # except the spare row (zero_output_row), the row every non-local pair points at.
-        out_rm = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+        # TP mode (page-table weights): the model's own generic_op port of the op (routed_ffn/op.py, the same kernels);
+        # EP mode (per-expert weight tensors): the ttnn op.
+        expert_op = (
+            routed_ffn_moe if self._table_kwargs else ttnn.experimental.deepseek_prefill.unified_routed_expert_moe
+        )
+        out_rm = expert_op(
             x_rm,
             region_offsets,
             counts,
@@ -1432,7 +1441,8 @@ class RoutedPrefillExperts:
         # Combine, one token block (ROUTED_COMBINE_BLOCK) at a time: post_combine_reduce reads slot j of token t straight
         # from out_rm row pos[t, j] (no [Cs, k, H] gather copy), weights it and skips the non-local slots (dispatch
         # table -1; the spare row they point at is never read). The reduced [Cs, H] block stays in L1, so only its bf8
-        # cast is written to DRAM.
+        # cast is written to DRAM. The op is the model's own generic_op port (combine/op.py, the same kernels), which
+        # batches a token's expert rows in c_0 two tokens deep (ttnn main streams row-indexed reads one row at a time).
         Cs = block_tokens or self._combine_block(C)
         # A bf16 output (tensor-parallel experts) is the combine's own dtype: write the block straight to DRAM and use it
         # as the output, instead of an L1 block that no longer fits plus a bf16 -> bf16 "cast" (a full copy).
@@ -1447,7 +1457,7 @@ class RoutedPrefillExperts:
                 # Zero-copy row views where the block starts on DRAM bank 0 (every block start at the default size).
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
-            part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            part = combine_reduce(
                 out_rm,
                 w_s,
                 idx_s,

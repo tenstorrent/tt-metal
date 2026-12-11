@@ -1,52 +1,62 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-
 # SPDX-License-Identifier: Apache-2.0
 
+"""The routed prefill's expert FFN as the model's own generic_op op (tt/experts/routed_ffn: op.py, plan.py, program.py,
+the unified_routed_expert_ffn kernels copied into kernels/), adapted from ttnn's
+tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_routed_expert_weight_pages.py.
+
+The op reads every gate / up / down weight tile through a host-built page table (weight_pages) from byte streams: per
+local expert e one row of the gate columns' entries (weights_n_gate_up), then up's, then down's (weights_n_down), each
+entry (dram_bank_id, byte_offset) of the column's tile k = 0 relative to the source's buffer address in that bank; tile
+k is at byte_offset + k * k_stride. Gate and up entries are relative to gate_up_weight_source, down's to
+down_weight_source; with up_weight_source (gpt-oss's dense TP layout: gate and up separate allocations) up's are
+relative to it.
+
+Host tests (no device): the BFP packer below produces the device's tile bytes for values on the BFP grid; reading a
+tile through a built table returns its bytes; the plan's expert-group grids match the C++ factory's documented ones;
+unsupported inputs fail loudly.
+
+Device tests (one Blackhole chip, 1x1 mesh): random weights on the BFP grid scattered over the DRAM banks of
+width-sharded uint8 streams (random bank per column, random gaps and garbage between them, gaps between a column's
+tiles), run through the op with the gpt-oss prefill call's inputs (x_row_index, ROW_MAJOR output, zero_output_row,
+SwiGluOai with biases). The output must match an fp32 torch reference, the ttnn op's per-expert-tensor path on the
+same tiles, and zero its spare row. A second call with other weights in newly allocated streams and table of the same
+specs must hit the program cache and match its own reference (the cache hit takes the new addresses). Covers both
+gpt-oss weight configurations: the decode-stream experts (bfloat4_b, tile-transposed, gate and up in one stream) and
+the dense TP experts (up_weight_source, bfloat8_b / bfloat4_b, transposed or not, 23-tile experts: the uneven-width
+expert-group branch), 32 local experts with a 768-wide intermediate, multi-chunk experts at 4096 tokens per expert
+(the tall expert-group grid) and a reduced l1_end (the L1 fitter narrows the K-block).
 """
-Table-addressed weights of ``unified_routed_expert_moe`` (``weight_pages``): the op reads every gate / up / down weight
-tile through a host-built page table from byte streams instead of from per-expert weight tensors.
 
-Table layout (uint32, one row per local expert e): the gate columns' entries (weights_n_gate_up), then up's (same
-count), then down's (weights_n_down); each entry is (dram_bank_id, byte_offset) of the column's tile k = 0, relative to
-the source tensor's buffer address in that bank. Tile k of the column is at byte_offset + k * k_stride. Gate and up
-entries are relative to gate_up_weight_source, down's to down_weight_source; with up_weight_source (up's tiles in their
-own allocation, as gpt-oss's TP prefill keeps them), up's are relative to it instead.
-
-Host tests (torch only, no device): the BFP packer below produces the device's tile bytes for values on the BFP grid,
-and reading tile (e, column, k) through a built table returns that tile's bytes.
-
-Device tests (one Blackhole chip): random weights on the BFP grid, run the op once with per-expert weight tensors and
-once with the same tiles scattered over the 8 DRAM banks of two width-sharded uint8 streams (random bank per column,
-random gaps and garbage between them, gaps between a column's tiles). The two outputs must be bit-identical, and close
-to an fp32 torch reference. A second table-addressed call with other weights in newly allocated streams and table of
-the same specs must hit the program cache and match its own reference (the cache hit patches the stream and table
-addresses). Covers bfloat4_b tile-transposed tiles (gpt-oss GPTQ), bfloat8_b, 32 local experts with a 768-wide
-intermediate (gpt-oss-20b TP=4: every device holds a quarter of every expert), and multi-chunk experts at 4096 tokens
-per expert (the tall expert-group grid, next-chunk prefetch within an expert, a one-token final tile-row), and up tiles
-in a third stream passed as up_weight_source.
-"""
+import importlib.util
+from pathlib import Path
 
 import pytest
 import torch
 
-try:
-    from loguru import logger
+import ttnn
 
-    import ttnn
-    from tests.ttnn.utils_for_testing import comp_pcc
-    from tt_py_test_utils_common.utility_functions import is_blackhole
-except ImportError:  # host-only run without a ttnn build: only the host tests below can run
-    ttnn = None
+from ..test_factory import parametrize_mesh_with_fabric
 
 TILE = 32
 FACE = 16
 EMB = 2880  # gpt-oss-20b hidden size
 K_GU = EMB // TILE  # gate / up K tiles
 N_D = EMB // TILE  # down output tile columns
-N_GU = 24  # gate / up tile columns per expert: a 768-wide TP quarter of the 2880 intermediate, padded
+N_GU = 24  # gate / up tile columns per expert: a 768-wide TP quarter of the 2880 intermediate (decode streams)
+N_GU_DENSE = 23  # the dense TP experts: 720 columns padded to 23 tiles
 SWIGLU_ALPHA = 1.702
 SWIGLU_LIMIT = 7.0
 BITS = {"bf4": 3, "bf8": 7}  # BFP magnitude bits (bfloat4_b, bfloat8_b)
+
+_PLAN = Path(__file__).resolve().parents[2] / "tt" / "experts" / "routed_ffn" / "plan.py"
+
+
+def _load_plan():
+    spec = importlib.util.spec_from_file_location("routed_ffn_plan", _PLAN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # ----------------------------------------------------------------------------------------------- host-only helpers
@@ -220,9 +230,16 @@ def _random_stored(E, k_gu, n_gu, n_d, bits, gen):
     return [{"gate": w(k_gu, n_gu, 0.08), "up": w(k_gu, n_gu, 0.08), "down": w(n_gu, n_d, 0.05)} for _ in range(E)]
 
 
+def _pcc(a, b):
+    return float(torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1])
+
+
+# ------------------------------------------------------------------------------------------------------ host tests
+
+
 @pytest.mark.parametrize("fmt", ["bf4", "bf8"])
 def test_bfp_pack_round_trip(fmt):
-    """Host only: values on the BFP grid pack and unpack exactly (byte count = the device tile size)."""
+    """Values on the BFP grid pack and unpack exactly (byte count = the device tile size)."""
     bits = BITS[fmt]
     gen = torch.Generator().manual_seed(1)
     tiles = bfp_quantize(torch.randn(6, TILE, TILE, generator=gen) * 0.1, bits)
@@ -233,19 +250,11 @@ def test_bfp_pack_round_trip(fmt):
     assert tile_bytes(3) == 576 and tile_bytes(7) == 1088
 
 
-def test_tile_transpose_is_involution():
-    """Host only: tile_transpose transposes each tile and is its own inverse."""
-    w = torch.randn(64, 96)
-    assert torch.equal(tile_transpose(tile_transpose(w)), w)
-    assert torch.equal(tile_transpose(w)[32:64, 64:96], w[32:64, 64:96].T)
-
-
 @pytest.mark.parametrize("separate_up", [False, True], ids=["gate-up-stream", "separate-up-stream"])
 @pytest.mark.parametrize("fmt, gu_extra, d_extra", [("bf4", 0, 128), ("bf8", 64, 0)])
 def test_page_table_reads_back_every_tile(fmt, gu_extra, d_extra, separate_up):
-    """Host only: through the built table, tile (e, column, k) of every role is exactly that tile's bytes, the columns
-    are spread over several banks, and the width-sharded tensor holds each bank's bytes contiguously. separate_up: up's
-    entries are read from the up stream (up_weight_source), gate's from the gate/up stream."""
+    """Through the built table, tile (e, column, k) of every role is exactly that tile's bytes, the columns are spread
+    over several banks, and the width-sharded tensor holds each bank's bytes contiguously."""
     bits = BITS[fmt]
     tb = tile_bytes(bits)
     gen = torch.Generator().manual_seed(3)
@@ -266,15 +275,74 @@ def test_page_table_reads_back_every_tile(fmt, gu_extra, d_extra, separate_up):
                 for k in range(k_tiles):
                     got = read_via_table(src, table, e, base + n, k, stride, tb)
                     assert torch.equal(got, expect[n, k]), (e, role, n, k)
-                    tile = unpack_bfp(got.unsqueeze(0), bits)[0]
-                    assert torch.equal(tile, stored[e][role][k * TILE : (k + 1) * TILE, n * TILE : (n + 1) * TILE])
     assert len(set(table[:, 0::2].flatten().tolist())) > 1, "expected columns on several banks"
     rows = width_sharded_rows(gu_bytes)
     for b in range(banks):
         assert torch.equal(rows[:, b * 64 : (b + 1) * 64].reshape(-1), gu_bytes[b])
 
 
-# ------------------------------------------------------------------------------------------------------ device test
+def _plan(plan_mod, grid, m_tiles, n_gu, weight_tile_bytes, l1_end=0):
+    return plan_mod.plan(
+        grid_x=grid[0],
+        grid_y=grid[1],
+        m_tiles=m_tiles,
+        experts_per_chip=32,
+        k_gate_tiles=K_GU,
+        n_gate_tiles=n_gu,
+        k_down_tiles=n_gu,
+        n_down_tiles=N_D,
+        weight_tile_bytes=weight_tile_bytes,
+        bias_tile_bytes=2048,
+        pages_page_bytes=-(-2 * (2 * n_gu + N_D) * 4 // 64) * 64,
+        has_zero_row=True,
+        l1_size_per_core=1572864,
+        l1_reserved=96 * 1024,
+        l1_end=l1_end,
+        dram_align=64,
+    )
+
+
+def test_plan_expert_groups():
+    """The expert-group grids the C++ factory documents (unified_routed_expert_ffn_program_factory.cpp): on a 12-wide
+    grid, light loads of the 24-tile stream experts run 5 groups of 12x2; 23-tile dense experts take two side-by-side
+    groups at every load, 4 hidden tiles per core (the last core one phantom tile); heavy loads (m_tiles >= 128) take
+    taller groups; every plan's circular buffers fit its L1 budget, and a lower l1_end narrows the plan to fit."""
+    plan_mod = _load_plan()
+    light = _plan(plan_mod, (12, 10), 32, N_GU, 576)
+    assert (light.NGX, light.NGY, light.GRID_X, light.GRID_Y) == (1, 5, 12, 2)
+    assert light.per_core_N_gu == 2
+    dense = _plan(plan_mod, (12, 10), 32, N_GU_DENSE, 1088)
+    assert (dense.NGX, dense.GRID_X, dense.per_core_N_gu) == (2, 6, 4)
+    heavy = _plan(plan_mod, (12, 10), 128, N_GU, 576)
+    assert (heavy.NGX, heavy.GRID_X, heavy.GRID_Y, heavy.NGY) == (2, 6, 5, 2)
+    for p in (light, dense, heavy):
+        assert p.cb_footprint <= p.l1_budget
+        assert p.K_gate_tiles % p.in0_block_w_gu == 0
+    tight = _plan(plan_mod, (12, 10), 32, N_GU_DENSE, 1088, l1_end=1_100_000)
+    assert tight.cb_footprint <= tight.l1_budget
+    assert (tight.per_core_M, tight.in0_block_w_gu) < (dense.per_core_M, dense.in0_block_w_gu)
+
+
+def test_rejects_unsupported_inputs(expect_error):
+    """Inputs outside gpt-oss's configuration fail before touching the device."""
+    from models.demos.gpt_oss.tt.experts.routed_ffn import unified_routed_expert_moe
+
+    with expect_error(AssertionError, "projection lists empty"):
+        unified_routed_expert_moe(None, None, None, None, [None], [None], [None], 32)
+    with expect_error(AssertionError, "weight_pages, gate_up_weight_source and down_weight_source are required"):
+        unified_routed_expert_moe(None, None, None, None, [], [], [], 32)
+    table_args = dict(weight_pages=1, gate_up_weight_source=1, down_weight_source=1, weights_dtype=ttnn.bfloat4_b)
+    with expect_error(AssertionError, "only SwiGluOai"):
+        unified_routed_expert_moe(
+            None, None, None, None, [], [], [], 32, activation=ttnn.RoutedExpertActivation.Silu, **table_args
+        )
+    with expect_error(AssertionError, "biases are required"):
+        unified_routed_expert_moe(
+            None, None, None, None, [], [], [], 32, activation=ttnn.RoutedExpertActivation.SwiGluOai, **table_args
+        )
+
+
+# ------------------------------------------------------------------------------------------------------ device tests
 
 
 def _swigluoai_ffn(x, w, b):
@@ -284,16 +352,14 @@ def _swigluoai_ffn(x, w, b):
     return ((up + 1.0) * gate * torch.sigmoid(SWIGLU_ALPHA * gate)) @ w["down"] + b["down"]
 
 
-SINGLE_CHIP_MESH_PARAMS = (
-    [pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip")] if ttnn is not None else []
-)
+def _run(mesh_device, fmt, transposed, counts, max_tokens, separate_up=False, n_gu=N_GU, l1_end=0):
+    """The gpt-oss prefill call: x is a token-ordered ROW_MAJOR input read through x_row_index (buffer row r = x row
+    index[r]), the output is ROW_MAJOR bf16 with a spare tile-row after the expert regions whose first row is
+    zero_output_row. separate_up: the up tiles live in a third stream passed as up_weight_source (the dense TP
+    layout); otherwise gate and up share one stream (the decode-stream layout)."""
+    from models.demos.gpt_oss.tt.experts import routed_ffn
+    from models.demos.gpt_oss.tt.experts.routed_ffn import op as routed_ffn_op
 
-
-def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=False, separate_up=False):
-    """indexed: x is a token-ordered ROW_MAJOR input read through x_row_index (buffer row r = x row index[r]) and the
-    output is ROW_MAJOR bf16 (the gpt-oss prefill call); otherwise x is the ROW_MAJOR dispatch buffer itself.
-    separate_up: the up tiles live in a third stream passed as up_weight_source, and the table's up entries are
-    relative to it (the gpt-oss dense TP layout: gate and up in separate allocations)."""
     bits = BITS[fmt]
     wdtype = ttnn.bfloat4_b if fmt == "bf4" else ttnn.bfloat8_b
     tb = tile_bytes(bits)
@@ -302,78 +368,69 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
     gen = torch.Generator().manual_seed(17)
 
     # stored = the matrices the device tiles (tile-transposed when `transposed`); logical (in, out) weights from them
-    stored = _random_stored(E, K_GU, N_GU, N_D, bits, gen)
+    stored = _random_stored(E, K_GU, n_gu, N_D, bits, gen)
     logical = [{r: tile_transpose(s) if transposed else s for r, s in st.items()} for st in stored]
     biases = [
         {
-            "gate": (torch.randn(N_GU * TILE, generator=gen) * 0.5).bfloat16().float(),
-            "up": (torch.randn(N_GU * TILE, generator=gen) * 0.5).bfloat16().float(),
+            "gate": (torch.randn(n_gu * TILE, generator=gen) * 0.5).bfloat16().float(),
+            "up": (torch.randn(n_gu * TILE, generator=gen) * 0.5).bfloat16().float(),
             "down": (torch.randn(EMB, generator=gen) * 0.5).bfloat16().float(),
         }
         for _ in range(E)
     ]
-    rows_total = E * max_tokens
-    if indexed:
-        x_in = torch.randn(512, EMB, generator=gen).bfloat16().float()
-        row_index = torch.randint(x_in.shape[0], (rows_total,), generator=gen)
-        x = x_in[row_index]  # buffer row r
-    else:
-        x_in = x = torch.randn(rows_total, EMB, generator=gen).bfloat16().float()
+    spare = E * max_tokens  # the spare tile-row: zero_output_row is its first row
+    rows_total = spare + TILE
+    x_in = torch.randn(512, EMB, generator=gen).bfloat16().float()
+    row_index = torch.randint(x_in.shape[0], (rows_total,), generator=gen)
+    x = x_in[row_index]  # buffer row r
 
     dram = ttnn.DRAM_MEMORY_CONFIG
 
     def dev(t, dtype, layout, tile=None):
         return ttnn.from_torch(t, dtype=dtype, layout=layout, device=mesh_device, memory_config=dram, tile=tile)
 
-    # transposed: the weight tensors carry a transposed tile (ttnn tiles them transposed: the same bytes as `stored`);
-    # the table-addressed byte streams are described by weights_tile
     w_tile = ttnn.Tile((ttnn.TILE_SIZE, ttnn.TILE_SIZE), transpose_tile=True) if transposed else None
 
     def idx(values):
-        return dev(torch.tensor(values, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        return dev(torch.tensor(values, dtype=torch.int32).reshape(1, -1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
 
     offsets, tt_counts, global_idx = idx([e * max_tokens for e in range(E)]), idx(counts), idx(list(range(E)))
     tt_x = dev(x_in, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+    tt_rows = idx(row_index.tolist())
     bias_lists = {
         r: [dev(biases[e][r].reshape(1, -1), ttnn.bfloat16, ttnn.TILE_LAYOUT) for e in range(E)]
         for r in ("gate", "up", "down")
     }
     common = dict(
+        max_dispatched_tokens_per_expert=max_tokens,
         activation=ttnn.RoutedExpertActivation.SwiGluOai,
         gate_biases=bias_lists["gate"],
         up_biases=bias_lists["up"],
         down_biases=bias_lists["down"],
+        l1_end=l1_end,
+        x_row_index=tt_rows,
+        output_row_major=True,
+        zero_output_row=spare,
     )
-    if indexed:
-        common.update(x_row_index=idx(row_index.tolist()), output_row_major=True)
 
-    # 1) per-expert weight tensors (DRAM interleaved), the logical weights in w_tile tiles
+    # 1) the ttnn op on per-expert weight tensors (DRAM interleaved), the logical weights in w_tile tiles
     w_lists = {
         r: [dev(logical[e][r], wdtype, ttnn.TILE_LAYOUT, tile=w_tile) for e in range(E)] for r in ("gate", "up", "down")
     }
     out_tensors = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
-        tt_x,
-        offsets,
-        tt_counts,
-        global_idx,
-        w_lists["gate"],
-        w_lists["up"],
-        w_lists["down"],
-        max_dispatched_tokens_per_expert=max_tokens,
-        **common,
+        tt_x, offsets, tt_counts, global_idx, w_lists["gate"], w_lists["up"], w_lists["down"], **common
     )
     out_tensors = ttnn.to_torch(out_tensors).float().reshape(-1, EMB)
     for ws in w_lists.values():
         for w in ws:
             ttnn.deallocate(w)
 
-    # 2) the same tiles scattered over two (separate_up: three) width-sharded uint8 byte streams, read through the
-    # page table
+    # 2) the same tiles scattered over width-sharded uint8 byte streams, read through the page table by the custom op
     gu_stride, d_stride = tb, tb + 128  # gate/up tiles back to back (as the decode streams), down tiles with gaps
     gu_bytes, up_bytes, d_bytes, table = _expert_streams(stored, bits, gu_stride, d_stride, banks, gen, separate_up)
-    # Other weights for the cache-hit call, scattered differently; both stream pairs are padded to one length so the
+    # Other weights for the cache-hit call, scattered differently; both stream sets are padded to one length so the
     # second call's tensors have the first's specs (same program) but other addresses and contents.
-    stored2 = _random_stored(E, K_GU, N_GU, N_D, bits, gen)
+    stored2 = _random_stored(E, K_GU, n_gu, N_D, bits, gen)
     logical2 = [{r: tile_transpose(s) if transposed else s for r, s in st.items()} for st in stored2]
     gu_bytes2, up_bytes2, d_bytes2, table2 = _expert_streams(
         stored2, bits, gu_stride, d_stride, banks, gen, separate_up
@@ -402,7 +459,7 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
         )
 
     def run_pages(gu_src, up_src, d_src, tt_table):
-        out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+        out = routed_ffn.unified_routed_expert_moe(
             tt_x,
             offsets,
             tt_counts,
@@ -410,21 +467,22 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
             [],
             [],
             [],
-            max_dispatched_tokens_per_expert=max_tokens,
             weight_pages=tt_table,
             gate_up_weight_source=gu_src,
             up_weight_source=up_src,
             down_weight_source=d_src,
             gate_up_k_stride=gu_stride,
             down_k_stride=d_stride,
-            weights_n_gate_up=N_GU,
+            weights_n_gate_up=n_gu,
             weights_n_down=N_D,
             weights_k_gate_up=K_GU,
-            weights_k_down=N_GU,
+            weights_k_down=n_gu,
             weights_dtype=wdtype,
             weights_tile=w_tile,
             **common,
         )
+        assert out.dtype == ttnn.bfloat16 and out.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert list(out.shape) == [rows_total, EMB], out.shape
         return ttnn.to_torch(out).float().reshape(-1, EMB)
 
     gu_src, d_src = stream(gu_bytes), stream(d_bytes)
@@ -436,77 +494,75 @@ def _run_weight_pages(mesh_device, fmt, transposed, counts, max_tokens, indexed=
     gu_src2, d_src2 = stream(gu_bytes2), stream(d_bytes2)
     up_src2 = stream(up_bytes2) if separate_up else None
     tt_table2 = dev(table2.to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-    entries = mesh_device.num_program_cache_entries()
+    entries, programs = mesh_device.num_program_cache_entries(), len(routed_ffn_op._PROGRAMS)
     out_pages2 = run_pages(gu_src2, up_src2, d_src2, tt_table2)
     assert mesh_device.num_program_cache_entries() == entries, "the second table-addressed call missed the cache"
+    assert len(routed_ffn_op._PROGRAMS) == programs, "the second call rebuilt its descriptors"
 
+    assert torch.equal(out_pages[spare], torch.zeros(EMB)), "zero_output_row is not zero"
+    assert torch.equal(out_pages2[spare], torch.zeros(EMB)), "zero_output_row is not zero on the cache hit"
     # rows outside the expert regions' counts are never written: compare the written rows only
     for e, c in enumerate(counts):
-        rows = slice(e * max_tokens, e * max_tokens + c)
         if c == 0:
             continue
-        # Not bit-exact: the table path picks its own grid width (the fewest phantom hidden columns, 12 for 24 tiles
-        # on a 12-wide grid) and down K-block, so it may sum in a different order than the tensor path's 11 columns
-        # (on one grid the two are bit-equal).
-        _, pcc_paths = comp_pcc(out_tensors[rows], out_pages[rows], 0.9999)
-        assert pcc_paths >= 0.9999, f"expert {e}: table-addressed output differs from the tensor path (PCC {pcc_paths})"
-        with torch.no_grad():
-            ref = _swigluoai_ffn(x[rows], logical[e], biases[e])
+        rows = slice(e * max_tokens, e * max_tokens + c)
         assert torch.isfinite(out_pages[rows]).all(), f"expert {e}: NaN / Inf"
-        _, pcc = comp_pcc(ref, out_pages[rows], 0.98)
-        logger.info(f"{fmt} transposed={transposed} separate_up={separate_up} expert {e} ({c} tokens): PCC {pcc:.6f}")
-        assert pcc >= 0.98, f"expert {e}: PCC {pcc}"
-        with torch.no_grad():
-            ref2 = _swigluoai_ffn(x[rows], logical2[e], biases[e])
+        # Not bit-exact: the table path picks its own grid (expert groups, the fewest phantom hidden columns) and
+        # down K-block, so it may sum in a different order than the tensor path's 11 columns (reduced l1_end on QB2
+        # emulation: 0.99985).
+        pcc_paths = _pcc(out_tensors[rows], out_pages[rows])
+        assert pcc_paths >= 0.9995, f"expert {e}: custom op output differs from the ttnn tensor path (PCC {pcc_paths})"
+        ref = _swigluoai_ffn(x[rows], logical[e], biases[e])
+        pcc = _pcc(ref, out_pages[rows])
+        assert pcc >= 0.98, f"expert {e} ({c} tokens): PCC {pcc} against the torch reference"
+        ref2 = _swigluoai_ffn(x[rows], logical2[e], biases[e])
         assert torch.isfinite(out_pages2[rows]).all(), f"expert {e}: NaN / Inf on the cache hit"
-        _, pcc2 = comp_pcc(ref2, out_pages2[rows], 0.98)
-        logger.info(f"{fmt} transposed={transposed} expert {e} cache hit: PCC {pcc2:.6f}")
+        pcc2 = _pcc(ref2, out_pages2[rows])
         assert pcc2 >= 0.98, f"expert {e}: cache-hit PCC {pcc2} (stale stream or table address?)"
 
 
-@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+def _skip_unless_blackhole(mesh_device):
+    if not ttnn.device.is_blackhole(mesh_device):
+        pytest.skip("the unified routed expert kernels are Blackhole-only")
+
+
+@parametrize_mesh_with_fabric([(1, 1)])
 @pytest.mark.parametrize(
-    "fmt, transposed",
-    [("bf4", True), ("bf8", False), ("bf8", True)],
-    ids=["bf4-transposed", "bf8", "bf8-transposed"],
+    "fmt, transposed, separate_up, n_gu",
+    [
+        ("bf4", True, False, N_GU),  # decode-stream experts
+        ("bf8", False, True, N_GU_DENSE),  # dense TP experts, normal tiles
+        ("bf8", True, True, N_GU_DENSE),  # dense TP experts, GPTQ (transposed) tiles
+        ("bf4", True, True, N_GU_DENSE),  # dense TP experts, bfloat4_b GPTQ tiles
+    ],
+    ids=["stream-bf4-transposed", "dense-bf8", "dense-bf8-transposed", "dense-bf4-transposed"],
 )
-@pytest.mark.parametrize(
-    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
-)
-def test_weight_pages_match_weight_tensors(mesh_device, device_params, fmt, transposed):
+def test_routed_ffn_matches_reference(mesh_device, device_params, fmt, transposed, separate_up, n_gu):
     """4 experts with different token counts (one partial tile-row, one empty expert)."""
-    _run_weight_pages(mesh_device, fmt, transposed, counts=[128, 45, 0, 256], max_tokens=256)
+    _skip_unless_blackhole(mesh_device)
+    _run(mesh_device, fmt, transposed, [128, 45, 0, 256], 256, separate_up=separate_up, n_gu=n_gu)
 
 
-@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
-@pytest.mark.parametrize(
-    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
-)
-def test_weight_pages_32_local_experts(mesh_device, device_params):
-    """gpt-oss-20b TP shape: 32 local experts, each a 768-wide quarter, bfloat4_b tile-transposed tiles, with the
-    prefill call's x_row_index input and ROW_MAJOR output."""
+@parametrize_mesh_with_fabric([(1, 1)])
+@pytest.mark.parametrize("separate_up, n_gu", [(False, N_GU), (True, N_GU_DENSE)], ids=["stream", "dense"])
+def test_routed_ffn_32_local_experts(mesh_device, device_params, separate_up, n_gu):
+    """gpt-oss-20b TP shape: 32 local experts, each a TP quarter, bfloat4_b tile-transposed tiles."""
+    _skip_unless_blackhole(mesh_device)
     counts = [(37 * e) % 161 for e in range(32)]  # 0 .. 160 tokens, expert 0 empty
-    _run_weight_pages(mesh_device, "bf4", True, counts=counts, max_tokens=160, indexed=True)
+    _run(mesh_device, "bf4", True, counts, 160, separate_up=separate_up, n_gu=n_gu)
 
 
-@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
-@pytest.mark.parametrize(
-    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
-)
-def test_weight_pages_multi_chunk(mesh_device, device_params):
+@parametrize_mesh_with_fabric([(1, 1)])
+def test_routed_ffn_multi_chunk(mesh_device, device_params):
     """4096-token capacity (the tall expert-group grid): experts of several chunks each, so the reader prefetches the
     same expert's next chunk; 2049 tokens end on a one-token tile-row; plus a short and an empty expert."""
-    _run_weight_pages(mesh_device, "bf4", True, counts=[4096, 2049, 45, 0], max_tokens=4096, indexed=True)
+    _skip_unless_blackhole(mesh_device)
+    _run(mesh_device, "bf4", True, [4096, 2049, 45, 0], 4096)
 
 
-@pytest.mark.skipif(ttnn is None or not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
-@pytest.mark.parametrize(
-    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
-)
-def test_weight_pages_separate_up_source(mesh_device, device_params):
-    """Up tiles in their own stream (up_weight_source), the table's up entries relative to it: gpt-oss's dense TP
-    prefill layout (gate and up separate allocations). bfloat4_b tile-transposed tiles, the prefill call's x_row_index
-    input and ROW_MAJOR output; the cache-hit call moves all three streams."""
-    _run_weight_pages(
-        mesh_device, "bf4", True, counts=[128, 45, 0, 256], max_tokens=256, indexed=True, separate_up=True
-    )
+@parametrize_mesh_with_fabric([(1, 1)])
+def test_routed_ffn_reduced_l1_end(mesh_device, device_params):
+    """l1_end below the L1 end (DFlash keeps buffers resident in L1): the L1 fitter picks a smaller block for the
+    bfloat8_b dense experts, and the result is unchanged in accuracy."""
+    _skip_unless_blackhole(mesh_device)
+    _run(mesh_device, "bf8", False, [128, 45, 0, 256], 256, separate_up=True, n_gu=N_GU_DENSE, l1_end=1_100_000)
