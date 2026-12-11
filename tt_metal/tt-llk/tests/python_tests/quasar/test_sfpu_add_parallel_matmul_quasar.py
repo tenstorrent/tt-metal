@@ -443,8 +443,8 @@ def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
     )
 
 
-# Result-checked run that forces the unpacker ahead: a test-only op in the C++ test puts SFPNOPs before each load
-# phase of the production run(), so the unpack of slice g+2 is issued while slice g still holds its SrcS bank.
+# Result-checked run that forces the unpacker ahead; ForcedAheadAddOp in sfpu_add_parallel_matmul_quasar_test.cpp
+# explains how.
 @pytest.mark.quasar
 @parametrize(
     **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, FORCED_AHEAD_COMBINATIONS),

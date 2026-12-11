@@ -167,7 +167,8 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
         }(std::make_index_sequence<N>{});
     }
 
-    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; the SFPNOP hands over the write bank.
+    // Phase 2: LREG k = LREG k * 1.0 + LREG 4+k, then out[k] <- LREG k; the srcs_wr_done SFPNOP after the last SFPSTORE
+    // hands the write bank to the packer.
     sfpi_inline static void op_store() {
         constexpr int N = Layout::ops;
         [&]<std::size_t... K>(std::index_sequence<K...>) {
