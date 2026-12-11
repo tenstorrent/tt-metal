@@ -43,18 +43,19 @@ using namespace tt::tt_fabric::saturn;
 using namespace saturn_api_test;
 
 constexpr const char* kLinearKernel = "tests/tt_metal/tt_fabric/saturn/kernels/saturn_linear_api_test_sender.cpp";
-[[maybe_unused]] constexpr const char* kMeshKernel =
-    "tests/tt_metal/tt_fabric/saturn/kernels/saturn_mesh_api_test_sender.cpp";
+constexpr const char* kMeshKernel = "tests/tt_metal/tt_fabric/saturn/kernels/saturn_mesh_api_test_sender.cpp";
+constexpr const char* kInteropKernel = "tests/tt_metal/tt_fabric/saturn/kernels/saturn_interop_test_sender.cpp";
 
 // Must match the kernels.
 constexpr uint32_t kFamilyUnicast = 0;
 constexpr uint32_t kFamilyMulticast = 1;
 constexpr uint32_t kFamilySparse = 2;
+constexpr uint32_t kFamilyAddrgen = 3;
 
 constexpr uint8_t kEast = 0;
 constexpr uint8_t kWest = 1;
 constexpr uint8_t kNorth = 2;
-[[maybe_unused]] constexpr uint8_t kSouth = 3;
+constexpr uint8_t kSouth = 3;
 
 class SaturnApiSim : public QuasarMeshDeviceSingleCardFixture {
 protected:
@@ -122,13 +123,17 @@ int32_t step_node(uint32_t ns, uint32_t ew, bool wrap_ew, bool wrap_ns, uint32_t
     return row * static_cast<int32_t>(ew) + col;
 }
 
-// Checks every slot of the destination region on every module against `hits` for op `op` (sparse: the page layout).
+// Host-only slot kind: two kPayloadBytes pages (the addrgen scatter) -> slot [0, 2 * kPayloadBytes).
+constexpr uint32_t kOpTwoPages = 100;
+
+// Checks every slot of the destination region on every module against `hits`, slot k holding the result of op
+// slot_ops[k] (sparse: slot 2 holds the sparse scatter's page layout).
 void check_slots(
     const std::vector<std::vector<uint32_t>>& regions,  // [module] -> kRegionBytes of words
     const Hits& hits,
-    uint32_t op,
-    bool sparse_pages_slot2,
-    const std::vector<uint32_t>& sparse_page_nodes) {
+    const std::vector<uint32_t>& slot_ops,
+    bool sparse_pages_slot2 = false,
+    const std::vector<uint32_t>& sparse_page_nodes = {}) {
     for (uint32_t m = 0; m < regions.size(); m++) {
         for (uint32_t k = 0; k < kNumSlots; k++) {
             std::vector<uint32_t> want(kSlotBytes / 4, 0);
@@ -147,6 +152,7 @@ void check_slots(
                     }
                 }
             } else if (c > 0) {
+                const uint32_t op = slot_ops.at(k);
                 switch (op) {
                     case kOpWrite: copy(0, 0, kPayloadBytes); break;
                     case kOpAtomicInc: want[kSemOffset / 4] = (k + 1) * c; break;
@@ -165,6 +171,7 @@ void check_slots(
                         copy(kFusedScatterPitch, kFusedScatterChunk, kFusedScatterChunk);
                         want[kSemOffset / 4] = (k + 1) * c;
                         break;
+                    case kOpTwoPages: copy(0, 0, 2 * kPayloadBytes); break;
                     default: FAIL() << "unknown op " << op;
                 }
             }
@@ -422,7 +429,7 @@ void run_linear(
     check_slots(
         run.regions(),
         line_hits(n, lc, family),
-        family == kFamilySparse ? kOpWrite : op,
+        std::vector<uint32_t>(kNumSlots, family == kFamilySparse ? kOpWrite : op),
         family == kFamilySparse,
         sparse_nodes);
 }
@@ -465,6 +472,272 @@ INSTANTIATE_TEST_SUITE_P(Linear, SaturnLinearApiSim, ::testing::ValuesIn(linear_
         p.family == kFamilyUnicast ? "Unicast" : (p.family == kFamilyMulticast ? "Multicast" : "Sparse");
     return std::string(axis_name(p.axis)) + (p.ring ? "Ring" : "Line") + family +
            (p.family == kFamilySparse ? "" : op_name(p.op));
+});
+
+// ============================================================================
+// Mesh (2D) API
+// ============================================================================
+
+struct Range {
+    uint32_t e, w, n, s;
+    uint32_t packed() const { return e | (w << 8) | (n << 16) | (s << 24); }
+};
+
+// The nodes a same-mesh MeshMcastRange from `self` names: the sender's row (n = s = 0) or the rows the N/S walks land
+// on, times the sender's column plus the columns the E/W walks land on; the sender only if a walk laps onto it.
+std::vector<uint32_t> rect_nodes(const LogicalTopology& t, uint32_t self, const Range& r) {
+    const bool wrap_ew = (t.wrap & kWrapEastWest) != 0;
+    const bool wrap_ns = (t.wrap & kWrapNorthSouth) != 0;
+    const uint32_t row = self / t.ew_dim;
+    const uint32_t col = self % t.ew_dim;
+    std::vector<bool> rows(t.ns_dim, false), cols(t.ew_dim, false);
+    bool self_lap = false;
+    if (r.n == 0 && r.s == 0) {
+        rows[row] = true;
+    }
+    for (const auto& [count, dir] : {std::pair{r.n, kNorth}, std::pair{r.s, kSouth}}) {
+        for (uint32_t k = 1; k <= count; k++) {
+            const int32_t v = step_node(t.ns_dim, t.ew_dim, wrap_ew, wrap_ns, self, dir, k);
+            EXPECT_GE(v, 0) << "test range walks off the mesh";
+            rows[static_cast<uint32_t>(std::max(v, 0)) / t.ew_dim] = true;
+            self_lap |= static_cast<uint32_t>(v) == self;
+        }
+    }
+    cols[col] = true;
+    for (const auto& [count, dir] : {std::pair{r.e, kEast}, std::pair{r.w, kWest}}) {
+        for (uint32_t k = 1; k <= count; k++) {
+            const int32_t v = step_node(t.ns_dim, t.ew_dim, wrap_ew, wrap_ns, self, dir, k);
+            EXPECT_GE(v, 0) << "test range walks off the mesh";
+            cols[static_cast<uint32_t>(std::max(v, 0)) % t.ew_dim] = true;
+            self_lap |= (r.n == 0 && r.s == 0 && static_cast<uint32_t>(v) == self);
+        }
+    }
+    std::vector<uint32_t> out;
+    for (uint32_t y = 0; y < t.ns_dim; y++) {
+        for (uint32_t x = 0; x < t.ew_dim; x++) {
+            const uint32_t node = y * t.ew_dim + x;
+            if (rows[y] && cols[x] && (node != self || self_lap)) {
+                out.push_back(node);
+            }
+        }
+    }
+    return out;
+}
+
+struct MeshCase {
+    LogicalTopology topology;
+    uint32_t self;
+    uint32_t uni_dev;
+    uint32_t wrong_dev;
+    uint32_t cm_dev[2];
+    Range r1, r2, r3;
+};
+
+MeshCase mesh_case(MockModuleAxis axis, bool torus, uint32_t op) {
+    // A torus lap onto the sender includes it, except for the inline write (TT-sim rejects a local inline write).
+    const bool lap = op != kOpInlineWrite;
+    const uint32_t wrap = torus ? (kWrapEastWest | kWrapNorthSouth) : 0u;
+    if (axis == MockModuleAxis::Column) {
+        // 2 rows x 4 columns; self (1, 1).
+        const LogicalTopology t = mesh_topology(2, 4, wrap);
+        return torus ? MeshCase{t, 5, 2, 7, {3, 4}, {3, 0, 1, 0}, {lap ? 4u : 3u, 0, 0, 0}, {0, 2, 0, 0}}
+                     : MeshCase{t, 5, 2, 7, {3, 4}, {2, 1, 1, 0}, {2, 0, 0, 0}, {0, 1, 0, 0}};
+    }
+    // 2 x 2; self (0, 0).
+    const LogicalTopology t = mesh_topology(2, 2, wrap);
+    return torus ? MeshCase{t, 0, 3, 1, {1, 2}, {0, 1, 1, 0}, {lap ? 2u : 1u, 0, 0, 0}, {0, 0, 1, 0}}
+                 : MeshCase{t, 0, 3, 1, {1, 2}, {1, 0, 0, 1}, {1, 0, 0, 0}, {0, 0, 0, 1}};
+}
+
+bool mesh_has_set_route_slot(bool mcast, uint32_t op) {
+    return mcast ? (op == kOpWrite || op == kOpFused || op == kOpFusedScatter)
+                 : (op != kOpAtomicInc && op != kOpInlineWrite);
+}
+
+void run_mesh(
+    const std::shared_ptr<distributed::MeshDevice>& mesh,
+    MockModuleAxis axis,
+    bool torus,
+    uint32_t op,
+    uint32_t family) {
+    const MeshCase mc = mesh_case(axis, torus, op);
+    ApiRunConfig c;
+    c.axis = axis;
+    c.topology = mc.topology;
+    c.self = mc.self;
+    c.kernel = kMeshKernel;
+    c.compile_args = {{"op", op}, {"family", family}};
+    c.route_args = {mc.uni_dev, mc.wrong_dev, mc.r1.packed(), mc.r2.packed(), mc.r3.packed()};
+    c.connections = {{kEast, mc.cm_dev[0]}, {kWest, mc.cm_dev[1]}};
+    c.fabric_2d = true;
+    c.defines = {{"FABRIC_2D", "1"}};
+    ApiRun run(mesh, c);
+
+    Hits hits(mc.topology.num_nodes, std::vector<uint32_t>(kNumSlots, 0));
+    std::vector<uint32_t> ops(kNumSlots, op);
+    auto add = [&](uint32_t slot, const std::vector<uint32_t>& nodes) {
+        for (uint32_t n : nodes) {
+            hits[n][slot]++;
+        }
+    };
+    const std::vector<uint32_t> d = {mc.uni_dev};
+    const std::vector<uint32_t> r1 = rect_nodes(mc.topology, mc.self, mc.r1);
+    const std::vector<uint32_t> r2 = rect_nodes(mc.topology, mc.self, mc.r2);
+    const std::vector<uint32_t> r3 = rect_nodes(mc.topology, mc.self, mc.r3);
+    if (family == kFamilyAddrgen) {
+        ops = {
+            kOpWrite,
+            kOpWrite,
+            kOpFused,
+            kOpFused,
+            kOpTwoPages,
+            kOpTwoPages,
+            kOpWrite,
+            kOpWrite,
+            kOpTwoPages,
+            kOpTwoPages,
+            kOpFused,
+            kOpFused};
+        for (uint32_t k = 0; k < 6; k++) {
+            add(k, d);
+            add(k + 6, r1);
+        }
+    } else if (family == kFamilyUnicast) {
+        for (uint32_t k : {0u, 2u, 3u}) {
+            add(k, d);
+        }
+        for (uint32_t k : {1u, 4u, 5u}) {
+            add(k, {mc.cm_dev[0], mc.cm_dev[1]});
+        }
+        if (mesh_has_set_route_slot(false, op)) {
+            add(6, d);
+        }
+    } else {
+        for (uint32_t k : {0u, 2u, 3u}) {
+            add(k, r1);
+        }
+        for (uint32_t k : {1u, 4u, 5u}) {
+            add(k, r2);
+            add(k, r3);
+        }
+        if (mesh_has_set_route_slot(true, op)) {
+            add(6, r1);
+        }
+        if (op != kOpInlineWrite && op != kOpScatter) {
+            add(7, r2);
+        }
+    }
+    check_slots(run.regions(), hits, ops);
+}
+
+struct MeshParam {
+    MockModuleAxis axis;
+    bool torus;
+    uint32_t op;
+    uint32_t family;
+};
+
+class SaturnMeshApiSim : public SaturnApiSim, public ::testing::WithParamInterface<MeshParam> {};
+
+// Every mesh/api.h entry point for one op and family: client_interface and connection manager, non-stateful,
+// SetRoute = false, set_state + with_state (with and without field updates), source-inject multicast, and the addrgen
+// overloads, on a 2D mesh or torus.
+TEST_P(SaturnMeshApiSim, EveryEntryPoint) {
+    const MeshParam p = GetParam();
+    run_mesh(devices_[0], p.axis, p.torus, p.op, p.family);
+}
+
+std::vector<MeshParam> mesh_params() {
+    std::vector<MeshParam> out;
+    for (MockModuleAxis axis : {MockModuleAxis::Column, MockModuleAxis::Row}) {
+        for (bool torus : {false, true}) {
+            for (uint32_t family : {kFamilyUnicast, kFamilyMulticast}) {
+                for (uint32_t op = 0; op < kNumOps; op++) {
+                    out.push_back({axis, torus, op, family});
+                }
+            }
+            out.push_back({axis, torus, kOpWrite, kFamilyAddrgen});
+        }
+    }
+    return out;
+}
+
+INSTANTIATE_TEST_SUITE_P(Mesh, SaturnMeshApiSim, ::testing::ValuesIn(mesh_params()), [](const auto& info) {
+    const MeshParam& p = info.param;
+    const std::string family =
+        p.family == kFamilyUnicast ? "Unicast" : (p.family == kFamilyMulticast ? "Multicast" : "Addrgen");
+    return std::string(axis_name(p.axis)) + (p.torus ? "Torus" : "Mesh") + family +
+           (p.family == kFamilyAddrgen ? "" : op_name(p.op));
+});
+
+// ============================================================================
+// Interop: the same destinations named as 1D hops, 2D chip ids, a 2D rectangle and an a2a peer list
+// ============================================================================
+
+struct InteropCase {
+    const char* name;
+    MockModuleAxis axis;
+    LogicalTopology topology;
+    uint32_t self;
+    uint8_t line_dir;
+    uint32_t line_start, line_range;
+    Range rect;
+    std::vector<uint32_t> nodes;  // written out by hand
+};
+
+std::vector<InteropCase> interop_cases() {
+    const uint32_t torus = kWrapEastWest | kWrapNorthSouth;
+    return {
+        {"ColumnMeshRowEast", MockModuleAxis::Column, mesh_topology(2, 4, 0), 5, kEast, 1, 2, {2, 0, 0, 0}, {6, 7}},
+        {"ColumnMeshColumnNorth", MockModuleAxis::Column, mesh_topology(2, 4, 0), 5, kNorth, 1, 1, {0, 0, 1, 0}, {1}},
+        {"ColumnRingEastWrap",
+         MockModuleAxis::Column,
+         line_topology(8, true),
+         6,
+         kEast,
+         1,
+         4,
+         {4, 0, 0, 0},
+         {7, 0, 1, 2}},
+        {"ColumnLineWest", MockModuleAxis::Column, line_topology(8, false), 4, kWest, 1, 4, {0, 4, 0, 0}, {3, 2, 1, 0}},
+        {"RowTorusWestWrap", MockModuleAxis::Row, mesh_topology(2, 2, torus), 0, kWest, 1, 1, {0, 1, 0, 0}, {1}},
+        {"RowTorusSouthWrap", MockModuleAxis::Row, mesh_topology(2, 2, torus), 3, kSouth, 1, 1, {0, 0, 0, 1}, {1}},
+    };
+}
+
+class SaturnInteropSim : public SaturnApiSim, public ::testing::WithParamInterface<InteropCase> {};
+
+// Slots 0-3 write and slots 4-7 increment the same destinations through linear multicast (hops), mesh unicast (one
+// call per chip id), mesh multicast (a rectangle) and a2a multicast (an explicit device list). Every slot must land on
+// exactly the hand-listed nodes, once.
+TEST_P(SaturnInteropSim, SameDestinationsEveryWay) {
+    const InteropCase& ic = GetParam();
+    ApiRunConfig c;
+    c.axis = ic.axis;
+    c.topology = ic.topology;
+    c.self = ic.self;
+    c.kernel = kInteropKernel;
+    c.route_args = {
+        ic.line_dir, ic.line_start, ic.line_range, ic.rect.packed(), static_cast<uint32_t>(ic.nodes.size())};
+    for (uint32_t i = 0; i < 8; i++) {
+        c.route_args.push_back(i < ic.nodes.size() ? ic.nodes[i] : 0u);
+    }
+    ApiRun run(devices_[0], c);
+    Hits hits(ic.topology.num_nodes, std::vector<uint32_t>(kNumSlots, 0));
+    for (uint32_t n : ic.nodes) {
+        for (uint32_t k = 0; k < 8; k++) {
+            hits[n][k]++;
+        }
+    }
+    std::vector<uint32_t> ops(kNumSlots, kOpWrite);
+    for (uint32_t k = 4; k < 8; k++) {
+        ops[k] = kOpAtomicInc;
+    }
+    check_slots(run.regions(), hits, ops);
+}
+
+INSTANTIATE_TEST_SUITE_P(Interop, SaturnInteropSim, ::testing::ValuesIn(interop_cases()), [](const auto& info) {
+    return std::string(info.param.name);
 });
 
 }  // namespace

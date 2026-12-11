@@ -2522,6 +2522,8 @@ FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_set_state(
 #include "tt_metal/fabric/hw/inc/mesh/tt-1xx/api_impl.h"
 #elif defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
 #include "tt_metal/fabric/hw/inc/mesh/tt-2xx/quasar_horizon/api_impl.h"
+#elif defined(ARCH_QUASAR) && defined(IP_VARIANT_SATURN)
+#include "tt_metal/fabric/hw/inc/mesh/tt-2xx/quasar_saturn/api_impl.h"
 #else
 #error "API for requested architecture not found"
 #endif
