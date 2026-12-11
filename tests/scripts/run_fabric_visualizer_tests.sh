@@ -37,8 +37,8 @@ BH_GALAXY_TORUS_XY=$CLUSTER_DESCS/blackhole/bh_galaxy_torus_xy_cluster_desc/bh_x
 T3K_ON_TWO_RANKS=$CLUSTER_DESCS/wormhole/t3k_cluster_desc/t3k_2x4_big_mesh_cluster_desc_mapping.yaml
 SPLIT_T3K_RANK_BINDINGS=tests/tt_metal/distributed/config/2x2_multiprocess_rank_bindings.yaml
 BIG_MESH_T3K_RANK_BINDINGS=tests/tt_metal/distributed/config/2x4_multiprocess_rank_bindings.yaml
-SC4_SUBTORUS=$CLUSTER_DESCS/superclusters/blackhole/SC20_32x4_revC_subtorus_aisleC/SC4_32x4_revC_subtorus_aisleC_mapping.yaml
-SC4_EXPRESS_MGD=tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_quad_8x4_mesh_graph_descriptor.textproto
+SC2_SUBTORUS=$CLUSTER_DESCS/superclusters/blackhole/SC20_32x4_revC_subtorus_aisleC/SC2_32x4_revC_subtorus_aisleC_c07u08_c07u02_mapping.yaml
+SC2_EXPRESS_MGD=tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/half_quad_2x_8x4_express_domain.textproto
 BH_6U=$CLUSTER_DESCS/blackhole/bh_6u_cluster_desc/bh_6u_cluster_desc.yaml
 BH_6U_SUBCONTEXT_MGDS=tests/tt_metal/distributed/config/mock_galaxy_single_host_subcontext_mesh_graph_descriptor_mapping.yaml
 
@@ -167,11 +167,11 @@ if [ -z "$COMPONENT" ] || [ -n "$(fixture_check_prefix "$COMPONENT")" ]; then
         --mock-cluster-rank-binding "$T3K_ON_TWO_RANKS" \
         --rank-binding "$BIG_MESH_T3K_RANK_BINDINGS"
 
-    # Four Blackhole galaxies on four ranks, as four meshes joined over N/S links, with express chords: express links,
+    # Two Blackhole galaxies on two ranks, as two meshes joined over N/S links, with express chords: express links,
     # Blackhole multi-mesh and its idle VC1 senders on inter-mesh routers, and cross-host links.
-    run_ranks sc4_express 4 VisualizerTorusXFixture \
-        --mesh-graph-descriptor "$SC4_EXPRESS_MGD" \
-        --mock-cluster-rank-binding "$SC4_SUBTORUS"
+    run_ranks sc2_express 2 VisualizerTorusXFixture \
+        --mesh-graph-descriptor "$SC2_EXPRESS_MGD" \
+        --mock-cluster-rank-binding "$SC2_SUBTORUS"
 
     # One Blackhole galaxy as two tt-run sub-contexts, one mesh graph each: a 4x4 mesh on two ranks, and two 2x4 meshes
     # on one rank each. Both name a mesh M0, and each sub-context numbers its ranks from 0, so the manifests must be

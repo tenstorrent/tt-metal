@@ -112,7 +112,6 @@ namespace {
 using serialize_checks::expect_json;
 using serialize_checks::expect_read_fails_with;
 using serialize_checks::expect_reads_back;
-using serialize_checks::read_back;
 
 // ============ Writing ============
 

@@ -195,13 +195,8 @@ void for_each_region_member(const Fields& fields, OnRegion&& on_region) {
             // the regions may or may not have been allocated by the builder.
             if constexpr (ttsl::is_specialization_v<Member, std::optional>) {
                 using Value = typename Member::value_type;
-                if constexpr (is_l1_at_v<Value>) {
-                    // L1 region is allocated
-                    if (member.has_value()) {
-                        on_region(reflect::member_name<index>(fields), *member);
-                    }
-                } else if constexpr (is_stream_reg_v<Value>) {
-                    // Stream reg is allocated
+                if constexpr (is_l1_at_v<Value> || is_stream_reg_v<Value>) {
+                    // The region or register is allocated
                     if (member.has_value()) {
                         on_region(reflect::member_name<index>(fields), *member);
                     }
