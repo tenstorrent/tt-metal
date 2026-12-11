@@ -34,15 +34,6 @@ struct SigmoidAppxMath {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::lut<sfpi::LutMode::Fp8x3>(in) + 0.5f; }
 };
 
-// Passes are pipelined in pairs (4 slots each): each pass's load and store sit between the previous
-// pass's LUT and its add. The stores advance Dest through ADDR_MOD_6, set by sigmoid_appx_init.
-// Values carried between passes are pinned through l_reg[] so the recorded body ends in the state it
-// starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
-inline constexpr sfpi::LRegs SIGMOID_APPX_EVEN_LREG = sfpi::LRegs::LReg4;
-inline constexpr sfpi::LRegs SIGMOID_APPX_ODD_LREG = sfpi::LRegs::LReg5;
-inline constexpr unsigned SIGMOID_APPX_REPLAY_START = 0;
-inline constexpr unsigned SIGMOID_APPX_REPLAY_LEN = 8;
-
 /** @brief Math of op::SigmoidAppx on Dest and SrcS. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::SigmoidAppx, LAYOUT> {
@@ -57,38 +48,26 @@ inline void calculate_sigmoid_appx() {
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 
     // Passes 0 and 1 in flight.
-    {
-        sfpi::vFloat even = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(0));
-        sfpi::l_reg[SIGMOID_APPX_ODD_LREG] = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(1));
-        sfpi::l_reg[SIGMOID_APPX_EVEN_LREG] = even + 0.5f;
-    }
-    // Body for passes r, r+1 (r even): load r+2, store r, lut r+2, addi r+1; then the same one pass
-    // on. The two passes still unstored put each load two passes ahead of the counter.
-    TTI_REPLAY(SIGMOID_APPX_REPLAY_START, SIGMOID_APPX_REPLAY_LEN, 0, 0, 0, 1);
-    {
-        sfpi::vFloat even = sfpi::l_reg[SIGMOID_APPX_EVEN_LREG];
-        sfpi::vFloat odd = sfpi::l_reg[SIGMOID_APPX_ODD_LREG];
+    sfpi::vFloat even = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(0));
+    sfpi::vFloat odd = sfpi::lut<sfpi::LutMode::Fp8x3>(Input{}.load(1));
+    even += 0.5f;
+    // Passes r, r+1 (r even): load r+2, store r, lut r+2, addi r+1; then the same one pass on. The two passes
+    // still unstored put each load two passes ahead of the counter.
+#pragma GCC unroll 8
+    for (int d = 2; d < ITERATIONS; d += 2) {
         sfpi::vFloat next = Input{}.load(2);
         Output{}.store(0, even);
         even = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
         odd += 0.5f;
         next = Input{}.load(2);
         Output{}.store(0, odd);
-        sfpi::l_reg[SIGMOID_APPX_ODD_LREG] = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
-        sfpi::l_reg[SIGMOID_APPX_EVEN_LREG] = even + 0.5f;
-    }
-#pragma GCC unroll 8
-    for (int d = 2; d < ITERATIONS; d += 2) {
-        TTI_REPLAY(SIGMOID_APPX_REPLAY_START, SIGMOID_APPX_REPLAY_LEN, 0, 0, 0, 0);
+        odd = sfpi::lut<sfpi::LutMode::Fp8x3>(next);
+        even += 0.5f;
     }
     // Drain passes ITERATIONS-2 and ITERATIONS-1.
-    {
-        sfpi::vFloat even = sfpi::l_reg[SIGMOID_APPX_EVEN_LREG];
-        sfpi::vFloat odd = sfpi::l_reg[SIGMOID_APPX_ODD_LREG];
-        odd += 0.5f;
-        Output{}.store(0, even);
-        Output{}.store(0, odd);
-    }
+    odd += 0.5f;
+    Output{}.store(0, even);
+    Output{}.store(0, odd);
 }
 
 inline void sigmoid_appx_init() {

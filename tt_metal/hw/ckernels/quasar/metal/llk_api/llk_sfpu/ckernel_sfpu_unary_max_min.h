@@ -16,34 +16,13 @@
 #include "sfpi.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
+#include "ckernel_sfpu_relu.h"
 
 namespace ckernel {
 namespace sfpu {
 
 // Sign-magnitude has no encoding for INT32_MIN (0x80000000 is -0 there).
 constexpr std::uint32_t UNARY_MAX_MIN_INT32_MIN_BITS = 0x80000000u;
-
-/** @brief Float max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS. */
-template <bool IS_MAX_OP>
-struct UnaryMaxMinFloatMath {
-    using value_type = sfpi::vFloat;
-
-    // The scalar, kept in a register across the rows.
-    struct Setup {
-        sfpi::vFloat s;
-    };
-
-    // value: the scalar as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t value) { return {sfpi::as<sfpi::vFloat>(sfpi::vUInt(value))}; }
-
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
-        if constexpr (IS_MAX_OP) {
-            return sfpi::max(x, setup.s);
-        } else {
-            return sfpi::min(x, setup.s);
-        }
-    }
-};
 
 // Int32 max / min(x, value) math, one SFPSWAP per row. SIGN_MAGNITUDE_FORMAT casts to two's complement around it.
 template <bool IS_MAX_OP, bool SIGN_MAGNITUDE_FORMAT = false>

@@ -134,7 +134,16 @@ struct DestLoop {
     template <typename... Params>
     static void calculate(const Params... params) {
         using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
-        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, layout_value_t<OUT_LAYOUT>>>;
+        using PlainOutput = SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, layout_value_t<OUT_LAYOUT>>>;
+        // A math that stores the row itself may store more than once, so only the one store of the value form advances.
+        constexpr bool store_advances = ARITY == 0 ? !detail::has_operand_apply<MATH, PlainOutput>
+                                                   : !detail::has_operand_apply<MATH, PlainOutput, Input>;
+        using Output = SfpuOperand<
+            SfpuReg::Dest,
+            SfpiFormat<
+                OUT_LAYOUT,
+                layout_value_t<OUT_LAYOUT>,
+                store_advances ? ADDR_MOD_6 : sfpi::SFPSTORE_ADDR_MODE_NOINC>>;
         const auto setup = math_setup<MATH>(params...);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
@@ -143,7 +152,9 @@ struct DestLoop {
             } else {
                 calculate_operands<MATH, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
             }
-            sfpi::dst_reg++;
+            if constexpr (!store_advances) {
+                sfpi::dst_reg++;
+            }
         }
     }
 };

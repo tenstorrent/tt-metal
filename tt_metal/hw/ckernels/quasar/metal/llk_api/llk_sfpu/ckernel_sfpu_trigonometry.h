@@ -756,7 +756,7 @@ struct math_for<op::Asin, LAYOUT> {
     using type = AsinMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Asin of a Dest span in place; call asin_init first. Own loop, not unrolled: the row is long.
+// Asin of a Dest span in place; call asin_acos_init first. Own loop, not unrolled: the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,
@@ -787,11 +787,13 @@ struct SfpuDestOp<AsinMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
 
 // asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
 // program registers as well (asin_acos_init ignores its template parameter).
+// Nothing calls this.
 inline void asin_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();
 }
 
+// Nothing calls this.
 inline void acos_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();
@@ -828,7 +830,7 @@ struct math_for<op::Acos, LAYOUT> {
     using type = AcosMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Acos of a Dest span in place; call acos_init first. Own loop, not unrolled: the row is long.
+// Acos of a Dest span in place; call asin_acos_init first. Own loop, not unrolled: the row is long.
 template <
     bool APPROXIMATION_MODE,
     bool is_fp32_dest_acc_en,

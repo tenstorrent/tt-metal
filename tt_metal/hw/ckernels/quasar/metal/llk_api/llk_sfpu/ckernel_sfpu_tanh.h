@@ -141,16 +141,6 @@ struct TanhMath {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_tanh(in); }
 };
 
-// Passes are pipelined (3 slots each): the next pass's load and the previous pass's store sit
-// between an SFPNONLINEAR and its consumer. The store advances Dest through ADDR_MOD_6, set by
-// tanh_init.
-// Values carried between passes are pinned through l_reg[] so the recorded body ends in the state it
-// starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
-inline constexpr sfpi::LRegs TANH_RESULT_LREG = sfpi::LRegs::LReg1;
-inline constexpr unsigned TANH_REPLAY_START = 0;
-// Load, store, and the one instruction of TanhMath::apply.
-inline constexpr unsigned TANH_REPLAY_LEN = 3;
-
 /** @brief Math of op::Tanh on Dest and SrcS. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Tanh, LAYOUT> {
@@ -164,20 +154,15 @@ inline void calculate_tanh() {
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 
-    sfpi::l_reg[TANH_RESULT_LREG] = TanhMath::apply(Input{}.load(0));
-    // Body for pass r: load pass r+1, store pass r (Dest += SFP_ROWS), tanh pass r+1.
-    TTI_REPLAY(TANH_REPLAY_START, TANH_REPLAY_LEN, 0, 0, 0, 1);
-    {
-        sfpi::vFloat result = sfpi::l_reg[TANH_RESULT_LREG];
-        sfpi::vFloat next = Input{}.load(1);
-        Output{}.store(0, result);
-        sfpi::l_reg[TANH_RESULT_LREG] = TanhMath::apply(next);
-    }
+    sfpi::vFloat result = TanhMath::apply(Input{}.load(0));
+    // Pass r: load pass r+1, store pass r (Dest += SFP_ROWS), tanh pass r+1.
 #pragma GCC unroll 8
     for (int d = 1; d < ITERATIONS; d++) {
-        TTI_REPLAY(TANH_REPLAY_START, TANH_REPLAY_LEN, 0, 0, 0, 0);
+        sfpi::vFloat next = Input{}.load(1);
+        Output{}.store(0, result);
+        result = TanhMath::apply(next);
     }
-    Output{}.store(0, sfpi::vFloat(sfpi::l_reg[TANH_RESULT_LREG]));
+    Output{}.store(0, result);
 }
 
 /** @brief Dest tanh op type: the pipelined loop of @ref calculate_tanh; init_op() sets its ADDR_MOD_6. */

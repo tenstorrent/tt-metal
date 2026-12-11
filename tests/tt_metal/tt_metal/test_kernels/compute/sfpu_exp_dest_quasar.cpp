@@ -36,7 +36,10 @@ void kernel_main() {
             tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(in_id, /*in_tile_index=*/0, /*dst_tile_index=*/0);
             tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+            // SFPU on trisc3: MATH lends it the Dest section.
+            tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
             ExpOp::tile(/*idst=*/0);  // exp(Dest[0]) in place
+            tile_regs_return<DstClient::MATH, DstClient::SFPU>();
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(/*ifrom_dst=*/0, out_id);

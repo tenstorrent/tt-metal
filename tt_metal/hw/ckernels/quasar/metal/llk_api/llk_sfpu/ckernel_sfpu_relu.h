@@ -65,7 +65,7 @@ inline std::uint32_t _relu_threshold_bits_(T threshold) {
     }
 }
 
-/** @brief Leaky ReLU math policy, out = x where the sign bit is clear, else x * slope; shared by Dest and SrcS. */
+/** @brief Leaky ReLU / PReLU math policy, out = x for x >= 0, x * slope for x < 0; shared by Dest and SrcS. */
 struct LeakyReluMath {
     using value_type = sfpi::vFloat;
 
@@ -78,9 +78,7 @@ struct LeakyReluMath {
     sfpi_inline static Setup setup(const std::uint32_t slope) { return {Converter::as_float(slope)}; }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
-        // nearby(): a plain sign-bit test (SFPSETCC), so -0.0 and a negative NaN take the multiply too.
-        // The + 0.0f keeps the product in one SFPMAD (x * slope + 0).
-        v_if(sfpi::nearby(sfpi::as<sfpi::vInt>(in) < 0)) { in = in * setup.slope + 0.0f; }
+        v_if(in < 0.0f) { in = in * setup.slope; }
         v_endif;
         return in;
     }
@@ -142,29 +140,26 @@ inline void relu_clamp_int(const std::uint32_t threshold) {
     }
 }
 
-/** @brief ReLU-min math policy, out = max(x, threshold); shared by Dest and SrcS. */
-struct ReluMinMath {
+/** @brief Float max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS. */
+template <bool IS_MAX_OP>
+struct UnaryMaxMinFloatMath {
     using value_type = sfpi::vFloat;
 
-    // The threshold, kept in a register across the rows.
+    // The scalar, kept in a register across the rows.
     struct Setup {
-        sfpi::vFloat threshold;
+        sfpi::vFloat s;
     };
 
-    // threshold: the lower bound as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t threshold) { return {Converter::as_float(threshold)}; }
+    // value: the scalar as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t value) { return {sfpi::as<sfpi::vFloat>(sfpi::vUInt(value))}; }
 
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
-        v_if(setup.threshold > in) { in = setup.threshold; }
-        v_endif;
-        return in;
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
+        if constexpr (IS_MAX_OP) {
+            return sfpi::max(x, setup.s);
+        } else {
+            return sfpi::min(x, setup.s);
+        }
     }
-};
-
-/** @brief Math of op::ReluMin on Dest and SrcS; value: the lower bound as an fp32 bit pattern. */
-template <sfpi::DataLayout LAYOUT>
-struct math_for<op::ReluMin, LAYOUT> {
-    using type = ReluMinMath;
 };
 
 // ReLU-min of a Dest span in place; threshold is a float or its fp32 bit pattern.
@@ -179,11 +174,12 @@ inline void _relu_min_(T threshold) {
         static_assert(std::is_same_v<T, std::uint32_t>, "An int32 relu_min takes a uint32_t threshold");
         relu_clamp_int<APPROXIMATION_MODE, true /*IS_LOWER_BOUND*/, ITERATIONS>(threshold);
     } else {
+        using Math = UnaryMaxMinFloatMath<true /*IS_MAX_OP*/>;
         using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-        const auto setup = math_setup<ReluMinMath>(_relu_threshold_bits_(threshold));
+        const auto setup = math_setup<Math>(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<ReluMinMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
             sfpi::dst_reg++;
         }
     }

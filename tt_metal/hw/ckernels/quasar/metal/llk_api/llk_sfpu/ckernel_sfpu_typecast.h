@@ -261,11 +261,6 @@ sfpi_inline void _calculate_typecast_arith_sfp_rows_() {
 // EN_32BIT_DEST: Dest is in 32-bit mode; it sets how an 8-bit result is stored.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
-    if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
-        // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
-        _calculate_typecast_uint16_to_fp32_<ITERATIONS>();
-        return;
-    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         _calculate_typecast_arith_sfp_rows_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();

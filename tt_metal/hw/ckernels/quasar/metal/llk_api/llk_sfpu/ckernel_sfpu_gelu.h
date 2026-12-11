@@ -52,43 +52,24 @@ struct GeluAppxMath {
     }
 };
 
-inline constexpr sfpi::LRegs GELU_APPX_HALF_LREG = sfpi::LRegs::LReg0;
-inline constexpr sfpi::LRegs GELU_APPX_RESULT_LREG = sfpi::LRegs::LReg1;
-inline constexpr unsigned GELU_APPX_REPLAY_START = 0;
-// Load, store, and the two instructions of GeluAppxMath::apply (LUT, MAD).
-inline constexpr unsigned GELU_APPX_REPLAY_LEN = 4;
-
 // Approximate GELU (6-segment LUT) of a Dest span in place. Call gelu_init with APPROXIMATION_MODE first.
-// Passes are pipelined (4 slots each) and the store advances Dest through ADDR_MOD_6. Quasar cannot execute while
-// recording, so the body is recorded, then replayed per pass.
+// Passes are pipelined (4 slots each) and the store advances Dest through ADDR_MOD_6.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 1, "calculate_gelu_appx needs at least one pass");
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 
-    sfpi::l_reg[GELU_APPX_HALF_LREG] = math_setup<GeluAppxMath>().half;
-    {
-        sfpi::vFloat half = sfpi::l_reg[GELU_APPX_HALF_LREG];
-        sfpi::vFloat in = Input{}.load(0);
-        sfpi::l_reg[GELU_APPX_RESULT_LREG] = GeluAppxMath::apply({half}, in);
-        sfpi::l_reg[GELU_APPX_HALF_LREG] = half;
-    }
-    // Body for pass r: load pass r+1, store pass r (Dest += SFP_ROWS), lut pass r+1, mad pass r+1.
-    TTI_REPLAY(GELU_APPX_REPLAY_START, GELU_APPX_REPLAY_LEN, 0, 0, 0, 1);
-    {
-        sfpi::vFloat half = sfpi::l_reg[GELU_APPX_HALF_LREG];
-        sfpi::vFloat result = sfpi::l_reg[GELU_APPX_RESULT_LREG];
-        sfpi::vFloat in = Input{}.load(1);
-        Output{}.store(0, result);
-        sfpi::l_reg[GELU_APPX_RESULT_LREG] = GeluAppxMath::apply({half}, in);
-        sfpi::l_reg[GELU_APPX_HALF_LREG] = half;
-    }
+    const auto setup = math_setup<GeluAppxMath>();
+    sfpi::vFloat result = GeluAppxMath::apply(setup, Input{}.load(0));
+    // Pass r: load pass r+1, store pass r (Dest += SFP_ROWS), lut pass r+1, mad pass r+1.
 #pragma GCC unroll 8
     for (int d = 1; d < ITERATIONS; d++) {
-        TTI_REPLAY(GELU_APPX_REPLAY_START, GELU_APPX_REPLAY_LEN, 0, 0, 0, 0);
+        sfpi::vFloat in = Input{}.load(1);
+        Output{}.store(0, result);
+        result = GeluAppxMath::apply(setup, in);
     }
-    Output{}.store(0, sfpi::vFloat(sfpi::l_reg[GELU_APPX_RESULT_LREG]));
+    Output{}.store(0, result);
 }
 
 // =============================================================================

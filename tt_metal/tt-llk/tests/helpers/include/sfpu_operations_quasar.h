@@ -369,7 +369,7 @@ constexpr auto unary_float_op_tag()
     }
     else if constexpr (OPERATION == SfpuType::relu_min)
     {
-        return op::ReluMin {};
+        return op::UnaryMax {};
     }
     else if constexpr (OPERATION == SfpuType::relu_max)
     {
@@ -525,7 +525,7 @@ constexpr auto unary_float_op_tag()
     }
     else if constexpr (OPERATION == SfpuType::hardtanh)
     {
-        return op::Hardtanh {};
+        return op::Clamp {};
     }
     else if constexpr (OPERATION == SfpuType::heaviside)
     {
@@ -533,7 +533,7 @@ constexpr auto unary_float_op_tag()
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
-        return op::Prelu {};
+        return op::LeakyRelu {};
     }
     else if constexpr (OPERATION == SfpuType::selu)
     {
@@ -1956,8 +1956,7 @@ void call_unary_sfpu_operation_quasar(
         }
         else
         {
-            // Same functor typecast_tile uses. UInt16 → Float32 is dispatched inside
-            // calculate_typecast to _calculate_typecast_uint16_to_fp32_.
+            // Same functor typecast_tile uses.
             SFPU_UNARY_CALL_TINY_TILE(
                 DST_SYNC,
                 is_fp32_dest_acc_en,

@@ -8,6 +8,8 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
@@ -66,7 +68,12 @@ struct math_for<op::LogicalNot, LAYOUT> {
 };
 
 // Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE. Own loop: it is not unrolled.
-template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
+// LAYOUT: the layout of a float tile.
+template <
+    bool APPROXIMATION_MODE,
+    InstrModLoadStore INSTRUCTION_MODE,
+    int ITERATIONS,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_logical_not() {
     static_assert(
         INSTRUCTION_MODE == InstrModLoadStore::DEFAULT || INSTRUCTION_MODE == InstrModLoadStore::UINT16 ||
@@ -75,7 +82,7 @@ inline void calculate_logical_not() {
 
     constexpr sfpi::DataLayout layout = (INSTRUCTION_MODE == InstrModLoadStore::UINT16)  ? sfpi::DataLayout::U16
                                         : (INSTRUCTION_MODE == InstrModLoadStore::INT32) ? sfpi::DataLayout::I32
-                                                                                         : sfpi::DataLayout::Default;
+                                                                                         : LAYOUT;
     using vType = std::conditional_t<
         INSTRUCTION_MODE == InstrModLoadStore::UINT16,
         sfpi::vUInt,
@@ -90,5 +97,24 @@ inline void calculate_logical_not() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest logical NOT op type: the loop that is not unrolled, see @ref calculate_logical_not. */
+template <typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<VALUE, layout_value_t<LAYOUT>> && LAYOUT != sfpi::DataLayout::U8,
+        "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        constexpr InstrModLoadStore instruction_mode =
+            LAYOUT == sfpi::DataLayout::U16
+                ? InstrModLoadStore::UINT16
+                : (LAYOUT == sfpi::DataLayout::I32 ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT);
+        calculate_logical_not<false /*APPROXIMATION_MODE*/, instruction_mode, ITERATIONS, LAYOUT>();
+    }
+};
 
 }  // namespace ckernel::sfpu

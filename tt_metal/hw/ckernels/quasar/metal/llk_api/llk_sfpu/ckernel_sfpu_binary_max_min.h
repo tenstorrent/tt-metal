@@ -15,10 +15,7 @@
 namespace ckernel {
 namespace sfpu {
 
-// Replayed body: 2 SFPLOAD + SFPSWAP + 2 SFPSETCC + SFPMOV + SFPENCC + SFPSTORE. Recheck the disassembly after an edit.
-constexpr std::uint32_t BINARY_MAX_MIN_REPLAY_LEN = 8;
-
-// Programs ADDR_MOD_6 (dest.incr=2): the SFPSTORE of the replayed body advances Dest by one row pair.
+// Programs ADDR_MOD_6 (dest.incr=2): the SFPSTORE of a row advances Dest by one row pair.
 inline void _init_binary_max_min_() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -69,8 +66,8 @@ struct math_for<op::BinaryMin, LAYOUT> {
     using type = _binary_max_min_math_<false /*IS_MAX_OP*/, LAYOUT>;
 };
 
-// Max / min of two Dest tiles into a third; call _init_binary_max_min_ first. The row body is recorded once and
-// replayed; its ADDR_MOD_6 store advances Dest, so the recorded offsets stay constant.
+// Max / min of two Dest tiles into a third; call _init_binary_max_min_ first. The ADDR_MOD_6 store advances Dest, so
+// every row has the same offsets and the compiler replays one.
 template <
     DataFormat FMT,
     bool IS_MAX_OP = true,
@@ -100,17 +97,15 @@ inline void calculate_binary_max_min(
     const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 
-    TTI_REPLAY(0, BINARY_MAX_MIN_REPLAY_LEN, 0, 0, 0, 1);
     using Math = BinaryMaxMinMath<IS_MAX_OP, Value>;
-    calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), out, in0, in1);
-
+    const auto setup = math_setup<Math>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        TTI_REPLAY(0, BINARY_MAX_MIN_REPLAY_LEN, 0, 0, 0, 0);
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
     }
 }
 
-/** @brief Dest max / min op type: the replayed ADDR_MOD_6 loop of calculate_binary_max_min. */
+/** @brief Dest max / min op type: the ADDR_MOD_6 loop of calculate_binary_max_min. */
 template <bool IS_MAX_OP, typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {

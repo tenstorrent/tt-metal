@@ -46,20 +46,6 @@ struct FmodIntMath {
     }
 };
 
-// One row of calculate_fmod_int32.
-sfpi_inline void calculate_fmod_int32_body(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-    using Math = FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;
-    calculate_operands<Math, 1 /*ITERATIONS*/>(
-        math_setup<Math>(),
-        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
-}
-
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     // fmod(a, b) = a - trunc(a/b) * b on the magnitudes; the sign of a is applied once at the end.
@@ -103,11 +89,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_fmod_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_fmod_int32_body(dst_index_in0, dst_index_in1, dst_index_out);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS>::calculate(
+        dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /** @brief Float fmod math policy for two tiles, out = a - trunc(a / b) * b; a 16-bit register rounds to bf16. */

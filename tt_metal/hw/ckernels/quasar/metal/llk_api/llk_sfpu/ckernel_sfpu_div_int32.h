@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 
@@ -73,21 +74,13 @@ struct math_for<op::DivInt32, LAYOUT> {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_div_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    // The inputs are in 2's complement form: the I32 load into vSMag converts them.
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vSMag>>;
     // The result is fp32 whatever the Dest width: the store names F32.
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
-    const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<DivInt32Math, 1 /*ITERATIONS*/>(math_setup<DivInt32Math>(), out, in0, in1);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<
+        DivInt32TwosComplementMath,
+        sfpi::DataLayout::I32,
+        ITERATIONS,
+        trisc::DstTileShape::Tile32x32,
+        sfpi::DataLayout::F32>::calculate(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 // Program the Newton-Raphson constant of the reciprocal.

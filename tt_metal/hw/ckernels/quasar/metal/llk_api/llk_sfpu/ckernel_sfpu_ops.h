@@ -235,17 +235,14 @@ struct BinaryMax {};
 /** @brief min(in0, in1) on a float or SM32 layout. */
 struct BinaryMin {};
 
-/** @brief max(x, value) on a float, I32 or SM32 layout. Values: the scalar, fp32 bits or a two's-complement int32. */
+/** @brief max(x, value), also relu_min, on a float, I32 or SM32 layout. Values: fp32 bits or two's-complement int32. */
 struct UnaryMax {};
 
 /** @brief min(x, value), as op::UnaryMax. */
 struct UnaryMin {};
 
-/** @brief min(max(x, min), max). Values: min, max as fp32 bit patterns. */
+/** @brief min(max(x, min), max), also hardtanh; min above max gives max. Values: min, max as fp32 bit patterns. */
 struct Clamp {};
-
-/** @brief min(max(x, min), max). Values: min, max as fp32 bit patterns. */
-struct Hardtanh {};
 
 /** @brief value where x <= threshold, else x. Values: threshold, value as fp32 bit patterns. */
 struct Threshold {};
@@ -357,17 +354,11 @@ struct TanhDerivative {};
 /** @brief max(0, x). */
 struct Relu {};
 
-/** @brief x where the sign bit is clear, else x * slope. Values: slope as an fp32 bit pattern. */
+/** @brief x for x >= 0, x * slope below, also prelu. Values: slope as an fp32 bit pattern. */
 struct LeakyRelu {};
-
-/** @brief max(x, threshold). Values: threshold as an fp32 bit pattern. */
-struct ReluMin {};
 
 /** @brief max(0, min(x, threshold)). Values: threshold as an fp32 bit pattern. */
 struct ReluMax {};
-
-/** @brief x for x >= 0, x * slope below. Values: slope as an fp32 bit pattern. */
-struct Prelu {};
 
 /** @brief x for x >= 0, slope * (exp(x) - 1) below. Values: slope as an fp32 bit pattern. */
 struct Elu {};

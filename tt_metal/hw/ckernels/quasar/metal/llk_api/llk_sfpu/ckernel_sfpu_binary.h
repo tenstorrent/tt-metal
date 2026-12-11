@@ -117,36 +117,37 @@ inline void calculate_sfpu_binary(
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
     // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
-    if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
-        // Through the op type; it walks two rows per iteration when ITERATIONS is even.
-        SfpuDestOp<AddFloatMath<>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
+    if constexpr (BINOP == BinaryOp::ADD) {
+        // Two rows per iteration when ITERATIONS is even and the sum is not rounded.
+        SfpuDestOp<AddFloatMath<round_to_bf16_rne>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
-        return;
-    }
-    if constexpr ((BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !round_to_bf16_rne) {
+    } else if constexpr (BINOP == BinaryOp::DIV) {
+        SfpuDestOp<DivFloatMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    } else if constexpr ((BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !round_to_bf16_rne) {
         SfpuDestOp<BinaryFloatMath<BINOP>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
-        return;
-    }
-    // One row per iteration: DIV, RSUB, and the bf16-rounded ADD / SUB / RSUB.
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-    using Math = std::conditional_t<BINOP == BinaryOp::DIV, DivFloatMath<is_fp32_dest_acc_en>, BinaryFloatMath<BINOP>>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    const Operand operand_in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Operand operand_in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Operand operand_out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+    } else {
+        // One row per iteration: RSUB, and the bf16-rounded SUB / RSUB.
+        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+        using Math = BinaryFloatMath<BINOP>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+        const Operand operand_in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+        const Operand operand_in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+        const Operand operand_out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        if constexpr (!round_to_bf16_rne) {
-            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), operand_out, operand_in0, operand_in1);
-        } else {
-            // ADD, SUB or RSUB rounded to bf16 nearest-even; SFPSTORE truncates.
-            sfpi::vFloat in0 = operand_in0.load(0);
-            sfpi::vFloat in1 = operand_in1.load(0);
-            sfpi::vFloat result = BinaryFloatMath<BINOP>::apply(in0, in1);
-            operand_out.store(0, sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+        for (int d = 0; d < ITERATIONS; d++) {
+            if constexpr (!round_to_bf16_rne) {
+                calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), operand_out, operand_in0, operand_in1);
+            } else {
+                // SFPSTORE truncates: round to bf16 nearest-even first.
+                sfpi::vFloat in0 = operand_in0.load(0);
+                sfpi::vFloat in1 = operand_in1.load(0);
+                sfpi::vFloat result = Math::apply(in0, in1);
+                operand_out.store(0, sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest));
+            }
+            sfpi::dst_reg++;
         }
-        sfpi::dst_reg++;
     }
 }
 

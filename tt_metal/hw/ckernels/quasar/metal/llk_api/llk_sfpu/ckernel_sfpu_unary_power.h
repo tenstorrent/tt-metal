@@ -348,28 +348,17 @@ inline void power_init() {
 }
 
 // base ** exponent over a Dest span, in place; exponent is an fp32 bit pattern. Call sfpu_unary_pow_init first.
-// Own loops, not SfpuDestOp: the sign of the exponent picks the math at run time.
+// The sign of the exponent picks the math at run time.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_unary_power(const std::uint32_t exponent) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
     using PositiveMath = UnaryPowerMath<is_fp32_dest_acc_en, true /*IS_POSITIVE_EXPONENT*/>;
     using NegativeMath = UnaryPowerMath<is_fp32_dest_acc_en, false /*IS_POSITIVE_EXPONENT*/>;
     const float pow_scalar = Converter::as_float(exponent);
 
     if (pow_scalar >= 0.0f) {
-        const auto setup = math_setup<PositiveMath>(exponent);
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<PositiveMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
+        SfpuDestOp<PositiveMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(exponent);
     } else {
-        const auto setup = math_setup<NegativeMath>(exponent);
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<NegativeMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
-        }
+        SfpuDestOp<NegativeMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(exponent);
     }
 }
 
