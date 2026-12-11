@@ -21,7 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "hostdevcommon/fabric_router_stream_tables.h"
+#include "hostdevcommon/fabric_common.h"
 
 namespace tt::tt_fabric {
 
@@ -69,7 +69,7 @@ struct ChannelProgressLog {
 
 // The block every router writes: the most sender channels any router has (VC2 forwarding on), receiver channels, and
 // VCs. The host checks these against builder_config's maximums, and the kernel its compile-time maximums against them.
-inline constexpr std::size_t k_channel_progress_log_sender_channels = 13;
+inline constexpr std::size_t k_channel_progress_log_sender_channels = 14;
 inline constexpr std::size_t k_channel_progress_log_receiver_channels = 3;
 inline constexpr std::size_t k_channel_progress_log_vcs = 3;
 using RouterChannelProgressLog = ChannelProgressLog<

@@ -251,7 +251,7 @@ function makeRouterManifest({
             channel_trimming_capture_enabled: false,
             channel_trimming_capture: null,
             channel_progress_log_enabled: withChannels,
-            channel_progress_log: withChannels ? makeL1Def(0x7200, 1, 320, "ChannelProgressLog<13, 3, 3>") : null,
+            channel_progress_log: withChannels ? makeL1Def(0x7200, 1, 324, "ChannelProgressLog<14, 3, 3>") : null,
             local_handshake_master: true,
             handshake_enabled: true,
             context_switch_enabled: false,
