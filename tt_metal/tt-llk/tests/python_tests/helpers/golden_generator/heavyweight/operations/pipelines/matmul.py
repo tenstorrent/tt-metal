@@ -29,12 +29,16 @@ TILE_DIM = DEFAULT_TILE_R_DIM
 #: A[16,16]``, so a 32-wide K takes two passes.
 K_FACE_DIM = MAX_FACE_R_DIM
 
-#: The src family each 2x register format holds its expanded datums in. Dest
+
+#: The src family each modelled 2x src format, the harness's
+#: ``register_format_hint``, stores its expanded datums in. A 16-bit Dest
 #: follows it, so ``MxFp4_2x_A`` runs a Float16 Dest where plain MxFp4 runs
-#: Float16_b.
-REGISTER_FORMAT_FAMILY = {
+#: Float16_b. ``Int8_2x`` exists only on the 4-row arch and ``MxFp4_2x_A/B``
+#: only on the 8-row one. The tests pick which runs where.
+SRC_2X_FAMILY = {
     DataFormat.MxFp4_2x_A: DataFormat.Float16,
     DataFormat.MxFp4_2x_B: DataFormat.Float16_b,
+    DataFormat.Int8_2x: DataFormat.Int8,
 }
 
 #: Datums of the inner dimension one 2x MVMUL consumes. SrcA expands two
@@ -164,9 +168,9 @@ class MatmulGolden(Golden):
     ``src_to_dest`` per (phase, K face). See `README.md`, "Accumulation: exact
     within one MVMUL, rounded at every Dest write".
 
-    `register_format_hint` is ``MxFp4_2x_A`` or ``MxFp4_2x_B``. Both MxFp4
-    inputs then land in that family instead of Float16_b, Dest follows it, and
-    one MVMUL covers the whole 32-wide K. See `README.md`, "MxFp4_2x".
+    `register_format_hint` is one of :data:`SRC_2X_FAMILY`. Both inputs
+    then land in its family, Dest follows it, and one MVMUL covers the whole
+    32-wide K. See `README.md`, "2x register formats".
     """
 
     op_name = "matmul"
@@ -187,10 +191,11 @@ class MatmulGolden(Golden):
         """`transpose_srcA` transposes every tile unpacked into SrcA, so B."""
         super().__init__(arch, blocks)
         if register_format_hint is not None:
-            if register_format_hint not in REGISTER_FORMAT_FAMILY:
+            if register_format_hint not in SRC_2X_FAMILY:
+                modelled = ", ".join(fmt.name for fmt in SRC_2X_FAMILY)
                 raise ValueError(
-                    f"matmul models the MxFp4_2x_A and MxFp4_2x_B register "
-                    f"formats, not {register_format_hint}"
+                    f"matmul models the register formats {modelled}, not "
+                    f"{register_format_hint}"
                 )
             if math_fidelity != MathFidelity.LoFi:
                 raise ValueError(
@@ -210,7 +215,7 @@ class MatmulGolden(Golden):
         """The src family the hint lands both inputs in, if there is a hint."""
         if self.register_format_hint is None:
             return None
-        return REGISTER_FORMAT_FAMILY[self.register_format_hint]
+        return SRC_2X_FAMILY[self.register_format_hint]
 
     def _default_src_format(self, cfg: OpConfig, index: int) -> DataFormat:
         """The hint's family, or the unpacker's own choice without one."""
@@ -238,14 +243,13 @@ class MatmulGolden(Golden):
         return super()._resolve_dest_format(dest_format, in_format, dest_acc)
 
     def _check_register_format(self, cfg: OpConfig) -> None:
-        """Refuse what the 2x path cannot run: anything but MxFp4 32x32 tiles."""
+        """Refuse what the 2x path cannot run: a tile other than 32x32.
+
+        Which L1 formats a hint expands is the harness's check, made before
+        the golden is built.
+        """
         if self.register_format_hint is None:
             return
-        if any(fmt != DataFormat.MxFp4 for fmt in cfg.in_formats):
-            raise ValueError(
-                f"{self.register_format_hint} expands MxFp4 inputs only, got "
-                f"{list(cfg.in_formats)}"
-            )
         layout = cfg.layout
         if (layout.tile_dims_A, layout.tile_dims_B) != (FULL_TILE, FULL_TILE):
             raise ValueError(
