@@ -5,13 +5,14 @@
 #include "graph_fabric_build_session.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <tuple>
 
 #include <enchantum/enchantum.hpp>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "fabric_graph_inputs.hpp"
@@ -80,6 +81,45 @@ void check_link_peers(const PhysicalGraph& graph, const ControlPlane& control_pl
             live->first,
             live->second);
     }
+}
+
+// Each inter-domain port's plane ownership, and for an aux router taking a split, the router splitting onto it: the host
+// enables a split only once the aux router connects to a peer whose end owns a plane (inter_domain.cpp).
+void record_planes_and_splits(FabricContext& fabric_context, const LogicalGraph& g) {
+    std::set<std::pair<FabricNodeId, uint32_t>> domain_planes;
+    std::set<FabricNodeId> with_domain_routers;
+    for (const auto& r : g.routers) {
+        if (r.port.capability != EdgeCapability::INTERDOMAIN) {
+            domain_planes.emplace(r.port.node, r.port.plane);
+            with_domain_routers.insert(r.port.node);
+        }
+    }
+    // (node, direction, aux plane) -> the owner's plane
+    std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> split_owner;
+    for (const auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        const auto& up = g.routers[from.router].port;
+        if (e.transport != Transport::Noc || from.kind != ChannelKind::Sender ||
+            up.capability != EdgeCapability::INTERDOMAIN || up.relay_plane) {
+            continue;
+        }
+        const auto& down = g.routers[g.channels[e.to].router].port;
+        split_owner[{down.node, *down.direction, down.plane}] = up.plane;
+    }
+    auto& builder_context = fabric_context.get_builder_context();
+    auto ports = builder_context.get_inter_domain_ports();
+    std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, chan_id_t> chan_of;
+    for (const auto& p : ports) {
+        chan_of[{p.node, p.direction, p.plane}] = p.eth_chan;
+    }
+    for (auto& p : ports) {
+        // a chip without domain routers is its whole domain: every landing there delivers
+        p.owns_plane = domain_planes.contains({p.node, p.plane}) || !with_domain_routers.contains(p.node);
+        if (const auto it = split_owner.find({p.node, p.direction, p.plane}); it != split_owner.end()) {
+            p.split_owner_chan = chan_of.at({p.node, p.direction, it->second});
+        }
+    }
+    builder_context.set_inter_domain_ports(std::move(ports));
 }
 
 // The fabric's inter-domain perimeter ports (unused links leaving the domain), with the planes
@@ -166,12 +206,6 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             perimeter_.size(),
             down,
             domain_ports.size());
-        // a landing feeds its own plane's routers: none on a plane where the chip has other routers but none there (a
-        // chip without routers is its whole domain: a landing only delivers)
-        std::map<FabricNodeId, std::set<uint32_t>> planes;
-        for (const auto& p : ports) {
-            planes[p.node].insert(p.plane);
-        }
         const bool z_ports_get_routers =
             stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
         const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
@@ -188,16 +222,14 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
                     p.plane);
             }
         }
-        // a down link keeps its router (it relays, #65596) where its plane has routers on the chip
+        // every other live perimeter port keeps its router: one landing on a plane without routers on its chip is an aux
+        // router, which an owning router on the side splits onto (#65598). A down one relays (#65596) where its chip
+        // routes its plane (ports_from_perimeter).
         std::vector<PerimeterPort> with_routers;
         std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), [&](const auto& p) {
-            if (is_unroutable_z_port(p)) {
-                return false;
-            }
-            const auto it = planes.find(p.node);
-            return it == planes.end() || it->second.contains(p.plane);
+            return !is_unroutable_z_port(p);
         });
-        const auto open_ports = ports_from_perimeter(with_routers);
+        const auto open_ports = ports_from_perimeter(with_routers, ports);
         std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
         for (const auto& p : open_ports) {
             routed.emplace(p.node, *p.direction, p.plane);
@@ -244,6 +276,9 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     const auto rules = stock_wiring_rules(ports, options);
     auto logical = lower_to_logical(ports, *rules);
     validate(logical, *rules, ValidationLimits{});
+    if (inter_domain) {
+        record_planes_and_splits(fabric_context, logical);
+    }
 
     // channel graph: each router's slots, and which senders enter a protected ring
     auto channels = lower_to_channels(std::move(logical), topology);

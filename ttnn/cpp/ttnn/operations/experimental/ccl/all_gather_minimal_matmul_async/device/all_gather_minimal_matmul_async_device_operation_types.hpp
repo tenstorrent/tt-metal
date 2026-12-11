@@ -54,6 +54,11 @@ struct AllGatherMinimalMatmulAsyncParams {
     // emits silu(gate)*up of width N in a single matmul. Mutually exclusive with
     // fused_activation / ternary.
     bool fuse_swiglu = false;
+    // With fuse_swiglu: the fused GLU is SiTU-GLU instead of SwiGLU, out = situ_beta tanh(gate / situ_beta)
+    // sigmoid(gate) x situ_linear_beta tanh(up / situ_linear_beta) (Kimi-K3's). Both set or neither; compile-time
+    // constants of the compute kernel, so they key the program cache.
+    std::optional<float> situ_beta;
+    std::optional<float> situ_linear_beta;
 
     // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule, a value pins it
     // so the program (and its cache entry) does not depend on M. Neither this nor force_transpose is in
@@ -106,7 +111,9 @@ struct AllGatherMinimalMatmulAsyncParams {
         bool use_mcast = false,
         bool gather_in1 = false,
         bool transpose_b = false,
-        bool swiglu_last_chunk = false) :
+        bool swiglu_last_chunk = false,
+        std::optional<float> situ_beta = std::nullopt,
+        std::optional<float> situ_linear_beta = std::nullopt) :
         config(config),
         fused_activation(std::move(fused_activation)),
         output_mem_config(std::move(output_mem_config)),
@@ -132,6 +139,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         using_persistent_weight_buffer(using_persistent_weight_buffer),
         fsdp_topology(fsdp_topology),
         fuse_swiglu(fuse_swiglu),
+        situ_beta(situ_beta),
+        situ_linear_beta(situ_linear_beta),
         transpose_core_grid(transpose_core_grid),
         use_mcast(use_mcast),
         swiglu_last_chunk(swiglu_last_chunk),
@@ -155,6 +164,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         "fsdp_ring_size",
         "using_persistent_weight_buffer",
         "fuse_swiglu",
+        "situ_beta",
+        "situ_linear_beta",
         "use_mcast",
         "gather_in1",
         "transpose_b",
@@ -181,6 +192,8 @@ struct AllGatherMinimalMatmulAsyncParams {
             this->fsdp_ring_size,
             this->using_persistent_weight_buffer,
             this->fuse_swiglu,
+            this->situ_beta,
+            this->situ_linear_beta,
             this->use_mcast,
             this->gather_in1,
             this->transpose_b,

@@ -249,6 +249,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/buf_rw_common.h
     inc/hostdev/debug_ring_buffer_common.h
     inc/hostdev/dev_msgs.h
+    inc/hostdev/device_events.h
     inc/hostdev/device_print_common.h
     inc/hostdev/device_print_structures.h
     inc/hostdev/profiler_common.h
@@ -329,6 +330,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/tensor/helpers.h
     inc/internal/tensor/transfer_noc_addr.h
     inc/internal/tt-1xx/cache.h
+    inc/internal/tt-1xx/blackhole/arc_pmm.h
     inc/internal/tt-1xx/blackhole/c_tensix_core.h
     inc/internal/tt-1xx/blackhole/cfg_defines.h
     inc/internal/tt-1xx/blackhole/core_config.h

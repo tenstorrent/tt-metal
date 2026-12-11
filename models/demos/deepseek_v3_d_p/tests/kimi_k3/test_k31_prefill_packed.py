@@ -24,7 +24,7 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
   four chunks per forward; the handoff rank 0 sends for a forward with an empty tail is compared too. No indexer
   indices cross the boundary.
 * test_k31_packed_traced_media_matches_eager: the traced-against-eager check with images spliced on the first rank
-  (TracedMediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
+  (KimiMediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
   two forwards (the second resumes mid-image), in a partial chunk, filling a whole chunk, and text-only forwards in
   between. Traced media must leave the caches and carries eager media leaves, bit for bit, and differ from a text-only
   eager run of the same tokens (the image rows reached the model).
@@ -628,9 +628,9 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     splits), and each eager forward's MoE calls must count exactly its real rows' picks (real rows x
     NUM_EXPERTS_PER_TOKEN): a routed pad or empty-position row, or a dropped real row, changes the total.
 
-    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced (TracedMediaSplice, staged
-    before each replay) and eager (KimiMediaSplice) alike, then also run the eager forwards text-only into slots
-    8..11: each user with an image must hold KV that differs from its text-only run."""
+    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced (staged before each replay)
+    and eager alike (KimiMediaSplice), then also run the eager forwards text-only into slots 8..11: each user with
+    an image must hold KV that differs from its text-only run."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     media = images is not None
     lengths, forwards = schedule(mesh_device)

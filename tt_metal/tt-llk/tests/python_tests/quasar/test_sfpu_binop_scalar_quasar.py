@@ -18,6 +18,7 @@ from helpers.llk_params import (
     DataCopyType,
     DestAccumulation,
     MathOperation,
+    PerfRunType,
     UnpackerEngine,
     format_dict,
 )
@@ -162,7 +163,14 @@ def _run_sfpu_binop_scalar_quasar(
     mathop: MathOperation,
     scalar,
     input_dimensions=(32, 32),
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
 ):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
     torch.manual_seed(0)
     formats = variant.formats
     is_int32 = mathop in _INT32_OPS
@@ -208,7 +216,7 @@ def _run_sfpu_binop_scalar_quasar(
             NUM_FACES(MAX_NUM_FACES),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(1),
+            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -227,9 +235,15 @@ def _run_sfpu_binop_scalar_quasar(
         "dest_acc": variant.dest_acc,
     }
     configuration = create_test_or_perf_config(
-        is_perf=False, run_types=None, test_config_kwargs=test_config_kwargs
+        is_perf=is_perf,
+        run_types=run_types if is_perf else None,
+        test_config_kwargs=test_config_kwargs,
     )
     variant.apply_formats(configuration.formats_config)
+
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
@@ -244,11 +258,19 @@ def _run_sfpu_binop_scalar_quasar(
     assert passed_test(golden_tensor, res_tensor, formats.output_format, max_ulp=0)
 
 
+# One tile, and the four-tile block the perf test times, so the golden covers the shape perf measures.
+_INPUT_DIMENSIONS = [[32, 32], [64, 64]]
+
+
 @pytest.mark.quasar
-@parametrize(format_variant=_FLOAT_ROUTES, mathop=_FLOAT_OPS)
-def test_sfpu_binop_scalar_quasar(format_variant, mathop):
+@parametrize(
+    format_variant=_FLOAT_ROUTES, mathop=_FLOAT_OPS, input_dimensions=_INPUT_DIMENSIONS
+)
+def test_sfpu_binop_scalar_quasar(format_variant, mathop, input_dimensions):
     """Float add/sub/mul/div/rsub with a scalar, on every Quasar SFPU route."""
-    _run_sfpu_binop_scalar_quasar(format_variant, mathop, _SCALAR)
+    _run_sfpu_binop_scalar_quasar(
+        format_variant, mathop, _SCALAR, input_dimensions=input_dimensions
+    )
 
 
 @pytest.mark.quasar
@@ -287,7 +309,12 @@ def test_sfpu_binop_scalar_dest_layout_quasar(format_variant, mathop, input_dime
     format_variant=_INT32_VARIANTS,
     mathop=_INT32_OPS,
     scalar=_INT32_SCALARS,
+    input_dimensions=_INPUT_DIMENSIONS,
 )
-def test_sfpu_binop_scalar_int32_quasar(format_variant, mathop, scalar):
+def test_sfpu_binop_scalar_int32_quasar(
+    format_variant, mathop, scalar, input_dimensions
+):
     """Int32 add/sub with a scalar, two's complement."""
-    _run_sfpu_binop_scalar_quasar(format_variant, mathop, scalar)
+    _run_sfpu_binop_scalar_quasar(
+        format_variant, mathop, scalar, input_dimensions=input_dimensions
+    )

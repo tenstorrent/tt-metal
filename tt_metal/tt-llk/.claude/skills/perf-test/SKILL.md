@@ -355,6 +355,11 @@ relative to main. The hardware-free header gate fails on any drift. Bump only
 when the column set differs from main: if main already bumped the entry to
 the same columns, keep its version.
 
+A new column that sweeps more than one value changes every existing point's
+key. Declare the value the old rows ran in the entry's `column_defaults`
+(e.g. `{"vector_mode": "VectorMode.RC"}`): the perf gate fills it into a
+baseline that lacks the column, so the old points still match.
+
 To record a value the kernel does not read, use a `TemplateParameter` whose
 `convert_to_cpp` returns `""`. Never add it as a field of a runtime
 parameter: `write_runtimes_to_L1` serializes every runtime field, so the
