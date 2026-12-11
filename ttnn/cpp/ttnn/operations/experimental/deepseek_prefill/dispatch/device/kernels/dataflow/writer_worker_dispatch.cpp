@@ -49,6 +49,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/debug/dprint.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/dispatch/device/kernels/dataflow/dispatch_plan.hpp"
 
 #define ENABLE_DISPATCH_DEBUG 0
@@ -371,7 +372,10 @@ void kernel_main() {
     // ===== Per-batch loop — drains the route plan published by the reader RISC =====
     for (uint32_t batch_idx = core_id; batch_idx < effective_total_batches; batch_idx += total_workers) {
         // Wait for compute to finish untilizing this batch
-        cb_untilize.wait_front(read_batch_size);
+        {
+            DeviceZoneScopedN("dsp_payload_wait");
+            cb_untilize.wait_front(read_batch_size);
+        }
 
         uint32_t untilize_read_ptr = cb_untilize.get_read_ptr();
 
@@ -386,7 +390,11 @@ void kernel_main() {
 #endif
 
         // Wait for reader to publish the per-batch route plan
-        cb_plan.wait_front(1);
+        {
+            DeviceZoneScopedN("dsp_plan_wait");
+            cb_plan.wait_front(1);
+        }
+        DeviceZoneScopedN("dsp_drain");
         uint32_t plan_addr = cb_plan.get_read_ptr();
         volatile tt_l1_ptr PlanHeader* plan = reinterpret_cast<volatile tt_l1_ptr PlanHeader*>(plan_addr);
         volatile tt_l1_ptr PlanEntry* entries =
@@ -589,7 +597,10 @@ void kernel_main() {
         (uint32_t)core_id,
         produced_count + 1,
         (uint32_t)(*space_avail_sem_ptr));
-    space_avail_sem.wait_min(produced_count + 1);
+    {
+        DeviceZoneScopedN("dsp_sentinel_wait");
+        space_avail_sem.wait_min(produced_count + 1);
+    }
     DPRINT_DISPATCH("[W c={}] sending SENTINEL (produced total={})\n", (uint32_t)core_id, produced_count);
 
     uint32_t sentinel_slot = produced_count % writer_cb_size;

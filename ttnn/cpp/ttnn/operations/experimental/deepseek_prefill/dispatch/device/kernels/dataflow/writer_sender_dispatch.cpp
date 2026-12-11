@@ -15,6 +15,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/debug/dprint.h"
 #include "api/debug/assert.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
@@ -280,7 +281,10 @@ void kernel_main() {
 #endif
 
     volatile tt_l1_ptr uint32_t* init_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init_semaphore_address);
-    noc_semaphore_wait(init_sem_ptr, dispatch_devices - 1);
+    {
+        DeviceZoneScopedN("dsp_init_wait");
+        noc_semaphore_wait(init_sem_ptr, dispatch_devices - 1);
+    }
     noc_semaphore_set(init_sem_ptr, 0);
 
     DPRINT_DISPATCH("Fabric setup complete\n");
@@ -329,6 +333,7 @@ void kernel_main() {
                     num_done++;
                     DPRINT_DISPATCH("[SND] ring={} SENTINEL (consumed={})\n", s, consumed[s]);
                 } else {
+                    DeviceZoneScopedN("dsp_send");
 #ifdef SPARSE_MCAST_DISPATCH
                     // Grouped ring slot (1D Ring, any top-k): one direction-group of destinations plus
                     // the fields needed to rebuild each destination's metadata here (the producer
