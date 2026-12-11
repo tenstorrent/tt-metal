@@ -705,4 +705,5 @@ from models.tt_dit.tests.models.openvdn.test_kernels_conv_openvdn import (  # no
     test_conv_kv_kernel,
     test_conv_kv_statistics_l1,
     test_conv_kv_timing,
+    test_conv_kv_timing_per_device,
 )

@@ -1136,16 +1136,21 @@ def conv_kv_features(
     # The program depends only on shapes and options; the buffer addresses are common runtime args set per call, so
     # an eager call does not rebuild the 120 cores' argument lists.
     nocs = os.environ.get("OPENVDN_CONVKV_NOC", "0")
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1)
+    # OPENVDN_CONVKV_ONLY=k or v (timing experiments): only that kind of core runs (the other's output is garbage).
+    only = os.environ.get("OPENVDN_CONVKV_ONLY", "")
+    fid2 = int(low_precision("conv_fid2"))
+    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1, only, fid2)
     if cache_key not in _conv_kv_programs:
         _conv_kv_programs[cache_key] = (
             device,
             _conv_kv_program(
-                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1
+                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1, only,
+                fid2,
             ),
         )
     prog = _conv_kv_programs[cache_key][1]
-    for t, (x, pages, out_t) in enumerate(((k, k_pages, k_out), (v, v_pages, v_out))):
+    kinds = [kind for name, kind in (("k", (k, k_pages, k_out)), ("v", (v, v_pages, v_out))) if only in ("", name)]
+    for t, (x, pages, out_t) in enumerate(kinds):
         prog.kernels[3 * t].common_runtime_args = [x.buffer_address(), pages.buffer_address()]
         prog.kernels[3 * t + 1].common_runtime_args = [out_t.buffer_address()]
     io = [k, v, k_pages, v_pages, k_out] + ([] if l1 else [v_out])
@@ -1197,7 +1202,8 @@ _conv_kv_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] =
 
 
 def _conv_kv_program(
-    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False
+    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False, only="",
+    fid2=0,
 ):
     """The conv_kv_features program (runtime args without the buffer addresses, see `conv_kv_features`)."""
     device = k.device()
@@ -1245,6 +1251,8 @@ def _conv_kv_program(
         read_noc, write_noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
     kernels = []
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
+        if only and only != ("k" if is_k else "v"):
+            continue
         ng = 4 if is_k else 1
         maxr = 1 if is_k else max_rows
         pu = maxr + 6  # 1 KB units per half plane: its window rows
@@ -1289,7 +1297,7 @@ def _conv_kv_program(
                 kernel_source=f"{KERNEL_DIR}/{compute_source}",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants],
+                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants, fid2],
                 runtime_args=compute_rt,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
