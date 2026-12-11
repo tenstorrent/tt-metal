@@ -230,9 +230,11 @@ void kernel_main() {
         sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_ex2);
         sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_ex2, 0, dst0);
         // eps + Var[x]
-        reconfig_data_format_srca(dfb_ex2, dfb_eps);
-        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_eps);
-        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_eps, 0, dst0);
+        // Var[x] goes to SrcA and eps to SrcB: Wormhole takes SrcB's format from SrcA, so the wider operand
+        // has to be the one in SrcA.
+        reconfig_data_format_srcb(dfb_mean_local, dfb_eps);
+        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_eps);
+        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_eps, 0, dst0);
         rsqrt_tile_init();
         // The reduced statistic is a column vector, so only the two left faces hold data.
         rsqrt_tile(dst0, VectorMode::C);
