@@ -106,7 +106,7 @@ jobs:
           cat "$out"/* 2>/dev/null
 
       - name: Checkout repository
-        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@d2dc127756453321f8b20c4587a500999b6b0c24 # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@0d2e4d5086d9c51fe10f9aee600bad0b7e5078f4 # cachew checkout
         with:
           # build_metal.sh cannot configure without these.
           submodules: recursive
