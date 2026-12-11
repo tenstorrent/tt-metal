@@ -270,6 +270,9 @@ def main():
     stage = int(os.getenv("PROFILE_STAGE", "0"))
     assert stages in (1, 2, 4), f"PROFILE_STAGES must be 1, 2 or 4 (got {stages})"
     assert 0 <= stage < stages, f"PROFILE_STAGE={stage} out of range for {stages} stages"
+    n_media = int(os.getenv("PROFILE_MEDIA", "0"))
+    media_tokens = int(os.getenv("PROFILE_MEDIA_TOKENS", "576"))
+    assert n_media * media_tokens <= chunk, f"PROFILE_MEDIA={n_media} images of {media_tokens} tokens exceed the chunk"
     fabric_config = fabric_config_from_env()
 
     n_chunks, cache, total = plan(chunk, cache_req)
@@ -336,6 +339,13 @@ def main():
 
         runtime._on_layer_complete = on_layer_complete
 
+        if n_media:
+            from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+
+            # Before compile(), which warms the splice only when a reader is installed.
+            runtime.media_embedding_reader = StubEmbeddingReader(hf_config.hidden_size)
+            print(f"[zone-prof] media reader: StubEmbeddingReader(hidden={hf_config.hidden_size})", flush=True)
+
         # --- 1. WARMUP: JIT-compiles every op and populates the program cache. Its ops land in the CSV
         # too, but outside the `profiled_chunk` zone, so the parser drops them.
         print(f"[zone-prof] warmup / compile ({num_layers}L, SP={sp} x TP={tp} + EP={sp * tp}) ...", flush=True)
@@ -345,10 +355,22 @@ def main():
 
         tokens = load_tokens(total)
 
-        def prefill_chunk(c):
+        def media_refs_for(c):
+            from models.demos.common.prefill.media.stub_keys import stub_media_key
+            from models.demos.common.prefill.prefill_chunk import MediaRef
+
+            a = c * chunk
+            return [
+                MediaRef(0, a + i * media_tokens, a + (i + 1) * media_tokens, stub_media_key(media_tokens, i))
+                for i in range(n_media)
+            ]
+
+        def prefill_chunk(c, media_refs=()):
             a = c * chunk
             inp = runtime.make_chunk_input(tokens[a : a + chunk])
-            out = runtime.prefill_chunk(inp, kv_cache, slot_id=0, actual_start=a, actual_end=a + chunk)
+            out = runtime.prefill_chunk(
+                inp, kv_cache, slot_id=0, actual_start=a, actual_end=a + chunk, media_refs=media_refs
+            )
             if out is not None:  # a non-last stage returns the hidden state meant for the next stage
                 out.deallocate(True)
 
@@ -381,6 +403,7 @@ def main():
             else "no reads inside the chunk — op-to-op latency is clean"
         )
         print(
+            f"[zone-prof] media: {n_media} x {media_tokens}-token refs on the profiled chunk\n"
             f"[zone-prof] profiling the final chunk: {chunk} tok @ {cache} cache "
             f"(zones {'ON' if ZONES_ENABLED else 'OFF'}, {read_note}) ...",
             flush=True,
@@ -389,7 +412,7 @@ def main():
         state["in_chunk"] = True
         t0 = time.perf_counter()
         with zone("profiled_chunk", COARSE):
-            prefill_chunk(n_chunks - 1)
+            prefill_chunk(n_chunks - 1, media_refs=media_refs_for(n_chunks - 1))
             ttnn.synchronize_device(mesh)
         wall = time.perf_counter() - t0
         state["in_chunk"] = False

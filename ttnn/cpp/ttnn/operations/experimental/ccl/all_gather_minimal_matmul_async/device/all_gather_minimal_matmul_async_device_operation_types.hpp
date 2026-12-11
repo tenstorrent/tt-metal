@@ -4,12 +4,14 @@
 
 #pragma once
 
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <utility>
 
 #include <optional>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/device/minimal_matmul_device_operation_types.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -59,6 +61,21 @@ struct AllGatherMinimalMatmulAsyncParams {
     // so a pinned and an unpinned call that resolve alike share one program.
     std::optional<bool> transpose_core_grid;
 
+    // Input blocks reach their whole row or column of the matmul grid in one NoC multicast instead of a core-to-core
+    // relay. Independent of the fabric config.
+    bool use_mcast = false;
+    // The last chunk gets the fused SwiGLU epilogue: its weight columns are tile-pair-interleaved [gate|up] and its
+    // output is half as wide. The chunks before it form N group A, it forms group B, and each N core computes an
+    // equal share of both (grouped N split).
+    bool swiglu_last_chunk = false;
+
+    // Gather in1 instead of in0. The caller passes the whole in0, [M, K], and a shard of in1, [K / ring_size, N], and
+    // gets in0 @ gathered(in1), [M, N]. Inside the op the two tensors trade places: input_tensor, the one the op
+    // gathers, holds the in1 shard and weight_tensor holds in0.
+    bool gather_in1 = false;
+    // With gather_in1: the caller's shard is in1's transpose, [N, K / ring_size].
+    bool transpose_b = false;
+
     AllGatherMinimalMatmulAsyncParams(
         std::optional<const MinimalMatmulConfig> config,
         std::optional<ttnn::operations::unary::UnaryWithParam> fused_activation,
@@ -85,7 +102,11 @@ struct AllGatherMinimalMatmulAsyncParams {
         ttnn::ccl::Topology fsdp_topology,
         bool fuse_swiglu = false,
         std::vector<uint32_t> chunk_sizes = {},
-        std::optional<bool> transpose_core_grid = std::nullopt) :
+        std::optional<bool> transpose_core_grid = std::nullopt,
+        bool use_mcast = false,
+        bool gather_in1 = false,
+        bool transpose_b = false,
+        bool swiglu_last_chunk = false) :
         config(config),
         fused_activation(std::move(fused_activation)),
         output_mem_config(std::move(output_mem_config)),
@@ -111,7 +132,11 @@ struct AllGatherMinimalMatmulAsyncParams {
         using_persistent_weight_buffer(using_persistent_weight_buffer),
         fsdp_topology(fsdp_topology),
         fuse_swiglu(fuse_swiglu),
-        transpose_core_grid(transpose_core_grid) {}
+        transpose_core_grid(transpose_core_grid),
+        use_mcast(use_mcast),
+        swiglu_last_chunk(swiglu_last_chunk),
+        gather_in1(gather_in1),
+        transpose_b(transpose_b) {}
 
     // Structural fields that affect program-cache key.
     static constexpr auto attribute_names = std::make_tuple(
@@ -130,8 +155,12 @@ struct AllGatherMinimalMatmulAsyncParams {
         "fsdp_ring_size",
         "using_persistent_weight_buffer",
         "fuse_swiglu",
+        "use_mcast",
+        "gather_in1",
+        "transpose_b",
         "fused_activation",
         "output_dtype",
+        "swiglu_last_chunk",
         // Selects DST_SYNC_MODE and the other compile-time compute settings.
         "compute_kernel_config");
 
@@ -152,15 +181,45 @@ struct AllGatherMinimalMatmulAsyncParams {
             this->fsdp_ring_size,
             this->using_persistent_weight_buffer,
             this->fuse_swiglu,
+            this->use_mcast,
+            this->gather_in1,
+            this->transpose_b,
             this->fused_activation,
             this->output_dtype,
+            this->swiglu_last_chunk,
             this->compute_kernel_config);
     }
 };
 
-// The orientation the program is built with. M and N are the matmul's padded row count and weight width.
-inline bool resolve_transpose_core_grid(const AllGatherMinimalMatmulAsyncParams& params, uint32_t M, uint32_t N) {
-    return params.transpose_core_grid.value_or(params.force_transpose || M > N);
+// The orientation the program is built with. M and N are the matmul's padded row count and weight width. Fabric2D
+// only runs the untransposed grid, so it is not picked there automatically.
+inline bool resolve_transpose_core_grid(
+    const AllGatherMinimalMatmulAsyncParams& params, uint32_t M, uint32_t N, bool fabric_2d) {
+    return params.transpose_core_grid.value_or(params.force_transpose || (M > N && !fabric_2d));
+}
+inline bool resolve_transpose_core_grid(
+    const AllGatherMinimalMatmulAsyncParams& params,
+    uint32_t M,
+    uint32_t N,
+    const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    return resolve_transpose_core_grid(
+        params, M, N, tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device)));
+}
+
+// The M, N and K per device the program runs with. With gather_in1 the two tensors are swapped: the gathered one is
+// in1's shard, [K / n, N], or [N, K / n] with transpose_b, and the local one is in0, [M, K]. The program then runs
+// with M and N exchanged: its M is in1's N and its N is in0's M.
+inline bool agmm_stripes_are_rows(const AllGatherMinimalMatmulAsyncParams& params) {
+    return params.gather_in1 && !params.transpose_b;
+}
+inline uint32_t agmm_m(const AllGatherMinimalMatmulAsyncParams& params, const Tensor& gathered) {
+    return agmm_stripes_are_rows(params) ? gathered.padded_shape()[-1] : operations::common::folded_rows(gathered);
+}
+inline uint32_t agmm_n(const AllGatherMinimalMatmulAsyncParams& params, const Tensor& local) {
+    return params.gather_in1 ? operations::common::folded_rows(local) : local.padded_shape()[-1];
+}
+inline uint32_t agmm_k_per_device(const AllGatherMinimalMatmulAsyncParams& params, const Tensor& gathered) {
+    return gathered.padded_shape()[agmm_stripes_are_rows(params) ? -2 : -1];
 }
 
 // Per-chunk widths (elements): explicit `chunk_sizes`, else the uniform N/chunks split.

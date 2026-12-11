@@ -15,7 +15,9 @@
 #include "ttnn/operation.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <numeric>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/types.hpp>
 
 #include "pad.hpp"
@@ -205,7 +207,9 @@ ttnn::Tensor pad_impl(
         if (eq_spans(input_logical_shape, output_padded_shape)) {
             return input_tensor;
         }
-        return input_tensor.pad(ttnn::Shape(output_padded_shape), ttnn::Shape{input_tensor_start}, value);
+        // Tensor::pad keeps the input logical shape; ttnn.pad returns the padded shape as logical, like on device.
+        auto output = input_tensor.pad(ttnn::Shape(output_padded_shape), ttnn::Shape{input_tensor_start}, value);
+        return ttnn::experimental::view(output, output.padded_shape());
     }
 
     // on device
@@ -303,11 +307,14 @@ ttnn::Tensor pad_impl(
                     ShardStrategy::HEIGHT,
                     ShardOrientation::ROW_MAJOR);
 
+                ttsl::SmallVector<uint32_t> height_pad_input_tensor_start{
+                    input_tensor_start[0], input_tensor_start[1], input_tensor_start[2], 0};
+
                 // then pad height
                 auto output_tensor_height_padded = pad_impl(
                     output_tensor_width_padded,
                     output_padded_shape,
-                    input_tensor_start,
+                    height_pad_input_tensor_start,
                     value,
                     use_multicore,
                     memory_config_arg.value_or(height_pad_memory_config));
@@ -579,11 +586,24 @@ ttnn::Tensor invoke_tile(
         }
     }
 
-    const bool pad_upper_dims = !std::equal(
-        requested_logical_shape.view().rbegin() + 2,
-        requested_logical_shape.view().rend(),
-        input_logical_shape.view().rbegin() + 2,
-        input_logical_shape.view().rend());
+    // Encoding to block float zeroes the tile padding of a tensor whose width is not a multiple of a face, so a
+    // nonzero fill of the input's padding would not survive. Pad a bfloat16 copy and encode once at the requested
+    // shape, where only lanes outside the result are padding. Codegen, tried above, composes through bfloat16 the same
+    // way where it applies; the copy here takes the native path that this input would have taken.
+    if (is_block_float(input_tensor.dtype()) && std::bit_cast<uint32_t>(value) != 0 &&
+        input_logical_shape[-1] % tt::constants::FACE_WIDTH != 0) {
+        const ttnn::Tensor decoded =
+            ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        const ttnn::Tensor padded = invoke_tile(
+            decoded, padding_vec, value, use_multicore, memory_config_arg, sub_core_grids, PadRoute::Native);
+        return ttnn::typecast(padded, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+    }
+
+    const bool pad_upper_dims = requested_rank > 2 && !std::equal(
+                                                          requested_logical_shape.view().rbegin() + 2,
+                                                          requested_logical_shape.view().rend(),
+                                                          input_logical_shape.view().rbegin() + 2,
+                                                          input_logical_shape.view().rend());
 
     auto pad_current_tile_dim = [&requested_padded_shape, &input_padded_shape](const int i) {
         return requested_padded_shape[i] == input_padded_shape[i];

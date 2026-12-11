@@ -10,13 +10,13 @@
 #include <string>
 #include <utility>
 
-#include <tt-metalium/allocator.hpp>  // Allocator::get_bank_size (real L1 bank, not nominal l1_size_per_core)
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
+#include <tt-metalium/mesh/allocator.hpp>  // Allocator::get_bank_size (real L1 bank, not nominal l1_size_per_core)
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -44,6 +44,7 @@
 #include "ttnn/operations/experimental/quasar/op_slicing/op_slicing.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 namespace ttnn::operations::conv {
 // get_conv_padded_input_shape_and_mem_config has external linkage but is not declared in
@@ -277,8 +278,7 @@ static std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard
 // QUASAR matmul program config (ttnn::operations::experimental::quasar::matmul) so the 1x1-conv
 // GEMM runs on the quasar matmul/linear instead of the original. Mirrors the shared helper
 // field-for-field; the config structs are identical copies.
-static ttnn::operations::experimental::quasar::matmul::MatmulProgramConfig
-determine_matmul_op_config_from_conv_op_config_qsr(
+ttnn::operations::experimental::quasar::matmul::MatmulProgramConfig determine_matmul_op_config_from_conv_op_config_qsr(
     Conv2dParallelizationConfig conv_parallelization_config,
     Conv2dBlockConfig conv_blocking_config,
     bool height_sharded,
@@ -335,6 +335,7 @@ determine_matmul_op_config_from_conv_op_config_qsr(
 // Mirrors the parallel/block-config derivation inside calculate_L1_usage_for_conv_op so the ACT page count is the
 // one the factory sizes DFB_ACT_RM from (`cb(ACT).num_pages` entries of the ACT_ROW_MAJOR page size).
 static uint32_t block_sharded_act_rm_extra_bytes_qsr(
+    const MeshDevice& device,
     uint32_t batch_size,
     uint32_t in_channels,
     uint32_t out_channels,
@@ -364,8 +365,13 @@ static uint32_t block_sharded_act_rm_extra_bytes_qsr(
     }
     const ShardOrientation shard_orientation =
         conv_config.transpose_shards ? ShardOrientation::COL_MAJOR : ShardOrientation::ROW_MAJOR;
-    const uint32_t input_channels_alignment =
-        get_input_channels_alignment(TensorMemoryLayout::BLOCK_SHARDED, input_layout, false, is_mm_conv, std::nullopt);
+    const uint32_t input_channels_alignment = get_input_channels_alignment(
+        TensorMemoryLayout::BLOCK_SHARDED,
+        input_layout,
+        false,
+        is_mm_conv,
+        std::nullopt,
+        tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment());
     const uint32_t in_channels_aligned = tt::round_up(in_channels, input_channels_alignment);
     const uint32_t output_channels_padded = tt::round_up(out_channels, tt::constants::TILE_WIDTH);
     const ttnn::Shape weights_shape(
@@ -413,6 +419,7 @@ static uint32_t block_sharded_act_rm_extra_bytes_qsr(
         false);
     (void)conv_out_memory_config;
     const std::vector<ttnn::prim::CBInfo> cb_info = ttnn::prim::get_cb_info(
+        device,
         compute_config,
         block_config,
         parallelization_config,
@@ -439,6 +446,7 @@ static uint32_t block_sharded_act_rm_extra_bytes_qsr(
 // Quasar variant of conv2d_utils::determine_conv_config_for_auto_shard: the same selection rule, but the
 // BLOCK_SHARDED candidate is charged for the un-overlapped ACT_ROW_MAJOR DFB this port allocates.
 static Conv2dConfig determine_conv_config_for_auto_shard_qsr(
+    const MeshDevice& device,
     const Conv2dConfig& conv_config,
     bool is_mm_conv,
     uint32_t batch_size,
@@ -470,6 +478,7 @@ static Conv2dConfig determine_conv_config_for_auto_shard_qsr(
         is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
     auto get_l1_usage_for_sharding = [&](TensorMemoryLayout shard_layout) {
         return calculate_L1_usage_for_conv_op(
+            device,
             batch_size,
             in_channels,
             out_channels,
@@ -513,6 +522,7 @@ static Conv2dConfig determine_conv_config_for_auto_shard_qsr(
         return winning_config.conv_config;
     }
     const uint32_t block_act_rm_extra = block_sharded_act_rm_extra_bytes_qsr(
+        device,
         batch_size,
         in_channels,
         out_channels,
@@ -678,6 +688,19 @@ Result conv2d_L1(
 
     const auto compute_grid_size = device->compute_with_storage_grid_size();
 
+    // The Quasar matmul has no width-sharded in0 path, so a 1x1 conv cannot run on a width-sharded input (e.g. a
+    // 2x1 grid, where max_pool2d picks WIDTH_SHARDED). Move it to DRAM interleaved; the conv then runs as an
+    // interleaved matmul, like a 1x1 conv on an interleaved input.
+    if (mm_conv && !conv_config.shard_layout.has_value() && input_tensor.is_sharded() &&
+        input_tensor.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
+        Tensor interleaved_input =
+            ttnn::operations::experimental::quasar::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
+        if (conv_config.deallocate_activation && !input_tensor.memory_config().is_dram()) {
+            input_tensor.deallocate(/*force*/ true);
+        }
+        input_tensor = interleaved_input;
+    }
+
     bool auto_shard = false;
     if (!input_tensor.is_sharded() && !conv_config.shard_layout.has_value()) {
         if (!conv_config.weights_dtype.has_value()) {
@@ -685,6 +708,7 @@ Result conv2d_L1(
         }
         // In this case we deduce the shard layout.
         conv_config = determine_conv_config_for_auto_shard_qsr(
+            *device,
             conv_config,
             mm_conv,
             batch_size,
@@ -723,12 +747,14 @@ Result conv2d_L1(
         mm_conv,
         auto_shard);
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const uint32_t input_channels_alignment = get_input_channels_alignment(
         input_tensor_post_tm.memory_config().memory_layout(),
         input_tensor_post_tm.layout(),
         false,
         mm_conv,
-        input_tensor_post_tm.memory_config());
+        input_tensor_post_tm.memory_config(),
+        device_props.node_local_mem_alignment());
     const uint32_t in_channels_padded = tt::round_up(
         in_channels, get_num_cores_channels_from_parallel_config(parallel_config) * input_channels_alignment);
 
@@ -740,7 +766,8 @@ Result conv2d_L1(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_tensor_post_tm.dtype());
+        input_tensor_post_tm.dtype(),
+        device_props.arch());
 
     auto [opt_conv_op_parallel_config, opt_conv_op_block_config, conv_out_memory_config] = get_conv_configs(
         conv_config,
@@ -1616,15 +1643,15 @@ public:
             pad_right = padding_n4[3];
             input_slice_width_end = input_width;
         }
-        uint32_t input_slice_height = input_slice_height_end - input_slice_height_start;
-        uint32_t input_slice_width = input_slice_width_end - input_slice_width_start;
         uint32_t output_slice_width = output_slice_width_end - output_slice_width_start;
         // Apply width rounding and adjust right padding if necessary
         uint32_t width_rounding_value =
             (conv_config.output_layout == tt::tt_metal::Layout::TILE) ? tt::constants::TILE_HEIGHT : 1;
 
-        bool single_slice =
-            (input_slice_height == std::get<0>(input_shape)) && (input_slice_width == std::get<1>(input_shape));
+        // One slice covering the whole output. Checking the input slice instead is wrong: with a large dilation
+        // on a small input, every output slice can need the whole input.
+        const bool single_slice = output_slice_height_start == 0 && output_slice_height_end == output_height &&
+                                  output_slice_width_start == 0 && output_slice_width_end == output_width;
 
         if (output_slice_width % width_rounding_value != 0 && !single_slice) {
             uint32_t additional_padded_width = width_rounding_value - (output_slice_width % width_rounding_value);
@@ -1677,6 +1704,7 @@ public:
             conv_config.shard_layout = sliced_input_tensor_memory_config.memory_layout();
         }
         auto conv_L1_usage = calculate_L1_usage_for_conv_op(
+            *device,
             batch_size,
             input_channels,
             output_channels,
@@ -1702,6 +1730,7 @@ public:
         // This port materialises the block-sharded ACT_ROW_MAJOR DFB the shared estimate treats as overlapped
         // (see block_sharded_act_rm_extra_bytes_qsr); without it the slicer stops one slice too early.
         const uint32_t block_act_rm_extra = block_sharded_act_rm_extra_bytes_qsr(
+            *device,
             batch_size,
             input_channels,
             output_channels,
@@ -1749,14 +1778,23 @@ public:
         auto [output_slice_height, output_slice_width] = calculate_output_image_size(
             {input_slice_height, input_slice_width}, kernel_size, stride, slice_padding, dilation);
 
-        bool single_slice =
-            (input_slice_height == std::get<0>(input_shape)) && (input_slice_width == std::get<1>(input_shape));
+        // One slice covering the whole output (see get_input_slice_and_padding).
+        const auto [full_output_height, full_output_width] = calculate_output_image_size(
+            std::array<uint32_t, 2>{std::get<0>(input_shape), std::get<1>(input_shape)},
+            kernel_size,
+            stride,
+            padding_n4,
+            dilation);
+        const bool single_slice =
+            std::get<0>(output_slice_start) == 0 && std::get<0>(output_slice_end) == full_output_height &&
+            std::get<1>(output_slice_start) == 0 && std::get<1>(output_slice_end) == full_output_width;
 
         if (!conv_config.shard_layout.has_value()) {
             if (!conv_config.weights_dtype.has_value()) {
                 conv_config.weights_dtype = weight_tensor.dtype();
             }
             conv_config = determine_conv_config_for_auto_shard_qsr(
+                *device,
                 conv_config,
                 false,
                 batch_size,
@@ -1794,7 +1832,8 @@ public:
             false,
             compute_grid_size,
             input_layout,
-            single_slice ? BufferType::L1 : BufferType::DRAM));
+            single_slice ? BufferType::L1 : BufferType::DRAM,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment()));
         return sliced_input_tensor_memory_config;
     }
 

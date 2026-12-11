@@ -674,10 +674,6 @@ TEST_F(FilesystemUtilsTest, CPU_SyncFilesystem_HandlesNonExistentPath) {
 // ============================================================================
 
 TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_RemovesEmptyDirs) {
-    // Create a guard file in temp_dir_ to prevent it from becoming empty
-    // (which would cause the function to try removing temp_dir_ itself)
-    create_test_file("guard.txt", "prevents temp_dir_ removal");
-
     // Create a nested structure: temp_dir_/a/b/c/d/
     std::filesystem::path dir_a = create_test_directory("cleanup_a");
     std::filesystem::path dir_b = dir_a / "b";
@@ -694,13 +690,14 @@ TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_RemovesEmptyDirs) {
     EXPECT_TRUE(std::filesystem::exists(dir_d));
 
     // Remove from the deepest level
-    size_t removed = remove_empty_parent_directories(dir_d);
+    size_t removed = remove_empty_parent_directories(dir_d, temp_dir_);
 
-    // All directories should be removed (they were all empty)
-    // In containerized environments, we may get 3 (stopped at temp_dir_) instead of 4
+    // All directories below temp_dir_ should be removed (they were all empty)
+    // In containerized environments, we may get 3 instead of 4
     // if is_empty returns an error - this is still correct behavior
     EXPECT_GE(removed, 3u);
     EXPECT_LE(removed, 4u);
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_));
 
     // Verify that the directories which were reported as removed no longer exist.
     // We verify from the deepest level (dir_d) up based on actual removed count.
@@ -730,7 +727,7 @@ TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_StopsAtNonEmpty) {
     create_test_file("cleanup_b/b/keep_file.txt", "preserve this");
 
     // Remove from the deepest level
-    size_t removed = remove_empty_parent_directories(dir_d);
+    size_t removed = remove_empty_parent_directories(dir_d, temp_dir_);
 
     // Should remove c and d, but stop at b (has a file)
     EXPECT_EQ(removed, 2);
@@ -744,7 +741,7 @@ TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_HandlesNonExistentP
     // Test with a non-existent path - should not crash
     std::filesystem::path non_existent = temp_dir_ / "does_not_exist" / "subdir";
 
-    size_t removed = remove_empty_parent_directories(non_existent);
+    size_t removed = remove_empty_parent_directories(non_existent, temp_dir_);
 
     // Nothing removed since path doesn't exist
     EXPECT_EQ(removed, 0);
@@ -757,15 +754,15 @@ TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_HandlesSingleEmptyD
     // Sync to ensure directory is fully committed (important in containerized/CI environments)
     sync_filesystem(single_dir);
 
-    size_t removed = remove_empty_parent_directories(single_dir);
+    size_t removed = remove_empty_parent_directories(single_dir, temp_dir_);
 
-    // Should remove at least the single directory
-    // The function may stop at temp_dir_ if is_empty returns an error
-    EXPECT_GE(removed, 0u);
-    // If the directory was removed, verify it no longer exists
+    // The function may remove nothing if is_empty returns an error, but must never go past temp_dir_
+    EXPECT_LE(removed, 1u);
     if (removed > 0) {
         EXPECT_FALSE(std::filesystem::exists(single_dir));
     }
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_));
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_.parent_path()));
 }
 
 TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_HandlesDirWithFiles) {
@@ -773,11 +770,67 @@ TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_HandlesDirWithFiles
     std::filesystem::path dir_with_file = create_test_directory("with_file");
     create_test_file("with_file/test.txt", "content");
 
-    size_t removed = remove_empty_parent_directories(dir_with_file);
+    size_t removed = remove_empty_parent_directories(dir_with_file, temp_dir_);
 
     // Nothing removed since directory has files
     EXPECT_EQ(removed, 0);
     EXPECT_TRUE(std::filesystem::exists(dir_with_file));
+}
+
+TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_StopsAtBoundary) {
+    std::filesystem::path boundary = create_test_directory("bound");
+    std::filesystem::path deep = boundary / "x" / "y";
+    std::filesystem::create_directories(deep);
+    sync_filesystem(deep);
+
+    size_t removed = remove_empty_parent_directories(deep, boundary);
+
+    EXPECT_LE(removed, 2u);
+    if (removed == 2) {
+        EXPECT_FALSE(std::filesystem::exists(boundary / "x"));
+    }
+    EXPECT_TRUE(std::filesystem::exists(boundary));
+}
+
+TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_StopsAtBoundaryWithTrailingSeparator) {
+    std::filesystem::path deep = create_test_directory("trailing/x");
+    sync_filesystem(deep);
+
+    size_t removed = remove_empty_parent_directories(deep / "", temp_dir_ / "trailing" / "");
+
+    EXPECT_LE(removed, 1u);
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_ / "trailing"));
+}
+
+TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_PathEqualToBoundaryRemovesNothing) {
+    std::filesystem::path dir = create_test_directory("same");
+
+    size_t removed = remove_empty_parent_directories(dir, dir);
+
+    EXPECT_EQ(removed, 0);
+    EXPECT_TRUE(std::filesystem::exists(dir));
+}
+
+TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_PathOutsideBoundaryRemovesNothing) {
+    std::filesystem::path outside = create_test_directory("outside/empty");
+    std::filesystem::path boundary = create_test_directory("elsewhere");
+
+    EXPECT_EQ(remove_empty_parent_directories(outside, boundary), 0);
+    EXPECT_TRUE(std::filesystem::exists(outside));
+
+    // A path that is the boundary's ancestor is outside too
+    EXPECT_EQ(remove_empty_parent_directories(temp_dir_, boundary), 0);
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_));
+}
+
+TEST_F(FilesystemUtilsTest, CPU_RemoveEmptyParentDirectories_DotDotEscapingBoundaryRemovesNothing) {
+    std::filesystem::path boundary = create_test_directory("jail");
+    std::filesystem::path sibling = create_test_directory("sibling/empty");
+
+    size_t removed = remove_empty_parent_directories(boundary / ".." / "sibling" / "empty", boundary);
+
+    EXPECT_EQ(removed, 0);
+    EXPECT_TRUE(std::filesystem::exists(sibling));
 }
 
 // Tests with NFS safety mode enabled.
@@ -858,22 +911,19 @@ TEST_F(FilesystemUtilsNfsSafetyTest, CPU_SafeHardLinkOrCopy) {
 }
 
 TEST_F(FilesystemUtilsNfsSafetyTest, CPU_RemoveEmptyParentDirectories) {
-    // Create a guard file in temp_dir_ to prevent it from becoming empty
-    // (which would cause the function to try removing temp_dir_ itself)
-    create_test_file("nfs_guard.txt", "prevents temp_dir_ removal");
-
     auto deep = temp_dir_ / "nfs_a" / "nfs_b" / "nfs_c";
     std::filesystem::create_directories(deep);
 
     // Sync to ensure directories are fully committed (important in containerized/CI environments)
     sync_filesystem(deep);
 
-    size_t removed = remove_empty_parent_directories(deep);
+    size_t removed = remove_empty_parent_directories(deep, temp_dir_);
 
     // All 3 directories should be removed (nfs_c, nfs_b, nfs_a)
     // In containerized environments, we may get 2 instead of 3 if is_empty fails
     EXPECT_GE(removed, 2u);
     EXPECT_LE(removed, 3u);
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_));
 
     // Verify that the directories which were reported as removed no longer exist.
     // We verify from the deepest level based on actual removed count.

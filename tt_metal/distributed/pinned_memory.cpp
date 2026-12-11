@@ -14,14 +14,14 @@
 #include <unistd.h>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_event.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
-#include <tt-umd/chip_helpers/sysmem_buffer.hpp>
-#include "impl/dispatch/system_memory_manager.hpp"
+#include <tt-umd/system_memory/sysmem_buffer.hpp>
+#include "impl/dispatch/host_cq.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
@@ -119,9 +119,9 @@ void PinnedMemoryImpl::initialize_from_devices(
         unique_mmio_devices.insert(mmio_device_id);
     }
 
-    // MockChip has no SysmemManager, so there is nothing to map: keep the host pointer and let
+    // MockChip has no system memory allocator, so there is nothing to map: keep the host pointer and let
     // device/NOC queries return dummies (see get_device_addr / get_noc_addr). Mock only, not
-    // is_mock_or_emulated() — SWEmuleChip has a real SimulationSysmemManager, and a dummy address
+    // is_mock_or_emulated() — SWEmuleChip has a real allocator, and a dummy address
     // would strand the host-facing socket counters an emulated kernel writes back.
     if (cluster.get_target_device_type() == tt::TargetDevice::Mock) {
         is_mock_ = true;
@@ -330,8 +330,7 @@ void PinnedMemoryImpl::add_barrier_event(const distributed::MeshEvent& event) {
         bool all_devices_completed = true;
         for (const auto& coord : event.impl().device_range()) {
             auto* physical_device = event.device()->impl().get_device(coord);
-            if (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
-                event.impl().id()) {
+            if (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
                 all_devices_completed = false;
                 break;
             }

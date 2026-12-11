@@ -22,7 +22,7 @@ from tests.ttnn.nightly.unit_tests.operations.matmul.test_matmul_1d_gather_in0 i
     round_up,
 )
 from tracy import signpost
-from models.demos.llama3_70b_galaxy.tt.prefetcher_common import get_core_ranges
+from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import get_core_ranges
 
 # Re-exported so the existing callers keep importing them from here; they live in a leaf
 # module so tests that only need them can avoid this file's import chain.

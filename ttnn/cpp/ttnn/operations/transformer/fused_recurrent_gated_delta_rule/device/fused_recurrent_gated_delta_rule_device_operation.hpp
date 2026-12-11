@@ -7,7 +7,7 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
@@ -35,13 +35,23 @@ std::vector<Tensor> fused_recurrent_gated_delta_rule(
     const Tensor& q,
     const Tensor& k,
     const Tensor& v,
-    const Tensor& decay,
+    const Tensor& g,
     const Tensor& beta,
     const std::optional<Tensor>& initial_state,
     const std::optional<Tensor>& initial_state_block_idx,
+    const std::optional<Tensor>& output_tensor,
+    uint32_t B,
+    uint32_t H,
+    uint32_t HV,
     uint32_t T,
     bool output_final_state,
     bool output_per_token_state,
+    bool inplace_final_state,
+    bool use_qk_l2norm_in_kernel,
+    float scale,
+    uint32_t num_slices,
+    uint32_t units_per_core,
+    uint32_t num_cores,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config);
 

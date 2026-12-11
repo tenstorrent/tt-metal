@@ -24,6 +24,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
+    flat_axes,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -110,6 +111,7 @@ def generate_qsr_transpose_dest_combinations(
             [32, 128],  # 4 tiles → 1 block (fills half-dest exactly)
             [32, 256],  # 8 tiles → 2 blocks (1 bank switch)
             [64, 192],  # 12 tiles → 3 blocks (2 bank switches)
+            [32, 512],  # 16 tiles → 4 blocks, the 32-bit tile count WH/BH perf runs
         ],
         (DestAccumulation.Yes, DestSync.Full): [
             [32, 32],  # 1 tile  → 1 block
@@ -189,26 +191,31 @@ PERF_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
 )
 
 
-@pytest.mark.quasar
-@parametrize(
-    formats_dest_acc_sync_transpose_dims=generate_qsr_transpose_dest_combinations(
-        TRANSPOSE_DEST_FORMATS
-    ),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
+# Column names of the tuples ``generate_qsr_transpose_dest_combinations`` returns.
+TRANSPOSE_DEST_FLAT_NAMES = (
+    "formats",
+    "dest_acc",
+    "dest_sync",
+    "math_transpose_faces",
+    "input_dimensions",
 )
-def test_transpose_dest_quasar(
-    formats_dest_acc_sync_transpose_dims,
+ALL_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
+    TRANSPOSE_DEST_FORMATS
+)
+
+
+def run_transpose_dest(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
     run_types,
     loop_factor,
     *,
     is_perf=False,
     perf_report=None,
 ):
-    (formats, dest_acc, dest_sync, math_transpose_faces, input_dimensions) = (
-        formats_dest_acc_sync_transpose_dims
-    )
-
     data_copy_type = DataCopyType.A2D
     tile_rows, tile_cols = TILE_DIMENSIONS
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
@@ -369,3 +376,67 @@ def test_transpose_dest_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
+
+
+_FLOAT_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_COMBINATIONS
+    if not combo[0].input_format.is_integer()
+]
+_INT_COMBINATIONS = [
+    combo
+    for combo in ALL_TRANSPOSE_DEST_COMBINATIONS
+    if combo[0].input_format.is_integer()
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _FLOAT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_float_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(TRANSPOSE_DEST_FLAT_NAMES, _INT_COMBINATIONS),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_transpose_dest_int_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    math_transpose_faces,
+    input_dimensions,
+    run_types,
+    loop_factor,
+):
+    run_transpose_dest(
+        formats,
+        dest_acc,
+        dest_sync,
+        math_transpose_faces,
+        input_dimensions,
+        run_types,
+        loop_factor,
+    )

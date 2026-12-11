@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/channel_trimming_import.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/channel_trimming_report.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include <tt_stl/assert.hpp>
@@ -61,7 +61,8 @@ StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]
         .max_sender_counts = max_senders,
         .max_receiver_counts = max_receivers,
         .vc2_present = intermesh_vc_config_.requires_vc2,
-        .tensix_relay_present = fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::UDM};
+        .tensix_relay_present = fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::UDM,
+        .vc2_forwards = intermesh_vc_config_.vc2_forwards};
     return make_stream_assignment(stream_requirements(placement, plan));
 }
 
@@ -110,6 +111,7 @@ void FabricBuilderContext::compute_max_channel_counts() {
 
     // Always have MESH routers
     bool intermesh_vc_config_active = intermesh_vc_config_.requires_vc1 || intermesh_vc_config_.requires_vc2 ||
+                                      intermesh_vc_config_.requires_host_rdma ||
                                       intermesh_vc_config_.intermesh_vc_disabled;
     possible_shapes.push_back(router_vc_shape(
         topology,
@@ -141,6 +143,16 @@ void FabricBuilderContext::compute_max_channel_counts() {
             intermesh_vc_config_active ? &intermesh_vc_config_ : nullptr));
     }
 
+    // An inter-domain router may sit on a Z port (perimeter ports are found after this): VC0 from the worker and every
+    // cardinal, VC1 from every cardinal; and its landings are one more VC2 producer for each router beside it.
+    if (intermesh_vc_config_.vc2_forwards) {
+        RouterVcShape perimeter = possible_shapes.front();
+        perimeter.sender_counts[0] = boundary_vc0_sender_count();
+        perimeter.sender_counts[1] = intermesh_vc_config_.requires_vc1 ? boundary_vc1_sender_count() : 0;
+        perimeter.sender_counts[2] = builder_config::num_sender_channels_vc2_forwarding;
+        possible_shapes.push_back(perimeter);
+    }
+
     // Compute max channel counts across all router families in this fabric
     max_sender_channels_per_vc_.fill(0);
     max_receiver_channels_per_vc_.fill(0);
@@ -152,6 +164,15 @@ void FabricBuilderContext::compute_max_channel_counts() {
             max_receiver_channels_per_vc_[vc] =
                 std::max(max_receiver_channels_per_vc_[vc], static_cast<std::size_t>(shape.receiver_counts[vc]));
         }
+    }
+
+    // An inter-domain router that takes a relay (a down link on its side, scenario 1) or a split (an aux router,
+    // scenario 3) has one more VC0 sender, its relay sender. This is the fabric's capacity only: each router is laid
+    // out from its own channels (the graph's counts), so a router without a relay sender has no slots for one.
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
+        is_2D_topology(fabric_context_.get_fabric_topology())) {
+        max_sender_channels_per_vc_[0] =
+            std::max(max_sender_channels_per_vc_[0], builder_config::num_sender_channels_2d_vc0_inter_domain);
     }
 }
 
@@ -168,6 +189,12 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
         "TT_METAL_FABRIC_TRIMMING_OVERRIDE and TT_METAL_ENABLE_CHANNEL_TRIMMING_CAPTURE are mutually exclusive. "
         "Capture mode instruments routers to record usage; override mode applies forced channel settings. "
         "Enable only one at a time.");
+    TT_FATAL(
+        !(rtoptions.get_fabric_inter_domain() &&
+          (rtoptions.has_fabric_trimming_profile() || rtoptions.has_fabric_trimming_override() ||
+           rtoptions.get_enable_channel_trimming_capture())),
+        "Channel trimming isn't supported with TT_METAL_FABRIC_INTER_DOMAIN yet: its routers have more sender channels "
+        "than the trimming records hold.");
     if (rtoptions.has_fabric_trimming_profile()) {
         // Multi-rank: the profile path may be a directory of per-rank captures; each rank
         // resolves and loads only its own file (override lookups are per-local-router).
@@ -195,19 +222,20 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
     // Compute max channel counts for this fabric instance
     compute_max_channel_counts();
 
-    // Create configs using computed max
-    router_config_ = create_edm_config();
-    for (size_t direction = 0; direction < eth_chan_directions::COUNT; direction++) {
-        router_with_mux_config_[direction] =
-            create_edm_config(FabricTensixConfig::MUX, static_cast<eth_chan_directions>(direction));
-    }
-
     tensix_config_ = nullptr;
 
-    // Populate immutable per-mesh assignments before concurrent per-device kernel creation reads them.
-    const auto& control_plane = fabric_context.get_control_plane();
-    for (const auto mesh_id : control_plane.get_local_mesh_id_bindings()) {
-        stream_assignments_.emplace(mesh_id, compute_stream_assignment(mesh_id));
+    if (!fabric_context.get_control_plane().fabric_uses_flat_addressing()) {
+        router_config_ = create_edm_config();
+        for (size_t direction = 0; direction < eth_chan_directions::COUNT; direction++) {
+            router_with_mux_config_[direction] =
+                create_edm_config(FabricTensixConfig::MUX, static_cast<eth_chan_directions>(direction));
+        }
+
+        // Populate immutable per-mesh assignments before concurrent per-device kernel creation reads them.
+        const auto& control_plane = fabric_context.get_control_plane();
+        for (const auto mesh_id : control_plane.get_local_mesh_id_bindings()) {
+            stream_assignments_.emplace(mesh_id, compute_stream_assignment(mesh_id));
+        }
     }
 
     // Initialize per-device build state
@@ -227,6 +255,7 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .fabric_tensix_config = fabric_tensix_config,
         .direction = direction,
         .arch = fabric_context_.get_hal().get_arch(),
+        .vc2_forwards = intermesh_vc_config_.vc2_forwards,
     };
 
     // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
@@ -395,13 +424,36 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
 
     // VC2 is independent of VC1 — only requires: RT option + Blackhole + no UDM/mux + 2D topology
     // (2D topology check happens in initialize_vc2_mappings, not here)
-    if (fabric_context_.get_rtoptions().get_enable_fabric_vc2()) {
+    if (fabric_context_.get_rtoptions().get_enable_fabric_vc2() ||
+        fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
         auto arch = fabric_context_.get_hal().get_arch();
         auto tensix_config = fabric_context_.get_fabric_tensix_config();
         bool is_blackhole = (arch == tt::ARCH::BLACKHOLE);
         bool is_udm_mode = (tensix_config == FabricTensixConfig::UDM);
         bool is_mux_extension = (tensix_config == FabricTensixConfig::MUX);
         config.requires_vc2 = is_blackhole && !is_udm_mode && !is_mux_extension;
+    }
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
+        TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
+        config.vc2_forwards = true;
+    }
+
+    if (fabric_context_.get_rtoptions().get_enable_fabric_host_rdma()) {
+        TT_FATAL(
+            fabric_context_.get_hal().get_arch() == tt::ARCH::BLACKHOLE,
+            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is supported on Blackhole only");
+        TT_FATAL(
+            fabric_context_.is_2D_routing_enabled(),
+            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is supported on 2D fabrics only");
+        TT_FATAL(
+            !fabric_context_.get_rtoptions().get_fabric_graph_builder(),
+            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with TT_METAL_FABRIC_GRAPH_BUILDER");
+        const auto tensix_config = fabric_context_.get_fabric_tensix_config();
+        TT_FATAL(
+            tensix_config == FabricTensixConfig::DISABLED,
+            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with the Tensix {} extension",
+            tensix_config == FabricTensixConfig::UDM ? "UDM" : "mux");
+        config.requires_host_rdma = true;
     }
 
     // The fabric router runs neither Tensix extension (mux, UDM) with an inter-mesh VC.
