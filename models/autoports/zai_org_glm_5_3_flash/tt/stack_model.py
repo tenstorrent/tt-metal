@@ -1638,10 +1638,11 @@ class StackBackend(ModelBackend):
         return int(getattr(embed, "extra_rows", 0)) if embed is not None else 0
 
     def stage_mm_rows(self, rows: torch.Tensor) -> int:
-        """ModelBackend.stage_mm_rows: a chunk's image feature rows into the table's extra rows (MkEmbed.stage: host
-        write + SlotOps copy on the command queue, behind the previous chunk's replay) -> V, the id of rows[0]; the
-        generator remaps the chunk's image positions to V + j, which the TP prefill's ttnn.embedding (inside the
-        bucket's trace) and the decode-program embed read like any token. The device is settled first: the previous
+        """ModelBackend.stage_mm_rows: a chunk's image feature rows (or a packed replay's image segments' rows, in
+        segment order) into the table's extra rows (MkEmbed.stage: host write + SlotOps copy on the command queue,
+        behind the previous replay) -> V, the id of rows[0]; the generator remaps the image positions to V + j, which
+        the TP prefill's ttnn.embedding (inside the bucket's or the packed key's trace: TPPrefill.embed) and the
+        decode-program embed read like any token. The device is settled first: the previous
         chunk (a head-less replay is only enqueued) may still embed from the rows the copy rewrites, and after trace
         replays an eager program's go-wait can pass early (TPPrefill.quiesce); GLM53_STACK_MM_SYNC=0 relies on the
         command queue's order alone"""
@@ -2457,7 +2458,7 @@ class StackBackend(ModelBackend):
         eager forward each, before any capture); its traces are captured with the full-width decode trace"""
         self._kv = kv
         if os.environ.get("GLM53_STACK_PREFILL", "decode") == "tp" and getattr(self, "tpp", None) is None:
-            from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import TPPrefill
+            from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import KPOOL, POOL_PAGE, TPPrefill
 
             # default 256 / 512 / 2,048 (coordinator 2026-10-22 15:50Z): every bucket sequence-parallel at TP8 (256 = 32 x 8),
             # so a prompt's bucket MODE never flips between its solo and its grouped (packed / batched) admission
@@ -2466,8 +2467,11 @@ class StackBackend(ModelBackend):
             if self.tpp.has_dsa() and os.environ.get("GLM53_DSA_EXPORT_STAGE_TILES"):
                 self._ensure_dsa_stage(kv)  # explicit: the DSA host export's staging, before any capture
             # the generator refuses continuation starts the prefill's SDPA cannot take (q 128: 128-aligned chunks; the
-            # vLLM plugin's tt.prefill_chunk_alignment is 128 in the served config)
-            self.continuation_align = max(BLOCK_SIZE, self.tpp.start_align)
+            # vLLM plugin's tt.prefill_chunk_alignment is 128 in the served config) and, with the sparse_dsa prefill,
+            # starts off the pooled-key store's 128-token pages (TPPrefill.write_inputs: a chunk starts on one) -- the
+            # vLLM adapter keeps an image prompt's continuations on this grid
+            self.continuation_align = max(BLOCK_SIZE, self.tpp.start_align,
+                                          KPOOL * POOL_PAGE if self.tpp.has_dsa() else BLOCK_SIZE)  # fmt: skip
             # PREFILL MEGAKERNEL stack (tt/pmk_stack.py, Stage 16 B5): GLM53_PMK_LAYERS = n -> layers [0, n) of every
             # planned bucket run as persistent programs inside the bucket trace (built here, inside the backend build
             # window, so a resident image replays its uploads; the compile launches below are the programs' first
@@ -3016,6 +3020,19 @@ class StackBackend(ModelBackend):
                 rows += int(tpp.mtp_req["rows"])
             tpp.mtp_req = None
         return rows
+
+    def mtp_armed_ids(self, slot: int):
+        """the ids the MTP-cache fill armed for `slot` reads (arm_mtp_prefill's copy, mutable), or None (not armed).
+        Glm53Generator._mm_stage writes an image prompt's staged extra-row ids at its image positions, so the fill
+        embeds the feature rows the chunk's own lookup reads (GLM53_STACK_MM=1)."""
+        tpp = getattr(self, "tpp", None)
+        req = getattr(tpp, "mtp_req", None) if tpp is not None else None
+        if isinstance(req, dict) and "slots" in req:  # GLM53_SPEC_MULTI: one armed request per group base
+            req = req["slots"].get(int(slot))
+        if req is not None and int(req["slot"]) == int(slot):
+            return req["ids"]
+        a = getattr(self, "_mtp_pf", None)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
+        return a["ids"] if a is not None and int(a["slot"]) == int(slot) else None
 
     def _mtp_prefill_chunk(self, slot: int, chunk_start: int, n_valid: int, bucket) -> None:
         """after a TP prefill chunk's replay (bucket = TPPrefill.prefill's): its MTP rows (generator.mtp_prefill_span)

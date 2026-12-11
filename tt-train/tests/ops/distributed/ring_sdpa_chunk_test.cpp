@@ -61,7 +61,7 @@ uint32_t ring_axis_of(const tt::tt_metal::distributed::MeshShape& shape) {
     return axis;
 }
 
-class RingSDPAChunkTest : public ttml::test_utils::SystemMeshSuiteFixture {};
+class SystemMeshRingSDPAChunkTest : public ttml::test_utils::SystemMeshSuiteFixture {};
 
 xt::xarray<float> uniform(const std::array<size_t, 4>& shape, float bound, uint32_t seed) {
     return ttml::test_utils::round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(shape, -bound, bound, seed));
@@ -397,7 +397,7 @@ auto launch_bw_kv(
 }  // namespace
 
 // ZigZag forward: each device writes only its assigned chunk, correct on cache miss and hit.
-TEST_F(RingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
+TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
     const auto ring = ring_setup();
     for_each_direction_step_and_pass(
         ring,
@@ -429,7 +429,7 @@ TEST_F(RingSDPAChunkTest, ZigZagForwardBindsAssignedChunkPerDevice) {
 }
 
 // ZigZag backward: each device writes only its assigned chunk's grads, correct on cache miss and hit.
-TEST_F(RingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
+TEST_F(SystemMeshRingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
     const auto ring = ring_setup();
 
     for_each_direction_step_and_pass(
@@ -463,7 +463,7 @@ TEST_F(RingSDPAChunkTest, ZigZagBackwardBindsAssignedChunkPerDevice) {
 
 // Contiguous causal: executing devices are correct, skipped devices leave caller outputs and grads untouched, on cache
 // miss and hit.
-TEST_F(RingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutputsAndGrads) {
+TEST_F(SystemMeshRingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutputsAndGrads) {
     const auto ring = ring_setup();
     for_each_direction_step_and_pass(
         ring,
@@ -490,7 +490,7 @@ TEST_F(RingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutputsAndGrad
 }
 
 // Each op rejects an empty list, a chunk count that does not match the mode, and ZigZag at step 0 or unmasked.
-TEST_F(RingSDPAChunkTest, ValidationRejectsChunkListsThatDoNotFitTheCall) {
+TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsChunkListsThatDoNotFitTheCall) {
     const auto ring = ring_setup();
     const auto data = make_chunk_inputs(4242U);
     const std::vector<ttml::metal::RingSDPAFwChunk> fw_chunks{upload_fw_chunk(data[0]), upload_fw_chunk(data[1])};
@@ -520,7 +520,7 @@ TEST_F(RingSDPAChunkTest, ValidationRejectsChunkListsThatDoNotFitTheCall) {
 }
 
 // A chunk whose shape or memory config differs from chunk 0 is rejected.
-TEST_F(RingSDPAChunkTest, ValidationRejectsChunksWhoseSpecsDifferFromChunkZero) {
+TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsChunksWhoseSpecsDifferFromChunkZero) {
     const auto ring = ring_setup();
     const auto data = make_chunk_inputs(4244U);
     const auto fw_chunk = upload_fw_chunk(data[0]);
@@ -669,7 +669,7 @@ void expect_bw_keeps_caller_labels(
 }  // namespace
 
 // The ops return the caller's buffers: TTNN must not relabel them with the label it merges from the inputs.
-TEST_F(RingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {
+TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {
     const auto ring = ring_setup();
     ttml::autograd::ctx().get_device().clear_program_cache();
     std::vector<ttnn::Tensor> keep_alive;

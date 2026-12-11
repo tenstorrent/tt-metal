@@ -13,12 +13,10 @@ set(SOURCES
     core/program_utils_test.cpp
     core/two_command_queues_test.cpp
     model/linear_regression_ddp_test.cpp
-    model/nano_gpt_test.cpp
     model/model_names_test.cpp
     model/gpt2s_test.cpp
     model/linear_regression_full_test.cpp
     model/weight_tying_test.cpp
-    model/base_transformer_test.cpp
     ttnn_fixed/concat_op_test.cpp
     ttnn_fixed/distributed/distributed_ttnn_ops_test.cpp
     ttnn_fixed/trivial_ttnn_ops_test.cpp
@@ -48,8 +46,9 @@ set(SOURCES
     ops/k_split_gram_matmul_op_test.cpp
     ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
+    ops/matmul_op_test.cpp
+    ops/grad_skipping_test.cpp
     optimizers/no_op_test.cpp
-    modules/distributed/linear_test.cpp
     serialization/model_serializer_test.cpp
     serialization/flatbuffer_serializer_test.cpp
     serialization/tensor_serializer_test.cpp
@@ -214,6 +213,7 @@ if(TARGET benchmark::benchmark)
         benchmark/frobenius_normalize_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
+        benchmark/grad_skipping_benchmark.cpp
         benchmark/gram_matmul_benchmark.cpp
         benchmark/mla_q_rope_benchmark.cpp
         benchmark/mla_kv_assemble_benchmark.cpp

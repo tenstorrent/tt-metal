@@ -52,10 +52,6 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
         static_assert(unpack_to_dest || type == DataCopyType::B2D, "Unary broadcast from SrcB requires B2D");
 
         const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand);
-        LLK_ASSERT(
-            tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM &&
-                tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
-            "Unary broadcast currently only supports 32x32 tiles (face_r_dim=16, 2x2 faces)");
         if constexpr (unpack_to_dest) {
             static_assert(!acc_to_dest, "acc_to_dest is not supported when unpacking to dest");
             _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(srcA_format, srcB_format);

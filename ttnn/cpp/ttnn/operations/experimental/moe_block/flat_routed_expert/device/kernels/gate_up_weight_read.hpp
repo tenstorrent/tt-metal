@@ -62,7 +62,11 @@ struct GateUpWeightReads {
         while (iss < total && iss - done < depth && *grant >= iss / pieces + 1) {
             const uint32_t v = loads[l];
             const uint32_t src = base + ((v & 0xFF) * per_e + ce) * chunk + pc * pbytes;
-            const uint32_t dst = land + (((v >> 8) & 0xFF) * per_e + ce) * blk + pc * pbytes;
+            // (a ring that is not whole experts is a stream ring: loads land in stream order, wrapping around it)
+            constexpr uint32_t ring_blocks = flat_options::gate_up_weight_ring_blocks;
+            constexpr bool stream_ring = ring_blocks % flat_options::gate_up_blocks_per_expert != 0;
+            const uint32_t slot = stream_ring ? (l * per_e + ce) % ring_blocks : ((v >> 8) & 0xFF) * per_e + ce;
+            const uint32_t dst = land + slot * blk + pc * pbytes;
             noc_async_read_set_trid(kGateUpReadFirstTrid + ri);
             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, pbytes);
             ++iss;
