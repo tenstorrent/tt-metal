@@ -178,9 +178,10 @@ using namespace ckernel::sfpu;
 
 #ifdef SRCS_FORCED_AHEAD_NOPS
 // The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
-// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
-// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
-// release (calculate()) run unchanged.
+// the code under test: it issues the unpacks as the layout's schedule says (16-bit: the in0 unpack of slice g+2 first,
+// so its SrcS write meets the bank slice g still holds; 32-bit: the pair of slice g+3 after load()) while the SFPU
+// thread waits in the NOPs. A wrong result means the SrcS write did not hold. Layouts without a split release
+// (calculate()) run unchanged.
 template <typename AddOp>
 struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
 {
