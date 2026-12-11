@@ -27,23 +27,9 @@ with 7, 8 or 12 (7 or 8 on Wormhole):
 pytest --disable-warnings models/demos/metal_BERT_large_11/demo/demo.py::test_demo -k BATCH_SIZE
 ```
 
-For each input, the demo logs the context, the question and the answer. With `-k batch_12` on a
-Blackhole P100 it answers the twelve questions of `demo/input_data.json` as follows:
-
-| Question | Answer |
-|---|---|
-| What discipline did Winkelmann create? | scientific archaeology |
-| Who ruled the duchy of Normandy | Richard I |
-| Who does a gender pay gap tend to favor? | males |
-| How were Huguenot settlers assimilated into North American society at large? | The Huguenots adapted quickly and often married outside their immediate French communities |
-| Who analyzes rock samples from drill cores in the lab? | biostratigraphers |
-| What is the process in which neutrophils move towards the site of inflammation called? | chemotaxis |
-| When did the Democratic Republic of Afghanistan collapse? | 1992 |
-| What is the main component of the aboral organ? | statocyst |
-| what is Rothko best known for? | color field paintings |
-| What symptoms a malignant narcissist might exhibit in addition to the symptoms of a NPD patient? | paranoia |
-| When was the Hashemite Arab Federation formed? | six months earlier |
-| What allows Tasmanian devil to generate strong bites? | large head and neck |
+For each input, the demo logs the context, the question and the answer: the span of the context
+that the model's start and end logits select. It then logs the preprocessing, weight-transfer,
+compile and inference times and the inference throughput in inputs per second.
 
 To answer other questions, replace the entries of `demo/input_data.json`; the demo takes the first
 `BATCH_SIZE` of them.
