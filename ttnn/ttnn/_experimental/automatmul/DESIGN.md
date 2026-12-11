@@ -6426,7 +6426,7 @@ runs whose 1D il read prices run (`il_applies()`: il weights and in-place weight
 | base (ILFAST 8280e9a) | 232 / 1395 / 5027 | 6549 / 33131 / 146678 | - |
 | 1 out_write_loads | 193 / 873 / 3021 | (not rerun) | bit-identical, 310 non-il runs |
 | 2 grid branch and bound | 83 / 199 / 660 | 6539 / 31446 / 142304 | bit-identical, 332 runs |
-| 3 channel rates (progressive filling) | 22 / 96 / 449 | 6185 / 30629 / 142060 | same picks (332); price changed on 67 + 2 runs, <= 3.6e-5 |
+| 3 channel rates (rule R) | 22 / 96 / 449 | 6185 / 30629 / 142060 | same picks (332); price changed on 67 + 2 runs, <= 3.6e-5 |
 
 **Step 1, `cost2d::out_write_loads` (exact).** It was a static `std::map` keyed by a tuple holding the die's column
 vector, under a mutex. Most of its time was not the lookup but its misses: one per (chunk shape, pcm, pcn), each
@@ -6468,30 +6468,35 @@ bit-identical on all 332 runs. l70_ff2_p4k (Galaxy, prepared): 5.03 s -> 0.12 s,
 
 **Step 3, the weight responses' channel rates (D).** `channel_rates` (BANDS: every lower bound and every simulated
 clock) shared the weight responses' NoC links by `noc::portfair`, a damped fixed point (r <- (r + offer) / 2, 40
-rounds, 1e-3 B/clk): 2.6 ms a call, about 80 % of a BANDS decode shape's planning. Now `noc::maxmin_fill`: exact
-progressive filling (every unfrozen flow rises together; a link that fills freezes its unfrozen flows; a flow freezes
-at its demand), at most one step per link, memoised per thread on (NoC, every reader's bank and physical core in
-order, the channel cap at 1/256 B/clk), so the lower bound, the clock iterations at the same clock and every variant
-on the same readers share one solve. The standing request queues (ISR-6 `standing_requests`, `door_vcs`) and each
-reader's response links holding them depend on neither the clock nor the rates: memoised on the readers too.
+rounds, 1e-3 B/clk): 2.6 ms a call, about 80 % of a BANDS decode shape's planning. Now `noc::rule_r`, the measured
+merge rule R (DESIGN.md 2.33, IBW-1 round 10, row probe exabox 270148): every router output serves its active input
+ports by flit-level round robin, so a link's capacity is water-filled over its input ports (a port gets at most what
+arrives on it; what it cannot use goes to the others) and a port's grant is split over its flows in proportion to the
+rates they arrive with: a port's flows keep their upstream shares downstream. Walked link by link along the routes
+from the flows' demands (the channel pseudo-link first: its one port splits the channel equally); on the torus a link
+can lie downstream of itself through other flows (row 11 below), so the walk repeats until no rate changes (rates
+only fall; it settles in a few passes). Memoised per thread on (NoC, every reader's bank and physical core in order,
+the channel cap at 1/256 B/clk): the lower bound, the clock iterations at the same clock and every variant on the same
+readers share one walk. The standing request queues (ISR-6 `standing_requests`, `door_vcs`) and each reader's
+response links holding them depend on neither the clock nor the rates: memoised on the readers too.
 
-Check against portfair at F_MAX and F_MIN on every BANDS plan of the non-il suite (29750 plans x 3 clocks): the
-per-bank rates do **not** agree to 1e-3 B/clk (7922 plans differ by more than 0.01, 6829 by more than 0.1, worst 18
-B/clk; portfair run to 4000 rounds gives the same values as at 40, so it had converged). Mechanism: portfair's fixed
-point is not unique on these routes. Galaxy bias_m32: bank 0's door (0,11) injects its 4 responses where bank 4's 3
-responses pass on row 11 (link (0,11)->(1,11), two input ports); the next link (1,11)->(2,11) carries all 7 from one
-port. Port-fair at the first link with flow-fair within one port at the second is satisfied by every split with bank
-4's total T in [27.43, 32] B/clk (bank 0 gets 64 - T): the damped iteration stops at T = 29.17 (a point fixed by its
-starting point and damping, not by a mechanism), progressive filling gives T = 27.43 (all 7 at 64 / 7), and the
-routers' own round robin between the first link's two input ports would give 32 (a third model, not priced here: a
-port's flows keep their upstream shares downstream, which neither portfair nor max-min represents). What the prices
-see is min(channel, the bank's summed rate): picks unchanged on all 332 runs, the price changed on 67 of 310 non-il
-runs by at most 3.6e-5. So `maxmin_fill` is taken as the rates' definition (exact, unique), portfair is kept (its
-iteration rewritten without per-flow allocations: bit-identical on all 29750 plans) for other callers.
-The rates as a closed form in the channel cap (rate_r = min(a_r chb, b_r LINK_B)) were not built: with progressive
-filling a rate is a + b chb with a, b of either sign on intervals of chb (a flow frozen at a link others have partly
-filled), and the memo on the quantised cap already serves the lower bound and every variant; the clock iterations hit
-it only at equal clocks.
+Why not portfair or max-min. Against portfair at F_MAX and F_MIN on every BANDS plan of the non-il suite (29750 plans
+x 3 clocks) the per-bank rates of exact max-min filling differ by more than 0.1 B/clk on 6829 plans (worst 18 B/clk;
+portfair run to 4000 rounds gives the same values as at 40, so it had converged). Mechanism: portfair's fixed point is
+not unique. Galaxy bias_m32: bank 0's door (0,11) injects its 4 responses where bank 4's 3 responses pass on row 11
+(link (0,11)->(1,11), two input ports); the next link (1,11)->(2,11) carries all 7 from one port. Port-fair at the
+first link with flow-fair within one port at the second is satisfied by every split with bank 4's total T in [27.43,
+32] B/clk: the damped iteration stops at T = 29.17 (fixed by its start and damping, not by a mechanism), max-min
+filling gives 27.43 (all 7 at 64 / 7), rule R gives 32 (10.67 per bank-4 flow, 8 per bank-0 flow; bank 4's fourth
+reader keeps its channel share 11.74: R is feed-forward, a flow cut downstream does not hand its channel share to
+its bank's other flows). What the prices read is min(channel, the bank's summed rate): R and max-min give the same
+prices on all 310 non-il runs; against portfair the picks are unchanged on all 332 runs and the price changed on 67 +
+2 runs by at most 3.6e-5. Against the measured Galaxy BANDS picks (hrv_glx 263925, sustained, 63 runs): mean log(model / measured) -0.0195,
+rms 0.0330 with portfair; -0.0194 / 0.0330 with max-min and with R: neither better nor worse at this data's
+resolution (the BANDS prices on it are channel-bound: min(channel, bank sum) is the channel).
+portfair is kept for other callers, its iteration rewritten without per-flow allocations (bit-identical on all 29750
+plans); `noc::maxmin_fill` is kept as the comparison. The rates as a closed form in the channel cap (rate_r = min(a_r
+chb, b_r LINK_B)) were not built: the memo on the quantised cap already serves the lower bound and every variant.
 
 ## 3. Rejected or removed: do not retry
 

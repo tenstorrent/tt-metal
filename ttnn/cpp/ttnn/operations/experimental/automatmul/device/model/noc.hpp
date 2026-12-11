@@ -145,6 +145,13 @@ std::vector<double> portfair(const Flows& flows, const Caps& cap = {}, int iters
 // totals sum to the capacity), so the port-fair rule freezes the same flows; portfair's damped iteration instead
 // settles on one point of a continuum of port-fair fixed points (DESIGN.md 2.36).
 std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap = {});
+// PSF step 3 (rule R, DESIGN.md 2.36 / 2.33): the measured merge rule. Every router output serves its active input
+// ports by flit-level round robin: a link's capacity is water-filled over its input ports (a port gets at most what
+// arrives on it, what it cannot use goes to the others), and a port's grant is split over its flows in proportion to
+// the rates they arrive with (a port's flows keep their upstream shares downstream). Walked link by link along the
+// routes from the flows' demands; on a torus a link can sit downstream of itself through other flows, so the walk
+// repeats until no rate changes (rates only fall: it settles). -> each flow's rate out of its last link
+std::vector<double> rule_r(const Flows& flows, const Caps& cap = {});
 double level(double cap, const std::vector<double>& others_sorted);
 // paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
 std::pair<double, std::vector<double>> portfair_finish(

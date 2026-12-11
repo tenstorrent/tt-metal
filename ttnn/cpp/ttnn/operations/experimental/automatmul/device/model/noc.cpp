@@ -909,6 +909,90 @@ std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap) {
     return rate;
 }
 
+std::vector<double> rule_r(const Flows& flows, const Caps& cap) {
+    const size_t n = flows.size();
+    // links in first-seen order; per link its input ports (previous link or the flow's source) with their (flow, hop)
+    struct Port {
+        std::optional<Link> key;
+        std::vector<std::pair<int, int>> fh;  // (flow, index of this link on its route)
+    };
+    struct LinkP {
+        double c;
+        std::vector<Port> ports;
+    };
+    std::vector<LinkP> lk;
+    std::map<Link, size_t> at;
+    std::vector<std::vector<double>> out(n);  // per flow, its rate out of each link of its route
+    for (size_t f = 0; f < n; ++f) {
+        std::optional<Link> prev;
+        const auto& rt = flows[f].first;
+        out[f].assign(rt.size(), flows[f].second);
+        for (size_t h = 0; h < rt.size(); ++h) {
+            const auto& l = rt[h];
+            auto [it, fresh] = at.emplace(l, lk.size());
+            if (fresh) {
+                lk.push_back(LinkP{cap.at(l), {}});
+            }
+            auto& L = lk[it->second];
+            size_t p = 0;
+            while (p < L.ports.size() && L.ports[p].key != prev) {
+                ++p;
+            }
+            if (p == L.ports.size()) {
+                L.ports.push_back(Port{prev, {}});
+            }
+            L.ports[p].fh.emplace_back(int(f), int(h));
+            prev = l;
+        }
+    }
+    std::vector<double> offer, grant;
+    std::vector<size_t> ord;
+    for (int pass = 0; pass < 200; ++pass) {
+        bool changed = false;
+        for (const auto& L : lk) {
+            const size_t np = L.ports.size();
+            offer.assign(np, 0.0);
+            for (size_t p = 0; p < np; ++p) {
+                for (const auto& [f, h] : L.ports[p].fh) {
+                    offer[p] += h == 0 ? flows[size_t(f)].second : out[size_t(f)][size_t(h - 1)];
+                }
+            }
+            // water-fill the capacity over the ports' offers
+            ord.resize(np);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return offer[a] < offer[b]; });
+            grant.assign(np, 0.0);
+            double left = L.c;
+            for (size_t i = 0; i < np; ++i) {
+                const size_t p = ord[i];
+                const double share = left / double(np - i);
+                grant[p] = std::min(offer[p], share);
+                left -= grant[p];
+            }
+            for (size_t p = 0; p < np; ++p) {
+                const double k = offer[p] > 0.0 && grant[p] < offer[p] ? grant[p] / offer[p] : 1.0;
+                for (const auto& [f, h] : L.ports[p].fh) {
+                    const double in = h == 0 ? flows[size_t(f)].second : out[size_t(f)][size_t(h - 1)];
+                    const double v = in * k;
+                    double& o = out[size_t(f)][size_t(h)];
+                    if (std::abs(v - o) > 1e-12 * std::max(1.0, std::abs(o))) {
+                        changed = true;
+                    }
+                    o = v;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    std::vector<double> r(n, 0.0);
+    for (size_t f = 0; f < n; ++f) {
+        r[f] = out[f].empty() ? flows[f].second : out[f].back();
+    }
+    return r;
+}
+
 double level(double cap, const std::vector<double>& others) {
     double left = cap;
     const size_t n = others.size() + 1;

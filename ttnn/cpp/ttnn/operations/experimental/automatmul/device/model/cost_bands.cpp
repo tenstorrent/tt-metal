@@ -827,13 +827,13 @@ double phase_finish(const Phases& ph, double t0, double nbytes) {
 
 namespace {
 // _portfair_cached: the channel caps taken to 1/256 B/clk (Python round: ties to even). PSF step 3: the weight
-// responses' rates by exact progressive filling (noc::maxmin_fill) in place of portfair's damped iteration
+// responses' rates by the measured merge rule R (noc::rule_r) in place of portfair's damped iteration
 std::vector<double> portfair_q(const noc::Flows& flows, const std::map<noc::Link, double>& caps) {
     noc::Caps c;
     for (const auto& [k, v] : caps) {
         c.special[k] = std::nearbyint(v * 256) / 256;
     }
-    return noc::maxmin_fill(flows, c);
+    return noc::rule_r(flows, c);
 }
 // PSF step 3: memoised per thread on what decides it: the NoC, each reader's (bank, physical core) in order, the
 // channel cap (the plan's other fields do not enter: variants and the lower bound share it)
