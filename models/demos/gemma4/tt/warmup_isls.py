@@ -132,6 +132,64 @@ def prefill_trim_width(width, last_token_idx, num_cached_tokens=0, batch_size=1,
     return bucket if bucket < int(width) else None
 
 
+# ── Prefill pieces (GEMMA4_PREFILL_SPLIT) ─────────────────────────────────────────────────────────────────────
+#
+# A single-user prefill call runs at its padded width: one call at the bucket when it fits one chunk, else whole
+# chunks until the chunk holding the last token, so a call's last chunk runs at the full chunk width however few
+# of its rows are prompt. Every padded row costs as much as a real one (its matmul rows, and its attention over the
+# whole cached prefix), so the call is cut into exact pieces plus one padded tail at the tail's own bucket, each
+# piece a continuation of the previous one (the same calls as vLLM's own scheduler pieces of a long prompt). Cost
+# of one call of ``rows`` rows after ``prefix`` cached tokens, measured on the 31B Galaxy (1,8) row 2026-12-04
+# (4K / 2K / 1K continuation after 64K: 997 / 540 / 312 ms, after 128K: 1322 / 711 / 382 ms, at 0: 600 / 325 /
+# 250 ms): ~50-100 ms per call + ``_split_row_ms(prefix)`` per row. A piece that only removes padding never adds a
+# chunk; one that splits the tail in two is taken only when the rows it saves outweigh one more call.
+PREFILL_SPLIT_ENV = "GEMMA4_PREFILL_SPLIT"
+_SPLIT_CALL_MS = 100.0
+
+
+def prefill_split_enabled(env: Optional[dict] = None) -> bool:
+    """``GEMMA4_PREFILL_SPLIT`` (default on; ``0`` runs every call at its padded width as before)."""
+    env = os.environ if env is None else env
+    return str(env.get(PREFILL_SPLIT_ENV, "1")).strip() != "0"
+
+
+def _split_row_ms(prefix: int) -> float:
+    """Per-row cost of a prefill call after ``prefix`` cached tokens (ms): 0.14 at 0, 0.22 at 64K, 0.31 at 128K."""
+    return 0.14 + 1.3e-6 * int(prefix)
+
+
+def plan_prefill_pieces(rows, width, chunk, num_cached_tokens=0, buckets=None):
+    """``[(width, rows), ...]`` pieces for a single-user prefill call of ``rows`` prompt rows padded to ``width``
+    with ``chunk``-row chunks after ``num_cached_tokens`` cached tokens, or None when the call is cheapest as it is.
+
+    Pieces, in order: the whole chunks as one exact call (``(k * chunk, k * chunk)``), then the remainder at its
+    Gemma 4 bucket (``gemma4_padded_prefill_len``), or as an exact power-of-two head plus the rest at its bucket when
+    the rows saved pay for the extra call. Every width is one the padding policy itself produces, so no piece is a
+    new program shape. None when the pieces would run as many rows as the call (its rows already fill its width)."""
+    rows, width, chunk = int(rows), int(width), int(chunk)
+    if rows <= 0 or rows > width or chunk <= 0:
+        return None
+    full = (rows // chunk) * chunk
+    rem = rows - full
+    pieces = [(full, full)] if full else []
+    if rem:
+        bucket = gemma4_padded_prefill_len(rem, buckets)
+        head = 1 << (rem.bit_length() - 1)
+        tail = rem - head
+        if tail and gemma4_padded_prefill_len(head, buckets) == head:
+            tail_bucket = gemma4_padded_prefill_len(tail, buckets)
+            saved = bucket - head - tail_bucket
+            if saved > 0 and saved * _split_row_ms(int(num_cached_tokens) + full + head) > _SPLIT_CALL_MS:
+                pieces += [(head, head), (tail_bucket, tail)]
+                rem = 0
+        if rem:
+            pieces.append((bucket, rem))
+    walk_rows = width if width <= chunk else -(-rows // chunk) * chunk
+    if len(pieces) < 2 or sum(w for w, _ in pieces) >= walk_rows:
+        return None  # one piece is the call cut to its own bucket: prefill_trim_width does that in place
+    return pieces
+
+
 def parse_warmup_isls(raw: Optional[str]) -> List[int]:
     """``"4096, 8192,abc,,16384"`` -> ``[4096, 8192, 16384]`` (sorted, unique, > 0).
     Invalid or non-positive entries are dropped with a warning, so a mis-set

@@ -11,7 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.unpack.unpack import unpack_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
-from fuser.operand import BfdResource
+from fuser.operand import BfdId
 from helpers.llk_params import ReduceDimension, ReducePool
 
 
@@ -67,11 +67,9 @@ class ReduceUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        bfd_program = compute_unit.src_a.bfd_alloc_and_program(
-            BfdResource.UNP0, result_name="bfd_a"
-        ) + compute_unit.src_b.bfd_alloc_and_program(
-            BfdResource.UNP1, result_name="bfd_b"
-        )
+        bfd_program = compute_unit.src_a.program_bfd(
+            BfdId.UNP0, result_name="bfd_a"
+        ) + compute_unit.src_b.program_bfd(BfdId.UNP1, result_name="bfd_b")
         reduce_dim = self.reduce_dim.cpp_enum_value
         reduce_pool = self.reduce_pool.cpp_enum_value
 
@@ -97,12 +95,3 @@ class ReduceUnpacker(Unpacker):
             f"_llk_unpack_reduce_<{reduce_pool}, {reduce_dim}>({block.tile_id_src_a}, {block.tile_id_src_b}, "
             f"{compute_unit.src_a.tile_shape.cpp_value});\n"
         )
-
-    def uninit(
-        self,
-        operation: L1Operation,
-        config: GlobalConfig,
-        compute_unit: FpuNode,
-        block: BlockData,
-    ) -> str:
-        return ""

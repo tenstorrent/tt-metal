@@ -11,7 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.unpack.unary_broadcast import unpack_unary_broadcast_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
-from fuser.operand import BfdResource
+from fuser.operand import BfdId
 from helpers.llk_params import BroadcastType
 
 
@@ -60,13 +60,12 @@ class UnaryBroadcastUnpacker(Unpacker):
     ) -> str:
         broadcast_type = compute_unit.broadcast_type.cpp_enum_value
         en_32bit_dest = config.dest_acc.cpp_enum_value
+        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         return (
             "{\n"
-            + compute_unit.src_a.bfd_alloc_and_program(
-                BfdResource.UNP1, result_name="bfd_id"
-            )
-            + f"_llk_unpack_unary_broadcast_operands_init_<p_unpacr::UNP_B, {broadcast_type}, {en_32bit_dest}, false>"
-            "(bfd_id, 1);\n}\n"
+            + compute_unit.src_a.program_bfd(BfdId.UNP1, result_name="bfd_id")
+            + f"_llk_unpack_unary_broadcast_operands_init_<{broadcast_type}, {en_32bit_dest}>"
+            f"(bfd_id, {tensor_shape}, 1);\n}}\n"
         )
 
     def unpack(
@@ -76,16 +75,8 @@ class UnaryBroadcastUnpacker(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         return (
-            f"_llk_unpack_unary_broadcast_operands_<p_unpacr::UNP_B, false>"
-            f"({block.tile_id_src_a});\n"
+            f"_llk_unpack_unary_broadcast_operands_"
+            f"({block.tile_id_src_a}, {tensor_shape});\n"
         )
-
-    def uninit(
-        self,
-        operation: L1Operation,
-        config: GlobalConfig,
-        compute_unit: FpuNode,
-        block: BlockData,
-    ) -> str:
-        return ""

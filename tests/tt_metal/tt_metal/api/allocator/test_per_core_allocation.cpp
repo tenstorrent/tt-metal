@@ -13,26 +13,29 @@
 #include <functional>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "tests/tt_metal/tt_metal/common/device_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -84,6 +87,33 @@ TEST_F(PerCoreAllocationTest, BasicPerCoreAllocation) {
     }
 }
 
+TEST_F(PerCoreAllocationTest, TensorAccessorArgsRejectsPerCoreBuffer) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    NodeRange node_range(NodeCoord(0, 0), NodeCoord(1, 0));
+    ShardSpecBuffer shard_spec(NodeRangeSet(node_range), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {2, 1});
+
+    auto per_core_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
+    per_core::set_per_core_allocation(per_core_args, true);
+    auto per_core_buf = BufferImpl::create(device, 2 * PAGE_SIZE, PAGE_SIZE, BufferType::L1, per_core_args);
+    auto lockstep_buf = BufferImpl::create(
+        device,
+        2 * PAGE_SIZE,
+        PAGE_SIZE,
+        BufferType::L1,
+        BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED));
+
+    EXPECT_THROW(TensorAccessorArgs{*per_core_buf}, std::runtime_error);
+    EXPECT_NO_THROW(TensorAccessorArgs{*lockstep_buf});
+
+    // The MeshBuffer constructor, which MeshTensor ops go through, reads the reference device buffer.
+    auto per_core_mesh_buf = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 2 * PAGE_SIZE},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = PAGE_SIZE, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
+        this->devices_[0].get());
+    EXPECT_THROW(TensorAccessorArgs{*per_core_mesh_buf}, std::runtime_error);
+}
+
 TEST_F(PerCoreAllocationTest, PerCoreAndLockstepCoexist) {
     auto* device = this->devices_[0]->impl().get_devices()[0];
     auto compute_grid = device->compute_with_storage_grid_size();
@@ -129,7 +159,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSkipsPersistentL1OnSameCore) {
     const CoreCoord sender(0, 0);
     const CoreCoord receiver(1, 0);
     auto space = experimental::CreatePrefetcherPipeSpace(
-        *mesh_device,
+        mesh_device->mesh_command_queue(0),
         experimental::PrefetcherPipeSpaceConfig{
             .sender_cores = CoreRangeSet(CoreRange(sender)),
             .receiver_domain = CoreRangeSet(CoreRange(receiver)),
@@ -239,8 +269,8 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketDataBufferPlacement) {
     EXPECT_GT(pc_addr, 0u) << "Receiver per-core address should be above the L1 base";
     EXPECT_LT(pc_addr, md->l1_size_per_core()) << "Receiver per-core address exceeds L1 size";
 
-    // A per-core buffer has no single lockstep address.
-    EXPECT_EQ(data_buffer->address(), 0u);
+    // The FIFO sits on one core of one device, so its mesh-level address is that core's address.
+    EXPECT_EQ(data_buffer->address(), pc_addr);
 }
 
 TEST_F(PerCoreAllocationTest, PerCoreSocketCoexistsWithLockstep) {
@@ -278,7 +308,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The receiver's on-device config must point read_ptr/fifo_addr at the receiver core's per-core address.
     std::vector<receiver_socket_md> recv_config_readback;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         recv_config_readback,
         recv_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -290,7 +320,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The sender's downstream_fifo_addr must match the same per-core address.
     std::vector<uint8_t> sender_config_bytes;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         sender_config_bytes,
         send_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -460,7 +490,7 @@ TEST_F(PerCoreAllocationTest, H2DSocketPerCoreEndToEndTransfer) {
 
     auto workload = distributed::MeshWorkload();
     workload.add_program(distributed::MeshCoordinateRange(recv_core.device_coord), std::move(recv_program));
-    distributed::EnqueueMeshWorkload(md->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(md->mesh_command_queue(0), workload, false);
 
     const uint32_t page_size_words = page_size / sizeof(uint32_t);
     const uint32_t num_pages = data_size / page_size;
@@ -548,7 +578,7 @@ TEST_F(PerCoreAllocationTest, OccupiedRangesIncludePersistentL1) {
     const CoreCoord sender(0, 0);
     const CoreCoord receiver(1, 0);
     auto space = experimental::CreatePrefetcherPipeSpace(
-        mesh_device,
+        mesh_device.mesh_command_queue(0),
         experimental::PrefetcherPipeSpaceConfig{
             .sender_cores = CoreRangeSet(CoreRange(sender)),
             .receiver_domain = CoreRangeSet(CoreRange(receiver)),
@@ -576,7 +606,7 @@ TEST_F(PerCoreAllocationTest, OccupiedRangesIncludePersistentL1AcrossSubmeshes) 
     // A pipe reserves persistent L1 on the mesh it is created on; the other mesh must still see it.
     for (const auto& [owner, viewer] : {std::pair{parent, submesh}, std::pair{submesh, parent}}) {
         auto space = experimental::CreatePrefetcherPipeSpace(
-            *owner,
+            owner->mesh_command_queue(0),
             experimental::PrefetcherPipeSpaceConfig{
                 .sender_cores = CoreRangeSet(CoreRange(sender)),
                 .receiver_domain = CoreRangeSet(CoreRange(receiver)),
@@ -630,6 +660,36 @@ TEST_F(PerCoreAllocationTest, DeviceBuffersShareMeshBufferUniqueId) {
     ASSERT_TRUE(single_device->unique_id().has_value());
     EXPECT_NE(*single_device->unique_id(), *mesh_buffer->unique_id());
     EXPECT_EQ(single_device->get_device_buffer(coord)->unique_id(), *single_device->unique_id());
+}
+
+// Frees a per-core MeshBuffer of a submesh after the submesh closed, and also after it was destroyed, while its parent
+// keeps the devices open. The free must still release the allocation on the devices, so that the parent can allocate
+// the same address again.
+TEST_F(PerCoreAllocationTest, ClosedSubmeshFreesPerCoreAllocationOnOpenParent) {
+    auto parent = this->devices_[0];
+    const CoreCoord core(0, 0);
+    ShardSpecBuffer shard_spec(CoreRangeSet(CoreRange(core)), {32, 32}, ShardOrientation::ROW_MAJOR, {32, 32}, {1, 1});
+    auto sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED);
+    per_core::set_per_core_allocation(sharding_args, true);
+    const distributed::DeviceLocalBufferConfig local_config{
+        .page_size = PAGE_SIZE, .buffer_type = BufferType::L1, .sharding_args = sharding_args};
+    const distributed::ReplicatedBufferConfig buffer_config{.size = PAGE_SIZE};
+    const distributed::MeshCoordinate coord(0, 0);
+
+    for (const bool destroy_submesh : {false, true}) {
+        SCOPED_TRACE(destroy_submesh ? "submesh destroyed" : "submesh closed");
+        auto submesh = parent->create_submesh(distributed::MeshShape(1, 1));
+        auto stale = distributed::MeshBuffer::create(buffer_config, local_config, submesh.get());
+        const DeviceAddr address = per_core::get_per_core_address(*stale, coord, core);
+        submesh->close();
+        if (destroy_submesh) {
+            submesh.reset();
+        }
+        stale.reset();
+
+        auto reallocated = distributed::MeshBuffer::create(buffer_config, local_config, parent.get());
+        EXPECT_EQ(per_core::get_per_core_address(*reallocated, coord, core), address);
+    }
 }
 
 using OccupiedRangesLockstepModeTest = MeshDeviceSingleCardBufferFixture;

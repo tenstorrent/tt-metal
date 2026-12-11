@@ -555,6 +555,7 @@ def _golden_function(
     memory_config=None,
     core_grid=None,
     input_mask=None,
+    return_mean_rstd=False,
     **kwargs,
 ):
     import torch
@@ -578,11 +579,20 @@ def _golden_function(
     input_tensor = input_tensor.permute(0, 3, 1, 2)
     output = torch.nn.functional.group_norm(input_tensor.float(), num_groups, unpack(weight), unpack(bias), eps=epsilon)
     output = output.permute(0, 2, 3, 1)
-    return output
+    if not return_mean_rstd:
+        return output
+    # Mirrors the op's [output, mean, rstd] return; mean and rstd are [1, 1, N, num_groups].
+    grouped = input_tensor.float().reshape(input_tensor.shape[0], num_groups, -1)
+    stats_shape = (1, 1, input_tensor.shape[0], num_groups)
+    mean = grouped.mean(-1).reshape(stats_shape)
+    rstd = torch.rsqrt(grouped.var(-1, unbiased=False) + epsilon).reshape(stats_shape)
+    return [output, mean, rstd]
 
 
 def _postprocess_golden_function_outputs(output, args, kwargs):
     input_tensor = args[0]
+    if kwargs.get("return_mean_rstd"):
+        return [ttnn.reshape(output[0], input_tensor.shape), *output[1:]]
     output = ttnn.reshape(output, input_tensor.shape)
     return output
 

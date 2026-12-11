@@ -269,16 +269,20 @@ def test_sort_uint16_pad_value_ties_index_correctness(descending, pad_value, dev
     assert_equal(input.reshape(-1)[indices], values)
 
 
-# Same padding ties on the SingleCore factory: n=1000 pads to 1024 on any grid. This factory still
-# leaks padding indices; strict, so the fix shows up as XPASS(strict) and the marker gets removed.
-@pytest.mark.xfail(strict=True, reason="Padding indices leak on the SingleCore factory #60262")
+# Same padding ties on the SingleCore factory: n=1000 pads to 1024 on any grid. fp32 now pads with a
+# max-magnitude NaN that no real ±inf can tie, so only uint16 (0 / 65535 sentinels) still leaks.
+_singlecore_uint16_xfail = pytest.mark.xfail(
+    strict=True, reason="uint16 0 / 65535 sentinel ties leak on the SingleCore factory (#60262)"
+)
+
+
 @pytest.mark.parametrize(
     "ttnn_dtype, descending, pad_value",
     [
         (ttnn.float32, True, float("-inf")),
         (ttnn.float32, False, float("inf")),
-        (ttnn.uint16, True, 0),
-        (ttnn.uint16, False, 65535),
+        pytest.param(ttnn.uint16, True, 0, marks=_singlecore_uint16_xfail),
+        pytest.param(ttnn.uint16, False, 65535, marks=_singlecore_uint16_xfail),
     ],
     ids=["fp32_desc_neg_inf", "fp32_asc_pos_inf", "uint16_desc_pad_0", "uint16_asc_pad_65535"],
 )
@@ -349,12 +353,7 @@ def test_sort_pad_value_ties_index_range_every_factory(n, ttnn_dtype, descending
     _assert_unstable_sort_invariants(input, ttnn_values, ttnn_indices, descending)
 
 
-# fp32 NaN leaks padding indices on every factory, with either stability. The SFPU orders values by sign
-# and magnitude, so +NaN sorts above the +inf padding (ascending) and -NaN below the -inf padding
-# (descending). The NaN never ties with the padding, so the index-aware comparator never fires: the NaN
-# lands past the cut, and the slice back to n drops it and keeps a padding element instead.
-# (bfloat16 NaN reaches the comparator as ±inf, so it only leaks where ±inf does.)
-@pytest.mark.xfail(reason="fp32 NaN sorts past the ±inf padding on every factory #60613")
+# fp32 NaN stays in range on every factory: padding with the max-magnitude NaN outranks any real NaN, so no NaN sorts past the padding.
 @pytest.mark.parametrize("stable", [False, True], ids=["unstable", "stable"])
 @pytest.mark.parametrize(
     "descending, nan_bits",
@@ -985,6 +984,49 @@ def test_fp32_input_uint16_preallocated_index_rejected(device, expect_error):
 
     with expect_error(RuntimeError, "must be UINT32 when input dtype is FLOAT32"):
         ttnn.sort(x, dim=-1, out=(out_v, out_i))
+
+
+@pytest.mark.parametrize("shape, dim", [([TILE_HEIGHT, 65537], -1), ([65537, TILE_WIDTH], 0)])
+def test_bf16_input_uint16_preallocated_index_rejected_for_wide_sort_dim(shape, dim, device, expect_error):
+    """UINT16 indices hold the positions 0 to 65535, so a sort dimension of more than 65536 elements needs UINT32."""
+    t = torch.randn(shape, dtype=torch.bfloat16)
+    x = ttnn.from_torch(
+        t, dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, layout=ttnn.TILE_LAYOUT
+    )
+    out_v = ttnn.zeros(
+        shape, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out_i = ttnn.zeros(
+        shape, dtype=ttnn.uint16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    with expect_error(RuntimeError, "must be UINT32 when the sort dimension has more than 65536 elements"):
+        ttnn.sort(x, dim=dim, out=(out_v, out_i))
+
+
+def test_bf16_input_uint16_preallocated_index_at_widest_sort_dim(device):
+    """A 65536-element sort dimension still fits UINT16 indices: they come back a permutation that reproduces the
+    sorted values."""
+    shape = [TILE_HEIGHT, 65536]
+    torch.manual_seed(0)
+    t = torch.randn(shape, dtype=torch.bfloat16)
+    x = ttnn.from_torch(
+        t, dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, layout=ttnn.TILE_LAYOUT
+    )
+    out_v = ttnn.zeros(
+        shape, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out_i = ttnn.zeros(
+        shape, dtype=ttnn.uint16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    ttnn.sort(x, dim=-1, out=(out_v, out_i))
+
+    values = ttnn.to_torch(out_v)
+    indices = ttnn.to_torch(out_i).to(torch.int64) & 0xFFFF
+    assert torch.equal(values, torch.sort(t, dim=-1).values)
+    assert torch.equal(torch.sort(indices, dim=-1).values, torch.arange(shape[-1]).expand(shape))
+    assert torch.equal(torch.gather(t, -1, indices), values)
 
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
