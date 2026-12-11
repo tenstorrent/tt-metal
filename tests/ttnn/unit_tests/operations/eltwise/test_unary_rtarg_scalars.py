@@ -82,8 +82,8 @@ CASES = {
     "add": [[P(Op.ADD_UNARY_SFPU, v)] for v in (1, 77, 5000)],
     # A Python int is stored as int32 (3), as uint32 (2^31) or, in UnaryWithParam, as float; all share one program.
     "mul_int_backing": [
-        [ttnn.EltwiseUnaryWithParam(Op.MUL_UNARY_SFPU, 3)],
-        [ttnn.EltwiseUnaryWithParam(Op.MUL_UNARY_SFPU, 2**31)],
+        [ttnn.UnaryWithParam(Op.MUL_UNARY_SFPU, 3)],
+        [ttnn.UnaryWithParam(Op.MUL_UNARY_SFPU, 2**31)],
         [P(Op.MUL_UNARY_SFPU, 5)],
     ],
     "mul_tuple_on_float": [[(Op.MUL_UNARY_SFPU, 3)], [P(Op.MUL_UNARY_SFPU, 2.5)], [(Op.MUL_UNARY_SFPU, -2)]],

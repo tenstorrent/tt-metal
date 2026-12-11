@@ -207,7 +207,7 @@ def test_multiply_keeps_binary_ng_elsewhere(device, case):
     [
         ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 0.0),
         ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 1.0),
-        ttnn.EltwiseUnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 1),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 1),
         (ttnn.UnaryOpType.GELU_TANH, 0),
     ],
     ids=["float_0", "float_1", "int_1", "int_0_tuple"],
@@ -231,7 +231,7 @@ def test_multiply_with_a_mode_parameter_runs_geglu_tanh(device, activation):
     "activation",
     [
         ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 0.5),
-        ttnn.EltwiseUnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 2),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 2),
     ],
     ids=["float_0.5", "int_2"],
 )

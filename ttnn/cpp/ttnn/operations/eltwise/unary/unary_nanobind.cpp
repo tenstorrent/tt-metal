@@ -1137,9 +1137,8 @@ void bind_unary_chain(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            ops_chain (list[ttnn.EltwiseUnaryWithParam]): list of unary ops to be chained. Integer parameters, given as
-                ``ttnn.EltwiseUnaryWithParam(op, int)`` or as an ``(op, int)`` tuple, reach INT32 and UINT32 kernels exactly;
-                ``ttnn.UnaryWithParam`` stores float parameters.
+            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained. Integer parameters, given as
+                ``ttnn.UnaryWithParam(op, int)`` or as an ``(op, int)`` tuple, reach INT32 and UINT32 kernels exactly.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.

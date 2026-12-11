@@ -311,8 +311,8 @@ def test_bitwise_shift_scalar_uint32_full_range(device, ttnn_function, shift):
             lambda x: (x + 2**31) * 65537,
         ),
         ([(ttnn.UnaryOpType.MUL_UNARY_SFPU, 7), (ttnn.UnaryOpType.SUB_UNARY_SFPU, 10)], lambda x: x * 7 - 10),
-        # 2^32 - 5 is beyond float32; EltwiseUnaryWithParam keeps it exact (#68863). x * (2^32 - 5) = -5x mod 2^32.
-        ([ttnn.EltwiseUnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, 2**32 - 5)], lambda x: -5 * x),
+        # 2^32 - 5 is beyond float32; UnaryWithParam keeps it exact (#68863). x * (2^32 - 5) = -5x mod 2^32.
+        ([ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, 2**32 - 5)], lambda x: -5 * x),
     ],
     ids=["mul", "mul_large", "add_mul", "mul_sub", "mul_exact"],
 )
