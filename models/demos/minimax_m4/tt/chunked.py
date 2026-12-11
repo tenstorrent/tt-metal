@@ -26,8 +26,10 @@ Slot reads (P12): M4_SLOT_GATHER = hbw (default) gathers the slot with high_bw_a
 into a persistent worst-case buffer, then takes each chip's bucket rows with a zero-start slice; = slice keeps the
 old slot slice + all_gather (one program per slot: ttnn.slice hashes its starts).
 
-BRINGUP limits: chunk-aligned starts only (start % C == 0); the mask and the block->token expansion are built on the
-host per chunk.
+Per-chunk context (overheads #2/#3): positions, RoPE tables and the device row tensors are built once per chunk and
+shared by the stage's layers; with M4_DEVICE_INDEXER=1 (default) the causal block mask and the block -> token expansion
+run on device (tt/expand.py), so the chunk forward has no host round trip. BRINGUP limits: chunk-aligned starts only
+(start % C == 0); the RoPE tables are still built on host (once per chunk).
 """
 
 from __future__ import annotations
@@ -37,14 +39,16 @@ import os
 from dataclasses import dataclass, field
 
 import torch
+from m4ref.model import rope_cos_sin
 
 import ttnn
 from models.demos.common.prefill.adapter import KvCaches
-from m4ref.model import rope_cos_sin
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
 from .attention import FORCED, SENTINEL, M4PrefillAttention, rope_rows
+from .expand import apply_block_mask, block_row_consts, expand_blocks, row_blocks, row_positions, token_offsets
 from .layer import M4PrefillLayer
+from .profiling import COARSE, zone
 
 
 @dataclass
@@ -63,19 +67,43 @@ class M4Caches(KvCaches):
 
     @property
     def latent_format(self):
-        return (ttnn.transformer.SparseKVFormat.FP8_E4M3 if self.latent.dtype == ttnn.fp8_e4m3
-                else ttnn.transformer.SparseKVFormat.BF16)
+        return (
+            ttnn.transformer.SparseKVFormat.FP8_E4M3
+            if self.latent.dtype == ttnn.fp8_e4m3
+            else ttnn.transformer.SparseKVFormat.BF16
+        )
 
 
-def allocate_m4_caches(mesh_device, cfg, *, num_users: int, num_layers: int, max_seq_len: int,
-                       latent_dtype=ttnn.fp8_e4m3, sp_axis: int = 0) -> M4Caches:
+def allocate_m4_caches(
+    mesh_device, cfg, *, num_users: int, num_layers: int, max_seq_len: int, latent_dtype=ttnn.fp8_e4m3, sp_axis: int = 0
+) -> M4Caches:
     shape = tuple(mesh_device.shape)
-    latent = init_kvpe_cache(cfg.head_dim, mesh_device, max_seq_len, shape, sp_axis, num_layers, num_users=num_users,
-                             dtype=latent_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, tp_axis=1 - sp_axis,
-                             bank_aligned=True)
-    keys = init_kvpe_cache(cfg.idx_dim, mesh_device, max_seq_len // cfg.pool_ratio, shape, sp_axis, num_layers,
-                           num_users=num_users, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tp_axis=1 - sp_axis,
-                           bank_aligned=True)
+    latent = init_kvpe_cache(
+        cfg.head_dim,
+        mesh_device,
+        max_seq_len,
+        shape,
+        sp_axis,
+        num_layers,
+        num_users=num_users,
+        dtype=latent_dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        tp_axis=1 - sp_axis,
+        bank_aligned=True,
+    )
+    keys = init_kvpe_cache(
+        cfg.idx_dim,
+        mesh_device,
+        max_seq_len // cfg.pool_ratio,
+        shape,
+        sp_axis,
+        num_layers,
+        num_users=num_users,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        tp_axis=1 - sp_axis,
+        bank_aligned=True,
+    )
     return M4Caches(latent, keys, num_users, num_layers, max_seq_len)
 
 
@@ -96,13 +124,32 @@ def prefix_buckets(total: int, mode: str | None = None) -> list[int]:
     return sorted({prefix_slabs(n, total, mode) for n in range(1, total + 1)})
 
 
+def device_indexer() -> bool:
+    """M4_DEVICE_INDEXER=1 (default): causal block mask and block -> token expansion on device (tt/expand.py);
+    0: the host bring-up path (host mask upload, D2H + torch expansion + H2D per layer)."""
+    v = os.getenv("M4_DEVICE_INDEXER", "1")
+    assert v in ("0", "1"), f"M4_DEVICE_INDEXER={v!r}: expected 0 or 1"
+    return v == "1"
+
+
+_CONSTS: dict = {}  # (id(mesh), name, size) -> replicated device constant, shared by every layer
+
+
+def _const(mesh, name: str, size: int, make):
+    key = (id(mesh), name, size)
+    if key not in _CONSTS:
+        _CONSTS[key] = make()
+    return _CONSTS[key]
+
+
 def _zeros_like_rows(cache, rows: int):
     """Replicated DRAM zeros [1, 1, rows, W] in the cache's dtype / layout (fp8 via a bf16 typecast)."""
     shape = [1, 1, rows, cache.shape[-1]]
     dev = cache.device()
     if cache.dtype == ttnn.fp8_e4m3:
-        z = ttnn.zeros(shape, dtype=ttnn.bfloat16, layout=cache.layout, device=dev,
-                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        z = ttnn.zeros(
+            shape, dtype=ttnn.bfloat16, layout=cache.layout, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         return ttnn.typecast(z, ttnn.fp8_e4m3)
     return ttnn.zeros(shape, dtype=cache.dtype, layout=cache.layout, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
@@ -123,9 +170,12 @@ class M4ChunkedAttention(M4PrefillAttention):
         acos, asin = rope_cos_sin(c, c.idx_rotary_dim, pos[:, :: c.pool_ratio].reshape(-1))
         ga = cl // c.pool_ratio
         return {
-            "cos": self._shard_rows(cs(cos, cl)), "sin": self._shard_rows(cs(sin, cl)),
-            "icos": self._shard_rows(cs(icos, cl)), "isin": self._shard_rows(cs(isin, cl)),
-            "acos": self._shard_rows(cs(acos, ga)), "asin": self._shard_rows(cs(asin, ga)),
+            "cos": self._shard_rows(cs(cos, cl)),
+            "sin": self._shard_rows(cs(sin, cl)),
+            "icos": self._shard_rows(cs(icos, cl)),
+            "isin": self._shard_rows(cs(isin, cl)),
+            "acos": self._shard_rows(cs(acos, ga)),
+            "asin": self._shard_rows(cs(asin, ga)),
         }
 
     def chunk_mask(self, pos: torch.Tensor, nb: int):
@@ -140,6 +190,29 @@ class M4ChunkedAttention(M4PrefillAttention):
         m[torch.arange(p.shape[0]), cur] = FORCED
         return self._shard_rows(m.reshape(sp, 1, cl, nb))
 
+    def chunk_context(self, start: int, chunk: int) -> dict:
+        """Per-chunk inputs every layer of the stage shares, built once per chunk (runtime.prefill_chunk): row
+        positions, the RoPE tables and, on the device indexer path, each row's position and own block on device."""
+        pos = self.chunk_positions(start, chunk)
+        ctx = {"pos": pos, "tab": self.chunk_tables(pos)}
+        if device_indexer():
+            ctx["row_pos"] = row_positions(self.mesh, pos, self.sp_axis)
+            ctx["cur"] = row_blocks(self.mesh, pos, self.cfg.block, self.sp_axis)
+        return ctx
+
+    def host_block_ids(self, block_ids) -> torch.Tensor:
+        """Device top-k block ids [1,1,cl,K] per chip -> host [C, K] int64 natural ids (0xFFFFFFFF sentinels)."""
+        ids = (
+            ttnn.to_torch(
+                block_ids,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(
+                    self.mesh, self.mesh.shape, dims=(0, 1) if self.sp_axis == 0 else (1, 0)
+                ),
+            ).to(torch.int64)
+            & 0xFFFFFFFF
+        )
+        return ids.reshape(-1, self.cfg.topk_blocks)
+
     def _slot_prefix(self, caches: M4Caches, kind: str, user: int, layer_slot: int, rows_per_chip: int):
         """Slot (user, layer_slot)'s first rows_per_chip rows on every chip, gathered: [1,1,sp*rows,W] chip-major."""
         cache = getattr(caches, kind)
@@ -147,20 +220,31 @@ class M4ChunkedAttention(M4PrefillAttention):
         if os.getenv("M4_SLOT_GATHER", "hbw") == "slice":
             slot = user * caches.num_layers + layer_slot
             part = ttnn.slice(cache, [slot, 0, 0, 0], [slot + 1, 1, rows_per_chip, w])
-            return ttnn.all_gather(part, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links,
-                                   topology=ttnn.Topology.Linear)
+            return ttnn.all_gather(
+                part, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links, topology=ttnn.Topology.Linear
+            )
         buf = caches.gather_bufs.get(kind)
         if buf is None:
             buf = caches.gather_bufs[kind] = _zeros_like_rows(cache, sp * cap)
         uid = caches.user_ids.get(user)
         if uid is None:
             uid = caches.user_ids[user] = ttnn.from_torch(
-                torch.tensor([user], dtype=torch.int32), device=self.mesh, dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+                torch.tensor([user], dtype=torch.int32),
+                device=self.mesh,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
         g = ttnn.experimental.high_bw_all_gather(
-            cache, dim=2, output_tensor=buf, cluster_axis=self.sp_axis, num_links=self.num_links,
-            input_batch_index_tensor=uid, batch_slot_num_layers=caches.num_layers, batch_slot_layer_idx=layer_slot,
+            cache,
+            dim=2,
+            output_tensor=buf,
+            cluster_axis=self.sp_axis,
+            num_links=self.num_links,
+            input_batch_index_tensor=uid,
+            batch_slot_num_layers=caches.num_layers,
+            batch_slot_layer_idx=layer_slot,
             gathered_dim_size=sp * rows_per_chip,
         )  # [1,1,sp*cap,W]: chip r's rows at r*cap, valid [0, rows_per_chip)
         if rows_per_chip == cap:
@@ -168,88 +252,151 @@ class M4ChunkedAttention(M4PrefillAttention):
         g = ttnn.slice(ttnn.reshape(g, (1, sp, cap, w)), [0, 0, 0, 0], [1, sp, rows_per_chip, w])
         return ttnn.reshape(g, (1, 1, sp * rows_per_chip, w))
 
-    def forward_chunk(self, x, src, caches: M4Caches, *, user: int, layer_slot: int, start: int, end: int):
+    def forward_chunk(
+        self, x, src, caches: M4Caches, *, user: int, layer_slot: int, start: int, end: int, ctx: dict | None = None
+    ):
         """x, src [1,1,cl,H] per chip (block-cyclic rows of the chunk [start, start + C)); end = start + real tokens.
         Writes this chunk's latent rows and pooled keys into slot (user, layer_slot) and returns the pre-FFN rows
-        and the host block ids [C, 128] (natural order) for checks."""
+        and the device top-k block ids [1,1,cl,128] per chip (natural order; host_block_ids() for checks).
+        ctx: chunk_context(start, C), shared by the stage's layers (built here when None). Zones: tt/profiling.py."""
         c, sp = self.cfg, self.sp
         cl = x.shape[2]
         C = cl * sp
-        pos = self.chunk_positions(start, C)
-        tab = self.chunk_tables(pos)
+        if ctx is None:
+            with zone("chunk_context"):
+                ctx = self.chunk_context(start, C)
+        pos, tab = ctx["pos"], ctx["tab"]
+        dev = "cur" in ctx
         assert caches.max_seq_len % C == 0, f"max_seq_len {caches.max_seq_len} must be whole {C}-token chunks"
         nslab = prefix_slabs(start // C + 1, caches.max_seq_len // C)  # bucketed: shapes depend on it only
         L = caches.num_layers
 
         # --- indexer: write this chunk's pooled keys, gather the slot's key prefix, score, select.
-        keys, _ = self.pooled_keys(x, tab)  # [1,1,cl/4,128] bf16
-        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            caches.keys, ttnn.typecast(keys, ttnn.bfloat8_b), slot_idx=user, layer_idx=layer_slot, num_layers=L,
-            kv_actual_global=start // c.pool_ratio, cluster_axis=self.sp_axis,
-            valid_global=-(-end // c.pool_ratio), tp_axis=1 - self.sp_axis,
-        )
-        kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio)  # [1,1,G,128]
+        with zone("idx_keys"):
+            keys, _ = self.pooled_keys(x, tab)  # [1,1,cl/4,128] bf16
+        with zone("kv_write_keys"):
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                caches.keys,
+                ttnn.typecast(keys, ttnn.bfloat8_b),
+                slot_idx=user,
+                layer_idx=layer_slot,
+                num_layers=L,
+                kv_actual_global=start // c.pool_ratio,
+                cluster_axis=self.sp_axis,
+                valid_global=-(-end // c.pool_ratio),
+                tp_axis=1 - self.sp_axis,
+            )
+        with zone("gather_keys"):
+            kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio)  # [1,1,G,128]
         g = kp.shape[2]
-        q = ttnn.linear(src, self.wq_idx, dtype=ttnn.bfloat16)  # [1,1,cl,2048]
-        q = ttnn.permute(ttnn.reshape(q, (1, cl, c.idx_heads, c.idx_dim)), (0, 2, 1, 3))  # [1,16,cl,128]
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=self.eps), self.idx_q_gain)
-        q = self._rope_lead(q, tab["icos"], tab["isin"])
-        scores = ttnn.matmul(ttnn.reshape(q, (1, 1, c.idx_heads * cl, c.idx_dim)), kp, transpose_b=True)
-        scores = ttnn.max(ttnn.reshape(scores, (1, c.idx_heads, cl, g)), dim=1, keepdim=True)  # [1,1,cl,G] physical
-        scores = ttnn.multiply(scores, c.idx_dim**-0.5)
-        rm = ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)
-        kpb = c.block // c.pool_ratio
-        blocks = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, cl, g], [1, 1, 1, kpb])
-        for i in range(1, kpb):
-            blocks = ttnn.maximum(blocks, ttnn.slice(rm, [0, 0, 0, i], [1, 1, cl, g], [1, 1, 1, kpb]))
-        nb = g // kpb  # = bucket tokens / 16
-        bpc = cl // c.block  # blocks per chip per slab
-        # physical order [chip][slab][block] -> natural [slab][chip][block]
-        blocks = ttnn.reshape(blocks, (cl, sp, nslab, bpc))
-        blocks = ttnn.reshape(ttnn.permute(blocks, (0, 2, 1, 3)), (1, 1, cl, nb))
-        blocks = ttnn.add(ttnn.to_layout(blocks, ttnn.TILE_LAYOUT), self.chunk_mask(pos, nb))
-        block_ids = ttnn.experimental.topk_large_indices(ttnn.to_layout(blocks, ttnn.ROW_MAJOR_LAYOUT),
-                                                         k=c.topk_blocks)
-        tok_ids, host_block_ids = self._expand_chunk(block_ids, pos)
+        with zone("idx_query"):
+            q = ttnn.linear(src, self.wq_idx, dtype=ttnn.bfloat16)  # [1,1,cl,2048]
+            q = ttnn.permute(ttnn.reshape(q, (1, cl, c.idx_heads, c.idx_dim)), (0, 2, 1, 3))  # [1,16,cl,128]
+            q = ttnn.multiply(ttnn.rms_norm(q, epsilon=self.eps), self.idx_q_gain)
+            q = self._rope_lead(q, tab["icos"], tab["isin"])
+        with zone("idx_score"):
+            scores = ttnn.matmul(ttnn.reshape(q, (1, 1, c.idx_heads * cl, c.idx_dim)), kp, transpose_b=True)
+            scores = ttnn.max(ttnn.reshape(scores, (1, c.idx_heads, cl, g)), dim=1, keepdim=True)  # [1,1,cl,G]
+            scores = ttnn.multiply(scores, c.idx_dim**-0.5)
+        with zone("idx_blockpool"):
+            rm = ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)
+            kpb = c.block // c.pool_ratio
+            blocks = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, cl, g], [1, 1, 1, kpb])
+            for i in range(1, kpb):
+                blocks = ttnn.maximum(blocks, ttnn.slice(rm, [0, 0, 0, i], [1, 1, cl, g], [1, 1, 1, kpb]))
+            nb = g // kpb  # = bucket tokens / 16
+            bpc = cl // c.block  # blocks per chip per slab
+            # physical order [chip][slab][block] -> natural [slab][chip][block]
+            blocks = ttnn.reshape(blocks, (cl, sp, nslab, bpc))
+            blocks = ttnn.reshape(ttnn.permute(blocks, (0, 2, 1, 3)), (1, 1, cl, nb))
+            blocks = ttnn.to_layout(blocks, ttnn.TILE_LAYOUT)
+        with zone("mask"):  # device: compare against each row's own block; host path: [C, nb] mask upload
+            if dev:
+                barange, forced0 = _const(self.mesh, "block_rows", nb, lambda: block_row_consts(self.mesh, nb))
+                blocks = apply_block_mask(blocks, ctx["cur"], barange, forced0)
+            else:
+                blocks = ttnn.add(blocks, self.chunk_mask(pos, nb))
+        with zone("topk"):
+            block_ids = ttnn.experimental.topk_large_indices(
+                ttnn.to_layout(blocks, ttnn.ROW_MAJOR_LAYOUT), k=c.topk_blocks
+            )
+        with zone("expand"):  # device (tt/expand.py); host path: D2H block ids, torch expand/clamp/sort, H2D
+            if dev:
+                offs = _const(
+                    self.mesh,
+                    "tok_offsets",
+                    c.topk_blocks * c.block,
+                    lambda: token_offsets(self.mesh, c.topk_blocks, c.block),
+                )
+                tok_ids = expand_blocks(block_ids, ctx["row_pos"], offs, c.block)
+            else:
+                tok_ids, _ = self._expand_chunk(block_ids, pos)
 
         # --- attention: write this chunk's latent rows, gather the slot's latent prefix, sparse attention.
-        xn = ttnn.rms_norm(x, epsilon=self.eps)
-        qa = ttnn.linear(xn, self.wq, dtype=ttnn.bfloat16)
-        qa = ttnn.permute(ttnn.reshape(qa, (1, cl, c.n_heads, c.head_dim)), (0, 2, 1, 3))  # [1,128,cl,256]
-        qa = ttnn.rms_norm(qa, weight=self.q_gain, epsilon=self.eps)
-        qa = self._rope(qa, tab["cos"], tab["sin"], self.rot, c.rotary_dim)
-        kv = ttnn.linear(xn, self.wkv, dtype=ttnn.bfloat16)  # [1,1,cl,256]
-        kv = ttnn.rms_norm(kv, weight=self.kv_gain, epsilon=self.eps)
-        kv = ttnn.to_layout(self._rope(kv, tab["cos"], tab["sin"], self.rot, c.rotary_dim), ttnn.ROW_MAJOR_LAYOUT)
-        if caches.latent.dtype != ttnn.bfloat16:
-            kv = ttnn.typecast(kv, caches.latent.dtype)
-        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            caches.latent, kv, slot_idx=user, layer_idx=layer_slot, num_layers=L, kv_actual_global=start,
-            cluster_axis=self.sp_axis, valid_global=end, tp_axis=1 - self.sp_axis,
-        )
-        kv_prefix = self._slot_prefix(caches, "latent", user, layer_slot, nslab * cl)  # [1,1,bucket tokens,256]
-        out = ttnn.transformer.sparse_sdpa(
-            ttnn.to_layout(qa, ttnn.ROW_MAJOR_LAYOUT), kv_prefix, tok_ids, v_dim=c.v_head_dim,
-            kv_format=caches.latent_format, scale=c.head_dim**-0.5, k_chunk_size=128,
-            block_cyclic_sp_axis=self.sp_axis, block_cyclic_chunk_local=cl, block_cyclic_cache_tp_sharded=True,
-        )  # [1,128,cl,192]
-        out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
-        out = ttnn.reshape(ttnn.permute(out, (0, 2, 1, 3)), (1, 1, cl, c.n_heads * c.v_head_dim))
-        pre_ffn = ttnn.add(ttnn.linear(out, self.wo, dtype=ttnn.bfloat16), x)
-        return {"pre_ffn": pre_ffn, "block_ids": host_block_ids}
+        with zone("q_kv_proj"):
+            xn = ttnn.rms_norm(x, epsilon=self.eps)
+            qa = ttnn.linear(xn, self.wq, dtype=ttnn.bfloat16)
+            qa = ttnn.permute(ttnn.reshape(qa, (1, cl, c.n_heads, c.head_dim)), (0, 2, 1, 3))  # [1,128,cl,256]
+            qa = ttnn.rms_norm(qa, weight=self.q_gain, epsilon=self.eps)
+            qa = self._rope(qa, tab["cos"], tab["sin"], self.rot, c.rotary_dim)
+            kv = ttnn.linear(xn, self.wkv, dtype=ttnn.bfloat16)  # [1,1,cl,256]
+            kv = ttnn.rms_norm(kv, weight=self.kv_gain, epsilon=self.eps)
+            kv = ttnn.to_layout(self._rope(kv, tab["cos"], tab["sin"], self.rot, c.rotary_dim), ttnn.ROW_MAJOR_LAYOUT)
+            if caches.latent.dtype != ttnn.bfloat16:
+                kv = ttnn.typecast(kv, caches.latent.dtype)
+        with zone("kv_write_latent"):
+            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                caches.latent,
+                kv,
+                slot_idx=user,
+                layer_idx=layer_slot,
+                num_layers=L,
+                kv_actual_global=start,
+                cluster_axis=self.sp_axis,
+                valid_global=end,
+                tp_axis=1 - self.sp_axis,
+            )
+        with zone("gather_latent"):
+            kv_prefix = self._slot_prefix(caches, "latent", user, layer_slot, nslab * cl)  # [1,1,bucket tok,256]
+        with zone("sparse_sdpa"):
+            out = ttnn.transformer.sparse_sdpa(
+                ttnn.to_layout(qa, ttnn.ROW_MAJOR_LAYOUT),
+                kv_prefix,
+                tok_ids,
+                v_dim=c.v_head_dim,
+                kv_format=caches.latent_format,
+                scale=c.head_dim**-0.5,
+                k_chunk_size=128,
+                block_cyclic_sp_axis=self.sp_axis,
+                block_cyclic_chunk_local=cl,
+                block_cyclic_cache_tp_sharded=True,
+            )  # [1,128,cl,192]
+        with zone("o_proj"):
+            out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+            out = ttnn.reshape(ttnn.permute(out, (0, 2, 1, 3)), (1, 1, cl, c.n_heads * c.v_head_dim))
+            pre_ffn = ttnn.add(ttnn.linear(out, self.wo, dtype=ttnn.bfloat16), x)
+        return {"pre_ffn": pre_ffn, "block_ids": block_ids}
 
     def _expand_chunk(self, block_ids, pos: torch.Tensor):
         """BRINGUP (host): natural block ids -> natural token ids (causal: tok <= p), sentinels to the tail."""
         c, (sp, cl) = self.cfg, pos.shape
-        ids = ttnn.to_torch(block_ids, mesh_composer=ttnn.ConcatMesh2dToTensor(
-            self.mesh, self.mesh.shape, dims=(0, 1) if self.sp_axis == 0 else (1, 0))).to(torch.int64) & 0xFFFFFFFF
+        ids = (
+            ttnn.to_torch(
+                block_ids,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(
+                    self.mesh, self.mesh.shape, dims=(0, 1) if self.sp_axis == 0 else (1, 0)
+                ),
+            ).to(torch.int64)
+            & 0xFFFFFFFF
+        )
         ids = ids.reshape(sp * cl, c.topk_blocks)
         valid = ids != SENTINEL
         tok = ids[..., None] * c.block + torch.arange(c.block)
         ok = valid[..., None] & (tok <= pos.reshape(-1)[:, None, None])
         tok = torch.where(ok, tok, torch.full_like(tok, SENTINEL)).reshape(sp * cl, -1).sort(dim=-1).values
-        dev = self._shard_rows(tok.reshape(sp, 1, cl, -1).to(torch.int32), dtype=ttnn.uint32,
-                               layout=ttnn.ROW_MAJOR_LAYOUT)
+        dev = self._shard_rows(
+            tok.reshape(sp, 1, cl, -1).to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
         return dev, ids
 
 
@@ -261,9 +408,13 @@ class M4ChunkedLayer(M4PrefillLayer):
         a = self.attn
         a.__class__ = M4ChunkedAttention  # same weights and state; adds the chunked forward
 
-    def forward_chunk(self, x, src, caches: M4Caches, *, user: int, layer_slot: int, start: int, end: int):
-        a = self.attn.forward_chunk(x, src, caches, user=user, layer_slot=layer_slot, start=start, end=end)
-        h = a["pre_ffn"]
-        n = ttnn.multiply(ttnn.rms_norm(h, epsilon=self.cfg.eps), self.ffn_gain)
-        a["out"] = ttnn.add(self.ffn(n), h)
+    def forward_chunk(
+        self, x, src, caches: M4Caches, *, user: int, layer_slot: int, start: int, end: int, ctx: dict | None = None
+    ):
+        with zone("attn", COARSE):
+            a = self.attn.forward_chunk(x, src, caches, user=user, layer_slot=layer_slot, start=start, end=end, ctx=ctx)
+        with zone("ffn_moe" if self.cfg.is_moe(self.layer) else "ffn_dense", COARSE):
+            h = a["pre_ffn"]
+            n = ttnn.multiply(ttnn.rms_norm(h, epsilon=self.cfg.eps), self.ffn_gain)
+            a["out"] = ttnn.add(self.ffn(n), h)
         return a
