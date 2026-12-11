@@ -7,6 +7,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -29,6 +31,7 @@ enum class SfpuOpRoute {
 enum class SfpuOpData {
     Bfloat16,     // bfloat16 tiles in and out, compared with a tolerance
     Int8ToInt32,  // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out, compared exactly
+    Float32,      // Float32 tiles in and out (32-bit SrcS layout, 32-bit Dest), compared with a tight tolerance
 };
 
 struct SfpuOpDfbCase {
@@ -48,18 +51,21 @@ float two_in_plus_in1(float in, float in1) { return 2.0f * in + in1; }
 void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbCase& test_case) {
     constexpr uint32_t elements_per_tile = 32 * 32;
     const bool is_int = test_case.data == SfpuOpData::Int8ToInt32;
-    const uint32_t in_entry_size = (is_int ? 1 : 2) * elements_per_tile;   // Int8 tile = 1024 B, bf16 tile = 2048 B
-    const uint32_t out_entry_size = (is_int ? 4 : 2) * elements_per_tile;  // Int32 tile = 4096 B
-    const tt::DataFormat in_format = is_int ? tt::DataFormat::Int8 : tt::DataFormat::Float16_b;
-    const tt::DataFormat out_format = is_int ? tt::DataFormat::Int32 : tt::DataFormat::Float16_b;
+    const bool is_f32 = test_case.data == SfpuOpData::Float32;
+    // Int8 tile = 1024 B, bf16 tile = 2048 B, Float32 and Int32 tiles = 4096 B
+    const uint32_t in_entry_size = (is_int ? 1 : (is_f32 ? 4 : 2)) * elements_per_tile;
+    const uint32_t out_entry_size = (is_int || is_f32 ? 4 : 2) * elements_per_tile;
+    const tt::DataFormat in_format = is_int ? tt::DataFormat::Int8 : (is_f32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
+    const tt::DataFormat out_format =
+        is_int ? tt::DataFormat::Int32 : (is_f32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
     const uint32_t total_entries = test_case.total_entries;
     const bool has_in1 = test_case.route == SfpuOpRoute::DestTwoInputs ||
                          test_case.route == SfpuOpRoute::SrcsTwoInputs ||
                          test_case.route == SfpuOpRoute::FpuDestAndL1ToSrcs;
     const NodeCoord node{0, 0};
 
-    // One page per tile. The integer tiles are moved as raw 32-bit words.
-    const DataType tensor_dtype = is_int ? DataType::UINT32 : DataType::BFLOAT16;
+    // One page per tile. The integer and Float32 tiles are moved as raw 32-bit words.
+    const DataType tensor_dtype = (is_int || is_f32) ? DataType::UINT32 : DataType::BFLOAT16;
     const auto in_tensor_spec = make_flat_dram_tensor_spec(in_entry_size, total_entries, tensor_dtype);
     const auto out_tensor_spec = make_flat_dram_tensor_spec(out_entry_size, total_entries, tensor_dtype);
     auto in_tensor = MeshTensor::allocate_on_device(mesh_device, in_tensor_spec);
@@ -98,8 +104,8 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     disable_implicit_sync_for(consumer, DFB_OUT);
 
     auto compute = make_compute_kernel(COMPUTE, test_case.kernel);
-    // Int32 needs the 32-bit Dest.
-    std::get<ComputeHardwareConfig>(compute.hw_config).enable_32_bit_dest = is_int;
+    // Int32 and Float32 need the 32-bit Dest.
+    std::get<ComputeHardwareConfig>(compute.hw_config).enable_32_bit_dest = is_int || is_f32;
     // Bind one DFB end to the compute kernel; on_trisc3 hands that end to the SFPU pipeline.
     auto bind = [&compute](const DFBSpecName& dfb, const char* accessor, DFBEndpointType endpoint, bool on_trisc3) {
         compute.dfb_bindings.push_back(KernelSpec::DFBBinding{
@@ -174,12 +180,25 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     program.set_program_run_args(params);
 
     // bfloat16 inputs in [0, 1), so every expected value stays well inside bfloat16 range. Int8 inputs in
-    // [-127, 127], both signs, so the sign-magnitude encoding is exercised.
+    // [-127, 127], both signs, so the sign-magnitude encoding is exercised. Float32 inputs in [-1, 1): both signs, a
+    // full 24-bit mantissa, so a recycled input or output slot shows up as a different float.
     const uint32_t input_bytes = in_entry_size * total_entries;
-    auto input = is_int ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x5F9E)
-                        : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x5F9E);
-    auto input1 = is_int ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x1D2B)
-                         : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x1D2B);
+    const auto random_f32_words = [&](uint32_t seed) {
+        std::mt19937 gen(seed);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint32_t> words(input_bytes / sizeof(uint32_t));
+        for (auto& word : words) {
+            const float value = dist(gen);
+            std::memcpy(&word, &value, sizeof(word));
+        }
+        return words;
+    };
+    auto input = is_int   ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x5F9E)
+                 : is_f32 ? random_f32_words(0x5F9E)
+                          : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x5F9E);
+    auto input1 = is_int   ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x1D2B)
+                  : is_f32 ? random_f32_words(0x1D2B)
+                           : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x1D2B);
     slow_dispatch::WriteToBuffer(in_tensor.mesh_buffer(), input);
     m2_writeshard_barrier_uint32(mesh_device, in_tensor, input);
     if (has_in1) {
@@ -211,6 +230,33 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
                     ADD_FAILURE() << "tile " << i / elements_per_tile << " element " << i % elements_per_tile << ": in "
                                   << in_value << " in1 " << in1_value << std::hex << " out 0x" << output[i]
                                   << " expected 0x" << expected_word;
+                }
+            }
+        }
+        EXPECT_EQ(mismatches, 0u) << test_case.kernel;
+        return;
+    }
+
+    if (is_f32) {
+        // Every element of every tile is checked: a Float32 sum differs from the expected one by far more than the
+        // tolerance when an input or output slot is recycled before its tile is consumed.
+        ASSERT_EQ(output.size(), input.size());
+        const auto float_at = [](const std::vector<uint32_t>& words, size_t i) {
+            float value;
+            std::memcpy(&value, &words[i], sizeof(value));
+            return value;
+        };
+        size_t mismatches = 0;
+        for (size_t i = 0; i < output.size(); i++) {
+            const float in_value = float_at(input, i);
+            const float in1_value = has_in1 ? float_at(input1, i) : 0.0f;
+            const float out_value = float_at(output, i);
+            const float expected = test_case.expected(in_value, in1_value);
+            if (!is_close(out_value, expected, 1e-5f, 1e-6f)) {
+                if (mismatches++ < 8) {
+                    ADD_FAILURE() << "tile " << i / elements_per_tile << " element " << i % elements_per_tile << ": in "
+                                  << in_value << " in1 " << in1_value << " out " << out_value << " expected "
+                                  << expected;
                 }
             }
         }
@@ -275,6 +321,10 @@ SFPU_OP_DFB_TEST(SfpuOpSrcsExp, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in,
 SFPU_OP_DFB_TEST(SfpuOpSrcsExpRingPressure, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in, 2, 16)
 // Two inputs from L1 on SrcS: trisc3 unpacks dfb_in and dfb_in1 and adds them.
 SFPU_OP_DFB_TEST(SfpuOpSrcsAdd, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, in_plus_in1, 8, 8)
+// The same two-input add on Float32 tiles (the 32-bit SrcS layout) with rings of two entries and 16 tiles, so both
+// input slots and the output slot are recycled many times: a slot freed or posted early shows up as a wrong sum.
+SFPU_OP_DFB_TEST_DATA(
+    SfpuOpSrcsAddFloat32RingPressure, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Float32, in_plus_in1, 2, 16)
 // Two-input SrcS op: input 0 is the FPU result, read straight from Dest; input 1 is a tile trisc3 unpacks from L1.
 SFPU_OP_DFB_TEST(
     SfpuOpSrcsAddDestAndL1Inputs, "fpu_add_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, two_in_plus_in1, 8, 8)
