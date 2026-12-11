@@ -4,6 +4,9 @@
 
 #include "moreh_getitem.hpp"
 
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
+
 namespace ttnn {
 
 Tensor moreh_getitem(
@@ -18,6 +21,26 @@ Tensor moreh_getitem(
         // tensors but not both; wrapping the input tensor in an optional allows
         // us to work around this without rewriting half of the runtime.
         TT_THROW("Input tensor is required for moreh_getitem operation.");
+    }
+    // prim defaults a null memory_config to input.memory_config(), so a sharded input alone yields a
+    // sharded output; fold that default in here too, not just the explicit output/memory_config.
+    const auto requested_mem = output.has_value()
+                                   ? std::optional<MemoryConfig>(output->memory_config())
+                                   : std::optional<MemoryConfig>(memory_config.value_or(input->memory_config()));
+    // The writer writes a whole row per page, which only holds for interleaved or height-sharded outputs.
+    // For a width/block-sharded output (a page is one sub-row) compute interleaved, then reshard.
+    if (requested_mem.has_value() && requested_mem->is_sharded() &&
+        requested_mem->memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+        const auto interleaved = ttnn::prim::moreh_getitem(
+            input.value(),
+            index_tensors,
+            index_dims,
+            std::nullopt,
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, requested_mem->buffer_type()));
+        if (output.has_value()) {
+            return ttnn::interleaved_to_sharded(interleaved, *requested_mem, std::nullopt, std::nullopt, output);
+        }
+        return ttnn::to_memory_config(interleaved, *requested_mem, std::nullopt);
     }
     return ttnn::prim::moreh_getitem(input.value(), index_tensors, index_dims, output, memory_config);
 }
