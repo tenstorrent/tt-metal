@@ -125,14 +125,14 @@ jobs:
           sparse-checkout: |
             .github/actions/emule-checkout
             .github/emule-pin.txt
-            .github/scripts/emule/garage.sh
+            .github/scripts/emule/garage.py
           persist-credentials: false
       # Before the token: a Garage that is unreachable fails here, not after the checkout.
       - name: Check Garage
         env:
           AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
-        run: bash emule-action/.github/scripts/emule/garage.sh probe "$GARAGE_PREFIX/probe"
+        run: python3 emule-action/.github/scripts/emule/garage.py probe "$GARAGE_PREFIX/probe"
       - name: Check out tt-emule-blaze
         id: emule
         uses: ./emule-action/.github/actions/emule-checkout
@@ -145,7 +145,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
           tar -czf "$RUNNER_TEMP/tt-emule.tar.gz" --exclude=.git tt-emule
-          bash emule-action/.github/scripts/emule/garage.sh put "$RUNNER_TEMP/tt-emule.tar.gz" "$GARAGE_PREFIX/tt-emule.tar.gz"
+          python3 emule-action/.github/scripts/emule/garage.py put "$RUNNER_TEMP/tt-emule.tar.gz" "$GARAGE_PREFIX/tt-emule.tar.gz"
           rm -rf tt-emule "$RUNNER_TEMP/tt-emule.tar.gz"
 
   build:
@@ -175,7 +175,7 @@ jobs:
         env:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
-          bash tt-metal/.github/scripts/emule/garage.sh get "$GARAGE_PREFIX/tt-emule.tar.gz" "$RUNNER_TEMP/tt-emule.tar.gz"
+          python3 tt-metal/.github/scripts/emule/garage.py get "$GARAGE_PREFIX/tt-emule.tar.gz" "$RUNNER_TEMP/tt-emule.tar.gz"
           tar -xzf "$RUNNER_TEMP/tt-emule.tar.gz" -C "$GITHUB_WORKSPACE" && rm "$RUNNER_TEMP/tt-emule.tar.gz"
       - name: Build
         env:
@@ -188,7 +188,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
           tar --zstd -cf "$RUNNER_TEMP/build.tar.zst" --exclude='*.o' --exclude=.git -C "$GITHUB_WORKSPACE" tt-metal/build tt-emule
-          bash tt-metal/.github/scripts/emule/garage.sh put "$RUNNER_TEMP/build.tar.zst" "$GARAGE_PREFIX/build.tar.zst"
+          python3 tt-metal/.github/scripts/emule/garage.py put "$RUNNER_TEMP/build.tar.zst" "$GARAGE_PREFIX/build.tar.zst"
 
   test:
     name: ${{ matrix.group.name }}
@@ -226,7 +226,7 @@ jobs:
         env:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
-          bash tt-metal/.github/scripts/emule/garage.sh get "$GARAGE_PREFIX/build.tar.zst" "$RUNNER_TEMP/build.tar.zst"
+          python3 tt-metal/.github/scripts/emule/garage.py get "$GARAGE_PREFIX/build.tar.zst" "$RUNNER_TEMP/build.tar.zst"
           tar --zstd -xf "$RUNNER_TEMP/build.tar.zst" -C "$GITHUB_WORKSPACE"
           rm "$RUNNER_TEMP/build.tar.zst"
       - name: Run on emule
@@ -255,7 +255,7 @@ jobs:
         run: |
           [ -d "$RESULTS_DIR" ] || exit 0
           tar --zstd -cf "$RUNNER_TEMP/results.tar.zst" -C "$GITHUB_WORKSPACE" results
-          bash tt-metal/.github/scripts/emule/garage.sh put "$RUNNER_TEMP/results.tar.zst" "$GARAGE_PREFIX/results/$JOB.tar.zst"
+          python3 tt-metal/.github/scripts/emule/garage.py put "$RUNNER_TEMP/results.tar.zst" "$GARAGE_PREFIX/results/$JOB.tar.zst"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
@@ -320,5 +320,5 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
-          bash .github/scripts/emule/garage.sh rm "$GARAGE_PREFIX/tt-emule.tar.gz"
-          bash .github/scripts/emule/garage.sh rm "$GARAGE_PREFIX/build.tar.zst"
+          python3 .github/scripts/emule/garage.py rm "$GARAGE_PREFIX/tt-emule.tar.gz"
+          python3 .github/scripts/emule/garage.py rm "$GARAGE_PREFIX/build.tar.zst"
