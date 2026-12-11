@@ -70,12 +70,21 @@ class StatsCollector:
             attributes = dm_stats[risc]["attributes"]
             attributes_per_core = dm_stats[risc]["attributes_per_core"]
             events_key = self.riscv_to_analysis_event[risc]["events"]
+            device_data = stats["devices"][0]["cores"]["DEVICE"]["riscs"]["TENSIX"]
+            # On Quasar the zone's kernel can be on any DM: keep only events from the DM that opened the zone.
+            zone_dm = {
+                (ts[0]["run_host_id"], ts[4]): ts[3]
+                for ts in device_data["timeseries"]
+                if ts[0]["type"] == "ZONE_START" and ts[0]["zone_name"] == risc.upper().replace("_", "")
+            }
 
-            for event in stats["devices"][0]["cores"]["DEVICE"]["riscs"]["TENSIX"]["events"][events_key]:
+            for event in device_data["events"][events_key]:
                 run_host_id = event[0]["run_host_id"]
                 zone_name = event[0]["zone_name"]
                 value = event[2]
                 core = event[4] if len(event) > 4 else None
+                if self.arch == "quasar" and zone_dm.get((run_host_id, core)) != event[3]:
+                    continue
 
                 if run_host_id in attributes.keys():
                     attributes[run_host_id][zone_name] = value
