@@ -580,6 +580,16 @@ _SPLIT_BLOCKINGS = {
     ("bh", 4, 1, 32, 96, (1, 3, 3)): (32, 96, 1, 8, 16),  # encoder conv_in
     ("bh", 4, 1, 96, 192, (1, 3, 3)): (96, 96, 1, 8, 32),
     ("bh", 4, 1, 384, 16, (1, 3, 3)): (384, 32, 1, 4, 16),  # encoder conv_out
+    # BH Galaxy: H split 8 ways, W 4 ways, decoder, swept at a 2048x2048 output. C_in_block is the fallback's, so
+    # the output matches the fallback blocking bit for bit. Times per device, this blocking vs the fallback.
+    ("bh", 8, 4, 32, 384, (1, 3, 3)): (32, 96, 1, 2, 32),  # decoder conv_in: 42 vs 420 us
+    ("bh", 8, 4, 384, 384, (1, 3, 3)): (384, 96, 1, 8, 4),  # 267 vs 8231 us at 64x128, 111 vs 2371 us at 32x64
+    ("bh", 8, 4, 384, 192, (1, 3, 3)): (192, 96, 1, 16, 8),  # 521 vs 588 us at 128x256, 179 vs 182 us at 64x128
+    ("bh", 8, 4, 192, 384, (1, 3, 3)): (192, 96, 1, 8, 4),  # 154 vs 4515 us
+    ("bh", 8, 4, 192, 192, (1, 3, 3)): (192, 96, 1, 16, 2),  # 256 vs 8994 us
+    ("bh", 8, 4, 192, 96, (1, 3, 3)): (192, 96, 1, 16, 4),  # 473 vs 699 us
+    ("bh", 8, 4, 96, 96, (1, 3, 3)): (96, 96, 1, 8, 16),  # 343 vs 10314 us
+    ("bh", 8, 4, 96, 4, (1, 3, 3)): (96, 32, 1, 16, 16),  # decoder conv_out (RGBA): 272 vs 4420 us
     # BH Galaxy: H split 4 ways, W 4 ways. Swept on the BH Galaxy's 12x10 core grid.
     ("bh", 4, 4, 32, 384, (1, 3, 3)): (32, 128, 1, 1, 32),  # decoder conv_in
     ("bh", 4, 4, 384, 384, (1, 3, 3)): (384, 96, 1, 8, 4),
