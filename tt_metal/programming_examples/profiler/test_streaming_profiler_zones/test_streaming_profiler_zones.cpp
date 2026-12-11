@@ -5,7 +5,8 @@
 // Streaming-profiler workload: kernels emit 10 differently-named DeviceZoneScopedN zones of increasing duration
 // on all 5 RISCs of a small grid. Run with TT_METAL_STREAMING_PROFILER=1 (its own mode; do not combine it with
 // the mutually exclusive TT_METAL_DEVICE_PROFILER); add TT_METAL_STREAMING_PROFILER_TRACY=1 to check against a
-// connected tracy-capture. Grid and iterations via argv.
+// connected tracy-capture. Grid and iterations via argv. --recorddelay N makes the callback busy-wait N ns per record
+// so that it falls behind the devices.
 //
 // --bench K prices one marker kind on the device instead: K = 0 spin only, 1 empty DeviceZoneScopedN,
 // 2 DeviceRecordEvent, 3 DeviceTimestampedData, 4 / 5 DeviceZoneScopedNIf with an opaque runtime true / false.
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
     uint32_t emit_markers = 0;  // --markers 1: emit the point-marker trio (Flag/Data/Iter) per iteration
     bool bench = false;         // --bench K: the marker-cost microbench, K the marker kind
     uint32_t bench_kind = 0, bench_delay = 0;
+    uint32_t record_delay_ns = 0;              // --recorddelay N: the callback busy-waits N ns per record
     constexpr uint32_t kBenchAddr = 0x170000;  // L1 scratch the bench kernels leave {cycles, markers} per RISC in
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string a = argv[i];
@@ -65,27 +67,43 @@ int main(int argc, char** argv) {
             bench_kind = v;
         } else if (a == "--benchdelay") {
             bench_delay = v;
+        } else if (a == "--recorddelay") {
+            record_delay_ns = v;
         }
     }
 
     // A counting callback, so the capture is decoded and totalled even with no sink armed.
     struct Totals {
-        std::atomic<uint64_t> zones{0}, points{0}, stalls{0};
+        std::atomic<uint64_t> zones{0}, points{0}, stalls{0}, dropped_bytes{0};
+        std::atomic<int64_t> stall_ns{0}, longest_stall_ns{0};
     } totals;
     using experimental::streaming_profiler::Batch;
     using experimental::streaming_profiler::Event;
     using experimental::streaming_profiler::Processor;
+    using experimental::streaming_profiler::STALL_ZONE_NAME;
     using experimental::streaming_profiler::TimestampedData;
     using experimental::streaming_profiler::Zone;
     auto callback = experimental::streaming_profiler::RegisterCallback(
         [&](const Batch<Zone, TimestampedData, Event>& batch) {
+            const auto batch_start = std::chrono::steady_clock::now();
             // Counts only the Tensix grid's zones, which are the workload's. Whether an eth core's last firmware zone
             // ships depends on teardown timing.
-            totals.zones += std::ranges::count_if(batch.records<Zone>(), [](const Zone& zone) {
-                return zone.core().processor != Processor::ERISC0 && zone.core().processor != Processor::ERISC1;
-            });
-            totals.points += batch.records<Event>().size() + batch.records<TimestampedData>().size();
+            for (const Zone& zone : batch.records<Zone>()) {
+                if (zone.descriptor().name == STALL_ZONE_NAME) {
+                    totals.stall_ns += zone.duration().count();
+                    totals.longest_stall_ns = std::max<int64_t>(totals.longest_stall_ns, zone.duration().count());
+                } else if (zone.core().processor != Processor::ERISC0 && zone.core().processor != Processor::ERISC1) {
+                    totals.zones++;
+                }
+            }
+            const size_t points = batch.records<Event>().size() + batch.records<TimestampedData>().size();
+            totals.points += points;
             totals.stalls += batch.stall_count();
+            totals.dropped_bytes += batch.dropped_bytes();
+            const std::chrono::nanoseconds delay{
+                static_cast<int64_t>(record_delay_ns) * static_cast<int64_t>(batch.records<Zone>().size() + points)};
+            while (std::chrono::steady_clock::now() - batch_start < delay) {
+            }
         },
         "zones-example");
 
@@ -207,9 +225,13 @@ int main(int argc, char** argv) {
     mesh_device->close();
     callback.reset();
     printf(
-        "[streaming profiler zones] subscriber saw %llu zones, %llu points, %llu stalls\n",
+        "[streaming profiler zones] subscriber saw %llu zones, %llu points, %llu stalls; %llu bytes dropped; the "
+        "stalls lasted %.3f s in all, the longest %.3f s\n",
         (unsigned long long)totals.zones.load(),
         (unsigned long long)totals.points.load(),
-        (unsigned long long)totals.stalls.load());
+        (unsigned long long)totals.stalls.load(),
+        (unsigned long long)totals.dropped_bytes.load(),
+        static_cast<double>(totals.stall_ns.load()) * 1e-9,
+        static_cast<double>(totals.longest_stall_ns.load()) * 1e-9);
     return 0;
 }

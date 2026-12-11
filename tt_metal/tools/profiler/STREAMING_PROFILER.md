@@ -1,114 +1,80 @@
-# Streaming profiler in the Tracy GUI
+# Streaming profiler
 
-Data is streamed off the device as it is produced, so capture runs continuously instead of stopping at
-a kernel or program boundary. Host callbacks receive every record and decide what to do with it (see
-[STREAMING_PROFILER_DETAILED.md](STREAMING_PROFILER_DETAILED.md)). A Tracy callback ships built in: set
-`TT_METAL_STREAMING_PROFILER_TRACY=1` and every record is pushed to the GUI.
+The streaming profiler sends the zones, events and timestamped data that device kernels record to the host while the
+workload runs. All processors of all devices share one timeline. Kernels record them with the macros in
+`api/debug/kernel_profiler.hpp` (`DeviceZoneScopedN`, `DeviceRecordEvent`, `DeviceTimestampedData`). The host receives
+the records in callbacks, in Tracy or in CSV files. The profiler uses
+[tt-insight](https://github.com/tenstorrent/tt-insight) to transport the records. tt-insight is a submodule at
+`tt_metal/third_party/tt-insight`.
 
-The three device-side primitives are below — device code, the host callback that receives it, and how
-it renders. All three GIFs come from one 50-iteration demo kernel; one GPU context per worker core,
-one row per RISC.
-
-## 1. Zone scope — `DeviceZoneScopedN`
-
-Device:
+## Usage
 
 ```cpp
-void kernel_main() {
-    DeviceZoneScopedN("MY-KERNEL");    // one zone spanning the whole kernel
-    for (uint32_t it = 0; it < N_ITERS; it++) {
-        DeviceZoneScopedN("compute");  // nested zone: opens here...
-        do_compute();                  // ~20 us of work
-    }                                  // ...closes at the end of the scope
-}
-```
+#include <tt-metalium/experimental/streaming_profiler.hpp>
+using namespace tt::tt_metal::experimental::streaming_profiler;
 
-Host callback — a zone arrives as one record, whole, when it closes. The public API is
-`<tt-metalium/experimental/streaming_profiler.hpp>` (namespace `tt::tt_metal::experimental::streaming_profiler`);
-register a callable taking the `Batch` of the record types you want:
-
-```cpp
 Callback zones = RegisterCallback([](const Batch<Zone>& batch) {
     for (const Zone& zone : batch.records<Zone>()) {
-        fmt::print("{}: {} ns on chip {} core ({},{}) {} (op {})\n",
-            zone.descriptor().name,  // "compute"
-            zone.duration().count(), zone.core().chip_id, zone.core().logical.x, zone.core().logical.y,
-            enchantum::to_string(zone.core().processor), zone.runtime_id());
+        use(zone.descriptor().name, zone.core().logical, zone.duration());
     }
-}, "zone-sink");
-// destroying `zones`, or zones.reset(), unregisters the callback
+}, "my-tool");
 ```
 
-![zone scopes](docs/zone_gifs/zone_scopes.gif)
+Each callback runs on its own thread and receives one batch at a time until its `Callback` object is destroyed or
+reset. A record is valid until the callback returns. Copy a record if you need to keep it.
 
-A named RAII scope, alive until the end of its `{}`. Zones nest: every RISC row shows
-`*-KERNEL` (the firmware wrapper) with `MY-KERNEL` under it and the per-iteration `compute`
-zones one level deeper. Hovering shows the name and GPU execution time (~20 us here).
+The profiler captures records from the time Metal opens devices until it closes them. A callback that is registered
+before the devices are opened and keeps up with them receives every record. Some records can arrive after the devices
+are closed. To read complete results, close the devices, reset the callback (`zones.reset()`) and then read what the
+callback collected.
 
-## 2. Timestamped data — `DeviceTimestampedData`
+The profiler is configured with the following environment variables.
 
-Device:
+| Variable | Description |
+|---|---|
+| `TT_METAL_STREAMING_PROFILER=1` | Enables the streaming profiler. It cannot be used together with `TT_METAL_DEVICE_PROFILER`, device prints or the tensor prefetcher. |
+| `TT_METAL_STREAMING_PROFILER_TRACY=1` | Sends every record to a connected Tracy capture. |
+| `TT_METAL_STREAMING_PROFILER_ZONE_CSV=<path>` | Writes the zones to a CSV file when the last capture stops. |
+| `TT_METAL_STREAMING_PROFILER_OPS_CSV=<path>` | Writes the ops to a CSV file when the last capture stops. |
+| `TT_METAL_STREAMING_PROFILER_FIFO_MB=<n>` | Sets the maximum host memory in MiB that buffers each device's records. The default is 1024. A callback that falls further behind than this loses records. |
+| `TT_METAL_STREAMING_PROFILER_DRAM_MB=<n>` | Gives each drainer on a DRAM core a device DRAM buffer of this size in MiB. The default is 0, which disables the buffer. With a buffer, the drainers can absorb a burst that is faster than the link to the host. While the buffer is in use, the workload's own DRAM traffic can slow down by up to a quarter. |
+| `TT_METAL_STREAMING_PROFILER_INLINE_ENABLED=0` | Compiles every marker as a function call instead of inline code. Kernels are smaller, and each marker costs one more call. |
+| `TT_METAL_STREAMING_PROFILER_SYNC_EVENTS=1` | Records the sync event markers (`SYNC_WAIT`, `SYNC_SIGNAL`). |
+| `TT_METAL_STREAMING_PROFILER_SYNC_CHECK=1` | Runs tt-insight's clock sync self-test, which measures the clock sync error between devices. Use it to check a setup. Do not enable it for runs whose performance you measure. |
 
-```cpp
-uint64_t bytes_moved = 0;
-for (uint32_t it = 0; it < N_ITERS; it++) {
-    do_compute();
-    bytes_moved += 2048;                                // any runtime value
-    DeviceTimestampedData("BYTES-MOVED", bytes_moved);  // stamped with the device time
-}
+## Requirements
+
+- The devices must be Blackhole, and the host's IOMMU must translate the cards' DMA.
+- On each device, the profiler uses every idle Ethernet core and the DRAM cores that Metal does not use to reach DRAM.
+  The profiler's drainers run on these cores. One idle Ethernet core keeps the device's time, and a second one serves
+  the sync check when it is enabled.
+- The profiler uses the profiler area of every Tensix and active Ethernet mailbox, and up to
+  `TT_METAL_STREAMING_PROFILER_FIFO_MB` of pinned host memory per device.
+
+## Output
+
+```
+[streaming profiler] active on 1 device(s)
+tt-insight: capture of 1 device ran 5.9 s: 418 KB received, none lost
 ```
 
-Host callback — a `TimestampedData` record arrives assembled, its payload as a span of uint64 words:
+Metal logs the first line when a capture starts. The capture covers every device that Metal detects, even if the
+workload opens only some of them.
 
-```cpp
-Callback data = RegisterCallback([](const Batch<TimestampedData>& batch) {
-    for (const TimestampedData& record : batch.records<TimestampedData>()) {
-        fmt::print("{} @ {}: value={}\n",
-            record.descriptor().name,  // "BYTES-MOVED"
-            record.time().time_since_epoch().count(), record.payload()[0]);
-    }
-}, "data-sink");
-```
+tt-insight prints the lines that start with `tt-insight:` to standard error. It prints one line when a capture stops,
+with the amount of data that was received and lost. When the sync check is enabled, it also prints the result
+(`tt-insight: clock sync self-test: ...`). It prints one line for each loss or fault when it first detects it.
+`tt_metal/third_party/tt-insight/.claude/skills/troubleshooting-tt-insight/` explains each message. Set
+`TT_INSIGHT_VERBOSE=1` for more detail.
 
-![timestamped data](docs/zone_gifs/timestamped_data.gif)
+## Limitations
 
-A point event carrying a 64-bit runtime value. Renders as a triangle above the row; the tooltip
-shows name, timestamp, and the value — here `Data: 49152` = `bytes_moved` after 24 iterations.
-
-## 3. Event — `DeviceRecordEvent`
-
-Device:
-
-```cpp
-for (uint32_t it = 0; it < N_ITERS; it++) {
-    DeviceRecordEvent("LOOP-START");   // a named instant, no payload
-    do_compute();
-}
-```
-
-Host callback — an `Event` is a name and a time, nothing else:
-
-```cpp
-Callback events = RegisterCallback([](const Batch<Event>& batch) {
-    for (const Event& event : batch.records<Event>()) {
-        fmt::print("{} @ {} on core ({},{})\n",
-            event.descriptor().name, event.time().time_since_epoch().count(),  // "LOOP-START" @ host time
-            event.core().logical.x, event.core().logical.y);
-    }
-}, "event-sink");
-```
-
-![device event](docs/zone_gifs/device_flag.gif)
-
-The payload-free point event: a name and a device timestamp, nothing else. Use it to put a
-moment (phase boundary, retry, error path) on the timeline. Here one `LOOP-START` per
-iteration, next to that iteration's `BYTES-MOVED` on the same row. Same macro as the DRAM
-profiler's; there its argument is a runtime `uint16_t` id, here it is a compile-time name like
-the other two primitives, because the streaming wire resolves every marker's name from the ELF.
-
-## Where to go next
-
-- [`STREAMING_PROFILER_DETAILED.md`](STREAMING_PROFILER_DETAILED.md) — the full reference: the three profiler
-  modes and every environment variable, the relay/receiver architecture, the wire format, the offline tools.
-- [`STREAMING_PROFILER_FINDINGS.md`](STREAMING_PROFILER_FINDINGS.md) — the dated record of findings and
-  benchmarks behind the design.
+- When a processor's ring is full, the processor blocks until the ring has room. The wait is reported as a zone named
+  `PROFILER-STALL`.
+- A callback that falls behind loses records. tt-insight reports the loss, and `Batch::dropped_bytes` returns the
+  number of bytes that the callback missed.
+- Metal does not run kernels on DRAM cores or idle Ethernet cores while the profiler is enabled. Dispatch kernels do
+  not emit records.
+- Close all devices before the process exits.
+- On a machine with several cards, a capture prints one warning for each Ethernet link that does not connect to
+  another device of the capture.

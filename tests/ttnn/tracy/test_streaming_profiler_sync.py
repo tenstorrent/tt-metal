@@ -40,30 +40,11 @@ from tools.tracy.common import TT_METAL_HOME
 P50_BOUND_NS = 1.0
 P999_BOUND_NS = 4.0
 MAX_BOUND_NS = 6.0
-# The link sync measures each eth link in rounds, one exchange of timestamped frames between the link's two chips per
-# round. The host fits a line through each 250 ms window of a link's rounds, and a window's round scatter is the rms
-# distance of its rounds from that line. Its fit error is the scatter / sqrt(rounds). Over 22 captures (sync check,
-# fabric overhead, torus) the worst link's median round scatter was 0.51-0.63 ns and the worst window's fit error
-# 0.13-0.17 ns, so the bounds sit about 25% and 50% above those.
-ROUND_SCATTER_BOUND_NS = 0.8
-WINDOW_FIT_ERROR_BOUND_NS = 0.25
-# Over 31 captures across 8 link trainings, the worst pair of parallel links disagreed on their chips' offset by
-# 1.26-2.68 ns (mean 1.84, sd 0.41). Only a new training changes it, so the 8 trainings are the samples, and their
-# one-sided 99.9% prediction bound is 3.92 ns, rounded up to 4.
-PARALLEL_LINKS_BOUND_NS = 4.0
 
-HEADLINE = re.compile(
-    r"sync check: error of the global timeline against an independent reference, over \d+ readings on (\d+) of \d+ "
-    r"chips: \|err\| p50 ([0-9.]+), p99 [0-9.]+, p99\.9 ([0-9.]+), max ([0-9.]+) ns \(([^)]*)\)"
+SYNC_CHECK = re.compile(
+    r"tt-insight: clock sync self-test: error of the timeline between devices .*?over (\d+) readings on \d+ of (\d+) "
+    r"devices .*?\|err\| p50 ([0-9.]+), p99 [0-9.]+, p99\.9 ([0-9.]+), max ([0-9.]+) ns"
 )
-CHIP_LINE = re.compile(r"sync check chip (\d+): \d+ readings against the reference, .*?max ([0-9.]+) ns")
-AICLK_LINE = re.compile(
-    r"sync check chip (\d+) AICLK: (mean \d+ MHz, sd \d+, (\d+)-(\d+) MHz.*?)(?: \(\w+\.cpp:\d+\))?$", re.MULTILINE
-)
-PRECISION = re.compile(
-    r"link sync precision over (\d+) of (\d+) links: round scatter ([0-9.]+) ns, worst window fit error ([0-9.]+) ns"
-)
-PARALLEL = re.compile(r"parallel link agreement over \d+ link pairs: rms [0-9.]+ ns, worst ([0-9.]+) ns \([^)]*\)")
 FORBIDDEN = [
     "overflows region",  # tt_elffile.cpp
     "TT_FATAL",  # tt_stl/assert.hpp
@@ -72,7 +53,7 @@ FORBIDDEN = [
 PROFILER_WARNING = re.compile(r"\S+ \S+ \| warning  \| [^|]*\| \[streaming profiler\] ")
 # Matches the per-core stall counts that verify_completeness warns about, which a busy workload may cause.
 ALLOWED_WARNING = re.compile(r" on \d+ of \d+ cores; \(virt x,y\)#index=count: ")
-# DevicePrograms::boot logs this line once per capture, and test_tt_fabric starts a capture per fabric config.
+# start_capture() logs this line once per capture, and test_tt_fabric starts a capture per fabric config.
 CAPTURE_START = "[streaming profiler] active on"
 # CI's logger colors every message, which puts an escape code right before a line's first word.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
@@ -126,59 +107,21 @@ def skip_unless_blackhole(min_chips: int) -> None:
         pytest.skip(f"needs at least {min_chips} chips, this system has {chips}")
 
 
-def aiclk_swing_mhz(out: str) -> int:
-    """The widest range, in MHz, that any chip's AICLK covered in any of the run's captures."""
-    return max((int(hi) - int(lo) for _, _, lo, hi in AICLK_LINE.findall(out)), default=0)
-
-
-def check_link_precision(out: str) -> None:
-    """Assert every capture in `out` measured all its links, within the round scatter and window fit error bounds."""
-    reports = list(PRECISION.finditer(out))
-    captures = out.count(CAPTURE_START)
-    assert len(reports) == captures, f"{len(reports)} link precision reports for {captures} captures:\n{out[-4000:]}"
-    for report in reports:
-        print(f"\n[link-precision] {report.group(0)}")
-        measured, links = int(report.group(1)), int(report.group(2))
-        assert measured == links, f"precision measured on {measured} of {links} links"
-        scatter, fit_error = float(report.group(3)), float(report.group(4))
-        assert scatter <= ROUND_SCATTER_BOUND_NS, f"round scatter {scatter} ns > {ROUND_SCATTER_BOUND_NS} ns"
-        assert (
-            fit_error <= WINDOW_FIT_ERROR_BOUND_NS
-        ), f"worst window fit error {fit_error} ns > {WINDOW_FIT_ERROR_BOUND_NS} ns"
-
-
-def check_parallel_links(out: str) -> None:
-    """Assert some capture in `out` reports parallel link agreement, and every report is within the bound."""
-    reports = list(PARALLEL.finditer(out))
-    assert reports, f"no parallel link agreement report:\n{out[-4000:]}"
-    for report in reports:
-        print(f"\n[parallel-links] {report.group(0)}")
-        worst = float(report.group(1))
-        assert worst <= PARALLEL_LINKS_BOUND_NS, f"parallel links {worst} ns apart > {PARALLEL_LINKS_BOUND_NS} ns"
-
-
 def check_sync_accuracy(out: str) -> None:
-    """Assert every capture in `out` has a sync check report within the error bounds, then the link precision, parallel
-    link and clean-log checks."""
-    headlines = list(HEADLINE.finditer(out))
+    """Assert that every capture in `out` has a sync check line that covers all of the system's devices and is within
+    the error bounds, then run the clean-log check."""
+    reports = list(SYNC_CHECK.finditer(out))
     captures = out.count(CAPTURE_START)
-    assert len(headlines) == captures, f"{len(headlines)} sync check reports for {captures} captures:\n{out[-4000:]}"
-    for k, headline in enumerate(headlines):
-        block = out[headline.start() : headlines[k + 1].start() if k + 1 < len(headlines) else len(out)]
-        chips = {int(chip): float(max_ns) for chip, max_ns in CHIP_LINE.findall(block)}
-        assert len(chips) == system()[1], f"the report covers chips {sorted(chips)} of {system()[1]}"
-        measured, p50, p999, worst, where = headline.groups()
-        print(f"\n[sync-check] {headline.group(0)}")
-        per_chip = " ".join(f"c{chip} {max_ns:.2f}" for chip, max_ns in sorted(chips.items()))
-        print(f"[sync-check] per chip max ns: {per_chip}")
-        for chip, clock, _, _ in AICLK_LINE.findall(block):
-            print(f"[sync-check] chip {chip} AICLK: {clock}")
-        assert int(measured) == len(chips), f"{measured} chips measured of {len(chips)}"
-        assert float(p50) <= P50_BOUND_NS, f"p50 {p50} ns > {P50_BOUND_NS} ns ({headline.group(0)})"
-        assert float(p999) <= P999_BOUND_NS, f"p99.9 {p999} ns > {P999_BOUND_NS} ns ({headline.group(0)})"
-        assert float(worst) <= MAX_BOUND_NS, f"max {worst} ns > {MAX_BOUND_NS} ns ({where})"
-    check_link_precision(out)
-    check_parallel_links(out)
+    assert len(reports) == captures, f"{len(reports)} sync check lines for {captures} captures:\n{out[-4000:]}"
+    for report in reports:
+        print(f"\n[sync-check] {report.group(0)}")
+        readings, devices = int(report.group(1)), int(report.group(2))
+        p50, p999, worst = (float(report.group(k)) for k in (3, 4, 5))
+        assert devices == system()[1], f"the capture had {devices} devices of {system()[1]}"
+        assert readings > 0, f"the sync check measured nothing ({report.group(0)})"
+        assert p50 <= P50_BOUND_NS, f"p50 {p50} ns > {P50_BOUND_NS} ns ({report.group(0)})"
+        assert p999 <= P999_BOUND_NS, f"p99.9 {p999} ns > {P999_BOUND_NS} ns ({report.group(0)})"
+        assert worst <= MAX_BOUND_NS, f"max {worst} ns > {MAX_BOUND_NS} ns ({report.group(0)})"
     check_log_clean(out)
 
 
@@ -202,9 +145,7 @@ WORKLOADS = {
     "ccl_all_reduce_2d_load": [SYNC_WORKLOADS, "ccl", "all_reduce", "2d", "4", str(SECONDS)],
 }
 SYNC_TIMEOUT_S = 300
-# The didt workload is there to make AICLK change through di/dt throttling. Over its run some chip's AICLK must range
-# over at least 100 MHz, compared with about 6 MHz of jitter on an idle chip.
-MIN_DVFS_SWING_MHZ = 100
+# The didt workload changes AICLK through di/dt throttling. Metal does not report AICLK, so the test cannot check it.
 SYNC_CHECK_ENV = {"TT_METAL_STREAMING_PROFILER": "1", "TT_METAL_STREAMING_PROFILER_SYNC_CHECK": "1"}
 
 
@@ -214,9 +155,6 @@ def test_streaming_profiler_sync_check(workload):
     skip_unless_blackhole(min_chips=2)
     out = run(WORKLOADS[workload], SYNC_CHECK_ENV, SYNC_TIMEOUT_S)
     check_sync_accuracy(out)
-    if workload == "didt":
-        swing = aiclk_swing_mhz(out)
-        assert swing >= MIN_DVFS_SWING_MHZ, f"AICLK moved at most {swing} MHz on any chip, so no DVFS was exercised"
 
 
 FABRIC_BIN = Path(TT_METAL_HOME) / "build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
@@ -340,7 +278,6 @@ def test_streaming_profiler_fabric_overhead(ubench_config, baseline):
     assert (
         worst_ratio >= WORST_BANDWIDTH_RATIO_BOUND
     ), f"a test's bandwidth ratio < {WORST_BANDWIDTH_RATIO_BOUND}:\n{worst_tests}"
-    check_link_precision(out)
     check_log_clean(out)
 
 
@@ -387,11 +324,8 @@ TORUS_MOCK_CLUSTER = (
 TORUS_OPEN = Path(__file__).with_name("streaming_profiler_torus_open.py")
 TORUS_RANKS = 4
 TORUS_TIMEOUT_S = 150
-# A mock cluster reports no firmware bundle, so without the DRAM-core override tt-metal builds the routers without the
-# link sync port, about 2.4 KB smaller than on silicon.
 TORUS_ENV = {
     "TT_METAL_STREAMING_PROFILER": "1",
-    "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES": "1",
     "TT_METAL_SLOW_DISPATCH_MODE": "1",
     # The mock profiler line below is logged at info; the CPU-only lane runs at warn.
     "TT_LOGGER_LEVEL": "info",
