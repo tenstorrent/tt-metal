@@ -24,6 +24,7 @@ from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import fetch_media, report_failed
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
@@ -153,7 +154,6 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             raise ValueError(
                 "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
             )
-        # The model's reader is what the traced splice fetches through; keep it the runtime's.
         self.model.media_embedding_reader = self.media_embedding_reader
         traced = self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
         logger.info(
@@ -175,6 +175,14 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             )
         self.model.media_refs_hook = tuple(media_refs)
         return True
+
+    def set_layer_completion_sink(self, sink) -> None:
+        super().set_layer_completion_sink(sink)
+        self.model.chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Register where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self.model.chunk_failure_sink = sink
 
     def _warm_media(self) -> None:
         """Compile the eager splice once, at the largest load, as MiniMax-M3's runtime does: one image per chunk over
@@ -458,12 +466,18 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         media_refs = kwargs.pop("media_refs", ())
         traced_media = self.model.traced_media if cfg.use_trace else None
         if traced_media is not None:
+            self._check_traced_media_metadata(kwargs.get("metadata_msg"))
+            rows_of, failed = None, {}
+            sink, failures = self.model.chunk_failure_sink, self.model.media_failures
             if media_refs:
                 validate_media_refs(media_refs, chunks)
-            self._check_traced_media_metadata(kwargs.get("metadata_msg"))
+                media_refs, rows_of, failed = fetch_media(
+                    self.media_embedding_reader, traced_media.hidden, media_refs, sink, failures
+                )
             # Every forward, refs or not: a refless one clears what the previous forward staged. After the chunk
             # and ref checks, so a refused forward leaves the buffers as the last replay read them.
-            traced_media.stage(chunks, media_refs)
+            traced_media.stage(chunks, media_refs, rows_of)
+            report_failed(chunks, failed, sink, failures)
             return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
         armed = self._arm_media(media_refs)
         try:
