@@ -7032,6 +7032,25 @@ Checks: bit-identical on all 310 non-il and 22 il runs; a check build pricing ev
 (1827 skips over the 332 runs): none at or below its threshold (the closest 2.3 % above). glx q27_down_p256 prep
 (instrumented, one run) 130 -> 49 ms; 1D-picked runs' max 74 -> 42 ms.
 
+**Where planning time stands after P8, and the next step.** One run at a time (the suite sequentially, each the first
+plan in its process; the parallel runs of the table above agree within the Mac's noise):
+
+| | 1D median / p90 / max (>10 ms) | BANDS | 2D | all non-il |
+|---|---|---|---|---|
+| P7 64103ee6b0c | 6.6 / 74 / 133 (9) | 7.8 / 14.3 / 137 (29) | 5.7 / 14.8 / 110 (39) | 7.0 / 16.0 / 137 (77) |
+| P8 (after c2) | 6.3 / 30 / 39 (8) | 6.5 / 11.4 / 73 (15) | 4.8 / 13.4 / 48 (30) | 6.0 / 13.2 / 73 (53) |
+
+Device data on the final picks: 1D (n 10) -0.0030 / 0.0798, 2D (n 83) +0.0123 / 0.0491, BANDS (n 61) -0.0197 / 0.0332,
+pairwise order 1702 / 1727 (all as P7); against P7 one non-il pick moved (qb2 tra_m32 prep, a2). The p90 goal (about
+10 ms) is not reached. What the runs above 10 ms still spend (instrumented, the 61 slowest): the 1D planner alongside
+other modes (door_kresp's 32 port-fair solves per layout and clock, its bound and candidate lists: about a third), the
+BANDS per-clock setup (Sim::run's maps and classes, the rule R walk per distinct channel cap), and the 2D grid
+expansions (every configuration of an expanded grid bounded: 563k lb_cfg calls) and the estimates its bound still
+lets through. Next, in order: door_kresp as a closed form judged on device data (no C++-priced record of N14's per-door
+stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster); a grid bound with the closed form's
+fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
+groups depend on the clock only through the channel rates).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
