@@ -37,8 +37,7 @@ if(EXISTS "${_SFPI_DIR}/include/sfpi.h")
         _sfpi_h_content
         "${_sfpi_h_content}"
     )
-    set(
-        _sfpi_vint_op_start
+    set(_sfpi_vint_op_start
         "template <typename T, typename std::enable_if_t<std::is_integral<T>::value>* = nullptr>\nsfpi_inline vInt operator+ (vInt a, T b)"
     )
     set(_sfpi_vint_op_end "sfpi_inline vInt operator^ (T a, vInt b) { return b ^ a; }\n")
@@ -78,7 +77,12 @@ if(EXISTS "${_SFPI_DIR}/include/sfpi.h")
 endif()
 
 function(_tt_apply_riscv_clangd_flags target multilib)
-    set_target_properties(${target} PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+            COMPILE_WARNING_AS_ERROR
+                OFF
+    )
     target_compile_options(
         ${target}
         PRIVATE
@@ -91,7 +95,7 @@ function(_tt_apply_riscv_clangd_flags target multilib)
             -fno-use-cxa-atexit
             -ferror-limit=0
             -Wno-error
-            -Wno-#warnings
+            -Wno-cpp
             -Wno-pragma-once-outside-header
             -Wno-unknown-attributes
             -Wno-missing-template-arg-list-after-template-kw
@@ -156,10 +160,7 @@ file(
     "${PROJECT_SOURCE_DIR}/tt_metal/fabric/impl/kernels/*.cpp"
     "${PROJECT_SOURCE_DIR}/tt_metal/fabric/impl/kernels/*.cc"
 )
-file(
-    GLOB_RECURSE TT_METAL_SFPI_TEST_KERNELS
-    "${PROJECT_SOURCE_DIR}/tests/tt_metal/tt_metal/test_kernels/sfpi/*.cpp"
-)
+file(GLOB_RECURSE TT_METAL_SFPI_TEST_KERNELS "${PROJECT_SOURCE_DIR}/tests/tt_metal/tt_metal/test_kernels/sfpi/*.cpp")
 file(
     GLOB_RECURSE ALL_EXAMPLE_FILES
     "${PROJECT_SOURCE_DIR}/tt_metal/programming_examples/*.cpp"
@@ -455,11 +456,7 @@ function(_tt_add_hw_ckernels_index_target target multilib)
     endif()
     add_library(${target} OBJECT EXCLUDE_FROM_ALL ${ARG_FILES})
     _tt_apply_riscv_clangd_flags(${target} "${multilib}")
-    target_compile_options(
-        ${target}
-        PRIVATE
-            "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/fake_ckernels_prelude.h"
-    )
+    target_compile_options(${target} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/fake_ckernels_prelude.h")
     target_include_directories(
         ${target}
         PRIVATE
