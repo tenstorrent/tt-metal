@@ -358,6 +358,7 @@ inline void eltwise_binary_reuse_dest_as_src()
  * Rows are spelled out instead of looped because TTI_ZEROACC's operand must constant-fold; a loop
  * would only assemble when the unroll hint is honoured, making legality depend on the optimiser.
  * Same reason move_d2a_row_broadcast_fixed_face writes out its row moves.
+ * See tenstorrent/tt-metal#67150.
  */
 inline void zeroacc_face_by_row()
 {
@@ -523,7 +524,7 @@ inline void eltwise_binary_run_with_dest_reuse(
     // and the MOP pads partial faces to 16-row spacing (eltwise_binary_configure_mop_with_dest_reuse). A tile with
     // fewer faces uses the low faces of its slot and leaves the rest unused. Derived from the same shift
     // set_dst_write_addr uses so the two cannot drift apart.
-    constexpr std::uint32_t DEST_ROWS_PER_TILE = 1u << DstTileSizeLog2[DstTileShape::Tile32x32];
+    constexpr std::uint32_t DEST_ROWS_PER_TILE = 1u << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     static_assert(DEST_ROWS_PER_TILE == TILE_NUM_FACES * DEST_ROWS_PER_FACE, "DEST slot must hold a full tile");
     static_assert(MAX_TILES_IN_HALF_DEST * DEST_ROWS_PER_TILE == DEST_REGISTER_HALF_SIZE, "DEST slots tile the bank");
     // Rows in one 16-bit DEST bank. The 32-bit bank is half this, but it is excluded below.

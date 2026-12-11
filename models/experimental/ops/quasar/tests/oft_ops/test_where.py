@@ -50,12 +50,12 @@ def test_where(ttnn_mesh_device, reset_seeds, form, shape):
     half_pi = float(torch.tensor(math.pi / 2, dtype=torch.bfloat16))
 
     if form == "tss":
-        out = ttnn.where(tt_cond, half_pi, 0.0, memory_config=ttnn.L1_MEMORY_CONFIG)
+        out = U.op("where")(tt_cond, half_pi, 0.0, memory_config=ttnn.L1_MEMORY_CONFIG)
         ref = torch.where(cond.bool(), torch.tensor(half_pi), torch.tensor(0.0))
     elif form == "tst":
-        out = ttnn.where(tt_cond, -half_pi, tt_f, memory_config=ttnn.L1_MEMORY_CONFIG)
+        out = U.op("where")(tt_cond, -half_pi, tt_f, memory_config=ttnn.L1_MEMORY_CONFIG)
         ref = torch.where(cond.bool(), torch.tensor(-half_pi), f.float())
     else:
-        out = ttnn.where(tt_cond, tt_t, tt_f, memory_config=ttnn.L1_MEMORY_CONFIG)
+        out = U.op("where")(tt_cond, tt_t, tt_f, memory_config=ttnn.L1_MEMORY_CONFIG)
         ref = torch.where(cond.bool(), t.float(), f.float())
     U.assert_lossless(ref, out, mesh_device=mesh)

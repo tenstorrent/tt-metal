@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "pad_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -36,6 +36,11 @@ bool can_use_sharded_optimized_factory(const PadParams& operation_attributes, co
         return false;
     }
     if (!operation_attributes.output_mem_config.is_sharded()) {
+        return false;
+    }
+    // Both sharded factories place dataflow buffers on the output buffer as well as the input, so the output
+    // must be in L1 too.
+    if (!operation_attributes.output_mem_config.is_l1()) {
         return false;
     }
     if (operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -186,7 +191,8 @@ void PadDeviceOperation::validate_on_program_cache_miss(
                                    ? input_tensor.shard_spec().value().shape[1]
                                    : input_tensor.nd_shard_spec().value().shard_shape[-1];
         const uint32_t page_size_bytes = input_tensor.mesh_buffer().page_size();
-        const uint32_t alignment_requirement = hal::get_l1_alignment();
+        const uint32_t alignment_requirement =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         TT_FATAL(
             page_size_bytes == input_tensor.mesh_buffer().aligned_page_size(),
             "Input row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",
@@ -201,7 +207,8 @@ void PadDeviceOperation::validate_on_program_cache_miss(
                 ? operation_attributes.output_mem_config.shard_spec().value().shape[1]
                 : operation_attributes.output_mem_config.nd_shard_spec().value().shard_shape[-1];
         uint32_t output_page_size_bytes = output_shard_width * input_tensor.element_size();
-        const uint32_t alignment_requirement = hal::get_l1_alignment();
+        const uint32_t alignment_requirement =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         TT_FATAL(
             output_page_size_bytes == tt::align(output_page_size_bytes, alignment_requirement),
             "Output row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",
@@ -244,15 +251,32 @@ PadDeviceOperation::tensor_return_value_t pad(
     const std::optional<ttnn::Tensor>& preallocated_output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = PadDeviceOperation;
-    return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{
+    const auto attributes = [&](const tt::tt_metal::MemoryConfig& mem_config, bool multicore) {
+        return OperationType::operation_attributes_t{
             output_logical_shape,
             output_padded_shape,
             input_tensor_start,
             pad_value,
-            output_mem_config,
-            use_multicore,
-            sub_core_grids},
-        OperationType::tensor_args_t{input, preallocated_output});
+            mem_config,
+            multicore,
+            sub_core_grids};
+    };
+    return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
+        input,
+        output_mem_config,
+        preallocated_output,
+        [&] {
+            return OperationType::compute_output_specs(
+                attributes(output_mem_config, use_multicore), OperationType::tensor_args_t{input, preallocated_output});
+        },
+        [&](const Tensor& launch_input, const std::optional<tt::tt_metal::MemoryConfig>& explicit_mem_config) {
+            // A sharded input always takes a multicore factory. Keep it on one when it was moved to interleaved
+            // memory: the single-core factory writes each row to one page, so it cannot write a sharded output.
+            const bool multicore = use_multicore || (input.is_sharded() && !launch_input.is_sharded());
+            return ttnn::device_operation::launch<OperationType>(
+                attributes(explicit_mem_config.value_or(output_mem_config), multicore),
+                OperationType::tensor_args_t{
+                    launch_input, explicit_mem_config.has_value() ? std::nullopt : preallocated_output});
+        });
 }
 }  // namespace ttnn::prim

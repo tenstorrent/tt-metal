@@ -8,7 +8,6 @@
 #include <cstdint>
 
 #include "llk_defs.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -29,7 +28,7 @@ inline void _calculate_where_(
     int offset2 = (dst_index_in2 * 32) << 1;
 
     constexpr InstrModLoadStore mod0 =
-        data_format == DataFormat::Float16_b ? InstrModLoadStore::LO16 : InstrModLoadStore::INT32;
+        data_format == DataFormat::Float16_b ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
 
     // Int32/UInt32 have no signed zero; Float32 clears bit 31 (<< 1), Float16_b (LO16 zero-extended) clears bit 15 (<< 17).
     constexpr bool is_fp = (data_format == DataFormat::Float32) || (data_format == DataFormat::Float16_b);
@@ -39,7 +38,7 @@ inline void _calculate_where_(
     int offset3 = (dst_index_out * 32) << 1;
 
     constexpr int replay_len = is_fp ? 7 : 6;
-    lltt::record(0, replay_len);
+    TTI_REPLAY(0, replay_len, 0, 1);
     TT_SFPLOAD(p_sfpu::LREG0, mod0, ADDR_MOD_3, offset0);
     TT_SFPLOAD(p_sfpu::LREG1, mod0, ADDR_MOD_3, offset1);
     if constexpr (is_fp) {
@@ -53,7 +52,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        lltt::replay(0, replay_len);
+        TTI_REPLAY(0, replay_len, 0, 0);
     }
 #else
     if (dst_index_out == dst_index_in0) {
@@ -69,7 +68,7 @@ inline void _calculate_where_(
 
         constexpr int replay_len = is_fp ? 4 : 3;
 
-        lltt::record(0, replay_len);
+        TTI_REPLAY(0, replay_len, 0, 1);
         if constexpr (is_fp) {
             TT_SFPLOADMACRO((3 << 2), mod0, ADDR_MOD_3, offset0);
             TTI_SFPSHFT(sign_clear_shift, p_sfpu::LREG0, p_sfpu::LREG0, 1);
@@ -81,7 +80,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            lltt::replay(0, replay_len);
+            TTI_REPLAY(0, replay_len, 0, 0);
         }
     } else {
         // Int32/UInt32 use macros 1 and 2 (4 cycles per row); Float32/Float16_b add SFPSHFT (5 cycles per row):
@@ -102,7 +101,7 @@ inline void _calculate_where_(
             TTI_SFPNOP;
         }
 
-        lltt::record(0, replay_len);
+        TTI_REPLAY(0, replay_len, 0, 1);
         TT_SFPLOADMACRO((1 << 2), mod0, ADDR_MOD_3, offset0);
         if constexpr (is_fp) {
             TTI_SFPSHFT(sign_clear_shift, p_sfpu::LREG0, p_sfpu::LREG0, 1);
@@ -113,7 +112,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            lltt::replay(0, replay_len);
+            TTI_REPLAY(0, replay_len, 0, 0);
         }
 
         if constexpr (is_fp) {

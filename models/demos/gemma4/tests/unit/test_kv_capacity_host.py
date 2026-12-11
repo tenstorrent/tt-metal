@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, bounded_ring_modulo
+from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, Gemma4Attention, bounded_ring_modulo
 from models.demos.gemma4.tt.attention.prefill import (
     _bounded_ring_tail_blocks,
     _owner_lane_device_index,
@@ -761,4 +761,81 @@ def test_the_finer_bucket_trims_its_page_table_but_never_below_the_bounded_windo
         tokens, page_table, kv_cache=kv_cache, last_token_idx=142, model_id=0, user_id=0
     )
     assert calls == [((1, 256), (1, cols))], "4 blocks of 64 for the 256 bucket; the ring's 16 under bounded"
-    assert generator._g4_slot_tail_gen[0] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
+    assert generator._g4_tail_gen_by_owner[2] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
+
+
+def _recording_prefill_generator():
+    """A bounded-window mixin that records the tail key each prefill binds and every tail it releases.
+
+    Returns ``(prefill, released)``: ``prefill(first_block, start)`` runs a 128-token single-user prefill from
+    ``start`` for the request whose ring row starts at ``first_block`` and returns the tail key it bound.
+    """
+    generator = _padded_prefill_generator([], window=1024)
+    bound, released = [], []
+    generator._bind_sliding_tail_key = bound.append
+    generator._release_all_sliding_prefill_tails = lambda *_, req_key=None, **__: released.append(req_key)
+    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]
+
+    def prefill(first_block: int, start: int) -> int:
+        page_table = torch.arange(first_block, first_block + 16, dtype=torch.int32).reshape(1, 16)
+        tokens = torch.ones(1, 128, dtype=torch.long)
+        generator.prefill_forward_single_user_text(
+            tokens, page_table, kv_cache=kv_cache, num_cached_tokens=start, last_token_idx=127, model_id=0, user_id=0
+        )
+        return bound[-1]
+
+    return generator, prefill, released
+
+
+def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_prefills(monkeypatch):
+    """A chunked request resumed after another request's fresh prefill binds its own tail key, not the other's.
+
+    The shared sequential loop passes ``user_id=0`` (the row of a one-row page table) for every request, so the
+    tail key must come from the request's page table. Both requests here end their first chunk at 128, so a key
+    shared through that row index would hand the resumed request the other request's window.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    _, prefill, released = _recording_prefill_generator()
+
+    first = prefill(0, 0)
+    other = prefill(16, 0)
+    resumed = prefill(0, 128)
+    assert other != first, f"two requests with different page tables share tail key {first}"
+    assert resumed == first, f"resumed key {resumed} != first-chunk key {first} (other request: {other})"
+    assert first not in released, f"the in-flight request's tail was released: {released}"
+
+
+def test_request_owned_tails_stay_within_the_tail_pool(monkeypatch):
+    """A new request beyond the tail pool releases the least recently prefilled request's tail.
+
+    A finished request is never resumed, so without this bound its tail would stay on device until another request
+    happened to start at the same first block.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    generator, prefill, released = _recording_prefill_generator()
+    generator.model[0].layers[1].self_attn._tail_pool = [None, None]
+
+    first = prefill(0, 0)
+    second = prefill(16, 0)
+    prefill(0, 128)  # the first request resumes, so the second is now the least recently prefilled
+    third = prefill(32, 0)
+    assert released == [second], f"released {released}; expected only the second request's tail {second}"
+    assert list(generator._g4_tail_gen_by_owner) == [1, 33], f"owners kept: {list(generator._g4_tail_gen_by_owner)}"
+    assert third not in released and first not in released, f"a recent request's tail was released: {released}"
+
+
+@pytest.mark.parametrize("release", [{"req_key": 7}, {}, {"clear_persistent": True}], ids=["one_key", "all", "hard"])
+def test_releasing_a_sliding_tail_drops_its_end(release):
+    """A released tail's recorded end goes with it.
+
+    An evicted owner restarts its generation, so its next chunk reuses the same tail key; a stale end would then
+    describe a tail the ring rebuild did not produce.
+    """
+    attn = object.__new__(Gemma4Attention)
+    attn.config = SimpleNamespace(sliding_prefill_tail_persistent=None)
+    attn._sliding_tails_by_key = {7: None, 8: None}
+    attn._tail_pool_map = {7: 0, 8: 1}
+    attn._sliding_tail_ends = {7: 130, 8: 256}
+    attn._release_sliding_prefill_tail(**release)
+    expected = {8: 256} if "req_key" in release else {}
+    assert attn._sliding_tail_ends == expected, f"ends after release {release}: {attn._sliding_tail_ends}"

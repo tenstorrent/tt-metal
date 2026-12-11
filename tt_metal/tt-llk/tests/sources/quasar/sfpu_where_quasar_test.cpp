@@ -24,7 +24,7 @@
 #ifdef LLK_TRISC_UNPACK
 
 #include "cfg_defines.h"
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_operand.h"
@@ -47,8 +47,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        const auto bfd_unpack = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp0>(
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
         if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
         {
@@ -139,6 +140,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/llk_math_eltwise_ternary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -164,6 +166,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
         if constexpr (!unpack_to_dest)
         {
@@ -229,16 +232,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // true_val=base+1, false_val=base+2, result written to base+0. Faces
                 // outside the selected set keep whatever the producer wrote into Dest before
                 // SFPU ran (the cond tile, here), so Python asserts only processed faces.
-                SFPU_TERNARY_CALL(
-                    dest_sync,
-                    is_fp32_dest_acc_en,
-                    calculate_where,
-                    (false /*APPROXIMATION_MODE*/),
-                    DST_INDEX + 0u /*DST_IN0*/,
-                    DST_INDEX + 1u /*DST_IN1*/,
-                    DST_INDEX + 2u /*DST_IN2*/,
-                    DST_INDEX + 0u /*DST_OUT*/,
-                    VECTOR_MODE);
+                // The sfpmem load/store mode is a compile-time property of the kernel: Int32 uses INT32, others DEFAULT.
+                if (src_format == DataFormat::Int32)
+                {
+                    SFPU_TERNARY_CALL(
+                        dest_sync,
+                        is_fp32_dest_acc_en,
+                        calculate_where,
+                        (DataFormat::Int32, APPROX_MODE),
+                        DST_INDEX + 0u /*DST_IN0*/,
+                        DST_INDEX + 1u /*DST_IN1*/,
+                        DST_INDEX + 2u /*DST_IN2*/,
+                        DST_INDEX + 0u /*DST_OUT*/,
+                        VECTOR_MODE);
+                }
+                else
+                {
+                    SFPU_TERNARY_CALL(
+                        dest_sync,
+                        is_fp32_dest_acc_en,
+                        calculate_where,
+                        (DataFormat::Float32, APPROX_MODE),
+                        DST_INDEX + 0u /*DST_IN0*/,
+                        DST_INDEX + 1u /*DST_IN1*/,
+                        DST_INDEX + 2u /*DST_IN2*/,
+                        DST_INDEX + 0u /*DST_OUT*/,
+                        VECTOR_MODE);
+                }
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
@@ -259,7 +279,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_PACK
 
 #include "cfg_defines.h"
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
@@ -279,8 +299,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        const auto bfd_pack = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Pack0>(
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*only the SFPU result tile*/);

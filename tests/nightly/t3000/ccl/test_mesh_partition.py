@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from tt_py_test_utils_common.mesh_partition import gen_tensor
+
 import torch
 import pytest
 from loguru import logger
@@ -11,96 +13,6 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from tracy import signpost
-
-
-def gen_tensor(dim, per_device_output_shape, mesh_axes, mesh_shape, cluster_axis, scheme="random"):
-    factor = 0
-
-    if cluster_axis is None:
-        # Linearized grid case - treat all devices as a single linear sequence
-        total_devices = mesh_shape[0] * mesh_shape[1]
-
-        # Create output tensors for each device in the linearized grid
-        single_device_output_tensors = []
-        for device_idx in range(total_devices):
-            if scheme == "random":
-                single_device_output_tensors.append(torch.rand(per_device_output_shape))
-            elif scheme == "sequential":
-                single_device_output_tensors.append(torch.ones(per_device_output_shape) * factor)
-                factor += 1
-            else:
-                raise ValueError(f"Invalid scheme: {scheme}")
-
-        # Create input tensor by concatenating all slices along dim
-        torch_input_tensor = torch.cat(single_device_output_tensors, dim=dim)
-
-        # For output tensor, we need to arrange slices according to mesh layout
-        # First, arrange them in rows and columns according to mesh_shape
-        output_tensors_2d = []
-        device_idx = 0
-        for row in range(mesh_shape[0]):
-            row_tensors = []
-            for col in range(mesh_shape[1]):
-                row_tensors.append(single_device_output_tensors[device_idx])
-                device_idx += 1
-            # Concatenate along mesh_axes[1] (column dimension)
-            row_tensor = torch.cat(row_tensors, dim=mesh_axes[1])
-            output_tensors_2d.append(row_tensor)
-
-        # Concatenate rows along mesh_axes[0] (row dimension)
-        torch_output_tensor = torch.cat(output_tensors_2d, dim=mesh_axes[0])
-
-        # Create input tensor with same structure as output for mesh mapping
-        input_tensors_2d = []
-        for row in range(mesh_shape[0]):
-            row_tensors = []
-            for col in range(mesh_shape[1]):
-                row_tensors.append(torch_input_tensor)
-            row_tensor = torch.cat(row_tensors, dim=mesh_axes[1])
-            input_tensors_2d.append(row_tensor)
-        torch_input_tensor = torch.cat(input_tensors_2d, dim=mesh_axes[0])
-
-        return torch_input_tensor, torch_output_tensor
-
-    # Original logic for when cluster_axis is specified
-    non_cluster_axes = [i for i in range(len(mesh_axes)) if i != cluster_axis]
-
-    torch_input_tensor = None
-    for axis in non_cluster_axes:
-        per_axis_tensor = None
-        temp_per_axis_tensors = []
-        temp_per_axis_output_tensors = []
-        for _ in range(mesh_shape[axis]):
-            single_device_output_tensors = []
-            for _ in range(mesh_shape[cluster_axis]):
-                if scheme == "random":
-                    single_device_output_tensors.append(torch.rand(per_device_output_shape))
-                elif scheme == "sequential":
-                    single_device_output_tensors.append(torch.ones(per_device_output_shape) * factor)
-                    factor += 1
-                else:
-                    raise ValueError(f"Invalid scheme: {scheme}")
-            single_device_input_tensor = torch.cat(single_device_output_tensors, dim=dim)
-            cluster_axis_tensors = []
-            for _ in range(mesh_shape[cluster_axis]):
-                cluster_axis_tensors.append(single_device_input_tensor)
-
-            cluster_axis_tensor = torch.cat(cluster_axis_tensors, dim=mesh_axes[cluster_axis])
-            cluster_axis_output_tensor = torch.cat(single_device_output_tensors, dim=mesh_axes[cluster_axis])
-
-            temp_per_axis_tensors.append(cluster_axis_tensor)
-            temp_per_axis_output_tensors.append(cluster_axis_output_tensor)
-        per_axis_tensor = torch.cat(temp_per_axis_tensors, dim=axis)
-        per_axis_output_tensor = torch.cat(temp_per_axis_output_tensors, dim=axis)
-
-        if torch_input_tensor is None:
-            torch_input_tensor = per_axis_tensor
-            torch_output_tensor = per_axis_output_tensor
-        else:
-            torch_input_tensor = torch.cat([torch_input_tensor, per_axis_tensor], dim=axis)
-            torch_output_tensor = torch.cat([torch_output_tensor, per_axis_output_tensor], dim=axis)
-
-    return torch_input_tensor, torch_output_tensor
 
 
 def run_mesh_partition_test(
@@ -359,6 +271,73 @@ def test_mesh_partition_rm(
         dim,
         num_iters,
         warmup_iters,
+        trace_mode,
+        dtype,
+        layout,
+        cluster_axis,
+        mesh_axes,
+        mesh_shape,
+        input_memory_config,
+        output_memory_config,
+        scheme="random",
+    )
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [
+        {
+            "trace_region_size": 16384,
+            "dispatch_core_type": ttnn.DispatchCoreType.WORKER,
+            "dispatch_core_axis": ttnn.DispatchCoreAxis.ROW,
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("trace_mode", [True, False])
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+# Row-major split on the last dim: each device's slice starts at a different byte offset within a row, so the
+# per-device slice programs differ in compile-time args and buffer sizes, not only in runtime args.
+# 64 bf16 = 128 B per device piece, so every start is L1-aligned. 36 bf16 = 72 B, so only even-indexed devices start
+# L1-aligned; with sharding, aligned and misaligned devices take different slice program factories.
+@pytest.mark.parametrize(
+    "per_device_output_shape", [(1, 1, 8, 64), (1, 1, 8, 36)], ids=["w_begin_aligned", "w_begin_misaligned"]
+)
+@pytest.mark.parametrize("dim", [3])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT])
+@pytest.mark.parametrize("cluster_axis", [0, 1, None])
+@pytest.mark.parametrize("mesh_axes", [[0, 1]])
+@pytest.mark.parametrize("use_sharding", [False, True])
+def test_mesh_partition_rm_last_dim(
+    mesh_device,
+    mesh_shape,
+    trace_mode,
+    per_device_output_shape,
+    dim,
+    dtype,
+    layout,
+    cluster_axis,
+    mesh_axes,
+    use_sharding,
+):
+    input_memory_config, output_memory_config = ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+    if use_sharding:
+        input_shape = list(per_device_output_shape)
+        input_shape[dim] *= mesh_device.get_num_devices() if cluster_axis is None else mesh_shape[cluster_axis]
+        input_memory_config, output_memory_config = [
+            ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=1, x=8), ttnn.ShardStrategy.HEIGHT)
+            for shape in (input_shape, per_device_output_shape)
+        ]
+
+    run_mesh_partition_test(
+        mesh_device,
+        per_device_output_shape,
+        dim,
+        2,  # num_iters
+        0,  # warmup_iters
         trace_mode,
         dtype,
         layout,

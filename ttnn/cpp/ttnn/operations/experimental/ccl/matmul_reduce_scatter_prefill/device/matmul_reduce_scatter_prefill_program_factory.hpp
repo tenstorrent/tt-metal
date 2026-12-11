@@ -7,9 +7,9 @@
 #include <functional>
 #include <optional>
 
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -17,17 +17,18 @@
 
 namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill {
 
-// One program per mesh coordinate. Kernels in
+// The program of one mesh coordinate (the mesh workload merges a range's into one program). Kernels in
 // ::matmul_reduce_scatter_prefill::kernel_index order: reader, compute, writer, port reader, port sender.
 struct MatmulReduceScatterPrefillProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const MatmulReduceScatterPrefillParams& attrs,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output,
+        std::vector<Tensor>& outputs,
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
 };
 
-// The mesh workload: a program per coordinate from create_descriptor, with what a cache hit writes kept at creation
+// The mesh workload: one program per range, the coordinates' create_descriptor programs merged with per-device runtime
+// args (a program per coordinate where they do not merge), with what a cache hit writes kept at creation
 // (the four kernels' common-arg objects), so a hit computes the
 // call's addresses once and writes them into each program, with no lookup per program.
 struct MatmulReduceScatterPrefillMeshWorkloadFactory {
@@ -44,15 +45,15 @@ struct MatmulReduceScatterPrefillMeshWorkloadFactory {
         const MatmulReduceScatterPrefillParams& attrs,
         const ttnn::MeshCoordinateRangeSet& tensor_coords,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output);
+        std::vector<Tensor>& outputs);
 
-    // A, W and the output on every hit; the per-mesh semaphores and mailbox never (they keep create_descriptor's values
+    // A, W and outputs on every hit; the per-mesh semaphores and mailbox never (they keep create_descriptor's values
     // for the mesh's life).
     static void override_runtime_arguments(
         cached_mesh_workload_t& cached,
         const MatmulReduceScatterPrefillParams& attrs,
         const MatmulReduceScatterPrefillInputs& tensor_args,
-        Tensor& output);
+        std::vector<Tensor>& outputs);
 };
 
 // Per-mesh persistent state: 4 global semaphores (arr_fwd, arr_bwd, ready, credit) on the full grid and the replicated

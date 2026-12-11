@@ -90,6 +90,11 @@ class TtAttnRes(LightweightModule):
             cannot disagree with it: naming `Ring` on an axis the fabric does not
             wrap points the gather at a link nothing services, and it waits there
             for an arrival that is never routed.
+        num_tokens: token rows per chip of the reads the model will make (tokens per
+            forward over the SP factor). Their exchange scratch is made at construction,
+            with the arrival semaphore, rather than on the first read; the caller must
+            order every process's construction before any process's first read when
+            the mesh is driven by more than one. Other token counts are made on first use.
     """
 
     def __init__(
@@ -103,6 +108,7 @@ class TtAttnRes(LightweightModule):
         tp_axis=1,
         num_links=None,
         topology=None,
+        num_tokens=None,
     ):
         super().__init__()
         self.mesh_device = mesh_device
@@ -135,13 +141,27 @@ class TtAttnRes(LightweightModule):
         )
 
         mesh_shape = tuple(mesh_device.shape)
+        # Both default, so moving only one (tp_axis=0 for SP on axis 1) would otherwise put the
+        # tokens and the hidden dim on the same axis without complaint.
+        assert {sp_axis, tp_axis} == {0, 1}, f"sp_axis {sp_axis} and tp_axis {tp_axis} must be mesh axes 0 and 1"
         self.tp_factor = mesh_shape[tp_axis]
         self.sp_factor = mesh_shape[sp_axis]
-        self.topology = list(per_axis_topology()) if topology is None else topology
+        self.topology = list(per_axis_topology(mesh_device=mesh_device)) if topology is None else topology
         assert len(self.topology) == len(mesh_shape), (
             f"topology has {len(self.topology)} entries for a {len(mesh_shape)}-axis mesh; "
             "pass one Topology per axis, or none and take the opened fabric's"
         )
+
+        # The read's exchange (arrival semaphore and statistics scratch) is written by peers by address, with no
+        # readiness handshake. Made lazily on the first read, a process that reaches that read late resets and zeroes
+        # them on top of what a peer already sent, and its chips wait forever (Kimi-K3.1 SC4 seam stages, whose mesh
+        # two processes drive). So they are made here, at construction, for the token count the model reads at
+        # (`num_tokens`: rows per chip, tokens per forward over the SP factor); the caller orders every process's
+        # construction before any first read (the prefill runner's barrier before compile). A read at another token
+        # count still makes its scratch on first use.
+        self._exchange_semaphore()
+        if num_tokens is not None:
+            self._exchange_stats(num_tokens)
 
         # The read is one program because the exchange runs inside it. Without a
         # tensor-parallel axis there is no exchange, and no read either.

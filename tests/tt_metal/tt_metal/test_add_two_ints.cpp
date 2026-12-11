@@ -8,10 +8,13 @@
 #include <array>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
@@ -26,34 +29,61 @@ TEST_F(UnitMeshFixture, AddTwoInts) {
     uint32_t l1_unreserved_base = this->device().allocator()->get_base_allocator_addr(HalMemType::L1);
 
     auto device_range = distributed::MeshCoordinateRange(this->device().shape());
-    distributed::MeshWorkload workload;
-    workload.add_program(device_range, CreateProgram(this->device()));
-    Program& program = workload.get_programs().at(device_range);
 
-    CoreCoord core = {0, 0};
+    const NodeCoord core{0, 0};
     constexpr std::array<uint32_t, 2> first_runtime_args = {101, 202};
     constexpr std::array<uint32_t, 2> second_runtime_args = {303, 606};
 
-    KernelHandle add_two_ints_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/add_two_ints.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {l1_unreserved_base}});
+    const KernelSpecName ADD_KERNEL{"add_two_ints"};
+    KernelSpec add_two_ints_spec{
+        .unique_id = ADD_KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/misc/add_two_ints_named_args.cpp",
+        .compile_time_args = {{"l1_address", l1_unreserved_base}},
+        .runtime_arg_schema = {.runtime_arg_names = {"a", "b"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    },
+            },
+    };
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {ADD_KERNEL},
+        .target_nodes = core,
+    };
+    ProgramSpec spec{
+        .name = "add_two_ints",
+        .kernels = {add_two_ints_spec},
+        .work_units = {wu},
+    };
+
+    distributed::MeshWorkload workload;
+    workload.add_program(device_range, Program(this->device(), spec));
+    Program& program = workload.get_programs().at(device_range);
+
+    auto set_args = [&](const std::array<uint32_t, 2>& args) {
+        ProgramRunArgs params;
+        params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+            .kernel = ADD_KERNEL,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(core, {{"a", args[0]}, {"b", args[1]}}),
+        }};
+        program.set_program_run_args(params);
+    };
 
     // First run
-    SetRuntimeArgs(program, add_two_ints_kernel, core, first_runtime_args);
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, /*blocking=*/true);
+    set_args(first_runtime_args);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 
     std::vector<uint32_t> first_kernel_result;
     slow_dispatch::ReadFromL1(this->device(), core, l1_unreserved_base, sizeof(int), first_kernel_result);
     log_info(LogVerif, "first kernel result = {}", first_kernel_result[0]);
 
     // Second run with updated args
-    SetRuntimeArgs(program, add_two_ints_kernel, core, second_runtime_args);
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, /*blocking=*/true);
+    set_args(second_runtime_args);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 
     std::vector<uint32_t> second_kernel_result;
     slow_dispatch::ReadFromL1(this->device(), core, l1_unreserved_base, sizeof(int), second_kernel_result);

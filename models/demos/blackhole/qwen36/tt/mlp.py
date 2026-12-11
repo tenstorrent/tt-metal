@@ -20,7 +20,7 @@ class MLPWeights:
     w_gate_up: ttnn.Tensor = None  # TP prefill: tile-pair-interleaved packed [gate|up] for fused-swiglu AGMM
 
 
-def _build_gate_up(gate_w, up_w, mesh, tp, cache_path):
+def _build_gate_up(gate_w, up_w, mesh, tp, cache_path, dtype=ttnn.bfloat4_b):
     """Packed [gate|up] weight for all_gather_swiglu_prefill: prepare_for_fused_swiglu tile-pair
     interleave, then column-parallel shard on the 2N dim so each device holds its interleaved slice."""
     import torch
@@ -39,7 +39,7 @@ def _build_gate_up(gate_w, up_w, mesh, tp, cache_path):
     return ttnn.as_tensor(
         gate_w,
         preprocess=pack,
-        dtype=ttnn.bfloat4_b,
+        dtype=dtype,
         device=mesh,
         mesh_mapper=tpc.tp_shard_mapper(mesh, -1),
         layout=ttnn.TILE_LAYOUT,
@@ -48,8 +48,10 @@ def _build_gate_up(gate_w, up_w, mesh, tp, cache_path):
     )
 
 
-def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None, use_gateup_agmm=True) -> MLPWeights:
-    """Per-layer MLP state: gate_proj, down_proj, up_proj weights."""
+def load_mlp_weights(
+    mesh_device, state_dict, tensor_cache_path=None, args=None, use_gateup_agmm=True, gateup_dtype=ttnn.bfloat4_b
+) -> MLPWeights:
+    """Per-layer MLP state: gate_proj, down_proj, up_proj weights. gateup_dtype: gate/up (w1, w3, packed gate_up)."""
     tp = getattr(args, "num_devices", 1) if args is not None else 1
 
     if tp > 1:
@@ -78,6 +80,7 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
                 mesh_device,
                 tp,
                 cache("gate_up", ".swiglu"),
+                dtype=gateup_dtype,
             )
             if tpc.mlp_gateup_agmm_enabled(tp) and use_gateup_agmm
             else None
@@ -91,7 +94,7 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
                     dim=-1,
                     memory_config=args.mlp_w1_weight_memcfg,
                     cache_path=cache("gate_proj", ".dramshard"),
-                    dtype=ttnn.bfloat4_b,
+                    dtype=gateup_dtype,
                 ),
                 w3=tpc.shard_w(
                     state_dict["up_proj.weight"],
@@ -99,7 +102,7 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
                     dim=-1,
                     memory_config=args.mlp_w3_weight_memcfg,
                     cache_path=cache("up_proj", ".dramshard"),
-                    dtype=ttnn.bfloat4_b,
+                    dtype=gateup_dtype,
                 ),
                 w2=tpc.shard_w(
                     state_dict["down_proj.weight"],
@@ -120,7 +123,7 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
                 dim=-1,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache_path=cache("gate_proj"),
-                dtype=ttnn.bfloat4_b,
+                dtype=gateup_dtype,
             ),
             w3=tpc.shard_w(
                 state_dict["up_proj.weight"],
@@ -128,7 +131,7 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
                 dim=-1,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 cache_path=cache("up_proj"),
-                dtype=ttnn.bfloat4_b,
+                dtype=gateup_dtype,
             ),
             w2=tpc.shard_w(
                 state_dict["down_proj.weight"],
@@ -152,11 +155,11 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
             cache_file_name=(tensor_cache_path / f"mlp.{name}.weight") if tensor_cache_path else None,
         )
 
-    # gate/up: bfloat4_b (bandwidth); down: bfloat8_b (accuracy).
+    # gate/up: bfloat4_b by default (bandwidth); down: bfloat8_b (accuracy).
     return MLPWeights(
-        w1=load("gate_proj", ttnn.bfloat4_b),
+        w1=load("gate_proj", gateup_dtype),
         w2=load("down_proj", ttnn.bfloat8_b),
-        w3=load("up_proj", ttnn.bfloat4_b),
+        w3=load("up_proj", gateup_dtype),
     )
 
 
@@ -182,25 +185,40 @@ class Qwen36MLP:
         from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
         self._fuse_gateup_agmm = tpc.mlp_gateup_agmm_enabled(self.num_devices) and use_gateup_agmm
+        # Dense MLP (use_gateup_agmm; the MoE shared expert passes False and keeps BFP4 + LoFi): the model config's
+        # precision, args.mlp_gateup_dtype / args.mlp_math_fidelity (None = BFP4 gate/up, LoFi).
+        dense = use_gateup_agmm and args is not None
+        gateup_dtype = (getattr(args, "mlp_gateup_dtype", None) if dense else None) or ttnn.bfloat4_b
+        fid = (getattr(args, "mlp_math_fidelity", None) if dense else None) or ttnn.MathFidelity.LoFi
         self.weights = load_mlp_weights(
-            mesh_device, state_dict, tensor_cache_path, args=args, use_gateup_agmm=use_gateup_agmm
+            mesh_device,
+            state_dict,
+            tensor_cache_path,
+            args=args,
+            use_gateup_agmm=use_gateup_agmm,
+            gateup_dtype=gateup_dtype,
         )
+        # prefill_options.mlp_l1_acc: packer L1 accumulation for the dense prefill MLP matmuls (down + fused gate/up
+        # AGMM), as the GDN / attention projections use (COMPUTE_HIFI2).
+        _l1acc = dense and tpc.prefill_options(args).mlp_l1_acc
         self.compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=False
+            math_fidelity=fid, fp32_dest_acc_en=True, packer_l1_acc=_l1acc
         )
         # fuse_swiglu AGMM: fp32 acc (subblock_w=4) to match GDN/attn in-proj.
         self.compute_kernel_config_agmm = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=False
+            math_fidelity=fid, fp32_dest_acc_en=True, packer_l1_acc=_l1acc
         )
         self.compute_kernel_config_decode = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
+            math_fidelity=fid, fp32_dest_acc_en=True, packer_l1_acc=True
         )
 
-    def forward(self, x, mode=None):
+    def forward(self, x, mode=None, decode_ar=None):
         # mode is unused (accepted only for a uniform signature with Qwen36MoE, which needs an
         # explicit decode/prefill mode); the dense MLP still infers its path from the input shape.
+        # decode_ar: a decode_allreduce.ResidualAllReduce (TP decode on the replicated residual) that sums the
+        # down-projection partials and adds the residual, instead of the reduce-scatter.
         if self.num_devices > 1:
-            return self._forward_tp(x)
+            return self._forward_tp(x, decode_ar)
         w = self.weights
         T = x.shape[1] if len(x.shape) >= 3 else 1
         ckc = self.compute_kernel_config_decode if T <= 1 else self.compute_kernel_config
@@ -221,8 +239,9 @@ class Qwen36MLP:
         ttnn.deallocate(hidden)
         return output
 
-    def _forward_tp(self, x):
-        """TP forward: replicated input; reduce-scatter output fractured on hidden dim."""
+    def _forward_tp(self, x, decode_ar=None):
+        """TP forward: replicated input; reduce-scatter output fractured on hidden dim (with decode_ar: the
+        replicated residual plus the all-reduced output)."""
         from models.demos.blackhole.qwen36.tt import tp_common as tpc
         from models.tt_transformers.tt.ccl import tt_all_reduce
 
@@ -404,6 +423,8 @@ class Qwen36MLP:
         partial = ttnn.linear(hidden, w.w2, compute_kernel_config=ckc, memory_config=mc_w2_out, program_config=w2_pc)
         ttnn.deallocate(hidden)
 
+        if decode_ar is not None:
+            return decode_ar.all_reduce(partial)
         if x.shape[-2] > ttnn.TILE_SIZE:  # prefill
             return tpc.tp_reduce_scatter(
                 partial, self.device, self.tt_ccl, args, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG

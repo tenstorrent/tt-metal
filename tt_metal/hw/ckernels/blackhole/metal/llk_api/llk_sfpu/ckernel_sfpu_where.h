@@ -8,7 +8,6 @@
 #include <cstdint>
 
 #include "llk_defs.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -29,7 +28,7 @@ inline void _calculate_where_(
     int offset2 = (dst_index_in2 * 32) << 1;
 
     constexpr InstrModLoadStore mod0 =
-        data_format == DataFormat::Float16_b ? InstrModLoadStore::LO16 : InstrModLoadStore::INT32;
+        data_format == DataFormat::Float16_b ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
 
     // Int32/UInt32 have no signed zero; Float32 clears bit 31 (<< 1), Float16_b (LO16 zero-extended) clears bit 15 (<< 17).
     constexpr bool is_fp = (data_format == DataFormat::Float32) || (data_format == DataFormat::Float16_b);
@@ -58,7 +57,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        lltt::replay(0 /*start*/, replay_len);
+        TTI_REPLAY(0 /*start*/, replay_len, 0, 0);
     }
 #else
     if (dst_index_out == dst_index_in0) {
@@ -87,7 +86,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            lltt::replay(0, replay_len);
+            TTI_REPLAY(0, replay_len, 0, 0);
         }
     } else {
         // Int32/UInt32 use macros 1 and 2 (4 cycles per row); Float32/Float16_b add SFPSHFT (5 cycles per row):
@@ -120,7 +119,7 @@ inline void _calculate_where_(
 
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            lltt::replay(0, replay_len);
+            TTI_REPLAY(0, replay_len, 0, 0);
         }
 
         if constexpr (is_fp) {

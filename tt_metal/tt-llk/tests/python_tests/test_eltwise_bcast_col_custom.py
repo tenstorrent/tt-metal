@@ -28,6 +28,7 @@ from helpers.llk_params import (
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
@@ -87,11 +88,48 @@ class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
         return f"constexpr bool PRESERVE_SRC_ZERO_FLAG = {str(self.bcast_preserve).lower()};"
 
 
-# Row height of the srcA operand. 32 -> full 32x32 tiles (num_faces=4);
-# 16 -> 16x32 "tiny tiles" (one face-row, num_faces=2).
-_TILE_ROWS = [32, 16]
-# Each column tile is tile_rows x 32; srcA is one row of ct_dim tiles.
+# Tile shape of the srcA operand: 32x32 is a full tile (num_faces=4), 16x32 a "tiny tile" (one
+# face-row, num_faces=2). Shared with the perf module so the two sweeps stay aligned.
+BCAST_COL_CUSTOM_TILE_DIMENSIONS = [[32, 32], [16, 32]]
+# (ct_dim, num_blocks): ct_dim column tiles per dest section, num_blocks sections. The multi-block
+# shapes fill a half-sync section (8 tiles at dest_acc=No, 4 at Yes) and span four, so each section
+# is reused and dest bank switching and the section clear are exercised at both Dest widths.
+BCAST_COL_CUSTOM_BLOCK_SHAPES = [(ct_dim, 1) for ct_dim in range(1, 9)] + [
+    (4, 4),
+    (8, 4),
+]
+# Each column tile is tile_rows x 32; srcA is one row of ct_dim * num_blocks tiles.
 _BCST_COL_RT_DIM = 1
+
+
+def get_bcast_col_custom_block_shapes(dest_acc):
+    """The shapes whose blocks fill at most one dest section, and a multi-block shape only when
+    it fills the section (the split the harness derives). dest_acc=No keeps (8, 4); dest_acc=Yes
+    halves the section to 4 tiles, which drops ct_dim above 4 and keeps (4, 4)."""
+    capacity = max_dest_tiles(dest_acc, DestSync.Half)
+    return [
+        (ct_dim, num_blocks)
+        for ct_dim, num_blocks in BCAST_COL_CUSTOM_BLOCK_SHAPES
+        if ct_dim <= capacity and (num_blocks == 1 or ct_dim == capacity)
+    ]
+
+
+def get_bcast_col_custom_ct_dims(dest_acc):
+    return list(
+        dict.fromkeys(
+            ct_dim for ct_dim, _ in get_bcast_col_custom_block_shapes(dest_acc)
+        )
+    )
+
+
+def get_bcast_col_custom_num_blocks(dest_acc, ct_dim):
+    return [
+        num_blocks
+        for ct, num_blocks in get_bcast_col_custom_block_shapes(dest_acc)
+        if ct == ct_dim
+    ]
+
+
 _CPP_SOURCE = "sources/eltwise_bcast_col_custom_test.cpp"
 
 
@@ -121,45 +159,31 @@ def create_eltwise_bcast_col_custom_config(
         raise ValueError("Functional bcast-column runs only support L1_TO_L1")
     if not is_perf and loop_factor != 1:
         raise ValueError("Functional bcast-column runs require loop_factor=1")
-    if is_perf and preserve_src_zero_flag:
-        raise ValueError("preserve_src_zero_flag is functional-only")
     geometry = (num_faces, face_r_dim, num_blocks, num_tiles_in_block)
-    if is_perf and any(value is not None for value in geometry):
-        raise ValueError("Face and block geometry is functional-only")
-    if not is_perf and None in geometry:
-        raise ValueError("Functional bcast-column geometry is incomplete")
+    if None in geometry:
+        raise ValueError("Bcast-column geometry is incomplete")
 
     templates = [
         MATH_FIDELITY(math_fidelity),
         MATH_OP(mathop=mathop),
         BROADCAST_TYPE(broadcast_type),
         CT_DIM(ct_dim),
+        INPUT_DIMENSIONS(
+            full_rt_dim=_BCST_COL_RT_DIM,
+            full_ct_dim=ct_dim,
+            block_ct_dim=ct_dim,
+            block_rt_dim=_BCST_COL_RT_DIM,
+        ),
+        PRESERVE_SRC_ZERO_FLAG(preserve_src_zero_flag),
     ]
     runtimes = [
         TILE_COUNT(tile_count),
         LOOP_FACTOR(loop_factor),
+        NUM_FACES(num_faces, num_faces, num_faces),
+        TEST_FACE_DIMS(face_r_dim),
+        NUM_BLOCKS(num_blocks),
+        NUM_TILES_IN_BLOCK(num_tiles_in_block),
     ]
-
-    if not is_perf:
-        templates.extend(
-            [
-                INPUT_DIMENSIONS(
-                    full_rt_dim=_BCST_COL_RT_DIM,
-                    full_ct_dim=ct_dim,
-                    block_ct_dim=ct_dim,
-                    block_rt_dim=_BCST_COL_RT_DIM,
-                ),
-                PRESERVE_SRC_ZERO_FLAG(preserve_src_zero_flag),
-            ]
-        )
-        runtimes.extend(
-            [
-                NUM_FACES(num_faces, num_faces, num_faces),
-                TEST_FACE_DIMS(face_r_dim),
-                NUM_BLOCKS(num_blocks),
-                NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            ]
-        )
 
     return create_test_or_perf_config(
         is_perf=is_perf,
@@ -245,29 +269,20 @@ def _canonical_bcast_col_config(
     return configuration
 
 
-@parametrize(
-    formats=input_output_formats(
-        [
-            DataFormat.Float16_b,
-        ]
-    ),
-    mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
-    dest_acc=[DestAccumulation.No],
-    math_fidelity=ALL_MATH_FIDELITIES,
-    broadcast_type=[BroadcastType.Column],
-    tile_rows=_TILE_ROWS,
-    # Widths up to 256 fit a single dest section; 1024 (32 tiles) spans multiple
-    # sections, exercising destination bank switching in the custom pipeline.
-    input_width=list(range(32, 257, 32)) + [1024],
-)
-def test_eltwise_bcast_col_custom(
+def _run_eltwise_bcast_col_custom(
     formats,
     mathop,
     dest_acc,
     math_fidelity,
     broadcast_type,
-    tile_rows,
-    input_width,
+    tile_dimensions,
+    ct_dim,
+    num_blocks,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
 ):
     if mathop != MathOperation.Elwmul and math_fidelity != MathFidelity.LoFi:
         pytest.skip("Fidelity does not affect Elwadd and Elwsub operations")
@@ -279,18 +294,19 @@ def test_eltwise_bcast_col_custom(
     ):
         pytest.skip("MUL bcast-col reuse scaffold is Blackhole-only")
 
-    input_dimensions_A = [tile_rows, input_width]
+    tile_dims = list(tile_dimensions)
+    tile_rows = tile_dims[0]
+    input_dimensions_A = [tile_rows, ct_dim * num_blocks * 32]
     input_dimensions_B = [tile_rows, 32]
 
     # 32x32 tile => num_faces=4, 16x32 tiny tile => num_faces=2.
-    tile_dims = [tile_rows, 32]
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dims)
     num_faces = num_faces_r_dim * num_faces_c_dim
 
-    ct_dim = input_dimensions_A[1] // 32
+    full_ct_dim = input_dimensions_A[1] // 32
     logger.info(
-        "Running ct_dim=%d  srcA=%s  srcB=%s  num_faces=%d  face_r_dim=%d",
-        ct_dim,
+        "Running full_ct_dim=%d  srcA=%s  srcB=%s  num_faces=%d  face_r_dim=%d",
+        full_ct_dim,
         input_dimensions_A,
         input_dimensions_B,
         num_faces,
@@ -350,9 +366,18 @@ def test_eltwise_bcast_col_custom(
         mathop, src_A, src_B_golden_expanded, formats.output_format, math_fidelity
     )
 
-    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+    # The swept (ct_dim, num_blocks) must be the split the harness derives for this width.
+    expected_split = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, input_dimensions_A, tile_dimensions=tile_dims
     )
+    assert tuple(expected_split) == (num_blocks, ct_dim), (
+        f"(ct_dim={ct_dim}, num_blocks={num_blocks}) does not match the derived "
+        f"(num_blocks, num_tiles_in_block)={expected_split}"
+    )
+    num_tiles_in_block = ct_dim
+
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
 
     configuration = create_eltwise_bcast_col_custom_config(
         formats,
@@ -360,7 +385,7 @@ def test_eltwise_bcast_col_custom(
         dest_acc,
         math_fidelity,
         broadcast_type,
-        ct_dim,
+        full_ct_dim,
         tile_cnt_A,
         StimuliConfig(
             src_A_tilized,
@@ -376,12 +401,19 @@ def test_eltwise_bcast_col_custom(
             tile_dimensions=tile_dims,
             use_dense_tile_dimensions=True,
         ),
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        run_types=run_types or [PerfRunType.L1_TO_L1],
         preserve_src_zero_flag=False,
         num_faces=num_faces,
         face_r_dim=face_r_dim,
         num_blocks=num_blocks,
         num_tiles_in_block=num_tiles_in_block,
     )
+    if is_perf:
+        configuration.run(perf_report)
+        return
+
     canonical = None
     if mathop == MathOperation.Elwmul:
         canonical = _canonical_bcast_col_config(
@@ -447,6 +479,42 @@ def test_eltwise_bcast_col_custom(
         assert (
             mismatched == 0
         ), f"{mismatched} of {res_tilized.numel()} elements differ from the canonical bcast-col MUL at {math_fidelity.name}"
+
+
+@parametrize(
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+        ]
+    ),
+    mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    math_fidelity=ALL_MATH_FIDELITIES,
+    broadcast_type=[BroadcastType.Column],
+    tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
+    ct_dim=get_bcast_col_custom_ct_dims,
+    num_blocks=get_bcast_col_custom_num_blocks,
+)
+def test_eltwise_bcast_col_custom(
+    formats,
+    mathop,
+    dest_acc,
+    math_fidelity,
+    broadcast_type,
+    tile_dimensions,
+    ct_dim,
+    num_blocks,
+):
+    _run_eltwise_bcast_col_custom(
+        formats,
+        mathop,
+        dest_acc,
+        math_fidelity,
+        broadcast_type,
+        tile_dimensions,
+        ct_dim,
+        num_blocks,
+    )
 
 
 # Smallest positive bf16 denormal, 2^-133; bf16 denormals are its multiples 1..127 (7 mantissa bits).

@@ -34,10 +34,24 @@ def pytest_configure(config):
         "markers",
         "galaxy: mark test as requiring a full 32-device galaxy; the galaxy CI job selects these with -m galaxy",
     )
+    config.addinivalue_line(
+        "markers",
+        "multi_device: mark test as requiring more than one device; the distributed CI job selects these with "
+        "-m multi_device. Applied automatically to tests that use a fixture in _MULTI_DEVICE_FIXTURES",
+    )
+
+
+# Tests that use any of these fixtures are marked multi_device. `fresh_device_mesh` opens whatever shape
+# it is given, and nearly every test that uses it opens more than one. The other fixtures have a fixed shape.
+_MULTI_DEVICE_FIXTURES = frozenset({"tp_mesh", "fsdp_mesh", "dp_tp_mesh", "fresh_device_mesh"})
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip device-requiring tests if no device is available."""
+    """Mark tests that use a multi-device fixture, and skip device-requiring tests if no device is available."""
+    for item in items:
+        if _MULTI_DEVICE_FIXTURES.intersection(getattr(item, "fixturenames", ())):
+            item.add_marker(pytest.mark.multi_device)
+
     device_available = (
         any(pathlib.Path("/dev/tenstorrent/").iterdir()) if pathlib.Path("/dev/tenstorrent/").exists() else False
     )
@@ -54,7 +68,9 @@ def pytest_collection_modifyitems(config, items):
 # ---------------------------------------------------------------------------
 #
 # A system that is too small for the mesh a test wants should skip it. A system
-# that has the devices but still fails to open the mesh must fail.
+# that has the devices but still fails to open the mesh must fail. A test that
+# opens its own mesh calls the ``skip_if_host_too_small`` fixture, which also
+# checks the test's ``multi_device`` marker.
 
 
 def _num_available_devices() -> Optional[int]:
@@ -94,6 +110,8 @@ _MGD_DIR = os.path.join(_TTML_ROOT, "configs", "mgd")
 _BUNDLED_MGD = {
     ("blackhole", (1, 2)): "bh_1_2_line_line.textproto",
     ("blackhole", (2, 2)): "bh_2_2_line_line.textproto",
+    # A ring in X: the (1, 4) fabric the 4-chip QuietBox runs a reduce-scatter on.
+    ("blackhole", (1, 4)): "bh_1_4_line_ring.textproto",
     # The galaxy fabric is a torus in X; a LINE/LINE descriptor faults with SIGBUS.
     ("blackhole", (8, 4)): "bh_galaxy_8_4_torus_x.textproto",
 }
@@ -191,6 +209,45 @@ def _fresh_device_mesh(
         _restore_mgd_path(previous_mgd)
 
 
+@pytest.fixture
+def skip_if_host_too_small(request):
+    """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``. A test that opens its mesh itself,
+    rather than through a fixture in ``_MULTI_DEVICE_FIXTURES``, calls this before opening it.
+
+    It also fails a test that needs more than one device but is not marked ``multi_device``: the single-device job
+    would skip it and the distributed job, which selects with ``-m multi_device``, would not collect it, so it would run
+    nowhere. The check comes before the skip, so the test fails on every runner, the single-device ones included.
+    Function-scoped because the check reads the requesting test's markers.
+    """
+
+    def check(shape: Sequence[int], what: str) -> None:
+        if math.prod(shape) > 1 and request.node.get_closest_marker("multi_device") is None:
+            pytest.fail(
+                f"{request.node.nodeid} needs a {tuple(shape)} mesh ({what}), so it must be marked "
+                "@pytest.mark.multi_device for the distributed CI job to run it",
+                pytrace=False,
+            )
+        _skip_if_host_too_small(shape, what)
+
+    return check
+
+
+@pytest.fixture(scope="session")
+def mgd_path():
+    """``mgd_path(name)``: the bundled mesh graph descriptor ``name`` under ``tt-train/configs/mgd``."""
+    return lambda name: os.path.join(_MGD_DIR, name)
+
+
+@pytest.fixture(scope="session")
+def release_metal_env():
+    """``release_metal_env()`` closes this process's device mesh and releases its ``MetalEnv`` if it holds them (see
+    ``_release_metal_env``), for a test whose child processes open the chips.
+
+    Session-scoped so fixtures of any scope can request it.
+    """
+    return _release_metal_env_quietly
+
+
 @pytest.fixture(scope="session")
 def fresh_device_mesh():
     """``with fresh_device_mesh(shape, axis_names, what=...) as mesh:`` -- see ``_fresh_device_mesh``.
@@ -259,6 +316,21 @@ def fsdp_mesh(fresh_device_mesh):
         yield mesh
 
 
+@pytest.fixture(scope="module")
+def dp_tp_mesh(fresh_device_mesh):
+    """A ``[2, 2]`` mesh with axes ``("dp", "tp")``, per requesting module; it needs the bundled 2x2 descriptor."""
+    with fresh_device_mesh((2, 2), ("dp", "tp"), what="dp x tp", require_mgd=True) as mesh:
+        yield mesh
+
+
+@pytest.fixture(scope="module")
+def hsdp_mesh(fresh_device_mesh):
+    """A ``[2, 2]`` mesh with axes ``("dp", "fsdp")``, the HSDP mesh ``train.py`` builds, per requesting module; it needs
+    the bundled 2x2 descriptor."""
+    with fresh_device_mesh((2, 2), ("dp", "fsdp"), what="dp x fsdp (HSDP)", require_mgd=True) as mesh:
+        yield mesh
+
+
 # ---------------------------------------------------------------------------
 # Strict CCL topology
 # ---------------------------------------------------------------------------
@@ -275,3 +347,17 @@ def strict_ccl_topology():
         yield
     finally:
         ttnn.CONFIG.strict_ccl_topology = previous
+
+
+# ---------------------------------------------------------------------------
+# Gradient sync default
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gradient_reduce_default():
+    """Sets the context's gradient sync default (what ``create_optimizer`` stores from ``precision.reduce_dtype``) for
+    one test, and clears it afterwards."""
+    context = ttml.autograd.AutoContext.get_instance()
+    yield context.set_gradient_reduce_dtype
+    context.set_gradient_reduce_dtype(None)

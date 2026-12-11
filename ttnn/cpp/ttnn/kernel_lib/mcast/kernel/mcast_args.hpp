@@ -63,7 +63,7 @@ static constexpr bool always_false_for_metadata = false;
 // neither sentinel represents a constructed multicast pipe.
 struct InactiveSenderPipe {
     template <SourceL1Guard = SourceL1Guard::Guard>
-    FORCE_INLINE void send(uint32_t, uint32_t, uint32_t) {}
+    FORCE_INLINE void send(uint32_t, uint32_t, uint32_t, uint32_t = VALID) {}
     template <SourceL1Guard = SourceL1Guard::Guard>
     FORCE_INLINE void send_signal(uint32_t = VALID) {}
 };
@@ -177,6 +177,19 @@ struct McastArgsImpl<true, METADATA, Runtime, DataReadyBinding, ConsumerReadyBin
     static constexpr bool receiver_available = (METADATA.kernel.capabilities & mcast_wire::CAN_RECEIVE) != 0;
     bool can_send() const { return (roles_() & mcast_wire::CAN_SEND) != 0; }
     bool can_receive() const { return (roles_() & mcast_wire::CAN_RECEIVE) != 0; }
+    // Fixed-sender hardware-multicast Flag channels without a handshake: wait until this core's flag is at least
+    // `at_least` and return its current value, leaving it set, so several kernels on a core (the sender's included)
+    // can read one signal; a receive() would clear it. A sender may raise the flag in steps (send() or send_signal()
+    // with growing values) for observers to wait on. The sender's own flag is set when the signal goes out: on the
+    // sender core, a loopback send() to a different dst_l1 may still be landing when an observer sees it.
+    uint32_t observe_signal(uint32_t at_least = VALID) const {
+        static_assert(
+            signal == DataReadySignal::Flag && !pre_handshake && !rotating && transfer_mode == TransferMode::Multicast,
+            "observe_signal() needs a fixed-sender hardware-multicast Flag channel without a handshake");
+        auto data_ready = detail::make_mcast_semaphore<DataReadyBinding{}>();
+        data_ready.wait_min(at_least);
+        return data_ready.value();
+    }
     static constexpr uint32_t sender_index(uint32_t round) { return round % num_senders; }
     bool should_send(uint32_t round) const;
 
@@ -261,6 +274,7 @@ struct McastArgsImpl<false, METADATA, Runtime, DataReadyBinding, ConsumerReadyBi
     bool can_send() const { return false; }
     bool can_receive() const { return false; }
     bool should_send(uint32_t) const { return false; }
+    uint32_t observe_signal(uint32_t = VALID) const { return 0; }
 
     void sender(const Noc&) const {
         static_assert(always_false_for_metadata<METADATA>, "No multicast on this core; a sender pipe cannot be built");
