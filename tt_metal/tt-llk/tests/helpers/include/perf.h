@@ -19,7 +19,7 @@
 // counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // FIXME: this shouldn't be statically allocated
-constexpr std::uint32_t PERF_RING_TILES = 16; // Keep in sync with helpers/matmul_sweep.py
+constexpr std::uint32_t PERF_RING_TILES = 16;
 constexpr std::uint32_t PERF_INPUT_A    = 0x21000;
 constexpr std::uint32_t PERF_INPUT_B    = PERF_INPUT_A + PERF_RING_TILES * 4096;
 constexpr std::uint32_t PERF_INPUT_C    = PERF_INPUT_B + PERF_RING_TILES * 4096;
@@ -27,10 +27,17 @@ constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
 // 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
-#define PERF_COUNTERS_BASE_ADDR         0x169000
-#define PERF_COUNTERS_CONFIG_WORDS      200
-#define PERF_COUNTERS_DATA_WORDS        200
-#define PERF_COUNTERS_BANK_CYCLES_WORDS 5
+// The Tensix inventory must fit the config and data words (counters.h asserts it). The RISC-V monitor keeps one block per
+// thread in each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare);
+// the tile counters keep one block per launch (counters.h lays them out).
+#define PERF_COUNTERS_BASE_ADDR          0x169000
+#define PERF_COUNTERS_CONFIG_WORDS       128
+#define PERF_COUNTERS_DATA_WORDS         128
+#define PERF_COUNTERS_BANK_CYCLES_WORDS  5
+#define PERF_COUNTERS_RISCV_THREADS      4
+#define PERF_COUNTERS_RISCV_THREAD_WORDS 8
+#define PERF_COUNTERS_TILE_VALUE_WORDS   32
+#define PERF_COUNTERS_LAUNCH_BLOCK_WORDS (4 + 2 * PERF_COUNTERS_TILE_VALUE_WORDS)
 
 constexpr std::uint32_t PERF_ADDRESS(std::uint32_t buffer, std::uint32_t tile)
 {

@@ -20,6 +20,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_add.cpp
     test_scalar_lhs_binary.cpp
     test_add_int.cpp
+    test_mul_int.cpp
     test_bitwise_scalar_overloads.cpp
     test_broadcast_to.cpp
     test_command_list.cpp
@@ -38,7 +39,6 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
-    test_graph_capture_arguments_morehdot.cpp
     test_graph_capture_arguments_transpose.cpp
     test_graph_capture_arguments_untilize_with_unpadding.cpp
     test_graph_query_op_constraints.cpp
@@ -104,6 +104,7 @@ set(UNIT_TESTS_TTNN_CCL_SOURCES
 set(UNIT_TESTS_TTNN_CCL_OPS_SOURCES
     ccl/test_persistent_fabric_ccl_ops.cpp
     ccl/test_send_recv_ops.cpp
+    sdpa/test_ring_joint_sdpa_programs.cpp
 )
 
 set(UNIT_TESTS_TTNN_CCL_MULTI_TENSOR_SOURCES ccl/test_multi_tensor_ccl.cpp)

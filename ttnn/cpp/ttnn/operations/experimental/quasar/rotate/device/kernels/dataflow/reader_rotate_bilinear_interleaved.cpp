@@ -48,8 +48,8 @@ void kernel_main() {
     Noc noc;
 
     write_fill_stick<element_size>(fill, fill_value_bits, input_channels);
-    // Each page carries only the 4 corner sticks; the rest must be zero (Quasar reduces the whole page).
-    zero_out_input_dfb(noc, input_dfb);
+    // Each page carries only the 4 corner sticks and 4 weights; the rest must be zero (Quasar reduces the whole page).
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
     uint32_t curr_batch = start_stick_id / hw_size;
     uint32_t spatial_pos_in_batch = start_stick_id % hw_size;

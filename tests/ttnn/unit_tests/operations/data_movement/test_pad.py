@@ -309,6 +309,59 @@ def run_pad_rm_sharded(device, n, c, h, w, padding, torch_padding, value, shard_
     assert torch.equal(torch_output_tensor, tt_output_tensor)
 
 
+@pytest.mark.parametrize("pad_w", [0, 32], ids=["height_only", "height_and_width"])
+# FLOAT32 pads with 0 here; packing a non-zero FLOAT32 pad value for the row-major factories is a separate fix.
+@pytest.mark.parametrize("dtype, value", [(ttnn.bfloat16, 3.0), (ttnn.float32, 0.0)], ids=["bfloat16", "float32"])
+def test_pad_rm_l1_height_sharded_to_dram_height_sharded(device, pad_w, dtype, value):
+    """A row-major L1 HEIGHT_SHARDED input padded into a DRAM HEIGHT_SHARDED output. With width padding too, pad
+    pads the width into L1 first and then the height into the requested DRAM output."""
+    torch.manual_seed(0)
+    torch_input_tensor = torch.rand((1, 1, 64, 64), dtype=torch.float32).to(
+        torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    )
+    torch_output_tensor = torch.nn.functional.pad(torch_input_tensor, (0, pad_w, 0, 64), mode="constant", value=value)
+    output_width = 64 + pad_w
+
+    compute_grid = device.compute_with_storage_grid_size()
+    num_cores_x, num_cores_y = min(8, compute_grid.x), min(8, compute_grid.y)
+    l1_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores_x - 1, num_cores_y - 1))}
+    )
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.types.BufferType.L1,
+        ttnn.ShardSpec(l1_grid, (ttnn.core.divup(64, num_cores_x * num_cores_y), 64), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    dram_grid = device.dram_grid_size()
+    dram_banks = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid.x - 1, dram_grid.y - 1))}
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.types.BufferType.DRAM,
+        ttnn.ShardSpec(
+            dram_banks,
+            (ttnn.core.divup(128, dram_grid.x * dram_grid.y), output_width),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+    tt_input_tensor = ttnn.from_torch(
+        torch_input_tensor,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=input_mem_config,
+    )
+    tt_output_tensor = ttnn.pad(
+        tt_input_tensor, padding=((0, 0), (0, 0), (0, 64), (0, pad_w)), value=value, memory_config=output_mem_config
+    )
+
+    assert tt_output_tensor.memory_config().buffer_type == ttnn.types.BufferType.DRAM
+    assert tt_output_tensor.memory_config().memory_layout == ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED
+    assert torch.equal(torch_output_tensor, ttnn.to_torch(tt_output_tensor))
+
+
 def to_torch_padding(padspec):
     def flatten_to_tuple(padding):
         return tuple(sum(padding, ()))
@@ -944,6 +997,61 @@ def test_pad_tile(shape, padding, dtype, device):
     out_tt = ttnn.to_torch(output)
 
     assert torch.equal(out_tt, torch_output)
+
+
+# A nonzero fill of a block-float tensor whose width is not a multiple of 16 is padded in bfloat16 and encoded once,
+# because encoding zeroes the tile padding of such a tensor. Ones and fives share a block exponent exactly in
+# BFLOAT4_B, so the result compares exactly.
+@pytest.mark.parametrize(
+    "shape, padding",
+    [
+        ([2, 8], [0, 8]),  # width stays within the input's tile
+        ([30, 60], [2, 4]),  # height and width stay within the input's tiles
+        ([2, 8], [0, 64]),  # width crosses tile boundaries
+        ([30, 60], [3, 40]),  # height and width cross tile boundaries
+    ],
+)
+def test_pad_tile_bfloat4_b_nonzero_fill(shape, padding, device):
+    input = torch.ones(shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(input, dtype=ttnn.bfloat4_b, device=device, layout=ttnn.TILE_LAYOUT)
+
+    output = ttnn.pad(input_tensor, [(0, p) for p in padding], value=5)
+
+    torch_output = torch.nn.functional.pad(input, [0, padding[1], 0, padding[0]], value=5)
+    assert output.dtype == ttnn.bfloat4_b
+    assert list(output.shape) == list(torch_output.shape)
+    assert torch.equal(ttnn.to_torch(output), torch_output)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("placement", ["height_sharded", "dram_to_l1"])
+def test_pad_tile_block_float_nonzero_fill_memory_config(dtype, placement, device):
+    """The bfloat16 detour gives the output the memory config the native path gives a zero fill."""
+    shape, padding = [1, 1, 128, 40], [0, 0, 0, 24]
+    torch_input = torch.ones(shape, dtype=torch.bfloat16)
+    if placement == "height_sharded":
+        input_memory_config = ttnn.create_sharded_memory_config(
+            shape=(32, 64),
+            core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        memory_config = None
+    else:
+        input_memory_config, memory_config = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=dtype, device=device, layout=ttnn.TILE_LAYOUT, memory_config=input_memory_config
+    )
+    pad_spec = [(0, p) for p in padding]
+
+    zero_fill = ttnn.pad(input_tensor, pad_spec, value=0, memory_config=memory_config)
+    output = ttnn.pad(input_tensor, pad_spec, value=5, memory_config=memory_config)
+
+    assert output.dtype == dtype
+    assert output.memory_config() == zero_fill.memory_config()
+    torch_output = torch.nn.functional.pad(torch_input, [0, padding[3]], value=5)
+    assert torch.equal(ttnn.to_torch(output), torch_output)
 
 
 def pad_reference(input_torch, padded_shape, input_tensor_start, pad_value):

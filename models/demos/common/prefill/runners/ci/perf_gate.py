@@ -130,6 +130,27 @@ def publish_verdicts(perf_json, rows, about=""):
         print(f"perf gate summary not persisted ({exc})", file=sys.stderr)
 
 
+def report_unbaselined(rec, args):
+    """Fail a leg that must be gated but has no baseline, listing every probe it measured (in the log and the job
+    summary) so the baseline can be taken from this run."""
+    index = rec.get("chunk_index") or {}
+    labels = sorted({label for metric in METRICS for label in rec.get(metric) or {}}, key=lambda k: index.get(k, -1))
+    rows = []
+    for label in labels:
+        for metric, (name, unit, fmt, _) in METRICS.items():
+            value = (rec.get(metric) or {}).get(label)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                print(f"{name} {label}: {value:{fmt}} {unit} (no baseline)")
+                rows.append([label, f"{name} ({unit})", f"{value:{fmt}}", "-", "FAIL (no baseline)"])
+    about = f"no baseline {args.model}/{args.config}" + (f" on the {args.power} power class" if args.power else "")
+    publish_verdicts(args.perf_json, rows, f"run: {rec['setup']}; {about}" if rec.get("setup") else about)
+    fail_deterministic(
+        f"PERF GATE FAIL: {args.model} {args.config} has no baseline in perf_baselines.json; "
+        "add one from the measurements above"
+    )
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="Gate a prefill run's perf JSON against its baseline.")
     parser.add_argument("perf_json", nargs="?")
@@ -143,6 +164,9 @@ def main():
         "--margin", default="", help="margin for --expected-tps (default 0.15); the table carries its own"
     )
     parser.add_argument("--require", default="0", help="1 fails the run if nothing was measured")
+    parser.add_argument(
+        "--require-baseline", default="0", help="1 fails the run if the leg has no baseline, after reporting it"
+    )
     args = parser.parse_args()
     if args.print_power:
         print(power_class())
@@ -160,7 +184,7 @@ def main():
             fail(f"PERF GATE FAIL: {e}")
             publish_verdicts(args.perf_json, [["-", "-", "-", "-", f"FAIL: {e}"]])
             return 1
-    if baselines is None and args.require != "1":
+    if baselines is None and args.require != "1" and args.require_baseline != "1":
         return 0
 
     try:
@@ -183,6 +207,8 @@ def main():
         if expected and measured < expected:
             fail(f"TPS GATE FAIL: {measured} of the request's {expected} chunks retired; the run did not finish")
             return 1
+        if args.require_baseline == "1":
+            return report_unbaselined(rec, args)
         print(f"TPS: {probes[label]:,.0f} tok/s {label} (no PREFILL_EXPECTED_TPS set -- reporting, not gating)")
         return 0
 

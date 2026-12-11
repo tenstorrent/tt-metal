@@ -72,6 +72,7 @@ def clear_tt_ccl_cache():
     """Release registered sparse-MLA managers, then clear the cache (for testing)."""
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
+        tt_ccl.release_all_to_all_matmul_resources()
         if tt_ccl.sparse_kv_dispatch_planner is not None:
             tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
@@ -191,6 +192,7 @@ class TT_CCL:
         self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
 
         self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
+        self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
         # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
@@ -202,6 +204,9 @@ class TT_CCL:
         self.dispatch_fabric2d_buffers = {}
         # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
+        # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
+        # get_all_to_all_matmul_resources.
+        self.all_to_all_matmul_resources = {}
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -249,6 +254,22 @@ class TT_CCL:
             resources = {"pairs": pairs, "next": 0}
             self.fused_rmsnorm_resources[key] = resources
         return resources
+
+    def get_all_to_all_matmul_resources(self, key, x, weight, **kwargs):
+        """ttnn.experimental.all_to_all_matmul_resources for a call site (`key`: the site and its input and weight
+        shapes), made on its first use and shared by every layer: their calls run one after another, and the op's
+        semaphores are counters whose values carry from one call to the next. They hold only those global semaphores (in
+        L1, the op's default); its landing ring is a circular buffer of each call's program."""
+        resources = self.all_to_all_matmul_resources.get(key)
+        if resources is None:
+            resources = self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(
+                x, weight, **kwargs
+            )
+        return resources
+
+    def release_all_to_all_matmul_resources(self):
+        """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
+        self.all_to_all_matmul_resources.clear()
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
@@ -521,6 +542,13 @@ class TT_CCL:
                 ),
             )
         return self.mla_chunked_kv_buffers[key]
+
+    def get_layer_shared(self, key, build):
+        """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers
+        share (they run serially). ``key`` names the owner and every input ``build`` depends on."""
+        if key not in self.layer_shared:
+            self.layer_shared[key] = build()
+        return self.layer_shared[key]
 
     def get_sparse_kv_dispatch_planner(self, links: int):
         """The sparse KVPE dispatch planner; layers run serially and share it."""

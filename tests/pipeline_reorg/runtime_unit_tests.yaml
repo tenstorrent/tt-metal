@@ -108,6 +108,7 @@
     ./build/test/tt_metal/unit_tests_device
     ./build/test/tt_metal/unit_tests_misc
     ./build/test/tt_metal/unit_tests_jit_build
+    ./build/test/tt_metal/unit_tests_profiler_options
     ./build/test/tt_metal/unit_tests_noc
   skus:
     wh_n150_civ2:

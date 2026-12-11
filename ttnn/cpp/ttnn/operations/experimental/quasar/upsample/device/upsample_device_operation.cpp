@@ -69,6 +69,10 @@ void UpsampleOperation::validate_on_program_cache_miss(const operation_attribute
             "bilinear mode requires integer scale factors, got ({}, {})",
             args.scale_factor_h,
             args.scale_factor_w);
+        TT_FATAL(
+            input.device()->arch() != tt::ARCH::QUASAR,
+            "Bilinear upsample is not supported on Quasar yet: its output entries are rows of the output shard, and "
+            "Quasar's packer addresses DFB entries in whole tiles, so all but the first row of each push land wrong.");
         TT_FATAL(input.dtype() == tt::tt_metal::DataType::BFLOAT16, "Bilinear upsample requires BFLOAT16 input");
         TT_FATAL(input.memory_config().is_sharded(), "Bilinear upsample requires sharded input tensor");
         TT_FATAL(

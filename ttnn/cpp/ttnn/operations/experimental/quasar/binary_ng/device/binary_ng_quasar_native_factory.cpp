@@ -36,6 +36,7 @@
 #include <variant>
 #include <vector>
 
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
@@ -533,6 +534,14 @@ ProgramArtifacts create_native_artifacts(
     const bool is_sfpu = op.is_sfpu;
     const DataType input_dtype = op.input_dtype;
     const auto op_type = op.binary_op_type;
+    // where with two tensors and one scalar (WHERE_TST, WHERE_TTS): a is the condition, b the tensor value, and the
+    // scalar the other value, which the SFPU kernel's where branch fills into DST.
+    const bool is_where = op.is_where_op;
+    TT_FATAL(
+        !is_where || (is_sfpu && !is_scalar && op.scalar.has_value()),
+        "binary_ng Quasar-native: where needs the SFPU kernel, a tensor b and a scalar");
+    const uint32_t dst_slots_per_tile =
+        is_where ? kNativeWhereDstSlots : (is_sfpu ? kNativeSfpuDstSlots : kNativeFpuDstSlots);
 
     const auto* a_buffer = &a.mesh_buffer();
     Buffer* b_buffer = is_scalar ? nullptr : b_opt->buffer();
@@ -573,6 +582,12 @@ ProgramArtifacts create_native_artifacts(
     if (op_type == BinaryOpType::ISCLOSE) {
         compute_defines["ISCLOSE_OP"] = "1";
         compute_defines["ISCLOSE_EQUAL_NAN"] = op.equal_nan ? "1" : "0";
+    }
+    // The form of where: the scalar is the true value (WHERE_TST) or the false value (WHERE_TTS). The kernel checks
+    // its DST layout against the slot count that sized the batch.
+    if (is_where) {
+        compute_defines[op_type == BinaryOpType::WHERE_TST ? "WHERE_TST" : "WHERE_TTS"] = "1";
+        compute_defines["WHERE_DST_SLOTS"] = std::to_string(kNativeWhereDstSlots);
     }
 
     // --- Activation assembly (faithful copy of the descriptor factory). ---
@@ -698,7 +713,10 @@ ProgramArtifacts create_native_artifacts(
     // anchor's tile count divides.
     const NativeConfig cfg = resolve_native_config(
         t,
-        {.inputs = !a_borrowed || !b_borrowed, .output = !c_borrowed, .sfpu = is_sfpu, .dst_32bit = fp32_dest_acc_en});
+        {.inputs = !a_borrowed || !b_borrowed,
+         .output = !c_borrowed,
+         .dst_slots_per_tile = dst_slots_per_tile,
+         .dst_32bit = fp32_dest_acc_en});
     const uint32_t reader_threads = cfg.reader_threads;
     // A held or VALUE operand needs each compute thread to own one tile counter of its input ring, as the gate checks.
     TT_FATAL(
@@ -753,13 +771,13 @@ ProgramArtifacts create_native_artifacts(
     const uint32_t c_main_tiles = borrowed_tiles - tail_tiles;
     const uint32_t num_tiles_per_cycle = cfg.tiles_per_cycle;
     // A batch must fit one DST section, so a larger set batch is refused.
-    const uint32_t max_tiles_per_cycle = native_max_tiles_per_cycle(is_sfpu, fp32_dest_acc_en);
+    const uint32_t max_tiles_per_cycle = native_max_tiles_per_cycle(dst_slots_per_tile, fp32_dest_acc_en);
     TT_FATAL(
         num_tiles_per_cycle <= max_tiles_per_cycle,
         "binary_ng Quasar-native: tiles_per_cycle={} exceeds {}, the most the {} kernel runs in a {}-bit DST",
         describe_native_value(t.tiles_per_cycle, num_tiles_per_cycle),
         max_tiles_per_cycle,
-        is_sfpu ? "SFPU" : "FPU",
+        is_where ? "SFPU where" : (is_sfpu ? "SFPU" : "FPU"),
         fp32_dest_acc_en ? 32 : 16);
     // Capacity rules for the NoC rings; the borrowed path builds none. reserve_back(n) and wait_front(n)
     // cannot complete if n exceeds a thread's capacity, entries_per_thread, and the ring must hold two batches
@@ -1209,6 +1227,9 @@ ProgramArtifacts create_native_artifacts(
         compute_rt_names.push_back("rtol_bits");
         compute_rt_names.push_back("atol_bits");
     }
+    if (is_where) {
+        compute_rt_names.push_back("where_scalar_bits");
+    }
 
     // to_compute_hardware_config maps the common knobs; it deliberately leaves the per-DFB unpack_modes
     // default, so set it here.
@@ -1288,6 +1309,14 @@ ProgramArtifacts create_native_artifacts(
     // The scalar, packed in a's format, which the gate makes the format of in1, for the reader's fill (as
     // production's binary_ng packs it). The same value on every cluster. Quant never reaches this factory (gated out).
     const uint32_t packed_scalar = is_scalar ? pack_scalar_runtime_arg(*op.scalar, a.dtype(), /*is_quant*/ false) : 0u;
+    // The scalar of where, rounded to bf16 to nearest even (torch's result for a Python scalar beside a bf16 tensor),
+    // as fp32 bits for fill_tile_bitcast. A bf16 value fills a 16-bit DST exactly. The program hash holds the scalar: a
+    // cache hit sets the tensor bindings only, not this arg.
+    uint32_t where_scalar_bits = 0;
+    if (is_where) {
+        const float scalar = std::visit([](auto value) { return static_cast<float>(value); }, *op.scalar);
+        where_scalar_bits = std::bit_cast<uint32_t>(static_cast<float>(bfloat16(scalar)));
+    }
 
     std::set<CoreRange> target_ranges;
     uint32_t start_tile_id = 0;
@@ -1378,6 +1407,9 @@ ProgramArtifacts create_native_artifacts(
         if (op_type == BinaryOpType::ISCLOSE) {
             compute_args["rtol_bits"][node] = isclose_rtol_bits;
             compute_args["atol_bits"][node] = isclose_atol_bits;
+        }
+        if (is_where) {
+            compute_args["where_scalar_bits"][node] = where_scalar_bits;
         }
     }
     m2::NodeRangeSet target_nodes(target_ranges);

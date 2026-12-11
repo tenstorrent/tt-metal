@@ -46,6 +46,13 @@ void kernel_main() {
     copy_init(input.get_id());
     output.reserve_back(local_capacity);
 
+#ifdef TRISC_UNPACK
+    // UNPACK addresses tiles physically: a NEO reads the previous NEO's lane, which a strided index cannot reach.
+    // llk_unpack_A scales the tile index by stride_size_tiles, so make that 1 for this thread's view of the buffer.
+    // PACK keeps the stride and stays in its own lane. No FIFO cursor advances in this test, so nothing else uses it.
+    get_local_dfb_interface(input.get_id()).stride_size_tiles = 1;
+#endif
+
     // A STRIDED binding gives NEO n a BFD base n tiles above the allocation base. Tiles below are
     // physical, from the allocation base. UNPACK reads tile T at index T - n, but PACK steps num_neos
     // tiles per index, so NEO n can only pack tiles n, n + num_neos, ... Each ring and the output therefore

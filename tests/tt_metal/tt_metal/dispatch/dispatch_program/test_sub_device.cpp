@@ -208,7 +208,7 @@ void test_sub_device_synchronization(distributed::MeshDevice* device) {
     distributed::MeshCoordinate zero_coord = distributed::MeshCoordinate::zero_coordinate(device->shape().dims());
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     mesh_workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(device->mesh_command_queue(), mesh_workload, false);
+    distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
     device->set_sub_device_stall_group(sub_device_ids_to_block);
 
     auto buffer_1 = distributed::MeshBuffer::create(replicated_config_1, local_config_1, device);
@@ -217,16 +217,16 @@ void test_sub_device_synchronization(distributed::MeshDevice* device) {
     distributed::Synchronize(*device, std::nullopt);
 
     // Test blocking write buffer doesn't stall
-    distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(), buffer_1, input_1, true);
+    distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(0), buffer_1, input_1, true);
 
     // Test record event won't cause a stall
 
-    auto event = device->mesh_command_queue().enqueue_record_event_to_host();
+    auto event = device->mesh_command_queue(0).enqueue_record_event_to_host();
     distributed::Synchronize(*device, std::nullopt);
 
     // Test blocking read buffer doesn't stall
     std::vector<uint32_t> output_1;
-    distributed::ReadShard(device->mesh_command_queue(), output_1, buffer_1, zero_coord, true);
+    distributed::ReadShard(device->mesh_command_queue(0), output_1, buffer_1, zero_coord, true);
     EXPECT_EQ(input_1, output_1);
     const auto device_id = device->get_device_ids()[0];
     auto input_1_it = input_1.begin();
@@ -243,7 +243,7 @@ void test_sub_device_synchronization(distributed::MeshDevice* device) {
 
     // Full synchronization
     device->reset_sub_device_stall_group();
-    distributed::Finish(device->mesh_command_queue());
+    distributed::Finish(device->mesh_command_queue(0));
 }
 
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSynchronization) {
@@ -285,18 +285,18 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceBasicPrograms) {
 
         distributed::MeshWorkload waiter_mesh_workload;
         waiter_mesh_workload.add_program(device_range, std::move(waiter_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), waiter_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), waiter_mesh_workload, false);
 
         mesh_device->set_sub_device_stall_group({{SubDeviceId{0}}});
 
         // Test blocking on one sub-device
         distributed::MeshWorkload syncer_mesh_workload;
         syncer_mesh_workload.add_program(device_range, std::move(syncer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), syncer_mesh_workload, true);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), syncer_mesh_workload, true);
 
         distributed::MeshWorkload incrementer_mesh_workload;
         incrementer_mesh_workload.add_program(device_range, std::move(incrementer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), incrementer_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), incrementer_mesh_workload, false);
 
         mesh_device->reset_sub_device_stall_group();
     }
@@ -331,18 +331,18 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceBasicProgramsReuse) {
 
         distributed::MeshWorkload waiter_mesh_workload;
         waiter_mesh_workload.add_program(device_range, std::move(waiter_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), waiter_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), waiter_mesh_workload, false);
 
         mesh_device->set_sub_device_stall_group({{SubDeviceId{0}}});
 
         // Test blocking on one sub-device
         distributed::MeshWorkload syncer_mesh_workload;
         syncer_mesh_workload.add_program(device_range, std::move(syncer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), syncer_mesh_workload, true);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), syncer_mesh_workload, true);
 
         distributed::MeshWorkload incrementer_mesh_workload;
         incrementer_mesh_workload.add_program(device_range, std::move(incrementer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), incrementer_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), incrementer_mesh_workload, false);
 
         mesh_device->reset_sub_device_stall_group();
     }
@@ -357,18 +357,18 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceBasicProgramsReuse) {
 
         distributed::MeshWorkload waiter_mesh_workload;
         waiter_mesh_workload.add_program(device_range, std::move(waiter_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), waiter_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), waiter_mesh_workload, false);
 
         mesh_device->set_sub_device_stall_group({{SubDeviceId{1}}});
 
         // Test blocking on one sub-device
         distributed::MeshWorkload syncer_mesh_workload;
         syncer_mesh_workload.add_program(device_range, std::move(syncer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), syncer_mesh_workload, true);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), syncer_mesh_workload, true);
 
         distributed::MeshWorkload incrementer_mesh_workload;
         incrementer_mesh_workload.add_program(device_range, std::move(incrementer_program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), incrementer_mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), incrementer_mesh_workload, false);
 
         mesh_device->reset_sub_device_stall_group();
     }
@@ -422,13 +422,13 @@ TEST_F(UnitMeshCQSingleCardProgramFixture, TensixTestSubDeviceMyLogicalCoordinat
 
     distributed::MeshWorkload mesh_workload_1;
     mesh_workload_1.add_program(device_range, std::move(program_1));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload_1, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload_1, false);
 
     distributed::MeshWorkload mesh_workload_2;
     mesh_workload_2.add_program(device_range, std::move(program_2));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload_2, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload_2, false);
 
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
     mesh_device->reset_sub_device_stall_group();
     distributed::Synchronize(
         *mesh_device, std::nullopt);  // Ensure this CQ is cleared. Each CQ can only work on 1 sub device
@@ -485,9 +485,9 @@ TEST_F(UnitMeshCQSingleCardProgramFixture, TensixTestSubDeviceMyLogicalCoordinat
 
         distributed::MeshWorkload mesh_workload;
         mesh_workload.add_program(device_range, std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
 
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::Finish(mesh_device->mesh_command_queue(0));
         mesh_device->reset_sub_device_stall_group();
         distributed::Synchronize(
             *mesh_device,
@@ -565,11 +565,11 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramReuseRtas) {
             // Enqueue twice to ensure waits are correct.
             distributed::MeshWorkload mesh_workload_1;
             mesh_workload_1.add_program(device_range, create_program_with_args());
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload_1, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload_1, false);
 
             distributed::MeshWorkload mesh_workload_2;
             mesh_workload_2.add_program(device_range, create_program_with_args());
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload_2, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload_2, false);
 
             distributed::Synchronize(*mesh_device, std::nullopt);
             std::vector<uint32_t> kernel_result;
@@ -835,7 +835,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchToDefaultNoStrayRes
     if (!has_at_least_worker_cores(*mesh_device, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     // Cores outside {0,0}-{2,2} (or outside the first worker, on a smaller grid) are unassigned under this manager.
     const CoreRangeSet assigned_cores =
@@ -873,15 +873,15 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchToDefaultNoStrayRes
 // switch resets every worker's go state, and with one CQ nothing drains on the host first, so the reset has to be
 // ordered behind the replay on the device. The workers also move go rows (sub-device 0 -> sub-device 1) across the
 // switch. A reset that overtakes the replay is not reliably visible in the final count (the stray runs it causes can
-// replay already-consumed launch messages), so the test also samples a worker's go messages from the host while the
-// slow replay is still running: before the replay's programs have all run, none may hold a reset.
+// replay already-consumed launch messages), so the test also samples a worker's go messages from the host while it
+// holds the replay's programs on the workers: before they have all run, none may hold a reset.
 TEST_F(UnitMeshCQTraceFixture, TensixTestSubDeviceSwitchBehindTraceReplay) {
     CreateDevices(16384);
     auto mesh_device = this->devices_[0];
     if (!has_at_least_worker_cores(*mesh_device, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     const auto [worker_cores, other_cores] =
         two_disjoint_core_sets(*mesh_device, CoreRange({0, 0}, {2, 2}), CoreRange({3, 3}, {3, 3}));
@@ -895,48 +895,56 @@ TEST_F(UnitMeshCQTraceFixture, TensixTestSubDeviceSwitchBehindTraceReplay) {
     mesh_device->load_sub_device_manager(manager_a);
 
     const uint32_t counter_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
-    for (const CoreCoord& core : worker_range) {
-        std::vector<uint32_t> zero = {0};
-        slow_dispatch::WriteToL1(*mesh_device, core, counter_addr, zero);
-    }
+    // While this word is 0 on a worker, the slow program's launches stay on that worker.
+    const uint32_t release_addr = counter_addr + hal::get_l1_alignment();
+    auto write_workers_l1 = [&](uint32_t addr, uint32_t value) {
+        for (const CoreCoord& core : worker_range) {
+            std::vector<uint32_t> word = {value};
+            slow_dispatch::WriteToL1(*mesh_device, core, addr, word);
+        }
+    };
+    constexpr uint32_t k_hold = 0;
+    constexpr uint32_t k_release = 1;
+    write_workers_l1(counter_addr, 0);
+    write_workers_l1(release_addr, k_release);
 
-    // A counter on RISCV_1, optionally alongside a delay on RISCV_0 so each launch stays on the workers a while.
-    auto make_counter_workload = [&](std::optional<uint32_t> delay_iters) {
+    // A counter on RISCV_1, optionally alongside a wait on RISCV_0 that keeps each launch on the workers until the
+    // host releases it.
+    auto make_counter_workload = [&](std::optional<uint32_t> wait_release_addr) {
         const KernelSpec counter_kernel = make_counter_kernel_spec(counter_addr, DataMovementProcessor::RISCV_1);
-        const KernelSpecName delay_kernel_name{"delay"};
+        const KernelSpecName wait_kernel_name{"wait_for_host_release"};
         ProgramSpec spec{
             .name = "local_counter_increment",
             .kernels = {counter_kernel},
             .work_units = {WorkUnitSpec{
                 .name = "counter", .kernels = {counter_kernel.unique_id}, .target_nodes = CoreRangeSet(worker_range)}},
         };
-        if (delay_iters.has_value()) {
+        if (wait_release_addr.has_value()) {
             spec.kernels.push_back(KernelSpec{
-                .unique_id = delay_kernel_name,
-                .source = "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/delay.cpp",
+                .unique_id = wait_kernel_name,
+                .source = "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/wait_for_host_release.cpp",
                 .num_threads = 1,
-                .runtime_arg_schema = {.runtime_arg_names = {"num_iterations"}},
+                .runtime_arg_schema = {.runtime_arg_names = {"release_addr"}},
                 .hw_config = DataMovementHardwareConfig{
                     .config_1xx =
                         DataMovementHardwareConfig::DataMovement1XXConfig{
                             .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default},
                 }});
-            spec.work_units.front().kernels.push_back(delay_kernel_name);
+            spec.work_units.front().kernels.push_back(wait_kernel_name);
         }
         tt_metal::Program program = Program(*mesh_device, spec);
-        if (delay_iters.has_value()) {
-            ProgramRunArgs::KernelRunArgs delay_run_args{.kernel = delay_kernel_name};
+        if (wait_release_addr.has_value()) {
+            ProgramRunArgs::KernelRunArgs wait_run_args{.kernel = wait_kernel_name};
             for (const CoreCoord& core : worker_range) {
-                AddRuntimeArgsForNode(delay_run_args.runtime_arg_values, core, {{"num_iterations", *delay_iters}});
+                AddRuntimeArgsForNode(wait_run_args.runtime_arg_values, core, {{"release_addr", *wait_release_addr}});
             }
-            program.set_program_run_args(ProgramRunArgs{.kernel_run_args = {std::move(delay_run_args)}});
+            program.set_program_run_args(ProgramRunArgs{.kernel_run_args = {std::move(wait_run_args)}});
         }
         distributed::MeshWorkload workload;
         workload.add_program(device_range_, std::move(program));
         return workload;
     };
-    constexpr uint32_t k_delay_iters = 5000000;  // long enough that the host samples the go message mid-replay
-    auto slow_workload = make_counter_workload(k_delay_iters);
+    auto slow_workload = make_counter_workload(release_addr);
     auto workload_b = make_counter_workload(std::nullopt);
     uint32_t expected_runs = 0;
 
@@ -956,10 +964,11 @@ TEST_F(UnitMeshCQTraceFixture, TensixTestSubDeviceSwitchBehindTraceReplay) {
     const auto& hal = MetalContext::instance().hal();
     const uint32_t go_ring_addr = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::GO_MSG);
     auto go_ring = hal.get_dev_msgs_factory(HalProgrammableCoreType::TENSIX).create<dev_msgs::go_ring_t>();
-    uint32_t mid_replay_samples = 0;
 
     constexpr uint32_t k_iters = 3;
     for (uint32_t i = 0; i < k_iters; i++) {
+        // Hold the replay's launches. They are released by a direct L1 write: the CQ is behind them.
+        write_workers_l1(release_addr, k_hold);
         mesh_device->replay_mesh_trace(cq, trace_id, false);
         expected_runs += k_programs_in_trace;
         mesh_device->load_sub_device_manager(manager_b);
@@ -970,26 +979,22 @@ TEST_F(UnitMeshCQTraceFixture, TensixTestSubDeviceSwitchBehindTraceReplay) {
         slow_dispatch::ReadFromL1(*mesh_device, probe_core, go_ring_addr, go_ring.size(), go_words);
         slow_dispatch::ReadFromL1(*mesh_device, probe_core, counter_addr, sizeof(uint32_t), counter);
         std::memcpy(go_ring.data(), go_words.data(), go_ring.size());
-        if (counter[0] < expected_runs) {
-            mid_replay_samples++;
-            auto slots = go_ring.view().slot();
-            for (uint32_t slot = 0; slot < slots.size(); slot++) {
-                const uint32_t signal = slots[slot].signal();
-                EXPECT_TRUE(
-                    signal != dev_msgs::RUN_MSG_RESET_READ_PTR && signal != dev_msgs::RUN_MSG_RESET_READ_PTR_FROM_HOST)
-                    << "go message in slot " << slot << " reset while the replay was still running (signal " << signal
-                    << ", counter " << counter[0] << " of " << expected_runs << ")";
-            }
+        EXPECT_LT(counter[0], expected_runs) << "the replay ran to completion while held";
+        auto slots = go_ring.view().slot();
+        for (uint32_t slot = 0; slot < slots.size(); slot++) {
+            const uint32_t signal = slots[slot].signal();
+            EXPECT_TRUE(
+                signal != dev_msgs::RUN_MSG_RESET_READ_PTR && signal != dev_msgs::RUN_MSG_RESET_READ_PTR_FROM_HOST)
+                << "go message in slot " << slot << " reset while the replay was still running (signal " << signal
+                << ", counter " << counter[0] << " of " << expected_runs << ")";
         }
+        write_workers_l1(release_addr, k_release);
         distributed::EnqueueMeshWorkload(cq, workload_b, false);
         expected_runs += 1;
         // The trace belongs to the manager it was captured under.
         mesh_device->load_sub_device_manager(manager_a);
     }
     distributed::Finish(cq);
-    if (mid_replay_samples == 0) {
-        log_warning(tt::LogTest, "The go message was never sampled mid-replay; the ordering check did not run");
-    }
 
     for (const CoreCoord& core : worker_range) {
         std::vector<uint32_t> counter;
@@ -1007,7 +1012,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchFromEveryLaunchSlot
     if (!has_at_least_worker_cores(*mesh_device, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     const auto [worker_cores, other_cores] =
         two_disjoint_core_sets(*mesh_device, CoreRange({0, 0}, {2, 2}), CoreRange({3, 3}, {3, 3}));

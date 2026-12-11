@@ -7,20 +7,8 @@
 #include <vector>
 
 #include "autograd/auto_context.hpp"
-#include "models/gpt2.hpp"
 #include "models/mlp.hpp"
 class MultiLayerPerceptronParametersTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        ttml::autograd::ctx().open_device();
-    }
-
-    void TearDown() override {
-        ttml::autograd::ctx().close_device();
-    }
-};
-
-class TransformerConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ttml::autograd::ctx().open_device();
@@ -79,57 +67,4 @@ TEST_F(MultiLayerPerceptronParametersTest, InvalidDataTypes) {
                 ttml::models::mlp::read_config(yaml_node);
         },
         YAML::Exception);
-}
-
-TEST_F(TransformerConfigTest, BasicReadWrite) {
-    // Original configuration
-    ttml::models::gpt2::TransformerConfig original_config;
-    original_config.num_heads = 8;
-    original_config.embedding_dim = 512;
-    original_config.dropout_prob = 0.1f;
-    original_config.num_blocks = 6;
-    original_config.vocab_size = 10000;
-    original_config.max_sequence_length = 512;
-
-    // Write to YAML
-    YAML::Node yaml_node = ttml::models::gpt2::write_config(original_config);
-
-    // Read from YAML
-    auto read_config_result = ttml::models::gpt2::read_config(yaml_node);
-
-    // Assertions to verify correctness
-    EXPECT_EQ(original_config.num_heads, read_config_result.num_heads);
-    EXPECT_EQ(original_config.embedding_dim, read_config_result.embedding_dim);
-    EXPECT_FLOAT_EQ(original_config.dropout_prob, read_config_result.dropout_prob);
-    EXPECT_EQ(original_config.num_blocks, read_config_result.num_blocks);
-    EXPECT_EQ(original_config.vocab_size, read_config_result.vocab_size);
-    EXPECT_EQ(original_config.max_sequence_length, read_config_result.max_sequence_length);
-}
-
-TEST_F(TransformerConfigTest, MissingFields) {
-    // YAML configuration with missing 'dropout_prob'
-    YAML::Node yaml_node;
-    yaml_node["num_heads"] = 8;
-    yaml_node["embedding_dim"] = 512;
-    // yaml_node["dropout_prob"] is intentionally omitted
-    yaml_node["num_blocks"] = 6;
-    yaml_node["vocab_size"] = 10000;
-    yaml_node["max_sequence_length"] = 512;
-
-    EXPECT_THROW(
-        { [[maybe_unused]] auto read_config_result = ttml::models::gpt2::read_config(yaml_node); }, YAML::Exception);
-}
-
-TEST_F(TransformerConfigTest, InvalidDataTypes) {
-    // YAML configuration with invalid data types
-    YAML::Node yaml_node;
-    yaml_node["num_heads"] = "eight";                    // Should be uint32_t
-    yaml_node["embedding_dim"] = "five hundred twelve";  // Should be uint32_t
-    yaml_node["dropout_prob"] = "zero point one";        // Should be float
-    yaml_node["num_blocks"] = 6;
-    yaml_node["vocab_size"] = 10000;
-    yaml_node["max_sequence_length"] = 512;
-
-    EXPECT_THROW(
-        { [[maybe_unused]] auto read_config_result = ttml::models::gpt2::read_config(yaml_node); }, YAML::Exception);
 }

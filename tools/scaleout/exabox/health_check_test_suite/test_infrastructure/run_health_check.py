@@ -45,8 +45,10 @@ from utils.jira_client import (
     attach_log_to_jira,
     build_failure_body,
     build_recovery_body,
+    can_close,
     create_jira_ticket,
     find_open_ticket_for_node,
+    tier_label,
     transition_jira_ticket,
     update_jira_versions,
 )
@@ -556,14 +558,14 @@ def main() -> int:
             # inline with the comment/description.
             result_files, attachment_names = collect_run_artifacts(results_dir, node=node, slurm_job_id=slurm_job_id)
 
-            existing_key = find_open_ticket_for_node(
+            existing = find_open_ticket_for_node(
                 node=node,
                 jira_base_url=args.jira_base_url,
                 jira_project_key=args.jira_project_key,
                 jira_bearer_token=jira_bearer_token,
             )
 
-            if existing_key:
+            if existing:
                 # Recurring failure while a ticket is still open: append the new
                 # failure as a comment instead of opening a duplicate ticket.
                 comment_body = (
@@ -580,22 +582,26 @@ def main() -> int:
                         restart_count=restart_count,
                         reboot_failure=reboot_failure,
                         grafana_base_url=args.grafana_base_url,
+                        tier=args.tier,
                     )
                 )
                 add_comment_to_jira(
-                    ticket_key=existing_key,
+                    ticket_key=existing.key,
                     body=comment_body,
                     jira_base_url=args.jira_base_url,
                     jira_bearer_token=jira_bearer_token,
                 )
-                # Keep the mandatory version fields current with this run.
+                # Keep the mandatory version fields current with this run, and
+                # tag the tier so a pass of a narrower tier can't close it.
+                label = tier_label(args.tier)
                 update_jira_versions(
-                    ticket_key=existing_key,
+                    ticket_key=existing.key,
                     versions=versions,
                     jira_base_url=args.jira_base_url,
                     jira_bearer_token=jira_bearer_token,
+                    add_label=label if label not in existing.labels else None,
                 )
-                ticket_key = existing_key
+                ticket_key = existing.key
             else:
                 ticket_key = create_jira_ticket(
                     node=node,
@@ -613,6 +619,7 @@ def main() -> int:
                     restart_count=restart_count,
                     reboot_failure=reboot_failure,
                     grafana_base_url=args.grafana_base_url,
+                    tier=args.tier,
                 )
                 if ticket_key:
                     transition_jira_ticket(
@@ -647,13 +654,22 @@ def main() -> int:
         # Clean run: if this node has an open failure ticket, it just recovered
         # — close it so machines that are fine don't accumulate stale tickets.
         if args.create_jira and jira_bearer_token and args.jira_base_url:
-            recovered_key = find_open_ticket_for_node(
+            recovered = find_open_ticket_for_node(
                 node=node,
                 jira_base_url=args.jira_base_url,
                 jira_project_key=args.jira_project_key,
                 jira_bearer_token=jira_bearer_token,
             )
-            if recovered_key:
+            if recovered and not can_close(recovered, args.tier):
+                log.info(
+                    "Node %s passed tier %s but open ticket %s (labels %s) needs a wider tier; leaving it open",
+                    node,
+                    args.tier,
+                    recovered.key,
+                    sorted(recovered.labels),
+                )
+            elif recovered:
+                recovered_key = recovered.key
                 log.info(
                     "Node %s passed with open ticket %s; closing it (recovered)",
                     node,
@@ -679,6 +695,7 @@ def main() -> int:
                             attachment_names=attachment_names,
                             restart_count=restart_count,
                             grafana_base_url=args.grafana_base_url,
+                            tier=args.tier,
                         )
                     ),
                     jira_base_url=args.jira_base_url,

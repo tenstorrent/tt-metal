@@ -37,12 +37,12 @@ namespace ttnn::operations::experimental::sparse_kv_dispatch {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Kernel handles (override_runtime_arguments patches the common args of 0..2)
-constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKernel1 = 2;
-// CBs: ctrl, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the same L1
-// address on every core of every chip: remote cores address them); then each role's own.
+// Kernel handles (override_runtime_arguments patches the common args of 0..3)
+constexpr tt::tt_metal::KernelHandle kTxKernel = 0, kWorkerKernel = 1, kWorkerKernel1 = 2, kReaderKernel = 3;
+// CBs: ctrl, chunk start, rank, record, stage and pool first, in this order, on the whole grid or the port cores (the
+// same L1 address on every core of every chip: remote cores address them); then each role's own.
 constexpr uint32_t kCtrl = 0, kStage = 1, kPool = 2, kSend = 3, kInbox = 4, kRow = 5, kRank = 6, kRec = 7, kPlan = 8,
-                   kReaderQueue = 9, kChooserScratch = 10;
+                   kReaderQueue = 9, kChooserScratch = 10, kChunkStart = 11;
 // Program semaphores: the worker cores' planner release and NCRISC release; the TX cores' writer <-> reader words
 constexpr uint32_t kSemGo = 0, kSemTxGo = 1, kSemFilled = 2, kSemDrained = 3, kSemReaderDone = 4, kSemWorkerGo = 5;
 // Geometry defaults: workers a port, landing slots a class, staging slots a
@@ -159,13 +159,22 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
     c.push_back(static_cast<uint32_t>(p.barrier_semaphore->address()));  // smuggled-rta-ok: semaphore
     c.push_back(static_cast<uint32_t>(p.inbox_semaphore->address()));    // smuggled-rta-ok: semaphore
     c.push_back(t.table.buffer());
-    c.push_back(t.rank_table.buffer());  // 12
-    if (t.replay_buffer.has_value()) {   // 13: the routing record (replay)
+    if (t.rank_table.has_value()) {  // 12: the rank table (not with natural_landing)
+        c.push_back(t.rank_table->buffer());
+    } else {
+        c.push_back(0u);
+    }
+    if (t.replay_buffer.has_value()) {  // 13: the routing record (replay)
         c.push_back(t.replay_buffer->buffer());
     } else {
         c.push_back(0u);
     }
     c.push_back(p.replay_generation);  // 14: the plan build's generation (replay)
+    if (t.chunk_start_tensor.has_value()) {  // 15: the chunk start (active_from)
+        c.push_back(t.chunk_start_tensor->buffer());
+    } else {
+        c.push_back(0u);
+    }
     k.emplace_common_runtime_args(c);
 }
 
@@ -184,9 +193,11 @@ void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispat
     c[DispatchRuntimeArgs::barrier_semaphore] = p.barrier_semaphore->address();
     c[DispatchRuntimeArgs::inbox_semaphore] = p.inbox_semaphore->address();
     c[DispatchRuntimeArgs::plan_table] = t.table.buffer()->address();
-    c[DispatchRuntimeArgs::rank_table] = t.rank_table.buffer()->address();
+    c[DispatchRuntimeArgs::rank_table] = t.rank_table.has_value() ? t.rank_table->buffer()->address() : 0u;
     c[DispatchRuntimeArgs::replay_buffer] = t.replay_buffer.has_value() ? t.replay_buffer->buffer()->address() : 0u;
     c[DispatchRuntimeArgs::replay_generation] = p.replay_generation;
+    c[DispatchRuntimeArgs::chunk_start] =
+        t.chunk_start_tensor.has_value() ? t.chunk_start_tensor->buffer()->address() : 0u;
 }
 
 // a port's directions: 2 a cyclic or longer axis, else 1 (an open axis of 2 chips) or 0 (one chip)
@@ -366,24 +377,33 @@ MeshPlacement build_placement(
         return total;
     };
     // Assign port and worker roles together. The first chip's assignment also seeds the mesh-wide role labels.
-    auto assign_chip = [&](const ChipPlacement& chip, const auto& hops, auto apply) {
-        std::vector<std::pair<uint32_t, RoleRef>> roles;
-        std::vector<std::vector<int64_t>> costs;
-        for (uint32_t role = 0; role < 2; ++role) {
-            for (const auto& r : chip_roles(chip, role)) {
-                roles.emplace_back(role, r);
-                auto& row = costs.emplace_back(hops[r.d * L + r.l]);
-                for (auto& cost : row) {
-                    cost *= role_weight(role);
+    // `barrier`: a core index that must take one of the chip's worker roles (planner 0, the same core on every chip).
+    // Returns the cost, which with a barrier carries a penalty that depends only on the chip's worker count.
+    auto assign_chip =
+        [&](const ChipPlacement& chip, const auto& hops, auto apply, std::optional<size_t> barrier = std::nullopt) {
+            std::vector<std::pair<uint32_t, RoleRef>> roles;
+            std::vector<std::vector<int64_t>> costs;
+            for (uint32_t role = 0; role < 2; ++role) {
+                for (const auto& r : chip_roles(chip, role)) {
+                    roles.emplace_back(role, r);
+                    auto& row = costs.emplace_back(hops[r.d * L + r.l]);
+                    for (size_t j = 0; j < row.size(); ++j) {
+                        row[j] *= role_weight(role);
+                        // every worker role but one off the barrier costs kForbidden, a TX role on it too
+                        if (barrier && (role == 0) == (j == *barrier)) {
+                            row[j] += kForbidden;
+                        }
+                    }
                 }
             }
-        }
-        TT_FATAL(roles.size() <= cores.size(), "sparse_kv_dispatch: too few grid cores for the port cores");
-        const auto columns = min_cost_assignment(costs, nullptr);
-        for (size_t i = 0; i < roles.size(); ++i) {
-            apply(roles[i].first, roles[i].second, columns[i]);
-        }
-    };
+            TT_FATAL(roles.size() <= cores.size(), "sparse_kv_dispatch: too few grid cores for the port cores");
+            int64_t total = 0;
+            const auto columns = min_cost_assignment(costs, &total);
+            for (size_t i = 0; i < roles.size(); ++i) {
+                apply(roles[i].first, roles[i].second, columns[i]);
+            }
+            return total;
+        };
     // A chip's ports come from the fabric routes, which cover the whole mesh; its NoC hops to them need the chip
     // itself, which only its owning host can query. So each rank computes the hop tables of its own chips and the ranks
     // exchange them (as the MoE block places its ports): every rank places every chip from the same numbers and builds
@@ -518,14 +538,54 @@ MeshPlacement build_placement(
         return true;
     };
     placement.shared = request_shared && place_union();
+    // Per chip (no shared program): each chip's own min-cost roles. Planner 0 (the barrier) must be one core that is a
+    // worker on every chip; the chips' own optima need not share one (their hops differ with harvesting and with the
+    // ports they have, e.g. a torus's line-axis edge rows). If they share none, every chip is placed again with a
+    // worker on one barrier core: of the cores some chip already uses as a worker, the one with the lowest weighted NoC
+    // hop cost over the mesh.
+    auto place_chips = [&](std::optional<size_t> barrier) {
+        int64_t total = 0;
+        for (size_t i = 0; i < chips.size(); ++i) {
+            total += assign_chip(
+                chips[i],
+                hops[i],
+                [&](uint32_t role, const RoleRef& r, size_t column) { set_role(chips[i], role, r, cores[column]); },
+                barrier);
+        }
+        return total;
+    };
+    auto chip_workers = [&](const ChipPlacement& chip) {
+        std::set<size_t> on;
+        for (const auto& r : chip_roles(chip, 1)) {
+            on.insert(std::ranges::find(cores, chip.w[r.d][r.l][r.k]) - cores.begin());
+        }
+        return on;
+    };
+    std::optional<size_t> chosen_barrier;
+    if (!placement.shared) {
+        place_chips(std::nullopt);
+        std::set<size_t> common = chip_workers(chips.front()), candidates;
+        for (const auto& chip : chips) {
+            const auto on = chip_workers(chip);
+            std::erase_if(common, [&](size_t j) { return !on.contains(j); });
+            candidates.insert(on.begin(), on.end());
+        }
+        if (common.empty()) {
+            std::optional<std::pair<int64_t, size_t>> best;
+            for (const size_t j : candidates) {
+                const int64_t cost = place_chips(j);
+                if (!best || cost < best->first) {
+                    best = {cost, j};
+                }
+            }
+            TT_FATAL(best.has_value(), "sparse_kv_dispatch: no worker cores to place planner 0 on");
+            place_chips(best->second);
+            chosen_barrier = best->second;
+        }
+    }
     std::set<CoreCoord> common_workers;
     for (size_t i = 0; i < chips.size(); ++i) {
         auto& chip = chips[i];
-        if (!placement.shared) {
-            assign_chip(chip, hops[i], [&](uint32_t role, const RoleRef& r, size_t column) {
-                set_role(chip, role, r, cores[column]);
-            });
-        }
         for (const auto& r : chip_roles(chip, 0)) {
             chip.port_cores.push_back(chip.tx[r.d][r.l]);
         }
@@ -546,7 +606,8 @@ MeshPlacement build_placement(
         placement.max_planners = std::max(placement.max_planners, planners);
     }
     TT_FATAL(!common_workers.empty(), "sparse_kv_dispatch: no worker core common to every chip for planner 0");
-    placement.barrier = *common_workers.begin();
+    placement.barrier = chosen_barrier ? cores[*chosen_barrier] : *common_workers.begin();
+    TT_FATAL(common_workers.contains(placement.barrier), "sparse_kv_dispatch: planner 0 is not a worker on every chip");
     return placement;
 }
 
@@ -640,8 +701,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         const uint32_t stage_slots = worker_stage_slots(G, stage) + 4 * kMaxLinks * kPstage;
         const uint64_t inbox = std::max<uint64_t>(inbox_slot, uint64_t{N} * 64 * (1ull + inbox_units));
         // The common buffers come first: remote workers and ports rely on the same L1 base on every chip.
-        return std::array<DispatchBuffer, 11>{{
+        return std::array<DispatchBuffer, 12>{{
             {kCtrl, DispatchBuffer::Grid, kControlBufferBytes},
+            // active_from: each data movement RISC's read of the chunk start (dispatch_active.hpp), its own 64 B
+            {kChunkStart, DispatchBuffer::Grid, p.active_from != 0 ? uint64_t{kDataMovementRiscs} * 64 : 0u},
             {kRank, DispatchBuffer::Grid, uint64_t{rank_page_bytes} * (3 + 2 * std::max(B, kCopyBatchRows))},
             {kRec,
              DispatchBuffer::Grid,
@@ -713,13 +776,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     auto acc = [](std::vector<uint32_t>& ct, const Tensor& x) {
         tt::tt_metal::TensorAccessorArgs(x.buffer()).append_to(ct);
     };
+    // Last on every data movement kernel: the chunk start's accessor (dispatch_active.hpp), at the named arg
+    // chunk_start_args_base (without one, any valid accessor).
+    const Tensor& chunk_start = t.chunk_start_tensor.has_value() ? *t.chunk_start_tensor : t.table;
     std::vector<uint32_t> tx_ct;
     acc(tx_ct, t.table);
     acc(tx_ct, t.inbox);
     tx_ct.insert(tx_ct.end(), placement.destinations.begin(), placement.destinations.end());
+    const uint32_t tx_chunk_start_base = tx_ct.size();
+    acc(tx_ct, chunk_start);
     std::vector<uint32_t> w_ct;
     acc(w_ct, t.output_tensor);
-    acc(w_ct, t.rank_table);
+    acc(w_ct, t.rank_table.has_value() ? *t.rank_table : t.output_tensor);  // (any valid accessor without one)
     acc(w_ct, t.input_tensor);
     acc(w_ct, t.inbox);
     acc(w_ct, t.table);
@@ -727,6 +795,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     if (p.replay != 0) {
         acc(w_ct, *t.replay_buffer);
     }
+    const uint32_t w_chunk_start_base = w_ct.size();
+    acc(w_ct, chunk_start);
+    std::vector<uint32_t> reader_ct;
+    acc(reader_ct, chunk_start);
     auto tx = make_kernel(
         "port_sender.cpp",
         tx_range,
@@ -748,10 +820,13 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"sem_drained", kSemDrained},
          {"reader_done_semaphore", kSemReaderDone},
          {"skip_exchange", p.skip_exchange},
+         {"active_from", p.active_from},
+         {"chunk_start_cb", kChunkStart},
          {"sequence_stamps", seq},
          {"sequence_parallel_axis", p.sp_axis},
          {"mesh_rows", R},
-         {"mesh_columns", C}},
+         {"mesh_columns", C},
+         {"chunk_start_args_base", tx_chunk_start_base}},
         tt::tt_metal::DataMovementProcessor::RISCV_0,
         tt::tt_metal::NOC::RISCV_1_default);
     for (const auto& define :
@@ -797,7 +872,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"row_cb", kRow},
         {"record_cb", kRec},
         {"rank_page_words", rank_page_words},
-        {"rank_cb", kRank}};
+        {"rank_cb", kRank},
+        {"active_from", p.active_from},
+        {"chunk_start_cb", kChunkStart},
+        {"natural_landing", p.natural_landing},
+        {"chunk_start_args_base", w_chunk_start_base}};
     auto wk = make_kernel(
         "worker.cpp",
         w_range,
@@ -817,7 +896,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     auto reader_kernel = make_kernel(
         "port_reader.cpp",
         tx_range,
-        {},
+        reader_ct,
         {{"links_per_direction", L},
          {"workers_per_link", K},
          {"planner_count", P},
@@ -831,12 +910,16 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"sem_filled", kSemFilled},
          {"sem_drained", kSemDrained},
          {"reader_done_semaphore", kSemReaderDone},
-         {"sequence_stamps", seq}},
+         {"sequence_stamps", seq},
+         {"active_from", p.active_from},
+         {"chunk_start_cb", kChunkStart},
+         {"chunk_start_args_base", 0}},
         tt::tt_metal::DataMovementProcessor::RISCV_1,
         tt::tt_metal::NOC::RISCV_0_default);
     common_args(tx, p, t);
     common_args(wk, p, t);
     common_args(wk1, p, t);
+    common_args(reader_kernel, p, t);  // (the chunk start, active_from)
 
     const auto bar = virt(chip_planners[0]);  // (planner 0: the chip barrier and the inbox word, the same core on
                                               // every chip)
@@ -969,7 +1052,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     desc.kernels.push_back(std::move(tx));             // kTxKernel
     desc.kernels.push_back(std::move(wk));             // kWorkerKernel
     desc.kernels.push_back(std::move(wk1));            // kWorkerKernel1
-    desc.kernels.push_back(std::move(reader_kernel));  // (no common args to patch)
+    desc.kernels.push_back(std::move(reader_kernel));  // kReaderKernel
     auto trisc_kernel = [&](const char* file,
                             const CoreRangeSet& on,
                             std::vector<uint32_t> ct,
@@ -1107,7 +1190,7 @@ void SparseKvDispatchMeshWorkloadFactory::override_runtime_arguments(
     Tensor& /*output_tensor*/) {
     // (common runtime args only: the same on every chip)
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        for (auto kernel : {kTxKernel, kWorkerKernel, kWorkerKernel1}) {
+        for (auto kernel : {kTxKernel, kWorkerKernel, kWorkerKernel1, kReaderKernel}) {
             patch_common(tt::tt_metal::GetCommonRuntimeArgs(program, kernel), p, t);
         }
     }

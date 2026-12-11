@@ -870,6 +870,8 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramSpecShardedTypecastOnBorrowedB
                  .unique_id = m2::KernelSpecName{"compute"},
                  .source = "ttnn/cpp/ttnn/operations/copy/typecast/device/kernels/compute/eltwise_typecast.cpp",
                  // No writer drains the output DFB, so the compute kernel both produces and consumes it.
+                 // OUT_SELF_LOOP makes it pop what it pushed, or Quasar hangs at kernel exit.
+                 .compiler_options = {.defines = {{"OUT_SELF_LOOP", "1"}}},
                  .dfb_bindings =
                      {m2::ConsumerOf(m2::DFBSpecName{"in"}, "in"),
                       m2::ProducerOf(m2::DFBSpecName{"out"}, "out"),

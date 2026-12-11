@@ -21,12 +21,14 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages.
+# _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -36,17 +38,14 @@ case " ${MODEL_CONFIGS} " in
 esac
 # The galaxy count without the layout suffix: sc4_8x4 and sc4_4x4 run on sc4's descriptor.
 SCALE="${CONFIG%%_*}"
-# The SP-axis knob: a caller's PREFILL_SP_AXIS picks the mesh axis that carries SP on every stage, TP taking the
-# other; unset, each layout keeps its own (a 4x4 stage its manifest's axis, an 8x4 stage axis 0). The fabric
-# follows the stage's descriptor and the weight cache is keyed by the axis, so nothing else changes with it.
-SP_AXIS_KNOB="${PREFILL_SP_AXIS:-}"
-case "${SP_AXIS_KNOB}" in
-  ""|0|1) ;;
-  *) echo "PREFILL_SP_AXIS must be 0 or 1, got '${SP_AXIS_KNOB}'" >&2; exit 2 ;;
-esac
 
 : "${TT_METAL_HOME:?TT_METAL_HOME must be set}"
 : "${PREFILL_SUMMARIES:?PREFILL_SUMMARIES must be set by the blaze impl (shared /ci scratch for the KV table)}"
+# CI's auto-triage hook (TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE) runs inside a hung rank and writes to
+# TRIAGE_OUTPUT_DIR, the directory the job uploads. tt-run forwards only TT_* (and a few other) variables to the ranks,
+# so the hook arrives without its destination and falls back to the rank's /tmp. Pass it under a TT_ name; the runner
+# restores TRIAGE_OUTPUT_DIR from it.
+[ -n "${TRIAGE_OUTPUT_DIR:-}" ] && export TT_TRIAGE_OUTPUT_DIR="${TRIAGE_OUTPUT_DIR}"
 export PYTHONPATH="${TT_METAL_HOME}${PYTHONPATH:+:${PYTHONPATH}}"
 printf -v CHILD_PYTHONPATH '%q' "${PYTHONPATH}"
 MANIFEST_DIR="${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/tt/runners/manifests"
@@ -57,26 +56,18 @@ manifest_env() {
 }
 
 # The SC4 [RING,RING] carve (sc4_4x4_rr_mgd): 8 [4,4] stages, the odd (seam) ones on two hosts each, so 12 ranks; the 4x4
-# tray-half cache serves it (same mesh coordinates, only the fabric differs). Stages run SP on mesh axis 1, the placement
-# the [RING,RING] baselines were taken at; a caller's PREFILL_SP_AXIS still overrides it.
+# tray-half cache serves it (same mesh coordinates, only the fabric differs).
 sc4_rr_layout() {
   PP_RR=1
   PP_4X4_HOSTS=4
   PP_RANKS=12
-  [ -n "${SP_AXIS_KNOB}" ] || SP_AXIS_KNOB=1
   RUNNER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2; export PREFILL_FABRIC_MODE=2d_torus_xy;"
   GATE_STAGE_HOSTS=1,2,1,2,1,2,1,2
   RUNNER_ENV+=" export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${PREFILL_RR_RELAY:-0};"
   # Both hosts of a seam stage build matching row-block D2D sockets (see mesh_socket.cpp).
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
-  # The D2H layer-ack service cannot run on a mesh two hosts share; acks go through the completion router.
-  # Packed traced forwards report through D2H layer acks (each stage's leader host, on its own chips); one chunk
-  # per forward reports through the completion router.
-  if [ "${VARIANT%_packed*}" != "${VARIANT}" ]; then
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=1;"
-  else
-    RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
-  fi
+  # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
+  # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
   # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
   # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
   RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
@@ -84,8 +75,8 @@ sc4_rr_layout() {
 }
 
 # Kimi-K3's and Kimi-K3.1's stage layout for ${CONFIG}: <cache root> <cache model name> <8x4 slots> <checkpoint>.
-# The manifests describe a 4x4 stage: SP=4 on the mesh axis they name (K3's axis 1, K3.1's axis 0), 2560-token
-# chunks (640 tokens per chip), and the slots that layout fits. Runner and producer both read them.
+# The manifests describe a 4x4 stage: SP=4 and TP=4, 2560-token chunks (640 tokens per chip), and the slots that layout
+# fits. Runner and producer both read them.
 kimi_layout() {
   CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
   case "${CONFIG}" in
@@ -98,12 +89,10 @@ kimi_layout() {
       PP_RANKS=$((2 * PP_4X4_HOSTS))
       [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
       # The cache the runner resolves for a [4,4] stage on 16 visible chips: below the model directory, the
-      # checkpoint's at the TP axis (KimiK3Adapter.weight_cache_key). The key reads the checkpoint's index on Weka, so
+      # checkpoint's at TP axis 1 (KimiK3Adapter.weight_cache_key). The key reads the checkpoint's index on Weka, so
       # the pre-launch probe resolves it on each host, as it checks the cache there.
-      local sp_axis="${SP_AXIS_KNOB:-$(manifest_env PREFILL_SP_AXIS)}"
       PP_CACHE_DIR="$1/$2_bh_16dev"
       PP_CACHE_CHECKPOINT="$4"
-      PP_CACHE_TP_AXIS=$((1 - sp_axis))
       RUNNER_ENV+=" export PREFILL_TTNN_CACHE='$1';"
       ;;
     *_8x4)
@@ -112,7 +101,7 @@ kimi_layout() {
       CHUNK_SIZE=5120
       : "${PREFILL_NUM_USERS:=$3}"
       export PREFILL_NUM_USERS
-      LAYOUT_8X4="export PREFILL_SP=8; export PREFILL_TP=4; export PREFILL_SP_AXIS=0; export PREFILL_CHUNK_SIZE=${CHUNK_SIZE};"
+      LAYOUT_8X4="export PREFILL_SP=8; export PREFILL_TP=4; export PREFILL_CHUNK_SIZE=${CHUNK_SIZE};"
       RUNNER_ENV+=" ${LAYOUT_8X4}"
       PRODUCER_ENV+=" ${LAYOUT_8X4}"
       ;;
@@ -153,7 +142,6 @@ PP_RR=0
 # keyed by that checkpoint and the TP axis (cache_layout), resolved on the host.
 PP_CACHE_DIR=""
 PP_CACHE_CHECKPOINT=""
-PP_CACHE_TP_AXIS=""
 # PCC verdicts, rank logs and any rank binding, kept for the run's artifact upload.
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
@@ -172,6 +160,11 @@ SC1_NUM_LAYERS=""
 SC1_NUM_USERS=1
 REQUEST_LEN=""
 SC1_REQUEST_LEN=""
+# 1 for a perf-only leg: no golden, so no KV table, PCC or validators. Its runner publishes no KV table, so readiness is
+# READY_RANKS runner ranks logging that they entered the request loop; one producer process feeds rank 0 and drains
+# every rank's layer acks into CHUNK_RETIRE lines (PREFILL_PRODUCER_DRAIN_ACKS), and the PCC gate is skipped.
+PERF_ONLY=0
+READY_RANKS=0
 
 case "${MODEL}" in
   gptoss120b)
@@ -223,7 +216,7 @@ case "${MODEL}" in
     case "${CONFIG}" in
       *_4x4|*_rr)
         # 4x4 stages, two per galaxy, bound by tt-run discovery as for Kimi-K3 below: 8 stages for sc4, two
-        # (all 78 layers) for sc1. glm53_4x4.json holds the layout: SP=4 on mesh axis 0, 2560-token chunks
+        # (all 78 layers) for sc1. glm53_4x4.json holds the layout: SP=4 and TP=4, 2560-token chunks
         # (640 tokens per chip, GLM's 8x4 per-chip load), TP-deduped KV and the slots it fits. Its 1064960
         # window is a multiple of the deduped cache's 16 x 256 = 4096-token bank quantum and of the chunk.
         # The trunk runs that manifest; the MTP variants export its layout over their own, keeping their
@@ -235,7 +228,7 @@ case "${MODEL}" in
           MANIFEST="${LAYOUT_MANIFEST}"
         else
           LAYOUT_4X4=""
-          for k in PREFILL_SP PREFILL_TP PREFILL_SP_AXIS PREFILL_CHUNK_SIZE PREFILL_TP_SHARD_KV; do
+          for k in PREFILL_SP PREFILL_TP PREFILL_CHUNK_SIZE PREFILL_TP_SHARD_KV; do
             LAYOUT_4X4+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
           done
           RUNNER_ENV+="${LAYOUT_4X4}"
@@ -258,17 +251,80 @@ case "${MODEL}" in
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi
-        # glm53_4x4.json's axis is the tray-half stages'; [RING,RING] stages run SP on mesh axis 1 (sc4_rr_layout).
-        if [ "${PP_RR}" = 1 ] && [ -z "${SP_AXIS_KNOB}" ]; then SP_AXIS_KNOB=1; fi
-        # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key: 4x4, plus _sp1 for SP on
-        # axis 1). Checked non-empty on every host before launch.
+        # The cache the runner resolves for a [4,4] stage on 16 visible chips (mesh_cache_key), tray half or
+        # [RING,RING]. Checked non-empty on every host before launch.
         GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
-        GLM_SP_AXIS="${SP_AXIS_KNOB:-$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_SP_AXIS)}"
         PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
-        if [ "${GLM_SP_AXIS}" = 1 ]; then PP_CACHE_DIR+="_sp1"; fi
         RUNNER_ENV+=" export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
         ;;
     esac
+    ;;
+  glm54)
+    # GLM-5.4 (GLM-5.3 with layers 27-54 run twice) on its production placement: four 8x4 stages, one per galaxy, over
+    # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
+    # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
+    # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
+    # Tier-2 weights: the adapter reads GLM-5.3's checkpoint and TTNN cache and never builds or writes a cache
+    # (builds_missing_weight_cache=False), with seeded synthetic loop gates. Perf only: GLM-5.4 has no golden, and a
+    # looped model builds no KV chunk table. The prompt is the GLM-5.3 CI golden's 1M tokens.
+    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
+    MANIFEST="${MANIFEST_DIR}/glm54.json"
+    PERF_ONLY=1
+    READY_RANKS=4
+    MTP_ENV=""
+    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS TT_GLM53_MTP_TTNN_CACHE; do
+      MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
+    done
+    # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
+    # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
+    RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
+    PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
+    REQUEST_LEN=1044480
+    # Slots: glm54.json's 32, below the measured traced pipeline capacity of 35 for margin on this first multi-rank run;
+    # a chunk's time does not depend on the slot count. Capacity on the MoE block, each stage alone on one 8x4 galaxy
+    # with real weights and the 1M request: G1 binds (35 fits, 36 runs out on the DSA indexer score buffer at trace
+    # capture), G2 fits 37, and 32 fits on all four stages.
+    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). No chunk_time: the summary
+    # does not split a looped model's acks by stage. Still demand a measurement, so a run that measured nothing
+    # cannot pass green.
+    REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+    # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
+    # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
+    # took a stage alone on one galaxy 160-190 s against TtMoe's ~50 s, so about 415 s is expected (235 s plus 140 s,
+    # plus ~40 s for a cold page cache), and 1500 s is 3.6x that. The leg's timeout leaves room after it for the
+    # request and the stall watchdog (blaze_models_prefill_tests.yaml).
+    TABLE_WAIT_DEFAULT=1500
+    if [ "${SCALE}" = sc1 ]; then
+      # One galaxy: the whole model on a single 8x4 stage, one rank (no D2D boundary), same manifest, 1M context,
+      # prompt, MTP and checks as sc4. Slots: 5, the most one galaxy holds at the 1M context with every layer's KV
+      # on it (measured on bh-glx-120-c02u02, dff6b4908f2: 268 MiB/bank DRAM free after trace capture at 5, a
+      # slot costs 237 MiB/bank, and 6 runs out of DRAM during trace capture). As on GLM-5.3's sc1 the leg opens the
+      # slots and times one request. Ready ~360-425 s after launch; the 204-chunk request takes ~77 s.
+      # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
+      READY_RANKS=1
+      SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
+    fi
+    # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack
+    # segment and the H2D descriptor afresh under fixed names, after removing a prior run's; a host can keep another
+    # user's leftover that this job may not remove (a root-owned ring_0 failed runs 48367813203 and 48372683094). The
+    # service id names the ack segment and the H2D descriptor, which the runner and producer both derive from it; the
+    # ring base names the runner's ring. A caller's value wins; manual runs keep the defaults (ds_prefill).
+    if [ -n "${GITHUB_RUN_ID:-}" ]; then
+      : "${PREFILL_H2D_SERVICE_ID:=glm54_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
+      : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
+    fi
+    # tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
+    if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
+      [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+        { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
+      RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+      PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+    fi
+    if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
+      [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
+        { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
+      RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
+    fi
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -282,8 +338,7 @@ case "${MODEL}" in
     # K3's sc4 stays runnable by hand and keeps its perf_baselines.json entry.
     SC1_NUM_LAYERS=24
     K3_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized}"
-    RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K3_CHECKPOINT}"); \
-      export TT_METAL_SHM_TRACKING_DISABLED=1; export LOGURU_LEVEL=ERROR;"
+    RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K3_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
     # The sc4 93-layer leg's KV PCC
     # collapsed to ~0 past layer ~24 on run 36717057668 with the Weka trace (it reads 0.900..0.994 on
     # run 36524165128), and the two candidates -- the Weka golden copy and the Weka TTNN cache -- give
@@ -299,6 +354,14 @@ case "${MODEL}" in
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
       TABLE_WAIT_DEFAULT=7200
+    elif [ "${VARIANT}" = _packed ]; then
+      # Four 2,560-token chunks per forward (kimi_k3_packed.json), as K3.1's packed variant below; 110 slots, under the
+      # ~118 the full SC4 pipeline's tightest stages (5-6) fit with four chunks' MoE buffers. 4x4 only.
+      case "${CONFIG}" in
+        sc1|sc4) ;;
+        *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4) only" >&2; exit 2 ;;
+      esac
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_packed.json"
     fi
     # 8x4 slots as #63502 measured them: 100, 34 with the drafter.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill}" \
@@ -311,9 +374,9 @@ case "${MODEL}" in
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_1_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/kimi_k3_1.json"
     if [ "${VARIANT}" = _packed ]; then
-      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; one
-      # slot fewer than kimi_k3_1.json, for the traced packed forward's scratch slot. Same golden and PCC gate. 4x4
-      # only: on the 8x4 layout's 5,120-token chunks the budget would pack two, not the four production runs.
+      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; 90
+      # slots, sized by stage 6. Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token chunks the
+      # budget would pack two, not the four production runs.
       case "${CONFIG}" in
         sc1|sc4|sc4_rr) ;;
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
@@ -324,7 +387,7 @@ case "${MODEL}" in
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not
     # forward a caller's PREFILL_HF_MODEL to remote ranks).
     K31_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3.1-Pro-dequantized}"
-    RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export TT_METAL_SHM_TRACKING_DISABLED=1; export LOGURU_LEVEL=ERROR;"
+    RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
     # The cache root is the adapter's ttnn_cache_default and the checkpoint its hf_model_default; 76 slots measured
     # for the 8x4 stage.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/Kimi-K3.1-Cache-prefill}" \
@@ -362,6 +425,12 @@ case "${MODEL}" in
     ;;
 esac
 
+# A perf-only leg has no golden, but still gates its output: the last rank checks that every KV row of its last cache
+# layer it wrote is finite (deepseek_v3_d_p/tt/runners/output_check.py), and the output gate below demands that verdict.
+if [ "${PERF_ONLY}" = 1 ]; then
+  RUNNER_ENV+=" export PREFILL_CHECK_OUTPUT_FINITE=1;"
+fi
+
 if [ -n "${VARIANT}" ]; then
   [ "${MANIFEST##*/}" = "${RUN_NAME}.json" ] || [ "${MANIFEST##*/}" = "${MODEL}_4x4${VARIANT}.json" ] ||
     { echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2; }
@@ -372,23 +441,18 @@ if [ -n "${VARIANT}" ]; then
   [ "${TAIL_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
   PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=1; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
   EXPECTED_TPS=""
-  if [ "${VARIANT}" = _packed ]; then
-    # Packed is gated on its own baseline (perf_baselines.json <model>/<config>_packed), and must measure
-    # something even before it has one.
-    PERF_CONFIG="${CONFIG}${VARIANT}"
-    REQUIRE_TPS=1
-  else
-    PERF_BASELINES=""
-    REQUIRE_TPS=0
-  fi
+  # Every variant is gated on its own baseline (perf_baselines.json <model>/<config><variant>, e.g. sc1_packed or
+  # sc4_rr_mtp_kv_share), and must measure something even before it has one.
+  PERF_CONFIG="${CONFIG}${VARIANT}"
+  REQUIRE_TPS=1
 fi
+# Kimi-K3's, Kimi-K3.1's and GLM-5.3's legs are all perf legs: one with no baseline fails (after reporting what it
+# measured, so the baseline can be taken from that run) rather than pass ungated.
+case "${MODEL}" in
+  kimi_k3|kimi_k3_1|glm53) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  *) REQUIRE_BASELINE=0 ;;
+esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
-
-# Every stage but a 4x4 one runs SP on axis 0 only: SP on axis 1 of an 8x4 stage (SP=4, TP=8) has no chunk, slot count
-# or weight cache yet.
-if [ "${SP_AXIS_KNOB}" = 1 ] && [ "${PP_4X4_HOSTS}" -eq 0 ]; then
-  echo "${MODEL}/${CONFIG} runs SP on mesh axis 0 only; PREFILL_SP_AXIS=1 needs a 4x4 config" >&2; exit 2
-fi
 
 # A PP model carries its descriptor in its rank binding, so only the discovery path needs one.
 if [ "${PP_RANKS}" -eq 0 ]; then
@@ -600,16 +664,11 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   # The stage shape comes from the manifest (the runner applies it under the launch line's exports);
   # a manifest without it would bring 8x4 settings up on a 4x4 mesh.
   LAYOUT_SOURCE="${LAYOUT_MANIFEST:-${MANIFEST}}"
-  [[ "$(MANIFEST="${LAYOUT_SOURCE}" manifest_env PREFILL_SP_AXIS)" == [01] ]] || { echo "${LAYOUT_SOURCE} does not set the 4x4 stage's PREFILL_SP_AXIS to 0 or 1" >&2; exit 2; }
-  # The knob, exported after the stage layout so it overrides the runner's manifest axis (the producer sends one row per
-  # SP chip in SP order and does not read the axis).
-  if [ -n "${SP_AXIS_KNOB}" ]; then
-    RUNNER_ENV+=" export PREFILL_SP_AXIS=${SP_AXIS_KNOB};"
-  fi
+  [ "$(MANIFEST="${LAYOUT_SOURCE}" manifest_env PREFILL_SP)" = 4 ] || { echo "${LAYOUT_SOURCE} does not set the 4x4 stage's PREFILL_SP to 4" >&2; exit 2; }
   # The CI controller mounts no Weka: each host resolves and checks the cache it will read.
   CACHE_PROBE="d='${PP_CACHE_DIR}';"
   if [ -n "${PP_CACHE_CHECKPOINT}" ]; then
-    CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 ${PP_CACHE_TP_AXIS}) || \
+    CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 1) || \
       { echo \"\$(hostname): no ${MODEL} checkpoint index at ${PP_CACHE_CHECKPOINT} to key its weight cache by (set PREFILL_HF_MODEL)\" >&2; exit 1; };"
   fi
   "${MPIRUN}" -np "${PP_4X4_HOSTS}" --host "$(printf '%s:1,' "${HOST_LIST[@]}" | sed 's/,$//')" --map-by slot \
@@ -651,6 +710,9 @@ else
   RUNNER_PLACEMENT=""
 fi
 
+# TTRUN_CWD outlives runs, so only a rankfile newer than this mark is this launch's (readiness, below).
+LAUNCH_MARK="${MR_DIR}/runner_launched"
+touch "${LAUNCH_MARK}"
 cd "${TTRUN_CWD}"
 setsid python3 "${TTRUN_PY}" \
   --skip-executable-check \
@@ -719,18 +781,64 @@ if [ -n "${PREFILL_JOB_DEADLINE:-}" ]; then
   [ "${JOB_LEFT}" -lt 5 ] && JOB_LEFT=5
   [ "${JOB_LEFT}" -lt "${TABLE_WAIT_SECS}" ] && TABLE_WAIT_SECS=${JOB_LEFT}
 fi
+# A perf-only leg's runner publishes no table: it is ready once every rank has entered its request loop.
+READY_WHAT="publishing the KV table"
+[ "${PERF_ONLY}" = 1 ] && READY_WHAT="all ${READY_RANKS} ranks entered the request loop"
+# Perf-only readiness reads the rank logs as the summary does: by content over every file under RANKLOGS, since the
+# --output-filename layout differs between OpenMPI builds (run 45402728033 matched no file by name and counted 0/4
+# while all 4 ranks served). The rank logs start only once tt-run launches the ranks: with --force-rediscovery its
+# Phase 1 first runs its own discovery mpirun (18 s in run 45418316719, output on tt-run's stdout, not in RANKLOGS)
+# and writes its rankfile. So the grace runs from that rankfile; with a given --rank-binding there is no Phase 1 and it
+# runs from the launch. A live runner with no rank log READY_LOG_GRACE_SECS after the ranks launched has its logs
+# somewhere else, and readiness could never be seen.
+READY_LOG_GRACE_SECS=120
+READY_LOG_FILES=0
+READY_RANK_COUNT=0
+RANKS_LAUNCHED_AT=""
+ranks_launched() {
+  [ "${TTRUN_ARGS[0]}" != --force-rediscovery ] \
+    || [ -n "$(find "${TTRUN_CWD}/generated/ttrun" -name rankfile -newer "${LAUNCH_MARK}" 2>/dev/null | head -1)" ]
+}
+runner_ready() {
+  if [ "${PERF_ONLY}" = 1 ]; then
+    read -r READY_LOG_FILES READY_RANK_COUNT < <(
+      python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+        --ranklogs "${RANKLOGS}" --ready-ranks 2>/dev/null || echo "0 0"
+    )
+    [ "${READY_RANK_COUNT}" -ge "${READY_RANKS}" ]
+  else
+    [ -f "${TABLE_PATH}" ]
+  fi
+}
 WAITED=0
 while [ "${WAITED}" -lt "${TABLE_WAIT_SECS}" ]; do
-  [ -f "${TABLE_PATH}" ] && break
+  runner_ready && break
   kill -0 "${RUNNER_PID}" 2>/dev/null || {
-    echo "runner exited before publishing the KV table"
+    echo "runner exited before ${READY_WHAT}"
     [ -f "${CRASH_FLAG}" ] && echo "a rank crashed: $(tr '\n' ' ' < "${CRASH_FLAG}")"
     wait "${RUNNER_PID}"; exit 1;
   }
+  if [ "${PERF_ONLY}" = 1 ]; then
+    [ -z "${RANKS_LAUNCHED_AT}" ] && ranks_launched && RANKS_LAUNCHED_AT=${WAITED}
+    if [ -n "${RANKS_LAUNCHED_AT}" ] && [ $((WAITED - RANKS_LAUNCHED_AT)) -ge "${READY_LOG_GRACE_SECS}" ] \
+      && [ "${READY_LOG_FILES}" -eq 0 ]; then
+      echo "runner alive for ${WAITED}s, $((WAITED - RANKS_LAUNCHED_AT))s since tt-run launched the ranks, but no rank" \
+        "log under ${RANKLOGS}: their logs land elsewhere, so cannot see ${READY_WHAT}"
+      exit 1
+    fi
+  fi
   sleep 5
   WAITED=$((WAITED + 5))
+  if [ $((WAITED % 60)) -eq 0 ]; then
+    echo "[$(date -u +%FT%TZ)] waiting ${WAITED}s for the runner: ${READY_WHAT}$([ "${PERF_ONLY}" = 1 ] && echo " (${READY_RANK_COUNT}/${READY_RANKS} ready)")"
+  fi
 done
-[ -f "${TABLE_PATH}" ] || { echo "KV table not published within ${TABLE_WAIT_SECS}s"; exit 1; }
+runner_ready || {
+  echo "runner not ready within ${TABLE_WAIT_SECS}s: ${READY_WHAT}"
+  [ "${PERF_ONLY}" = 1 ] && [ -z "${RANKS_LAUNCHED_AT}" ] && echo "tt-run never wrote its rankfile: Phase 1 discovery did not finish"
+  exit 1
+}
+echo "[$(date -u +%FT%TZ)] runner ready after ~${WAITED}s"
 
 # A PP binding already fixed the rank count and host; only discovery has to parse them back out.
 if [ "${PP_RANKS}" -eq 0 ] || [ "${PP_4X4_HOSTS}" -ne 0 ]; then
@@ -745,11 +853,21 @@ if [ "${PP_RANKS}" -eq 0 ] || [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   if [ "${PP_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${PP_RANKS}" ]; then
     echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} needs ${PP_RANKS}"; exit 1
   fi
+  if [ "${READY_RANKS}" -ne 0 ] && [ "${EXPECTED_RANKS}" -ne "${READY_RANKS}" ]; then
+    echo "tt-run discovery bound ${EXPECTED_RANKS} ranks; ${MODEL}/${CONFIG} is ${READY_RANKS} stages"; exit 1
+  fi
   # The binding tt-run solved, kept with the run's evidence.
   BINDING="${RANKFILE%/*}/rank_bindings.yaml"
 fi
 
 PRODUCER_PLACEMENT=(-np "${EXPECTED_RANKS}" --map-by slot)
+PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=1;"
+# A perf-only leg runs no validators: its one producer process lands on HOSTS' first host, runner rank 0's. It checks
+# no PCC but drains every rank's layer acks, which time its chunks, and fails unless all of them arrived.
+if [ "${PERF_ONLY}" = 1 ]; then
+  PRODUCER_PLACEMENT=(-np 1 --map-by slot)
+  PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=0; export PREFILL_PRODUCER_DRAIN_ACKS=1;"
+fi
 # Producer rank r must share a host with runner rank r, which --map-by slot over HOSTS gives only
 # when each host's ranks are contiguous -- as tt-run binds a host's two 4x4 meshes.
 if [ "${PP_RR}" = 1 ]; then
@@ -847,7 +965,7 @@ set +e
 "${MPIRUN}" \
   --host "${HOSTS}" "${PRODUCER_PLACEMENT[@]}" --bind-to none --tag-output --allow-run-as-root \
   --output-filename "${RANKLOGS}/producer" \
-  --mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}" \
+  --mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}" --mca mpi_ft_enable 1 \
   -x PATH -x LD_LIBRARY_PATH \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
@@ -861,14 +979,14 @@ set +e
     export PREFILL_PRODUCER_WARMUP_CHUNKS=${WARMUP_CHUNKS}; \
     export PREFILL_MIGRATION_TABLE_PATH='${TABLE_PATH}'; \
     export PREFILL_PCC_SUMMARY_DIR='${PCC_DIR}'; \
-    export PREFILL_PRODUCER_CHECK_PCC=1; \
+    ${PRODUCER_CHECK_ENV} \
     export PREFILL_SEND_SHUTDOWN=1; \
     export PREFILL_STANDALONE_CHUNKED_PCC=${PCC_THRESHOLD}; \
     export PREFILL_H2D_CONNECT_TIMEOUT=120; \
     ${NUM_LAYERS_ENV} \
     ${PRODUCER_ENV} \
     export LOGURU_LEVEL=INFO; \
-    exec python3 -m models.demos.common.prefill.runners.prefill_producer" 2>&1 | tee "${PRODUCER_LOG}"
+    exec '${TT_METAL_HOME}/build/tools/scaleout/tt-run-rank' -- python3 -m models.demos.common.prefill.runners.prefill_producer" 2>&1 | tee "${PRODUCER_LOG}"
 PROD_RC=${PIPESTATUS[0]}
 set -e
 
@@ -888,7 +1006,9 @@ fi
 
 RUNNER_RC=0
 if [ "${PROD_RC}" -eq 0 ]; then
-  # A producer can finish successfully while a runner hangs during shutdown.
+  # A producer can finish successfully while a runner hangs during shutdown. A perf-only leg's last rank runs its
+  # output check inside this wait: under 8 s over the GLM-5.4 SC4 request (test_output_check_time_at_the_sc4_request,
+  # 204 chunks on an 8x4 stage, budget 60 s); its verdict line prints the time.
   if timeout 120 tail --pid="${RUNNER_PID}" -f /dev/null; then
     wait "${RUNNER_PID}" || RUNNER_RC=$?
   else
@@ -898,7 +1018,7 @@ if [ "${PROD_RC}" -eq 0 ]; then
 fi
 
 PERF_GATE_RC=0
-if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
+if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
   # The summary normally runs in the EXIT trap, after this point; force it early so the gate has
   # a file to read. The trap's own call is a no-op once this one has run.
   emit_summary
@@ -921,10 +1041,16 @@ if [ "${REQUIRE_TPS}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINE
     "${PREFILL_SUMMARIES}/perf_json/${RUN_NAME}_${CONFIG}.json" \
     --table "${PERF_BASELINES}" --model "${MODEL}" --config "${PERF_CONFIG:-${CONFIG}}" --power "${PERF_POWER}" \
     --expected-tps "${EXPECTED_TPS}" --margin "${PREFILL_PERF_MARGIN:-}" \
-    --require "${REQUIRE_TPS}" 2>&1 | tee -a "${GATE_LOG}" || PERF_GATE_RC=$?
+    --require "${REQUIRE_TPS}" --require-baseline "${REQUIRE_BASELINE}" 2>&1 | tee -a "${GATE_LOG}" || PERF_GATE_RC=$?
 fi
 
 PCC_GATE_RC=0
+if [ "${PERF_ONLY}" = 1 ]; then
+  echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden, no KV table)" | tee -a "${GATE_LOG}"
+  # Instead, the last rank's output must be finite: its verdict line, from the rank logs by content.
+  python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+    --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+else
 python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
 
@@ -999,6 +1125,7 @@ if bad:
     sys.exit(1)
 print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold")
 PY
+fi
 
 if [ "${PROD_RC}" -ne 0 ]; then
   exit "${PROD_RC}"

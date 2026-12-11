@@ -98,7 +98,7 @@ matplotlib
 # so Python 3.10 environments (Ubuntu 22.04 default) stay on 12.3.0 until they move to >= 3.11.
 Pillow==12.3.0 ; python_version < "3.11"
 Pillow==13.0.0 ; python_version >= "3.11"
-jupyterlab==4.5.9
+jupyterlab==4.5.11
 ipywidgets==8.1.1
 bokeh==3.8.2
 click==8.1.7

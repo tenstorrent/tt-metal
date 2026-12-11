@@ -282,8 +282,8 @@ inline constexpr __attribute__((always_inline)) void validate(const DstMarkValid
 constexpr std::uint32_t mark_invalid_operation(const DstMarkInvalid options)
 {
     return TT_OP_ZEROACC(
-        static_cast<std::uint32_t>(options.scope) /*clear_mode*/,
-        static_cast<std::uint32_t>(options.width) /*use_32_bit_mode*/,
+        hal::to_underlying(options.scope) /*clear_mode*/,
+        hal::to_underlying(options.width) /*use_32_bit_mode*/,
         0u /*clear_zero_flags*/,
         hal::detail::value(options.address_modifier) /*addr_mode*/,
         options.index /*where*/);
@@ -292,8 +292,8 @@ constexpr std::uint32_t mark_invalid_operation(const DstMarkInvalid options)
 constexpr std::uint32_t mark_valid_operation(const DstMarkValid options)
 {
     return TT_OP_ZEROACC(
-        static_cast<std::uint32_t>(ZeroScope::Face) /*clear_mode*/,
-        static_cast<std::uint32_t>(options.width) /*use_32_bit_mode*/,
+        hal::to_underlying(ZeroScope::Face) /*clear_mode*/,
+        hal::to_underlying(options.width) /*use_32_bit_mode*/,
         1u /*clear_zero_flags: Revert*/,
         hal::detail::value(options.address_modifier) /*addr_mode*/,
         options.face /*where*/);

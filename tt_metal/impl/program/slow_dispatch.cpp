@@ -30,6 +30,7 @@
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "kernel_config_buffer_impl.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "kernels/kernel.hpp"
 #include "llrt.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -238,7 +239,7 @@ void ConfigureDeviceWithProgram(
             CoreCoord physical_core = device.virtual_core_from_logical_core(logical_core, core_type);
             const uint64_t kernel_config_base =
                 hal.get_dev_addr(hal.get_programmable_core_type(index), HalL1MemAddrType::KERNEL_CONFIG);
-            // Skip binary writing for emulated mode (JIT compilation happens in execute_program_emulated)
+            // Emulated kernels have no binaries; their text is written below.
             if (!is_emulated) {
                 ScopedHostTransfer binary_upload(
                     transfer_stats,
@@ -366,6 +367,11 @@ void ConfigureDeviceWithProgram(
             program.impl().init_semaphores(device, logical_core, index);
         }
     }
+#ifdef TT_METAL_USE_EMULE
+    if (is_emulated) {
+        emule::write_kernel_text(&device, program);
+    }
+#endif
 }
 
 void WriteRuntimeArgsToDevice(
@@ -454,6 +460,7 @@ void WriteRuntimeArgsToDevice(
 void WaitProgramDone(IDevice& device, const Program& program) {
     auto& metal_ctx = MetalContext::instance(extract_context_id(&device));
     llrt::internal_::wait_for_idle(metal_ctx, device.id(), program.impl().logical_cores());
+    host_capture::program_done(metal_ctx, device.id(), program);
 }
 
 void LaunchProgramAsync(
@@ -505,6 +512,12 @@ void LaunchProgramAsync(
     // Note: the l1_barrier below is needed to be sure writes to cores that
     // don't get the GO mailbox (eg, storage cores) have all landed
     metal_ctx.get_cluster().l1_barrier(device_id);
+
+    if (force_slow_dispatch) {
+        host_capture::internal_launched(metal_ctx, device_id, program);
+    } else {
+        host_capture::begin_program(metal_ctx, device, program);
+    }
 
     std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
