@@ -417,6 +417,32 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._withheld[u] = True
             else:
                 need[u] = (block[0], pos)
+        unallocated = [u for u, (_, pos) in need.items() if self._allocated_drafts(u, pos) < 0]
+        if unallocated:
+            # a row's anchor has no KV block in this step's page table (vLLM allocates it before the step): a round
+            # would write that row into the null block and answer from a history without it, so the plain decode
+            # answers the step (dflash/vllm.py does the same when its row's anchor has no block)
+            if any(int(valid[u]) > 0 for u in live if spec_mode is not None and u < len(valid)):
+                raise RuntimeError(
+                    f"gpt-oss batched DFlash: rows {unallocated} have no KV block at their anchor in a verify step "
+                    "with drafts"
+                )
+            self._drop_ahead()
+            self._props = [None] * USERS
+            self._stale = True
+            s["plain_steps"] += 1
+            if spec_mode is None:
+                out = GptOssForCausalLM.decode_forward(
+                    self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs
+                )
+            else:
+                first = self._plain_first_column(args, kwargs, page_tables_per_layer, tokens, start_pos, rows)
+                ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+                for u in live:
+                    ids[u, 0] = int(first[u])
+                out = VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
+            s["t_decode"] += time.perf_counter() - t0
+            return out
         if need:  # rows without a proposal (first step after prefill): a round with only them live
             self._bstats["bootstrap_rounds"] += 1
             answers.update(self._round(need))
