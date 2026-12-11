@@ -6065,6 +6065,13 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   16.8 -> 34.6 (measured 37.75), so the planner's mode choice returns to BANDS (measured 18.4-18.9); il_q27 m32 / m128,
   il_head and t5120 m128 keep their picks and prices (il_q27 m32 3 / 4 -> 3 / 5 at +0.05 %), il_q27 m1024 340 -> 371.
   The in0 chain over-prices tra_m32 1 / 4 by 17 % (the tt sender's transposed read, a pre-existing in0 term; open).
+  - **ILGATE (branch tcheda/automatmul-ilgate, round 14 there: il candidates limited to ibw <= 2) is rejected.**
+    Exabox 272418, QB2 p03t06 d0, in place, ABBA, each side its own process (sustained us; PCC 1.0000): il_q27 m32 gate
+    2 / 2 1 x 2 89.19 vs int4's 3 / 4 52.69 (tt 63.09); il_q27 m128 2 / 2 119.95 vs 2 / 16 65.19 (tt 70.92); tra_m32
+    1 / 2 36.86 vs 1 / 4 21.64 (tt 15.61). The shallow blocks lose 69-84 %, where ILCF2 priced +0.6..+23 %: the
+    missing term was this round's in0 chain (IL0 prices the three at 112.6 / 127.0 / 46.1, int4's picks 3 / 4 at 51.7,
+    2 / 16 at 58.7, 1 / 4 at 25.2). The deep-block head-of-line loss stays open: il_q27 m128 2 / 16 measures 69.7 vs tt
+    67.9 on d1-d3 (272351; IL0 prices it 58.7) and il_head on the Galaxy chip picks ibw 16 (§4 IBW-1).
   Device check pending.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
