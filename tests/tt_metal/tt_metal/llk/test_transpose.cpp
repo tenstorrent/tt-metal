@@ -17,6 +17,7 @@
 #include "impl/program/program_impl.hpp"
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,12 @@ struct TransposeConfig {
     bool dst_full_sync_en = false;
     bool unpack_to_dest = false;
     bool reconfig_srca = false;
+    // Whether to use a 32-bit dest register for a 16-bit data_format.
+    bool force_32_bit_dest = false;
+    // When set, the compute kernel passes an extra DFB of this format (STARTUP_SRCB_DFB) to
+    // compute_kernel_hw_startup as the SrcB operand. The kernel never reads or writes that DFB. This covers
+    // the case in #69319, where the format of an unused SrcB operand makes the unpack of the input DFB fail.
+    std::optional<tt::DataFormat> startup_srcb_format = std::nullopt;
 };
 
 // Tiled dimensions derived from a 4-D NCHW tensor shape, with shared validation.
@@ -181,6 +188,7 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
 
     const DFBSpecName INPUT_DFB{"input_dfb"};
     const DFBSpecName OUTPUT_DFB{"output_dfb"};
+    const DFBSpecName STARTUP_SRCB_DFB{"startup_srcb_dfb"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};
@@ -265,6 +273,9 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     if (test_config.reconfig_srca) {
         compute_defines.emplace("RECONFIG_SRCA", "1");
     }
+    if (test_config.startup_srcb_format.has_value()) {
+        compute_defines.emplace("STARTUP_SRCB", "1");
+    }
 
     const char* compute_kernel_path = test_config.transpose_dest
                                           ? "tests/tt_metal/tt_metal/test_kernels/compute/transpose_wh_dest.cpp"
@@ -273,6 +284,7 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     // Enable 32-bit dest accumulate for the 32-bit formats (Float32/Int32); the compute kernel forwards
     // DST_ACCUM_MODE as the transpose-dest EN_32BIT_DEST template arg, so the two must agree.
     const bool fp32_dest_acc_en =
+        test_config.force_32_bit_dest ||
         (test_config.data_format == tt::DataFormat::Float32 || test_config.data_format == tt::DataFormat::Int32);
     ComputeHardwareConfig compute_hw_config;
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes{};
@@ -306,6 +318,26 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
         .hw_config = compute_hw_config,
     };
 
+    std::vector<DataflowBufferSpec> dfb_specs = {input_dfb_spec, output_dfb_spec};
+    if (test_config.startup_srcb_format.has_value()) {
+        // The compute kernel is the only kernel bound to this DFB, at both endpoints, and never touches it.
+        const tt::DataFormat srcb_format = test_config.startup_srcb_format.value();
+        dfb_specs.push_back(DataflowBufferSpec{
+            .unique_id = STARTUP_SRCB_DFB,
+            .entry_size = tt::tile_size(srcb_format),
+            .num_entries = 1,
+            .data_format_metadata = srcb_format,
+        });
+        for (const auto endpoint_type : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
+            compute_spec.dfb_bindings.push_back({
+                .dfb_spec_name = STARTUP_SRCB_DFB,
+                .accessor_name = "startup_srcb",
+                .endpoint_type = endpoint_type,
+                .access_pattern = DFBAccessPattern::STRIDED,
+            });
+        }
+    }
+
     WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
@@ -315,7 +347,7 @@ void run_single_core_transpose(distributed::MeshDevice& mesh_device, const Trans
     ProgramSpec spec{
         .name = "transpose_wh",
         .kernels = {reader_spec, writer_spec, compute_spec},
-        .dataflow_buffers = {input_dfb_spec, output_dfb_spec},
+        .dataflow_buffers = dfb_specs,
         .tensor_parameters =
             {
                 {.unique_id = IN_TENSOR, .spec = in_tensor.tensor_spec()},
@@ -502,6 +534,35 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHInt32ReconfigSrcA)
         };
         unit_tests::compute::transpose::run_single_core_transpose(this->device(), test_config);
     }
+}
+
+// A Float16_b SrcA operand with a 32-bit dest register. The kernel never unpacks the SrcB operand that it gives
+// to compute_kernel_hw_startup, and the callers vary only the format of that operand.
+static void run_transpose_float16b_32_bit_dest(
+    distributed::MeshDevice& mesh_device, const std::optional<tt::DataFormat> startup_srcb_format) {
+    unit_tests::compute::transpose::TransposeConfig test_config = {
+        .short_init = false,
+        .transpose_dest = false,
+        .single_tile_size = constants::TILE_HW * sizeof(std::uint16_t),
+        .shape = {1, 1, 64, 64},
+        .transpose_type = unit_tests::compute::transpose::TransposeType::WH,
+        .data_format = tt::DataFormat::Float16_b,
+        .force_32_bit_dest = true,
+        .startup_srcb_format = startup_srcb_format,
+    };
+    unit_tests::compute::transpose::run_single_core_transpose(mesh_device, test_config);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHFloat16b32BitDest) {
+    run_transpose_float16b_32_bit_dest(this->device(), std::nullopt);
+}
+
+// Disabled because this case fails (#69319): with an Int32 SrcB startup operand, the one-row unpack that the LLK
+// issues on unpacker 1 for each SrcA tile reads the Float16_b input DFB with an Int32 output format, which stops
+// the run. Enable this test only if the LLK accepts such an operand. If the LLK instead requires a SrcB startup
+// operand whose format is valid for the SrcA buffer, this case is not a valid kernel and the test does not apply.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, DISABLED_QuasarTransposeWHFloat16b32BitDestStartupSrcBInt32) {
+    run_transpose_float16b_32_bit_dest(this->device(), tt::DataFormat::Int32);
 }
 
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTransposeWHDestFloat16b) {

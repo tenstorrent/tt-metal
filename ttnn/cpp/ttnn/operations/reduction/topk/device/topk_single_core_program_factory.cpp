@@ -46,12 +46,16 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
     if (output_ind_cb_data_format == tt::DataFormat::Int32) {
         output_ind_cb_data_format = tt::DataFormat::UInt32;
     }
-    // tt-metal does not yet support UInt16 dataflow buffers on Quasar. Int16 has the same 2-byte tile layout,
-    // and the sort only moves the index datums alongside the values (it never compares or computes on them),
-    // so the 16-bit index buffers run as Int16 there and the writer copies the raw tile bytes into the UINT16
-    // output unchanged.
-    if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR && output_ind_cb_data_format == tt::DataFormat::UInt16) {
-        output_ind_cb_data_format = tt::DataFormat::Int16;
+    // tt-metal does not yet support UInt16 and UInt32 dataflow buffers on Quasar. Int16 and Int32 have the same
+    // 2-byte and 4-byte tile layouts, and the sort only moves the index datums alongside the values (it never
+    // compares or computes on them), so the index buffers run as Int16 or Int32 there and the writer copies the
+    // raw tile bytes into the output unchanged.
+    if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR) {
+        if (output_ind_cb_data_format == tt::DataFormat::UInt16) {
+            output_ind_cb_data_format = tt::DataFormat::Int16;
+        } else if (output_ind_cb_data_format == tt::DataFormat::UInt32) {
+            output_ind_cb_data_format = tt::DataFormat::Int32;
+        }
     }
 
     // Use bf16 for compute intermediate buffers to avoid precision loss from bfp8/bfp4
@@ -321,6 +325,13 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
             {TRANSPOSED_VAL_DFB, UnpackMode::UnpackToDest},
             {RESULT_PREP_VAL_DFB, UnpackMode::UnpackToDest},
         };
+    }
+    // On Quasar an Int32 tile reaches the dest register only through unpack-to-dest, so the 32-bit index
+    // buffers the compute kernel consumes take that path there.
+    if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR && !uint16_output) {
+        compute_unpack_modes.insert({INDEX_DFB, UnpackMode::UnpackToDest});
+        compute_unpack_modes.insert({TRANSPOSED_IND_DFB, UnpackMode::UnpackToDest});
+        compute_unpack_modes.insert({RESULT_PREP_IND_DFB, UnpackMode::UnpackToDest});
     }
 
     KernelSpec compute{
