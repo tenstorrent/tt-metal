@@ -18,7 +18,7 @@
 // phase B; slots 4..7 the lo parts in the split.
 //
 // Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
-// GATE (times the output gate, bf16 out: phase C).
+// GATE (times the output gate, bf16 out: 1 in a pass of its own, 2 folded into phase B).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -199,7 +199,8 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
-    constexpr bool GATE = get_compile_time_arg_val(2) != 0;
+    // 0: no gate; 1: the gate multiply in its own pass (phase C); 2: folded into phase B.
+    constexpr uint32_t GATE = get_compile_time_arg_val(2);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -227,6 +228,14 @@ void kernel_main() {
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
+        if constexpr (GATE == 2) {
+            // The gate to fp32 on the way: copied (SrcA) to the spare DST tiles 4..7, packed fp32 with the features.
+            cb_wait_front(cb_g, HEAD_TILES);
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_g, c, 4 + c);
+            }
+        }
         if constexpr (!(SKIP & 1)) {
             DeviceZoneScopedN("M-SILU");
             silu_tile_init();
@@ -244,8 +253,14 @@ void kernel_main() {
             tile_regs_commit();
         }
         cb_pop_front(cb_q, HEAD_TILES);
+        if constexpr (GATE == 2) {
+            cb_pop_front(cb_g, HEAD_TILES);
+        }
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, cb_qn);
+        if constexpr (GATE == 2) {
+            pack_tiles(4, HEAD_TILES, cb_gf);
+        }
         tile_regs_release();
         }
 
@@ -289,16 +304,37 @@ void kernel_main() {
             DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }
+        if constexpr (GATE == 2) {
+            // Times the gate (fp32, unpacked to DST tiles 4..7 over the w face), rounded to bf16 once: the stock
+            // mul_binary_tile and typecast_tile (ttnn.typecast's rounding), as the unfused path.
+            DeviceZoneScopedN("M-GATE");
+            cb_wait_front(cb_gf, HEAD_TILES);
+            copy_init_for(cb_gf);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_gf, c, 4 + c);
+            }
+            mul_binary_tile_init();
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                mul_binary_tile(c, 4 + c, c);
+            }
+            typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+            }
+        }
         {
             DeviceZoneScopedN("M-COMMIT-B");
             tile_regs_commit();
         }
         cb_pop_front(cb_qn, HEAD_TILES);
+        if constexpr (GATE == 2) {
+            cb_pop_front(cb_gf, HEAD_TILES);
+        }
         tile_regs_wait();
-        pack_tiles(0, HEAD_TILES, GATE ? cb_x : cb_out);
+        pack_tiles(0, HEAD_TILES, GATE == 1 ? cb_x : cb_out);
         tile_regs_release();
 
-        if constexpr (GATE) {
+        if constexpr (GATE == 1) {
             // Phase C: times the output gate, bf16. The gate to fp32 in L1, then two tiles at a time.
             DeviceZoneScopedN("C-GATE");
             cb_wait_front(cb_g, HEAD_TILES);

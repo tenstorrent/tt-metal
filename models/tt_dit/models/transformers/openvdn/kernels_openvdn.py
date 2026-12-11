@@ -1142,6 +1142,7 @@ def readout_fused(
     q_batch: int = 1,
     w_batch: int = 1,
     gate: ttnn.Tensor | None = None,
+    gate_pass: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1153,7 +1154,8 @@ def readout_fused(
     skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
     q_batch, w_batch: units per read barrier and per write flush.
     gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); then `out` is bf16 and holds
-    `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path."""
+    `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path.
+    gate_pass: the gate multiply in a pass of its own (the fp32 readout through L1) instead of folded in."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -1198,9 +1200,10 @@ def readout_fused(
     ]
     if gate is not None:
         cbs.append(_cb(7, bf16, 8 * q_batch, core_set))  # gate, with q
-        cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
+        if gate_pass:
+            cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
         cbs.append(_cb(9, f32, 4, core_set))  # the gate in fp32
-    config = _compute_config([1, 2, 8, 9])
+    config = _compute_config([1, 2, 8, 9])  # 8, 9: fp32 readout and gate (gated)
     config.dst_full_sync_en = True
     kernels = [
         ttnn.KernelDescriptor(
@@ -1224,7 +1227,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip, int(gate is not None)],
+            compile_time_args=[int(lofi_lo), skip, 0 if gate is None else (1 if gate_pass else 2)],
             runtime_args=compute_rt,
             config=config,
         ),
