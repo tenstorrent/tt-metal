@@ -1127,7 +1127,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOthe
         GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
     }
     auto mesh_device = devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const auto split = create_split_manager(*mesh_device);
     const std::vector<ProgramObject> objects = {
         ProgramObject::semaphore, ProgramObject::circular_buffer, ProgramObject::dataflow_buffer};
@@ -1229,7 +1229,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSub
     };
     mesh_device->load_sub_device_manager(split);
     distributed::MeshWorkload workload(*mesh_device, spec);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     EXPECT_THAT(
         [&] { distributed::EnqueueMeshWorkload(cq, workload, false); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
@@ -1259,7 +1259,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceKernelsInNoSubDeviceAreRe
     workload.add_program(device_range_, std::move(program));
     mesh_device->load_sub_device_manager(split);
     EXPECT_THAT(
-        [&] { distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false); },
+        [&] { distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
             ::testing::HasSubstr("Kernel group cores do not match sub device cores for programmable core type TENSIX"),
             ::testing::HasSubstr("program " + std::to_string(id) + " has kernels on {[5-5 - 5-5]}"),

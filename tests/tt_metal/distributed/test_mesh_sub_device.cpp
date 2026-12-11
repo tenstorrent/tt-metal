@@ -409,12 +409,12 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
         program_with_semaphore_on(CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})})));
     for (int attempt = 0; attempt < 2; ++attempt) {
         EXPECT_THAT(
-            [&] { EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, false); },
+            [&] { EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false); },
             ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
                 ::testing::HasSubstr("Programs must be executed on a single sub-device"),
                 ::testing::HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
     mesh_device_->clear_loaded_sub_device_manager();
     mesh_device_->remove_sub_device_manager(sub_device_manager);
 }
@@ -444,7 +444,7 @@ TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowards
             DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
         return program;
     };
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     const auto add_programs_around_a_lookup = [&](MeshWorkload& workload) {
         workload.add_program(MeshCoordinateRange(first_device), program_on({0, 0}));
         // Looks up sub-device 0 only, then refuses the uncompiled workload.
@@ -489,7 +489,7 @@ TEST_F(MeshSubDeviceTestSuite, AWorkloadRefusedForSpanningSubDevicesRunsOnceTheM
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
     MeshWorkload workload;
     workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     EXPECT_THAT(
         [&] { EnqueueMeshWorkload(cq, workload, false); },
         ::testing::ThrowsMessage<std::runtime_error>(
