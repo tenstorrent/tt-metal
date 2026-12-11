@@ -15,12 +15,8 @@ import pytest
 import torch
 from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    BinarySFPUGolden,
-    MatmulGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
-)
+from helpers.golden_generator.heavyweight.operations import MatmulLayout
+from helpers.golden_generators import BinarySFPUGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -51,7 +47,11 @@ from helpers.stimuli_generator import (
     format_elem_max,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -66,8 +66,9 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
-from helpers.tilize_untilize import tilize_block, untilize_block
+from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
+from quasar.test_matmul_quasar import heavyweight_matmul_golden
 
 # (add_input_dimensions, input_A_dimensions, input_B_dimensions)
 DIMENSION_PROFILES = (
@@ -237,6 +238,13 @@ def test_sfpu_add_parallel_matmul_quasar(
 
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the matmul
+    # golden has already packed them.
+    stimuli_A, stimuli_B = tilized_A.flatten(), tilized_B.flatten()
+    # Bound either way, so a run that reaches the comparison without a golden
+    # fails on the assert instead of a NameError.
+    golden_matmul = None
+
     torch_format = format_dict[formats.output_format]
 
     if not is_perf:
@@ -249,42 +257,22 @@ def test_sfpu_add_parallel_matmul_quasar(
             unpacking_to_dest=False,
             unpacking_to_srcs=True,
         )[0]
-        pack_src_format = formats_config.pack_src
 
-        src_A_golden = src_A
-        src_B_golden = src_B
-        if formats.input_format.is_mx_format():
-            tilized_A_golden = quantize_mx_tensor_chunked(
-                tilized_A.flatten().to(torch.bfloat16), formats.input_format
-            ).reshape(tilized_A.shape)
-            tilized_B_golden = quantize_mx_tensor_chunked(
-                tilized_B.flatten().to(torch.bfloat16), formats.input_format
-            ).reshape(tilized_B.shape)
-            src_A_golden = untilize_block(
-                tilized_A_golden,
-                stimuli_format=formats.input_format,
-                dimensions=input_A_dimensions,
+        skip_if_direct_golden_unsupported("the heavyweight matmul golden")
+        if should_compute_direct_golden():
+            (stimuli_A, stimuli_B), golden_matmul = heavyweight_matmul_golden(
+                stimuli_A,
+                stimuli_B,
+                formats=formats,
+                math_fidelity=MathFidelity.LoFi,
+                dest_acc=dest_acc,
+                unpack_A_dst=formats_config.unpack_A_dst,
+                layout=MatmulLayout(
+                    rt_dim=matmul_dims.rt_dim,
+                    ct_dim=matmul_dims.ct_dim,
+                    kt_dim=matmul_dims.kt_dim,
+                ),
             )
-            src_B_golden = untilize_block(
-                tilized_B_golden,
-                stimuli_format=formats.input_format,
-                dimensions=input_B_dimensions,
-            )
-
-        generate_matmul_golden = get_golden_generator(MatmulGolden)
-        golden_matmul = generate_matmul_golden(
-            src_A_golden,
-            src_B_golden,
-            formats.output_format,
-            MathFidelity.LoFi,
-            input_A_dimensions=input_A_dimensions,
-            input_B_dimensions=input_B_dimensions,
-            tilize=True,
-            input_A_format=formats.input_format,
-            input_B_format=formats.input_format,
-            math_format=pack_src_format,
-            dest_acc=dest_acc,
-        )
         generate_add_golden = get_golden_generator(BinarySFPUGolden)
         golden_add = generate_add_golden(
             MathOperation.SfpuElwadd,
@@ -304,9 +292,9 @@ def test_sfpu_add_parallel_matmul_quasar(
     num_faces = 4
 
     stimuli = StimuliConfig(
-        tilized_A.flatten(),
+        stimuli_A,
         formats.input_format,
-        tilized_B.flatten(),
+        stimuli_B,
         formats.input_format,
         formats.output_format,
         tile_count_A=tile_cnt_A,

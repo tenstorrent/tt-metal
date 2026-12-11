@@ -15,11 +15,8 @@ import pytest
 import torch
 from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    MatmulGolden,
-    UnarySFPUGolden,
-    get_golden_generator,
-)
+from helpers.golden_generator.heavyweight.operations import MatmulLayout
+from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
@@ -43,7 +40,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CRK_TILE_DIMM,
@@ -65,6 +66,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     SFPU_UNARY_FORMATS,
     prepare_inputs_for_operation,
 )
+from quasar.test_matmul_quasar import heavyweight_matmul_golden
 
 # (exp_dims, input_A_dims, input_B_dims)
 DIMENSION_PROFILES = (
@@ -229,6 +231,13 @@ def test_sfpu_exp_parallel_matmul_quasar(
 
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    # What the StimuliConfig below writes to L1: the tensors, unless the matmul
+    # golden has already packed them.
+    stimuli_A, stimuli_B = tilized_A.flatten(), tilized_B.flatten()
+    # Bound either way, so a run that reaches the comparison without a golden
+    # fails on the assert instead of a NameError.
+    golden_matmul = None
+
     if not is_perf:
         formats_config = data_formats(
             input_format=formats.input_format,
@@ -239,22 +248,22 @@ def test_sfpu_exp_parallel_matmul_quasar(
             unpacking_to_dest=False,
             unpacking_to_srcs=True,
         )[0]
-        pack_src_format = formats_config.pack_src
 
-        generate_matmul_golden = get_golden_generator(MatmulGolden)
-        golden_matmul = generate_matmul_golden(
-            src_A,
-            src_B,
-            formats.output_format,
-            MathFidelity.LoFi,
-            input_A_dimensions=input_A_dimensions,
-            input_B_dimensions=input_B_dimensions,
-            tilize=True,
-            input_A_format=formats.input_format,
-            input_B_format=formats.input_format,
-            math_format=pack_src_format,
-            dest_acc=dest_acc,
-        )
+        skip_if_direct_golden_unsupported("the heavyweight matmul golden")
+        if should_compute_direct_golden():
+            (stimuli_A, stimuli_B), golden_matmul = heavyweight_matmul_golden(
+                stimuli_A,
+                stimuli_B,
+                formats=formats,
+                math_fidelity=MathFidelity.LoFi,
+                dest_acc=dest_acc,
+                unpack_A_dst=formats_config.unpack_A_dst,
+                layout=MatmulLayout(
+                    rt_dim=matmul_dims.rt_dim,
+                    ct_dim=matmul_dims.ct_dim,
+                    kt_dim=matmul_dims.kt_dim,
+                ),
+            )
 
         generate_exp_golden = get_golden_generator(UnarySFPUGolden)
         golden_exp = generate_exp_golden(
@@ -271,9 +280,9 @@ def test_sfpu_exp_parallel_matmul_quasar(
     torch_format = format_dict[formats.output_format]
 
     stimuli = StimuliConfig(
-        tilized_A.flatten(),
+        stimuli_A,
         formats.input_format,
-        tilized_B.flatten(),
+        stimuli_B,
         formats.input_format,
         formats.output_format,
         tile_count_A=tile_cnt_A,
