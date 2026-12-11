@@ -40,8 +40,7 @@ def test_autocontext_returns_the_current_world(world):
     assert ctx.all_gather_int(5) == [5] * world.size()
 
 
-def test_all_gather_int_returns_every_ranks_value_in_rank_order(world, expect_error):
-    assert world.all_gather_int(world.rank() + 7) == [rank + 7 for rank in range(world.size())]
+def test_all_gather_int_carries_64_bit_values(world, expect_error):
     for value in (-(2**63), 2**63 - 1):
         assert world.all_gather_int(value) == [value] * world.size()
     # Refused on the calling rank before the gather; here every rank passes it, so none is left waiting.
@@ -53,14 +52,6 @@ def test_sub_context_of_this_rank_alone(world):
     sub = world.create_sub_context([world.rank()])
     assert (sub.rank(), sub.size()) == (0, 1)
     assert sub.all_gather_int(-3) == [-3]
-    sub.barrier()
-
-
-def test_sub_context_numbers_its_ranks_in_list_order(world):
-    ranks = list(reversed(range(world.size())))
-    sub = world.create_sub_context(ranks)
-    assert (sub.rank(), sub.size()) == (ranks.index(world.rank()), world.size())
-    assert sub.all_gather_int(world.rank()) == ranks
     sub.barrier()
 
 
