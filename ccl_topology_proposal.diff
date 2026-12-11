@@ -1,0 +1,450 @@
+diff --git a/models/tt_dit/encoders/qwen3vl/model_qwen3vl.py b/models/tt_dit/encoders/qwen3vl/model_qwen3vl.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/encoders/qwen3vl/model_qwen3vl.py
++++ b/models/tt_dit/encoders/qwen3vl/model_qwen3vl.py
+@@ -19,7 +19,7 @@ from ...layers.linear import MAX_1D_MATMUL_ROWS, ColParallelLinear, RowParallelL
+ from ...layers.module import Module, ModuleList
+ from ...layers.normalization import RMSNorm
+ from ...parallel.config import EncoderParallelConfig
+-from ...parallel.manager import CCLManager
++from ...parallel.manager import CCLManager, CCLOp
+ from ...utils import tensor
+ from ...utils.matmul import get_matmul_config, get_matmul_core_grid
+ from ...utils.mochi import get_rot_transformation_mat, rope_halfsplit_to_interleaved, rope_halfsplit_to_interleaved_perm
+@@ -81,8 +81,13 @@ class Qwen3VlContext:
+             raise ValueError("decoder SP needs a ccl_manager for the ring all-gather")
+         # Workaround: the ring reduce-scatter program is keyed on the row count, the line one is not (#65051).
+         # TODO: give the ring program the same runtime rows and drop this requirement.
+-        if self.dynamic_length and self.ccl_manager.reduce_scatter_topology != ttnn.Topology.Linear:
+-            raise ValueError("dynamic_length needs a ccl_manager with reduce_scatter_topology=ttnn.Topology.Linear")
++        if (
++            self.dynamic_length
++            and self.ccl_manager.get_topology(axis=self.tp_axis, op=CCLOp.REDUCE_SCATTER) != ttnn.Topology.Linear
++        ):
++            raise ValueError(
++                "dynamic_length needs CCLOp.REDUCE_SCATTER on tp_axis to resolve to ttnn.Topology.Linear"
++            )
+ 
+     @property
+     def row_capacity(self) -> int | None:
+diff --git a/models/tt_dit/layers/linear.py b/models/tt_dit/layers/linear.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/layers/linear.py
++++ b/models/tt_dit/layers/linear.py
+@@ -9,6 +9,7 @@ import torch
+ import ttnn
+ from models.common.utility_functions import is_blackhole
+ 
++from ..parallel.manager import CCLOp
+ from ..utils.matmul import (
+     agmm_shape_buffers,
+     get_1d_matmul_config,
+@@ -333,7 +334,7 @@ class ColParallelLinear(Module):
+             strided_all_gather_core_grid_offset=fabric_cfg.ag_core_grid_offset,
+             num_links=self.ccl_manager.num_links,
+             memory_config_ag=dram,
+-            topology=self.ccl_manager.axis_topology(mesh_axis),
++            topology=self.ccl_manager.get_topology(axis=mesh_axis),
+             cluster_axis=mesh_axis,
+             bias=self.bias.data if self.bias is not None else None,
+             fused_activation=self.fused_activation_fn,
+@@ -418,8 +419,13 @@ class ColParallelLinear(Module):
+             weight = self.weight.data
+ 
+         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
++        tp_axis = parallel_config.tensor_parallel.mesh_axis if parallel_config is not None else None
+         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
+-        if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
++        if (
++            parallel_config_tp > 1
++            and self.ccl_manager.get_topology(axis=tp_axis) == ttnn.Topology.Ring
++            and needs_gather
++        ):
+             if not use_persistent_buffer:
+                 ttnn.synchronize_device(self.mesh_device)
+             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
+@@ -489,7 +495,7 @@ class ColParallelLinear(Module):
+                 persistent_output_buffer=ag_persistent_buffer,
+                 multi_device_global_semaphore=ag_global_semaphores,
+                 num_links=self.ccl_manager.num_links,
+-                topology=self.ccl_manager.axis_topology(parallel_config.tensor_parallel.mesh_axis),
++                topology=self.ccl_manager.get_topology(axis=parallel_config.tensor_parallel.mesh_axis),
+                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
+                 barrier_semaphore=(
+                     None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(tp_mesh_axis)
+@@ -764,14 +770,14 @@ class RowParallelLinear(Module):
+         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
+         output and uses the barrier semaphore) rather than pinning a pair per length.
+         """
+-        if (
+-            topology == ttnn.Topology.Ring
+-            and self.mesh_axis is not None
+-            and self.ccl_manager.mesh_device.shape[self.mesh_axis] == 2
+-        ):
+-            msg = "the fused op does not run a 2-chip Ring axis"
+-            raise ValueError(msg)
+-        if (self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology) != ttnn.Topology.Ring:
++        if topology is not None:
++            self.ccl_manager.validate_topology(self.mesh_axis, topology)
++        rs_topology = (
++            self.ccl_manager.get_topology(axis=self.mesh_axis, op=CCLOp.REDUCE_SCATTER)
++            if topology is None
++            else topology
++        )
++        if rs_topology != ttnn.Topology.Ring:
+             if topology is not None or num_links is not None:
+                 msg = "topology / num_links override the fused op only, which is Ring only"
+                 raise ValueError(msg)
+@@ -835,7 +840,7 @@ class RowParallelLinear(Module):
+             else self.mm_memory_config,
+             rs_intermediate_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+             rs_output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+-            topology=self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology,
++            topology=rs_topology,
+             cluster_axis=self.mesh_axis,
+             compute_kernel_config=compute_kernel_config or self.compute_config,
+             barrier_semaphore=None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(self.mesh_axis),
+diff --git a/models/tt_dit/models/transformers/flux3_klein/transformer_block_flux3_klein.py b/models/tt_dit/models/transformers/flux3_klein/transformer_block_flux3_klein.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/models/transformers/flux3_klein/transformer_block_flux3_klein.py
++++ b/models/tt_dit/models/transformers/flux3_klein/transformer_block_flux3_klein.py
+@@ -13,8 +13,8 @@ from ....blocks.attention_opt import Attention
+ from ....layers.linear import ColParallelLinear, RowParallelLinear
+ from ....layers.module import Module
+ from ....layers.normalization import DistributedLayerNorm
+ from ....parallel.config import DiTParallelConfig
+-from ....parallel.manager import CCLManager
++from ....parallel.manager import CCLManager, CCLOp
+ from ....utils.tensor import prepare_weight_for_concatenated_input
+ 
+ HIDDEN = 3072
+@@ -92,6 +92,7 @@ class Flux3KleinTransformerBlock(Module):
+         )
+ 
+         self._mlp_hidden_dim = mlp_hidden_dim
++        self._tp_axis = tp_axis
+         self._tp_factor = parallel_config.tensor_parallel.factor
+         self._ccl_manager = ccl_manager
+         self._parallel_config = parallel_config
+@@ -130,6 +131,7 @@ class Flux3KleinTransformerBlock(Module):
+             use_heuristic_mmcfg=True,
+             core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
+         )
+-        if self._ccl_manager.topology == ttnn.Topology.Ring:
++        rs_topology = self._ccl_manager.get_topology(axis=self._tp_axis, op=CCLOp.REDUCE_SCATTER)
++        if rs_topology == ttnn.Topology.Ring:
+             return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
+         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)
+diff --git a/models/tt_dit/models/transformers/flux3_klein/transformer_flux3_klein.py b/models/tt_dit/models/transformers/flux3_klein/transformer_flux3_klein.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/models/transformers/flux3_klein/transformer_flux3_klein.py
++++ b/models/tt_dit/models/transformers/flux3_klein/transformer_flux3_klein.py
+@@ -17,7 +17,7 @@ from ....layers.linear import ColParallelLinear, Linear, prepare_chunked_linear_
+ from ....layers.module import Module, ModuleList
+ from ....layers.normalization import DistributedLayerNorm
+ from ....parallel.config import DiTParallelConfig
+-from ....parallel.manager import CCLManager
++from ....parallel.manager import CCLManager, CCLOp
+ from ....utils import tensor
+ from ....utils.matmul import register_matmul_configs
+ from ....utils.substate import rename_substate
+@@ -290,8 +290,11 @@ class Flux3KleinEarlyStacks(Module):
+     def __init__(
+         self, *, device: ttnn.MeshDevice, ccl_manager: CCLManager, parallel_config: DiTParallelConfig, is_fsdp: bool
+     ) -> None:
+         super().__init__()
+-        self._ring = ccl_manager.topology == ttnn.Topology.Ring
++        tp_axis = parallel_config.tensor_parallel.mesh_axis
++        self._ring = (
++            ccl_manager.get_topology(axis=tp_axis, op=CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
++        )
+         for mode in MODES:
+             setattr(
+                 self,
+diff --git a/models/tt_dit/parallel/manager.py b/models/tt_dit/parallel/manager.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/parallel/manager.py
++++ b/models/tt_dit/parallel/manager.py
+@@ -2,7 +2,9 @@
+ 
+ # SPDX-License-Identifier: Apache-2.0
+ 
++from collections.abc import Mapping, Sequence
+ from contextlib import contextmanager
++from enum import Enum
+ 
+ import torch
+ 
+@@ -10,6 +12,21 @@ import ttnn
+ from ..utils.tensor import local_device_to_torch
+ 
+ 
++class CCLOp(Enum):
++    REDUCE_SCATTER = "reduce_scatter"
++    # Extend per op as needed (e.g. ALL_GATHER, NEIGHBOR_PAD).
++
++
++# Topologies valid to request on an axis given the best topology returned by `ttnn.get_usable_topology`.
++_AVAILABLE_FOR_USABLE: dict[ttnn.Topology, frozenset[ttnn.Topology]] = {
++    ttnn.Topology.Ring: frozenset({ttnn.Topology.Ring, ttnn.Topology.Linear}),
++    ttnn.Topology.Linear: frozenset({ttnn.Topology.Linear}),
++    ttnn.Topology.Torus: frozenset(
++        {ttnn.Topology.Torus, ttnn.Topology.Mesh, ttnn.Topology.Ring, ttnn.Topology.Linear}
++    ),
++    ttnn.Topology.Mesh: frozenset({ttnn.Topology.Mesh, ttnn.Topology.Linear}),
++}
++
+ def _deallocate_entry(entry):
+     # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs where either half may be None.
+     if entry is None:
+@@ -26,7 +43,7 @@ class CCLManager:
+     """
+     Manages parallelization of DiT model.
+ 
+-        - stores mesh device, num links, topology (`reduce_scatter_topology` sets the reduce-scatters' own)
++        - queries per-axis available topologies via `ttnn.get_usable_topology` and validates defaults / op overrides
+         - caches ping pong buffers and semaphores
+         - sets up one SubDevice spanning all compute cores
+     """
+@@ -35,13 +52,51 @@ class CCLManager:
+         self,
+         mesh_device,
+         num_links=1,
+-        topology=None,
+-        reduce_scatter_topology=None,
++        default_topologies: Sequence[ttnn.Topology] | None = None,
++        op_topologies: Mapping[CCLOp, Sequence[ttnn.Topology | None]] | None = None,
++        tensor: ttnn.Tensor | None = None,
+     ):
+         self.mesh_device = mesh_device
+         self.num_links = num_links
+-        self.topology = topology
+-        self.reduce_scatter_topology = reduce_scatter_topology or topology
++        num_axes = len(mesh_device.shape)
++
++        # Query C++ `ttnn.get_usable_topology` once per axis (checks fabric config + physical wrap wiring,
++        # including 2-chip axes and partial submeshes of a larger ring).
++        # TODO: bind `get_axis_topology(mesh_device, ...)` in ccl_nanobind.cpp so no probe tensor is needed.
++        probe = tensor
++        owns_probe = probe is None
++        if owns_probe:
++            probe = ttnn.allocate_tensor_on_device(
++                ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
++            )
++        try:
++            best_per_axis = [ttnn.get_usable_topology(probe, cluster_axis=axis) for axis in range(num_axes)]
++        finally:
++            if owns_probe:
++                probe.deallocate(True)
++
++        self.available_topologies: list[frozenset[ttnn.Topology]] = [
++            _AVAILABLE_FOR_USABLE[best] for best in best_per_axis
++        ]
++
++        # Per-axis defaults (e.g. [Ring, Linear] on a 4x2 Ring mesh); assert each axis supports its default.
++        self.default_topologies: list[ttnn.Topology] = (
++            list(best_per_axis) if default_topologies is None else list(default_topologies)
++        )
++        if len(self.default_topologies) != num_axes:
++            raise ValueError(f"default_topologies expects {num_axes} entries, got {len(self.default_topologies)}")
++        for axis, topo in enumerate(self.default_topologies):
++            self.validate_topology(axis, topo)
++
++        # Optional per-op overrides (e.g. {CCLOp.REDUCE_SCATTER: [Linear, None]}), also validated per axis.
++        self.op_topologies: dict[CCLOp, list[ttnn.Topology | None]] = {}
++        for op, per_axis in (op_topologies or {}).items():
++            if len(per_axis) != num_axes:
++                raise ValueError(f"op_topologies[{op.value}] expects {num_axes} entries, got {len(per_axis)}")
++            for axis, topo in enumerate(per_axis):
++                if topo is not None:
++                    self.validate_topology(axis, topo)
++            self.op_topologies[op] = list(per_axis)
+ 
+         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
+         self._ping_pong_buffer_cache = {}
+@@ -194,7 +245,7 @@ class CCLManager:
+             # an intermediate that is neither the tiled spec nor the contiguous staging buffer.
+             # TODO: Switch over to using reduce_scatter_minimal_async_create_intermediate_buffer.
+             intermediate_buffer_shape = list(shape)
+-            if self.axis_topology(mesh_axis, self.reduce_scatter_topology) == ttnn.Topology.Linear:
++            if self.get_topology(axis=mesh_axis, op=CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear:
+                 intermediate_buffer_shape[0] *= 2
+             for _ in range(2):
+                 # Device-native, uninitialized allocation: these scratch ping-pong
+@@ -665,7 +716,7 @@ class CCLManager:
+             np_padding_w=pw,
+             np_cluster_axis=axes[0],
+             np_num_links=num_links[0],
+-            np_topology=self.topology,
++            np_topology=self.get_topology(axis=axes[0]),
+             h_neighbor_semaphore=neighbor_sems[0],
+             barrier_semaphore=barrier_sem,
+             w_neighbor_semaphore=w_sem,
+@@ -909,18 +960,29 @@ class CCLManager:
+             use_persistent_buffer=True,
+         )
+ 
+-    def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
+-        """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear for a 2-chip axis of a
+-        Ring manager, which has no wrap-around link; every other axis keeps `topology`.
++    def validate_topology(self, axis: int, topology: ttnn.Topology) -> None:
++        avail = self.available_topologies[axis]
++        if topology not in avail:
++            raise ValueError(
++                f"Topology {topology} is not usable on axis {axis} of mesh {tuple(self.mesh_device.shape)} "
++                f"(available: {sorted(str(t) for t in avail)})"
++            )
+ 
+-        A longer axis keeps `topology` as before. On a partial slice of a wider ring (e.g. 4 of the 8 Galaxy columns)
+-        the CCL ops resolve Linear themselves (`ttnn.get_usable_topology`), but `get_rs_ping_pong_buffer` and
+-        `RowParallelLinear.forward_fused_addcmul` take this answer; tests/unit/test_ccl_axis_topology.py checks it
+-        against the ops on device, the known exceptions xfailed."""
+-        topology = topology or self.topology
+-        if topology == ttnn.Topology.Ring and mesh_axis is not None and self.mesh_device.shape[mesh_axis] == 2:
+-            return ttnn.Topology.Linear
+-        return topology
++    def get_topology(self, axis: int, op: CCLOp | None = None) -> ttnn.Topology:
++        """Resolved, validated topology for `axis` (and optional per-op override `op`)."""
++        override = (
++            self.op_topologies.get(op, [None] * len(self.default_topologies))[axis] if op is not None else None
++        )
++        topo = override if override is not None else self.default_topologies[axis]
++        self.validate_topology(axis, topo)
++        return topo
++
++    def set_topology(self, axis: int, topology: ttnn.Topology, op: CCLOp | None = None) -> None:
++        self.validate_topology(axis, topology)
++        if op is None:
++            self.default_topologies[axis] = topology
++        else:
++            self.op_topologies.setdefault(op, [None] * len(self.default_topologies))[axis] = topology
+ 
+     def all_gather(
+         self,
+@@ -965,7 +1027,7 @@ class CCLManager:
+             dim=dim,
+             multi_device_global_semaphore=self.get_ag_ping_pong_semaphore(mesh_axis),
+             num_links=self.num_links,
+-            topology=self.axis_topology(mesh_axis),
++            topology=self.get_topology(axis=mesh_axis),
+             cluster_axis=mesh_axis,
+             **params,
+         )
+@@ -1012,7 +1074,7 @@ class CCLManager:
+             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
+             num_links=self.num_links,
+             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
+-            topology=self.axis_topology(mesh_axis, self.reduce_scatter_topology),
++            topology=self.get_topology(axis=mesh_axis, op=CCLOp.REDUCE_SCATTER),
+             cluster_axis=mesh_axis,
+             **self.get_rs_hyperparams(tensor.shape),
+         )
+diff --git a/models/tt_dit/pipelines/flux3_klein/pipeline_flux3_klein.py b/models/tt_dit/pipelines/flux3_klein/pipeline_flux3_klein.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/pipelines/flux3_klein/pipeline_flux3_klein.py
++++ b/models/tt_dit/pipelines/flux3_klein/pipeline_flux3_klein.py
+@@ -168,7 +168,7 @@ class Flux3KleinPipeline:
+         snapshots: dict[str, Path],
+         sp_axis: int = 1,
+         tp_axis: int = 0,
+-        topology: ttnn.Topology = ttnn.Topology.Ring,
++        default_topologies: list[ttnn.Topology] | None = None,
+         num_links: int = 2,
+         upsample: bool = False,
+     ) -> None:
+@@ -187,12 +187,14 @@ class Flux3KleinPipeline:
+             shared,
+             mesh_device=mesh_device,
+             parallel_config=encoder_parallel,
+-            ccl_manager=CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology),
++            ccl_manager=CCLManager(
++                mesh_device=mesh_device, num_links=num_links, default_topologies=default_topologies
++            ),
+         )
+         self._text_encoder = encoder
+         self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
+ 
+-        self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
++        self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, default_topologies=default_topologies)
+         parallel = DiTGParallelConfigNoCFG(
+             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
+             sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
+@@ -216,7 +218,9 @@ class Flux3KleinPipeline:
+         self._vae = Flux3KleinVae(
+             shared,
+             device=mesh_device,
+-            ccl_manager=CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology),
++            ccl_manager=CCLManager(
++                mesh_device=mesh_device, num_links=num_links, default_topologies=default_topologies
++            ),
+             dit_ccl_manager=self._ccl,
+             dit_sp_axis=sp_axis,
+             sizes=SIZES,
+diff --git a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+@@ -90,7 +90,7 @@ from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Tr
+ from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
+ from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
+ from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
+-from ...parallel.manager import CCLManager
++from ...parallel.manager import CCLManager, CCLOp
+ from ...utils import dram_probe
+ from ...utils.conv3d import conv3d_blocking_hash
+ from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
+@@ -939,11 +939,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
+ 
+         self._host_log("building the Qwen3-VL text encoder")
+         # The `dynamic_length` encoder needs the line reduce-scatter (`Qwen3VlContext`): this manager serves it alone.
++        rs_override = (
++            {CCLOp.REDUCE_SCATTER: [ttnn.Topology.Linear] * len(mesh_device.shape)}
++            if self.encoder_dynamic_length
++            else None
++        )
+         self.encoder_ccl_manager = CCLManager(
+             mesh_device=mesh_device,
+             num_links=num_links,
+-            topology=topology,
+-            reduce_scatter_topology=ttnn.Topology.Linear if self.encoder_dynamic_length else None,
++            op_topologies=rs_override,
+         )
+         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
+             self.weights_dir / "text_encoder",
+diff --git a/models/tt_dit/tests/unit/test_ccl_axis_topology.py b/models/tt_dit/tests/unit/test_ccl_axis_topology.py
+index 1111111..2222222 100644
+--- a/models/tt_dit/tests/unit/test_ccl_axis_topology.py
++++ b/models/tt_dit/tests/unit/test_ccl_axis_topology.py
+@@ -160,17 +160,8 @@ def test_fused_addcmul_overrides_on_a_line_axis_are_refused(expect_error, overri
+ 
+ # The mesh FLUX 3 Klein serves (4 x 8, Ring) and its data-parallel submeshes, each axis longer than one chip.
+ _SUBMESHES = [(4, 8), (4, 4), (4, 2), (2, 8), (2, 4), (2, 2), (1, 8)]
+-_PARTIAL_RING = pytest.mark.xfail(
+-    strict=True,
+-    reason="axis 1 is 4 of the Galaxy 8 columns: no wrap link, the ops resolve Linear while axis_topology keeps Ring",
+-)
+ _CELLS = [
+-    pytest.param(
+-        shape,
+-        axis,
+-        id=f"{shape[0]}x{shape[1]}-axis{axis}",
+-        marks=_PARTIAL_RING if (shape, axis) in [((4, 4), 1), ((2, 4), 1)] else (),
+-    )
++    pytest.param(shape, axis, id=f"{shape[0]}x{shape[1]}-axis{axis}")
+     for shape in _SUBMESHES
+     for axis in (0, 1)
+     if shape[axis] > 1
+@@ -181,9 +173,9 @@ _CELLS = [
+ @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
+ @pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
+ def test_axis_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
+-    """`axis_topology` gives the topology the CCL ops resolve (`ttnn.get_usable_topology`) on `axis`."""
++    """`get_topology` gives the topology the CCL ops resolve (`ttnn.get_usable_topology`) on `axis`."""
+     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
+-    manager = CCLManager(submesh, num_links=1, topology=ttnn.Topology.Ring)
++    manager = CCLManager(submesh, num_links=1)
+     probe = tensor.from_torch(torch.zeros(32, 32), device=submesh)
+-    ours, ops = manager.axis_topology(axis), ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis)
+-    assert ours == ops, f"{submesh_shape} axis {axis}: axis_topology {ours}, the ops {ops}"
++    ours, ops = manager.get_topology(axis=axis), ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis)
++    assert ours == ops, f"{submesh_shape} axis {axis}: get_topology {ours}, the ops {ops}"
