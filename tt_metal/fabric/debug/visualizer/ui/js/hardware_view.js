@@ -6,7 +6,7 @@
 // decode's router verdicts, with one line per pair of linked chips. Wrap links go around the outside of their mesh.
 // A slot's packet path can be drawn over it, hop by hop.
 
-import { DIRECTION_NAMES } from "./capture_model.js";
+import { DIRECTION_NAMES, VERDICT_DESCRIPTIONS, VERDICT_ORDER } from "./capture_model.js";
 import { element, escapeXml, formatCount } from "./format.js";
 import { attachZoomPan } from "./zoom_pan.js";
 
@@ -66,18 +66,6 @@ import { attachZoomPan } from "./zoom_pan.js";
  * @property {string | null} hoveredChipPath
  * @property {ShownPacketPath | null} shownPath
  */
-
-// Worst first: a chip takes the colour of the worst verdict among its routers.
-/** @type {Record<RouterActivity, string>} */
-export const VERDICT_DESCRIPTIONS = {
-    stuck: "the loop runs, but a side can't make progress",
-    not_looping: "the loop heartbeat didn't move",
-    unknown: "too few reads to tell",
-    looping: "the loop runs; no telemetry to tell running from stuck",
-    running: "the loop and every telemetry heartbeat moved",
-};
-/** @type {RouterActivity[]} */
-export const VERDICT_ORDER = /** @type {RouterActivity[]} */ (Object.keys(VERDICT_DESCRIPTIONS));
 
 const CHIP_SIZE = 64;
 const CHIP_PITCH = 112;

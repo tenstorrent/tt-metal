@@ -6,11 +6,9 @@
 // throws a CaptureLoadError; one that only limits what can be shown is returned as a warning.
 
 import { describeDecodedFile } from "./capture_model.js";
-import { formatCount } from "./format.js";
 
 /**
  * @typedef {import("./decoded_types.js").DecodedFile} DecodedFile
- * @typedef {import("./model_types.js").BinStatus} BinStatus
  * @typedef {import("./model_types.js").CaptureListing} CaptureListing
  * @typedef {import("./model_types.js").CaptureSource} CaptureSource
  * @typedef {import("./model_types.js").DescribedDecodedFile} DescribedDecodedFile
@@ -25,8 +23,7 @@ export const READABLE_DECODED_VERSION = 1;
 
 export class CaptureLoadError extends Error {}
 
-// Returns { captureListing, run, ranks, missingRankNumbers, warnings }. Each rank is { number, rankFile, decoded, bin },
-// where bin is { readable, reason }: raw bytes are read from the rank's .bin only when it is readable.
+// Returns { captureListing, run, ranks, missingRankNumbers, warnings }. Each rank is { number, rankFile, decoded, captureId }.
 // reportProgress({ rankFile, step, bytesDone, totalBytes }) is called while the files are read and parsed.
 /**
  * @param {CaptureSource} source
@@ -79,8 +76,7 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
             number: rankFile.rank,
             rankFile,
             decoded: /** @type {DecodedFile} */ (parsed),
-            captureId: described.captureId,
-            bin: checkBin(rankFile, described),
+            captureId: /** @type {string} */ (described.captureId),
         });
         bytesBeforeThisRank += rankFile.decoded.size_bytes;
     }
@@ -99,9 +95,6 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
                 ? `Rank ${missingRankNumbers[0]} of ${worldSize} is missing, so the chips it owns show without routers.`
                 : `Ranks ${missingRankNumbers.join(", ")} of ${worldSize} are missing, so the chips they own show without routers.`);
     }
-    for (const rank of ranks) {
-        if (!rank.bin.readable) warnings.push(`Rank ${rank.number}: ${rank.bin.reason}, so its raw bytes can't be shown.`);
-    }
     return { captureListing, run, ranks, missingRankNumbers, warnings };
 }
 
@@ -118,32 +111,15 @@ function checkDecodedFile(rankFile, described) {
         throw new CaptureLoadError(
             `${name} has decoded_version ${described.decodedVersion}, and this UI reads version ${READABLE_DECODED_VERSION}.`);
     }
+    if (described.captureId === null || described.captureId === "") {
+        throw new CaptureLoadError(`${name} is missing its capture_id.`);
+    }
     // File names number ranks from 1; mpi_rank numbers them from 0.
     if (described.worldSize !== rankFile.world_size || described.mpiRank !== rankFile.rank - 1) {
         throw new CaptureLoadError(
             `${name} says it is mpi_rank ${described.mpiRank} of world size ${described.worldSize}, ` +
             "which doesn't match its name.");
     }
-}
-
-/**
- * @param {RankFileListing} rankFile
- * @param {DescribedDecodedFile} described
- * @returns {BinStatus}
- */
-function checkBin(rankFile, described) {
-    const expected = described.bin;
-    if (!expected) return { readable: false, reason: "the decoded file doesn't name its .bin" };
-    if (!rankFile.bin || rankFile.bin.name !== expected.file) {
-        return { readable: false, reason: `${expected.file} isn't beside the decoded file` };
-    }
-    if (rankFile.bin.size_bytes !== expected.sizeBytes) {
-        return {
-            readable: false,
-            reason: `${expected.file} is ${formatCount(rankFile.bin.size_bytes, "byte")}, and decode read ${formatCount(expected.sizeBytes, "byte")}`,
-        };
-    }
-    return { readable: true, reason: null };
 }
 
 /** @param {unknown} error @returns {string} */

@@ -27,6 +27,7 @@
  * @typedef {import("./decoded_types.js").Mesh} Mesh
  * @typedef {import("./decoded_types.js").ReceiverChannel} ReceiverChannel
  * @typedef {import("./decoded_types.js").Router} Router
+ * @typedef {import("./decoded_types.js").RouterActivity} RouterActivity
  * @typedef {import("./decoded_types.js").SenderChannel} SenderChannel
  * @typedef {import("./decoded_types.js").StreamReg} StreamReg
  *
@@ -54,6 +55,7 @@
  * @typedef {import("./model_types.js").ProducerModel} ProducerModel
  * @typedef {import("./model_types.js").ReadValue} ReadValue
  * @typedef {import("./model_types.js").ReceiverChannelModel} ReceiverChannelModel
+ * @typedef {import("./model_types.js").RegionAnalysis} RegionAnalysis
  * @typedef {import("./model_types.js").RouterModel} RouterModel
  * @typedef {import("./model_types.js").SenderChannelModel} SenderChannelModel
  * @typedef {import("./model_types.js").SlotHeaderModel} SlotHeaderModel
@@ -66,8 +68,23 @@ export const DIRECTION_NAMES = { N: "North", E: "East", S: "South", W: "West", Z
 /** @type {DirectionCode[]} */
 const DIRECTION_ORDER = /** @type {DirectionCode[]} */ (Object.keys(DIRECTION_NAMES));
 
+/** @type {Record<DirectionCode, Exclude<EthChanDirections, "count">>} */
+export const DIRECTION_WORDS = { N: "north", E: "east", S: "south", W: "west", Z: "z" };
+
 /** @type {Record<Exclude<EthChanDirections, "count">, DirectionCode>} */
 const DIRECTION_LETTERS = { north: "N", east: "E", south: "S", west: "W", z: "Z" };
+
+// Worst first: a chip takes the colour of the worst verdict among its routers.
+/** @type {Record<RouterActivity, string>} */
+export const VERDICT_DESCRIPTIONS = {
+    stuck: "the loop runs, but a side can't make progress",
+    not_looping: "the loop heartbeat didn't move",
+    unknown: "too few reads to tell",
+    looping: "the loop runs; no telemetry to tell running from stuck",
+    running: "the loop and every telemetry heartbeat moved",
+};
+/** @type {RouterActivity[]} */
+export const VERDICT_ORDER = /** @type {RouterActivity[]} */ (Object.keys(VERDICT_DESCRIPTIONS));
 
 const NUMBERED_KEY_PATTERN = /^[a-z]+(\d+)$/;
 
@@ -260,28 +277,24 @@ export function buildCaptureModel(loadedCapture) {
 }
 
 // What a decoded file says about itself, for the loader's checks before the model is built: its kind and version,
-// which rank of which capture it is, and the .bin decode read. Accepts untrusted JSON before validation.
+// and which rank of which capture it is. Accepts untrusted JSON before validation.
 /**
  * @param {unknown} raw
  * @returns {DescribedDecodedFile}
  */
 export function describeDecodedFile(raw) {
     if (!raw || typeof raw !== "object") {
-        return { fileKind: null, decodedVersion: null, mpiRank: null, worldSize: null, captureId: null, bin: null };
+        return { fileKind: null, decodedVersion: null, mpiRank: null, worldSize: null, captureId: null };
     }
     const decoded = /** @type {Partial<DecodedFile>} */ (raw);
     const header = decoded.header;
     const run = decoded.manifest?.run;
-    const bin = header?.inputs?.bin;
     return {
         fileKind: typeof header?.file_kind === "string" ? header.file_kind : null,
         decodedVersion: typeof header?.decoded_version === "number" ? header.decoded_version : null,
         mpiRank: typeof run?.mpi_rank === "number" ? run.mpi_rank : null,
         worldSize: typeof run?.world_size === "number" ? run.world_size : null,
         captureId: typeof header?.capture?.capture_id === "string" ? header.capture.capture_id : null,
-        bin: bin && typeof bin.file === "string" && typeof bin.size_bytes === "number"
-            ? { file: bin.file, sizeBytes: bin.size_bytes }
-            : null,
     };
 }
 
@@ -291,7 +304,7 @@ export function describeDecodedFile(raw) {
  * @param {string} name
  * @returns {FieldModel | null}
  */
-export function findFirstField(fieldsByErisc, name) {
+function findFirstField(fieldsByErisc, name) {
     for (const fields of Object.values(fieldsByErisc ?? {})) {
         const candidate = fields?.[name];
         if (candidate) return candidate;
@@ -411,13 +424,13 @@ function describeLocalChip(chip, local, chipAnalysis, rank) {
  */
 function createRouter(chip, routerName, routerPath, direction, data, decodedRouter, archAreas, rankNumber, mesh, fieldCategories) {
     const analysis = decodedRouter?.analysis ?? null;
-    /** @type {Map<string, Record<string, unknown>>} */
+    /** @type {Map<string, RegionAnalysis>} */
     const regionAnalyses = new Map();
     for (const handshake of decodedRouter?.handshakes ?? []) {
-        regionAnalyses.set(`fields/erisc${handshake.erisc}/handshake`, /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (handshake.analysis)));
+        regionAnalyses.set(`fields/erisc${handshake.erisc}/handshake`, handshake.analysis);
     }
     for (const timers of decodedRouter?.code_profiling_timers ?? []) {
-        regionAnalyses.set(`fields/erisc${timers.erisc}/code_profiling`, /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (timers.analysis)));
+        regionAnalyses.set(`fields/erisc${timers.erisc}/code_profiling`, timers.analysis);
     }
 
     /** @type {Record<string, L1RegionModel>} */
@@ -427,9 +440,7 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
         l1Areas[name] = {
             def,
             decoded: decodedRouter?.arch_areas[name] ?? null,
-            analysis: name === "fabric_telemetry" && decodedRouter
-                ? /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (decodedRouter.telemetry))
-                : null,
+            analysis: name === "fabric_telemetry" && decodedRouter ? decodedRouter.telemetry : null,
         };
     }
 
@@ -472,6 +483,7 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
         verdict: analysis?.activity?.verdict ?? "unknown",
         directions: analysis?.directions ?? null,
         routingTableCopy: analysis?.routing_table?.copy ?? null,
+        routerState: readFirstL1Struct(l1Areas.routing_table?.decoded, "router_state_view"),
         creditCounters,
         senders,
         receivers,
@@ -512,7 +524,7 @@ function describeCreditCounters(counters, decodedRouter) {
  * @param {SenderChannel[][]} sendersByVc
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
- * @param {Map<string, Record<string, unknown>>} regionAnalyses
+ * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {SenderChannelModel[]}
  */
 function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAnalyses) {
@@ -563,7 +575,7 @@ function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAn
  * @param {ReceiverChannel[][]} receiversByVc
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
- * @param {Map<string, Record<string, unknown>>} regionAnalyses
+ * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {ReceiverChannelModel[]}
  */
 function describeReceiverChannels(receiversByVc, categories, decodedRouter, regionAnalyses) {
@@ -660,7 +672,7 @@ function assignCredits(router, mesh) {
  * @param {DownstreamEdge[][]} edgesByVc
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
- * @param {Map<string, Record<string, unknown>>} regionAnalyses
+ * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {EdgeModel[]}
  */
 function describeEdges(edgesByVc, categories, decodedRouter, regionAnalyses) {
@@ -705,7 +717,7 @@ function describeChannelPath(channelPath) {
  * @param {Record<string, FieldCategory>} categories
  * @param {string} ownerPath
  * @param {DecodedRouterData | null} decodedRouter
- * @param {Map<string, Record<string, unknown>>} regionAnalyses
+ * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {FieldsByErisc}
  */
 function describeFieldsByErisc(fieldsByErisc, categories, ownerPath, decodedRouter, regionAnalyses) {
@@ -735,7 +747,7 @@ function describeFieldsByErisc(fieldsByErisc, categories, ownerPath, decodedRout
  * @param {unknown} value
  * @param {FieldCategory | null} category
  * @param {DecodedRegion | null} decoded
- * @param {Record<string, unknown> | null} analysis
+ * @param {RegionAnalysis | null} analysis
  * @returns {FieldModel | null}
  */
 function describeField(name, value, category, decoded, analysis) {

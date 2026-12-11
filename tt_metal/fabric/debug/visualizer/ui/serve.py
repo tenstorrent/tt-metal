@@ -15,9 +15,8 @@ the ssh command that forwards the port to your machine instead.
 
 Endpoints:
   GET /                the UI's files
-  GET /api/captures    every capture found, with its runs and rank files
-  GET /files/<path>    a decoded file or a .bin that /api/captures listed; handles Range requests, and sends decoded
-                       files gzip-compressed when the browser accepts it
+  GET /api/captures    every capture found, with its runs and rank decoded files
+  GET /files/<path>    a decoded file that /api/captures listed; gzip-compressed when the browser accepts it
 """
 
 import argparse
@@ -31,6 +30,7 @@ import socket
 import sys
 import threading
 import webbrowser
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +45,7 @@ DECODED_FILE_PATTERN = re.compile(r"^fabric_decoded_rank_(\d+)_of_(\d+)\.json$")
 # <logs>/generated/fabric_debug/runs/<run_id>/captures/<capture_id>/, 7 folders down.
 MAX_SEARCH_DEPTH = 10
 MAX_DIRECTORIES_SEARCHED = 20000
+MAX_GZIP_CACHE_ENTRIES = 16
 
 UI_CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -54,7 +55,6 @@ UI_CONTENT_TYPES = {
     ".png": "image/png",
     ".ico": "image/x-icon",
 }
-COPY_CHUNK_BYTES = 1 << 20
 
 
 def choose_search_root(path):
@@ -66,9 +66,10 @@ def choose_search_root(path):
 
 
 def find_decoded_files(search_root):
-    """Returns every decoded file at captures/<capture_id>/ below `search_root`, and whether the search stopped early.
+    """Returns every decoded file under `search_root`, and whether the search stopped early.
 
-    The folder itself may also be a capture folder, or a run folder that holds captures/.
+    Accepts logs folders, copied capture folders, run folders, or a standalone capture folder (even without a
+    parent named `captures`).
     """
     decoded_files = []
     num_directories_searched = 0
@@ -83,10 +84,11 @@ def find_decoded_files(search_root):
         except OSError:
             continue
         is_capture_directory = directory.parent.name == "captures"
+        check_files = is_capture_directory or depth == 0
         for entry in entries:
             if entry.name.startswith("."):
                 continue
-            if entry.is_file() and is_capture_directory and DECODED_FILE_PATTERN.match(entry.name):
+            if entry.is_file() and check_files and DECODED_FILE_PATTERN.match(entry.name):
                 decoded_files.append(Path(entry.path))
             elif entry.is_dir(follow_symlinks=False) and not is_capture_directory and depth < MAX_SEARCH_DEPTH:
                 pending.append((Path(entry.path), depth + 1))
@@ -103,43 +105,45 @@ def describe_file(path, url_root):
 def list_captures(search_root):
     """Groups the decoded files under `search_root` into captures, runs and ranks.
 
-    A capture is one capture_id under one runs folder: an original's runs/<run_id>/captures/<capture_id>/, or a
-    copy's <capture_id>/<run_id>/captures/<capture_id>/. Returns the listing and every servable file by relative path.
+    A capture is one capture_id under one runs folder: an original's runs/<run_id>/captures/<capture_id>/, a
+    copy's <capture_id>/<run_id>/captures/<capture_id>/, or a standalone capture folder (run_id = None). Returns the
+    listing and every servable file by relative path.
     """
     decoded_files, search_stopped_early = find_decoded_files(search_root)
     servable_files = {}
     captures = {}
     for decoded_file in decoded_files:
         capture_directory = decoded_file.parent
-        run_directory = capture_directory.parent.parent
-        capture_key = (str(run_directory.parent), capture_directory.name)
+        if capture_directory.parent.name == "captures":
+            run_directory = capture_directory.parent.parent
+            runs_folder = str(run_directory.parent)
+            run_id = run_directory.name
+            run_folder = str(run_directory)
+        else:
+            runs_folder = str(capture_directory.parent)
+            run_id = None
+            run_folder = str(capture_directory)
+        capture_key = (runs_folder, capture_directory.name)
         capture = captures.setdefault(
             capture_key,
             {
                 "capture_id": capture_directory.name,
-                "folder": str(run_directory.parent),
+                "folder": runs_folder,
                 "runs": {},
             },
         )
         run = capture["runs"].setdefault(
-            run_directory.name,
-            {"run_id": run_directory.name, "folder": str(run_directory), "ranks": []},
+            run_id,
+            {"run_id": run_id, "folder": run_folder, "ranks": []},
         )
         rank_number, world_size = (int(number) for number in DECODED_FILE_PATTERN.match(decoded_file.name).groups())
         decoded, decoded_relative_path = describe_file(decoded_file, search_root)
         servable_files[decoded_relative_path] = decoded_file
-        bin_file = capture_directory / f"fabric_capture_rank_{rank_number}_of_{world_size}.bin"
-        bin_description = None
-        if bin_file.is_file():
-            bin_description, bin_relative_path = describe_file(bin_file, search_root)
-            servable_files[bin_relative_path] = bin_file
-        run["ranks"].append(
-            {"rank": rank_number, "world_size": world_size, "decoded": decoded, "bin": bin_description}
-        )
+        run["ranks"].append({"rank": rank_number, "world_size": world_size, "decoded": decoded})
 
     listing = []
     for capture in captures.values():
-        runs = sorted(capture["runs"].values(), key=lambda run: run["run_id"])
+        runs = sorted(capture["runs"].values(), key=lambda run: "" if run["run_id"] is None else run["run_id"])
         for run in runs:
             run["ranks"].sort(key=lambda rank: rank["rank"])
         listing.append({**capture, "runs": runs})
@@ -152,24 +156,6 @@ def list_captures(search_root):
     }, servable_files
 
 
-def parse_byte_range(range_header, file_size):
-    """Returns (start, end) inclusive for a single `bytes=` range, or None when it can't be satisfied."""
-    match = re.fullmatch(r"\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*", range_header)
-    if not match or not (match.group(1) or match.group(2)):
-        return None
-    if match.group(1):
-        start = int(match.group(1))
-        end = int(match.group(2)) if match.group(2) else file_size - 1
-    else:
-        suffix_length = int(match.group(2))
-        start = max(0, file_size - suffix_length)
-        end = file_size - 1
-    end = min(end, file_size - 1)
-    if start > end:
-        return None
-    return start, end
-
-
 class CaptureCatalog:
     """The captures under the search root, rescanned when the page asks for the list, and decoded files gzipped once."""
 
@@ -177,7 +163,7 @@ class CaptureCatalog:
         self.search_root = search_root
         self.lock = threading.Lock()
         self.listing, self.servable_files = list_captures(search_root)
-        self.gzipped_files = {}
+        self.gzipped_files = OrderedDict()
 
     def rescan(self):
         listing, servable_files = list_captures(self.search_root)
@@ -190,16 +176,21 @@ class CaptureCatalog:
             return self.servable_files.get(relative_path)
 
     def read_gzipped(self, path):
-        """Returns `path` gzip-compressed, from memory while the file is unchanged."""
+        """Returns `path` gzip-compressed, cached in memory while the file is unchanged."""
         stat = path.stat()
         file_version = (stat.st_mtime_ns, stat.st_size)
         with self.lock:
             cached = self.gzipped_files.get(path)
             if cached and cached[0] == file_version:
+                self.gzipped_files.move_to_end(path)
                 return cached[1]
-            compressed = gzip.compress(path.read_bytes(), compresslevel=6)
+        compressed = gzip.compress(path.read_bytes(), compresslevel=6)
+        with self.lock:
             self.gzipped_files[path] = (file_version, compressed)
-            return compressed
+            self.gzipped_files.move_to_end(path)
+            while len(self.gzipped_files) > MAX_GZIP_CACHE_ENTRIES:
+                self.gzipped_files.popitem(last=False)
+        return compressed
 
 
 class VisualizerRequestHandler(BaseHTTPRequestHandler):
@@ -253,16 +244,13 @@ class VisualizerRequestHandler(BaseHTTPRequestHandler):
             self.catalog.rescan()
             path = self.catalog.find_servable_file(relative_path)
         if path is None or not path.is_file():
-            self.send_error(HTTPStatus.NOT_FOUND, "not a decoded file or .bin of a capture this server found")
+            self.send_error(HTTPStatus.NOT_FOUND, "not a decoded file of a capture this server found")
             return
-        content_type = "application/json; charset=utf-8" if path.suffix == ".json" else "application/octet-stream"
-        file_size = path.stat().st_size
-        range_header = self.headers.get("Range")
 
-        if range_header is None and path.suffix == ".json" and "gzip" in self.headers.get("Accept-Encoding", ""):
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
             body = self.catalog.read_gzipped(path)
             self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
@@ -271,41 +259,17 @@ class VisualizerRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             return
 
-        start, end = 0, file_size - 1
-        status = HTTPStatus.OK
-        if range_header is not None:
-            byte_range = parse_byte_range(range_header, file_size)
-            if byte_range is None:
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self.send_header("Content-Range", f"bytes */{file_size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            start, end = byte_range
-            status = HTTPStatus.PARTIAL_CONTENT
-        num_bytes = end - start + 1
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(num_bytes))
-        self.send_header("Accept-Ranges", "bytes")
+        body = path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
-        if status == HTTPStatus.PARTIAL_CONTENT:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         self.end_headers()
-        if not send_body:
-            return
-        with path.open("rb") as file:
-            file.seek(start)
-            remaining = num_bytes
-            while remaining > 0:
-                chunk = file.read(min(COPY_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        if send_body:
+            self.wfile.write(body)
 
     def log_message(self, format, *args):
-        # Only errors: the page makes a Range request for every raw-bytes view.
+        # Suppress per-request access logs; errors are logged via log_error.
         pass
 
     def log_error(self, format, *args):

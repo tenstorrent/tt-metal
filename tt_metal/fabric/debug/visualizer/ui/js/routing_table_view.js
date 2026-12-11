@@ -6,7 +6,6 @@
 // own; everything else is the chip's, written once per copy in decoded.chips[<chip>].routing, so every router that
 // shares a copy shows the same tables. Only the parts this fabric config fills are shown.
 
-import { readFirstL1Struct } from "./capture_model.js";
 import { element, formatCount } from "./format.js";
 
 /**
@@ -123,7 +122,7 @@ export function renderRoutingTable(model, router, onSelectRouter) {
  * @returns {HTMLDivElement}
  */
 function renderRouterPart(model, router, area, routing, copyIndex, copy, onSelectRouter) {
-    const state = readFirstL1Struct(area?.decoded, "router_state_view");
+    const state = router.routerState;
     /** @type {[string, Node | string][]} */
     const rows = [];
     rows.push(["state_manager", state
