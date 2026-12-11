@@ -84,8 +84,10 @@ def split_matmul(
     *,
     parts: int = 2,
     config: ttnn.DeviceComputeKernelConfig,
+    transpose_a: bool = False,
 ) -> ttnn.Tensor:
-    """fp32-grade `a @ b`: both operands split into bf16 parts, cross terms below the leading residual dropped."""
+    """fp32-grade `a @ b` (`a^T @ b` with `transpose_a`): both operands split into bf16 parts, cross terms below the
+    leading residual dropped."""
     a_parts = a if isinstance(a, list) else split_bf16(a, parts)
     b_parts = b if isinstance(b, list) else split_bf16(b, parts)
     keep = max(len(a_parts), len(b_parts))
@@ -94,7 +96,7 @@ def split_matmul(
         for j, bj in enumerate(b_parts):
             if i + j >= keep:
                 continue
-            term = ttnn.matmul(ai, bj, dtype=ttnn.float32, compute_kernel_config=config)
+            term = ttnn.matmul(ai, bj, dtype=ttnn.float32, compute_kernel_config=config, transpose_a=transpose_a)
             out = term if out is None else ttnn.add(out, term)
     return out
 
@@ -154,11 +156,11 @@ def frame_statistics(
     exact up to fp32 accumulation.
     """
     scaled = ttnn.multiply(ttnn.typecast(key, ttnn.float32), ttnn.typecast(beta, ttnn.float32))
-    a = split_matmul([_transpose(p) for p in split_bf16(scaled, 2)], key, config=config)
+    a = split_matmul(split_bf16(scaled, 2), key, config=config, transpose_a=True)
     a = ttnn.multiply(ttnn.add(a, _transpose(a)), 0.5)
 
     value_beta = ttnn.multiply(value, beta)  # bf16, as the reference's `vf * beta`
-    b = ttnn.matmul(_transpose(value_beta), key, dtype=ttnn.float32, compute_kernel_config=config)
+    b = ttnn.matmul(value_beta, key, dtype=ttnn.float32, compute_kernel_config=config, transpose_a=True)
     return a, b
 
 

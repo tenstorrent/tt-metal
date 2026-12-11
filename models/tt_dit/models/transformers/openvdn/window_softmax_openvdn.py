@@ -453,7 +453,8 @@ class LocalSparseWindow:
             self.first_device = tensor.from_torch(
                 first, device=device, dtype=ttnn.bfloat16, mesh_axes=[sp_axis, None, None, None]
             )
-            q_chunk, k_chunk = (int(c) for c in os.environ.get("OPENVDN_GLOBAL_CHUNKS", "32,32").split(","))
+            # SDPA chunks (q, k): 32, 512 measured best traced (stage 4: 38.6 -> 36.9 ms per block vs 32, 32).
+            q_chunk, k_chunk = (int(c) for c in os.environ.get("OPENVDN_GLOBAL_CHUNKS", "32,512").split(","))
             self.dense_config = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
                 q_chunk_size=q_chunk,
