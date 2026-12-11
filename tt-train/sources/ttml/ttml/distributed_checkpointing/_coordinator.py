@@ -249,7 +249,8 @@ class Group:
         # computes the same, so whatever depends on it (the whole-mesh check) runs on every member or on none.
         self.members = tuple(range(self.size)) if members is None else tuple(members)
         self.subset = len(self.members) < context_size
-        self._numbering = f" (ranks numbered by position in ranks={list(self.members)})" if self.subset else ""
+        # What a message naming positions says after "of n" in a group of some ranks, where they are not context ranks.
+        self.numbering = f" (ranks numbered by position in ranks={list(self.members)})" if self.subset else ""
 
     @property
     def is_coordinator(self) -> bool:
@@ -259,7 +260,7 @@ class Group:
         """Record a failed exchange on the transport, which outlives this group, and for the process, so no later save
         or load attempts another; return the error to raise."""
         global _FATAL
-        message = f"rank {self.rank}{self._numbering}: {what}"
+        message = f"rank {self.rank}{self.numbering}: {what}"
         self.transport.broken = message
         _FATAL = _FATAL or message
         return CheckpointFatalError(message)
@@ -314,7 +315,7 @@ class Group:
             messages = self.broadcast(joined).decode("utf-8", errors="replace")
             if err is not None and not isinstance(err, Exception):
                 raise err  # an interrupt, as it was, once the other ranks have its message too
-            raise cls(f"{name} failed on rank(s) {failed} of {self.size}{self._numbering}: {messages}") from err
+            raise cls(f"{name} failed on rank(s) {failed} of {self.size}{self.numbering}: {messages}") from err
         return result
 
     def gather(self, payload: Any) -> list[Any] | None:
@@ -365,7 +366,7 @@ class Group:
         if any(v != values[0] for v in values):
             mine = value if shown is None else shown
             raise CheckpointError(
-                f"the ranks disagree on {name}: rank {self.rank} has {mine!r} (all ranks: {values}){self._numbering}"
+                f"the ranks disagree on {name}: rank {self.rank} has {mine!r} (all ranks: {values}){self.numbering}"
             )
         return values
 

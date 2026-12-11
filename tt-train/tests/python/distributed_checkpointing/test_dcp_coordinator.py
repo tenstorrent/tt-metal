@@ -1181,13 +1181,20 @@ def test_a_failure_while_placing_the_first_tensor_on_a_shared_mesh_says_to_resta
 
 def test_a_strict_load_refuses_ranks_that_disagree_on_passing_a_scheduler(tmp_path, monkeypatch):
     """Rank 0 alone passing a scheduler stops every rank before anything is read: the checkpoint's one scheduler state
-    is every rank's to restore."""
+    is every rank's to restore. A group of some ranks says the ranks named are its positions."""
     _, _, _, _, shards, body = _four_rank_load(tmp_path, monkeypatch)
-    _, errors = _run_ranks(4, lambda group, fake: body(group, fake, scheduler=object() if group.rank == 0 else None))
-    assert set(errors) == {0, 1, 2, 3}, errors
-    refused = "rank(s) [1, 2, 3] of 4 pass no scheduler while rank(s) [0] pass one"
-    for rank, err in errors.items():
-        assert type(err) is CheckpointError and refused in str(err), (rank, str(err))
+    monkeypatch.setattr(_load, "mesh_holding", lambda: (0, 4, 1))  # the listed ranks hold their mesh whole
+    for members, numbering in ((None, ""), ((1, 2, 3, 4), " (ranks numbered by position in ranks=[1, 2, 3, 4])")):
+
+        def run(group, fake):
+            group = Group(group.transport, members, 5 if members else 4)
+            return body(group, fake, scheduler=object() if group.rank == 0 else None)
+
+        _, errors = _run_ranks(4, run)
+        assert set(errors) == {0, 1, 2, 3}, errors
+        refused = f"rank(s) [1, 2, 3] of 4{numbering} pass no scheduler while rank(s) [0] pass one"
+        for rank, err in errors.items():
+            assert type(err) is CheckpointError and refused in str(err), (rank, str(err))
     assert shards == {}, "no rank read or placed anything"
 
 

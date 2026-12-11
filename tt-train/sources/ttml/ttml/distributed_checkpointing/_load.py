@@ -498,7 +498,8 @@ def load(
     # dataloader on rank 0 alone): the default is agreed, so the ranks of one training restore theirs together.
     passed = group.allgather(passed_components(scheduler=scheduler, dataloader=dataloader))
     if strict:
-        check_schedulers_agree(passed)  # from the gathered flags, so every rank raises alike, before anything is read
+        # From the gathered flags, so every rank raises alike, before anything is read.
+        check_schedulers_agree(passed, group.numbering)
     if rng_by_default:
         rng = any(passed)
 
@@ -514,7 +515,9 @@ def load(
         if strict and missing_state:
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)
         check_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
-        warn_unread_train_state(train_state, passed, scheduler=scheduler, dataloader=dataloader, rank=rank)
+        warn_unread_train_state(
+            train_state, passed, scheduler=scheduler, dataloader=dataloader, rank=rank, numbering=group.numbering
+        )
         return index, header, train_state, missing_state
 
     # Even the local work runs inside a phase, so a rank that fails here cannot leave the others waiting in the next

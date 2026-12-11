@@ -316,6 +316,9 @@ def test_a_rank_that_leaves_state_another_rank_restores_unread_warns():
         "not restored"
         for name in ("scheduler", "dataloader")
     ]
+    numbering = " (ranks numbered by position in ranks=[1, 3])"  # a group of some ranks says so after "of n"
+    with pytest.warns(UserWarning, match=r"^rank\(s\) \[0\] of 2 \(ranks numbered by position in ranks=\[1, 3\]\) "):
+        warn_unread_train_state(stored, [both, 0], rank=1, numbering=numbering)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         warn_unread_train_state(stored, [0, 0], rank=1)

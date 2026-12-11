@@ -350,33 +350,37 @@ def any_dataloader(passed: list[int]) -> bool:
     return any(bits & dict(_PASSED_BITS)["dataloader"] for bits in passed)
 
 
-def check_schedulers_agree(passed: list[int]) -> None:
+def check_schedulers_agree(passed: list[int], numbering: str = "") -> None:
     """A strict load's refusal of ranks that disagree on passing a scheduler, from every rank's
     ``passed_components``, so every rank raises alike. The checkpoint stores one scheduler state, which every rank
-    restores: a rank that passes none would train on with another learning rate until the next save refuses it."""
+    restores: a rank that passes none would train on with another learning rate until the next save refuses it.
+    ``numbering`` is the group's note on how it numbers its ranks (``Group.numbering``)."""
     bit = dict(_PASSED_BITS)["scheduler"]
     passing = [r for r, bits in enumerate(passed) if bits & bit]
     if passing and len(passing) < len(passed):
         others = [r for r in range(len(passed)) if r not in passing]
         raise CheckpointError(
-            f"rank(s) {others} of {len(passed)} pass no scheduler while rank(s) {passing} pass one; the checkpoint "
-            "stores one scheduler state, which every rank restores: pass one on every rank, or strict=False to load "
-            "without it on the others"
+            f"rank(s) {others} of {len(passed)}{numbering} pass no scheduler while rank(s) {passing} pass one; the "
+            "checkpoint stores one scheduler state, which every rank restores: pass one on every rank, or strict=False "
+            "to load without it on the others"
         )
 
 
-def warn_unread_train_state(state: dict, passed: list[int], *, scheduler=None, dataloader=None, rank: int = 0) -> None:
+def warn_unread_train_state(
+    state: dict, passed: list[int], *, scheduler=None, dataloader=None, rank: int = 0, numbering: str = ""
+) -> None:
     """Warn when another rank restores a scheduler or dataloader that this rank passes none of, while the checkpoint
     holds state for this rank: that state goes unread, more likely forgotten on this rank than left out on purpose.
-    ``passed`` holds every rank's ``passed_components``. A load where no rank passes one (an evaluation) stays quiet."""
+    ``passed`` holds every rank's ``passed_components``, and ``numbering`` is the group's note on how it numbers its
+    ranks. A load where no rank passes one (an evaluation) stays quiet."""
     components = {"scheduler": scheduler, "dataloader": dataloader}
     held = {"scheduler": "scheduler" in state, "dataloader": dataloader_state(state, rank)[0]}
     for name, bit in _PASSED_BITS:
         others = [r for r, bits in enumerate(passed) if bits & bit]
         if components[name] is None and others and held[name]:
             warnings.warn(
-                f"rank(s) {others} of {len(passed)} restore a {name}, but rank {rank} passes none: the {name} state "
-                "the checkpoint holds for it is not restored",
+                f"rank(s) {others} of {len(passed)}{numbering} restore a {name}, but rank {rank} passes none: the "
+                f"{name} state the checkpoint holds for it is not restored",
                 stacklevel=2,
             )
 
