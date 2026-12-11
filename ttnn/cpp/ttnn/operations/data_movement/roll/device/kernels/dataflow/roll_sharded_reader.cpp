@@ -170,6 +170,8 @@ void kernel_main() {
         // L1 mode: source is an L1 shard on another core, destination is this core's L1.
         DataflowBuffer output_dfb(dfb::output);
         const uint32_t dst_base = output_dfb.get_write_ptr();
+        DataflowBuffer src_dfb(dfb::input);
+        const uint32_t src_dfb_base = src_dfb.get_read_ptr();
         const uint32_t num_transfers = get_arg(args::num_transfers);
 
         for (uint32_t t = 0; t < num_transfers; t++) {
@@ -182,9 +184,6 @@ void kernel_main() {
             const uint32_t src_stride = get_vararg(arg_idx++);
             const uint32_t dst_stride = get_vararg(arg_idx++);
             const uint32_t num_rows = get_vararg(arg_idx++);
-
-            DataflowBuffer src_dfb(dfb::input);
-            const uint32_t src_dfb_base = src_dfb.get_read_ptr();
 
             // Double-buffered pipeline: prefetch row+1 while copying row.
             auto issue_read = [&](uint32_t off, uint32_t half_base) -> uint32_t {
