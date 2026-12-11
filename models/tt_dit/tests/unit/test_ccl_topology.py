@@ -41,24 +41,14 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
 @pytest.mark.parametrize(
     ("mesh_axis", "reduce_scatter"), [(1, None), (0, Linear)], ids=["line_axis", "linear_reduce_scatter"]
 )
-def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
-    monkeypatch, mesh_axis, reduce_scatter
-) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the line-axis branch only routes the call
+def test_fused_addcmul_raises_on_a_linear_axis(expect_error, mesh_axis, reduce_scatter) -> None:
+    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: it raises before any op
     linear.ccl_manager = _manager([Ring, Linear])
     if reduce_scatter is not None:
         linear.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, reduce_scatter, mesh_axis)
     linear.mesh_axis = mesh_axis
-    calls = []
-    linear.forward = lambda x, **kwargs: calls.append(("forward", x, kwargs["dtype"])) or "rs"
-
-    def fused(**kwargs):
-        raise AssertionError("the Ring-only fused op ran on a line axis")
-
-    monkeypatch.setattr(ttnn.experimental, "minimal_matmul_strided_reduce_scatter_async", fused)
-    monkeypatch.setattr(ttnn, "addcmul", lambda a, t1, t2, value: calls.append(("addcmul", a, t1, t2, value)) or "out")
-    assert linear.forward_fused_addcmul(["prefix", "suffix"], "a", "b", 0.5, dtype="bf16") == "out"
-    assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
+    with expect_error(ValueError, "runs Ring only"):
+        linear.forward_fused_addcmul(["prefix", "suffix"], "a", "b", 0.5)
 
 
 # A Galaxy and its submeshes, each axis longer than one chip. (4, 4) and (2, 4) axis 1 are 4 of the 8 Galaxy columns:

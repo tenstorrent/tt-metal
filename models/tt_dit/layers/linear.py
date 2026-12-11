@@ -743,8 +743,7 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        The fused op is Ring only, so on an axis whose reduce-scatter is Linear (``CCLManager.get_topology``) this
-        runs matmul + reduce-scatter, then the addcmul.
+        Ring only: raises on an axis whose reduce-scatter is not Ring (``CCLManager.get_topology``).
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
@@ -762,10 +761,9 @@ class RowParallelLinear(Module):
         """
         rs_topology = self.ccl_manager.get_topology(self.mesh_axis, CCLOp.REDUCE_SCATTER)
         if rs_topology != ttnn.Topology.Ring:
-            output = self.forward(
-                x, compute_kernel_config=compute_kernel_config, use_persistent_buffer=use_persistent_buffer, dtype=dtype
+            raise ValueError(
+                f"the fused matmul + reduce-scatter runs Ring only, mesh axis {self.mesh_axis} is {rs_topology}"
             )
-            return ttnn.addcmul(addcmul_a, output, addcmul_b, value=scalar)
         if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
             weight = self.ccl_manager.all_gather_persistent_buffer(
