@@ -6,7 +6,10 @@
 // of head h to the features `[F, H, S, 128]` bf16 tiled, page ((f H + h) RT + row) 4 + g. Rows at or past S (the
 // last tile row's pad) are zeroed in L1 first, so the features' pad rows are zero as the statistics expect.
 //
-// Compile-time args: frames, heads, RT, S, NG, then the tensor accessor args of the output.
+// L1 (compile-time): the tiles stay in this core's own L1, in a per-core buffer at the output address (the same on
+// every core): tile ((f n + r) NG + gi), for the statistics kernel to read over the NoC (frame_stats_l1_reader.cpp).
+//
+// Compile-time args: frames, heads, RT, S, NG, DEBUG, L1, then the tensor accessor args of the output.
 // Common runtime args: output address. Runtime args: head, g0, a, n.
 
 #include <stdint.h>
@@ -29,7 +32,8 @@ void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(3);
     constexpr uint32_t NG = get_compile_time_arg_val(4);
     constexpr uint32_t DEBUG = get_compile_time_arg_val(5);  // bit 7: no DRAM writes (timing experiment)
-    constexpr auto out_args = TensorAccessorArgs<6>();
+    constexpr bool L1 = get_compile_time_arg_val(6) != 0;
+    constexpr auto out_args = TensorAccessorArgs<7>();
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t head = get_arg_val<uint32_t>(0);
@@ -61,10 +65,15 @@ void kernel_main() {
                 if constexpr (DEBUG & 128) {
                     continue;
                 }
-                noc_async_write(
-                    l1 + gi * TILE_BYTES,
-                    out.get_noc_addr(((f * heads + head) * RT + row) * 4 + g0 + gi),
-                    TILE_BYTES);
+                if constexpr (L1) {
+                    noc_async_write(
+                        l1 + gi * TILE_BYTES, get_noc_addr(out_addr + ((f * n + r) * NG + gi) * TILE_BYTES), TILE_BYTES);
+                } else {
+                    noc_async_write(
+                        l1 + gi * TILE_BYTES,
+                        out.get_noc_addr(((f * heads + head) * RT + row) * 4 + g0 + gi),
+                        TILE_BYTES);
+                }
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_out, NG);

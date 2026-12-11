@@ -32,7 +32,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,readout,stats,alpha")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -326,10 +326,22 @@ def frame_statistics(
     `spread`, whole units per core when there are at most as many units as cores; with it, all cores, a unit's rows
     then split over up to three cores with a reduction. At the production shape both are DRAM-bound and the whole
     units are faster (138 against 147 us, job 271878: the reads stay at ~300 GB/s, and the reduction adds a tail)."""
+    l1 = None
+    if isinstance(key, ConvKVL1):
+        # key and value in the conv cores' L1 (`conv_kv_features(..., l1=True)`): read over the NoC by
+        # frame_stats_l1_reader.cpp. All cores (spread) and one row tile per barrier: 0.102 ms at the production
+        # shape, against 0.145 for whole units and 0.117 / 0.131 for 2 / 4 row tiles per barrier (job 272491).
+        l1, key = key, key.buffer
+        value = key
+        frames, heads, rows = l1.frames, l1.heads, l1.rows
+        assert beta.dtype == ttnn.bfloat16
+        spread = os.environ.get("OPENVDN_STATS_L1_SPREAD", "1") == "1"
+        read_batch = int(os.environ.get("OPENVDN_STATS_L1_BATCH", "1"))
+    else:
+        frames, heads, rows, d = key.shape
+        assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, {value.shape}"
+        assert key.dtype == value.dtype == beta.dtype == ttnn.bfloat16
     device = key.device()
-    frames, heads, rows, d = key.shape
-    assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, value {value.shape}"
-    assert key.dtype == value.dtype == beta.dtype == ttnn.bfloat16
     rt = math.ceil(rows / TILE)
     # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
     chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
@@ -351,7 +363,7 @@ def frame_statistics(
     # an eager call does not rebuild one descriptor per head-split position.
     cache_key = (
         id(device),
-        tuple(key.shape),
+        (frames, heads, rows, l1 is not None),
         tuple(beta.shape),
         beta_layout,
         head0,
@@ -381,15 +393,21 @@ def frame_statistics(
                 row_mop,
                 reader_noc0,
                 spread,
+                (frames, heads),
+                l1 is not None,
             ),
         )
     mesh = _frame_stats_programs[cache_key][1]
     addresses = [key.buffer_address(), value.buffer_address(), beta.buffer_address()]
     writer_common = [a.buffer_address(), b.buffer_address()]
     for _, prog in mesh:
-        prog.kernels[0].common_runtime_args = addresses + list(prog.kernels[0].common_runtime_args)[3:]
+        if l1 is not None:
+            prog.kernels[0].common_runtime_args = addresses + l1.layout.reader_args(rt)
+        else:  # the reader's constants (after the addresses) were set with the program
+            prog.kernels[0].common_runtime_args = addresses + list(prog.kernels[0].common_runtime_args)[3:]
         prog.kernels[1].common_runtime_args = writer_common
-    ttnn.generic_op([key, value, beta, a, b], mesh)
+    io = [key, beta, a, b] if l1 is not None else [key, value, beta, a, b]
+    ttnn.generic_op(io, mesh)
     return a, b
 
 
@@ -398,11 +416,27 @@ _frame_stats_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.MeshProgramDescri
 
 
 def _frame_stats_mesh_program(
-    key, value, beta, a, b, rt, rows, beta_layout, head0, head_split, chunk, batch, row_mop, reader_noc0, spread
+    key,
+    value,
+    beta,
+    a,
+    b,
+    rt,
+    rows,
+    beta_layout,
+    head0,
+    head_split,
+    chunk,
+    batch,
+    row_mop,
+    reader_noc0,
+    spread,
+    shape,
+    l1=False,
 ) -> ttnn.MeshProgramDescriptor:
-    """One program per head-split position (the whole mesh without `head_split`)."""
+    """One program per head-split position (the whole mesh without `head_split`); `shape` (frames, heads)."""
     device = key.device()
-    frames, heads = key.shape[0], key.shape[1]
+    frames, heads = shape
     plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
     _, cores = _cores(device, len(plan))
     row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
@@ -412,14 +446,17 @@ def _frame_stats_mesh_program(
     # their unit from their grid index and need no per-core args (in eager mode those are host dispatch time on every
     # device).
     unit_chunks = rt // chunk
-    uniform = all(segs == [(i, 0, unit_chunks, None, 0, 0)] for i, (_, segs) in enumerate(plan))
+    # The L1 reader (frame_stats_l1_reader.cpp) keeps its per-core args.
+    uniform = not l1 and all(segs == [(i, 0, unit_chunks, None, 0, 0)] for i, (_, segs) in enumerate(plan))
     grid_x = device.compute_with_storage_grid_size().x
 
     def program(first_head: int) -> ttnn.ProgramDescriptor:
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         if not uniform:
             for core, segments in plan:
-                reader, writer, compute = [len(segments)], [len(segments)], [len(segments)]
+                reader = [rows, rt, row_tile0, stride_tiles, width, units_per_frame, first_head, beta_heads, batch] if l1 else []
+                reader.append(len(segments))
+                writer, compute = [len(segments)], [len(segments)]
                 for unit, c0, nc, finisher, slot, partials in segments:
                     finish = int(finisher is None)
                     reader += [unit, c0 * chunk, nc * chunk, finish, partials]
@@ -432,12 +469,12 @@ def _frame_stats_mesh_program(
         place = [int(uniform), grid_x]
         prog = _frame_stats_program(
             key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place,
-            unit_chunks,
+            unit_chunks, l1,
         )
-        # Addresses (the first three) are set per call.
-        prog.kernels[0].common_runtime_args = [0, 0, 0] + [
-            rows, rt, row_tile0, stride_tiles, width, units_per_frame, first_head, beta_heads, batch
-        ]
+        if not l1:  # addresses (the first three) are set per call
+            prog.kernels[0].common_runtime_args = [0, 0, 0] + [
+                rows, rt, row_tile0, stride_tiles, width, units_per_frame, first_head, beta_heads, batch
+            ]
         prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
         return prog
 
@@ -457,9 +494,11 @@ def _frame_stats_mesh_program(
 
 
 def _frame_stats_program(
-    key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place, unit_chunks
+    key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop, reader_noc0, place, unit_chunks,
+    l1=False,
 ):
-    """The frame-statistics program for the given runtime args (see `frame_statistics`)."""
+    """The frame-statistics program for the given runtime args (see `frame_statistics`); `l1`: key and value in the
+    conv cores' L1 (kernels/frame_stats_l1_reader.cpp)."""
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
@@ -483,10 +522,10 @@ def _frame_stats_program(
     read_noc, write_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if reader_noc0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
     kernels = [
         ttnn.KernelDescriptor(
-            kernel_source=f"{KERNEL_DIR}/frame_stats_reader.cpp",
+            kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
@@ -1087,13 +1126,16 @@ def conv_kv_features(
     row0: int,
     frame_stride: int,
     out: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    l1: bool = False,
+) -> tuple[ttnn.Tensor, ttnn.Tensor] | ConvKVL1:
     """k and v features in one launch: depthwise 5x5 spatial conv per frame (bf16 result), 5-tap temporal conv over
     the frames (both zero padded), SiLU, and for k the L2 norm over each head's 128 channels; bf16 out.
 
     k, v: `[1, 1, R, H 128]` bf16 tiled, frame f's S = gh gw tokens at rows `row0 + f frame_stride ..` (row0 and the
     stride multiples of 32, stride >= S). k_pages, v_pages: `conv_kv_pages` on device, `[1, 1, 32, H 128]` bf16.
-    Returns `[frames, H, S, 128]` bf16 each, pad rows zero (the layout `conv_temporal_features` writes).
+    Returns `[frames, H, S, 128]` bf16 each, pad rows zero (the layout `conv_temporal_features` writes). With `l1`,
+    the features stay in the L1 of the cores that computed them (`ConvKVL1`, for `frame_statistics_l1`): no DRAM
+    writes, and the statistics read them over the NoC.
 
     k cores: one per (head, tile row), the head's 4 channel groups (the L2 norm stays in the core). v cores: the
     rest, split over the (head, group) streams, each a run of consecutive tile rows of one group. See
@@ -1107,7 +1149,27 @@ def conv_kv_features(
     assert row0 + (frames - 1) * frame_stride + S <= k.shape[-2] and list(v.shape) == list(k.shape)
     assert k.dtype == v.dtype == k_pages.dtype == v_pages.dtype == ttnn.bfloat16
     assert list(k_pages.shape) == [1, 1, TILE, channels] and conv_kv_fits(frame_size), f"frame {frame_size}"
-    if out is None:
+    if l1:
+        layout = _conv_kv_layout(device, heads, rt)
+        grid = device.compute_with_storage_grid_size()
+        n_grid = grid.x * grid.y
+        words = frames * layout.tiles_per_frame * BF16_TILE_BYTES // 4
+        all_cores = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
+        )
+        buffer = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([n_grid, words]),
+            ttnn.uint32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            device,
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(all_cores, [1, words], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+        )
+        k_out = v_out = buffer
+    elif out is None:
         k_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
         v_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     else:
@@ -1118,31 +1180,45 @@ def conv_kv_features(
     debug = int(os.environ.get("OPENVDN_CONVKV_DEBUG", "0"))
     # The program depends only on shapes and options; the buffer addresses are common runtime args set per call, so
     # an eager call does not rebuild the 120 cores' argument lists.
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug)
+    nocs = os.environ.get("OPENVDN_CONVKV_NOC", "0")
+    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1)
     if cache_key not in _conv_kv_programs:
         _conv_kv_programs[cache_key] = (
             device,
-            _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug),
+            _conv_kv_program(
+                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1
+            ),
         )
     prog = _conv_kv_programs[cache_key][1]
     for t, (x, pages, out_t) in enumerate(((k, k_pages, k_out), (v, v_pages, v_out))):
         prog.kernels[3 * t].common_runtime_args = [x.buffer_address(), pages.buffer_address()]
         prog.kernels[3 * t + 1].common_runtime_args = [out_t.buffer_address()]
-    ttnn.generic_op([k, v, k_pages, v_pages, k_out, v_out], prog)
+    io = [k, v, k_pages, v_pages, k_out] + ([] if l1 else [v_out])
+    ttnn.generic_op(io, prog)
+    if l1:
+        return ConvKVL1(k_out, layout, frames, heads, S)
     return k_out, v_out
 
 
-#: conv_kv_features programs by shape and options; the device is held so its id is not reused.
-_conv_kv_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
+class ConvKVLayout(collections.namedtuple(
+    "ConvKVLayout", "cores noc k_units streams per_stream base extra max_rows tiles_per_frame"
+)):
+    """conv_kv_features' work split: `cores` the conv cores in order (k cores first, one per (head, tile row), then
+    each (head, group) stream's `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`),
+    `noc` their NoC coordinates; `tiles_per_frame` the most feature tiles a core makes per frame."""
+
+    def reader_args(self, rt: int) -> list[int]:
+        """The layout as `frame_stats_l1_reader.cpp` takes it (after the three addresses)."""
+        return [rt, self.k_units, self.per_stream, self.base, self.extra] + [c.x | (c.y << 16) for c in self.noc]
 
 
-def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug):
-    """The conv_kv_features program (runtime args without the buffer addresses, see `conv_kv_features`)."""
-    device = k.device()
-    gh, gw = frame_size
-    S = gh * gw
-    channels = k.shape[-1]
-    heads, rt = channels // 128, math.ceil(S / TILE)
+class ConvKVL1(collections.namedtuple("ConvKVL1", "buffer layout frames heads rows")):
+    """k / v features left in the conv cores' L1 (`conv_kv_features(..., l1=True)`): `buffer` the per-core shards
+    (core i's tile t at its shard + 2048 t, see kernels/conv_kv_writer.cpp), for `frame_statistics_l1`. Deallocate
+    `buffer` once the statistics ran."""
+
+
+def _conv_kv_layout(device, heads: int, rt: int) -> ConvKVLayout:
     grid = device.compute_with_storage_grid_size()
     n_cores = grid.x * grid.y
     k_units = heads * rt
@@ -1155,21 +1231,42 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
     n_used = k_units + streams * per_stream
     cores = [ttnn.CoreCoord(x if y % 2 == 0 else grid.x - 1 - x, y) for y in range(grid.y) for x in range(grid.x)]
     cores = cores[:n_used]
+    noc = [device.worker_core_from_logical_core(core) for core in cores]
+    base, extra = divmod(rt, per_stream)
+    max_rows = base + (1 if extra else 0)
+    return ConvKVLayout(cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows))
+
+
+#: conv_kv_features programs by shape and options; the device is held so its id is not reused.
+_conv_kv_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {}
+
+
+def _conv_kv_program(
+    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False
+):
+    """The conv_kv_features program (runtime args without the buffer addresses, see `conv_kv_features`)."""
+    device = k.device()
+    gh, gw = frame_size
+    S = gh * gw
+    channels = k.shape[-1]
+    heads, rt = channels // 128, math.ceil(S / TILE)
+    grid = device.compute_with_storage_grid_size()
+    layout = _conv_kv_layout(device, heads, rt)
+    cores, noc, k_units, streams = layout.cores, layout.noc, layout.k_units, layout.streams
+    per_stream, base, extra, max_rows = layout.per_stream, layout.base, layout.extra, layout.max_rows
+    n_used = len(cores)
     _, core_set = _cores(device, n_used)
     if n_used % grid.x:  # the last, partial grid row is filled right to left when it is odd
         core_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
-    noc = [device.worker_core_from_logical_core(core) for core in cores]
     # (core index, head, first group, first row, rows) per core, by stream in core order.
     k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
     v_work = []
-    base, extra = divmod(rt, per_stream)
     for s in range(streams):
         first = 0
         for j in range(per_stream):
             n = base + (1 if j < extra else 0)
             v_work.append((k_units + s * per_stream + j, s // 4, s % 4, first, n))
             first += n
-    max_rows = base + (1 if extra else 0)
     # conv_kv2_compute.cpp: SiLU, L2 and the packs on TRISC2, overlapped with the FPU. (conv_kv_compute.cpp, the first
     # version with them on the FPU's thread, uses 4 KB plane units and is no longer wired.)
     compute_source = "conv_kv2_compute.cpp"
@@ -1185,6 +1282,12 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
     zero_unit = 2 * (plane_tiles + 8)
     cb_units = zero_unit + 2
 
+    # DRAM reads from cores spread over the grid are faster on NoC 0 (a2's frame statistics: 138 against 231 us), so the
+    # reader (DRAM reads, halo writes) takes NoC 0 and the writer NoC 1, unless OPENVDN_CONVKV_NOC=1 swaps them.
+    if os.environ.get("OPENVDN_CONVKV_NOC", "0") == "1":
+        read_noc, write_noc = ttnn.NOC.NOC_1, ttnn.NOC.NOC_0
+    else:
+        read_noc, write_noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
     kernels = []
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
         ng = 4 if is_k else 1
@@ -1217,15 +1320,15 @@ def _conv_kv_program(k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, r
                 compile_time_args=[frames, channels // TILE, S, ng, pu, zero_unit, debug, variants, gw]
                 + _accessor_args(x, pages),
                 runtime_args=reader_rt,
-                config=ttnn.ReaderConfigDescriptor(),
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, heads, rt, S, ng, debug] + _accessor_args(out),
+                compile_time_args=[frames, heads, rt, S, ng, debug, int(l1)] + _accessor_args(x if l1 else out),
                 runtime_args=writer_rt,
-                config=ttnn.WriterConfigDescriptor(),
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/{compute_source}",

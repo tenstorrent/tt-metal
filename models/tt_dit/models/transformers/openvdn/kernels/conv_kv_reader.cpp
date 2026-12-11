@@ -145,13 +145,26 @@ void kernel_main() {
         noc_async_read(w.get_noc_addr(head * 4 + g0 + gi), w_l1 + gi * TILE_BYTES, TILE_BYTES);
     }
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    // Zero the planes (their masked copies are made from them) and the zero unit (compute's masked rows, MASK 2).
+    // Zero what no frame writes: window rows outside the frame's tile rows, and the lower halves (tile rows 16..31) of
+    // own rows that hold only pad tokens there (neighbours get them from us); also the zero unit (compute's masked
+    // rows, MASK 2). Every other window row is rewritten each frame (own rows, or the neighbours' pushes).
+    constexpr uint32_t RT = (S + 31) / 32;
     for (uint32_t s = 0; s < SLOTS; ++s) {
         for (uint32_t gi = 0; gi < NG; ++gi) {
             for (uint32_t half = 0; half < 2; ++half) {
-                const uint32_t p0 = plane(s, gi, half, 0);
-                for (uint32_t p = p0; p < p0 + PU * UNIT; p += MEM_ZEROS_SIZE) {
-                    noc_async_read(zeros, p, MEM_ZEROS_SIZE);
+                for (uint32_t i = 0; i < window_rows; ++i) {
+                    const int32_t row = static_cast<int32_t>(a + i) - static_cast<int32_t>(HALO);
+                    uint32_t from = UNIT;
+                    if (row < 0 || row >= static_cast<int32_t>(RT)) {
+                        from = 0;
+                    } else if (row >= static_cast<int32_t>(a) && row < static_cast<int32_t>(a + n) &&
+                               32 * static_cast<uint32_t>(row) + 16 >= S) {
+                        from = UNIT / 2;
+                    }
+                    const uint32_t p0 = plane(s, gi, half, i);
+                    for (uint32_t p = p0 + from; p < p0 + UNIT; p += MEM_ZEROS_SIZE) {
+                        noc_async_read(zeros, p, MEM_ZEROS_SIZE);
+                    }
                 }
             }
         }

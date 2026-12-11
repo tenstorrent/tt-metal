@@ -73,4 +73,8 @@ void kernel_main() {
         part.pop_front(ACC_TILES);
     }
     noc_async_write_barrier();
+    // The semaphore increments' acks too: one still in flight when the next program's kernel starts on this RISC
+    // leaves that kernel's atomic counter short, and its noc_async_atomic_barrier never returns (frame_alpha_writer
+    // hung on 4 of 32 devices in the traced block, job 272541).
+    noc_async_atomic_barrier();
 }
