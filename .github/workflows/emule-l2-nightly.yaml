@@ -127,6 +127,12 @@ jobs:
             .github/emule-pin.txt
             .github/scripts/emule/garage.sh
           persist-credentials: false
+      # Before the token: a Garage that is unreachable fails here, not after the checkout.
+      - name: Check Garage
+        env:
+          AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+        run: bash emule-action/.github/scripts/emule/garage.sh probe "$GARAGE_PREFIX/probe"
       - name: Check out tt-emule-blaze
         id: emule
         uses: ./emule-action/.github/actions/emule-checkout

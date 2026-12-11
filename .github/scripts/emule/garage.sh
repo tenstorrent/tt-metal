@@ -12,6 +12,7 @@
 #   garage.sh put <file> <key>   upload, in parts of at most 1 GiB, plus <key>.parts
 #   garage.sh get <key> <file>   download the parts and join them
 #   garage.sh rm <key>           delete the parts and <key>.parts
+#   garage.sh probe <key>        write, read back and delete a small object
 #
 # Env: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (Garage); GARAGE_BUCKET;
 #      GARAGE_ENDPOINT (default: the in-cluster service).
@@ -61,8 +62,15 @@ case "${1:-}" in
         s3 DELETE "$key.parts" -o /dev/null || true
         echo "deleted $GARAGE_BUCKET/$key"
         ;;
+    probe)
+        key=$2
+        echo ok | s3 PUT "$key" --data-binary @- -o /dev/null
+        [ "$(s3 GET "$key")" = ok ]
+        s3 DELETE "$key" -o /dev/null
+        echo "Garage $ENDPOINT/$GARAGE_BUCKET: write, read back and delete OK"
+        ;;
     *)
-        echo "usage: garage.sh put <file> <key> | get <key> <file> | rm <key>" >&2
+        echo "usage: garage.sh put <file> <key> | get <key> <file> | rm <key> | probe <key>" >&2
         exit 2
         ;;
 esac
