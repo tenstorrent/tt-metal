@@ -608,21 +608,26 @@ def test_local_value_changed_during_a_remote_read(setup, change):
     assert type(got[0]) is error and message in str(got[0]) and bytes(got[1]) == remote.tobytes()
 
 
-def test_failed_unregistration_keeps_the_read_buffer(setup, expect_error):
-    """Growing the read buffer unregisters the old one. If Mooncake refuses, it may still use that memory, so the
-    reader never frees it. The read goes to the new buffer, or fails when the new one fits only without the old."""
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_unregistration_keeps_the_read_buffer(setup, expect_error, raises):
+    """Growing the read buffer unregisters the old one. If Mooncake refuses or its binding raises, it may still use
+    that memory, so the reader never frees it. The read goes to the new buffer, or fails when the new one fits only
+    without the old."""
     client, reader, _, remote = setup
     n = remote.nbytes
     reader.fetch(_key(2))
     old = weakref.ref(reader._read_buffer)
     client.put(_key(3), OTHER, np.zeros(2 * n, dtype=np.uint8))
     client.put(_key(4), OTHER, np.zeros(4 * n, dtype=np.uint8))
-    client.unregister_rc = -1
+    if raises:
+        client.unregister_buffer = _raise
+    else:
+        client.unregister_rc = -1
     assert bytes(reader.fetch(_key(3))) == bytes(2 * n)
     gc.collect()
     assert sorted(client.registered.values()) == [n, 2 * n] and old() is not None
     client.registrable = 6 * n
-    with expect_error(StoreUnavailable, "unregistering the"):
+    with expect_error(StoreUnavailable, "unregistering the .* failed: " + ("RuntimeError" if raises else "-1")):
         reader.fetch(_key(4))
     s = reader.stats.snapshot()
     assert sorted(client.registered.values()) == [n, 2 * n] and s["read_buffer_bytes"] == 2 * n

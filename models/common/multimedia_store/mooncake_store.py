@@ -467,7 +467,10 @@ class MooncakeEmbeddingReader:
         sizes = dict.fromkeys((max(nbytes, 2 * old.nbytes), nbytes))
         new, refused = self._new_registered_buffer(sizes)
         if old.nbytes and (new is not None or refused):
-            rc = self._client.unregister_buffer(old.ctypes.data)
+            try:
+                rc = self._client.unregister_buffer(old.ctypes.data)
+            except Exception as e:
+                rc = repr(e)
             if rc != 0:  # Mooncake may still use the old buffer, so it is never freed
                 if new is None:
                     raise StoreUnavailable(f"unregistering the {old.nbytes} B read buffer failed: {rc}")
