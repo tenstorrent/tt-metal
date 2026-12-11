@@ -140,6 +140,20 @@ const RouterChannelLayout& layout_of(const InterDomainPort& port) {
     return *layout;
 }
 
+// The packets-received stream of the router's VC2 receiver channel: the peer's sender increments the stream of that id.
+uint32_t vc2_packets_received_stream(const InterDomainPort& port) {
+    // mirrors VC2_RECEIVER_CHANNEL in fabric_erisc_router_ct_args.hpp: (ACTUAL_VC1_SENDER_CHANNELS > 0) ? 2 : 1
+    const uint32_t channel = layout_of(port).senders[1].empty() ? 1 : 2;
+    const auto& streams = fabric_context(port).get_builder_context().get_stream_assignment(port.node.mesh_id);
+    TT_FATAL(
+        streams.has(StreamRole::RECEIVER_PKTS_SENT, channel, 0),
+        "inter-domain: {} eth channel {}: no packets-received stream for VC2's receiver channel {}",
+        port.node,
+        port.eth_chan,
+        channel);
+    return streams.id(StreamRole::RECEIVER_PKTS_SENT, channel, 0);
+}
+
 uint32_t layout_fingerprint(const InterDomainPort& port) {
     const auto& config = router_config(port);
     uint32_t h = 2166136261u;
@@ -147,8 +161,19 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
          {config.handshake_addr,
           config.inter_domain_ctrl_address,
           control_layout(port).size_of<ControlBlock>(),
+          control_offset(port, ControlBlock::Field::command_ack),
           control_offset(port, ControlBlock::Field::peer_marker),
           control_offset(port, ControlBlock::Field::marker),
+          control_offset(port, ControlBlock::Field::peer_flag_reserved),
+          control_offset(port, ControlBlock::Field::peer_flag),
+          // the peer's credit frames copy its receiver's counter block over this sender's
+          config.to_sender_channel_remote_ack_counters_base_addr,
+          config.to_sender_channel_remote_completion_counters_base_addr,
+          config.receiver_channel_remote_ack_counters_base_addr,
+          config.receiver_channel_remote_completion_counters_base_addr,
+          size_t{vc2_packets_received_stream(port)},
+          // the receiver indexes its per-sender-channel credit arrays (NUM_SENDER_CHANNELS) by the peer's channel id
+          config.num_used_sender_channels,
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
           fabric_context(port).get_fabric_packet_header_size_bytes()}) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
