@@ -25,6 +25,9 @@
 // column broadcast of the site's own weight tile. The run's candidate tiles are read from
 // DRAM once and stay in their buffer until every site group has used them.
 
+#include <optional>
+#include <tuple>
+
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
@@ -35,7 +38,6 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/minmax.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_gather_softmax/device/kernels/attn_res_score_chain.hpp"
@@ -81,7 +83,8 @@ constexpr uint32_t kOne = 0x3F800000;  // 1.0f
 
 using Buffer = DataflowBufferFor<dfb::AccessPattern::UNKNOWN, dfb::AccessPattern::UNKNOWN>;
 
-// The scoring's buffers, bound once for every chain that reads or writes them.
+// The scoring's buffers, bound once for every chain that reads or writes them. The closed-site
+// buffers are built only when the op has closed sites.
 struct ScoreBuffers {
     Buffer stats{cb_stats};
     Buffer summed{cb_summed};
@@ -89,11 +92,19 @@ struct ScoreBuffers {
     Buffer scores{cb_scores};
     Buffer shift{cb_shift};
     Buffer shift_out{cb_shift_out};
-    Buffer mass{cb_mass};
     Buffer mass_out{cb_mass_out};
-    Buffer closed_mask{cb_closed_mask};
-    Buffer factor{cb_factor};
     Buffer exp{cb_exp};
+    std::optional<Buffer> mass;
+    std::optional<Buffer> closed_mask;
+    std::optional<Buffer> factor;
+
+    ScoreBuffers() {
+        if constexpr (has_closed_sites) {
+            mass.emplace(cb_mass);
+            closed_mask.emplace(cb_closed_mask);
+            factor.emplace(cb_factor);
+        }
+    }
 };
 
 // `scores_c - shift`, exponentiated, into `Slot`. D1 holds the shift.
@@ -108,13 +119,13 @@ ALWI auto centred_exp(Buffer& scores, uint32_t c) {
 void closed_site_factor(ScoreBuffers& b) {
     eltwise_chain(
         IterationShape::one_tile(),
-        CopyTile<input(cb_mass, WaitPolicy::Upfront, PopPolicy::AtEnd)>{b.mass},
+        CopyTile<input(cb_mass, WaitPolicy::Upfront, PopPolicy::AtEnd)>{*b.mass},
         Recip<>{},
         SubUnary<>{kOne},
-        CopyTile<input(cb_closed_mask, WaitPolicy::None, PopPolicy::None), Dst::D1>{b.closed_mask},
+        CopyTile<input(cb_closed_mask, WaitPolicy::None, PopPolicy::None), Dst::D1>{*b.closed_mask},
         MulBinary<Dst::D0, Dst::D1, Dst::D0>{},
         AddUnary<>{kOne},
-        PackTile<output(cb_factor)>{b.factor});
+        PackTile<output(cb_factor)>{*b.factor});
 }
 
 // The row's exponentials (packed, one tile per candidate) for the writer to spread into
@@ -190,35 +201,48 @@ void score_row(ScoreBuffers& b) {
             return std::tuple_cat(
                 centred_exp<Dst::D2>(b.scores, c + 1), std::make_tuple(AddBinary<Dst::D0, Dst::D2, Dst::D0>{}));
         }),
-        std::make_tuple(
-            PackTile<output(cb_mass_out)>{b.mass_out}, Optional<has_closed_sites, PackTile<output(cb_mass)>>{b.mass}));
+        [&] {
+            if constexpr (has_closed_sites) {
+                return std::make_tuple(PackTile<output(cb_mass_out)>{b.mass_out}, PackTile<output(cb_mass)>{*b.mass});
+            } else {
+                return std::make_tuple(PackTile<output(cb_mass_out)>{b.mass_out});
+            }
+        }());
 
     if constexpr (has_closed_sites) {
         closed_site_factor(b);
     }
 
     // The exponentials, in the weights' dtype; a closed site's over its mass.
-    eltwise_chain(
+    eltwise_chain_of(
         IterationShape::tiles(num_candidates),
-        CopyTile<input(cb_shift, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>{b.shift},
-        CopyTile<input(cb_scores, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block)>{b.scores},
-        SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
-        Exp<>{},
-        Optional<has_closed_sites, CopyTile<input(cb_factor, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D2>>{
-            b.factor},
-        Optional<has_closed_sites, MulBinary<Dst::D0, Dst::D2, Dst::D0>>{},
-        PackTile<output(cb_exp)>{b.exp});
+        std::make_tuple(
+            CopyTile<input(cb_shift, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D1>{b.shift},
+            CopyTile<input(cb_scores, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block)>{b.scores},
+            SubBinary<Dst::D0, Dst::D1, Dst::D0>{},
+            Exp<>{}),
+        [&] {
+            if constexpr (has_closed_sites) {
+                return std::make_tuple(
+                    CopyTile<input(cb_factor, WaitPolicy::Upfront, PopPolicy::AtEnd), Dst::D2>{*b.factor},
+                    MulBinary<Dst::D0, Dst::D2, Dst::D0>{});
+            } else {
+                return std::tuple<>{};
+            }
+        }(),
+        std::make_tuple(PackTile<output(cb_exp)>{b.exp}));
 }
 
 // Every site's partial over the run, a site group at a time: one accumulator per site of the
 // group, the group's weights for site s on candidate c at s * C + c, the run's candidate
 // tiles held for every group at w * C + c.
-void mix_run(uint32_t num_tiles) {
-    DataflowBuffer cb_values_obj(dfb::values);
-    DataflowBuffer cb_weights_obj(dfb::weights);
-    DataflowBuffer cb_partials_obj(dfb::partials);
-    DataflowBuffer cb_partials_odd_obj(dfb::partials_odd);
-
+template <typename ValuesDFB, typename WeightsDFB, typename PartialsDFB, typename PartialsOddDFB>
+void mix_run(
+    ValuesDFB& cb_values_obj,
+    WeightsDFB& cb_weights_obj,
+    PartialsDFB& cb_partials_obj,
+    PartialsOddDFB& cb_partials_odd_obj,
+    uint32_t num_tiles) {
     // acc_to_dest turns each broadcast multiply into a MAC against its accumulator. The
     // accumulators start at zero: the packer clears a dest section on every release.
     mul_bcast_cols_init(cb_values, cb_weights, true /*acc_to_dest*/);
@@ -259,16 +283,20 @@ void mix_run(uint32_t num_tiles) {
 void kernel_main() {
     compute_kernel_hw_startup(cb_stats, cb_summed, cb_scores);
     ScoreBuffers buffers;
+    DataflowBuffer cb_values_obj(dfb::values);
+    DataflowBuffer cb_weights_obj(dfb::weights);
+    DataflowBuffer cb_partials_obj(dfb::partials);
+    DataflowBuffer cb_partials_odd_obj(dfb::partials_odd);
     if constexpr (has_closed_sites) {
         // Built once by the reader and held for every row.
-        buffers.closed_mask.wait_front(1);
+        buffers.closed_mask->wait_front(1);
     }
     for_each_attn_res_block_mix_item([&](const AttnResBlockMixItem& item) {
         score_row(buffers);
-        mix_run(item.num_tiles());
+        mix_run(cb_values_obj, cb_weights_obj, cb_partials_obj, cb_partials_odd_obj, item.num_tiles());
     });
     if constexpr (has_closed_sites) {
         // Popped once every row is done, so the DFB ends drained.
-        buffers.closed_mask.pop_front(1);
+        buffers.closed_mask->pop_front(1);
     }
 }

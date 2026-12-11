@@ -237,6 +237,11 @@ void kernel_main() {
     DataflowBuffer up_acc_buf(dfb::up_acc);
     DataflowBuffer mailbox_compute_buf(dfb::mailbox_compute);
     DataflowBuffer mailbox_writer_buf(dfb::mailbox_writer);
+#ifdef FUSE_BIAS
+    DataflowBuffer gate_bias_buf(dfb::gate_bias);
+    DataflowBuffer up_bias_buf(dfb::up_bias);
+    DataflowBuffer down_bias_buf(dfb::down_bias);
+#endif
     Scratchpad<uint32_t> h_local_buf(scratch::h_local);
     Scratchpad<uint32_t> idx_scratch_buf(scratch::idx_scratch);
     Scratchpad<uint32_t> counts_scratch_buf(scratch::counts_scratch);
@@ -445,9 +450,6 @@ void kernel_main() {
         // Padding columns are zero-filled rather than left stale: the add would otherwise turn a
         // column that gets discarded anyway into Inf/NaN.
         {
-            DataflowBuffer gate_bias_buf(dfb::gate_bias);
-            DataflowBuffer up_bias_buf(dfb::up_bias);
-            DataflowBuffer down_bias_buf(dfb::down_bias);
             const uint32_t gbias_tile = gate_bias_buf.get_tile_size();
             const uint32_t dbias_tile = down_bias_buf.get_tile_size();
             const auto gb_acc = TensorAccessor(gate_bias_args, gate_bias_addrs[local_expert_id], gbias_tile);
@@ -964,13 +966,7 @@ void kernel_main() {
                     {
                         MaybeDeviceZoneScope("reader_reduce_up_payload");
                         moe_fused_swiglu::scatter_payload(
-                            peers,
-                            dfb::up_acc,
-                            dfb::gather_up,
-                            slice_worker_count,
-                            slice_tiles_each,
-                            my_row,
-                            BFP8_TILE);
+                            peers, up_acc_buf, gather_up_buf, slice_worker_count, slice_tiles_each, my_row, BFP8_TILE);
                     }
                     // The payload barrier in scatter_payload is the data-before-publish proof.  The
                     // writer invalidates while polling this monotone mailbox word, then signals the
@@ -980,8 +976,8 @@ void kernel_main() {
                 } else {
                     moe_fused_swiglu::scatter_leg(
                         peers,
-                        dfb::up_acc,
-                        dfb::gather_up,
+                        up_acc_buf,
+                        gather_up_buf,
                         sem::data,
                         slice_worker_count,
                         slice_tiles_each,
