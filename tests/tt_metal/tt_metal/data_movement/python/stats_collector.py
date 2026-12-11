@@ -114,7 +114,8 @@ class StatsCollector:
 
             # Add events configuration
             if self.arch == "quasar":
-                marker_risc = "QUASAR_DM2" if risc == "riscv_1" else "QUASAR_DM0"
+                # Kernels run on DM2 and up whatever their zone name (a lone kernel is always on DM2).
+                marker_risc = [f"QUASAR_DM{i}" for i in range(2, 8)]
             else:
                 marker_risc = "NCRISC" if risc == "riscv_1" else "BRISC"
             timer_analysis[events_key] = {
