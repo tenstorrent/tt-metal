@@ -61,8 +61,7 @@ inline void calculate_erfinv_bw_bf16() {
         v_elseif(x <= 1.0f) { factor = vFloat(std::numeric_limits<float>::infinity()); }
         v_endif;
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
-        vFloat x_class = dst_reg[d];
-        vInt x_exp = exexp(x_class, ExponentMode::Biased);
+        vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255) { factor = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
         vFloat product = dst_reg[32 + d] * factor;
