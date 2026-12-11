@@ -446,14 +446,23 @@ class OpenVDNLinearBranch(Module):
         return ops.frame_statistics(key, value, beta, config=self.config)
 
     def statistics_from_rows(
-        self, key: ttnn.Tensor, value: ttnn.Tensor, beta_rows: ttnn.Tensor, row0: int, frame_stride: int
+        self,
+        key: ttnn.Tensor,
+        value: ttnn.Tensor,
+        beta_rows: ttnn.Tensor,
+        row0: int,
+        frame_stride: int,
+        l1_out: bool = False,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """`statistics` for this device's heads of the head split, beta given as token rows `[1, 1, R, H]` (all
         heads; frame f from row `row0 + f frame_stride`, multiples of 32): the kernel reads its heads' columns in
         place, without the `heads_column` re-layout and head partition."""
         if isinstance(key, kernels.ConvKVL1):  # features in the conv cores' L1 (fused statistics only)
             split = (self.frame_split[0], key.heads)
-            return kernels.frame_statistics(key, None, beta_rows, beta_rows=(row0, frame_stride), head_split=split)
+            stats = kernels.frame_statistics(
+                key, None, beta_rows, beta_rows=(row0, frame_stride), head_split=split, l1_out=l1_out
+            )
+            return (stats, None) if l1_out else stats
         frames, per_frame = key.shape[0], key.shape[2]
         if kernels.enabled("stats"):
             split = (self.frame_split[0], key.shape[1])
@@ -874,7 +883,11 @@ class OpenVDNLinearBranch(Module):
             value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
 
-        a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride)
+        # A and B left in the statistics cores' L1 for the fused delta solve (no DRAM round trip) unless
+        # OPENVDN_KERNELS leaves out "statsl1".
+        split_scan = kernels.enabled("solve") and kernels.enabled("scan") and kernels.enabled("scan2")
+        stats_l1 = in_l1 and split_scan and kernels.enabled("statsl1")
+        a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride, l1_out=stats_l1)
         if in_l1:
             ttnn.deallocate(features.buffer)
         # alpha and its logs for the state gather straight from all frames' means, in the delta solve's layout, as one
@@ -900,7 +913,6 @@ class OpenVDNLinearBranch(Module):
             alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
         # The one-tile-per-core scan takes the transition already split by the delta solve.
-        split_scan = kernels.enabled("solve") and kernels.enabled("scan") and kernels.enabled("scan2")
         if joint_text:
             ta, tb = text_ab
             transition, injection, text_injection = kernels.delta_solve(
@@ -916,6 +928,8 @@ class OpenVDNLinearBranch(Module):
             transition, injection = kernels.delta_solve(a, b, alpha, max_eig=1.0 + per_frame, split_transition=True)
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
+        if stats_l1 and not a.kept:
+            ttnn.deallocate(a.buffer)
         mark("inverse")
         if split_scan:
             prefix, suffix = kernels.frame_scan_split(transition, injection, text_state=text_state)
