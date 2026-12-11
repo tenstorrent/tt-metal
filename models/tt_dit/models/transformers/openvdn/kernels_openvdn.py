@@ -32,7 +32,7 @@ MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,readout,stats,alpha")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,conv,convkv,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -862,6 +862,184 @@ def conv_spatial(
     ]
     ttnn.generic_op([x, weights, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
+
+
+def conv_kv_pages(sp: torch.Tensor, tm: torch.Tensor) -> torch.Tensor:
+    """The fused k / v kernel's weight pages from the depthwise taps: sp `[C, 1, 5, 5]`, tm `[C, 1, 5]` ->
+    `[1, 1, 32, C]` (bf16 on device), one 32 x 32 tile per 32-channel group g.
+
+    A page is what unpacker 1 writes to SrcB rows 0..63 (face f -> rows 16 f ..): row q < 32 holds the group's
+    channels 0-15 of tap q, row 32 + q channels 16-31, with tap q = 5 i + j (spatial offset (i - 2, j - 2)) for
+    q < 25 and 25 + dt (temporal offset dt - 2) for q < 30. As tile element [r, 32 g + col]: SrcB row
+    16 (2 (r // 16) + col // 16) + r % 16, so tap 16 (col // 16) + r % 16 and channel 32 g + 16 (r // 16) + col % 16."""
+    channels = sp.shape[0]
+    taps = torch.zeros(32, channels, dtype=torch.float32)
+    taps[:25] = sp.reshape(channels, 25).T.float()
+    taps[25:30] = tm.reshape(channels, 5).T.float()
+    r = torch.arange(32).view(32, 1)
+    col = torch.arange(32).view(1, 32)
+    q = 16 * (col // 16) + r % 16  # [32, 32]
+    ch_in_group = 16 * (r // 16) + col % 16
+    groups = channels // TILE
+    ch = (torch.arange(groups).view(groups, 1, 1) * TILE + ch_in_group.unsqueeze(0)).reshape(groups, -1)
+    page = taps[q.reshape(-1).repeat(groups, 1), ch].reshape(groups, 32, 32)
+    return page.permute(1, 0, 2).reshape(1, 1, 32, channels)
+
+
+def conv_kv_features(
+    k: ttnn.Tensor,
+    v: ttnn.Tensor,
+    k_pages: ttnn.Tensor,
+    v_pages: ttnn.Tensor,
+    *,
+    frames: int,
+    frame_size: tuple[int, int],
+    row0: int,
+    frame_stride: int,
+    out: tuple[ttnn.Tensor, ttnn.Tensor] | None = None,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """k and v features in one launch: depthwise 5x5 spatial conv per frame (bf16 result), 5-tap temporal conv over
+    the frames (both zero padded), SiLU, and for k the L2 norm over each head's 128 channels; bf16 out.
+
+    k, v: `[1, 1, R, H 128]` bf16 tiled, frame f's S = gh gw tokens at rows `row0 + f frame_stride ..` (row0 and the
+    stride multiples of 32, stride >= S). k_pages, v_pages: `conv_kv_pages` on device, `[1, 1, 32, H 128]` bf16.
+    Returns `[frames, H, S, 128]` bf16 each, pad rows zero (the layout `conv_temporal_features` writes).
+
+    k cores: one per (head, tile row), the head's 4 channel groups (the L2 norm stays in the core). v cores: the
+    rest, split over the (head, group) streams, each a run of consecutive tile rows of one group. See
+    kernels/conv_kv_compute.cpp."""
+    device = k.device()
+    gh, gw = frame_size
+    S = gh * gw
+    channels = k.shape[-1]
+    heads, rt = channels // 128, math.ceil(S / TILE)
+    assert row0 % TILE == 0 and frame_stride % TILE == 0 and frame_stride >= S
+    assert row0 + (frames - 1) * frame_stride + S <= k.shape[-2] and list(v.shape) == list(k.shape)
+    assert k.dtype == v.dtype == k_pages.dtype == v_pages.dtype == ttnn.bfloat16
+    assert list(k_pages.shape) == [1, 1, TILE, channels] and 2 * gw + 2 <= 96, "the window reaches 96 tokens"
+    grid = device.compute_with_storage_grid_size()
+    n_cores = grid.x * grid.y
+    k_units = heads * rt
+    streams = heads * 4
+    per_stream = (n_cores - k_units) // streams
+    assert per_stream >= 1 and math.ceil(rt / per_stream) <= 5, f"{n_cores} cores are too few for {heads} heads"
+    # Cores in snake order (rows alternately left to right and right to left), so a stream's consecutive cores, which
+    # exchange halos, are next to each other on the NoC, also across grid rows.
+    n_used = k_units + streams * per_stream
+    cores = [ttnn.CoreCoord(x if y % 2 == 0 else grid.x - 1 - x, y) for y in range(grid.y) for x in range(grid.x)]
+    cores = cores[:n_used]
+    _, core_set = _cores(device, n_used)
+    if n_used % grid.x:  # the last, partial grid row is filled right to left when it is odd
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
+    noc = [device.worker_core_from_logical_core(core) for core in cores]
+    if out is None:
+        k_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        v_out = ttnn.empty([frames, heads, S, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        k_out, v_out = out
+        assert list(k_out.shape) == list(v_out.shape) == [frames, heads, S, 128]
+
+    # (core index, head, first group, first row, rows) per core, by stream in core order.
+    k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
+    v_work = []
+    base, extra = divmod(rt, per_stream)
+    for s in range(streams):
+        first = 0
+        for j in range(per_stream):
+            n = base + (1 if j < extra else 0)
+            v_work.append((k_units + s * per_stream + j, s // 4, s % 4, first, n))
+            first += n
+    max_rows = base + (1 if extra else 0)
+    # OPENVDN_CONVKV=1: SFPU and packs on the FPU's thread (conv_kv_compute.cpp); 2 (default): on TRISC2
+    # (conv_kv2_compute.cpp), overlapped with the FPU.
+    compute_source = "conv_kv_compute.cpp" if os.environ.get("OPENVDN_CONVKV", "2") == "1" else "conv_kv2_compute.cpp"
+    # Wrapped rows: 0 left as read (debug), 1 ZeroWrite UNPACR, 2 a row of the zero unit.
+    mask = int(os.environ.get("OPENVDN_CONVKV_MASK", "2"))
+    debug = int(os.environ.get("OPENVDN_CONVKV_DEBUG", "0"))  # timing experiments, see the kernels
+    # Planes CB: planes (3 slots x NG groups x 2 halves x PU units of 4 KB) + the ring (6 frames x MAXR x NG tiles of
+    # 2 KB), sized for the larger of the two kinds of core, + the k stage of v2 (2 x 4 tiles), + one zero unit.
+    plane_tiles = max(
+        3 * ng * 2 * pu * 2 + 7 * maxr * ng for ng, pu, maxr in ((4, 2, 1), (1, math.ceil((max_rows + 6) / 4), max_rows))
+    )
+    zero_unit = (plane_tiles + 8) // 2
+    cb_units = zero_unit + 1
+
+    kernels = []
+    for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
+        ng = 4 if is_k else 1
+        maxr = 1 if is_k else max_rows
+        pu = math.ceil((maxr + 6) / 4)  # 4 KB units per half plane: maxr + 6 tile rows of 1 KB
+        core_list = [cores[i] for i, *_ in work]
+        kernel_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in core_list])
+        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for idx, (i, h, g0, a, n) in enumerate(work):
+            core = cores[i]
+            # Neighbours: the stream's cores whose rows meet the window [a - 3, a + n + 3).
+            nbs = []
+            for d in (-3, -2, -1, 1, 2, 3):
+                if 0 <= idx + d < len(work):
+                    j, hj, gj, aj, nj = work[idx + d]
+                    if (hj, gj) == (h, g0) and aj < a + n + 3 and aj + nj > a - 3:
+                        nbs.append((d, j, aj, nj))
+            args = [x.buffer_address(), pages.buffer_address(), h, g0, a, n, row0 // TILE, frame_stride // TILE]
+            args.append(len(nbs))
+            for d, j, aj, nj in nbs:
+                args += [d & 0xFFFFFFFF, noc[j].x, noc[j].y, aj, nj]
+            reader_rt[core.x][core.y] = args
+            writer_rt[core.x][core.y] = [out.buffer_address(), h, g0, a, n]
+            compute_rt[core.x][core.y] = [a, n]
+        kernels += [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/conv_kv_reader.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=kernel_set,
+                compile_time_args=[frames, channels // TILE, S, ng, pu, cb_units, debug] + _accessor_args(x, pages),
+                runtime_args=reader_rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=kernel_set,
+                compile_time_args=[frames, heads, rt, S, ng, debug] + _accessor_args(out),
+                runtime_args=writer_rt,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/{compute_source}",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=kernel_set,
+                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug],
+                runtime_args=compute_rt,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=True,
+                ),
+            ),
+        ]
+
+    def sync_cb(index: int, pages: int) -> ttnn.CBDescriptor:
+        return ttnn.CBDescriptor(
+            total_size=16 * pages,
+            core_ranges=core_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=16)],
+        )
+
+    cbs = [
+        _cb(1, ttnn.bfloat16, 2 * cb_units, core_set),
+        _cb(2, ttnn.bfloat16, 6, core_set),  # weight pages + v2's two 1 / norm tiles
+        sync_cb(3, 3),  # frame slots
+        sync_cb(4, 7),  # ring frames (v1 uses 6)
+        sync_cb(5, 2),  # v2: k stage
+        _cb(16, ttnn.bfloat16, 8, core_set),  # out
+    ]
+    # Ready (0..5) and done (6..11) per neighbour offset, see kernels/conv_kv_reader.cpp.
+    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(12)]
+    io = [k, v, k_pages, v_pages, k_out, v_out]
+    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs))
+    return k_out, v_out
 
 
 def readout(
