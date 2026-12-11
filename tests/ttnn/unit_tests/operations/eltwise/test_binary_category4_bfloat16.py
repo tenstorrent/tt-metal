@@ -276,6 +276,15 @@ def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
         assert torch.equal(result[kept], golden[kept]), f"ldexp(tensor, {scalar}): every result flushes or is inf"
 
 
+def test_ldexp_mixed_dtype_rejected(device):
+    """LDEXP takes same-dtype pairs only, so every accepted pair reaches the fused kernel rather than EXP2 and a
+    multiply."""
+    tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
+    tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
+    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+        ttnn.ldexp(tt_a, tt_b)
+
+
 def test_ldexp_bfloat8_b(device):
     """bfloat8_b operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact product of the
     values the operands hold, written as bfloat16."""
@@ -692,6 +701,7 @@ def _check_prelu_scalar(input_a, golden, result):
         (ttnn.ldexp, "ldexp", -126.0),
         (ttnn.ldexp, "ldexp", 127.0),
         (ttnn.ldexp_, "ldexp", 1.0),
+        (ttnn.ldexp, "ldexp", 0.3),
         (ttnn.ldexp, "ldexp", -127.5),
         (ttnn.ldexp, "ldexp", 200.25),
         (ttnn.ldexp_, "ldexp", -200.0),

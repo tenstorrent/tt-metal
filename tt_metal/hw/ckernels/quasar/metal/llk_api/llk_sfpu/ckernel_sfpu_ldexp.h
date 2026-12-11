@@ -14,6 +14,9 @@
 
 namespace ckernel::sfpu {
 
+// The Wormhole and Blackhole kernel, unchanged, so that api/compute/ldexp.h builds for Quasar. Quasar's ldexp runs
+// through its experimental binary_ng, which never calls ldexp_binary_tile, and this copy has not run on Quasar.
+
 // ldexp(a, b) = a * 2^b, without forming 2^b on its own. 2^b alone leaves the float range for b < -126 and
 // b >= 128 although a * 2^b can still be a normal value (a = max bfloat16, b = -127.5 gives 1.4).
 //
