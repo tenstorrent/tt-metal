@@ -54,7 +54,9 @@ LOW_PRECISION_OPTIONS = (
     "lofi_readout", "lofi_alpha", "lofi_solve", "lofi_scan",
     "conv_fid2",  # a1's two-phase FPU conv (conv_kv_*)
 )  # fmt: skip
-LOW_PRECISION_DEFAULT = ("pack_round", "sfpu_deg3")
+# Traced block A/B (job 273005, 3 rounds): only fid_solve gained (-0.095 ms); lofi_solve the same time at twice its
+# error; the others within noise or slower.
+LOW_PRECISION_DEFAULT = ("fid_solve",)
 
 
 def low_precision(option: str) -> bool:
