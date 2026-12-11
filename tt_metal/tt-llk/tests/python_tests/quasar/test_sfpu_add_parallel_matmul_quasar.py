@@ -9,6 +9,7 @@ TRISC3: UNP_S x2 -> SrcS -> add -> PACK1 -> buffer_Res.
 Both outputs verified after a single configuration.run().
 """
 
+import os
 from collections import defaultdict
 
 import pytest
@@ -382,8 +383,12 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(Transpose.No),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
-            SFPU_IMPL(SfpuImpl.Sfpi),
+            # The float add runs the SFPLOADMACRO variant; the raw TTI add runs under DISABLE_SFPLOADMACRO.
+            SFPU_IMPL(
+                SfpuImpl.Tti
+                if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1"
+                else SfpuImpl.LoadMacro
+            ),
         ]
         + list(extra_templates),
         "runtimes": [

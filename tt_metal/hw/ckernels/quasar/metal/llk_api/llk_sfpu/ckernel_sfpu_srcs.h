@@ -48,6 +48,11 @@ struct SrcsLayout {
     /** @brief Slot of input @p index: inputs fill the slices in order. */
     static constexpr int input(const int index) { return index * ops; }
 
+    /** @brief SFPLOAD/SFPSTORE address of SrcS slot @p slot. */
+    static constexpr std::uint32_t srcs_addr(const int slot) {
+        return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
+    }
+
     // SrcS register format (unpack destination = pack source) implied by the layout.
     static constexpr DataFormat format = LAYOUT == sfpi::DataLayout::F32    ? DataFormat::Float32
                                          : LAYOUT == sfpi::DataLayout::I32  ? DataFormat::Int32
@@ -172,7 +177,8 @@ private:
 template <typename MATH>
 inline constexpr bool srcs_has_loadmacro = false;
 
-/** @brief SrcS implementation an op gets by default: Sfpi, or Tti where a raw TTI version is set next to its math. */
+/** @brief SrcS implementation an op gets by default: Sfpi, or the one set next to its math (LoadMacro, or Tti for a raw
+ *         TTI version). */
 template <typename MATH>
 inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
 

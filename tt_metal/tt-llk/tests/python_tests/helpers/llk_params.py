@@ -568,6 +568,7 @@ class SfpuImpl(Enum):
 
     Sfpi = "Sfpi"
     LoadMacro = "LoadMacro"
+    Tti = "Tti"
 
 
 class DstRoundingMode(Enum):
