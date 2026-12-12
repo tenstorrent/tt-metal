@@ -32,14 +32,13 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.fidelity im
 )
 from helpers.golden_generator.heavyweight.operations.pipelines.matmul import (
     K_FACE_DIM,
-    K_FACES,
-    TILE_DIM,
     face_order_permutation,
     k_face_indices,
-    tilize_kwargs,
+    k_faces,
 )
 from helpers.llk_params import format_dict
 from helpers.pack import pack_bfp2_b, pack_bfp4_b, pack_bfp8_b, pack_fp8_e4m3
+from helpers.tile_constants import SUPPORTED_TILE_SIZES
 from helpers.tilize_untilize import untilize_block
 from helpers.unpack import (
     unpack_bfp2_b,
@@ -445,34 +444,50 @@ def test_an_integer_dest_has_no_flush_floor():
 # The matmul's face permutation, against the tilize helpers
 
 
+@pytest.mark.parametrize("dims", SUPPORTED_TILE_SIZES)
 @pytest.mark.parametrize("distribution", DISTRIBUTIONS)
-def test_the_face_permutation_is_the_tilize_helpers_on_real_data(distribution):
-    """The permutation is captured once by running an ``arange`` through the
-    helpers, which makes it an index map. An index map can be correct for the
-    integers that built it and still be applied wrongly, so this applies it to
-    real values and compares against the helpers."""
-    values = _distribution(distribution)
-    to_logical, to_face_order = face_order_permutation()
+def test_the_face_permutation_is_the_tilize_helpers_on_real_data(distribution, dims):
+    """The permutation is an index map built from the tile shape. An index map
+    can be correct for the integers that built it and still be applied
+    wrongly, so this applies it to real values and compares against the
+    helpers, for every tile shape they take."""
+    values = _distribution(distribution)[: dims[0] * dims[1]]
+    to_logical, to_face_order = face_order_permutation(dims)
     expected = untilize_block(
-        values, stimuli_format=DataFormat.Float32, **tilize_kwargs()
+        values,
+        stimuli_format=DataFormat.Float32,
+        dimensions=list(dims),
+        tile_dimensions=list(dims),
     ).flatten()
     assert torch.equal(values[to_logical], expected)
     assert torch.equal(values[to_logical][to_face_order], values)
 
 
-def test_the_k_face_windows_cover_the_tile_exactly_once():
-    """Each MVMUL takes a 32x16 window of one operand and a 16x32 window of the
-    other. Together the K faces have to be the whole tile, with nothing read
-    twice, or a product silently drops or double-counts an inner term."""
-    seen_b, seen_a = [], []
-    for k_face in range(K_FACES):
-        b_index, a_index = k_face_indices(k_face)
-        assert b_index.shape == (TILE_DIM, K_FACE_DIM)
-        assert a_index.shape == (K_FACE_DIM, TILE_DIM)
-        seen_b.append(b_index.flatten())
+@pytest.mark.parametrize(
+    "dims_A, dims_B",
+    [
+        ((32, 32), (32, 32)),
+        ((16, 16), (16, 16)),
+        ((32, 16), (16, 32)),
+        ((1, 32), (32, 16)),
+        ((8, 32), (32, 32)),
+        ((32, 32), (32, 16)),
+    ],
+)
+def test_the_k_face_windows_cover_the_tile_exactly_once(dims_A, dims_B):
+    """Each MVMUL takes a 16-wide window of A's columns and the matching
+    16-tall window of B's rows. Together the K faces have to be the whole of
+    both tiles, with nothing read twice, or a product silently drops or
+    double-counts an inner term."""
+    seen_a, seen_b = [], []
+    for k_face in range(k_faces(dims_A)):
+        a_index, b_index = k_face_indices(dims_A, dims_B, k_face)
+        assert a_index.shape == (dims_A[0], K_FACE_DIM)
+        assert b_index.shape == (K_FACE_DIM, dims_B[1])
         seen_a.append(a_index.flatten())
-    for seen in (torch.cat(seen_b), torch.cat(seen_a)):
-        assert torch.equal(seen.sort().values, torch.arange(TILE_DIM * TILE_DIM))
+        seen_b.append(b_index.flatten())
+    for seen, dims in ((torch.cat(seen_a), dims_A), (torch.cat(seen_b), dims_B)):
+        assert torch.equal(seen.sort().values, torch.arange(dims[0] * dims[1]))
 
 
 # ---------------------------------------------------------------------------

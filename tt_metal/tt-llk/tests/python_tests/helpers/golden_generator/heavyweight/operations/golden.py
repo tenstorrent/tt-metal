@@ -193,6 +193,16 @@ class Golden:
             )
         return layout
 
+    def operand_geometry(
+        self, layout: object, geometry: Geometry, operand: int
+    ) -> Geometry:
+        """Operand `operand`'s tile shape in L1. The run's unless `layout` sets it."""
+        return geometry
+
+    def output_geometry(self, layout: object, geometry: Geometry) -> Geometry:
+        """The tile shape of the output in L1. The run's, unless `layout` sets it."""
+        return geometry
+
     @staticmethod
     def source(operand: int, tile: int = 0) -> In:
         """Register holding one tile of one operand's L1 buffer."""
@@ -229,6 +239,7 @@ class Golden:
         """One unpack step, L1 -> `register`."""
         l1_format = cfg.in_formats[index]
         fmt = src_format or self._default_src_format(cfg, index)
+        geometry = self.operand_geometry(cfg.layout, cfg.geometry, index)
         # Attribute references, not string names, so a rename fails at lint time.
         unpack = {
             Reg.SRC_A: self.blocks.l1_to_srcA,
@@ -237,7 +248,7 @@ class Golden:
 
         def run(regs: Registers) -> None:
             regs[into] = unpack(
-                regs[source], l1_format, fmt, transpose=transpose, geometry=cfg.geometry
+                regs[source], l1_format, fmt, transpose=transpose, geometry=geometry
             )
 
         name = f"l1_to_{register}({source})"
@@ -307,6 +318,7 @@ class Golden:
         """Unpack the L1 buffer in `source` into srcS."""
         l1_format = cfg.in_formats[index]
         dest_acc = cfg.dest_format in DEST_32_BIT_FORMATS
+        geometry = self.operand_geometry(cfg.layout, cfg.geometry, index)
 
         def run(regs: Registers) -> None:
             regs[into] = self.blocks.l1_to_srcS(
@@ -314,7 +326,7 @@ class Golden:
                 l1_format,
                 src_format,
                 dest_acc=dest_acc,
-                geometry=cfg.geometry,
+                geometry=geometry,
             )
 
         return Step(f"l1_to_srcS({source})", run, reads=(source,), writes=(into,))
@@ -330,6 +342,7 @@ class Golden:
         l1_format = cfg.in_formats[index]
         # From the Dest format, or a 32-bit Dest is refused as a widening.
         dest_acc = cfg.dest_format in DEST_32_BIT_FORMATS
+        geometry = self.operand_geometry(cfg.layout, cfg.geometry, index)
 
         def run(regs: Registers) -> None:
             regs[into] = self.blocks.l1_to_dest(
@@ -337,7 +350,7 @@ class Golden:
                 l1_format,
                 cfg.dest_format,
                 dest_acc=dest_acc,
-                geometry=cfg.geometry,
+                geometry=geometry,
             )
 
         return Step(f"l1_to_dest({source})", run, reads=(source,), writes=(into,))
@@ -366,6 +379,7 @@ class Golden:
         self, cfg: OpConfig, into: Slot = Out(), source: Slot = Dest()
     ) -> Step:
         """Pack Dest out to the L1 buffer `into`, with the packer's effects."""
+        geometry = self.output_geometry(cfg.layout, cfg.geometry)
 
         def run(regs: Registers) -> None:
             regs[into] = self.blocks.dest_to_l1(
@@ -376,7 +390,7 @@ class Golden:
                 relu_threshold=cfg.pack.relu_threshold,
                 edge_mask=cfg.pack.edge_mask,
                 stoch_rnd=cfg.pack.stoch_rnd,
-                geometry=cfg.geometry,
+                geometry=geometry,
             )
 
         return Step(f"dest_to_l1({into})", run, reads=(source,), writes=(into,))
@@ -527,16 +541,27 @@ class Golden:
         *,
         num_faces: int = MAX_NUM_FACES,
         face_r_dim: int = MAX_FACE_R_DIM,
+        layout: Optional[object] = None,
     ) -> List[bytes]:
-        """Each operand's dense L1 image, for both :meth:`run` and ``StimuliConfig``."""
+        """Each operand's dense L1 image, for both :meth:`run` and ``StimuliConfig``.
+
+        Pass the `layout` given to :meth:`run`, as it can set the tile shapes.
+        """
         if isinstance(stimuli, torch.Tensor):
             stimuli = [stimuli]
         if isinstance(in_formats, DataFormat):
             in_formats = [in_formats] * len(stimuli)
+        layout = self._resolve_layout(layout)
         geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
         return [
-            bytes(self.blocks.pack_to_l1(tensor, fmt, geometry=geometry))
-            for tensor, fmt in zip(stimuli, in_formats)
+            bytes(
+                self.blocks.pack_to_l1(
+                    tensor,
+                    fmt,
+                    geometry=self.operand_geometry(layout, geometry, operand),
+                )
+            )
+            for operand, (tensor, fmt) in enumerate(zip(stimuli, in_formats))
         ]
 
     @staticmethod
@@ -579,8 +604,12 @@ class Golden:
         layout = self._resolve_layout(layout)
         geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
         formats = self._expand_formats(in_formats, len(stimuli))
+        operand_geometry = [
+            self.operand_geometry(layout, geometry, operand)
+            for operand in range(len(stimuli))
+        ]
         operand_tiles = [
-            self._operand_tiles(i, values, fmt, geometry)
+            self._operand_tiles(i, values, fmt, operand_geometry[i])
             for i, (values, fmt) in enumerate(zip(stimuli, formats))
         ]
         tiles_per_output, output_tiles = self.tile_grid(layout, operand_tiles)
@@ -598,20 +627,22 @@ class Golden:
         )
         # Only a tensor's layout needs inferring.
         dense_layout = dense_layout or all(is_l1_image(v) for v in stimuli)
-        for count in operand_tiles:
-            check_source_layout(count, geometry, dense_layout)
+        for count, tile_geometry in zip(operand_tiles, operand_geometry):
+            check_source_layout(count, tile_geometry, dense_layout)
 
         regs = Registers()
-        for operand, (values, fmt, count) in enumerate(
-            zip(stimuli, in_formats, operand_tiles)
+        for operand, (values, fmt, count, tile_geometry) in enumerate(
+            zip(stimuli, in_formats, operand_tiles, operand_geometry)
         ):
             # Packed once and sliced. A tile's bytes do not depend on its neighbours.
             image = (
                 values
                 if is_l1_image(values)
-                else self.blocks.pack_to_l1(values, fmt, geometry=geometry)
+                else self.blocks.pack_to_l1(values, fmt, geometry=tile_geometry)
             )
-            tile_bytes = tile_bytes_for(fmt, geometry.num_faces, geometry.face_r_dim)
+            tile_bytes = tile_bytes_for(
+                fmt, tile_geometry.num_faces, tile_geometry.face_r_dim
+            )
             for tile in range(count):
                 regs[self.source(operand, tile)] = image[
                     tile * tile_bytes : (tile + 1) * tile_bytes
@@ -639,7 +670,9 @@ class Golden:
             if dest_out is not None:
                 dest_out.append(regs[Dest(tile)].flatten().float())
         return flush_output_subnormals(
-            self.blocks.unpack_from_l1(packed, out_format, geometry=geometry),
+            self.blocks.unpack_from_l1(
+                packed, out_format, geometry=self.output_geometry(layout, geometry)
+            ),
             out_format,
         )
 
