@@ -72,7 +72,7 @@ constexpr uint32_t k_receiver_pkts_sent_address = 0xffb5c000;
 // Each ERISC's edm_status and log, which the test places in the captured L1.
 constexpr std::array<uint32_t, 2> k_edm_status_addresses = {0x200, 0x210};
 constexpr std::array<uint32_t, 2> k_log_addresses = {0x400, 0x600};
-constexpr manifest::EthCoreL1 k_l1{.address = 0, .size_bytes = 0x800};
+constexpr manifest::L1Range k_l1{.address = 0, .size_bytes = 0x800};
 
 // E0 with the channel progress log on both its ERISCs, captured once: its L1 holding each ERISC's status and log, and
 // its sender's free_slots and VC0 receiver's pkts_sent registers.

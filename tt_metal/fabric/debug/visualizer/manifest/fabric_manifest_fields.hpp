@@ -514,7 +514,8 @@ struct SourceTable<RouterFields> {
             {
                 .member = "channel_progress_log",
                 .source =
-                    CompileTimeArg{"CHANNEL_PROGRESS_LOG_L1_ADDRESS", ArgIndex::NONE, "ENABLE_CHANNEL_PROGRESS_LOG"},
+                    CompileTimeArg{
+                        "CHANNEL_PROGRESS_LOG_L1_ADDRESS", ArgIndex::NONE, EmittedWhen{"ENABLE_CHANNEL_PROGRESS_LOG"}},
                 .category = DIAGNOSTICS,
                 .active_when = "channel_progress_log_enabled",
             },

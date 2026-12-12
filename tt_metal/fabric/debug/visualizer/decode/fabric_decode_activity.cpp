@@ -68,14 +68,14 @@ DynamicStatistics get_heartbeat_statistic(HeartbeatSide side) {
 // Whether `erisc` runs `side`'s step. Each ERISC moves only the heartbeat of a side it runs: in a router split over two
 // ERISCs, one runs the senders and the other the receivers. An ERISC runs a side when it services a channel there.
 bool runs_heartbeat_side(const manifest::Router& router, uint32_t erisc, HeartbeatSide side) {
-    const auto services = [&](const auto& channels_by_vc) {
-        return std::ranges::any_of(channels_by_vc, [&](const auto& channels) {
-            return std::ranges::any_of(channels, [&](const auto& channel) {
-                return std::ranges::find(channel.serviced_by_eriscs, erisc) != channel.serviced_by_eriscs.end();
-            });
+    const auto services = [&](const auto& channels) {
+        return std::ranges::any_of(channels, [&](const auto& channel) {
+            return std::ranges::find(channel.serviced_by_eriscs, erisc) != channel.serviced_by_eriscs.end();
         });
     };
-    return side == HeartbeatSide::TX ? services(router.channels.senders) : services(router.channels.receivers);
+    return std::ranges::any_of(router.vcs, [&](const manifest::RouterVc& vc) {
+        return side == HeartbeatSide::TX ? services(vc.senders) : services(vc.receivers);
+    });
 }
 
 // Each side of each of the router's ERISCs, from the telemetry area's reads.

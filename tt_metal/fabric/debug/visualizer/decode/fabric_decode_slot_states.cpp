@@ -100,10 +100,14 @@ std::optional<uint32_t> find_slot_index(const manifest::RingBuffer& ring_buffer,
 // The channel's compact index, as the kernel indexes its channels and the log its records: its index on its VC, after
 // every lower VC's channels (RouterVcShape::flat_sender_id, flat_receiver_id).
 template <typename Channel>
-uint32_t find_compact_index(const std::vector<std::vector<Channel>>& channels_by_vc, uint32_t vc, uint32_t channel) {
+uint32_t find_compact_index(
+    const std::vector<manifest::RouterVc>& vcs,
+    std::vector<Channel> manifest::RouterVc::* channels_member,
+    uint32_t vc,
+    uint32_t channel) {
     uint32_t compact = channel;
     for (uint32_t lower = 0; lower < vc; ++lower) {
-        compact += channels_by_vc[lower].size();
+        compact += (vcs[lower].*channels_member).size();
     }
     return compact;
 }
@@ -111,16 +115,17 @@ uint32_t find_compact_index(const std::vector<std::vector<Channel>>& channels_by
 SenderSlots find_sender_slots(
     const RouterCapture& capture,
     const manifest::SenderChannel& sender,
-    uint32_t erisc,
+    bool first_level_ack,
     uint32_t compact,
     const EriscLog& erisc_log) {
-    SenderSlots slots{.credit_mode = describe_credit_mode(sender.fields.at(erisc).first_level_ack)};
+    SenderSlots slots{.credit_mode = describe_credit_mode(first_level_ack)};
     slots.free_slots = read_count_register(capture, sender.fields, &manifest::SenderChannelFields::free_slots);
     if (const auto* reason = std::get_if<SlotsUnknownReason>(&erisc_log)) {
         slots.state = *reason;
         return slots;
     }
-    const SenderChannelProgressRecord& logged = std::get<RouterChannelProgressLog>(erisc_log).sender_channels.at(compact);
+    const SenderChannelProgressRecord& logged =
+        std::get<RouterChannelProgressLog>(erisc_log).sender_channels.at(compact);
     slots.record = logged;
     if (!slots.free_slots.has_value()) {
         slots.state = SlotsUnknownReason::REGISTER_UNREAD;
@@ -267,6 +272,7 @@ std::optional<RouterSlots> analyze_slot_states(
     const RouterCapture& capture, const manifest::ManifestFacts& facts, std::vector<Finding>& findings) {
     const manifest::Router& router = capture.get_router();
     std::vector<std::optional<EriscLog>> logs_by_erisc;
+    logs_by_erisc.reserve(router.fields.size());
     for (const manifest::RouterFields& fields : router.fields) {
         logs_by_erisc.push_back(read_erisc_log(capture, fields));
     }
@@ -286,18 +292,23 @@ std::optional<RouterSlots> analyze_slot_states(
     };
 
     RouterSlots slots;
-    const auto& senders = router.channels.senders;
-    slots.senders.resize(senders.size());
-    for (uint32_t vc = 0; vc < senders.size(); ++vc) {
-        slots.senders[vc].resize(senders[vc].size());
-        for (uint32_t channel = 0; channel < senders[vc].size(); ++channel) {
-            const manifest::SenderChannel& sender = senders[vc][channel];
+    slots.senders.resize(router.vcs.size());
+    slots.receivers.resize(router.vcs.size());
+    for (uint32_t vc = 0; vc < router.vcs.size(); ++vc) {
+        const manifest::RouterVc& router_vc = router.vcs[vc];
+        slots.senders[vc].resize(router_vc.senders.size());
+        for (uint32_t channel = 0; channel < router_vc.senders.size(); ++channel) {
+            const manifest::SenderChannel& sender = router_vc.senders[channel];
             const std::optional<uint32_t> erisc = find_channel_erisc(sender.serviced_by_eriscs);
             if (!sender.ring_buffer.has_value() || !erisc.has_value()) {
                 continue;
             }
             SenderSlots& sender_slots = slots.senders[vc][channel].emplace(find_sender_slots(
-                capture, sender, *erisc, find_compact_index(senders, vc, channel), *logs_by_erisc[*erisc]));
+                capture,
+                sender,
+                router_vc.fields.at(*erisc).first_level_ack,
+                find_compact_index(router.vcs, &manifest::RouterVc::senders, vc, channel),
+                *logs_by_erisc[*erisc]));
             if (std::optional<Finding> finding = find_slot_finding(
                     channel_path({.is_receiver = false, .vc = vc, .channel = channel}),
                     sender_slots.state,
@@ -305,13 +316,9 @@ std::optional<RouterSlots> analyze_slot_states(
                 findings.push_back(std::move(*finding));
             }
         }
-    }
-    const auto& receivers = router.channels.receivers;
-    slots.receivers.resize(receivers.size());
-    for (uint32_t vc = 0; vc < receivers.size(); ++vc) {
-        slots.receivers[vc].resize(receivers[vc].size());
-        for (uint32_t channel = 0; channel < receivers[vc].size(); ++channel) {
-            const manifest::ReceiverChannel& receiver = receivers[vc][channel];
+        slots.receivers[vc].resize(router_vc.receivers.size());
+        for (uint32_t channel = 0; channel < router_vc.receivers.size(); ++channel) {
+            const manifest::ReceiverChannel& receiver = router_vc.receivers[channel];
             const std::optional<uint32_t> erisc = find_channel_erisc(receiver.serviced_by_eriscs);
             if (!receiver.ring_buffer.has_value() || !erisc.has_value()) {
                 continue;
@@ -323,7 +330,7 @@ std::optional<RouterSlots> analyze_slot_states(
                 receiver,
                 where,
                 *erisc,
-                find_compact_index(receivers, vc, channel),
+                find_compact_index(router.vcs, &manifest::RouterVc::receivers, vc, channel),
                 *logs_by_erisc[*erisc]));
             if (std::optional<Finding> finding = find_slot_finding(
                     channel_path(where),
