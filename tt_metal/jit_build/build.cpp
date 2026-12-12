@@ -314,6 +314,10 @@ void JitBuildEnv::init(
         "-std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval "
         // Ban dynamic initializations, via a check we've added
         "-ftt-no-dyninit "
+        // CI-ONLY BRANCH (LLK 2.0 regen, not for a PR): tt_metal/sfpi-version points at the prerelease
+        // 0b10-ivan-rebuild. Its compiler needs these kernel flags (pattern of commit 59dc363cb5); the stock
+        // compiler does not know them.
+        "-mno-tt-tensix-dead-config-exit -fdisable-tree-rvtt_version "
         // Rely on Link Time Optimization (removes globally unreachable code).
         // Partitioning and job count are pinned rather than left to -flto=auto: the JIT
         // scheduler already builds ~30 kernels at once, and with no make jobserver to
