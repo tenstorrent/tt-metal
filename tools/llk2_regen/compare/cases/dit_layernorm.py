@@ -16,6 +16,9 @@ sets, one case suffix each:
 Ring cases need a 4-chip mesh (ttsim bh_x4 with --mesh 2x2 --fabric FABRIC_1D): N = 1088 is 34 tile rows -> 34
 workers (the traced CT args), N = 2176 gives two rows per worker (the row loop). TP-1 cases (cluster_axis None: the
 local-stat branch) run on one chip (the P150) at the traced per-device shape: a proxy for board timing.
+ring_shift_* cases give the two shards different means (and variances): the ring combine's between-shard term then
+carries the variance, which the N(0, 1) cases leave at ~1e-4 of it. ring_*_16384 run the traced per-device token
+count on the ring (15-16 rows per worker).
 REGEN_DIT_NEG=1 (B side only, negative control) scales the weight B reads by 1.05, so B must fail.
 """
 from __future__ import annotations
@@ -53,7 +56,7 @@ def _to_torch(out, ring):
     return ttnn.to_torch(out)
 
 
-def _ln_case(dev, seed, n, ring, form, nonfinite=False):
+def _ln_case(dev, seed, n, ring, form, nonfinite=False, shift=None):
     mesh_shape = tuple(dev.shape) if ring else (1, 1)
     cols = mesh_shape[1] if ring else 1
     h_total = H_PER_DEVICE * cols
@@ -62,6 +65,18 @@ def _ln_case(dev, seed, n, ring, form, nonfinite=False):
     aff_shape = [1, 1, 1, h_total] if fp32_affine else [1, h_total]
     aff_dtype = ttnn.float32 if fp32_affine else ttnn.bfloat16
     x_t = generate({"shape": [1, 1, n, h_total], "dist": "activation"}, seed, 0)
+    if shift == "flat":
+        # Every row ~ 1 + 0.01 N(0, 1), device 1's half of the gathered row (columns H..2H) + 1: the shard means
+        # differ by 1, so the row variance is ~all between-shard term ((m0 - m1)^2 / 4 = 0.25 vs 1e-4 within).
+        x_t = 1.0 + 0.01 * x_t
+        x_t[..., H_PER_DEVICE:] += 1.0
+    elif shift == "rows":
+        # Per-row mean m_r ~ 3 N(0, 1) on both halves; device 1's half scaled by 2 and offset by d_r ~ 2 N(0, 1):
+        # unequal shard means and unequal shard variances, both varying per row.
+        m_r = 3.0 * generate({"shape": [1, 1, n, 1], "dist": "normal", "params": {"mean": 0.0, "std": 1.0}}, seed, 3)
+        d_r = 2.0 * generate({"shape": [1, 1, n, 1], "dist": "normal", "params": {"mean": 0.0, "std": 1.0}}, seed, 4)
+        x_t = x_t + m_r
+        x_t[..., H_PER_DEVICE:] = 2.0 * x_t[..., H_PER_DEVICE:] - m_r + d_r
     if nonfinite:
         # inf / -inf / nan in three rows (one element each, on either half of the gathered row): those rows' Welford
         # stats go nonfinite on every device of the ring; every other row must stay finite.
@@ -134,6 +149,7 @@ def _ln_case(dev, seed, n, ring, form, nonfinite=False):
         "mesh": list(mesh_shape),
         "eps": EPS,
         "nonfinite_inputs": nonfinite,
+        "shard_shift": shift,
     }
     return {"run": run, "launch": launch, "meta": meta, "tolerance_class": "composite"}
 
@@ -157,6 +173,33 @@ def ring_f32aff_2176(dev, seed):  # 68 tile rows over 34 workers: two rows per w
 
 def ring_nonfinite_f32aff_1088(dev, seed):  # inf / -inf / nan inputs through the Welford stats and the ring combine
     return _ln_case(dev, seed, 1088, ring=True, form="f32aff", nonfinite=True)
+
+
+# Unequal shard means: the ring combine's between-shard term carries the variance (the N(0, 1) cases above have
+# equal shard means, so that term is ~1e-4 of the variance there and a broken combine would pass the tolerance).
+def ring_shift_flat_f32aff_1088(dev, seed):
+    return _ln_case(dev, seed, 1088, ring=True, form="f32aff", shift="flat")
+
+
+def ring_shift_rows_f32aff_1088(dev, seed):
+    return _ln_case(dev, seed, 1088, ring=True, form="f32aff", shift="rows")
+
+
+def ring_shift_rows_bf16aff_1088(dev, seed):
+    return _ln_case(dev, seed, 1088, ring=True, form="bf16aff", shift="rows")
+
+
+def ring_shift_rows_f32out_1088(dev, seed):
+    return _ln_case(dev, seed, 1088, ring=True, form="f32out", shift="rows")
+
+
+# The traced per-device token count on the ring: 512 tile rows over 34 workers (15-16 rows each).
+def ring_f32aff_16384(dev, seed):
+    return _ln_case(dev, seed, 16384, ring=True, form="f32aff")
+
+
+def ring_shift_rows_f32aff_16384(dev, seed):
+    return _ln_case(dev, seed, 16384, ring=True, form="f32aff", shift="rows")
 
 
 # ---- TP 1 (one chip), the local-stat branch: the board proxy at the traced per-device shape ----

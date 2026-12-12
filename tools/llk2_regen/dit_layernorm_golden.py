@@ -22,7 +22,9 @@ H, EPS, SEED = 2560, 1e-6, 42
 
 
 def golden(case):
-    _, form, n = case.split("_")
+    parts = case.split("_")
+    form, n = parts[-2], parts[-1]
+    shift = parts[2] if parts[1] == "shift" else None
     ring = case.startswith("ring")
     n = int(n)
     cols = 2 if ring else 1
@@ -32,6 +34,14 @@ def golden(case):
     x = generate({"shape": [1, 1, n, ht], "dist": "activation"}, SEED, 0)
     w = 1.0 + generate({"shape": aff_shape, "dist": "normal", "params": {"mean": 0.0, "std": 0.1}}, SEED, 1)
     b = generate({"shape": aff_shape, "dist": "normal", "params": {"mean": 0.0, "std": 0.1}}, SEED, 2)
+    if shift == "flat":  # as the case file: float32 on the host, then bf16 on the device
+        x = 1.0 + 0.01 * x
+        x[..., H:] += 1.0
+    elif shift == "rows":
+        m_r = 3.0 * generate({"shape": [1, 1, n, 1], "dist": "normal", "params": {"mean": 0.0, "std": 1.0}}, SEED, 3)
+        d_r = 2.0 * generate({"shape": [1, 1, n, 1], "dist": "normal", "params": {"mean": 0.0, "std": 1.0}}, SEED, 4)
+        x = x + m_r
+        x[..., H:] = 2.0 * x[..., H:] - m_r + d_r
     x = x.to(torch.bfloat16).double().reshape(n, ht)
     aff = torch.float32 if fp32_aff else torch.bfloat16
     w = w.to(aff).double().reshape(1, ht)
