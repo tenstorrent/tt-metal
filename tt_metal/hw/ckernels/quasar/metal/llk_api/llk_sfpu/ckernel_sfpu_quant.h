@@ -422,6 +422,7 @@ struct QuantMath {
 
     // The init leaves: vConstFloatPrgm0 = RNE_MAGIC + zp_hi, vConstIntPrgm1 = bits(t) + QUANT_CLAMP_HI,
     // vConstFloatPrgm2 = requant's input zero point or dequant's negated zero point (quant leaves it free).
+    static constexpr bool init_takes_values = true;
 
     // Programs one constant; nothing may issue the cycle after SFPCONFIG.
     template <typename Const, typename Value>

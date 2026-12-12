@@ -19,6 +19,9 @@ namespace ckernel::sfpu {
 /** @brief Float binop with a scalar math policy: binop(x, scalar), or scalar - x for RSUB; shared by Dest and SrcS. */
 template <int BINOP_MODE, bool IS_FP32>
 struct BinopWithScalarMath {
+    static_assert(
+        BINOP_MODE == ADD || BINOP_MODE == SUB || BINOP_MODE == MUL || BINOP_MODE == DIV || BINOP_MODE == RSUB,
+        "BinopWithScalarMath supports ADD, SUB, MUL, DIV and RSUB");
     using value_type = sfpi::vFloat;
 
     // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.

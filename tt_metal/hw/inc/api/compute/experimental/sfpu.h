@@ -201,21 +201,6 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
         }
     }();
 };
-
-// Ops whose constants a separate init programs from run-time values (init_fmod, init_remainder, QuantMath::init).
-// SfpuOp::init() takes no values, so tile() would compute with whatever an earlier op left in those constants.
-template <typename OP>
-inline constexpr bool sfpu_op_init_takes_values = false;
-template <>
-inline constexpr bool sfpu_op_init_takes_values<op::Fmod> = true;
-template <>
-inline constexpr bool sfpu_op_init_takes_values<op::Remainder> = true;
-template <sfpi::DataLayout TO>
-inline constexpr bool sfpu_op_init_takes_values<op::Quant<TO>> = true;
-template <>
-inline constexpr bool sfpu_op_init_takes_values<op::Requant> = true;
-template <>
-inline constexpr bool sfpu_op_init_takes_values<op::Dequant> = true;
 #endif
 
 #ifdef TRISC_ISOLATE_SFPU
@@ -303,6 +288,9 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     ALWI static void tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, [[maybe_unused]] VALUES... values) {
 #ifdef TRISC_MATH
         static_assert(inputs <= 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
 #endif
         MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode, values...)));
     }
@@ -334,6 +322,9 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         [[maybe_unused]] VALUES... values) {
 #ifdef TRISC_MATH
         static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
 #endif
         MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode, values...)));
     }
@@ -344,7 +335,8 @@ private:
     static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
-        !detail::sfpu_op_init_takes_values<OP>, "SfpuOp::init() cannot pass the values the init of this op takes");
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, layout>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
     static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
     using Op = sfpu::dest_op_t<OP, layout>;
 #endif
@@ -395,6 +387,11 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     // clang-format on
     template <typename... VALUES>
     ALWI static void tile([[maybe_unused]] VALUES... values) {
+#ifdef TRISC_ISOLATE_SFPU
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
+#endif
         SFPU((Op::run(1 /*num_tiles*/, values...)));
     }
 
@@ -402,13 +399,14 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
 
 private:
     static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names at least one DFB");
-    static_assert(
-        !detail::sfpu_op_init_takes_values<OP>, "SfpuOp::init() cannot pass the values the init of this op takes");
     static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
     static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
     static_assert(
         sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
+    static_assert(
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
     static_assert(
         sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
         "Unpack<> names one DFB per input of the op");
@@ -470,6 +468,11 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     // clang-format on
     template <typename... VALUES>
     ALWI static void tile([[maybe_unused]] uint32_t idst, [[maybe_unused]] VALUES... values) {
+#ifdef TRISC_ISOLATE_SFPU
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
+#endif
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, values...)));
     }
 
@@ -479,7 +482,8 @@ private:
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<detail::sfpu_l1_in_format<IN_DFB_ID>>();
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
-        !detail::sfpu_op_init_takes_values<OP>, "SfpuOp::init() cannot pass the values the init of this op takes");
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, layout>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
     static_assert(
         sfpu::math_arity<sfpu::math_for_t<OP, layout>> == 2,
         "a Dest tile and an L1 tile are the two inputs of a two-input op");

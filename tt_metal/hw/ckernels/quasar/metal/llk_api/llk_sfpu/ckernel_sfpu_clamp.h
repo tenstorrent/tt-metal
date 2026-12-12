@@ -46,7 +46,7 @@ struct math_for<op::Clamp, LAYOUT> {
     using type = ClampMath;
 };
 
-// Clamp of a Dest span in place. The compares lower to SFPMAD against vConstNeg1, so LREG11 must hold -1.0.
+// Clamp of a Dest span in place; min_val / max_val are the lower / upper bound as fp32 bit patterns.
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_clamp(std::uint32_t min_val, std::uint32_t max_val) {
     SfpuDestOp<ClampMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(min_val, max_val);

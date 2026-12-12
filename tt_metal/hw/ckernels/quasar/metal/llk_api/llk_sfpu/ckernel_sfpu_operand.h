@@ -38,12 +38,29 @@ template <typename MATH>
 inline constexpr bool is_single_instruction_math<MATH, std::void_t<decltype(MATH::single_instruction)>> =
     MATH::single_instruction;
 
+// MATH::init_takes_values: a separate init programs the constants of the math from run-time values, which init() of
+// an op type cannot pass. False when the math policy does not declare it.
+template <typename MATH, typename = void>
+inline constexpr bool init_takes_values = false;
+template <typename MATH>
+inline constexpr bool init_takes_values<MATH, std::void_t<decltype(MATH::init_takes_values)>> = MATH::init_takes_values;
+
 // Argument count and result type of a plain function.
 template <typename FUNCTION>
 struct function_arity;
 template <typename RESULT, typename... ARGS>
 struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {
     using result_type = RESULT;
+
+    // True when VALUES are one per argument, a float where the argument is a float and nowhere else.
+    template <typename... VALUES>
+    static constexpr bool takes() {
+        if constexpr (sizeof...(VALUES) == sizeof...(ARGS)) {
+            return ((std::is_floating_point_v<VALUES> == std::is_floating_point_v<ARGS>) && ...);
+        } else {
+            return false;
+        }
+    }
 };
 
 // MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
@@ -53,6 +70,18 @@ template <typename MATH>
 inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
 
 struct NoSetup {};
+
+// True when VALUES can be the run-time values of MATH: the arguments of MATH::setup, so a float is never converted
+// to an fp32 bit pattern by value, nor the reverse. Not checked here: no values (setup() rejects a missing one
+// itself), and a MATH with no setup() (math_setup rejects its values).
+template <typename MATH, typename... VALUES>
+constexpr bool setup_takes() {
+    if constexpr (sizeof...(VALUES) == 0 || !has_setup<MATH>) {
+        return true;
+    } else {
+        return function_arity<decltype(&MATH::setup)>::template takes<VALUES...>();
+    }
+}
 
 // Type of the setup value: what MATH::setup returns, or NoSetup.
 template <typename MATH, typename = void>
@@ -212,6 +241,9 @@ inline constexpr int math_arity = detail::math_arity_of<MATH>::value;
 template <typename MATH, typename... Params>
 sfpi_inline auto math_setup(const Params... params) {
     if constexpr (detail::has_setup<MATH>) {
+        static_assert(
+            detail::setup_takes<MATH, Params...>(),
+            "the run-time values of this op: one per parameter of MATH::setup, a float only where it takes a float");
         return MATH::setup(params...);
     } else {
         static_assert(sizeof...(Params) == 0, "run-time values reach a math policy through its setup()");
