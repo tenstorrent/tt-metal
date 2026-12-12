@@ -127,8 +127,8 @@ WelfordReducePlan WelfordReduceDeviceOperation::WelfordReduceProgramFactory::sel
             if (plan.Wt < min_tiles || grid.x * grid.y / plan.num_work_units < shards || plan.Wt % shards != 0) {
                 continue;
             }
-            // Replayed input plus a common anchor, two local state tiles, the gathered pairs and the output.
-            const auto fp32_pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 2 + 2 * shards;
+            // Replayed input, common anchor, one local state, one state per shard and the output.
+            const auto fp32_pages = static_cast<std::uint64_t>(plan.Wt / shards) + 1 + 1 + shards;
             if (fp32_pages * plan.input_tile_size + plan.output_tile_size < usable_l1) {
                 plan.width_shards = shards;
                 plan.use_l1_replay = true;

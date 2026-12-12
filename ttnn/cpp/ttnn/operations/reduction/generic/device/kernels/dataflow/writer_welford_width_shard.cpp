@@ -19,15 +19,15 @@ void kernel_main() {
     DataflowBuffer partial(dfb::partial), gathered(dfb::gathered), out(dfb::out);
     Noc noc;
     Semaphore<> ready(sem::ready);
-    partial.wait_front(2);
+    partial.wait_front(1);
     // One work unit binds this DFB across all cores at a common L1 address. Each launch starts
     // with an empty gather and publishes it exactly once; reserve_back waits for space, it does
     // not allocate or move it. Peers can fill their disjoint slots before the root reserves.
     // The next launch on this ordered sub-device cannot GO until the previous workers finish.
     if (shard == 0) {
-        gathered.reserve_back(2 * shards);
+        gathered.reserve_back(shards);
     }
-    const auto bytes = 2 * partial.get_tile_size();
+    const auto bytes = partial.get_tile_size();
     noc.async_write(
         CoreLocalMem<uint32_t>(partial.get_read_ptr()),
         UnicastEndpoint{},
@@ -35,7 +35,7 @@ void kernel_main() {
         {},
         {.noc_x = x, .noc_y = y, .addr = gathered.get_write_ptr() + shard * bytes});
     noc.async_write_barrier();
-    partial.pop_front(2);
+    partial.pop_front(1);
     if (shard != 0) {
         ready.up(noc, x, y, 1);
         noc.async_atomic_barrier();
@@ -43,7 +43,7 @@ void kernel_main() {
     }
     ready.wait(shards - 1);
     ready.set(0);
-    gathered.push_back(2 * shards);
+    gathered.push_back(shards);
     out.wait_front(1);
     noc.async_write(out, TensorAccessor(tensor::dst), out.get_tile_size(), {}, {.page_id = get_arg(args::output_page)});
     noc.async_write_barrier();

@@ -29,7 +29,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
     const std::string kernel_dir = "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/";
     ProgramSpec spec;
     spec.name = "welford_reduce_parallel_width";
-    for (const auto& [name, count] : {std::pair{in, shard_tiles + 1}, {partial, 2u}, {gathered, 2 * shards}}) {
+    for (const auto& [name, count] : {std::pair{in, shard_tiles + 1}, {partial, 1u}, {gathered, shards}}) {
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = name,
             .entry_size = plan.input_tile_size,
