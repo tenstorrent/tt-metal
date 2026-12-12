@@ -40,6 +40,7 @@
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
+#include <internal/metal_context.hpp>
 #include <tt_stl/assert.hpp>
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
@@ -1248,7 +1249,12 @@ void py_module(nb::module_& mod) {
         )doc");
     mod.def(
         "install_termination_handler",
-        &rank_process::reattach_python_handlers,
+        [](bool python_handles_stop) {
+            using tt::tt_metal::internal::RankSignals;
+            const auto signals =
+                DistributedContext::is_initialized() ? RankSignals::StopAndNotify : RankSignals::StopOnly;
+            tt::tt_metal::internal::register_rank_handlers(signals, python_handles_stop);
+        },
         nb::arg("python_handles_stop") = false,
         "Reattach existing native rank handlers after Python configures its peer-exit hook.");
 

@@ -4,11 +4,13 @@
 
 #include <internal/rank_process.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 #include "tools/scaleout/tt_run/mpi_rank_control.hpp"
@@ -36,6 +38,15 @@ void teardown(ExitMode mode) {
     });
     if (mode == ExitMode::ExitImmediately) {
         ::_exit(code);
+    }
+}
+
+void on_stop() {
+    while (interruptible_waits.load() && !owner_handles_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!owner_handles_stop.load()) {
+        teardown();
     }
 }
 

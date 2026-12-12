@@ -30,9 +30,6 @@ class Cluster;
 
 namespace tt::tt_metal::distributed::multihost {
 class DistributedContext;
-namespace rank_process {
-enum class Signals;
-}
 }
 
 namespace tt::tt_metal::internal {
@@ -78,11 +75,6 @@ public:
     // NOTE: To maintain legacy behavior, the default context id is automatically created if not already initialized
     static MetalContext& instance(ContextId context_id = DEFAULT_CONTEXT_ID);
 
-    // Process-wide registration also serves MPI ranks that never open a MetalContext.
-    static void register_rank_handlers(
-        distributed::multihost::rank_process::Signals signals, bool owner_handles_stop = false);
-    static void register_mpi_exit_handlers(void (*on_process_exit)(int, void*), void (*on_terminate)());
-
     // Create a MetalContext instance which will use the given MetalEnv to facilitate runtime.
     static ContextId create_instance(MetalEnv& env_to_use);
 
@@ -94,6 +86,9 @@ public:
 
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
+
+    // An uncaught exception can leave a mesh owner on the stack when a wrapped rank exits.
+    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
 
     // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
     // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
