@@ -4,51 +4,54 @@
 
 | Field | Value |
 |-------|-------|
-| Classification | data_movement (pure copy, no arithmetic, no compute kernel) |
-| Goal | One device program that copies the elements of `x` picked by per-dim `begin:end:step` into a new tensor `out`, bit for bit. `out` has the dtype, layout and memory placement of `x`. Only the pages that hold selected elements are read. |
-| Math | `out[i_0..i_{r-1}] = x[b_0 + s_0*i_0, ..., b_{r-1} + s_{r-1}*i_{r-1}]`, `M_d = ceil((e_d - b_d)/s_d)`, with `b_d`/`e_d` normalized PyTorch-style (negative values get `+N_d`, then clamped to `[0,N_d]` and `[b_d,N_d]`) |
-| Device-tensor form (deferred regime R4) | `r0 = floor(starts[sd]/32)*32`, `out = x.narrow(sd, r0, N_sd/num_devices)`; the value is read **on device** on every call |
-| References | `eval/golden_tests/g6_slice/feature_spec.py` (TARGET/INPUTS/INVALID/LOOSE_CASES), `eval/golden_tests/g6_slice/helpers.py` (oracle `pytorch_g6_slice`, `TOLERANCES` = exact for bf16), `.claude/references/blocking-model.md`, `.claude/references/l1-footprint-discipline.md`, `ttnn/ttnn/operations/examples/master.md` (entries: `double_buffer`, `trid_double_issue`, `tile_reorder`, `noc_placement`, `width_split`, `split_reader`, `bank_stagger`), `ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp`, `tt_metal/hw/inc/api/tensor/tensor_accessor.h` |
+| Classification | data_movement (pure copy: no compute kernel, no arithmetic, no format conversion) |
+| Goal | Copy the elements of `x` selected by per-dim begin/end/step into a new tensor `out` in **one** device program that reads only the input pages holding selected elements and writes each output page once. |
+| Math | `out[i_0..i_{r-1}] = x[b_0 + s_0*i_0, ..., b_{r-1} + s_{r-1}*i_{r-1}]`, `0 <= i_d < M_d = ceil((e_d - b_d)/s_d)`, `b_d = clamp(starts[d] (+N_d if <0), 0, N_d)`, `e_d = clamp(ends[d] (+N_d if <0), b_d, N_d)`. Device form: `out = x.narrow(sd, floor(idx/32)*32, N_sd/num_devices)`. |
+| References | `eval/golden_tests/g6_slice/feature_spec.py` (TARGET, INPUTS = 1310 production calls, LOOSE_CASES), `eval/golden_tests/g6_slice/helpers.py` (oracle `pytorch_g6_slice`, `TOLERANCES` = exact / block_step), `eval/op_template.py`, `.claude/references/blocking-model.md`, `.claude/references/l1-footprint-discipline.md`, catalog `ttnn/ttnn/operations/examples/master.md` (entries `double_buffer`, `trid_double_issue`, `tile_reorder`, `noc_placement`, `width_split`, `bank_stagger`), `ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp`, `tech_reports/tensor_accessor/tensor_accessor.md` |
+
+Phase 0 domain (from the spec): bfloat16, TILE, DRAM interleaved, host-list begins, unit step, ranks 2-4, all three alignment classes. 868 of the 1310 production calls. Every Phase 0 production begin on dim r-1 is a multiple of 32. All 77 Phase 0 production begins inside a tile on dim r-2 select exactly one row (`M[-2] = 1`).
 
 ## Parameters
 
 | Name | Type | Required | Valid Range | Default | CT/RT |
 |------|------|----------|-------------|---------|-------|
-| `input_tensor` | `ttnn.Tensor` | yes | rank 2..4, on device | — | buffer address: RT |
-| `starts` | `list[int]` (len r) or `ttnn.Tensor` uint32 `(r,)` | yes | any int; negatives count from the end | — | list: normalized on host into per-dim tile/element offsets → **RT**; tensor (R4): its buffer address → RT, its values never read on host |
-| `ends` | same form as `starts` | yes | any int; clamped to `[b_d, N_d]` | — | list: used on host only to derive `M_d`; tensor: never read anywhere |
-| `steps` | `list[int]` (len r) or `None` | no | each ≥ 1; `step_mode` axis: only `"unit_step"` is in TARGET | `None` = all 1 | host only (a step ≠ 1 raises `UnsupportedAxisValue`) |
-| `slice_dim` | `int` (kw-only) | only with tensor starts/ends | `[-r, r-1]`, changed to `slice_dim + r` before any check | `None` | host (sets the output shape) |
-| `num_devices` | `int` (kw-only) | only with tensor starts/ends | divides `N_slice_dim` | `None` | host |
+| `input_tensor` | `ttnn.Tensor` | yes | rank 2..4, on device | - | buffer address RT; accessor args CT |
+| `starts` | `list[int]` (len r) or `ttnn.Tensor` uint32 `(r,)` | yes | any int; negative counts from end; clamped to `[0, N_d]` | - | host list: folded into RT args (base page, shifts, start counters). Tensor form: device address RT (deferred regime) |
+| `ends` | same form as `starts` | yes | any int; negative counts from end; clamped to `[b_d, N_d]`; a tensor is never read | - | folded into the output shape (RT counts) |
+| `steps` | `list[int]` (len r) or `None` | no | each `>= 1`; Phase 0 supports all-1 only (`step_mode`) | `None` = all 1 | host only (selects regime / refusal) |
+| `slice_dim` | `int` | only with tensor begins | `[-r, r-1]`, canonicalized to `slice_dim % r` before any check | `None` | host only (deferred regime) |
+| `num_devices` | `int` | only with tensor begins | divides `N_slice_dim` | `None` | host only |
 
-No `memory_config`, `dtype` or `compute_kernel_config` parameter.
-
-### Host-side validation (ValueError, before any device work; `validate()` is the first line of the entry point)
+Python-side argument errors raise `ValueError`, checked inside `validate()` before the support gate:
 
 | Condition | Error |
 |-----------|-------|
-| `len(starts/ends/steps) != rank` (list form) | ValueError |
-| some `steps[d] < 1` | ValueError |
-| some `M_d == 0` (empty selection) | ValueError |
-| `slice_dim` without `num_devices` or the reverse; either one with list begins; `steps` given with tensor begins; `slice_dim ∉ [-r, r-1]` | ValueError |
-| starts/ends tensor not uint32 or not shape `(r,)`; `N_sd % num_devices != 0` | ValueError |
-| rank ∉ {2,3,4} | `UnsupportedAxisValue` (the rank axis) |
+| `len(starts)`, `len(ends)` or `len(steps)` != rank (list form) | `ValueError` |
+| any step < 1 | `ValueError` |
+| any `M_d == 0` | `ValueError` |
+| exactly one of `slice_dim` / `num_devices` given; either given with list begins; `steps` given with tensor begins; `slice_dim` outside `[-r, r-1]` | `ValueError` |
+| starts/ends tensor not uint32 of shape `(r,)`; `N_sd % num_devices != 0` | `ValueError` |
+| rank outside 2..4 | `ValueError` |
 
-Order in `validate()`: (1) structural argument errors above (ValueError); (2) build the scenario dict exactly as `eval/golden_tests/g6_slice/axes.py::classify_call` does; (3) run `INPUT_TAGGERS` → axis cell; (4) SUPPORTED per axis → `UnsupportedAxisValue`; (5) EXCLUSIONS (Phase 0: none) → `ExcludedCell`. A step ≠ 1 tags `step_mode="strided"`, which is not in SUPPORTED → `UnsupportedAxisValue` (a `NotImplementedError`, which is what LOOSE_CASES "step2" expects). **Order matters:** the step < 1 check runs before tagging.
+Then the support gate: SUPPORTED per axis → `UnsupportedAxisValue`, then EXCLUSIONS (Phase 0: none) → `ExcludedCell`.
 
-### INPUT_TAGGERS (axis names = `feature_spec.TARGET` keys)
+### INPUT_TAGGERS (names and values exactly as TARGET in `feature_spec.py`)
 
-| Axis | Tagger rule |
-|------|-------------|
-| `dtype` | `scenario["dtype"]` |
-| `layout` | `scenario["layout"]` |
-| `memory_config` | `scenario["memory"]` (`"dram_interleaved"` / `"l1_interleaved"` / `"l1_width_sharded"`) |
-| `alignment` | with normalized begins `b` and `out_shape` `M`: `"w_non_aligned"` if `b[-1]%32 or M[-1]%32`; else `"h_non_aligned"` if `b[-2]%32 or M[-2]%32`; else `"tile_aligned"`. Device form: begins are 0 / whole tiles, so read `M` only |
-| `rank` | `len(scenario["shape"])` |
-| `begins_source` | `scenario["begins_source"]` |
-| `step_mode` | `"unit_step"` if `steps is None` or every step is 1, else `"strided"` |
+`inputs` is a 1-tuple around one scenario dict. `validate()` builds the same dict from the call: `shape, dtype, layout, memory, shard, begins_source, starts, ends, steps, slice_dim, num_devices, out_shape`.
 
-Phase 0 SUPPORTED: `dtype=[bfloat16]`, `layout=[TILE]`, `memory_config=["dram_interleaved"]`, `alignment=["tile_aligned","w_non_aligned","h_non_aligned"]`, `rank=[2,3,4]`, `begins_source=["host_list"]`, `step_mode=["unit_step"]`. EXCLUSIONS = `[]`. `"h_non_aligned"` never appears in EXCLUSIONS in any phase.
+| Axis | Tagger | Rule |
+|------|--------|------|
+| `dtype` | `tag_dtype` | `scenario["dtype"]` |
+| `layout` | `tag_layout` | `scenario["layout"]` |
+| `memory_config` | `tag_memory_config` | `scenario["memory"]` ∈ `"dram_interleaved"`, `"l1_interleaved"`, `"l1_width_sharded"`. Any other placement returns its string and is refused by SUPPORTED. |
+| `alignment` | `tag_alignment` | host list: normalized begins `b`, `M = out_shape`. `"w_non_aligned"` if `b[-1]%32 or M[-1]%32`, else `"h_non_aligned"` if `b[-2]%32 or M[-2]%32`, else `"tile_aligned"`. Device form: the same rule on `M` only (`b` counts as 0). |
+| `rank` | `tag_rank` | `len(shape)` |
+| `begins_source` | `tag_begins_source` | `"device_tensor"` if `starts` is a tensor, else `"host_list"` |
+| `step_mode` | `tag_step_mode` | `"unit_step"` if `steps is None` or all 1, else `"strided"` (not in TARGET, refused) |
+
+Phase 0 SUPPORTED: `dtype [bfloat16]`, `layout [TILE]`, `memory_config ["dram_interleaved"]`, `alignment ["tile_aligned","w_non_aligned","h_non_aligned"]`, `rank [2,3,4]`, `begins_source ["host_list"]`, `step_mode ["unit_step"]`. EXCLUSIONS: none. `"h_non_aligned"` never appears in an EXCLUSIONS entry in any phase. No tagger may split it off.
+
+The `alignment` tag is a **support** label. The **regime** (below) is selected by a different, finer predicate on the begins: `sh = b[-2] % 32`, `sw = b[-1] % 32`. An `"h_non_aligned"` cell with `sh == 0` (a ragged end only) runs the aligned regime.
 
 ## Tensors
 
@@ -56,251 +59,238 @@ Phase 0 SUPPORTED: `dtype=[bfloat16]`, `layout=[TILE]`, `memory_config=["dram_in
 
 | Property | Requirement |
 |----------|-------------|
-| Shape | `(N_0, …, N_{r-1})`, r ∈ {2,3,4}; any dim may be non-tile-aligned (in TILE layout each `(…, N_{r-2}, N_{r-1})` image is tile-padded on its own) |
-| Dtype | Phase 0 bfloat16 (TARGET adds float32, int32, uint32, bfloat8_b, bfloat4_b) |
-| Layout | Phase 0 TILE (TARGET adds ROW_MAJOR) |
-| Memory | Phase 0 DRAM interleaved (TARGET adds L1 interleaved, L1 width-sharded) |
+| Shape | `(N_0, ..., N_{r-1})`, r ∈ {2,3,4}, any dim non-tile-aligned |
+| Dtype | Phase 0: bfloat16 (TARGET adds float32, int32, uint32, bfloat8_b, bfloat4_b) |
+| Layout | Phase 0: TILE (TARGET adds ROW_MAJOR) |
+| Memory | Phase 0: DRAM interleaved (TARGET adds L1 interleaved and L1 width-sharded) |
 
 ### Output
 
 | Property | Value |
 |----------|-------|
-| Shape | `(M_0, …, M_{r-1})` |
+| Shape | `(M_0, ..., M_{r-1})` |
 | Dtype | `input_tensor.dtype` |
 | Layout | `input_tensor.layout` |
-| Memory | `input_tensor.memory_config()`, unchanged. Width-sharded (refinement): the same shard spec (grid, shard shape, orientation) |
-| Allocation | `ttnn.allocate_tensor_on_device(ttnn.Shape(M), x.dtype, x.layout, device, x.memory_config())`. Then exactly one `ttnn.generic_op([x, out], descriptor)`. The entry point makes no other ttnn call that moves data: no `to_layout`/`tilize`/`untilize`/`pad`/`slice`/`reshape`/`typecast`/`to_memory_config` |
+| Memory | `input_tensor.memory_config()`: same buffer type, interleaved. For width-sharded input (deferred), the input's shard spec unchanged. Allocated with `ttnn.allocate_tensor_on_device(ttnn.Shape(M), dtype, layout, device, input_tensor.memory_config())`. |
 
-### Canonical 4-D tile index space (host, used by every regime)
+### Tile geometry (alignment-aware, per image)
 
-Prepend 1s to make rank 4: `x → (N_a, N_b, N_h, N_w)`, `out → (M_a, M_b, M_h, M_w)`, begins `(b_a, b_b, b_h, b_w)`.
+Every count uses `ceil` and is per image, because TILE layout pads each `(…, H, W)` image independently.
 
-| Symbol | Definition (alignment-aware: `ceil`, per image) |
-|--------|-----------------------------------------------|
-| `tensor_in_h_tiles`, `tensor_in_w_tiles` | `ceil(N_h/32)`, `ceil(N_w/32)` |
-| `tensor_out_h_tiles`, `tensor_out_w_tiles` | `ceil(M_h/32)`, `ceil(M_w/32)` |
-| `total_out_pages` | `M_a * M_b * tensor_out_h_tiles * tensor_out_w_tiles` (= `out.buffer_num_pages()`) |
-| input strides (pages) | `in_stride_w = 1`, `in_stride_h = tensor_in_w_tiles`, `in_stride_b = tensor_in_h_tiles*tensor_in_w_tiles`, `in_stride_a = N_b*in_stride_b` |
-| begin decomposition | `q_h = b_h // 32`, `row_shift = b_h % 32`, `q_w = b_w // 32`, `col_shift = b_w % 32` |
-| input page of output tile `(a, b, kh, kw)` | `(b_a+a)*in_stride_a + (b_b+b)*in_stride_b + (q_h+kh)*in_stride_h + (q_w+kw)` (the "top-left source tile") |
-| output page of `(a,b,kh,kw)` | row-major over `(M_a, M_b, tensor_out_h_tiles, tensor_out_w_tiles)`, so the pages are contiguous |
+| Symbol | Definition |
+|--------|-----------|
+| `in_h_tiles` | `ceil(N_{r-2} / 32)` |
+| `in_w_tiles` | `ceil(N_{r-1} / 32)` |
+| `out_h_tiles` | `ceil(M_{r-2} / 32)` |
+| `out_w_tiles` | `ceil(M_{r-1} / 32)` |
+| `lead` dims | dims `0..r-3`, padded on the left to exactly 2 lead dims with extent 1 (rank 2 → `(1,1)`, rank 3 → `(1, N_0)`) |
+| input page of `(l0, l1, R, C)` | `((l0 * N_lead1 + l1) * in_h_tiles + R) * in_w_tiles + C` |
+| output page `p` | `((o0 * M_lead1 + o1) * out_h_tiles + th) * out_w_tiles + tw` |
+| `out_pages_total` | `M_lead0 * M_lead1 * out_h_tiles * out_w_tiles` |
+| `sh`, `sw` | `b[r-2] % 32`, `b[r-1] % 32` |
+| aligned map | output `(o0,o1,th,tw)` ← input `(b_l0+o0, b_l1+o1, b[r-2]/32 + th, b[r-1]/32 + tw)` |
 
 ## Blocking Model
 
-The op is a gather. Every output tile depends only on its own ≤ 2×2 source tiles, so **every axis is independent**. There is no reduction and no combine. The only structural feature is the **halo**: when a begin falls inside a tile, an output tile draws from two neighbouring input tiles along that axis, and neighbouring output tiles share one of them.
+The work-split comes first. Everything below this section realizes it.
 
 ### Axes
 
+The op's index space is the **output tile grid** `(lead0, lead1, tile_row, tile_col)`. The data is never reduced, so no axis is dependent. `x` is the only operand, and it varies along every axis, so no axis is reuse-shared.
+
 | Axis | Character (+ one-clause reason) | Extent knob | Phase 0 value | Knob source | Core-assignment | Later unlock |
 |------|--------------------------------|-------------|---------------|-------------|-----------------|--------------|
-| `out_a` (dim r-4 after padding to rank 4) | independent: each index selects a disjoint input slab, no cross-index combine | R1: folded into `block_pages`. R2: `block_extent[a] = 1` | R1 folded; R2 1 | R1 `block_pages` (host); R2 structural | contiguous ranges of flattened output pages across the full grid (`split_work_to_cores(grid, total_out_pages, row_wise=True)`) | knob-turn |
-| `out_b` (dim r-3) | independent (same reason) | as `out_a` | as `out_a` | as `out_a` | as `out_a` | knob-turn |
-| `out_h_tiles` (dim r-2, tile rows) | independent: no result spans rows. With `row_shift ≠ 0` it carries a **halo**: output tile row `kh` reads input tile rows `q_h+kh` and (only if `row_shift + rows_valid(kh) > 32`) `q_h+kh+1` | R1: folded into `block_pages`. R2: `block_extent[h] = 1` | R1 folded; R2 1 | R1 `block_pages`; R2 structural | as `out_a` | knob-turn (R3, the H-resident window, is the extent > 1) |
-| `out_w_tiles` (dim r-1, tile cols) | independent; with `col_shift ≠ 0` it carries a 1-tile halo shared by neighbouring output tiles of a row | R1: folded into `block_pages`. R2: `block_width_tiles` | `block_pages` = R2 `block_width_tiles` cap = `max(1, MAX_BLOCK_BYTES // page_size)` = **32 tiles for bf16**, clamped to the core's assignment (R2: also to the end of the tile row) | host constant `MAX_BLOCK_BYTES = 65536`; `page_size = x.buffer_page_size()` | as `out_a` | knob-turn |
-| sub-tile rows / cols (inside a 32×32 tile) | independent; this is the granularity of the R2 assemble segments, not a block axis | n/a: a mechanism (see Mechanism caps) | — | — | never split across cores | — |
+| `lead0`, `lead1` (dims 0..r-3) | independent: each output element depends on exactly one input element, so no result spans the axis | folded into `block_pages`: a block is a run of consecutive output pages, and in the aligned regime it may cross `lead` and `tile_row` boundaries | `block_pages` run, crossing allowed (aligned); a shifted-regime block stays inside one `(lead, tile_row)` | `BLOCK_PAGES` host constant → CT arg `block_pages` | page-contiguous ranges of the flattened output across the full grid (`split_work_to_cores`, `row_wise=True`) | knob-turn |
+| `tile_row` (dim r-2, `out_h_tiles`) | independent: output tile rows never combine. Under a row shift (`sh != 0`) two adjacent output tile rows share one input tile row, which is an overlapping footprint, not a dependency. | aligned regime: folded into `block_pages`. Shifted regimes: `block_rows = 1` | 1 output tile row per shifted block. Reason: every production shifted case has `out_h_tiles = 1`, so a taller block saves no bytes (see regime `ROW_SHIFT_WINDOW`). | `block_rows` derived constant = 1 (single source: the regime predicate) | same page-contiguous ranges | knob-turn (`ROW_SHIFT_WINDOW`, deferred) |
+| `tile_col` (dim r-1, `out_w_tiles`) | independent: a column shift (`sw != 0`) adds one input tile column of overlap per block, not a dependency | `block_pages`: tiles per block along the flattened order | `min(BLOCK_PAGES = 32, pages left in this core's range [, in this output tile row for shifted regimes])` | `BLOCK_PAGES` host constant → CT arg | same page-contiguous ranges | knob-turn |
 
-**Why R1 folds all four axes into one extent.** R1 treats every output page the same way (one input page → one output page). Output pages are contiguous over `(a,b,kh,kw)`, and each input page is its own NoC transaction whether or not it sits next to the previous one. So the honest R1 block is a 1-D run of `block_pages` consecutive output pages. The run crosses tile-row and image boundaries freely; the reader walks a 4-level index counter. Folding means narrow outputs (e.g. `M_w = 12`, `tensor_out_w_tiles = 1`) still get full 32-page blocks instead of 1-page blocks.
+The block is one contiguous run in the flattened output page order. All axes are independent and output pages are consecutive in that order, so folding the leading axes is honest (`blocking-model.md` §1). Each input page is its own NoC transaction to its own DRAM bank whether or not it is contiguous with its neighbour, so the fold costs nothing on the read side.
 
-**Why R2 has extent 1 on `a`, `b`, `h`.** An R2 block assembles one output tile-row segment from a staged window of input tiles that shares the W halo. A window cannot cross into another tile row or image without restaging. The H extent > 1 is R3 (deferred, see Regimes); it is the only change that would share the H halo. In production every R2 call has `tensor_out_h_tiles = 1` with one input tile row per output tile row (77/77 cases), so H extent 1 is at the bound on every production shape.
+#### Step-1 table (one row per axis, no blanks)
 
-**Why `block_pages` = 64 KiB / page and not "all that fits L1".** The bound that applies first is the core's assignment: up to 2143 pages = 4.3 MB on the perf-focus case 703. That is above the 1347776 B budget, so the next bound is L1. Even so, a block is one read barrier plus one CB handshake plus one write flush. At 32 pages that fixed cost is paid once per 64 KiB. Grid-wide, 130 cores × 64 KiB × depth 2 ≈ 16 MB in flight, far above DRAM's bandwidth-delay product. The `double_buffer` catalog entry says the benefit stops at about 4–8 tiles per barrier once the op is DRAM-bound. The `trid_double_issue` entry says a large-CB plain loop is within 3% of best. A bigger block buys no DRAM bytes (R1 traffic is constant in the extent), costs L1 that the L1-interleaved/L1-sharded refinements need for `out`, and delays each core's first write. So the default sits deliberately below the L1 bound, and a perf lamp measures 128 KiB and 256 KiB.
-
-**Single source per knob.** `MAX_BLOCK_BYTES` (host constant) → `block_pages = max(1, MAX_BLOCK_BYTES // page_size)`. Every CB page count, every per-core block count and every reader/writer trip count is derived from `block_pages`, which is passed to both kernels as **one CT arg**. `CB_DEPTH = 2` is a host constant passed as a CT arg and used for CB sizing only. The grid is `device.compute_with_storage_grid_size()`, queried at runtime and never a literal. Per-core `(start_page, num_pages)` are RT args.
+| Axis | Character | Block factor (Phase 0) | Core assignment | Buffer depth | Why |
+|------|-----------|------------------------|-----------------|--------------|-----|
+| `lead0` | independent | crossed freely inside a `block_pages` run (aligned); 1 per block (shifted) | page-contiguous ranges over the full grid | `src_depth = 2` (on `cb_src_tiles`) | Production cuts lead dims (dim 0 on 270 + 238 + 296 calls). Page-granular ranges spread them over every core with no remainder imbalance beyond 1 page. |
+| `lead1` | independent | same as `lead0` | same | same | rank 4 only; same reasoning |
+| `tile_row` | independent (overlapping footprint under `sh`) | crossed freely (aligned); 1 (shifted) | same | same | A shifted block reads ≤2 input tile rows. One output tile row per block keeps the source footprint a rectangle. |
+| `tile_col` | independent (overlapping footprint under `sw`) | `block_pages` = 32 tiles | same | same | 32 outstanding 2 KB reads per barrier is past the ~4-16-read range where the catalog measured per-core read bandwidth leveling off (`double_buffer`, `trid_double_issue`). Keeps fill/drain ≤1/72 of a P1 core's work. |
+| shifted-regime intermediate (`cb_assembled_tiles` tile grid) | independent, inherits the output's axes | `block_pages` tiles, one block | the same core that read the sources: assembly is local, no designated collector | 1 block (writer-private scratch) | The assembly stage computes the same output pages the core already owns. No stage runs on one core while others wait. |
 
 ### Buffer-depth knobs
 
 | CB | Depth knob | Phase 0 value | What the depth buys |
 |----|------------|---------------|---------------------|
-| `cb_output_tiles` | `CB_DEPTH` (host constant → capacity `CB_DEPTH * block_pages`) | 2 | The reader fills block k+1 while the writer drains block k, so DRAM reads (NoC0) overlap DRAM writes (NoC1) |
-| `cb_staged_input_tiles` (R2 only) | none: reader-private scratch, depth fixed at 1 | 1 | Nothing to overlap with: the reader both fills and consumes it. Prefetching the next window during assembly is the "staging double-issue" perf lamp |
+| `cb_src_tiles` | `SRC_DEPTH` (host constant → capacity) | 2 blocks | The reader fills block k+1 while the writer drains block k, so the DRAM read and write streams overlap (catalog `double_buffer`: double buffering is what lifts a batched reader to the NoC limit). |
+| `cb_assembled_tiles` (shifted regimes only) | none (fixed 1 block) | 1 block | Writer-private staging. Assembly of block k+1 starts only after block k's writes are flushed (`noc_async_writes_flushed`). Overlap with the reader comes from `cb_src_tiles` depth, not from this buffer. |
 
 ### Mechanism caps
 
 | Mechanism | Cap on which extent | Clamp | What happens unclamped |
 |-----------|--------------------|-------|------------------------|
-| CB ring closure (pointers reset only on an exact `fifo_limit` hit) | the pushed count per block | every block reserves/pushes/waits/pops the **nominal** `block_pages`; a ragged block (last block of a core, or an R2 block cut short at a tile-row end) moves only `w ≤ block_pages` pages over the NoC | a non-nominal push leaves the ring misaligned, and the next block overwrites or reads stale slots |
-| R2 window must not cross a tile row (the staging layout is one row window) | R2 `block_width_tiles` | `w = min(block_pages, tensor_out_w_tiles - kw0, remaining pages of this core)` | the window would mix two tile rows' sources → wrong tiles |
-| Reads only inside `x` (rule: read only pages holding selected elements) | R2 halo reads | read input tile row `q_h+kh+1` only when `row_shift + rows_valid(kh) > 32`; read input tile col `q_w+kw+1` only when `col_shift + cols_valid(kw) > 32`, where `rows_valid(kh) = min(32, M_h - 32*kh)` and `cols_valid(kw) = min(32, M_w - 32*kw)` | reads past `x`'s last tile row/col → out-of-bounds NoC read, or reading pages with no selected elements |
-| NoC L1 copy alignment (src ≡ dst mod 16 B) | R2 segment granularity | row moves copy whole face-rows (16 elements × `elem_size` = 32 B for bf16, 64 B for 4-byte types). Those are always 16 B aligned, so they go through self-aimed NoC reads. Column shifts are element-granular, so they go through RISC-V element copies (`uint16_t` for bf16) | a NoC copy with misaligned src/dst silently shifts or corrupts data |
-| DRAM read alignment (BH 64 B, `ttnn.get_dram_alignment()`) | the unit read from DRAM | DRAM reads are whole pages (whole tiles) in Phase 0 | a sub-page DRAM read at a non-aligned offset lands misaligned in L1 (see the face-range perf lamp) |
-| Block-float exponent section (bfloat8_b / bfloat4_b, refinement) | R2 segment format | R1 is format-agnostic (whole pages). R2 for block formats must move each face-row's shared exponent byte with its mantissas (RISC-V byte copy) | mantissas paired with the wrong exponent → wrong values |
-| BH NoC single-transaction size (`NOC_MAX_BURST_SIZE`, used by `set_read_state`) | the stateful segment-copy size | segments are ≤ 16 face-rows ≤ 1 KiB (bf16); use plain `Noc::async_read` / `noc_async_read` for larger ones | `static_assert` in `local_copy_helpers_dataflow.hpp:66-75` |
+| Core's own assignment | `block_pages` | `block_extent = min(block_pages, pages_left_this_core)`. Shifted: also `≤ out_w_tiles - tw` (stay in one output tile row) | Reads past the core's range (duplicate writes / out-of-range page ids) |
+| CB ring wrap (`ttnn-cb-memory-fundamentals.md`, CB Ring-Wrap Invariant) | pushed/popped quantum on `cb_src_tiles` | Always reserve/push/wait/pop the **nominal** `src_block_pages`. A ragged block moves fewer pages on the NoC but pushes the nominal count. | Pointer desync, so the writer reads stale slots |
+| L1 budget, BB-05 (1347776 B per core, including any L1 `out` bytes the core holds) | `block_pages × SRC_DEPTH × page_bytes` (+ assembled) | Host assertion: the footprint total (ledger) ≤ 1347776 − `out_bytes_on_core`. Phase 0 total ≤ 335872 B, so no solve is needed. | Launch failure inside the model only |
+| Source footprint of a shifted block | input tile rows read per block | `src_rows = 1 + (sh + valid_rows - 1 >= 32)` where `valid_rows = min(32, M_{r-2} - 32*th)`. `src_cols = ceil((sw + valid_cols)/32)` where `valid_cols = min(32*block_extent, M_{r-1} - 32*tw0)`. Never read a tile that holds no selected element. | Reads past `x`'s last page (row shift at the bottom edge), or extra DRAM bytes the spec forbids |
+| Local L1→L1 NoC copy alignment (16 B on BH; src and dst must share the low address bits) | Copy-run granularity in the assemble step | Row shift: runs are whole face rows (`16 × elem_bytes` = 32 B bf16), always aligned → local NoC reads. Column shift: element offsets `sw × elem_bytes` are not 16 B aligned in general → RISC-V element copy (uint16 bf16, uint32 for 4-byte dtypes). | Corrupted / misaligned transfer |
+| DRAM read alignment (64 B on BH) | Read granularity | Whole tile pages only (2048 B bf16). No sub-tile DRAM reads. | Misaligned DRAM read |
+| Rank / lead-digit counters | rank | 2 lead digits, rank ≤ 4 (`validate` raises ValueError outside 2..4) | Wrong page ids |
+| Runtime-arg count (BB-04) | per-core args | Fixed count (~20 per kernel), independent of shape | Kernel-config overflow |
 
 ### Regimes
 
-| Regime | Status | Predicate | Block | Data movement vs. minimum (boundary: DRAM) | What a bigger block buys |
-|--------|--------|-----------|-------|-------------------------------------------|--------------------------|
-| **R1 `page_copy`** | **built** (Phase 0) | `begins_source == host_list` and `row_shift == 0` and `col_shift == 0` (TILE). `M_h`/`M_w` may be ragged: the last output tile is a whole copy of its input tile, and positions beyond the logical shape may hold anything | `block_pages` consecutive output pages (all four axes folded) | **minimum**: each selected input tile crosses DRAM once (read), each output tile once (write). No unselected page is read | fewer read barriers, CB handshakes and write flushes. Intended frequency: one read barrier + one push per block; one writes-flushed + one pop per block; one write barrier at kernel end |
-| **R2 `tile_assemble`** | **built** (Phase 0) | `begins_source == host_list` and (`row_shift ≠ 0` or `col_shift ≠ 0`) | one output tile-row segment: `1 × 1 × 1 × w` with `w ≤ block_pages` (stops at the tile-row end) | input: each output tile row reads `staging_rows ∈ {1,2}` input tile rows × `(w + col_halo)` tiles per block. **Minimum in production** (77/77 cases: one input tile row, `col_shift = 0`). Above minimum only when `row_shift + min(32,M_h) > 32` and `tensor_out_h_tiles > 1` (each input row read by two output rows, ≤ 2×), or `col_shift ≠ 0` (one halo tile per block, `1/w` extra). Output: minimum | the W halo is re-read once per block, so a larger `w` lowers the duplication. Also fewer barriers. Intended frequency per block: one DRAM read barrier on the staging window, one local-copy barrier on the assembled tiles, one push |
-| R3 `tile_assemble_h_resident` | **deferred**: no production shape reaches it (every R2 production call has `tensor_out_h_tiles = 1` and needs one input tile row). It is reachable as the H-extent knob of R2: walk a column-major run of output tile rows and keep the lower staged input row as the next upper row | `row_shift ≠ 0` and `tensor_out_h_tiles > 1` and `row_shift + min(32, M_h) > 32` | `h_ext × w` window, `(h_ext+1) × (w+halo)` staged | removes R2's ≤ 2× input re-read along H: input read once + 1 halo row per block. Delta: saves `(tensor_out_h_tiles - 1) × w` tile reads per column run | H-halo duplication ∝ `1/h_ext` |
-| R4 `device_begin_page_copy` | **deferred**: `begins_source = "device_tensor"` is not in Phase 0 SUPPORTED (2 production calls). Reachable because R1's page map takes its begin offsets as parameters: the R1 reader gains a CT-gated prologue (`DEVICE_BEGIN`, compiled out otherwise) that reads the `starts` page and overwrites the `sd` offset | `begins_source == device_tensor` | as R1 | as R1, plus every core reads one `starts` page (≤ 64 B) from DRAM: `num_cores × 64 B`, all on one bank | as R1 |
-| R5 `starts_broadcast` | **deferred**: successor of R4's per-core starts read (reuse-shared by construction, see Operand-reuse check). Positive reason: the production R4 outputs are 160 tiles (5 blocks), so ≤ 5 cores each issue one 64 B read; a semaphore round trip costs about the same as one 64 B DRAM read. Reachable via `ttnn.Mcast` on the same reader (the injector reads, then multicasts 4 B) | R4 and `num_cores > threshold` (measure) | as R1 | starts crosses DRAM once instead of `num_cores` times | — |
-| R6 `shard_local_copy` | **deferred**: `l1_width_sharded` is not in Phase 0 SUPPORTED (2 production calls). Each core builds its output shard from input shards. When `b_w % shard_w == 0` the source is a single shard (local or one neighbour), read over NoC from L1. The output CB is backed on `out`'s shard (`ttnn.cb_descriptor_from_sharded_tensor`, zero-copy); the input shard is read in place | `memory_config == l1_width_sharded` | one block = the whole output shard (`shard_h_tiles × shard_w_tiles`, 1×8 tiles in production) | zero DRAM crossings. Local shard: 1 L1→L1 copy. Cross-core: one NoC transfer per shard | one block per shard: a single handshake |
-| R7 `stick_copy` | **deferred**: ROW_MAJOR is not in Phase 0 SUPPORTED (≈ 312 production calls). Pages are sticks. Read the DRAM-alignment-rounded byte range `[align_down(b_w·es), align_up((b_w+M_w)·es))` of each selected stick, shift in L1 to the output stick, and write it. Reachable: the same reader/writer/CB skeleton, a different page mapping and segment move | `layout == ROW_MAJOR` | `block_sticks` sticks (64 KiB / stick bytes) | ≤ 1 DRAM-alignment unit (64 B) per stick over the minimum on each side | fewer barriers |
-| R8 `whole_row_then_drop` | **rejected**, superseded by R1/R2: read whole tile rows of `x` and drop columns in L1. Forbidden by the spec; ~2× DRAM bytes on the flagged cases | — | — | reads `tensor_in_w_tiles / tensor_out_w_tiles` × the minimum | — |
-| R9 `program_chain` | **rejected**, superseded by R1/R2: untilize → slice → tilize, or any multi-dispatch composition. Violates BB-01 and the one-program rule | — | — | ≥ 3 DRAM crossings of the slice | — |
+Selection predicate, computed on the host from the normalized host-list begins:
 
-**Regime-selection function (host, exact):**
 ```
-if begins_source == "device_tensor": R4             (refinement)
-elif memory_config == "l1_width_sharded": R6        (refinement)
-elif layout == ROW_MAJOR: R7                        (refinement)
-elif row_shift == 0 and col_shift == 0: R1
-else: R2
+sh = b[r-2] % 32 ; sw = b[r-1] % 32
+regime = ALIGNED_COPY if (sh == 0 and sw == 0)
+       = ROW_SHIFT    if (sh != 0 and sw == 0)
+       = COL_SHIFT    if (sw != 0)            # any sh
 ```
-Phase 0 builds R1 and R2. The regime is chosen by CT define (`REGIME_ASSEMBLE` absent/present). Inside R2, `HAS_ROW_SHIFT` and `HAS_COL_SHIFT` are CT flags so unused code compiles out (RB-038 / BB-18). The shift amounts themselves are RT args. **Regime-pinned tests are required:** the acceptance test pins R1 (tile-aligned begins, incl. ragged `M`), R2 row-shift-only, R2 row+col-shift (four source tiles) and R2 with two input tile rows. Selection depends only on the begins, never on the grid, so no regime is grid-dependent. The op exposes the chosen plan (BB-08): `g6_slice.last_plan()` returns `{"regime", "block_pages", "num_cores", "staging_rows", "staging_cols"}` of the last call.
+
+The regime is a compile-time define (`G6_REGIME_ALIGNED` / `G6_REGIME_ROW_SHIFT` / `G6_REGIME_COL_SHIFT`). Each call compiles only its own path, so every kernel role stays small (RB-038 / BB-18). The define is part of the program hash through `defines`. The op exposes `g6_slice.last_plan()` (or an equivalent attribute) returning `{regime, num_cores, block_pages}` (BB-08).
+
+| Regime | Status | Predicate | Block | Data movement vs. minimum (boundary: DRAM; minimum = each input **page** holding a selected element read once, each output page written once) | What a bigger block buys |
+|--------|--------|-----------|-------|---------------------------------------------------|--------------------------|
+| `ALIGNED_COPY` | **built** | `sh == 0 and sw == 0`. Production: 638 tile_aligned + 53 w_non_aligned (ragged end only) + 100 h_non_aligned with `sh == 0` = 791 of 868 Phase 0 calls, including all flagged P1-P4 cases. | `block_pages` consecutive output pages; may cross `tile_row` and `lead` boundaries | **Minimum.** One output page ↔ one input page. P1 (#703): 278528 tiles × 2048 B = 570425344 B read + 570425344 B written. A ragged end (`M%32`) reads the whole last tile, which is the page-granularity minimum. | One read barrier + one CB reserve/push (reader) and one wait/write-barrier/pop (writer) per block. Pipeline fill/drain is one block at each end of a core's range. Accessor/arg setup is once per kernel. Intended frequency: 1 barrier per 32 pages. |
+| `ROW_SHIFT` | **built** | `sh != 0 and sw == 0`. Production: 77 Phase 0 calls (all `M[-2] = 1`), plus rule case `two_tiles` | 1 output tile row × `block_extent ≤ block_pages` tile cols; source = `src_rows ∈ {1,2}` input tile rows × `block_extent` cols | Production: **minimum** (`M[-2] = 1`, `sh + 1 ≤ 32` → `src_rows = 1`). In general an input tile row straddled by two output tile rows is read twice, so input reads ≤ 2× minimum when `out_h_tiles > 1` (rule case `two_tiles`: 5 tile-row reads vs 3). The spec permits this ("the at most two input tiles each output tile draws from"). The window successor is `ROW_SHIFT_WINDOW`. | Same fixed costs as aligned, plus a local-copy barrier per block in the assemble step (intended: 1 `noc_async_read_barrier` per block for the local runs, 1 `noc_async_writes_flushed` before the staging block is reused) |
+| `COL_SHIFT` | **built** (no Phase 0 production call; required by the contract because `w_non_aligned` is SUPPORTED and a begin may sit anywhere in a tile) | `sw != 0` | 1 output tile row × `block_extent` cols; source = `src_rows` × `src_cols ≤ block_extent + 1` input tiles | `+1` input tile column per block (`1/block_pages` overhead), and the `ROW_SHIFT` duplication if `sh != 0` too | Amortizes the one extra boundary tile column per block, plus the barriers above. Bigger block → overhead `→ 0`. |
+| `ROW_SHIFT_WINDOW` | **deferred**. No production shape has a dim r-2 begin inside a tile with more than one output tile row (all 77 have `M[-2] = 1`), so it saves 0 bytes on every production call. | `sh != 0 and out_h_tiles > 1` | `block_rows > 1` output tile rows × `block_extent` cols; reader keeps the bottom source tile row of output row th resident as the top source row of th+1 | Reaches the minimum (`out_h_tiles + 1` source tile rows instead of `≤ 2·out_h_tiles`) | Reachable as a knob-turn: the shifted block gains a `block_rows` extent. `cb_src_tiles` grows to `(block_rows+1) × (block_extent + [sw≠0])`, and the assemble step is unchanged per output tile. |
+| `DEVICE_BEGIN` | **deferred**: `begins_source "device_tensor"` is outside the Phase 0 SUPPORTED the spec fixes | `starts` is a `ttnn.Tensor` | identical to `ALIGNED_COPY` (the begin is rounded down to a tile on `sd`, so no shift ever exists) | Minimum + `r × 4` bytes of `starts` per core. Each core's reader reads the one starts page itself: a reuse-shared operand, but 8-16 B per core is smaller than an mcast semaphore round trip, so the broadcast is not worth a row. | Same as aligned. Reachable as a knob-turn on the same reader: the input base page becomes `base_rt_arg + tile_offset(starts[sd])`, read on device every call. The rounded offset is clamped in the kernel to `[0, N_sd_tiles - L/32]` (or the dim's extent for lead dims), so reads stay inside `x` whatever the value. The value never enters CT args or the cache key. The `ends` tensor is never read. |
+| `L1_INTERLEAVED` | **deferred**: `memory_config "l1_interleaved"` is a placement refinement (22 + 2 production calls) | `memory == l1_interleaved` | as aligned / shifted | Same page counts, served from L1 banks. The out bytes per core count against BB-05. | Knob-turn: the TensorAccessor already abstracts the bank type, and the output is allocated with the input's memory config. The ledger adds `out_bytes_on_core`. |
+| `WIDTH_SHARDED_LOCAL` | **deferred**: `memory_config "l1_width_sharded"` (2 production calls) | `memory == l1_width_sharded` | one block = the core's whole output shard (`[32·out_h_tiles, shard_w]`) | Out shard j's source columns are `[b_w + j·shard_w, …)`. Production (`b_w = 0`, shard 256): the source is the same core's own x shard, so it is a core-local L1 copy with no NoC crossing. Otherwise a remote-L1 read of ≤2 neighbouring x shards. `out` keeps the input shard spec, and its first `ceil(M_w/shard_w)` shards hold data. | One block per shard means one barrier per core. Out is consumed in place through `cb_descriptor_from_sharded_tensor` (zero copy) as the write destination. Scheme: placement only, since every axis is independent, so it is a knob-turn on the same copy schedule with the CB backed on the output shard. |
+| `ROW_MAJOR_STICKS` | **deferred**: `layout ROW_MAJOR` is a layout refinement (190 + 110 + 11 + 1 production calls) | `layout == ROW_MAJOR` | `block_pages` sticks | Per output stick: read the smallest DRAM-alignment-aligned byte range covering `[b_w, b_w+M_w)·elem` of the source stick (never the whole stick when the selection is narrower), then shift in L1 to the output stick start. Overhead ≤ 2 × 64 B per stick. | Same fixed costs. Reachable with the same work split (page = stick) and a new reader/assemble path under its own define. |
+| `OTHER_DTYPES` | **deferred**: dtype refinement (float32 98, int32 110, uint32 11, bfp8/bfp4 6 production calls) | dtype ≠ bfloat16 | unchanged | Unchanged in pages. Bytes scale with `page_bytes`. | Knob-turn for the aligned regime (`page_bytes` CT arg, copy in the storage format, no conversion). Shifted regimes need `elem_bytes = 4` for 32-bit types. Block formats need the exponent section moved with each face row (see Risks). |
+| `WHOLE_ROW_READ_AND_DROP` | **rejected**: forbidden by the spec. It reads whole tile rows of `x` to drop columns in L1, which doubles DRAM bytes on the flagged cases. Superseded by `ALIGNED_COPY`'s per-page reads. | - | - | up to `in_w_tiles / out_w_tiles` × minimum | - |
+| `MULTI_PROGRAM_CHAIN` (untilize → slice → tilize, or a per-shift helper op) | **rejected**: violates the one-dispatch rule (BB-01). Superseded by `ROW_SHIFT` / `COL_SHIFT` in-L1 assembly. | - | - | ≥ 3× minimum | - |
+| `SINGLE_CORE` | **rejected**: Phase 0 is multi-core. Superseded by the page-contiguous full-grid split. | - | - | minimum bytes, 1/grid bandwidth | - |
+| `STRIDED` | **rejected**: `step_mode "strided"` is not in TARGET (BB-22). Refused by `UnsupportedAxisValue`. | any step > 1 | - | - | - |
+
+Regime-pinned tests are required, one per built regime: `ALIGNED_COPY` (several shapes), `ROW_SHIFT` (#587 offset 31, #1459 offset 30, rule `two_tiles` with `src_rows = 2`), `COL_SHIFT` (rule case with `b[-1] = 7`). Selection depends only on begins, never on the grid, so a regime cannot switch between devices.
 
 ### Traffic ranking
 
-There is one data input `x` (plus, in R4, the 4-byte begin). Bytes are counted per tier for the Phase 0 regimes.
+Candidate splits, ranked by bytes crossing each tier (all have zero cross-core traffic):
 
-| Candidate split | DRAM bytes | Cross-core | Notes | Rank |
-|-----------------|-----------|------------|-------|------|
-| **Contiguous ranges of flattened output pages** (chosen) | minimum (R1); R2 as in the table | none | every core reads disjoint input pages and writes a contiguous output page range. Fills the grid for every shape with ≥ grid pages, independent of which dims were sliced. Narrow and short outputs (e.g. `(1,1,1,62080)` = 1940 tiles in one tile row) spread across the full grid | 1 |
-| Split by output tile rows (height) | same as 1 | none | strands one-tile-row outputs (77 R2 calls + many leading-dim slices) on few cores (`width_split` catalog: up to 7.8×). Same bytes, worse occupancy | 2 (tie on bytes, loses on occupancy) |
-| Split by output tile cols (width) | same as 1 | none | strands narrow outputs (`M_w = 12` → 1 col) | 2 |
-| 2-D (rows × cols) | same as 1 | none | R2 halo re-read: one extra halo tile per core boundary along W/H instead of per block; equal to 1 in production | 3 |
-| Split a dependent axis + combine | **n/a**: the op has no dependent axis (no output element depends on more than its own source tiles), so there is no combine to price | — | — | — |
-| Read whole tile rows, drop columns (R8) | up to `tensor_in_w_tiles / tensor_out_w_tiles` × minimum (2× on 703/704) | none | forbidden | rejected |
+| Rank | Split | DRAM bytes | Cross-core | Notes |
+|------|-------|-----------|------------|-------|
+| 1 (chosen) | flattened output pages, page-contiguous ranges over the full grid | minimum (aligned). Shifted: per-block boundary overlap only | 0 | Balanced to ±1 page. Fills the grid even when `out_h_tiles × lead = 1` (catalog `width_split`). |
+| 1 (tie) | split by output tile rows (`lead × tile_row`) | minimum | 0 | Under-fills the grid on wide/short outputs (#587: 16 rows for 130 cores) and imbalances (P1: 2048 rows / 130 → 16 vs 15, ~6%). Loses on occupancy, not bytes. |
+| 1 (tie) | split by output tile cols | minimum. Shifted: +1 overlap column per core | 0 | Same bytes. Ragged when `out_w_tiles` is small (2-8 tiles on many 4D cases). |
+| 4 | split `tile_row` for a row-shifted output at arbitrary rows | +1 duplicated input tile row per cut | 0 | Only matters for `out_h_tiles > 1`, which no production case has |
+| - | "dependent-axis split + combine" | n/a: no dependent axis exists | - | - |
 
-**Operand-reuse check (operand × chosen split).** `x`: varies along every split axis (each output page has its own source page), so nothing is reuse-shared in Phase 0. The R2 halo tile is shared by two neighbouring blocks of the same core, or by two cores at a boundary. It costs at most one tile per block and is handled by the block extent, not by a broadcast. `starts` tensor (R4): does not vary along the split, so it is **reuse-shared by construction**; its broadcast is regime R5.
+Chosen: page-contiguous flattened split. It ties on bytes with every other independent split and wins on occupancy and balance. No dependent axis exists, so no combine is ever needed. No operand is reuse-shared under this split: `x` varies along every axis. In the deferred device form, the starts tensor is shared but tiny (see `DEVICE_BEGIN`).
 
-**Stall-shadow check.**
-- The writer waits on `cb_output_tiles`, and the reader waits on its DRAM read barrier. Overlap between the two comes from `CB_DEPTH = 2`.
-- R2 adds a wait inside the reader: the assemble copies cannot start until the staging read barrier returns. The work independent of that wait is the **next block's staging DRAM reads**, which do not depend on the current assembly. Copy order cannot change any value (no floating point is involved), so the reorder is always legal. It is recorded as the "staging double-issue" perf lamp (two staging windows, trid-tagged), not built in Phase 0 because production R2 calls are ≤ 1940 tiles.
-- Nothing in R1 waits on anything except DRAM.
+**Stall shadow.** The reader stalls on its read barrier, and nothing but the next block's reads is independent of it. Issuing those reads before waiting is the trid double-issue lamp below. The writer stalls on `cb_wait_front(cb_src_tiles)`. In the shifted regimes it first flushes the previous block's writes (`noc_async_writes_flushed`) and only then waits, so the flush hides inside the wait. No floating-point order is involved, so no precision gate applies.
 
 ### Block schedule
 
-Logical schedule per core (reader and writer are separate asynchronous kernels on NCRISC/NoC0 and BRISC/NoC1; there is **no compute kernel**):
+Per core (logical schedule; reader and writer run asynchronously, double-buffered on `cb_src_tiles`):
 
 ```cpp
-// R1 page_copy
 for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
-    load_block(block_idx);    // reader: reserve block_pages in cb_output_tiles, read w source pages, 1 read barrier, push block_pages
-    store_block(block_idx);   // writer: wait block_pages, write w output pages (contiguous ids), writes_flushed, pop block_pages
-}
-// R2 tile_assemble
-for (uint32_t block_idx = 0; block_idx < num_blocks_this_core; ++block_idx) {
-    stage_window(block_idx);    // reader: read staging_rows × (w + col_halo) source tiles into cb_staged_input_tiles scratch, 1 read barrier
-    assemble_block(block_idx);  // reader: reserve block_pages in cb_output_tiles, build w output tiles from the staged window by segment moves, 1 local-copy barrier, push block_pages
-    store_block(block_idx);     // writer: identical to R1
+    load_source_block(block_idx);      // reader: DRAM -> cb_src_tiles
+    assemble_block(block_idx);         // writer: cb_src_tiles -> cb_assembled_tiles (ROW_SHIFT / COL_SHIFT only; compiled out in ALIGNED_COPY)
+    store_block(block_idx);            // writer: (cb_src_tiles | cb_assembled_tiles) -> DRAM out pages
 }
 ```
 
-| Block operation | Block shape | Resident across it | Intended frequency of fixed costs |
-|-----------------|-------------|--------------------|-----------------------------------|
-| `load_block` (R1) | `w ≤ block_pages` consecutive output pages; source page ids from the 4-level index counter (no division per page) | nothing beyond the reserved CB slots | 1 `cb_reserve_back`, `w` `noc_async_read_page`, 1 `noc_async_read_barrier`, 1 `cb_push_back` per block. TensorAccessor built once per kernel |
-| `stage_window` (R2) | `staging_rows × (w + col_halo)` input tiles; `staging_rows = 2` iff `row_shift + min(32, M_h) > 32` else 1; `col_halo = 1` iff `col_shift + min(32, M_w) > 32`. Per output tile, only the tiles its valid rows/cols touch are read (Mechanism caps) | staging scratch (reader-private) | 1 DRAM read barrier per block |
-| `assemble_block` (R2) | `w` output tiles. Each output tile is built from ≤ 4 staged tiles: for every valid output row `r < rows_valid` its source row `s = row_shift + r` lies in staged row `s/32`, tile row `s%32`. **Row-only shift:** contiguous face-row runs, ≤ 2 runs per output face × 4 faces = ≤ 8 self-aimed NoC copies per tile, each a multiple of one face-row (32 B bf16). **Column shift:** per valid row, ≤ 4 element runs (breaks at face col 16 and tile col 32 on source and destination) copied by RISC-V element stores. Rows ≥ `rows_valid` and cols ≥ `cols_valid` of the output tile are not written (they may hold anything) | staged window; reserved output CB slots | segment-copy state set once per block (`set_read_state` per distinct segment size); 1 local-copy `noc_async_read_barrier` per block |
-| `store_block` | `w` output pages, ids `start_page_of_block .. +w` | — | 1 `cb_wait_front`, `w` `noc_async_write_page`, 1 `noc_async_writes_flushed`, 1 `cb_pop_front` per block; 1 `noc_async_write_barrier` at kernel end (BB-03) |
-
-**Profiler zones (BB-21):** each block operation and each blocking wait (`cb_reserve_back`, `cb_wait_front`, read barrier, writes-flushed) gets its own `DeviceZoneScopedN` (`tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1012`). In plain builds this compiles to nothing. The host can dump core → role (`reader+writer, regime, num_pages`) through `last_plan()`.
+| Operation | Block shape | Resident across it | Intended frequency of fixed costs |
+|-----------|-------------|--------------------|-----------------------------------|
+| `load_source_block` | aligned: `block_extent` source pages (1:1 with output pages). Shifted: `src_rows × src_cols` source tiles of one output tile row. | The next free `cb_src_tiles` slot (double buffer). Walk counters `(lead0, lead1, th, tw)` persist across blocks: the per-page input id is an increment, not a division. | 1 `cb_reserve_back(src_block_pages)` + `block_extent` (or `src_rows·src_cols`) `noc_async_read_page` + **1** `noc_async_read_barrier` + 1 `cb_push_back(src_block_pages)` per block. TensorAccessor built once per kernel. |
+| `assemble_block` (shifted only) | `block_extent` output tiles. Each draws rows `[sh, sh+valid_rows)` / cols `[sw, sw+32)` from ≤ 2×2 source tiles. | Source block in `cb_src_tiles` (until popped); staging block in `cb_assembled_tiles` | ROW_SHIFT: ≤ 2 local face-row runs per output face (≤ 8 local NoC reads per tile, only `valid_rows` rows copied), **1** local read barrier per block. COL_SHIFT: RISC-V element copy (`elem_bytes` wide), no NoC. 1 `noc_async_writes_flushed` before reusing the staging block. |
+| `store_block` | `block_extent` output pages, contiguous in output page id | none after it | `block_extent` `noc_async_write_page` + **1** `noc_async_write_barrier` (aligned: before `cb_pop_front`; shifted: `cb_pop_front` of the source block right after assembly, write barrier deferred to the next block's flush / the kernel's end) per block. The kernel ends with all writes completed (BB-03). |
 
 ### Perf lamps
 
 | Lamp | Why the default may be wrong here | Nearby alternative to measure |
 |------|-----------------------------------|-------------------------------|
-| Overlap / block size (sources: `double_buffer`, `trid_double_issue`) | 64 KiB blocks are below the L1 bound on purpose; on the 278528-tile perf-focus case (703) the barrier gaps may still show | `MAX_BLOCK_BYTES` ∈ {16, 128, 256} KiB; `CB_DEPTH` 3 with trid-tagged read batches |
-| Grid synchronization (source: `width_split`) | 333/996 TILE calls have < 130 output pages, so each active core gets 1 page and per-core launch/RT-arg cost dominates | minimum pages per core `k` ∈ {1, 4, 8, 32} (fewer cores, more pages each) |
-| NoC placement (source: `noc_placement`) | `row_wise=True` spreads cores across the DRAM-facing axis; diagonal may beat it on BH's asymmetric grid | `row_wise=False`; reads on NoC0 / writes on NoC1 (default) vs swapped |
-| Bank stagger (source: `bank_stagger`) | every core starts its range at an arbitrary page, so adjacent cores may hit the same bank at the same time | rotate each core's block start by `core_idx % num_blocks_this_core` |
-| Split reader (source: `split_reader`) | if NCRISC is issue-bound on 2 KiB pages, BRISC (writer) has spare issue slots | split each block's reads across both RISCs, or give each RISC half the pages with both doing read+write |
-| Face-range transfers (R2) | production R2 calls use 1 of 32 rows; whole-tile reads move 2 KiB for 64 B | read only the contiguous face range holding the valid rows (faces 2–3 = bytes [1024, 2048) when all source rows are ≥ 16; DRAM-aligned) and write only faces 0–1 of the output tile when `rows_valid ≤ 16` |
-| Staging double-issue (R2 stall shadow) | the reader idles on the staging barrier while it could issue the next window | two staging windows with trid-tagged reads: issue window k+1, then assemble window k |
-| Output write as posted writes | `noc_async_writes_flushed` per block may stall the writer on non-posted acks | posted writes (`noc_async_write_page<…, posted=true>`) + one barrier at end |
+| **Overlap** on `block_pages = 32` | The block is deliberately below the L1 bound (~300+ pages fit). For a pure copy, fill/drain = one block at each end of a core's range, so larger blocks lose overlap. But fewer barriers may still pay. | Sweep `BLOCK_PAGES ∈ {8, 16, 32, 64, 128}` with `SRC_DEPTH ∈ {2, 3, 4}` on P1 (#703) and P3 (#730-733) |
+| **Read issue depth** (catalog `trid_double_issue`) | The read barrier drains the NoC at every block boundary | Trid-tagged reader: keep 2-3 blocks in flight, retire the oldest trid (`local_copy_helpers_dataflow.hpp:147,158`), at `SRC_DEPTH = 3-4` |
+| **Grid synchronization** for tiny outputs | 315 of 868 Phase 0 production calls have `out_pages_total` < grid size, so each core moves 1 page and per-core launch cost dominates | Cap active cores at `ceil(out_pages_total / MIN_PAGES_PER_CORE)` with `MIN_PAGES_PER_CORE ∈ {1, 4, 8}`; keep the cores in one rectangle (BB-17) |
+| **NoC placement** (catalog `noc_placement`, `bank_stagger`) | `row_wise=True` is the default. Blackhole's asymmetric grid may favour another walk order, and leading-dim cuts start every core on a regular bank stride. | `row_wise=False`; start each core's walk at `core % n` within its range (`bank_stagger`) |
+| **Assembly placement** (shifted regimes) | The writer both assembles and writes. If the writer becomes the critical path, the reader idles. | Assemble in the reader after its read barrier, pushing assembled tiles (the writer becomes a plain page writer) |
 
 ## Dataflow Strategy
 
 | Stage | Format | Mechanism | Notes |
 |-------|--------|-----------|-------|
-| DRAM `x` → L1 (R1: `cb_output_tiles`; R2: `cb_staged_input_tiles`) | input's own storage format (bf16 tiles, 2048 B pages); never converted | reader (NCRISC, NoC0): `TensorAccessor` + `noc_async_read_page`, whole pages | page ids from the canonical 4-D map; only pages that hold selected elements |
-| L1 staging → L1 `cb_output_tiles` (R2 only) | same | reader: self-aimed NoC reads of face-row runs (row shift); RISC-V element copies (column shift) | no DEST/SRC registers; bit-exact by construction |
-| L1 `cb_output_tiles` → DRAM `out` | same | writer (BRISC, NoC1): `TensorAccessor` + `noc_async_write_page` | contiguous output page ids |
-| (R4) DRAM `starts` → L1 scratch | uint32 RM page | reader prologue under CT `DEVICE_BEGIN`: one `noc_async_read` of the starts page, `idx = page[sd]`, `r0 = (idx/32)*32` clamped to `≤ N_sd - L` (reads stay inside `x` for any value) | the value never reaches the host or the cache key. Same kernel for every begin |
-| (R5) starts broadcast | uint32 | `ttnn.Mcast` fixed sender: the injector reads starts and multicasts 4 B plus a semaphore to the receiver group | Tensix-to-Tensix contract: one 16 B slot per receiver, semaphore-gated |
-| (R6) width-sharded | shard-resident | output CB backed on `out`'s shard (`ttnn.cb_descriptor_from_sharded_tensor`); the source shard is read from local L1 or one neighbour's L1 over the NoC | the input shard is never re-read through DRAM. Output shard spec = input's |
+| `x` (DRAM interleaved) → `cb_src_tiles` | input tile pages in the input's storage format (bf16 Phase 0), bytes unchanged | reader (NCRISC, NoC0) `noc_async_read_page(input_page_id, x_accessor, l1_addr)` per page, batched by block | Only pages holding selected elements. `TensorAccessorArgs(input)` CT args. |
+| `cb_src_tiles` → DRAM `out` (aligned) | same pages | writer (BRISC, NoC1) `noc_async_write_page(out_page_id, out_accessor, l1_addr)`; output page ids are consecutive from `p_start` | Whole pages. Padding positions of a ragged last tile carry whatever the input tile held there (allowed). |
+| `cb_src_tiles` → `cb_assembled_tiles` (shifted) | same storage format, re-gathered rows/cols | writer: local L1→L1 NoC reads of face-row runs (`local_addr()`, ROW_SHIFT), or RISC-V element copy (COL_SHIFT) | Only logical output positions are written. Others keep stale bytes (allowed). Input padding never reaches a logical position, because `ri = ro + sh < sh + valid_rows ≤` input logical rows. |
+| `cb_assembled_tiles` → DRAM `out` | output tile pages | writer `noc_async_write_page` | |
+| no compute kernel | - | - | No TRISC touches the data, so no unpack/pack format conversion can alter bits (int32 > 2^24 and block exponents stay exact in later phases). |
 
-**TARGET axes against the blocking scheme:**
+**Placement as a TARGET axis.** Every axis is independent, so each `memory_config` value is a **placement knob-turn**, not a scheme change. `l1_interleaved` changes the accessor's bank type. `l1_width_sharded` makes the output shard the per-core block (one block per shard), written in place through a CB backed on the output's sharded buffer (`ttnn.cb_descriptor_from_sharded_tensor`), and read from the core's own x shard (zero NoC) when the shard columns line up. Both are recorded as `deferred` regime rows above.
 
-| TARGET value | Cost class | Why |
-|--------------|-----------|-----|
-| `dtype` float32/int32/uint32 | knob-turn | R1 is format-agnostic (page size from the buffer). R2 face-rows become 64 B, still NoC-aligned |
-| `dtype` bfloat8_b/bfloat4_b | knob-turn for R1; R2 needs exponent-aware segment moves | production calls of these dtypes are all tile-aligned (R1) |
-| `layout` ROW_MAJOR | scheme-change (R7) | stick pages, sub-page byte ranges |
-| `memory_config` l1_interleaved | knob-turn | the TensorAccessor addresses L1 banks. `out` bytes per core are counted in the L1 budget (ledger) |
-| `memory_config` l1_width_sharded | scheme-change (R6) | the cut is along W, which is **independent** here, so no combine is needed; only placement and shard-local data paths change |
-| `begins_source` device_tensor | scheme-change (R4), small | on-device begin read; the page map is already parameterized |
-| `alignment` (all three) | built (R1 + R2) | `h_non_aligned` stays in Phase 0 |
+**Structural impossibilities.** None to add beyond `feature_spec.INVALID`.
 
-**Structural impossibilities:** none beyond `feature_spec.INVALID`.
+**Index canonicalization.** Negative `starts`/`ends` are normalized with the PyTorch clamp rule before tagging. `slice_dim` is canonicalized to `slice_dim % r` before any check.
 
 ## Work Distribution
 
 | Field | Value |
 |-------|-------|
-| Work unit | one output page (tile). Blocks are runs of ≤ `block_pages` units |
-| Grid | `device.compute_with_storage_grid_size()` (runtime) |
-| Split | `ttnn.split_work_to_cores(grid, total_out_pages, row_wise=True)` → `(num_cores, all_cores, g1, g2, n1, n2)`. Cores are taken in row-wise order; core `i` gets the contiguous page range `[start_i, start_i + n_i)` |
-| Per-core work | `n_i ∈ {n1, n2}` pages; `num_blocks_this_core` = R1: `ceil(n_i / block_pages)`; R2: number of tile-row segments of length ≤ `block_pages` in `[start_i, start_i + n_i)` (computed identically by reader and writer from `start_i`, `n_i`, `tensor_out_w_tiles`, `block_pages`) |
-| Remainder | `split_work_to_cores` g2 handles the page remainder. Ragged last blocks keep the nominal CB counts. Ragged tiles (`M_h`, `M_w` not multiples of 32) are handled by `ceil` tile counts and the `rows_valid`/`cols_valid` clipping |
-| Kernel groups | **one** reader and **one** writer kernel over `all_cores`, which is ≤ 2 rectangular ranges (full rows + one partial row, BB-17). The g1/g2 difference is carried only by the RT args `(start_page, num_pages)`, never by separate kernels |
-| RT args (per core) | reader: `x` address, `start_page`, `num_pages`, the canonical-shape/stride/begin words (`M_a, M_b, tensor_out_h_tiles, tensor_out_w_tiles, in_stride_a, in_stride_b, in_stride_h, b_a, b_b, q_h, q_w, row_shift, col_shift, M_h, M_w`). Writer: `out` address, `start_page`, `num_pages`, `tensor_out_w_tiles` |
-| CT args | `block_pages`, `TensorAccessorArgs`. Defines: `REGIME_ASSEMBLE`, `HAS_ROW_SHIFT`, `HAS_COL_SHIFT`, `STAGING_ROWS`, `STAGING_COLS` |
-| Host caching (BB-07/BB-16) | memoize the built `ProgramDescriptor` in a module-level dict keyed by `(shape, dtype, layout, memory_config, normalized begins, out_shape, grid)`. On a hit, only patch the buffer-address RT args. RT arg *values* are not in `generic_op`'s program hash (`generic_op_device_operation.cpp:78-100` hashes CT args, defines, core ranges and RT-arg *counts*), so different begins of the same shape reuse the compiled kernels |
+| Work unit | one output tile page (flattened order). Blocks are runs of `block_extent ≤ block_pages` units. |
+| Grid | `device.compute_with_storage_grid_size()`, passed as a parameter (never inlined). Cores used = `min(out_pages_total, grid cores)` via `ttnn.split_work_to_cores(grid, out_pages_total, row_wise=True)` (`ttnn/cpp/ttnn-nanobind/operations/core.cpp:471`). The two core groups form ≤ 2-3 rectangular ranges (BB-17). |
+| Per-core work | group 1: `pages_per_core_g1`; group 2: `pages_per_core_g2` (= g1 − 1). Core c's range `[p_start_c, p_start_c + n_c)` in output page order. |
+| Per-core RT args (host-computed once per core) | src/dst buffer addresses, `p_start_c`, `n_c`, start walk counters `(o0, o1, th, tw)` of `p_start_c`, output extents `(M_lead0, M_lead1, out_h_tiles, out_w_tiles)`, input geometry `(N_lead1, in_h_tiles, in_w_tiles)`, input base `(b_l0, b_l1, b[r-2]/32, b[r-1]/32)`, shifted only: `sh, sw, M_{r-2}, M_{r-1}` (for `valid_rows/cols`) |
+| CT args | `block_pages`, `src_block_pages`, `page_bytes`, `elem_bytes`, CB ids, `TensorAccessorArgs(x)` / `TensorAccessorArgs(out)` at the end. Regime as a define. |
+| Remainder | page-granular: groups differ by ≤ 1 page. The last block of a core is ragged (`last_block_extent`), with nominal push/pop counts. Tile counts are `ceil` per image (Tile geometry above). |
+| Program cache (BB-07) | The Python entry point caches the built `ProgramDescriptor` keyed by `(shape, padded shape, dtype, layout, memory_config, normalized b, M, regime, grid)`. On a hit it patches only the buffer addresses in the RT args and calls `ttnn.generic_op([x, out], desc)`. Everything that changes the program (regime define, CT args, core ranges, CB sizes) is in the generic-op hash. One `ttnn.generic_op` per call (BB-01). |
 
 ## Circular Buffers
 
 | Semantic Name | Index | Page Size | Num Pages | Sizing rationale | Format | Producer | Consumer | Lifetime |
-|---------------|-------|-----------|-----------|------------------|--------|----------|----------|----------|
-| `cb_output_tiles` | 0 | `x.buffer_page_size()` (2048 B bf16) | `CB_DEPTH * block_pages` (= 64) | spans the block's W extent (`block_pages`), × depth for overlap; streams over the core's blocks | input dtype (Float16_b) | reader | writer | whole kernel. Every block: reserve/push/wait/pop exactly `block_pages` |
-| `cb_staged_input_tiles` (R2 only; not allocated in R1) | 1 | `x.buffer_page_size()` | `STAGING_ROWS * (block_pages + STAGING_COL_HALO)` (≤ 2 × 33) | spans the staged window of one block (`staging_rows × (w + halo)`); single-buffered | input dtype | reader | reader (private scratch: addressed through `get_write_ptr`, no push/pop) | per block, rewritten each block |
+|---------------|-------|-----------|-----------|------------------|--------|----------|----------|-----------|
+| `cb_src_tiles` | 0 | `page_bytes` (`x.buffer_page_size()`, 2048 bf16) | `SRC_DEPTH × src_block_pages`. `src_block_pages = block_pages` (aligned), `= src_rows_max × (block_pages + [sw≠0])` (shifted), `src_rows_max = 2 if sh≠0 else 1` | spans `tile_col` (block_pages) and, under `sh`, the ≤2 source tile rows. Streams over `lead`, `tile_row` (blocks). | input dtype (storage format, no conversion) | reader | writer | whole kernel, ring of `SRC_DEPTH` blocks |
+| `cb_assembled_tiles` | 1 | `page_bytes` | `block_pages` (shifted regimes only; not allocated in `ALIGNED_COPY`) | spans `tile_col` (one block). Streams over everything else. | input dtype | writer | writer (NoC write source) | per block; reused after `noc_async_writes_flushed` |
 
-CB sync: `cb_output_tiles` reader pushes `block_pages` per block × `num_blocks_this_core`, and the writer waits/pops the same. `cb_staged_input_tiles` has no handshake (same thread). Every CB has exactly one producer thread and one consumer thread.
+Push count = wait count: the reader pushes `src_block_pages` per block and the writer waits/pops `src_block_pages` per block. `cb_assembled_tiles` is writer-private scratch (single thread; address-only, no push/pop). The full ledger is in `l1_ledger.md`.
 
 ## Block Operation Realization
 
 | # | Block operation | Block shape | Helper? | Input CB (semantic name, pages, state) | Output CB (semantic name, pages) | CB state after |
 |---|-----------------|-------------|---------|----------------------------------------|----------------------------------|----------------|
-| 1 | `load_block` (R1) | `w ≤ block_pages` pages | raw dataflow API | DRAM `x` | `cb_output_tiles`, `block_pages` reserved, `w` filled | pushed `block_pages` |
-| 1' | `stage_window` (R2) | `staging_rows × (w + halo)` tiles | raw dataflow API | DRAM `x` | `cb_staged_input_tiles` (scratch) | staged window landed (after the barrier) |
-| 2' | `assemble_block` (R2) | `w` tiles, ≤ 8 face-row runs each (row shift) or ≤ 4 element runs per valid row (col shift) | helper `local_copy_helpers_dataflow` + RISC-V copies | `cb_staged_input_tiles` (scratch, full window) | `cb_output_tiles`, `block_pages` reserved | pushed `block_pages`; staging free for the next block |
-| 3 | `store_block` | `w` pages | raw dataflow API | `cb_output_tiles`, wait `block_pages` | DRAM `out` | popped `block_pages` |
+| 1 | `load_source_block` | `block_extent` (aligned) / `src_rows × src_cols` (shifted) tiles | raw dataflow API (no compute helper applies) | - (DRAM `x`) | `cb_src_tiles`, reserve/push `src_block_pages` | one more filled slot |
+| 2 | `assemble_block` (shifted only) | `block_extent` output tiles | `local_addr()` helper for local runs (ROW_SHIFT); element copy (COL_SHIFT) | `cb_src_tiles`, wait `src_block_pages` | `cb_assembled_tiles`, `block_extent` pages (address-only) | `cb_src_tiles` popped right after assembly |
+| 3 | `store_block` | `block_extent` output pages | raw dataflow API | `cb_src_tiles` (aligned: wait/pop `src_block_pages`) or `cb_assembled_tiles` | - (DRAM `out`) | aligned: popped after the write barrier |
 
 ## API Mapping
 
 | Block operation | Type | Function | File:Line | Template Params / Args | Input CB | Output CB | Which params are block knobs |
 |-----------------|------|----------|-----------|------------------------|----------|-----------|------------------------------|
-| all (addressing) | raw_api | `TensorAccessor` / `TensorAccessorArgs` | `tt_metal/hw/inc/api/tensor/tensor_accessor.h:71`, `get_noc_addr` `:165`; `tt_metal/hw/inc/api/tensor/tensor_accessor_args.h:21` | CT `TensorAccessorArgs<offset>()`, RT base address, page size | — | — | — |
-| `load_block`, `stage_window` | raw_api | `noc_async_read_page` | `tt_metal/hw/inc/api/dataflow/dataflow_api.h:1243` | `(page_id, accessor, l1_addr)` | — | `cb_output_tiles` / staging | `w` (trip count from `block_pages`) |
-| `load_block`, `stage_window`, `assemble_block` | raw_api | `noc_async_read_barrier` | `dataflow_api.h:1921` | — | — | — | once per block |
-| `assemble_block` (row runs) | helper | `local_addr`, `set_read_state<size>`, `read_with_state`; or plain `noc_async_read` (`dataflow_api.h:547`) for runs > one burst | `ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp:57, :75, :95` | run size = `n_rows × 16 × elem_size` | staging | `cb_output_tiles` | — |
-| `assemble_block` (col shift) | raw_api | RISC-V element stores on `volatile` L1 pointers (`l1_helpers.hpp` pointer helper, `ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp:25`) | — | `elem_size` from dtype | staging | `cb_output_tiles` | — |
-| `store_block` | raw_api | `noc_async_write_page` | `dataflow_api.h:1418` | `(page_id, accessor, l1_addr)` | `cb_output_tiles` | DRAM | `w` |
-| `store_block` | raw_api | `noc_async_writes_flushed`, `noc_async_write_barrier` | `dataflow_api.h:1980`, `:1951` | — | — | — | flushed once per block; barrier once per kernel |
-| profiling | raw_api | `DeviceZoneScopedN` | `tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1012` | zone name | — | — | — |
-| host split | helper (host) | `ttnn.split_work_to_cores(grid, n, row_wise=True)` | `ttnn/cpp/ttnn-nanobind/operations/core.cpp:471` | — | — | — | — |
+| `load_source_block` | raw_api | `noc_async_read_page` | `tt_metal/hw/inc/api/dataflow/dataflow_api.h:1243` | `(input_page_id, x_accessor, l1_addr)` | - | `cb_src_tiles` | count per barrier = `block_extent` |
+| `load_source_block` | raw_api | `noc_async_read_barrier` | `dataflow_api.h:1921` | once per block | - | - | frequency = 1/block |
+| `load_source_block` | raw_api | `cb_reserve_back` / `cb_push_back` / `get_write_ptr` | `dataflow_api.h:406` / `:208` / `:325` | `src_block_pages` | - | `cb_src_tiles` | `src_block_pages` |
+| `assemble_block` (ROW_SHIFT) | helper | `dataflow_kernel_lib::local_addr` + `noc_async_read` | `ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp:57`, `dataflow_api.h:547` | run size `nrows × 16 × elem_bytes` | `cb_src_tiles` | `cb_assembled_tiles` | - |
+| `assemble_block` (COL_SHIFT) | raw_api | RISC-V `volatile tt_l1_ptr` element copy | `ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp:30` (`addr_to_l1_ptr`) | `elem_bytes` | `cb_src_tiles` | `cb_assembled_tiles` | - |
+| `store_block` | raw_api | `noc_async_write_page`, `noc_async_write_barrier`, `noc_async_writes_flushed` | `dataflow_api.h:1418`, `:1951`, `:1980` | `(out_page_id, out_accessor, l1_addr)` | `cb_src_tiles` / `cb_assembled_tiles` | - | count per barrier = `block_extent` |
+| `store_block` | raw_api | `cb_wait_front` / `cb_pop_front` / `get_read_ptr` | `dataflow_api.h:479` / `:260` / `:346` | `src_block_pages` | `cb_src_tiles` | - | `src_block_pages` |
+| perf lamp (trid) | helper | `set_read_trid`, `async_read_barrier_with_trid` | `local_copy_helpers_dataflow.hpp:147`, `:158` | trid per block | - | `cb_src_tiles` | in-flight blocks |
 
-**Helpers considered and rejected (raw_api rows):**
+**Helpers considered and rejected (all raw_api entries).**
 
-| Candidate | File:Line | Mismatch |
-|-----------|-----------|----------|
-| `compute_kernel_lib::copy` (eltwise convenience) | `ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp:113` | moves tiles through unpack → DEST → pack on the TRISCs. There is no arithmetic to do, and this would add a compute kernel plus a second CB hand-off per tile. It routes values through SRC/DEST registers, which the spec forbids for int32/uint32 (values > 2^24 change). It cannot move rows across tiles (row/col shift). No compute kernel exists in this op, so `compute_kernel_hw_startup` does not apply |
-| `tilize` / `untilize` helpers | `ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp`, `untilize_helpers.hpp` | layout conversion around a copy is forbidden by the spec. The row shift is done natively on tile faces instead |
-| `tile_column_dataflow` column moves | `ttnn/cpp/ttnn/kernel_lib/tile_column_dataflow.hpp:7-26` | moves one column at a time (16-element stride walk per face). The column shift needs contiguous row runs (≤ 4 per row), which a per-column walk would turn into 32× more stores. Its `TileColumnLayout` face arithmetic (`:36-56`) is the reference for the face/row offsets the assemble step uses |
-| A dataflow page-copy block helper | none exists in `ttnn/cpp/ttnn/kernel_lib/` (no dataflow helper reads a run of interleaved pages into a CB) | the raw `noc_async_read_page` batch + one barrier *is* the block operation. Gap noted: a `read_pages_block(accessor, first_id, n, cb)` helper would close it |
+| Candidate | Mismatch | Reason |
+|-----------|----------|--------|
+| `tilize_helpers.hpp` / `untilize_helpers.hpp` / `reblock_untilize_helpers.hpp` | compute-side layout converters (TRISC unpack/pack) | The op must not convert layouts. Data through unpack/pack is format-converted, which violates bit-exactness for int32/uint32 > 2^24 and regroups block exponents (spec: Precision). |
+| `eltwise_convenience.hpp` `copy<>` | compute-side `CopyTile` through DEST | Same bit-exactness concern, and it adds a third pipeline stage to a DRAM-bound copy. Rejected: no compute kernel. |
+| `tile_column_dataflow.hpp` `copy_tile_column` | `tile_column_dataflow.hpp:92` copies one column per call (16-element strided stores per face) | COL_SHIFT moves 32 columns × 32 rows per output tile. A per-column call would repeat the face addressing 32×. The element-copy loop is the block operation (it may reuse the helper's face-addressing convention). |
+| `local_copy_helpers_dataflow.hpp` `set_read_state` / `read_with_state` | `local_copy_helpers_dataflow.hpp:74,94`: fixed `transfer_size` template | ROW_SHIFT run sizes vary (`nrows × 32 B`, `nrows ∈ 1..16`). Use `local_addr()` + plain `noc_async_read`. The stateful form is a lamp when all runs are whole faces. |
+| `mcast` helpers | - | No reuse-shared operand (see Traffic ranking) |
+
+There are no compute phases, so `compute_kernel_hw_startup()` is not applicable (no compute kernel is created).
 
 ## Key Risks and Gotchas
 
 | Risk | Why it bites here | Mitigation in this design |
 |------|-------------------|---------------------------|
-| Ragged CB pushes | R2 blocks are cut at tile-row ends mid-stream, not only at the end | nominal `block_pages` reserve/push/wait/pop on both sides; only the NoC transfers use `w` |
-| Reading outside `x` on the H/W halo | `row_shift + rows_valid ≤ 32` (production: rows 4095 of 4096, row 15 of 16) means the next input tile row may not exist | read the second tile row / col only when the valid rows / cols reach into it (Mechanism caps). Never derive "needs t1" from `row_shift ≠ 0` alone |
-| Input padding reaching a logical output position | in a ragged input tile, rows ≥ `N_h % 32` are padding | sources are computed only for valid output rows `r < rows_valid`, which map to valid input rows by construction (`b_h + r < e_h ≤ N_h`). Output rows ≥ `rows_valid` are left untouched |
-| Writer and reader disagree on R2 block boundaries | the writer needs the same `w` sequence | both derive it from the same `(start_page, num_pages, tensor_out_w_tiles, block_pages)`, with the same function written once in a shared kernel header |
-| Begin normalization on host | negative begins, end clamp, `M_d` | one Python function, shared by `validate()`'s scenario dict, the taggers, and the descriptor builder |
-| Per-image tile padding | `N_h` not a multiple of 32 (e.g. 3844, 16) | input strides use `ceil(N_h/32)`, never `floor(N_a*N_b*N_h/32)` |
-| Program rebuild per call (BB-07) | a Python descriptor build per call costs host time on every untraced call | memoized descriptor; only addresses are patched |
-| Kernel text size (BB-04/BB-18) | R2 assemble code + R4 prologue + future R7 paths in one source | every non-taken path is behind a CT define, so the R1 binary contains only the page loop |
-| L1 budget (BB-05) | the model leaves 1347776 B per core | Phase 0 peak ≈ 266 KiB (ledger). The host asserts `footprint ≤ 1347776` (plus `out`'s per-core bytes once L1 output is supported) |
-| Trace replay (BB-16) | the program must not allocate after capture | `out` is allocated in the entry point before `generic_op`; under trace the descriptor cache hit builds nothing |
+| Per-image tile padding | `in_h_tiles = ceil(N_{r-2}/32)` per image. A floor/global formula mis-addresses every case with `N_{r-2} % 32 ≠ 0` (12 + 20 + … production calls, e.g. `(16, 32, 12)`, `(1, 31, 5120)`). | Tile geometry table: per-image `ceil`; page id formula uses `in_h_tiles` per image |
+| Row shift reading a non-existent tile | `sh + valid_rows ≤ 32` must select `src_rows = 1`. Blindly reading tile row `R+1` at the bottom edge (#587: row 4095 = last row) reads past `x`. | `src_rows` from `valid_rows`, never constant 2 (Mechanism caps) |
+| Face layout in assembly | Tile rows live in faces 0/1 (rows 0-15) and 2/3 (rows 16-31). Row r's left half is face `2·(r≥16)` row `r%16`, its right half is face `2·(r≥16)+1`. | Assembly copies per output face, ≤2 runs each. Regime-pinned tests with offsets 30, 31 and the `two_tiles` rule case (offset 17, `src_rows = 2`). |
+| Ragged CB quanta | The last block of a core and short last row segments (shifted) move fewer pages | Push/pop nominal `src_block_pages`. NoC counts use the actual extent. |
+| In-flight writes at kernel end (BB-03) | Shifted regimes defer the write barrier to the next block's flush | Writer ends with `noc_async_write_barrier()`. Reader ends after its last read barrier. |
+| Program rebuild per call (BB-07) / trace (BB-16) | 1310 distinct calls; begins live in RT args | Descriptor cache keyed by the full call signature. No allocation beyond `out` per call. No host read of tensor values. |
+| `h_non_aligned` without a shift | 100 production calls are tagged `h_non_aligned` only because `M[-2] % 32 ≠ 0` | They run `ALIGNED_COPY`. The regime predicate is `sh/sw`, not the tag. |
+| Block formats (later phase) | bfp8/bfp4 tiles store exponents apart from mantissas. A row/column shift must move a face row's exponent with its mantissas, and a column shift by a non-multiple of 16 splits an exponent group. | Out of Phase 0. `OTHER_DTYPES` row: the aligned copy is page-exact. Shifted block-format paths copy exponent + mantissa per face row, and production begins on dim r-1 are multiples of 16. |
+| Large production shapes in tests | P1 input is 1.14 GB | Tests restricted to production/rule cases (BB-22). The acceptance test uses one flagged large case. |

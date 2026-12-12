@@ -1,46 +1,51 @@
 # L1 Ledger: g6_slice
 
-Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes, from the Blocking Model in `op_design.md`: `out_a`, `out_b`, `out_h_tiles`, `out_w_tiles`. In R1 these four fold into the single extent `block_pages`; in R2 the extents are `1 × 1 × 1 × block_width_tiles` with `block_width_tiles ≤ block_pages`.
+Schema and audits: `.claude/references/l1-footprint-discipline.md`. Block axes, from `op_design.md` → Blocking Model: `lead` (lead0·lead1, folded), `tile_row`, `tile_col`. Plus the per-regime source-footprint axis `src_row` (≤ 2 input tile rows under a row shift).
 
-There is no compute kernel and no DEST, so `fp32_dest_acc_en` does not apply. Every page carries the input's own storage format: a dataflow-only payload, never converted (spec requirement).
+There is no compute kernel and no DEST, so `fp32_dest_acc_en` does not exist. Every page is a dataflow-only payload in the input's own storage format (audit 2: no DEST width to match).
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
-| `cb_output_tiles` | `CB_DEPTH * block_pages` (Phase 0: 2 × 32 = 64 pages × 2048 B) | `2 * block_pages`: the block being filled by the reader plus the block being drained by the writer | `{out_a: R1 spans → folded into block_pages / R2 streams; out_b: same; out_h_tiles: R1 spans → folded / R2 streams; out_w_tiles: spans → block_pages}` | input dtype (bf16 → Float16_b), 2048 B tiles | reader | writer | whole kernel (both regimes) | R1: it **is** the destination of the DRAM reads (pack-into-destination; no staging buffer exists). Cannot alias `cb_staged_input_tiles`: in R2 both are live at once (assembly reads staging and writes the output slots) |
-| `cb_staged_input_tiles` (allocated only when R2) | `STAGING_ROWS * (block_pages + STAGING_COL_HALO)`; `STAGING_ROWS ∈ {1,2}`, `STAGING_COL_HALO ∈ {0,1}` (host-derived from the begins; production: 1 × 32) | the same: one block's whole source window must be resident before any output tile of the block is assembled (≤ 4 sources per tile, scattered across the window) | `{out_a: streams (1 per block); out_b: streams; out_h_tiles: spans → STAGING_ROWS (block extent 1 + H halo); out_w_tiles: spans → block_pages + STAGING_COL_HALO}` | input dtype | reader | reader (private scratch, no push/pop) | per R2 block | Cannot be folded into `cb_output_tiles`: an output tile reads two source tiles whose other halves belong to the neighbouring output tile, so an in-place transform would overwrite sources still needed. Cannot alias `cb_output_tiles` (concurrent lifetime). Not allocated in R1 |
-| (R4, deferred) `cb_begin_scratch` | 1 page of `align_up(r*4, dram_alignment)` B (constant) | 1 | `{all four axes: streams — constant}` | uint32 | reader | reader | kernel prologue only | could alias the first page of `cb_output_tiles` (disjoint lifetime: prologue before the first reserve); kept separate only if the R4 refinement measures a reason |
+| `cb_src_tiles` | `SRC_DEPTH × src_block_pages`, where `src_block_pages = block_pages` (ALIGNED_COPY), `= src_rows_max × (block_pages + [sw ≠ 0])` (ROW_SHIFT / COL_SHIFT), `src_rows_max = 1 + [sh ≠ 0]` | `SRC_DEPTH × src_block_pages`: the reader fills one block while the writer drains the other, so both are resident at once | `{lead: streams → 1 block at a time; tile_row: streams (aligned run may cross rows, no residency across rows); src_row: spans → src_rows_max; tile_col: spans → block_pages (+1 overlap column under sw)}` | input storage format (bf16 Phase 0), `page_bytes = x.buffer_page_size()` | reader | writer | whole kernel (ring of `SRC_DEPTH` blocks) | Shares with nothing. `cb_assembled_tiles` is live concurrently (assembly reads this CB while writing that one), and in ALIGNED_COPY this CB is already the write source, so pack-into-destination is applied: no second buffer exists there. Capacity = live set (the depth is double buffering, a stated mechanism reason). |
+| `cb_assembled_tiles` (ROW_SHIFT / COL_SHIFT only; not allocated in ALIGNED_COPY) | `block_pages` | `block_pages`: a whole block is assembled, then its writes are issued and flushed once per block | `{lead: streams; tile_row: streams (1 per block); src_row: streams (not resident here: it is the output); tile_col: spans → block_pages}` | input storage format, `page_bytes` | writer | writer (NoC write source) | one block, reused after `noc_async_writes_flushed` | Cannot alias `cb_src_tiles`: concurrent lifetime (assembly reads source slots while writing staging). An in-place transform is rejected because rows move up across overlapping regions while the local NoC copies are in flight with no ordering. A 1-tile ping-pong would need a flush per tile instead of one per block. |
 
-### Symbol table
+## Symbol table
 
 | Symbol | Bound | Predicate establishing it |
 |--------|-------|---------------------------|
-| `page_size` | ≤ 4096 B (float32/int32/uint32 tiles); 2048 B for bf16 | dtype ∈ TARGET (TILE) |
-| `block_pages` | `max(1, 65536 // page_size)` ≤ 113 (bfloat4_b, 576 B pages); `block_pages * page_size ≤ 65536` for every dtype | host constant `MAX_BLOCK_BYTES = 65536` |
-| `CB_DEPTH` | 2 | host constant |
-| `STAGING_ROWS` | ≤ 2 | an output tile row spans at most two input tile rows (32 consecutive rows) |
-| `STAGING_COL_HALO` | ≤ 1 | an output tile column spans at most two input tile columns |
-| out bytes per core (L1-interleaved refinement only) | `ceil(out_pages / num_l1_banks) * page_size` | `memory_config == l1_interleaved`. Production maximum (1,1,16,8704) → 272 pages, ≤ 3 pages per bank |
+| `block_pages` | `1 ≤ block_pages ≤ BLOCK_PAGES = 32` (Phase 0 host constant); runtime `block_extent = min(block_pages, pages_left_this_core [, out_w_tiles − tw])` | host constant; clamps in Mechanism caps |
+| `SRC_DEPTH` | 2 (Phase 0) | host constant |
+| `src_rows_max` | ∈ {1, 2} | `sh = b[r-2] % 32 ≠ 0` (regime predicate) |
+| `[sw ≠ 0]` | ∈ {0, 1} | regime predicate COL_SHIFT |
+| `page_bytes` | 2048 (bf16 Phase 0). Later ≤ 4096 (fp32/int32/uint32), 1088 (bfp8), 576 (bfp4) | dtype ∈ SUPPORTED |
+| `out_bytes_on_core` | 0 in Phase 0 (out in DRAM). L1 placements (deferred): `ceil(out_pages_total / num_l1_banks) × page_bytes` (interleaved) or one output shard (width-sharded) | `memory_config` |
 
-### Total per-core footprint
+No whole-op dimension appears in any capacity: `N_d`, `M_d`, `out_pages_total` only set trip counts.
+
+## Footprint total (per core)
 
 ```
-footprint = CB_DEPTH * block_pages * page_size                                   # cb_output_tiles  (scales with MAX_BLOCK_BYTES, CB_DEPTH)
-          + [R2] STAGING_ROWS * (block_pages + STAGING_COL_HALO) * page_size     # staging          (scales with MAX_BLOCK_BYTES)
-          + [L1 out] ceil(out_pages / num_l1_banks) * page_size                  # refinement only
-        ≤ 2*65536 + 2*(65536 + 4096) = 270336 B  (Phase 0 bf16: 131072 + ≤135168 = ≤266240 B)
+L1_op = page_bytes × ( SRC_DEPTH × src_block_pages  +  [shifted] × block_pages )
 ```
-This is ≤ 1347776 B (BB-05) for every golden INPUTS shape: the footprint does not scale with any tensor dimension. The host checks the expression and refuses the call if it is ever exceeded, which cannot happen for any golden INPUTS shape.
+
+| Regime | Expression | Phase 0 bytes (bf16, block_pages = 32, SRC_DEPTH = 2) |
+|--------|-----------|-----------------------------------|
+| ALIGNED_COPY | `page_bytes × SRC_DEPTH × block_pages` | 2048 × 64 = **131072** |
+| ROW_SHIFT | `page_bytes × (SRC_DEPTH × 2 × block_pages + block_pages)` | 2048 × 160 = **327680** |
+| COL_SHIFT (with sh ≠ 0) | `page_bytes × (SRC_DEPTH × 2 × (block_pages + 1) + block_pages)` | 2048 × 164 = **335872** |
+| COL_SHIFT (sh = 0) | `page_bytes × (SRC_DEPTH × (block_pages + 1) + block_pages)` | 2048 × 98 = 200704 |
+
+Scaling: every term is linear in `block_pages` and `page_bytes`, and the `cb_src_tiles` term is also linear in `SRC_DEPTH`. BB-05 check: `L1_op + out_bytes_on_core ≤ 1347776`. Worst Phase 0 case is 335872 B (25% of the budget), so no blocking solve is introduced. Worst later case at 4 KB pages: 671744 B, still inside. The host asserts the inequality and reports the plan (BB-08).
 
 ## Data-movement budget
 
-Phase 0 split: contiguous ranges of flattened output pages across the full grid.
+Chosen split: page-contiguous ranges of the flattened output over the full grid (`op_design.md`, Traffic ranking).
 
 | Tensor | DRAM crossings | Why that many | Cross-core traffic added |
 |--------|----------------|---------------|--------------------------|
-| `x` (selected tiles only) | 1 (R1; R2 production) / ≤ 2 for the input tile rows of R2 calls with `tensor_out_h_tiles > 1` and `row_shift + min(32,M_h) > 32` (rule case only) / `1 + 1/w` along W when `col_shift ≠ 0` | R1 reads each source page exactly once into its output slot. R2 stages each window once per block; the H halo is not kept resident across output tile rows (R3 deferred) | none |
-| `out` | 1 (write) | every output page is written once from `cb_output_tiles` | none |
-| unselected pages of `x` | 0 | page map reads only source tiles of valid output rows/cols | none |
+| `x` (selected pages only) | 1 (ALIGNED_COPY). ROW_SHIFT: 1 on every production call (`M[-2] = 1` → `src_rows = 1`), ≤ 2 per straddled input tile row when `out_h_tiles > 1`. COL_SHIFT: `1 + 1/block_extent` along W. | Each output page maps to exactly one input page (aligned), so nothing is re-read. Unselected pages of `x` are never read (no whole-row reads). | 0 |
+| `out` | 1 | Every output page is written once, from L1 | 0 |
 
-Totals for the perf-focus case 703 (`x` (16,4096,8704) → cols 4352..8704): DRAM read 278528 × 2048 B = 570425344 B, DRAM write 570425344 B, NoC cross-core 0 B, local L1 copies 0 B (R1).
+Totals for the perf-focus case P1 (#703, `(16,4096,8704)` → `(16,4096,4352)` bf16): DRAM read 570425344 B, DRAM write 570425344 B, cross-core 0 B, local L1 0 B extra (ALIGNED_COPY stores straight from the landing CB).
 
-> Cheapest-traffic split considered: contiguous flattened-output-page ranges (R1, plus R3 for multi-row shifted outputs) — R3 saves up to `(tensor_out_h_tiles − 1) × w` tile reads per column run on multi-row shifted outputs; 0 B on every production shape. Implemented: contiguous flattened-output-page ranges with R1 + R2. That is the cheapest-traffic split on every production shape. R3 is deferred because no production call has a shifted begin on dim r-2 together with more than one output tile row whose rows span two input tile rows (77/77 shifted calls read one input tile per output tile). R2's block structure keeps R3 reachable as its H-extent knob.
+> Cheapest-traffic split considered: page-contiguous flattened output split (tied on bytes with tile-row and tile-column splits) — delta 0 B DRAM, 0 B NoC. Implemented: the same split. The implemented split is the cheapest. The one regime with a byte delta is `ROW_SHIFT_WINDOW` (saves up to `out_h_tiles − 1` input tile rows per output tile column on shifted outputs taller than one tile row). It is deferred because no production call has such an output, so it saves 0 B on every production case. The structure keeps it reachable by giving the shifted block a `block_rows` extent.
