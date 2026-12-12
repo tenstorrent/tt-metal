@@ -67,23 +67,13 @@ constexpr static std::uint32_t format_size_in_bytes(std::uint32_t data_format)
 #include "llk_unpack_common.h"
 #include "params.h"
 
-template <typename T>
-std::uint32_t unpack_address(const T& params, std::uint32_t tile)
-{
-    if constexpr (PACK_UNTILIZE_IS_PERF)
-    {
-        return PERF_ADDRESS(PERF_INPUT_A, tile);
-    }
-    else
-    {
-        return L1_ADDRESS(params.buffer_A[tile]);
-    }
-}
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_A = params.buffer_A;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(ckernel::FACE_R_DIM, num_faces);
     check_pack_untilize_shape(num_faces, TILE_CNT);
@@ -128,9 +118,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         const std::uint32_t block_start = pack_untilize_block_start(rt, block);
                         for (std::uint32_t block_tile = 0; block_tile < BLOCK_CT_DIM; ++block_tile)
                         {
-                            const std::uint32_t input_addr = unpack_address(params, block_start + block_tile);
                             _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                                input_addr, formats.unpack_A_src, formats.unpack_A_dst);
+                                L1_ADDRESS(buffer_A[block_start + block_tile]), formats.unpack_A_src, formats.unpack_A_dst);
                         }
                     }
                 }
@@ -256,29 +245,6 @@ constexpr std::uint32_t L1_ACCESS_ADDRESS_GRANULARITY = 16; // in bytes
 constexpr bool UNTILIZE                               = true;
 constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNTILIZE, false /* tilize */>;
 
-template <typename T>
-std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
-{
-    const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
-    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
-    const std::uint32_t block_stride_16B =
-        (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
-    return L1_ADDRESS(params.buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
-}
-
-template <typename T>
-std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t block, std::uint32_t num_faces, std::uint32_t output_format)
-{
-    if constexpr (PACK_UNTILIZE_IS_PERF)
-    {
-        return PERF_ADDRESS(PERF_OUTPUT, pack_untilize_block_start(rt, block));
-    }
-    else
-    {
-        return functional_pack_address(params, rt, block, num_faces, output_format);
-    }
-}
-
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
     _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
@@ -290,7 +256,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_Res = params.buffer_Res;
+#endif
     const std::uint32_t NUM_DATUMS_IN_TILE = FACE_R_DIM * FACE_C_DIM * num_faces;
+    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * NUM_DATUMS_IN_TILE * format_size_in_bytes(formats.pack_dst)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    const std::uint32_t block_stride_16B =
+        (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(formats.pack_dst)) / L1_ACCESS_ADDRESS_GRANULARITY;
     check_pack_untilize_shape(num_faces, TILE_CNT);
 
     {
@@ -318,7 +290,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        untilize_block(pack_address(params, rt, block, num_faces, formats.pack_dst), formats.pack_dst, num_faces);
+                        untilize_block(L1_ADDRESS(buffer_Res[0]) + rt * row_stride_16B + block * block_stride_16B, formats.pack_dst, num_faces);
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
