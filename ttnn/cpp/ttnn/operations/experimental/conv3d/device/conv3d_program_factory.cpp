@@ -1033,15 +1033,17 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
     // compute kernel is replaced by tt_metal/tt-llk/llk2/kernels/conv3d_compute.cpp for the forms it implements:
     // bf16 activations, weights, bias and output; fp32 Dest; Dest half sync; out_subblock_h 1 and one in1 subblock
     // (matmul_N_t <= the Dest tiles); bf16 or fp32 partials (C_in blocks reduced over workers through the FPU add);
-    // streaming or full-block output; no fp32-exact tail and no fp32 operand split. Only the source changes, plus
-    // the Dest mode / fidelity defines and the two CB formats as named compile-time args; CBs, readers, writers and
-    // runtime args stay. Any other form keeps the 1.0 kernel, which the detection hook reports as LLK2_SWITCH_MISS.
+    // streaming or full-block output; matmul_K_t >= 2; no fp32-exact tail and no fp32 operand split. Only the source
+    // changes, plus the Dest mode / fidelity defines and the two CB formats as named compile-time args; CBs, readers,
+    // writers and runtime args stay. Any other form keeps the 1.0 kernel, which the detection hook reports as
+    // LLK2_SWITCH_MISS.
     if (operation_attributes.llk2.on) {
         namespace llk2 = tt::tt_metal::experimental::llk2;
         const std::string id = llk2::kernel_id(ttsl::get_type_name<Conv3dDeviceOperation>(), compute_desc);
+        // matmul_K_t >= 2: the 2.0 tilize plan needs at least 2 tiles per chunk (the kernel static_asserts it).
         const bool form_supported = !use_fp32_exact && !operand_split && fp32_dest_acc_en && !dst_full_sync_en &&
-                                    out_subblock_h == 1 && matmul_N_t <= dst_size && out_subblock_w == matmul_N_t &&
-                                    in0_num_subblocks == 1 && in1_num_subblocks == 1;
+                                    matmul_K_t >= 2 && out_subblock_h == 1 && matmul_N_t <= dst_size &&
+                                    out_subblock_w == matmul_N_t && in0_num_subblocks == 1 && in1_num_subblocks == 1;
         const bool formats_supported =
             data_format == tt::DataFormat::Float16_b &&
             (partial_data_format == tt::DataFormat::Float16_b || partial_data_format == tt::DataFormat::Float32);
