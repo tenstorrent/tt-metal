@@ -26,12 +26,13 @@
 // Geometry: the MOP covers two 8-row groups with dest.incr == 8, i.e. 16 CONTIGUOUS dest rows, and srcb.incr == 0 so
 // both halves reuse the same 8 per-row scales. That is the demo's tile: an 8x32 logical tile packed into one 16x16
 // DEST face ("Each tile is 8x32, which is the same as a full 16x16 face" -- sdpa.h:317), dest rows 0-7 holding
-// logical columns 0-15 and rows 8-15 holding columns 16-31. The test therefore drives a single 16x16 face
-// (num_faces == 1 on the unpack/pack side); the MATH mop still gets num_faces == 2, the only value its
-// configure_mop LLK_ASSERT permits, which is where the "two 8-row chunks" come from.
+// logical columns 0-15 and rows 8-15 holding columns 16-31. The test therefore drives one 16x16 face per logical tile
+// (num_faces == 1 on the unpack/pack side for NUM_TILES == 1, 4-face host tiles for NUM_TILES 4 and 8); the MATH mop
+// still gets num_faces == 2, the only value its configure_mop LLK_ASSERT permits, which is where the "two 8-row
+// chunks" come from.
 //
 // Modeled here:
-//   1. Seed DEST[DST_ROW] with the operand tile X (buffer_A) and DEST[SRC_ROW] with the column source P (buffer_B),
+//   1. Seed DEST[DST_ROW] with the operand tiles X (buffer_A) and DEST[SRC_ROW] with the column source P (buffer_B),
 //      both via ordinary A2D datacopies. SRC_ROW != DST_ROW so the golden is a genuine two-operand function.
 //   2. _llk_unpack_A_sdpa_set_srca_srcb_dummy_valid_() injects the STALL_UNPACK + SrcB and SrcA SET_DVALIDs (ZEROSRC,
 //      no real data) that the math preamble's STALLWAIT(WAIT_SFPU | SRCA_VLD | SRCB_VLD) waits on.
@@ -49,6 +50,7 @@
 #include "ckernel.h"
 #include "counters.h"
 #include "llk_defs.h"
+#include "params.h"
 #include "perf.h"
 #include "profiler.h"
 
@@ -61,14 +63,20 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr DstSync DST_SYNC = DstSync::SyncHalf;
 
-// Each seed datacopy publishes paired SrcA and zero-SrcB valids per face; the SDPA helper then publishes SrcB before SrcA.
-static constexpr std::uint32_t NUM_TILES           = 1;
-static constexpr std::uint32_t NUM_SEED_DATACOPIES = 2;
+// NUM_TILES (SDPA_BCAST_NUM_TILES from python) is the op's num_tiles: the execute runs the MOP that many times, each
+// run covering the next 16 contiguous DEST rows with the same 8 scales. X is seeded as X_TILES host tiles of num_faces
+// 16x16 faces each, so its 16 * NUM_TILES rows are contiguous in DEST.
+static constexpr std::uint32_t NUM_TILES = SDPA_BCAST_NUM_TILES;
+static_assert(NUM_TILES % num_faces == 0, "NUM_TILES must be a whole number of host tiles");
+static constexpr std::uint32_t X_TILES = NUM_TILES / num_faces;
 
-// DEST tile indices for the two A2D seed datacopies (set_dst_write_addr scales these by 64 rows for Tile32x32):
-//   tile 0 holds the operand X that the op scales in place, tile 1 holds the column source P.
+// Each seed datacopy publishes paired SrcA and zero-SrcB valids per face; the SDPA helper then publishes SrcB before SrcA.
+static constexpr std::uint32_t NUM_SEED_DATACOPIES = X_TILES + 1;
+
+// DEST tile indices for the A2D seed datacopies (set_dst_write_addr scales these by 64 rows for Tile32x32):
+//   tiles [0, X_TILES) hold the operand X that the op updates in place, tile X_TILES holds the column source P.
 static constexpr std::uint32_t DST_TILE = 0;
-static constexpr std::uint32_t SRC_TILE = 1;
+static constexpr std::uint32_t SRC_TILE = X_TILES;
 
 // ...and the same two locations as RAW DEST ROW offsets, which is what this primitive's preamble/execute take
 // (TT_SETC16 of DEST_TARGET_REG_CFG_MATH_Offset, no tile-index scaling). SRC_ROW != DST_ROW is what makes the golden
@@ -83,7 +91,7 @@ static constexpr std::uint32_t OUTPUT_GRANULARITY = 1;
 // The face count MUST be a compile-time constant on the math thread: sdpa_bcast_col_srca_srcb_reuse_configure_addrmod
 // feeds the ADDR_MOD dest.incr through a SETC16 whose immediate takes the "n" (integer-constant) asm constraint, so a
 // runtime value trips "impossible constraint in 'asm'". `num_faces` below is the constexpr the python driver emits by
-// passing NUM_FACES as a TEMPLATE parameter, and it is 1 here: the unpack/pack side sees a single 16x16 face.
+// passing NUM_FACES as a TEMPLATE parameter: the 16x16 faces per host tile on the unpack/pack side.
 //
 // The MATH mop needs a DIFFERENT count, which is why it is pinned locally instead of coming from python: 2 is the only
 // value sdpa_bcast_col_srca_srcb_reuse_configure_mop's LLK_ASSERT permits, and on the MATH side it is the mop's
@@ -92,8 +100,8 @@ static constexpr std::uint32_t OUTPUT_GRANULARITY = 1;
 // for.
 static constexpr std::uint32_t MATH_MOP_NUM_FACES = 2;
 
-// The Python driver selects the MUL (softmax-scale) fidelity through params.h.
-static constexpr EltwiseBinaryType SDPA_OP = EltwiseBinaryType::ELWMUL;
+// The Python driver selects the op (ELWSUB max-subtract or ELWMUL correction) and the MUL fidelity through params.h.
+static constexpr EltwiseBinaryType SDPA_OP = ELTWISE_BINARY_OP;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -123,9 +131,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
 #endif
-    // One 16x16 face per tile: the op's 8x32 logical tile is packed into a single 16-row DEST face (see the banner).
-    const ckernel::TensorShape tensor_shape = {
-        static_cast<std::uint8_t>(FACE_R_DIM), static_cast<std::uint8_t>(FACE_C_DIM), 1 /* num_faces_r_dim */, 1 /* num_faces_c_dim */};
+    // num_faces 16x16 faces per host tile; each face is one of the op's 8x32 logical tiles (see the banner).
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
@@ -162,7 +169,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                _llk_unpack_A_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[0]), formats.unpack_A_src, formats.unpack_A_dst);
+                for (std::uint32_t tile = 0; tile < X_TILES; ++tile)
+                {
+                    _llk_unpack_A_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+                }
                 _llk_unpack_A_<BroadcastType::NONE>(L1_ADDRESS(buffer_B[0]), formats.unpack_A_src, formats.unpack_A_dst);
                 // The preamble waits on both valids even though neither carries an operand stream.
                 _llk_unpack_A_sdpa_set_srca_srcb_dummy_valid_();
@@ -227,7 +237,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_wait_for_dest_available_<DST_SYNC>();
                 }
                 _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(tensor_shape, formats.math);
-                _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en>(DST_TILE, formats.math, formats.math, tensor_shape);
+                for (std::uint32_t tile = 0; tile < X_TILES; ++tile)
+                {
+                    _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en>(
+                        DST_TILE + tile, formats.math, formats.math, tensor_shape);
+                }
                 _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en>(SRC_TILE, formats.math, formats.math, tensor_shape);
                 _llk_math_sdpa_bcast_col_srca_srcb_reuse_init_<SDPA_OP, NUM_TILES, MATH_FIDELITY>(MATH_MOP_NUM_FACES, 0 /* acc_to_dest */);
                 t6_semaphore_wait_on_max<p_stall::STALL_MATH>(semaphore::FPU_SFPU);
@@ -288,9 +302,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                // Preserve the production FPU_SFPU handshake while pack otherwise stands in for the absent consumer.
-                t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(semaphore::FPU_SFPU);
-                t6_semaphore_get<p_stall::PACK>(semaphore::FPU_SFPU);
+                // Preserve the production FPU_SFPU handshake (one post per tile) while pack otherwise stands in for
+                // the absent consumer.
+                for (std::uint32_t tile = 0; tile < NUM_TILES; ++tile)
+                {
+                    t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(semaphore::FPU_SFPU);
+                    t6_semaphore_get<p_stall::PACK>(semaphore::FPU_SFPU);
+                }
             }
         }
         else
@@ -300,7 +318,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_packer_wait_for_math_done_();
-                    t6_semaphore_get<p_stall::PACK>(semaphore::FPU_SFPU);
+                    for (std::uint32_t tile = 0; tile < NUM_TILES; ++tile)
+                    {
+                        t6_semaphore_get<p_stall::PACK>(semaphore::FPU_SFPU);
+                    }
                 }
                 for (std::uint32_t i = 0; i < TILE_CNT; ++i)
                 {
