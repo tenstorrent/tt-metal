@@ -191,18 +191,10 @@ void kernel_main() {
     constexpr bool network_stable = stable_sort && !rank_stamped;
 
     // Initialize kernel components
-#ifdef ARCH_QUASAR
-    // This kernel never unpacks to SrcB, but with a 32-bit dest register each SrcA unpack on Quasar also
-    // reads one row of the same buffer through unpacker 1 to set the SrcB format tag. Unpacker 1 keeps
-    // the output format of the second startup operand. With the input indices buffer as that operand,
-    // unpacker 1 would have an Int32 output format, which is not valid for a read of a Float16_b input
-    // values buffer (#69319). The input values buffer is therefore passed for both operands. Quasar can
-    // use the same startup operands as the other architectures only if the LLK accepts an Int32 second
-    // operand in this configuration.
-    compute_kernel_hw_startup(input_val_dfb_index, input_val_dfb_index, output_val_dfb_index);
-#else
-    compute_kernel_hw_startup(input_val_dfb_index, input_ind_dfb_index, output_val_dfb_index);
-#endif
+    // This kernel has no SrcB operand: every tile it unpacks goes to SrcA or straight to the dest register.
+    // Both source registers are set up from the input values buffer, because the SrcB setup also takes
+    // effect when only SrcA is unpacked, and the format of the input indices buffer is not valid there.
+    compute_kernel_hw_startup(input_val_dfb_index, output_val_dfb_index);
     ckernel::topk_tile_init<false, rank_stamped>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
 

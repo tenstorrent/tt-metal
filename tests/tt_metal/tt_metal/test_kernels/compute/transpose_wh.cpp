@@ -16,14 +16,7 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb::out);
 
 #ifndef SHORT_INIT
-#ifdef STARTUP_SRCB
-    // The SrcB operand is a DFB that this kernel never unpacks. Its format can differ from the format of
-    // dfb::in, which covers the case in #69319: the format of an unused SrcB operand makes the unpack of
-    // dfb::in fail.
-    compute_kernel_hw_startup(dfb::in, dfb::startup_srcb, dfb::out);
-#else
     compute_kernel_hw_startup(dfb::in, dfb::out);
-#endif
 #ifdef RECONFIG_SRCA
     reconfig_data_format_srca(dfb::in);
 #endif
