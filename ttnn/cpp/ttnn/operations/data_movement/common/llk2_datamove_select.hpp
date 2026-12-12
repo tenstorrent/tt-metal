@@ -16,9 +16,9 @@
 //
 // The kernels.json id that TT_LLK2_KEEP_1_0 matches is recomputed here from the 1.0 KernelSpec as Metal 2.0 lowers it
 // (kernel_lowering.cpp: named args only, defines, the ComputeHardwareConfig fields). The unpack-to-Dest entries are
-// indexed by DFB device slot; slots are assigned in ProgramSpec order to DFBs sharing cores, so the position in
-// spec.dataflow_buffers is used (exact when every DFB of the program shares the kernel's cores, as in the traced
-// variants). TT_LLK2_DATAMOVE_DEBUG=1 prints each decision (id, form, 1.0 or 2.0) once per process.
+// indexed by DFB device slot, recomputed as Metal 2.0 assigns it (dfb_device_slots: per core set, in ProgramSpec
+// order, so a cliff core group's DFBs start again at slot 0). TT_LLK2_DATAMOVE_DEBUG=1 prints each decision (id,
+// form, 1.0 or 2.0) once per process.
 
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +31,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -257,6 +259,61 @@ inline std::string debug_line(
     return s;
 }
 
+// The device slot of each DFB, as Metal 2.0 assigns it (collect_metadata.cpp DeriveNodeSets, ProgramImpl::
+// assign_dfb_device_slot): in ProgramSpec order, each DFB takes the lowest slot no earlier DFB on an overlapping core
+// set holds; a DFB's core set is the union of the target nodes of the kernels bound to it.
+inline std::map<std::string, uint32_t> dfb_device_slots(const tt::tt_metal::ProgramSpec& spec) {
+    using namespace tt::tt_metal;
+    auto to_set = [](const Nodes& n) {
+        return std::visit(
+            [](const auto& v) -> CoreRangeSet {
+                using T = std::decay_t<decltype(v)>;
+                if constexpr (std::is_same_v<T, CoreRangeSet>) {
+                    return v;
+                } else if constexpr (std::is_same_v<T, CoreRange>) {
+                    return CoreRangeSet(v);
+                } else {
+                    return CoreRangeSet(CoreRange(v, v));
+                }
+            },
+            n);
+    };
+    std::map<std::string, CoreRangeSet> kernel_nodes;
+    for (const auto& wu : spec.work_units) {
+        const CoreRangeSet nodes = to_set(wu.target_nodes);
+        for (const auto& k : wu.kernels) {
+            auto [it, fresh] = kernel_nodes.try_emplace(k.get(), nodes);
+            if (!fresh) {
+                it->second = it->second.merge(nodes);
+            }
+        }
+    }
+    std::vector<std::pair<CoreRangeSet, uint32_t>> placed;
+    std::map<std::string, uint32_t> slots;
+    for (const auto& d : spec.dataflow_buffers) {
+        CoreRangeSet cores;
+        for (const auto& k : spec.kernels) {
+            for (const auto& b : k.dfb_bindings) {
+                if (b.dfb_spec_name == d.unique_id) {
+                    if (const auto it = kernel_nodes.find(k.unique_id.get()); it != kernel_nodes.end()) {
+                        cores = cores.merge(it->second);
+                    }
+                }
+            }
+        }
+        uint64_t used = 0;
+        for (const auto& [c, s] : placed) {
+            if (c.intersects(cores)) {
+                used |= uint64_t(1) << s;
+            }
+        }
+        const uint32_t slot = static_cast<uint32_t>(__builtin_ctzll(~used));
+        placed.emplace_back(cores, slot);
+        slots.emplace(d.unique_id.get(), slot);
+    }
+    return slots;
+}
+
 }  // namespace detail
 
 // Metal 2.0 factories: swap the compute sources of the ported kernels in spec (see the file comment).
@@ -298,12 +355,9 @@ inline void select_compute_kernels(
             return nullptr;
         };
         auto slot_of = [&](const DFBSpecName& name) -> std::optional<uint32_t> {
-            for (uint32_t i = 0; i < spec.dataflow_buffers.size(); ++i) {
-                if (spec.dataflow_buffers[i].unique_id == name) {
-                    return i;
-                }
-            }
-            return std::nullopt;
+            const auto slots = detail::dfb_device_slots(spec);
+            const auto it = slots.find(name.get());
+            return it == slots.end() ? std::nullopt : std::optional<uint32_t>(it->second);
         };
 
         detail::Form form;
