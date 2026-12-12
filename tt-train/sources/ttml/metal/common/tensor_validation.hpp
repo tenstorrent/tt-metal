@@ -86,6 +86,23 @@ inline void check_tile_padding(const ttnn::Tensor& tensor, std::string_view op, 
         tensor.logical_shape());
 }
 
+// Checks that `tensor` uses the default tile: 32x32, not transposed. Kernels that take page sizes and in-tile offsets
+// from the tile constants read any other tile geometry as if it were the default one.
+inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    const bool transposed = tile.get_transpose_within_face() || tile.get_transpose_of_faces();
+    TT_FATAL(
+        tile == tt::tt_metal::Tile() && !transposed,
+        "{}: {} must use the default {}x{} tile, not transposed. Got {}x{}{}",
+        op,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width(),
+        transposed ? ", transposed" : "");
+}
+
 // Checks that `tensor` has the logical shape `expected` and only tile padding, so its tile grid follows from it.
 inline void check_shape(
     const ttnn::Tensor& tensor, std::string_view op, std::string_view name, const ttnn::Shape& expected) {
