@@ -1200,9 +1200,8 @@ def test_indexed_fill_docstring_shard_local_unaligned_rows(device, strategy, exp
 
 @pytest.mark.parametrize("dim, input_b_shard_shape", [(2, (64, 64)), (3, (128, 32))], ids=["dim2", "dim3"])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
-def test_indexed_fill_docstring_sharded_block_float(dtype, dim, input_b_shard_shape, device, expect_error):
-    """A sharded BFLOAT8_B or BFLOAT4_B input_a or input_b is not supported for dims 2 and 3, but interleaved inputs
-    can give a sharded output, as the Memory Support section of the ttnn.indexed_fill docstring states."""
+def test_indexed_fill_sharded_block_float(dtype, dim, input_b_shard_shape, device):
+    """A sharded BFLOAT8_B or BFLOAT4_B input_a or input_b works for dims 2 and 3, and so does a sharded output."""
     shape_a = (4, 1, 64, 64)
     shape_b = list(shape_a)
     shape_b[dim] = 2
@@ -1224,21 +1223,20 @@ def test_indexed_fill_docstring_sharded_block_float(dtype, dim, input_b_shard_sh
     input_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     input_b = ttnn.from_torch(torch_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
-    # The permute pads with a scalar that block floats can't hold (#67720). Once that is fixed, these two calls should
-    # succeed and be checked against the golden instead.
+    expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor([3, 0]), dim)
+
     sharded_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded)
-    with expect_error(RuntimeError, "Cannot pack a scalar value"):
-        ttnn.indexed_fill(_batch_id(device, [3, 0]), sharded_a, input_b, dim=dim)
+    output = ttnn.indexed_fill(_batch_id(device, [3, 0]), sharded_a, input_b, dim=dim)
+    assert_exact(expected, ttnn.to_torch(output))
 
     sharded_b = ttnn.from_torch(
         torch_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded_b_config
     )
-    with expect_error(RuntimeError, "Cannot pack a scalar value"):
-        ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, sharded_b, dim=dim)
+    output = ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, sharded_b, dim=dim)
+    assert_exact(expected, ttnn.to_torch(output))
 
     output = ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, input_b, dim=dim, memory_config=sharded)
     assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-    expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor([3, 0]), dim)
     assert_exact(expected, ttnn.to_torch(output))
 
 
