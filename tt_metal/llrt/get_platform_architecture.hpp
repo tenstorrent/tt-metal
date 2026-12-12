@@ -16,13 +16,13 @@
 #include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/soc_descriptor.hpp>
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
-#include <tt-umd-workload/simulation/simulation_chip.hpp>
+#include <tt-umd/simulation/simulator_paths.hpp>
 
 namespace tt::tt_metal {
 
 // The simulator's soc_descriptor.yaml when it ships one, else empty: a wh/bh ttsim image needs none.
 inline std::string find_simulator_soc_descriptor_path(const std::filesystem::path& simulator_path) {
-    std::string soc_desc = umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(simulator_path);
+    std::string soc_desc = umd::get_simulator_soc_descriptor_path(simulator_path);
     return std::filesystem::exists(soc_desc) ? soc_desc : "";
 }
 
@@ -35,7 +35,7 @@ inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulato
         return umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
     }
     const std::string expected_soc_desc =
-        umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(simulator_path);
+        umd::get_simulator_soc_descriptor_path(simulator_path);
     TT_FATAL(
         simulator_path.extension() == ".so",
         "{} not found: an RTL simulator declares its architecture only through its SoC descriptor.",
