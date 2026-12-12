@@ -73,6 +73,7 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
+#include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
@@ -2720,6 +2721,18 @@ void call_ternary_sfpu_operation_init()
         // (BH: Prgm0; WH: Prgm0..2) and, on Blackhole, also programs Prgm1/2 = 1/pi, pi for the range reduction.
         SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX_MODE));
     }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init ignores its format argument (is_fp32_dest_acc_en alone picks the Dest layout), and
+        // the init helper has no MATH_FORMAT, so pass the format that Dest mode implies.
+        constexpr DataFormat MAC_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX_MODE, is_fp32_dest_acc_en, MAC_FORMAT));
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile_init: no per-op init beyond the shared init.
+        SFPU_TERNARY_INIT(lgamma);
+    }
     else
     {
         // Fail loudly on an unrecognized op instead of silently initializing it
@@ -2749,9 +2762,9 @@ void call_ternary_sfpu_operation(
     ckernel::VectorMode vector_mode   = ckernel::VectorMode::RC)
 {
 #if defined(ARCH_BLACKHOLE)
-    // Blackhole's where, addcmul, addcdiv and lerp entry points issue a full tile as one 32-row call.
-    constexpr bool one_call =
-        ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv || OPERATION == SfpuType::lerp);
+    // Blackhole's where, addcmul, addcdiv, lerp and mac entry points issue a full tile as one 32-row call.
+    constexpr bool one_call = ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv ||
+                                                  OPERATION == SfpuType::lerp || OPERATION == SfpuType::mac);
     if constexpr (one_call)
     {
         if (vector_mode == ckernel::VectorMode::RC)
@@ -2823,6 +2836,35 @@ void call_ternary_sfpu_operation(
             DST_ACCUM_MODE,
             calculate_snake_beta,
             (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_in2,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init bakes tiles (0, 1, 2) -> 0 into its replay body and calculate_mac ignores the
+        // indices, so pin them to the tiles the replay touches whatever the caller passes.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_mac,
+            (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            0 /* dst_index_in0 */,
+            1 /* dst_index_in1 */,
+            2 /* dst_index_in2 */,
+            0 /* dst_index_out */,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile: in0 = Stirling lgamma, in1 = log|sin(pi * x)|, in2 = x.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_lgamma_adjusted,
+            (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS),
             dst_index_in0,
             dst_index_in1,
             dst_index_in2,
