@@ -164,7 +164,8 @@ sfpi_inline _typecast_result_t_<DST_FMT, EN_32BIT_DEST> _typecast_convert_(_type
                 sfpi::convert<sfpi::vUInt16>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::Int32) {
             // Float16_b (and MX, routed as Float16_b) has at most 8 significant bits, so the int16
-            // convert cannot change a non-NaN result. Keep the single SFPCAST.
+            // convert cannot change a non-NaN result. Keep the single SFPCAST. This holds in a 32-bit
+            // Dest too, where the value is loaded as fp32 but its low mantissa bits are zero.
             if constexpr (SRC_FMT == DataFormat::Float16_b) {
                 return _typecast_stored_as_<DST_FMT, SIGN_MAGNITUDE_FORMAT, EN_32BIT_DEST>(
                     sfpi::convert<sfpi::vSMag>(value, sfpi::RoundMode::NearestEven));
@@ -247,18 +248,22 @@ inline void init_typecast() {
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
 sfpi_inline void _calculate_typecast_arith_sfp_rows_() {
     using Math = TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>;
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<_typecast_layout_<SRC_FMT>(), _typecast_value_t_<SRC_FMT>>>;
-    using Output = SfpuOperand<
-        SfpuReg::Dest,
-        SfpiFormat<
-            _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>(),
-            _typecast_result_t_<DST_FMT, EN_32BIT_DEST>,
-            ADDR_MOD_6>>;
+    // A bf16 tile in a 32-bit Dest is a full fp32: a source came through SrcA and the packer reads a result as
+    // fp32. The bf16 load and store modes read and write wrong values there past the first tile.
+    constexpr sfpi::DataLayout in_layout =
+        EN_32BIT_DEST && SRC_FMT == DataFormat::Float16_b ? sfpi::DataLayout::F32 : _typecast_layout_<SRC_FMT>();
+    constexpr sfpi::DataLayout out_layout = EN_32BIT_DEST && DST_FMT == DataFormat::Float16_b
+                                                ? sfpi::DataLayout::F32
+                                                : _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>();
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<in_layout, _typecast_value_t_<SRC_FMT>>>;
+    using Output =
+        SfpuOperand<SfpuReg::Dest, SfpiFormat<out_layout, _typecast_result_t_<DST_FMT, EN_32BIT_DEST>, ADDR_MOD_6>>;
     calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Output{}, Input{});
 }
 
 // Cast a Dest tile in place from SRC_FMT to DST_FMT; call init_typecast first. MX casts are a datacopy, not this op.
-// EN_32BIT_DEST: Dest is in 32-bit mode; it sets how an 8-bit result is stored.
+// EN_32BIT_DEST: Dest is in 32-bit mode: a bf16 source is loaded as fp32, a bf16 result is stored as fp32 and an
+// 8-bit result as a whole 32-bit word.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {

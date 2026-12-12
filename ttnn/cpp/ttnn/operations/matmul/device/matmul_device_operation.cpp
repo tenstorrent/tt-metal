@@ -4,8 +4,12 @@
 
 #include "ttnn/operations/matmul/device/matmul_device_operation.hpp"
 
+#include <atomic>
 #include <string_view>
 
+#include "ttnn/device_operation_detail.hpp"
+#include "ttnn/mesh_device_operation_utils.hpp"
+#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
@@ -2758,15 +2762,9 @@ MatmulDeviceOperation::program_factory_t MatmulDeviceOperation::select_program_f
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>) {
                 return MatmulMultiCoreReuseMcast2DProgramFactory{};
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>) {
-                // PrefetcherPipe delivery is the Metal 2.0 factory's, for both mcast_in0 and gather_in0:
-                // its spec declares the pipes as parameters and lays in1 over them as a relay. Otherwise
-                // gather_in0 (whose Metal 2.0 body builds only the pipe transport) and any GCB-backed
-                // config (ProgramDescriptor cannot attach an experimental GlobalCircularBuffer) use the
-                // legacy MeshWorkload builder.
-                if (!operation_attributes.prefetcher_pipes.empty()) {
-                    return MatmulMultiCoreReuseMcast1DProgramFactory{};
-                }
-                if (c.gather_in0 || operation_attributes.global_cb.has_value()) {
+                // Only a GlobalCircularBuffer in1 (which a Metal 2.0 spec cannot attach) takes the legacy
+                // MeshWorkload builder; every other in1, PrefetcherPipes included, is the Metal 2.0 factory's.
+                if (operation_attributes.global_cb.has_value()) {
                     return MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory{};
                 }
                 return MatmulMultiCoreReuseMcast1DProgramFactory{};
@@ -3330,6 +3328,373 @@ MatmulDeviceOperation::tensor_return_value_t MatmulDeviceOperation::create_outpu
         output_tensors.emplace_back(create_device_tensor(output_spec, device));
     }
     return output_tensors;
+}
+
+namespace {
+
+using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+
+// The dims of one operand of rank `rank` that its label depends on: `contracted` (K; none for the bias) and, when the
+// operand's transpose flag is set, `transposed` (a's M or b's N, stored on the other side of K) with the output dim it
+// becomes, `destination`.
+struct OperandDims {
+    int rank = 0;
+    std::optional<int> contracted;
+    std::optional<int> transposed;
+    int destination = 0;
+};
+
+// `dim` (as spelled in a Shard of an operand) counted from the front of the operand; nullopt when out of range.
+std::optional<int> normalized_operand_dim(int dim, int rank) {
+    const int normalized = dim < 0 ? dim + rank : dim;
+    if (normalized < 0 || normalized >= rank) {
+        return std::nullopt;
+    }
+    return normalized;
+}
+
+bool shards_contracted_dim(const Placement& placement, const OperandDims& dims) {
+    const auto* shard = std::get_if<Shard>(&placement);
+    if (shard == nullptr || !dims.contracted.has_value()) {
+        return false;
+    }
+    return normalized_operand_dim(shard->dim, dims.rank) == dims.contracted;
+}
+
+// The output dim an operand's Shard on `dim` becomes, keeping its spelling: a negative dim stays negative, counted from
+// the end of the output. The transposed dim goes to `destination`; any other dim lines up with the output's from the
+// end, so a dim counted from the front of an operand of lower rank than the output moves up by the rank difference.
+// nullopt when `dim` is the contracted dim, or a dim the operand or the output does not have (a label a reshape left
+// behind, #64322, or a leading dim of a bias of higher rank than the output).
+std::optional<int> renumber_shard_dim(int dim, const OperandDims& dims, int output_rank) {
+    const auto normalized = normalized_operand_dim(dim, dims.rank);
+    if (!normalized.has_value() || normalized == dims.contracted) {
+        return std::nullopt;
+    }
+    const int destination = normalized == dims.transposed ? dims.destination : *normalized + output_rank - dims.rank;
+    if (destination < 0 || destination >= output_rank) {
+        return std::nullopt;
+    }
+    return dim < 0 ? destination - output_rank : destination;
+}
+
+// `topology`'s placements with each Shard renumbered by renumber_shard_dim; nullopt when any Shard cannot be. Sets
+// `moved` when a Shard's dim changes.
+std::optional<ttsl::SmallVector<Placement>> renumber_operand_shards(
+    const tt::tt_metal::TensorTopology& topology, const OperandDims& dims, int output_rank, bool& moved) {
+    ttsl::SmallVector<Placement> placements = topology.placements();
+    for (auto& placement : placements) {
+        auto* shard = std::get_if<Shard>(&placement);
+        if (shard == nullptr) {
+            continue;
+        }
+        const auto spelled = renumber_shard_dim(shard->dim, dims, output_rank);
+        if (!spelled.has_value()) {
+            return std::nullopt;
+        }
+        moved = moved || *spelled != shard->dim;
+        shard->dim = *spelled;
+    }
+    return placements;
+}
+
+bool has_contracted_shard(const tt::tt_metal::TensorTopology& topology, const OperandDims& dims) {
+    const auto& placements = topology.placements();
+    return std::any_of(placements.begin(), placements.end(), [&](const Placement& placement) {
+        return shards_contracted_dim(placement, dims);
+    });
+}
+
+// A label read one placement per mesh axis, with the number of devices it spans on each axis.
+struct PerAxisLabel {
+    ttsl::SmallVector<Placement> placements;
+    ttsl::SmallVector<uint32_t> extents;
+    bool collapsed = false;  // read from a collapsed 1-D label
+};
+
+// `topology` read one placement per axis of `mesh_shape`. A per-axis label (one placement per mesh axis) is read as it
+// is. The collapsed 1-D label ShardTensorToMesh / ReplicateTensorToMesh give over the whole mesh is read as row-major
+// hierarchical sharding, the way the CCL label helpers read it (ccl_topology_utils.hpp, uncollapse_placements):
+// Replicate on every axis, or Shard{d} on every axis with more than one device and Replicate on the others. Any other
+// label (a 1-D label over part of the mesh, or a mapper whose shape did not fit the mesh) has no per-axis reading:
+// nullopt.
+std::optional<PerAxisLabel> per_axis_label(
+    const tt::tt_metal::TensorTopology& topology, const tt::tt_metal::distributed::MeshShape& mesh_shape) {
+    const auto& placements = topology.placements();
+    const auto& distribution_shape = topology.distribution_shape();
+    const size_t axes = mesh_shape.dims();
+    PerAxisLabel label;
+    if (placements.size() == axes && distribution_shape.dims() == axes) {
+        for (size_t axis = 0; axis < axes; ++axis) {
+            if (distribution_shape[axis] > mesh_shape[axis]) {
+                return std::nullopt;
+            }
+            label.placements.push_back(placements[axis]);
+            label.extents.push_back(distribution_shape[axis]);
+        }
+        return label;
+    }
+    if (placements.size() == 1 && distribution_shape.dims() == 1 && distribution_shape[0] == mesh_shape.mesh_size()) {
+        label.collapsed = true;
+        for (size_t axis = 0; axis < axes; ++axis) {
+            label.placements.push_back(mesh_shape[axis] > 1 ? placements[0] : Placement{Replicate{}});
+            label.extents.push_back(mesh_shape[axis]);
+        }
+        return label;
+    }
+    return std::nullopt;
+}
+
+// The label of a product whose operands are split on their contracted dim K, built one mesh axis at a time.
+//
+// On a mesh axis that splits both a's K and b's K, each device holds a partial sum: the product of its K slices, which
+// the devices along that axis sum to the product. No placement describes a partial sum yet (#62347), so that axis gets
+// a placeholder: a's Shard as a spells it, which is the label the default (the union of the operands' labels) gives it.
+// The collectives that finish the sum overwrite whatever that axis holds (all_reduce: Replicate; reduce_scatter:
+// Shard{scatter dim}) and read the other axes in normalised dims, so they label their result correctly from it.
+// Replicate is never the placeholder: the mesh composer keeps one device of a Replicate axis, which would silently drop
+// the other devices' partial sums. TODO(#62347): give that axis Partial{Sum} instead.
+//
+// Every other axis takes the operands' Shards renumbered to the output dims they become (renumber_shard_dim), or
+// Replicate when none is sharded there. Unlike the default, a dim already sharded on another mesh axis is kept: an
+// N-split weight on one axis and the placeholder on the K axis can name the same output dim, and dropping the weight's
+// Shard there would label different columns Replicate.
+//
+// A K Shard on an axis with one device is the whole extent of K: Replicate. When every operand has the collapsed 1-D
+// label and the mesh has a single axis with more than one device, the result keeps that spelling, as the default
+// would: {N}, [the placement of that axis]. nullopt, leaving the default, when an
+// operand's label has no per-axis reading, when only one operand splits K on some axis (the operands' K slices do not
+// match, so the devices do not hold partial sums of the product), when two operands shard different output dims on one
+// axis, or when the bias is sharded on an axis that splits K.
+std::optional<tt::tt_metal::TensorTopology> contracted_split_topology(
+    const Tensor& a,
+    const OperandDims& a_dims,
+    const Tensor& b,
+    const OperandDims& b_dims,
+    const Tensor* bias,
+    const OperandDims& bias_dims,
+    int output_rank,
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) {
+    const auto& mesh_shape = a.device()->shape();
+    const auto a_label = per_axis_label(a.tensor_topology(), mesh_shape);
+    const auto b_label = per_axis_label(b.tensor_topology(), mesh_shape);
+    std::optional<PerAxisLabel> bias_label;
+    if (bias != nullptr) {
+        bias_label = per_axis_label(bias->tensor_topology(), mesh_shape);
+        if (!bias_label.has_value()) {
+            return std::nullopt;
+        }
+    }
+    if (!a_label.has_value() || !b_label.has_value()) {
+        return std::nullopt;
+    }
+
+    struct OperandOnAxis {
+        const PerAxisLabel* label;
+        const OperandDims* dims;
+    };
+    ttsl::SmallVector<OperandOnAxis> operands{{&*a_label, &a_dims}, {&*b_label, &b_dims}};
+    if (bias_label.has_value()) {
+        operands.push_back({&*bias_label, &bias_dims});
+    }
+
+    const size_t axes = mesh_shape.dims();
+    ttsl::SmallVector<Placement> placements(axes, Replicate{});
+    ttsl::SmallVector<uint32_t> extents(axes, 1);
+    bool bias_on_every_device = false;
+    for (size_t axis = 0; axis < axes; ++axis) {
+        for (const auto& operand : operands) {
+            extents[axis] = std::max(extents[axis], operand.label->extents[axis]);
+        }
+        const auto splits_k = [axis](const OperandOnAxis& operand) {
+            return operand.label->extents[axis] > 1 &&
+                   shards_contracted_dim(operand.label->placements[axis], *operand.dims);
+        };
+        const bool a_splits_k = splits_k(operands[0]);
+        const bool b_splits_k = splits_k(operands[1]);
+        if (a_splits_k != b_splits_k) {
+            return std::nullopt;
+        }
+        if (a_splits_k) {
+            if (bias_label.has_value()) {
+                const auto& bias_placement = bias_label->placements[axis];
+                if (std::holds_alternative<Shard>(bias_placement) && bias_label->extents[axis] > 1) {
+                    return std::nullopt;
+                }
+                bias_on_every_device = true;
+            }
+            placements[axis] = a_label->placements[axis];  // TODO(#62347): Partial{Sum}
+            continue;
+        }
+        std::optional<int> claimed;  // the output dim this axis shards, normalised
+        for (const auto& operand : operands) {
+            const auto* shard = std::get_if<Shard>(&operand.label->placements[axis]);
+            if (shard == nullptr || shards_contracted_dim(operand.label->placements[axis], *operand.dims)) {
+                continue;  // Replicate, or a K Shard on an axis with one device
+            }
+            const auto spelled = renumber_shard_dim(shard->dim, *operand.dims, output_rank);
+            if (!spelled.has_value()) {
+                return std::nullopt;
+            }
+            const int normalized = *spelled < 0 ? *spelled + output_rank : *spelled;
+            if (claimed.has_value() && *claimed != normalized) {
+                return std::nullopt;
+            }
+            if (!claimed.has_value()) {
+                claimed = normalized;
+                placements[axis] = Shard{*spelled};
+            }
+        }
+    }
+
+    if (bias_on_every_device) {
+        // The kernel adds the bias on every device, so the collective that sums the partial sums adds it once per
+        // device along each K axis. A label cannot fix that; add the bias after the reduction instead.
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            log_warning(
+                tt::LogOp,
+                "matmul/linear: operands split on the contracted dim with a bias: every device along the split mesh "
+                "axis adds the bias to its partial sum, so reducing the partial sums adds it once per device. Add the "
+                "bias after the reduction.");
+        }
+    }
+    const bool all_collapsed = std::all_of(
+        operands.begin(), operands.end(), [](const OperandOnAxis& operand) { return operand.label->collapsed; });
+    std::optional<size_t> only_wide_axis;
+    size_t wide_axes = 0;
+    for (size_t axis = 0; axis < axes; ++axis) {
+        if (mesh_shape[axis] > 1) {
+            ++wide_axes;
+            only_wide_axis = axis;
+        }
+    }
+    if (all_collapsed && wide_axes == 1) {
+        return tt::tt_metal::TensorTopology(
+            tt::tt_metal::distributed::MeshShape(static_cast<uint32_t>(mesh_shape.mesh_size())),
+            ttsl::SmallVector<Placement>{placements[*only_wide_axis]},
+            std::move(coords));
+    }
+    return tt::tt_metal::TensorTopology(
+        tt::tt_metal::distributed::MeshShape(std::move(extents)), std::move(placements), std::move(coords));
+}
+
+}  // namespace
+
+// The default label is the union of the operands' labels, each Shard keeping its dim number. Two cases break it.
+//
+// A transposed operand: a's M and b's N become the output's last two dims, but transpose_a / transpose_b store them on
+// the other side of K, so a Shard on them names another output dim. This hook moves those Shards to the dims they
+// become, and a Shard counted from the front of an operand or the bias of lower rank than the output to the output dim
+// it lines up with, then takes the union of a's, b's and the bias's labels (unlike the default, not a preallocated
+// output's own label, which may be stale, #64318; so with a preallocated output the union is taken even when no Shard
+// moves).
+//
+// An operand split on its contracted dim K, with or without a transpose flag: the devices along a mesh axis that splits
+// K hold partial sums. The label is built one mesh axis at a time (contracted_split_topology): a placeholder on each
+// axis that splits K, the renumbered Shards elsewhere.
+//
+// Otherwise the hook returns empty and the output keeps the default label: with no transpose flag and no K split (a
+// lower-rank operand's Shard counted from the front then keeps its number, as it did before this hook: tt-train's
+// data-parallel linear backward reshapes such a result, and reshape copies labels without renumbering, #64322); when
+// no Shard moves and there is no preallocated output; when a label cannot be renumbered; for rank-1 operands and the
+// multi-weight form; and when a preallocated output's shape differs from the one the operands give (validation lets it
+// fold leading dims into its rows), since its dims cannot be counted from the operands'.
+std::vector<tt::tt_metal::TensorTopology> MatmulDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& attributes, const tensor_args_t& args) {
+    using tt::tt_metal::TensorTopology;
+    using tt::tt_metal::distributed::MeshCoordinate;
+    const auto& input_tensors = args.input_tensors;
+    if (input_tensors.size() != 2) {
+        return {};
+    }
+    const Tensor& a = input_tensors[0];
+    const Tensor& b = input_tensors[1];
+    const int a_rank = static_cast<int>(a.logical_shape().rank());
+    const int b_rank = static_cast<int>(b.logical_shape().rank());
+    if (a_rank < 2 || b_rank < 2) {
+        return {};
+    }
+    const OperandDims a_dims{
+        .rank = a_rank,
+        .contracted = attributes.transpose_a ? a_rank - 2 : a_rank - 1,
+        .transposed = attributes.transpose_a ? std::optional<int>(a_rank - 1) : std::nullopt,
+        .destination = std::max(a_rank, b_rank) - 2};
+    const OperandDims b_dims{
+        .rank = b_rank,
+        .contracted = attributes.transpose_b ? b_rank - 1 : b_rank - 2,
+        .transposed = attributes.transpose_b ? std::optional<int>(b_rank - 2) : std::nullopt,
+        .destination = std::max(a_rank, b_rank) - 1};
+    const bool contracted_split =
+        has_contracted_shard(a.tensor_topology(), a_dims) || has_contracted_shard(b.tensor_topology(), b_dims);
+    if (!attributes.transpose_a && !attributes.transpose_b && !contracted_split) {
+        return {};
+    }
+    const auto& outputs = args.optional_output_tensors;
+    const bool preallocated = !outputs.empty() && outputs.front().has_value();
+    if (preallocated && outputs.front()->logical_shape() != operations::matmul::utilities::compute_matmul_output_shape(
+                                                                a, b, attributes.transpose_a, attributes.transpose_b)) {
+        return {};
+    }
+    const int output_rank = std::max(a_rank, b_rank);
+    const Tensor* bias = !args.optional_input_tensors.empty() && args.optional_input_tensors.front().has_value()
+                             ? &*args.optional_input_tensors.front()
+                             : nullptr;
+    const OperandDims bias_dims{.rank = bias != nullptr ? static_cast<int>(bias->logical_shape().rank()) : 0};
+
+    // The output's coordinates, as place_output_tensors leaves them before calling this hook: with nonuniform storage
+    // the coordinates every tensor occupies (it filters the output to them), else a preallocated output's own or every
+    // device of the mesh, which a fresh output is allocated over.
+    std::vector<MeshCoordinate> coords;
+    if (!ttnn::device_operation::mesh_device_operation_utils::all_tensors_have_uniform_storage(args)) {
+        coords = ttnn::device_operation::mesh_device_operation_utils::extract_tensor_coordinates(args, a.device());
+    } else if (preallocated) {
+        coords = outputs.front()->tensor_topology().mesh_coords();
+    } else {
+        for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(a.device()->shape())) {
+            coords.push_back(coord);
+        }
+    }
+
+    if (contracted_split) {
+        auto topology =
+            contracted_split_topology(a, a_dims, b, b_dims, bias, bias_dims, output_rank, std::move(coords));
+        if (!topology.has_value()) {
+            return {};
+        }
+        std::vector<TensorTopology> topologies;
+        topologies.push_back(std::move(*topology));
+        return topologies;
+    }
+
+    bool moved = false;
+    auto a_placements = renumber_operand_shards(a.tensor_topology(), a_dims, output_rank, moved);
+    auto b_placements = renumber_operand_shards(b.tensor_topology(), b_dims, output_rank, moved);
+    std::optional<ttsl::SmallVector<Placement>> bias_placements;
+    if (bias != nullptr) {
+        bias_placements = renumber_operand_shards(bias->tensor_topology(), bias_dims, output_rank, moved);
+    }
+    if ((!moved && !preallocated) || !a_placements.has_value() || !b_placements.has_value() ||
+        (bias != nullptr && !bias_placements.has_value())) {
+        return {};
+    }
+    std::vector<TensorTopology> labels;
+    labels.reserve(3);
+    labels.emplace_back(
+        a.tensor_topology().distribution_shape(), std::move(*a_placements), std::vector<MeshCoordinate>{});
+    labels.emplace_back(
+        b.tensor_topology().distribution_shape(), std::move(*b_placements), std::vector<MeshCoordinate>{});
+    if (bias != nullptr) {
+        labels.emplace_back(
+            bias->tensor_topology().distribution_shape(), std::move(*bias_placements), std::vector<MeshCoordinate>{});
+    }
+    auto [placements, distribution_shape] = ttnn::device_operation::detail::compute_output_placements_and_shape(
+        std::vector<std::reference_wrapper<const TensorTopology>>(labels.begin(), labels.end()));
+    std::vector<TensorTopology> topologies;
+    topologies.emplace_back(std::move(distribution_shape), std::move(placements), std::move(coords));
+    return topologies;
 }
 
 ttsl::hash::hash_t MatmulDeviceOperation::compute_descriptor_program_hash(

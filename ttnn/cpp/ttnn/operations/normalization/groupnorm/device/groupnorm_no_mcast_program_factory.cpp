@@ -1312,6 +1312,14 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (input_mask.has_value()) {
         add_tensor(INPUT_MASK, input_mask.value());
     }
+    std::vector<KernelSpec*> mean_rstd_writers;
+    std::vector<KernelSpec*> mean_rstd_computes;
+    for (uint32_t g = 0; g < num_core_groups; ++g) {
+        mean_rstd_writers.push_back(&writers[g]);
+        mean_rstd_computes.push_back(&computes[g]);
+    }
+    add_group_norm_mean_rstd_spec(
+        spec, run_args, mean_rstd_writers, mean_rstd_computes, tensor_args, single_tile_size, dfb_data_format);
 
     // Runtime Args
     uint32_t eps_u = std::bit_cast<uint32_t>(eps);
@@ -1498,6 +1506,15 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                  synth_mask ? (owns_pad_tile ? pad.rows_in_last_tile : tile_height)
                             : (input_mask_tile_start_id + (owns_pad_tile ? mask_set_tiles : 0))},
             });
+        add_group_norm_mean_rstd_writer_args(
+            writer_run_args[in_group_1 ? 0 : 1].runtime_arg_values,
+            core,
+            tensor_args,
+            out_tile_start_id,
+            Wt,
+            a.padded_shape()[1] * a.padded_shape()[2] / tile_height,
+            num_channels_per_group,
+            tile_width);
     }
 
     // ---- Assemble ----

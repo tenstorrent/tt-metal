@@ -4,8 +4,10 @@
 
 #include <sys/wait.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -125,10 +127,13 @@ namespace {
 constexpr const char* kTdpLimitEnvVar = "TT_METAL_TDP_LIMIT_WATTS";
 
 // Firmware caps a limit request at the board's max_tdp_limit, which only Galaxy populates;
-// elsewhere the cap collapses onto the board default, so the limit can only be lowered. 75 W is
-// below the default of every Blackhole board and above the 50 W floor firmware accepts, so it is
-// the one value the whole fleet takes.
-constexpr uint32_t kTestTdpLimitWatts = 75;
+// elsewhere the cap collapses onto the board default, so the limit can only be lowered. Boards
+// differ in their default, e.g. a harvested Galaxy defaults to and caps at 75 W, so the limit under
+// test is set this far below the lowest default on the cluster.
+constexpr uint32_t kTestTdpLimitMarginWatts = 5;
+
+// The lowest limit firmware accepts.
+constexpr uint32_t kFirmwareMinTdpLimitWatts = 50;
 
 // Mirrors TDP_LIMIT_MIN_FIRMWARE_VERSION in UMD's firmware_utils.cpp, which is file-local there.
 const umd::FirmwareBundleVersion kMinTdpLimitFirmware(19, 11, 0);
@@ -230,16 +235,22 @@ TEST_F(TdpLimitFixture, LimitOutlivesClusterAndSentinelRestoresIt) {
         GTEST_SKIP() << "TDP limit needs Blackhole with firmware " << kMinTdpLimitFirmware.to_string() << " or newer";
     }
     const std::map<ChipId, std::optional<uint32_t>> board_defaults = read_tdp_limits(cluster);
+    uint32_t lowest_default = std::numeric_limits<uint32_t>::max();
     for (const auto& [chip_id, limit] : board_defaults) {
-        ASSERT_NE(limit, kTestTdpLimitWatts) << "chip " << chip_id << " already sits at the limit under test";
+        ASSERT_TRUE(limit.has_value()) << "chip " << chip_id << " reports no TDP limit";
+        lowest_default = std::min(lowest_default, *limit);
     }
+    if (lowest_default < kFirmwareMinTdpLimitWatts + kTestTdpLimitMarginWatts) {
+        GTEST_SKIP() << "Board default of " << lowest_default << " W leaves no room above the "
+                     << kFirmwareMinTdpLimitWatts << " W firmware floor to lower the limit";
+    }
+    const uint32_t test_limit = lowest_default - kTestTdpLimitMarginWatts;
 
-    for (const auto& [chip_id, limit] :
-         read_tdp_limits(open_cluster_with_tdp_limit(std::to_string(kTestTdpLimitWatts)))) {
-        EXPECT_EQ(limit, kTestTdpLimitWatts) << "chip " << chip_id << " did not take the limit";
+    for (const auto& [chip_id, limit] : read_tdp_limits(open_cluster_with_tdp_limit(std::to_string(test_limit)))) {
+        EXPECT_EQ(limit, test_limit) << "chip " << chip_id << " did not take the limit";
     }
     for (const auto& [chip_id, limit] : read_tdp_limits(open_cluster_with_tdp_limit(std::nullopt))) {
-        EXPECT_EQ(limit, kTestTdpLimitWatts) << "chip " << chip_id << " lost the limit when its cluster closed";
+        EXPECT_EQ(limit, test_limit) << "chip " << chip_id << " lost the limit when its cluster closed";
     }
     for (const auto& [chip_id, limit] :
          read_tdp_limits(open_cluster_with_tdp_limit(std::to_string(llrt::TDP_LIMIT_RESTORE_DEFAULT_SENTINEL)))) {

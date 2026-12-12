@@ -17,10 +17,9 @@
 #include "ttnn/types.hpp"
 
 // The host plan of all_to_all_matmul: ring or line topology, geometry, send schedule, tail split and per-mesh
-// resources. Three memoized layers, each returned by const&:
-//   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links, ring): routes, links, port cores
+// resources. Two memoized layers, each returned by const&:
+//   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links, ring, core grid): routes, links, port cores
 //   solve_plan      per (topology, PlanInputs): geometry, send lists, slot work of every core of every chip
-//   mesh_resources  per mesh_topology entry: global semaphores, grow-only
 namespace ttnn::operations::experimental::all_to_all_matmul {
 
 // ---- Blocking / transport constants ----
@@ -82,10 +81,17 @@ struct MeshTopology {
 // Routes (get_eth_forwarding_direction), links (get_forwarding_link_indices) and port placement: per (d, l), the
 // worker with the fewest NoC1 hops to get_forwarding_eth_core(src, peer, link), measured as
 // closest.distance_in_noc_hops + get_worker_noc_hop_distance(...), ties by logical (y, x), skipping taken cores;
-// on any failure the fallback (2 * num_links centred cores of logical row 0). Throws RuntimeError
-// (TT_THROW) when a route leaves through neither neighbour (on a line: when the fabric wraps the axis).
+// on any failure the fallback (2 * num_links centred cores of the first row of the usable cores that has that many).
+// Throws RuntimeError (TT_THROW) when a route leaves through neither neighbour (on a line: when the fabric wraps the
+// axis).
+// core_grid: the cores the program may use (every worker core when unset), e.g. one sub-device's. Throws
+// std::invalid_argument when it is empty or past the grid, or leaves no compute core beside the ports.
 const MeshTopology& mesh_topology(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t cluster_axis, uint32_t num_links, bool ring);
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    bool ring,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid);
 
 // Everything solve_plan reads besides the topology.
 struct PlanInputs {

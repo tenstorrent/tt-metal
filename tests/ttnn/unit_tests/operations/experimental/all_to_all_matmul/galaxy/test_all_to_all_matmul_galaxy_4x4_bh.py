@@ -5,7 +5,7 @@
 
 The mesh graph descriptor in TT_MESH_GRAPH_DESC_PATH picks the layout (run_galaxy_4x4.sh sets it up, one pytest
 process per layout):
-    [LINE, RING]  a tray half, FABRIC_2D_TORUS_X: the production 4x4 prefill stage (TP on the axis-0 line)
+    [LINE, RING]  a tray half, FABRIC_2D_TORUS_X: the production 4x4 prefill stage (TP on the axis-1 ring)
     [LINE, LINE]  a tray half, FABRIC_2D: no wrap on either axis
     [RING, RING]  the 16-chip sub-torus, FABRIC_2D_TORUS_XY
     [RING, LINE]  the sub-torus with a ring on axis 0 only, FABRIC_2D_TORUS_Y
@@ -144,11 +144,26 @@ def tag(axis):
 _blackhole = skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 
 
+# The cores GLM-5.3's shared MLA layer runs the q-stem on beside its KV stem at T rows: sparse_sdpa's sub-device on the
+# 12x10 grid (rows 3-8, then 8 cores of row 9), not a rectangle.
+ATTENTION_CORES = ttnn.CoreRangeSet(
+    [
+        ttnn.CoreRange(ttnn.CoreCoord(0, 3), ttnn.CoreCoord(11, 8)),
+        ttnn.CoreRange(ttnn.CoreCoord(0, 9), ttnn.CoreCoord(7, 9)),
+    ]
+)
+# The attention-cores q-stem and the concat_heads converse run on one axis and buffer, not on every case: the TP axis
+# (1, the ring of the production [LINE, RING] stage), as MLA runs them.
+VARIANT_AXIS, VARIANT_BUF = 1, "l1"
+
+
 @_blackhole
-@pytest.mark.parametrize("buf", BUFFERS.keys())
-@pytest.mark.parametrize("case", QSTEM.keys())
-@pytest.mark.parametrize("axis", [0, 1])
-def test_qstem_4x4(mesh_device, axis, case, buf):
+@pytest.mark.parametrize(
+    "axis, case, buf, cores",
+    [(axis, case, buf, "all") for axis in (0, 1) for case in QSTEM for buf in BUFFERS]
+    + [(VARIANT_AXIS, case, VARIANT_BUF, "attention") for case in QSTEM],
+)
+def test_qstem_4x4(mesh_device, axis, case, buf, cores):
     shape = QSTEM[case]
     H, K, R, N, S = shape
     q, w = fwd.qstem_inputs(shape, seed=0)
@@ -168,7 +183,8 @@ def test_qstem_4x4(mesh_device, axis, case, buf):
         compute_kernel_config=fwd.compute_config(),
         qk_rope_head_dim=R,
     )
-    res = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
+    core_grid = ATTENTION_CORES if cores == "attention" else None
+    res = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, core_grid=core_grid, **kw)
 
     def run_once():
         return ttnn.experimental.all_to_all_matmul(
@@ -193,14 +209,16 @@ def test_qstem_4x4(mesh_device, axis, case, buf):
     check(*outs, "traced")
     for t in outs:
         ttnn.deallocate(t)
-    log_time(f"{tag(axis)} qstem {case} {buf} input", times)
+    log_time(f"{tag(axis)} qstem {case} {buf} input, {cores} cores", times)
 
 
 @_blackhole
-@pytest.mark.parametrize("buf", BUFFERS.keys())
-@pytest.mark.parametrize("case", CONVERSE.keys())
-@pytest.mark.parametrize("axis", [0, 1])
-def test_converse_4x4(mesh_device, axis, case, buf):
+@pytest.mark.parametrize(
+    "axis, case, buf, concat_heads",
+    [(axis, case, buf, False) for axis in (0, 1) for case in CONVERSE for buf in BUFFERS]
+    + [(VARIANT_AXIS, case, VARIANT_BUF, True) for case in CONVERSE],
+)
+def test_converse_4x4(mesh_device, axis, case, buf, concat_heads):
     H, L, V = CONVERSE[case]
     torch.manual_seed(0)
     chips = [torch.randn(1, H, T, L, dtype=torch.float32).to(torch.bfloat16) for _ in range(G)]
@@ -223,6 +241,8 @@ def test_converse_4x4(mesh_device, axis, case, buf):
         ).to(torch.float32)
         for r in range(G)
     ]
+    if concat_heads:  # (1, H/G, T*G, V) -> (1, 1, T*G, H/G*V), as nlp_concat_heads
+        expected = [e.permute(0, 2, 1, 3).reshape(1, 1, T * G, hpc * V) for e in expected]
     kw = dict(
         cluster_axis=axis,
         topology=TOPOLOGY[layout()[axis]],
@@ -233,10 +253,11 @@ def test_converse_4x4(mesh_device, axis, case, buf):
     res = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
 
     def run_once():
-        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, **kw)
+        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, concat_heads=concat_heads, **kw)
 
     def check(out, what):
         for coord, got in local_shards(out, mesh_device):
+            assert list(got.shape) == list(expected[coord[axis]].shape), f"{what} chip {coord}: shape {got.shape}"
             ok, pcc = comp_pcc(expected[coord[axis]], got.float(), 0.9995)
             assert ok, f"{what} chip {coord}: PCC {pcc}"
 
@@ -247,7 +268,44 @@ def test_converse_4x4(mesh_device, axis, case, buf):
     outs, times = traced(mesh_device, run_once, CONVERSE_KERNEL, case)
     check(outs, "traced")
     ttnn.deallocate(outs)
-    log_time(f"{tag(axis)} converse {case} {buf} input", times)
+    log_time(f"{tag(axis)} converse {case} {buf} input{' concat_heads' if concat_heads else ''}", times)
+
+
+@_blackhole
+def test_concat_heads_refuses_heads_sharded_on_other_axis_4x4(mesh_device, expect_error):
+    """concat_heads folds the heads into the width; heads also sharded along the other axis would have no label."""
+    axis, other = VARIANT_AXIS, 1 - VARIANT_AXIS
+    H, L, V = CONVERSE["glm_53"]
+    attn = torch.randn(1, H * G, T * G, L, dtype=torch.float32).to(torch.bfloat16)
+    w = (torch.randn(1, H * G, L, V, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    attn_dims = [None, None]
+    attn_dims[axis], attn_dims[other] = 2, 1
+    w_dims = [None, None]
+    w_dims[other] = 1
+    attn_tt = ttnn.from_torch(
+        attn,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=tuple(attn_dims)),
+    )
+    w_tt = ttnn.from_torch(
+        w,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH, dims=tuple(w_dims)),
+    )
+    kw = dict(
+        cluster_axis=axis,
+        topology=TOPOLOGY[layout()[axis]],
+        compute_kernel_config=fwd.compute_config(),
+        in_dim=2,
+        out_dim=1,
+    )
+    res = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
+    with expect_error(RuntimeError, "concat_heads needs the heads whole"):
+        ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=res, concat_heads=True, **kw)
 
 
 @_blackhole
@@ -264,3 +322,28 @@ def test_wrong_topology_refused_4x4(mesh_device, axis, expect_error):
     wrong = ttnn.Topology.Linear if ring else ttnn.Topology.Ring
     with expect_error(ValueError, "does not wrap" if ring else "no wrap link"):
         ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, cluster_axis=axis, topology=wrong, qk_rope_head_dim=R)
+
+
+@_blackhole
+@pytest.mark.parametrize("cores", ["ports_only", "outside_grid"])
+def test_core_grid_refused_4x4(mesh_device, cores, expect_error):
+    """A core_grid with no core left for the matmul once the ports are placed, or past the grid, is refused."""
+    H, K, R, N, S = fwd.QSTEM_SMALL
+    q, w = fwd.qstem_inputs(fwd.QSTEM_SMALL, seed=0)
+    q_tt = ttnn.from_torch(
+        q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper(mesh_device, 1, 1)
+    )
+    w_tt = fwd.weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    grid = mesh_device.compute_with_storage_grid_size()
+    end = ttnn.CoreCoord(3, 0) if cores == "ports_only" else ttnn.CoreCoord(grid.x, 0)  # 2 links: 4 port cores
+    core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), end)])
+    with expect_error(ValueError, "core_grid"):
+        ttnn.experimental.all_to_all_matmul_resources(
+            q_tt,
+            w_tt,
+            cluster_axis=1,
+            topology=TOPOLOGY[layout()[1]],
+            qk_rope_head_dim=R,
+            num_links=2,
+            core_grid=core_grid,
+        )

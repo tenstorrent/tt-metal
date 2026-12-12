@@ -128,8 +128,9 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
   `test_typecast.py` and `test_cumsum.py` run their uint32 tensors as int32. The tests keep every
   value below 2^31, so the answers are the same. With the switch unset, those cases are expected
   failures on Quasar. Like the bfloat8_b switches, it also applies on Wormhole / Blackhole. The
-  typecast cases (and the integral-image chain) stay expected failures on Quasar until the Quasar
-  typecast copy is on Metal 2.0 (#68472).
+  typecast cases (and the integral-image chain) call `ttnn.typecast` and stay expected failures on
+  Quasar even with the switch set: there bf16 -> int32 is wrong past a core's first tile, and
+  int32 -> bf16 unpacks Int32 in a way ttsim rejects.
 
 ## Conventions
 
