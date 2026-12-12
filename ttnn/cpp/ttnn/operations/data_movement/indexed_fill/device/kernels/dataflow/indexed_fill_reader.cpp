@@ -28,6 +28,8 @@ void kernel_main() {
     uint32_t my_batch_id = get_arg(args::my_batch_id);
 
     constexpr uint32_t page_size = get_arg(args::page_size);
+    // Equal to page_size except on the generic path, where each input is read with its own aligned page size.
+    constexpr uint32_t input_b_page_size = get_arg(args::input_b_page_size);
 
     // Mode encoding (the `mode` compile-time arg):
     //   0 = generic fallback  (TensorAccessor page-by-page from input_a)
@@ -253,7 +255,7 @@ void kernel_main() {
                         dfb_in0.reserve_back(1);
                         if (replace_batch) {
                             const uint32_t pid = outer * outer_stride_b + batch_to_replace_id * inner_count + inner;
-                            noc.async_read(s1, dfb_in0, page_size, {.page_id = pid}, {.offset_bytes = 0});
+                            noc.async_read(s1, dfb_in0, input_b_page_size, {.page_id = pid}, {.offset_bytes = 0});
                         } else {
                             const uint32_t pid = outer * outer_stride_a + my_slice * inner_count + inner;
                             noc.async_read(s0, dfb_in0, page_size, {.page_id = pid}, {.offset_bytes = 0});
