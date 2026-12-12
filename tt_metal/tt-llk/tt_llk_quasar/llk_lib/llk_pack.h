@@ -8,6 +8,7 @@
 
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "llk_assert.h"
 #include "llk_pack_common.h"
 #include "tensor_shape.h"
 
@@ -81,6 +82,7 @@ inline void _llk_pack_init_(const std::uint8_t buf_desc_id, const TensorShape& t
 inline void _llk_pack_(
     const std::uint32_t start_math_dest_tile_idx, const std::uint32_t start_l1_tile_idx, const TensorShape& tensor_shape, const std::uint32_t num_tiles = 0)
 {
+    LLK_LAYOUT_PAD(8);
     LLK_ASSERT(num_tiles <= PACK_MOP_MAX_OUTER_LOOP, "Pack tile count must fit the 10-bit MOP outer loop count");
     //(TODO) RT: for the best performance, setting counters should be placed in a REPLAY buffer
     // in the mop_config, but for back compatibility with APIs, the counter functions must

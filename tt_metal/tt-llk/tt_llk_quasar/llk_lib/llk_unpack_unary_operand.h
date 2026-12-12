@@ -8,6 +8,7 @@
 
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "llk_assert.h"
 #include "llk_unpack_common.h"
 #include "tensor_shape.h"
 
@@ -364,6 +365,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
 template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)
 {
+    LLK_LAYOUT_PAD(6);
     static_assert(
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B),
         "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B; for unpack to DEST please use _llk_unpack_unary_operand_to_dest_tile_/_block_");

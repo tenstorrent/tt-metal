@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "llk_assert.h"
 #include "llk_unpack_common.h"
 using namespace ckernel;
 
@@ -305,6 +306,7 @@ inline void _llk_unpack_matmul_(
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
     const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
 {
+    LLK_LAYOUT_PAD(5);
     // Reset Dest counters for Unpacker to 0
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);

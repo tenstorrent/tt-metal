@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_unpack_common.h"
 #include "tensor_shape.h"
@@ -143,6 +144,7 @@ inline void _llk_unpack_reduce_init_(
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
 inline void _llk_unpack_reduce_(const std::uint32_t start_l1_tile_idx_0, const std::uint32_t start_l1_tile_idx_1, const TensorShape& tensor_shape)
 {
+    LLK_LAYOUT_PAD(7);
     // RT: for the best performance, setting counters should be placed in a REPLAY buffer
     // in the mop_config, but for back compatibility with APIs, the counter functions must
     // be programmable with users input offset idx
