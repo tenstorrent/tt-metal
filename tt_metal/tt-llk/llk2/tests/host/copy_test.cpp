@@ -26,6 +26,8 @@ constexpr copy_modifiers row    = {.bcast = Broadcast::Row};
 constexpr copy_modifiers col    = {.bcast = Broadcast::Col};
 constexpr copy_modifiers scalar = {.bcast = Broadcast::Scalar};
 constexpr copy_modifiers both   = {.transpose = true, .bcast = Broadcast::Row};
+constexpr copy_modifiers xcol   = {.bcast = Broadcast::Col, .exact_col = true};
+constexpr copy_modifiers xrow   = {.bcast = Broadcast::Row, .exact_col = true};
 
 // Plain copy: SrcA, one run over every tile.
 static_assert(accepted<copy_op, bf16_in, acc, plain>);
@@ -46,6 +48,10 @@ static_assert(resolved<copy_op, bf16_in, acc, row>.plan.in0.to == Where::SrcB);
 static_assert(resolved<copy_op, bf16_in, acc, row>.plan.in0.broadcast == Broadcast::Row);
 static_assert(resolved<copy_op, bf16_in, acc, col>.plan.math.broadcast == Broadcast::Col);
 static_assert(resolved<copy_op, fp32_in, acc, scalar>.plan.in0.to == Where::SrcB);
+static_assert(!resolved<copy_op, bf16_in, acc, col>.plan.math.exact_col_bcast); // default Col: ELWADD
+
+// exact_col (1.0's exact_col_bcast, MOVB2D): Col only, 16-bit Dest only.
+static_assert(!accepted_parts<copy_op, bf16_in, acc, xrow>.modifiers);
 
 #if LLK2_DEST_FP32
 static_assert(resolved<copy_op, fp32_in, acc, plain>.plan.in0.to == Where::Dest);
@@ -53,7 +59,13 @@ static_assert(resolved<copy_op, fp32_in, acc, copy_modifiers {.straight = false}
 static_assert(resolved<copy_op, fp32_in, acc, col>.plan.in0.writes == DataFormat::Tf32);
 static_assert(resolved<copy_op, bf16_in, acc, transp>.config.result.format == DataFormat::Float32);
 static_assert(!accepted_parts<copy_op, u16_in, acc, transp>.dest_mode); // UInt16 needs a 16-bit Dest
+static_assert(!accepted_parts<copy_op, bf16_in, acc, xcol>.dest_mode);  // exact_col needs a 16-bit Dest
+static_assert(accepted_parts<copy_op, bf16_in, acc, xcol>.modifiers);
 #else
+static_assert(accepted<copy_op, bf16_in, acc, xcol>);
+static_assert(resolved<copy_op, bf16_in, acc, xcol>.plan.math.exact_col_bcast);
+static_assert(resolved<copy_op, bf16_in, acc, xcol>.plan.math.broadcast == Broadcast::Col);
+static_assert(resolved<copy_op, bf16_in, acc, xcol>.plan.in0.to == Where::SrcB);
 static_assert(resolved<copy_op, fp32_in, acc, plain>.plan.in0.to == Where::SrcA);
 static_assert(resolved<copy_op, fp32_in, acc, plain>.plan.in0.writes == DataFormat::Float16_b);
 // UInt16 stays UInt16 in Dest, plain or transposed.
