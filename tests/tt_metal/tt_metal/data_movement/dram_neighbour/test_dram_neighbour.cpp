@@ -14,6 +14,9 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/impl/dispatch/dispatch_query_manager.hpp"
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
@@ -129,24 +132,8 @@ bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourC
 
     CoreRangeSet core_range_set(worker_cores);
 
-    auto reader_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/data_movement/dram_neighbour/kernels/dram_neighbour_read.cpp",
-        core_range_set,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = reader_compile_args});
-
-    // ===== Barrier synchronization setup =====
-    // CreateSemaphore allocates semaphores on all specified cores (same ID maps to same L1 offset).
-    // We only use the coordinator's semaphore - all cores increment it via NOC and poll until num_cores.
-    // Creating on all cores ensures get_semaphore(id) works correctly on every core.
     CoreCoord coordinator_core = worker_cores[0];
     CoreCoord coordinator_phys = mesh_device.worker_core_from_logical_core(coordinator_core);
-
-    uint32_t reader_barrier_sem_id = 0;
-    reader_barrier_sem_id = CreateSemaphore(program, core_range_set, 0);
 
     vector<uint32_t> l1_addr;
     uint32_t num_cores = worker_cores.size();
@@ -155,21 +142,96 @@ bool run_dm_neighbour(distributed::MeshDevice& mesh_device, const DramNeighbourC
         l1_addr.push_back(get_l1_address_and_size(mesh_device, worker_cores[i]).base_address);
     }
 
-    // Set runtime args: each core reads its adjacent bank
-    for (uint32_t i = 0; i < num_cores; i++) {
-        uint32_t dram_bank_id = core_dram_map.at(
-            (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
-        uint32_t local_barrier_addr = l1_addr[i] + total_size_bytes;
-        std::vector<uint32_t> core_runtime_args = {
-            input_buffer_address,
-            l1_addr[i],
-            dram_bank_id,
-            reader_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
-            coordinator_phys.x,
-            coordinator_phys.y,
-            num_cores,
-            local_barrier_addr};
-        tt::tt_metal::SetRuntimeArgs(program, reader_kernel, worker_cores[i], core_runtime_args);
+    const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/dram_neighbour/kernels/";
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        // Quasar has no legacy kernels: the same reader as a Metal 2.0 program, with named args. The barrier counter
+        // is an L1 word on the coordinator core, after its polling word, zeroed by the host before launch.
+        uint32_t barrier_addr = l1_addr[0] + total_size_bytes + hal::get_l1_alignment();
+        vector<uint32_t> zero = {0};
+        slow_dispatch::WriteToL1(mesh_device, coordinator_core, barrier_addr, zero);
+        MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
+
+        KernelSpec reader_spec{
+            .unique_id = KernelSpecName{"reader"},
+            .source = kernels_dir + "dram_neighbour_read_2_0.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"num_of_transactions", test_config.num_of_transactions},
+                 {"pages_per_bank", test_config.pages_per_bank},
+                 {"page_size_bytes", test_config.page_size_bytes},
+                 {"test_id", test_config.test_id},
+                 {"num_banks", test_config.num_banks}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"src_addr",
+                      "l1_addr",
+                      "bank_id",
+                      "barrier_addr",
+                      "barrier_coord_x",
+                      "barrier_coord_y",
+                      "num_cores",
+                      "local_barrier_addr"}},
+            .hw_config = DataMovementHardwareConfig{},
+        };
+        ProgramSpec spec{
+            .name = "dram_neighbour_test",
+            .kernels = {reader_spec},
+            .work_units = {WorkUnitSpec{
+                .name = "readers", .kernels = {reader_spec.unique_id}, .target_nodes = core_range_set}},
+        };
+        program = Program(mesh_device, spec);
+
+        ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = reader_spec.unique_id};
+        for (uint32_t i = 0; i < num_cores; i++) {
+            uint32_t dram_bank_id = core_dram_map.at(
+                (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                worker_cores[i],
+                {{"src_addr", input_buffer_address},
+                 {"l1_addr", l1_addr[i]},
+                 {"bank_id", dram_bank_id},
+                 {"barrier_addr", barrier_addr},
+                 {"barrier_coord_x", coordinator_phys.x},
+                 {"barrier_coord_y", coordinator_phys.y},
+                 {"num_cores", num_cores},
+                 {"local_barrier_addr", l1_addr[i] + total_size_bytes}});
+        }
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args.push_back(reader_run_args);
+        program.set_program_run_args(run_args);
+    } else {
+        auto reader_kernel = CreateKernel(
+            program,
+            kernels_dir + "dram_neighbour_read.cpp",
+            core_range_set,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = reader_compile_args});
+
+        // ===== Barrier synchronization setup =====
+        // CreateSemaphore allocates semaphores on all specified cores (same ID maps to same L1 offset).
+        // We only use the coordinator's semaphore - all cores increment it via NOC and poll until num_cores.
+        // Creating on all cores ensures get_semaphore(id) works correctly on every core.
+        uint32_t reader_barrier_sem_id = CreateSemaphore(program, core_range_set, 0);
+
+        // Set runtime args: each core reads its adjacent bank
+        for (uint32_t i = 0; i < num_cores; i++) {
+            uint32_t dram_bank_id = core_dram_map.at(
+                (static_cast<uint32_t>(worker_cores[i].x) << 16) | static_cast<uint32_t>(worker_cores[i].y));
+            uint32_t local_barrier_addr = l1_addr[i] + total_size_bytes;
+            std::vector<uint32_t> core_runtime_args = {
+                input_buffer_address,
+                l1_addr[i],
+                dram_bank_id,
+                reader_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
+                coordinator_phys.x,
+                coordinator_phys.y,
+                num_cores,
+                local_barrier_addr};
+            tt::tt_metal::SetRuntimeArgs(program, reader_kernel, worker_cores[i], core_runtime_args);
+        }
     }
 
     log_info(tt::LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, runtime_host_id);
@@ -278,7 +340,7 @@ std::map<uint32_t, IndexRange> get_golden_index_ranges(
 std::map<uint32_t, uint32_t> add_neighbour_cores_dram_mapping(
     const std::map<uint32_t, uint32_t>& core_dram_map, distributed::MeshDevice& mesh_device) {
     std::map<uint32_t, uint32_t> updated_map = core_dram_map;
-    CoreCoord grid_size = mesh_device.logical_grid_size();
+    CoreCoord grid_size = mesh_device.compute_with_storage_grid_size();
 
     const auto& dispatch_cores =
         tt::tt_metal::MetalContext::instance().get_dispatch_query_manager().get_logical_dispatch_cores_on_user_chips();
@@ -310,7 +372,7 @@ std::map<uint32_t, uint32_t> add_neighbour_cores_dram_mapping(
 
 std::map<uint32_t, uint32_t> add_single_row_cores_dram_mapping(distributed::MeshDevice& mesh_device) {
     std::map<uint32_t, uint32_t> mapping = core_dram_mapping_ideal(mesh_device, 1);
-    CoreCoord grid_size = mesh_device.logical_grid_size();
+    CoreCoord grid_size = mesh_device.compute_with_storage_grid_size();
 
     const auto& dispatch_cores =
         tt::tt_metal::MetalContext::instance().get_dispatch_query_manager().get_logical_dispatch_cores_on_user_chips();
@@ -495,7 +557,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourSingleRowSwee
 }
 
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourOneHopSweep) {
-    auto logical_grid_size = this->device().logical_grid_size();
+    auto grid_size = this->device().compute_with_storage_grid_size();
 
     uint32_t test_id = 508;
     uint32_t num_banks = 1;
@@ -506,8 +568,8 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourOneHopSweep) 
     std::map<uint32_t, uint32_t> core_dram_map = core_dram_mapping_ideal(this->device(), num_banks);
     CoreCoord singleCore = CoreCoord{core_dram_map.begin()->first >> 16, core_dram_map.begin()->first & 0xFFFF};
     core_dram_map
-        [(static_cast<uint32_t>((singleCore.x + 1) % logical_grid_size.x) << 16) |
-         static_cast<uint32_t>(singleCore.y)] = core_dram_map.begin()->second;
+        [(static_cast<uint32_t>((singleCore.x + 1) % grid_size.x) << 16) | static_cast<uint32_t>(singleCore.y)] =
+            core_dram_map.begin()->second;
 
     EXPECT_TRUE(run_sweep_test(
         this->device(),
@@ -521,7 +583,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourOneHopSweep) 
 }
 
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourLoopBackSweep) {
-    auto logical_grid_size = this->device().logical_grid_size();
+    auto grid_size = this->device().compute_with_storage_grid_size();
 
     uint32_t test_id = 509;
     uint32_t num_banks = 1;
@@ -532,7 +594,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementDramNeighbourLoopBackSweep
     std::map<uint32_t, uint32_t> core_dram_map = core_dram_mapping_ideal(this->device(), num_banks);
     CoreCoord singleCore = CoreCoord{core_dram_map.begin()->first >> 16, core_dram_map.begin()->first & 0xFFFF};
     core_dram_map
-        [(static_cast<uint32_t>((singleCore.x == 0) ? logical_grid_size.x - 2 : singleCore.x - 1) << 16) |
+        [(static_cast<uint32_t>((singleCore.x == 0) ? grid_size.x - 2 : singleCore.x - 1) << 16) |
          static_cast<uint32_t>(singleCore.y)] = core_dram_map.begin()->second;
 
     EXPECT_TRUE(run_sweep_test(
