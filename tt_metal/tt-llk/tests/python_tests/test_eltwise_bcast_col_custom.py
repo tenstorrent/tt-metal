@@ -205,6 +205,82 @@ BCAST_COL_CUSTOM_FORMATS = input_output_formats([DataFormat.Float16_b]) + (
 
 _CPP_SOURCE = "sources/eltwise_bcast_col_custom_test.cpp"
 
+# srcB columns of the compensated op's split statistic: the anchor in the first column of the
+# left faces (0/2) and anchor - mean in the first column of the right faces (1/3).
+STAT_ANCHOR_COL = 0
+STAT_ANCHOR_MINUS_MEAN_COL = FACE_C_DIM
+
+# The Float32 -> Tf32 unpack into SrcA/SrcB keeps 10 of the 23 mantissa bits and truncates the rest.
+TF32_MANTISSA_BITS = 10
+TF32_DROPPED_BITS = 23 - TF32_MANTISSA_BITS
+# The compensated op's srcA sits within this many TF32 steps of the row's anchor.
+TF32_CANCELLATION_STEPS = 16
+
+
+def _truncate_to_tf32(values):
+    """What the Float32 -> Tf32 unpack leaves of each value."""
+    mask = ~((1 << TF32_DROPPED_BITS) - 1)
+    return (values.to(torch.float32).view(torch.int32) & mask).view(torch.float32)
+
+
+def tf32_exact_sub_operands(
+    input_dimensions_A, input_dimensions_B, compensated, seed=0
+):
+    """Float32 SUB operands whose result is exact from TF32 sources but not from 16-bit ones.
+
+    Each row gets a sign and a binade 2^e. Its srcA values and srcB values are
+    sign * (1 + k / 2^10) * 2^e for a random 10-bit k, so A - anchor is an integer multiple
+    below 2^10 of the row's TF32 step 2^(e - 10). For the compensated op, srcA sits within
+    TF32_CANCELLATION_STEPS steps of the anchor (the cancellation Welford guards against) and
+    the correction is a signed multiple of the same step with 9 or 10 significant bits. Every
+    partial result is then an integer below 2^11 times the step, exact in TF32 and in the
+    Float32 Dest, so the result must match the golden bit for bit. A Float16_b unpack keeps
+    7 mantissa bits and moves most results by whole TF32 steps. Every value also carries
+    random bits below its TF32 mantissa, which the unpack must truncate.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    rows = input_dimensions_A[0]
+    one = 1 << TF32_MANTISSA_BITS
+
+    def randint(low, high, shape):
+        return torch.randint(low, high, shape, generator=generator).double()
+
+    exponent = randint(-8, 9, (rows, 1))
+    step = torch.pow(2.0, exponent - TF32_MANTISSA_BITS)
+    sign = torch.where(torch.rand((rows, 1), generator=generator) < 0.5, -1.0, 1.0)
+    sign = sign.double()
+
+    src_B = sign * (one + randint(0, one, (rows, input_dimensions_B[1]))) * step
+    anchor_k = src_B[:, STAT_ANCHOR_COL : STAT_ANCHOR_COL + 1] / (sign * step) - one
+    if compensated:
+        offset = randint(
+            -TF32_CANCELLATION_STEPS,
+            TF32_CANCELLATION_STEPS + 1,
+            (rows, input_dimensions_A[1]),
+        )
+        src_A = sign * (one + (anchor_k + offset).clamp(0, one - 1)) * step
+        correction_sign = torch.where(
+            torch.rand((rows,), generator=generator) < 0.5, -1.0, 1.0
+        )
+        src_B[:, STAT_ANCHOR_MINUS_MEAN_COL] = (
+            correction_sign.double() * randint(one // 4, one, (rows,)) * step[:, 0]
+        )
+    else:
+        src_A = sign * (one + randint(0, one, tuple(input_dimensions_A))) * step
+
+    def with_sub_tf32_bits(values):
+        bits = values.to(torch.float32).view(torch.int32)
+        noise = torch.randint(
+            0,
+            1 << TF32_DROPPED_BITS,
+            bits.shape,
+            generator=generator,
+            dtype=torch.int32,
+        )
+        return (bits | noise).view(torch.float32).flatten()
+
+    return with_sub_tf32_bits(src_A), with_sub_tf32_bits(src_B)
+
 
 def create_eltwise_bcast_col_custom_config(
     formats,
@@ -403,6 +479,14 @@ def _run_eltwise_bcast_col_custom(
         input_dimensions_B=input_dimensions_B,
         tile_dimensions=tile_dims,
     )
+    # Float32 SUB: operands that expose a source register narrower than TF32.
+    tf32_exact_sub = (
+        formats.input_format == DataFormat.Float32 and mathop == MathOperation.Elwsub
+    )
+    if tf32_exact_sub:
+        src_A, src_B = tf32_exact_sub_operands(
+            input_dimensions_A, input_dimensions_B, compensated
+        )
 
     src_A_tilized = tilize_block(
         src_A,
@@ -448,17 +532,29 @@ def _run_eltwise_bcast_col_custom(
     golden_tensor = generate_golden(
         mathop, src_A, src_B_golden_expanded, formats.output_format, math_fidelity
     )
-    if compensated:
-        # srcB is the split statistic: per row, the anchor in column 0 (faces 0/2) and
-        # anchor - mean in column 16 (faces 1/3). The op computes (A - anchor) + (anchor - mean).
-        stat = src_B.view(input_dimensions_B).double()
-        golden_tensor = (
-            (src_A.view(input_dimensions_A).double() - stat[:, :1] + stat[:, 16:17])
-            .flatten()
-            .to(format_dict[formats.output_format])
+    if compensated or tf32_exact_sub:
+        # srcB's anchor column is what the column broadcast subtracts. For the compensated op
+        # srcB is the split statistic, and the op computes (A - anchor) + (anchor - mean).
+        # Float32 operands are seen as TF32; the golden is exact in float64.
+        seen_A, seen_B = (
+            (_truncate_to_tf32(src_A), _truncate_to_tf32(src_B))
+            if tf32_exact_sub
+            else (src_A, src_B)
         )
+        stat = seen_B.view(input_dimensions_B).double()
+        golden = (
+            seen_A.view(input_dimensions_A).double()
+            - stat[:, STAT_ANCHOR_COL : STAT_ANCHOR_COL + 1]
+        )
+        if compensated:
+            golden = (
+                golden
+                + stat[:, STAT_ANCHOR_MINUS_MEAN_COL : STAT_ANCHOR_MINUS_MEAN_COL + 1]
+            )
+        golden_tensor = golden.flatten().to(format_dict[formats.output_format])
 
-    # The swept (ct_dim, num_blocks) must be the split the harness derives for this width.
+    # The swept (ct_dim, num_blocks, rows_per_section) must give the (num_blocks,
+    # num_tiles_in_block = ct_dim * rows_per_section) split the harness derives for this width.
     expected_split = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, input_dimensions_A, tile_dimensions=tile_dims
     )
@@ -561,7 +657,14 @@ def _run_eltwise_bcast_col_custom(
         )
 
     # Elwmul: atol/rtol 0.05 cannot tell LoFi from HiFi, a 2 step budget can.
-    gate = {"max_ulp": 2} if mathop == MathOperation.Elwmul else {}
+    # Float32 SUB: every step is exact from TF32 sources, so the result is bit-exact; atol/rtol
+    # 0.05 would also pass a Float16_b unpack.
+    if mathop == MathOperation.Elwmul:
+        gate = {"max_ulp": 2}
+    elif tf32_exact_sub:
+        gate = {"max_ulp": 0}
+    else:
+        gate = {}
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, **gate
     ), "Assert against golden failed"
