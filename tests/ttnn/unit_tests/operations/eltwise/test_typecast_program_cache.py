@@ -221,10 +221,9 @@ def test_typecast_row_major_chunked_program_cache_hit(device):
 
 
 def test_typecast_row_major_one_program_over_row_counts(device):
-    # With runtime_shapes the row-major program takes the row counts at run
-    # time, so from one row per core up every row count with the same row width
-    # shares it. This test mirrors FLUX.2's image conversion over a range of
-    # image sizes. The tensors stay alive so each call gets new buffers.
+    # With runtime_rows, every row count of the same row width shares one program
+    # from one row per core up, as in FLUX.2's image conversion at many sizes.
+    # The tensors stay alive so that each call gets new buffers.
     grid = device.compute_with_storage_grid_size()
     device.cache_entries_counter.reset()
     kept = []
@@ -232,7 +231,7 @@ def test_typecast_row_major_one_program_over_row_counts(device):
         torch_input = torch.randint(0, 256, (1, 1, rows, 3)).to(torch.bfloat16)
         x = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
         with device.cache_entries_counter.measure():
-            y = ttnn.typecast(x, ttnn.uint8, runtime_shapes=True)
+            y = ttnn.typecast(x, ttnn.uint8, runtime_rows=True)
         assert torch.equal(ttnn.to_torch(y).to(torch.int32), torch_input.to(torch.int32)), rows
         kept += [x, y]
     assert device.cache_entries_counter.total == 1
@@ -247,7 +246,7 @@ def test_typecast_row_major_one_program_over_wide_rows_and_outer_dims(device):
         torch_input = torch.randint(0, 256, shape).to(torch.bfloat16)
         x = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
         with device.cache_entries_counter.measure():
-            y = ttnn.typecast(x, ttnn.uint8, runtime_shapes=True)
+            y = ttnn.typecast(x, ttnn.uint8, runtime_rows=True)
         assert torch.equal(ttnn.to_torch(y).to(torch.int32), torch_input.to(torch.int32)), shape
         kept += [x, y]
     assert device.cache_entries_counter.total == 1
@@ -261,12 +260,12 @@ def test_typecast_row_major_few_rows_get_their_own_programs(device):
         torch_input = torch.randint(0, 256, shape).to(torch.bfloat16)
         x = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
         with device.cache_entries_counter.measure():
-            y = ttnn.typecast(x, ttnn.uint8, runtime_shapes=True)
+            y = ttnn.typecast(x, ttnn.uint8, runtime_rows=True)
         assert torch.equal(ttnn.to_torch(y).to(torch.int32), torch_input.to(torch.int32)), shape
     assert device.cache_entries_counter.total == 4
 
 
-def test_typecast_row_major_without_runtime_shapes_keeps_one_program_per_row_count(device):
+def test_typecast_row_major_without_runtime_rows_keeps_one_program_per_row_count(device):
     device.cache_entries_counter.reset()
     for rows in [1000, 4567]:
         torch_input = torch.randint(0, 256, (1, 1, rows, 3)).to(torch.bfloat16)
@@ -277,6 +276,8 @@ def test_typecast_row_major_without_runtime_shapes_keeps_one_program_per_row_cou
     assert device.cache_entries_counter.total == 2
 
 
+@pytest.mark.parametrize("runtime_rows", [False, True])
+def test_typecast_row_major_padded_heights(device, runtime_rows):
     # Untilizing a height-sharded tiled tensor to DRAM keeps its padding rows
     # (#63647). The work split counts logical rows, so two heights padded to the
     # same 32 rows get separate programs.
@@ -298,6 +299,6 @@ def test_typecast_row_major_without_runtime_shapes_keeps_one_program_per_row_cou
         x = ttnn.untilize(tile, memory_config=ttnn.DRAM_MEMORY_CONFIG, use_multicore=True)
         assert list(x.padded_shape) == [2, 1, 32, 32]
         with device.cache_entries_counter.measure():
-            y = ttnn.typecast(x, ttnn.float32, runtime_shapes=runtime_shapes)
+            y = ttnn.typecast(x, ttnn.float32, runtime_rows=runtime_rows)
         assert torch.equal(ttnn.to_torch(y), torch_input.to(torch.float32)), height
     assert device.cache_entries_counter.total == 2
