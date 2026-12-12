@@ -86,23 +86,60 @@ enforced through CODEOWNERS on `scripts/validate_api/`. Do not add exceptions ju
 to make CI pass. Existing indirect exposure through an excepted edge still needs
 review until transitive analysis is implemented.
 
-## Same-PR deprecation requirements
+## Changing the API
+
+### Adding an API
+
+Add new functionality to `tt-metalium/experimental/`, not to the stable folders.
+To move it to the stable API, consult the Runtime team (River or Audrey) and get
+a design review.
+
+### Changing or removing a stable API
+
+This section applies to the stable folders and their `legacy/` sub-folders. It
+does not apply to `experimental/` or `internal/`.
+
+A significant change needs a design document, and the API owners must agree
+with it before you open the PR. For a small change or a removal, deprecate the
+old interface first, then remove it in a separate PR.
+
+### Same-PR deprecation requirements
 
 The PR introducing a deprecation must add the replacement, migrate every
 production usage in this repository, and annotate the old interface with a
-removal notice and specific migration instructions. Do not add new usages of
-already-deprecated interfaces.
+removal notice and specific migration instructions. It also adds an entry to
+`.github/deprecations.json`. Do not add new usages of already-deprecated
+interfaces.
 
 Compatibility tests intentionally exercising the old interface and necessary
 compatibility-shim implementation may have narrowly scoped exceptions and
 warning suppressions. Broad suppression of deprecation warnings is not a
 substitute for migrating callers.
 
-Preserve the old interface for downstream consumers for at least four weeks
-after the deprecation PR merges to `main`, and honor any longer promised
-deadline. Remove it in a separate PR. Extend `.github/deprecations.json` and its
-reaper as automated symbol-level validation is added. The lexical hygiene check
-does **not** yet enforce deprecation requirements.
+### Removal
+
+Keep the old interface for downstream consumers until its removal window opens.
+Remove it in a separate PR, which also deletes its `.github/deprecations.json`
+entry.
+
+The removal window is defined as follows:
+
+- If TTNN does not expose the interface in Python, the window opens four weeks
+  after the deprecation PR merges to `main`.
+- If the interface is pybound, the window opens when both are true: four weeks
+  have passed since the deprecation PR merged, and the first TTNN final release
+  that contains the deprecation is on PyPI. An interface is pybound when TTNN
+  binding code (`ttnn/cpp/ttnn-nanobind/`, `*_nanobind.cpp`, `*_nanobind.hpp`)
+  calls it or exposes it to Python. "Final release" and "first release" have the
+  meanings in the [TTNN Python deprecation policy](../../.github/instructions/ttnn-python-deprecation.instructions.md).
+- If a longer deadline was promised, the window opens on that deadline.
+
+For a pybound interface, also set `deprecated_in` in its manifest entry. The
+deprecation reaper counts only the four weeks and does not check the release,
+so reviewers check the release before they approve a removal PR. Extend
+`.github/deprecations.json` and its reaper as automated symbol-level validation
+is added. The lexical hygiene check does **not** yet enforce deprecation
+requirements.
 
 ## Next automation increments
 
