@@ -16,6 +16,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
+    _resolve_quasar_fpu_sfpu_variant,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
@@ -63,6 +64,27 @@ def _processed_face_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tenso
     return mask
 
 
+def _with_fpu_route_for_16bit_dest(variants):
+    """Add the FPU A2D datacopy route beside each 16-bit Dest Unpack-to-Dest variant.
+
+    The shared resolver returns the direct Unpack-to-Dest route first, so a 16-bit Dest
+    variant never stages through SrcA and the kernel's A2D datacopy branch goes untested.
+    Production `where` on a bf16 operand (copy_tile) takes that FPU route, as the
+    Wormhole/Blackhole test does. 32-bit Dest keeps only Unpack-to-Dest, the route
+    production uses there.
+    """
+    swept = []
+    for variant in variants:
+        swept.append(variant)
+        if variant.unpack_to_dest and not variant.unpack_dst.is_32_bit():
+            fpu_variant = _resolve_quasar_fpu_sfpu_variant(
+                variant.formats, variant.dest_acc, variant.unpack_dst
+            )
+            if fpu_variant is not None:
+                swept.append(fpu_variant)
+    return swept
+
+
 def get_valid_formats_dest_acc():
     formats = input_output_formats(
         [
@@ -70,7 +92,9 @@ def get_valid_formats_dest_acc():
             DataFormat.Float32,
         ]
     )
-    return generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+    return _with_fpu_route_for_16bit_dest(
+        generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+    )
 
 
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
