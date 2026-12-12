@@ -255,6 +255,9 @@ inline std::string get_debug_assert_message(
             return "detected invalid NOC command buffer state before starting the next kernel "
                    "(NOC_TARG/RET_ADDR_MID must be zero; a PCIe address left there is inherited by the next "
                    "on-chip transaction on that command buffer and silently misroutes it).";
+        case dev_msgs::DebugAssertDfbBankMajorRing:
+            return "stopped on a bank-major DataflowBuffer: use implicit-sync transfers on its tensor's "
+                   "TensorAccessor and tile-by-tile compute ops, or disable implicit sync to keep page order.";
         case dev_msgs::DebugAssertRtaOutOfBounds: return "accessed unique runtime arg index out of bounds.";
         case dev_msgs::DebugAssertCrtaOutOfBounds: return "accessed common runtime arg index out of bounds.";
         case dev_msgs::DebugAssertHwFault:

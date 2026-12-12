@@ -143,9 +143,8 @@ ALWI uint32_t get_tile_l1_byte_address(uint32_t operand_id, uint32_t tile_index)
     LocalDFBInterface& local_dfb = get_local_dfb_interface(operand_id);
     ASSERT((local_dfb.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0);
     const auto& slot = local_dfb.tc_slots[local_dfb.tc_idx];
-    uint32_t base_address = slot.base_addr + dfb_slot_cursor_offset_units(local_dfb, slot, slot.rd_entry_idx);
-    // Per-tile spacing is stride_size, not entry_size (matches pop_front/push_back).
-    uint32_t offset_address = static_cast<uint32_t>(local_dfb.stride_size) * tile_index;
+    uint32_t base_address = dfb_window_tile_addr_units(local_dfb, slot.rd_entry_idx, tile_index);
+    uint32_t offset_address = 0;
 #else
     uint32_t base_address = get_local_cb_interface(operand_id).fifo_rd_ptr;
     uint32_t offset_address = get_local_cb_interface(operand_id).fifo_page_size * tile_index;

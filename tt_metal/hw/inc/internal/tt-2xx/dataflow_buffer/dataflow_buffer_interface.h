@@ -8,6 +8,7 @@
 #include <cstdint>
 #include "dataflow_buffer_config.h"
 #include "core_config.h"  // MaxDMProcessorsPerCoreType, ReservedDMProcessorsPerCoreType
+#include "internal/debug/assert_common.h"
 #ifndef COMPILE_FOR_TRISC
 #include "internal/tt-2xx/quasar/overlay/remapper_api.hpp"
 #endif
@@ -86,7 +87,8 @@ struct LocalDFBInterface {
     uint8_t tc_idx;
     uint8_t tensix_trisc_mask;
     uint16_t block_size;  // entries in one block; 1 unless the ring is BLOCKED
-    uint16_t split_tc;    // one op (a whole block) is split across all of this hart's TCs
+    uint8_t split_tc;     // one op (a whole block) is split across all of this hart's TCs
+    uint8_t block_banks;  // number of DRAM banks (1 = page order)
     uint16_t jump;        // cursor jump in entries, taken on each TC rotation
     DFBTCSlotSpan tc_slots;
 } __attribute__((packed));
@@ -111,6 +113,8 @@ struct LocalDFBInterface {
     uint16_t split_tc;    // one op (a whole block) belongs to every one of this hart's TCs,
                           // so each TC gets its share of the credits instead of one TC
                           // everything: Blocked->Strided producers, Strided->Blocked consumers
+    uint8_t first_entry_in_block;  // where in its block this hart's first slot is
+    uint8_t block_banks;           // number of DRAM banks (1 = page order), or dfb::BLOCK_BANKS_ENTRY_TRANSFERS
     uint32_t jump;        // cursor jump in bytes, taken on each TC rotation
 
     DFBTCSlot tc_slots[dfb::MAX_NUM_TILE_COUNTERS_TO_RR];
@@ -157,6 +161,32 @@ constexpr uint32_t DFB_EXIT_RECORD_NONE = 0xFFFFFFFFu;
 
 #endif
 
+// Whether the ring's blocks are out of page order (bank-major with more pages than DRAM banks).
+inline __attribute__((always_inline)) bool dfb_block_is_permuted(const LocalDFBInterface& intf) {
+#if defined(DFB_PAGE_ORDER_ONLY) && defined(COMPILE_FOR_TRISC)
+    // The host found no BLOCKED DFB on this compute kernel's cores, so no ring here is bank-major.
+    (void)intf;
+    return false;
+#else
+    return intf.block_banks > 1 && intf.block_size > intf.block_banks;
+#endif
+}
+
+// Stops the kernel if the ring's blocks are out of page order, but the caller expects page order.
+inline __attribute__((always_inline)) void dfb_require_page_order(const LocalDFBInterface& intf) {
+    const bool page_order = !dfb_block_is_permuted(intf);
+    ASSERT(page_order, DebugAssertDfbBankMajorRing);
+    if (!page_order) {
+        __builtin_trap();
+    }
+}
+
+// Where the ring really keeps page-order entry entry_idx.
+inline __attribute__((always_inline)) uint32_t dfb_ring_entry(const LocalDFBInterface& intf, uint32_t entry_idx) {
+    return dfb_block_is_permuted(intf) ? dfb::bank_major_entry(intf.block_size, intf.block_banks, entry_idx)
+                                       : entry_idx;
+}
+
 #if defined(COMPILE_FOR_TRISC)
 // Byte-offset (L1 units) of a cursor (wr_entry_idx or rd_entry_idx) from slot.base_addr.
 // A cursor and its byte offset advance in lockstep:
@@ -166,6 +196,29 @@ inline __attribute__((always_inline)) uint32_t
 dfb_slot_cursor_offset_units(const LocalDFBInterface& intf, const DFBTCSlot& slot, uint32_t entry_idx) {
     const uint32_t delta_entries = entry_idx - static_cast<uint32_t>(slot.base_entry_idx);
     return (delta_entries / static_cast<uint32_t>(intf.stride_size_tiles)) * static_cast<uint32_t>(intf.stride_size);
+}
+
+// Base address of ring entry 0 in L1.
+inline __attribute__((always_inline)) uint32_t dfb_ring_base_addr(const LocalDFBInterface& intf) {
+#ifdef DFB_PAGE_ORDER_ONLY
+    return intf.tc_slots[0].base_addr;
+#else
+    return intf.tc_slots[0].base_addr -
+           static_cast<uint32_t>(intf.tc_slots[0].base_entry_idx) * static_cast<uint32_t>(intf.entry_size);
+#endif
+}
+
+// Address in L1 of the tile number tile_index, counting from the read or write cursor.
+inline __attribute__((always_inline)) uint32_t
+dfb_window_tile_addr_units(const LocalDFBInterface& intf, uint32_t cursor_entry_idx, uint32_t tile_index) {
+#ifdef DFB_PAGE_ORDER_ONLY
+    const DFBTCSlot& slot = intf.tc_slots[intf.tc_idx];
+    return slot.base_addr + dfb_slot_cursor_offset_units(intf, slot, cursor_entry_idx) +
+           static_cast<uint32_t>(intf.stride_size) * tile_index;
+#else
+    const uint32_t entry_idx = cursor_entry_idx + tile_index * intf.stride_size_tiles;
+    return dfb_ring_base_addr(intf) + dfb_ring_entry(intf, entry_idx) * static_cast<uint32_t>(intf.entry_size);
+#endif
 }
 #endif
 

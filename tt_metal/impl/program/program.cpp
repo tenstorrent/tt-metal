@@ -3453,6 +3453,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         }
         this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
         this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+        this->set_dfb_page_order_define(kernel);
 
         // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
         // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
