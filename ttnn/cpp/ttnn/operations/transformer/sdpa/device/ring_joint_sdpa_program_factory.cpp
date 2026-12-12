@@ -2491,6 +2491,27 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
+    if (args.program_config.has_value() && args.program_config->score_bound.has_value()) {
+        // exp(scale * s - B): every exp input lies in [-2B, 0], so B <= 40 keeps them above -80 where nothing
+        // underflows.
+        const float c = *args.program_config->score_bound;
+        TT_FATAL(
+            device->arch() == tt::ARCH::BLACKHOLE && use_streaming_compute && !args.is_causal && !args.is_cross &&
+                !kernel_chunked && !v_shares_k_buffer && !kt_inplace_v && !gqa_grouped_kv && !has_sliding_window &&
+                grouped_sources == 1 && ksplit_count == 1 && !seg_accum,
+            "score_bound needs the non-causal self-attention MHA streaming path on Blackhole (fp32_dest_acc_en=false, "
+            "separate V, no chunked prefill, K split or sliding window)");
+        TT_FATAL(
+            input_tensor_q.dtype() == DataType::BFLOAT16 && output_tensor.dtype() == DataType::BFLOAT16 &&
+                (gathered_input_tensor_k.dtype() == DataType::BFLOAT16 ||
+                 gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B) &&
+                gathered_input_tensor_v.dtype() == gathered_input_tensor_k.dtype(),
+            "score_bound needs bf16 Q and output, and bf16 or bf8 K / V");
+        TT_FATAL(c > 0.0f && c <= 40.0f, "score_bound {} must be in (0, 40]", c);
+        defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
+        defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
+            std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));
+    }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
         defines["SDPA_COMPUTE_LOFI"] = "1";
