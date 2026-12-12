@@ -78,7 +78,7 @@
   "perf_pack_tiny_tile_reconfig": 34.7,
   "perf_pack_untilize": 263.2,
   "perf_reduce": 7.8,
-  "perf_reduce_block_max": 65.5,
+  "perf_reduce_block_max": 112.1,
   "perf_rope": 192.3,
   "perf_sdpa_bcast_col_srca_srcb_reuse": 10.1,
   "perf_sdpa_bcast_col_srcb_reuse": 16.5,

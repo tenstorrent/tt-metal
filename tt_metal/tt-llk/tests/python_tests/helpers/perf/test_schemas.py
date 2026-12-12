@@ -1721,10 +1721,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_reduce": "perf_reduce"},
     },
     "perf_reduce_block_max": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "clobber_op",
             "dest_acc",
+            "dest_sync",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1740,6 +1741,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces_r_dim_B",
             "overlap_first_half",
             "reduce_block_ct_dim",
+            "reduce_rows_per_dest",
             "reinit_mode",
             "respect_trigger",
             "tile_cnt",
