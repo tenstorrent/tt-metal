@@ -22,6 +22,8 @@
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation_types.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_ring_program_factory.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_line_program_factory.hpp"
+#include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_op_device_operation.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
@@ -2013,6 +2015,52 @@ std::optional<Tensor> ring_penult_intermediate(const std::vector<Tensor>& tensor
 
 using DescriptorBuilder = decltype(&build_ring_reduce_scatter_minimal_async_program_descriptor);
 
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): with the switch stored in operation_attributes.llk2 on, the line
+// builder's 1.0 reduction kernel (line_reduction.cpp, scatter dim != 0) is replaced by its 2.0 twin for the formats
+// the twin was tested with (every buffer Float16_b or Float32, as 1.0 gives all of them the input's format) and the
+// half-Dest sync the factory uses. Only the source changes, plus the Dest mode / fidelity defines and the formats as
+// named compile-time args; CBs, readers, writers, compile-time and runtime args stay. Any other case keeps the 1.0
+// kernel, which the detection hook then reports as LLK2_SWITCH_MISS.
+constexpr std::string_view kLineReductionKernel1 =
+    "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/device/kernels/line_reduction.cpp";
+constexpr std::string_view kLineReductionKernel2 = "tt_metal/tt-llk/llk2/kernels/line_reduction.cpp";
+
+void select_llk2_line_reduction(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const ReduceScatterDescriptorArtifacts& kernels,
+    const ReduceScatterMinimalAsyncParams& operation_attributes,
+    const Tensor& input_tensor) {
+    if (!operation_attributes.llk2.on || kernels.reduce_kernel_index == ReduceScatterDescriptorArtifacts::no_kernel) {
+        return;
+    }
+    namespace llk2 = tt::tt_metal::experimental::llk2;
+    auto& compute = desc.kernels.at(kernels.reduce_kernel_index);
+    if (compute.kernel_source != kLineReductionKernel1) {
+        return;
+    }
+    const auto* config = std::get_if<tt::tt_metal::ComputeConfigDescriptor>(&compute.config);
+    if (config == nullptr) {
+        return;
+    }
+    const tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
+    const bool format_supported = df == tt::DataFormat::Float16_b || df == tt::DataFormat::Float32;
+    if (!format_supported || config->dst_full_sync_en) {
+        return;
+    }
+    const std::string id = llk2::kernel_id(ttsl::get_type_name<ReduceScatterMinimalAsyncDeviceOperation>(), compute);
+    if (!operation_attributes.llk2.use_llk2(id)) {
+        return;
+    }
+    const auto fidelity = config->math_fidelity;
+    compute.kernel_source = std::string(kLineReductionKernel2);
+    compute.defines.emplace_back("LLK2_DEST_FP32", config->fp32_dest_acc_en ? "1" : "0");
+    compute.defines.emplace_back(
+        "LLK2_MATH_FIDELITY",
+        std::to_string(fidelity == tt::tt_metal::MathFidelity::LoFi ? 0u : static_cast<uint32_t>(fidelity)));
+    compute.named_compile_time_args.emplace_back("in_format", static_cast<uint32_t>(df));
+    compute.named_compile_time_args.emplace_back("out_format", static_cast<uint32_t>(df));
+}
+
 tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
     DescriptorBuilder build_program_descriptor,
     const ReduceScatterDescriptorArtifacts& expected_kernels,
@@ -2065,6 +2113,7 @@ tt::tt_metal::WorkloadDescriptor build_workload_descriptor(
             CoreCoord(0, 0),
             operation_attributes.compute_kernel_config);
         check_reduce_scatter_kernels(kernels, expected_kernels);
+        select_llk2_line_reduction(desc, kernels, operation_attributes, input_tensor);
         workload.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
     }
     return workload;
