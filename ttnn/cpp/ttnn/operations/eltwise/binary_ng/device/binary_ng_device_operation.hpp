@@ -75,8 +75,10 @@ struct BinaryNgDeviceOperation {
         std::optional<tt::tt_metal::Shape> c_tensor_shape_in_pages;
         // Parameters of the op being run, for ops that take any; empty for ops that do not.
         std::optional<binary::BinaryOpParams> op_params;
+        uint32_t rm_row_bcast_cache_size = 0;
 
         DataType get_dtype() const;
+        bool uses_row_major_path(bool has_tensor_b, bool has_sharding) const;
 
         // Program-cache attributes. Runtime scalar/tolerance values are excluded; they are patched as runtime args.
         static constexpr auto attribute_names = std::make_tuple(
@@ -105,7 +107,8 @@ struct BinaryNgDeviceOperation {
             "b_shard_volume",
             "c_shard_volume",
             "c_tensor_shape_in_pages",
-            "op_params");
+            "op_params",
+            "rm_row_bcast_cache_size");
 
         auto attribute_values() const {
             return std::make_tuple(
@@ -132,7 +135,8 @@ struct BinaryNgDeviceOperation {
                 b_shard_volume,
                 c_shard_volume,
                 c_tensor_shape_in_pages,
-                binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{});
+                binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{},
+                rm_row_bcast_cache_size);
         }
     };
 

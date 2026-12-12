@@ -132,20 +132,6 @@ std::optional<AllShardSpecs> get_shard_specs(
         *get_shard_spec(c)};
 }
 
-bool should_use_row_major_path(
-    const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
-    const std::optional<Tensor>& b,
-    const bool has_sharding) {
-    if (operation_attributes.input_layout_a != Layout::ROW_MAJOR ||
-        operation_attributes.output_layout != Layout::ROW_MAJOR || has_sharding) {
-        return false;
-    }
-    if (b.has_value()) {
-        return operation_attributes.input_layout_b == Layout::ROW_MAJOR;
-    }
-    return true;
-}
-
 uint32_t get_shards_per_width(const ShardSpec& shard_spec, TensorMemoryLayout memory_layout) {
     auto num_cores = shard_spec.grid.num_cores();
     if (memory_layout == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -776,8 +762,7 @@ void for_each_core_runtime_args(
     std::vector<CoreCoord> cores_storage;
     const InterleavedSplit* split = nullptr;
 
-    const bool row_major_inputs =
-        CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, rt_has_sharding);
+    const bool row_major_inputs = operation_attributes.uses_row_major_path(b.has_value(), rt_has_sharding);
     const uint32_t a_alignment = a.mesh_buffer().alignment();
     const uint32_t b_alignment = b.has_value() ? b->mesh_buffer().alignment() : a_alignment;
     const uint32_t c_alignment = c.mesh_buffer().alignment();
@@ -1395,8 +1380,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     bool op_has_exp =
         op_type == BinaryOpType::LOGADDEXP || op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::LOGADDEXP2;
-    const bool inputs_row_major =
-        CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
+    const bool inputs_row_major = operation_attributes.uses_row_major_path(b.has_value(), has_sharding);
 
     const tt::ARCH arch = a.device()->arch();
     bool use_llk_bcast =
@@ -1632,6 +1616,22 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                 .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_7),
                 .data_format = b_data_format,
                 .page_size = slot_bytes,
+            }}},
+        });
+    }
+
+    // Hold one row-major broadcast page per core. The program key includes the buffer size.
+    const uint32_t cache_bytes = operation_attributes.rm_row_bcast_cache_size;
+    if (cache_bytes > 0) {
+        reader_defines["ROW_BCAST_CACHE"] = "1";
+        reader_defines["ROW_BCAST_CACHE_BYTES"] = std::to_string(cache_bytes);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = cache_bytes,
+            .core_ranges = all_device_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_7),
+                .data_format = tt::DataFormat::UInt8,
+                .page_size = cache_bytes,
             }}},
         });
     }

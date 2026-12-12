@@ -266,6 +266,11 @@ DataType BinaryNgDeviceOperation::operation_attributes_t::get_dtype() const {
     return this->dtype.value_or(this->input_dtype);
 }
 
+bool BinaryNgDeviceOperation::operation_attributes_t::uses_row_major_path(bool has_tensor_b, bool has_sharding) const {
+    return input_layout_a == Layout::ROW_MAJOR && output_layout == Layout::ROW_MAJOR && !has_sharding &&
+           (!has_tensor_b || input_layout_b == Layout::ROW_MAJOR);
+}
+
 namespace {
 // Key material for a sharded operand: the radix its TensorAccessor decomposes page ids with, baked at
 // build time and never refreshed. Nullopt for interleaved operands, which keeps their shape-blind cache
@@ -961,6 +966,17 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                 output_tensor.has_value() ? operations::binary_ng::sharded_tensor_shape_in_pages(*output_tensor)
                                           : operations::binary_ng::sharded_tensor_shape_in_pages(output_spec);
         }
+    }
+    const bool has_sharding = operation_attributes.a_shard_volume.has_value() ||
+                              operation_attributes.b_shard_volume.has_value() ||
+                              operation_attributes.c_shard_volume.has_value();
+    using ttnn::operations::binary_ng::SubtileBroadcastType;
+    if (operation_attributes.uses_row_major_path(/*has_tensor_b=*/true, has_sharding) &&
+        (subtile_broadcast_type == SubtileBroadcastType::ROW_A ||
+         subtile_broadcast_type == SubtileBroadcastType::ROW_B)) {
+        const auto& bcast_tensor = subtile_broadcast_type == SubtileBroadcastType::ROW_A ? tensor_a : tensor_b;
+        operation_attributes.rm_row_bcast_cache_size =
+            ttnn::operations::binary_ng::rm_row_bcast_cache_bytes(bcast_tensor.mesh_buffer().aligned_page_size());
     }
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

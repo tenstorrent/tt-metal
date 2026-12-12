@@ -182,4 +182,19 @@ inline bool any_memory_config_sharded(std::initializer_list<const MemoryConfig*>
 ttnn::Shape compute_broadcasted_output(const ttnn::Shape& shape_a, const ttnn::Shape& shape_b);
 
 MemoryConfig compute_mem_config_actual(const ttnn::Tensor& input_tensor_a, const ttnn::Shape& shape_b);
+
+// Row-major row broadcast keeps the broadcast page in an L1 circular buffer of at most kRmRowBcastCacheBytes per core.
+// The buffer is sized to the page rounded up to a power of two (at least 32 bytes), so the program cache holds at most
+// a few variants. Pages above the cap read from DRAM and get no buffer; the function then returns 0.
+inline constexpr uint32_t kRmRowBcastCacheBytes = 16384;
+inline uint32_t rm_row_bcast_cache_bytes(uint32_t page_bytes) {
+    if (page_bytes > kRmRowBcastCacheBytes) {
+        return 0;
+    }
+    uint32_t bytes = 32;
+    while (bytes < page_bytes) {
+        bytes <<= 1;
+    }
+    return bytes;
+}
 }  // namespace ttnn::operations::binary_ng
