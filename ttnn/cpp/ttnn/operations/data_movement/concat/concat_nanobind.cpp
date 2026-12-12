@@ -48,7 +48,7 @@ void bind_concat(nb::module_& mod) {
 
                 - The ROW_MAJOR inputs can be padded only in dimensions other than the last, with all their padding rows after their last row of data, for example when only one dimension is padded and every dimension before it is 1.
                 - Every input's last dimension times its element size must be a multiple of the buffer alignment of every input and of the output, for example 16 bytes in L1, and 32 bytes on Wormhole or 64 bytes on Blackhole in DRAM.
-            runtime_shapes (bool, optional): For an interleaved bfloat16 or float32 TILE concat along `dim` = -2 with 2 to 16 inputs, use one cached program for every input row count, whether or not the rows are whole tiles. It applies when the inputs have 32x32 tiles, equal widths with no padding beyond the last tile and no padded batch dims, and the output is not sharded. The program runs on the full compute grid, and the output's padding columns keep the inputs' values instead of zeros. Without it, inputs whose rows are not whole tiles go through untilize, a row-major concat and retilize, which builds programs for each shape. Defaults to `False`.
+            runtime_rows (bool, optional): For an interleaved bfloat16 or float32 TILE concat along `dim` = -2 with 2 to 16 inputs, use one cached program for every input row count, whether or not the rows are whole tiles. It applies when the inputs have 32x32 tiles, equal widths with no padding beyond the last tile and no padded batch dims, and the output is not sharded. The program runs on the full compute grid, and the output's padding columns keep the inputs' values instead of zeros. Without it, inputs whose rows are not whole tiles go through untilize, a row-major concat and retilize, which builds programs for each shape. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -86,7 +86,7 @@ void bind_concat(nb::module_& mod) {
         nb::arg("output_tensor").noconvert() = nb::none(),
         nb::arg("groups") = 1,
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("runtime_shapes") = false);
+        nb::arg("runtime_rows") = false);
 
     // Bound with a plain def rather than ttnn::bind_function: the latter tags the callable for
     // auto_register_ttnn_cpp_operations, which would republish these as ttnn.* operations. They are
