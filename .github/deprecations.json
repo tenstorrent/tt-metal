@@ -33,21 +33,6 @@
       ]
     },
     {
-      "id": "ttnn-graph-extract-resource-usage-per-core-interleaved-storage-cores",
-      "description": "The interleaved_storage_cores argument of ttnn.graph.extract_resource_usage_per_core is deprecated; callers use a call without interleaved_storage_cores (the argument has been ignored since tt-metal#43069). First deprecated in #43069 with a DeprecationWarning; tt-metal#65989 moved it to the shared helper (FutureWarning) without restarting the grace period. The cleanup PR deletes the argument from the binding and the compatibility test test_extract_resource_usage_per_core_deprecated_kwarg.",
-      "files": [
-        "ttnn/core/graph/graph_nanobind.cpp",
-        "tests/ttnn/unit_tests/base_functionality/test_graph_trace_utils.py"
-      ],
-      "introduced_by_pr": 43069,
-      "deprecated_in": "0.71",
-      "grace": "4w",
-      "owners": [
-        "bmalesevicTT",
-        "aliaksei-sala"
-      ]
-    },
-    {
       "id": "metalium-header-layout-forwarders",
       "description": "Public headers moved from tt_metal/api/tt-metalium/ into concept folders (discovery/, mesh/, memory/, workload/, execution/, observability/, vocabulary/, data_formats/, utils/, legacy/, ...). The old paths are forwarding headers that warn; delete them (and their sources.cmake entries) after 2027-03-05.",
       "files": [
