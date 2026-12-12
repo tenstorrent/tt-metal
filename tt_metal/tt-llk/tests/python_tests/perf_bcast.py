@@ -10,7 +10,9 @@ from test_bcast import (
     get_perf_input_dimensions_bcast,
     get_valid_broadcast_types,
     get_valid_dest_acc_bcast,
+    get_valid_exact_col_bcast,
     get_valid_perf_tile_dimensions_bcast,
+    get_valid_unpack_to_dest_bcast,
 )
 
 PERF_LOOP_FACTOR = 32
@@ -23,6 +25,8 @@ PERF_LOOP_FACTOR = 32
     tile_dimensions=get_valid_perf_tile_dimensions_bcast,
     broadcast_type=get_valid_broadcast_types,
     input_dimensions=get_perf_input_dimensions_bcast,
+    exact_col_bcast=get_valid_exact_col_bcast,
+    unpack_to_dest=get_valid_unpack_to_dest_bcast,
 )
 def test_perf_unpack_bcast(
     perf_report,
@@ -31,6 +35,8 @@ def test_perf_unpack_bcast(
     tile_dimensions,
     broadcast_type,
     input_dimensions,
+    exact_col_bcast,
+    unpack_to_dest,
 ):
     _run_unpack_bcast_test(
         formats,
@@ -42,4 +48,6 @@ def test_perf_unpack_bcast(
         loop_factor=PERF_LOOP_FACTOR,
         is_perf=True,
         perf_report=perf_report,
+        exact_col_bcast=exact_col_bcast,
+        unpack_to_dest=unpack_to_dest,
     )

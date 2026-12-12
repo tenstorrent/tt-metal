@@ -201,6 +201,30 @@ def xfail_bf8_on_quasar(*names: str) -> None:
 
 
 # =============================================================================
+# uint32 stand-in (Quasar has no uint32 format)
+# =============================================================================
+
+# Quasar has no uint32 either (``is_supported_quasar``), so a uint32 tensor is rejected before the
+# op runs. ``TTNN_GRAPH_OPS_UINT32_AS_INT32=1`` runs uint32 tensors as int32 instead. Results are
+# the same as long as every value stays below 2^31; tests that use ``uint32_dtype`` keep them there.
+# Like the bfloat8_b switches, it applies on every architecture, so the stand-in can also be
+# checked on Wormhole / Blackhole.
+
+UINT32_AS_INT32 = _env_flag("TTNN_GRAPH_OPS_UINT32_AS_INT32")
+
+
+def uint32_dtype():
+    """``ttnn.uint32``, or ``ttnn.int32`` when ``TTNN_GRAPH_OPS_UINT32_AS_INT32`` is set."""
+    return ttnn.int32 if UINT32_AS_INT32 else ttnn.uint32
+
+
+def xfail_uint32_on_quasar() -> None:
+    """xfail on Quasar when a uint32 case runs without ``TTNN_GRAPH_OPS_UINT32_AS_INT32``."""
+    if not UINT32_AS_INT32:
+        xfail_on_quasar("Quasar has no uint32 format; set TTNN_GRAPH_OPS_UINT32_AS_INT32 to run it as int32")
+
+
+# =============================================================================
 # Memory-config helpers for the model's 20-core grid
 # =============================================================================
 
