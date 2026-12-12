@@ -132,6 +132,7 @@ void kernel_main() {
 
     uint32_t tilize_stick_counter = 0;
     uint32_t tilize_stick_total = 0;
+    bool packer_has_partial_width = false;
     for (uint32_t n = 0; n < num_out_sticks_this_core; ++n) {
         const bool reader0 = !(use_split_reader && (n & 0x1));
         const bool use_reader1_scalar = !reader0 && !one_scalar_per_core;
@@ -243,7 +244,30 @@ void kernel_main() {
                         pre_tilize_cb_id);
                 }
             } else {
-                // ROW_MAJOR output: pack directly to output CB
+                // Only the last channel block can differ from the initial pack width. Remap
+                // stays enabled in this row-major path, so a width change need only configure PACK.
+                if constexpr (partial_iter_output_tiles != max_tiles_per_iter) {
+                    if (last_c_block != packer_has_partial_width) {
+                        if (last_c_block) {
+                            pack_untilize_dest_init<
+                                partial_iter_output_tiles,
+                                partial_iter_output_tiles,
+                                false,
+                                TILE_C_DIM,
+                                false,
+                                false>(out_cb_id);
+                        } else {
+                            pack_untilize_dest_init<
+                                max_tiles_per_iter,
+                                max_tiles_per_iter,
+                                false,
+                                TILE_C_DIM,
+                                false,
+                                false>(out_cb_id);
+                        }
+                        packer_has_partial_width = last_c_block;
+                    }
+                }
                 if (last_c_block) {
                     pack_untilize_dest<partial_iter_output_tiles>(out_cb_id, 1, 0);
                 } else {
