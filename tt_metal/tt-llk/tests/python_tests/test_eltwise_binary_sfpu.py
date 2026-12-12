@@ -33,6 +33,7 @@ from helpers.llk_params import (
     DstRoundingMode,
     MathOperation,
     PerfRunType,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -73,11 +74,17 @@ from helpers.test_variant_parameters import (
     SFPU_DST_ROUNDING_MODE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
+    VECTOR_MODE,
     ZERO_POINT,
     TemplateParameter,
     generate_input_dim,
 )
-from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
+from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
+    MAX_FACE_ELEMENTS,
+    MAX_TILE_ELEMENTS,
+)
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import (
     assert_bf16_separates_rne,
@@ -521,6 +528,23 @@ def _logsigmoid_stimuli_spec():
 # =============================================================================
 
 
+# The faces of a tile each VectorMode makes the SFPU dispatch process.
+_PROCESSED_FACES = {
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.RC: (0, 1, 2, 3),
+}
+
+
+def _skipped_result_faces(vector_mode, num_elements):
+    """Bool mask over the flat (in0, in1) tile-pair buffer: True on the faces of each
+    in0/result tile the vector mode skips. Those faces pack the datacopied in0."""
+    position = torch.arange(num_elements) % (2 * MAX_TILE_ELEMENTS)
+    face = position // MAX_FACE_ELEMENTS
+    processed = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+    return (position < MAX_TILE_ELEMENTS) & ~processed
+
+
 def _override_src_A(src_A, src_A_override, *, repeat):
     """Replace the generated operand buffer with an explicit one, cast to its dtype.
 
@@ -591,8 +615,12 @@ def sfpu_binary(
     approx_mode=ApproximationMode.No,
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
+    vector_mode=VectorMode.RC,
 ):
-    """*unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
+    """*vector_mode* selects the faces of the even (result) tile the op runs on; the
+    other faces keep the datacopied in0.
+
+    *unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
     For the one case where the sign genuinely is not specified: a NaN the kernel generated,
     packed as a signed infinity through a pipeline too narrow to hold it, on Wormhole. The
@@ -769,6 +797,14 @@ def sfpu_binary(
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
 
+    if vector_mode != VectorMode.RC:
+        if mixed_formats or broadcast_type not in (None, LlkBroadcastType.None_):
+            raise ValueError(
+                "a partial vector_mode is modelled only for unbroadcast, same-format operands"
+            )
+        skipped = _skipped_result_faces(vector_mode, golden_tensor.numel())
+        golden_tensor[skipped] = golden_src.flatten().to(golden_tensor.dtype)[skipped]
+
     bcast = broadcast_type if broadcast_type else LlkBroadcastType.None_
 
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
@@ -797,6 +833,7 @@ def sfpu_binary(
             SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
@@ -917,6 +954,22 @@ DIV_SWEEP = dict(
     ),
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
+# The SDPA running max calls binary_max_tile with VectorMode.C. R and C run on
+# the same-format bf16/fp32 rows only; the other format pairs stay on RC.
+_PARTIAL_VECTOR_MODE_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+
+
+def _max_min_vector_modes(mathop, formats):
+    if (
+        mathop in (MathOperation.SfpuBinaryMax, MathOperation.SfpuBinaryMin)
+        and formats in _PARTIAL_VECTOR_MODE_FORMATS
+    ):
+        return [VectorMode.RC, VectorMode.R, VectorMode.C]
+    return [VectorMode.RC]
+
+
 FLOAT_EXTENDED_SWEEP = dict(
     formats=input_output_formats(
         [
@@ -932,6 +985,7 @@ FLOAT_EXTENDED_SWEEP = dict(
         MathOperation.SfpuBinaryRemainder,
     ],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    vector_mode=_max_min_vector_modes,
 )
 MASK_SWEEP = dict(
     formats=_BF16_FP32_FORMATS,
@@ -1141,7 +1195,9 @@ def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
 
 
 @parametrize(**FLOAT_EXTENDED_SWEEP)
-def test_eltwise_binary_sfpu_float_extended(formats, dest_acc, mathop, **run_kwargs):
+def test_eltwise_binary_sfpu_float_extended(
+    formats, dest_acc, mathop, vector_mode, **run_kwargs
+):
     # max/min (SFPSWAP) and fmod/remainder (fp32 reciprocal) binary kernels with no
     # dedicated production BinaryOp; driven through the same in-DST harness as add/sub.
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
@@ -1166,6 +1222,7 @@ def test_eltwise_binary_sfpu_float_extended(formats, dest_acc, mathop, **run_kwa
         dest_acc,
         mathop,
         broadcast_type=LlkBroadcastType.None_,
+        vector_mode=vector_mode,
         **run_kwargs,
     )
 
@@ -1585,6 +1642,7 @@ def _run_sfpu_binary_word_pairs(
             # The shared math driver reads this for every op. These ops do not use it.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -3025,6 +3083,7 @@ def _run_sfpu_add_top_row(
             SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -3306,6 +3365,7 @@ def _run_sfpu_binary_bcast(
             # Unread by this kernel. Present so the report columns match sfpu_binary.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A + tile_cnt_B),
@@ -3572,7 +3632,12 @@ def test_eltwise_binary_sfpu_max_min_shallow(
     # driver's own source for its skip predicates.
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
     test_eltwise_binary_sfpu_float_extended(
-        formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
+        formats,
+        dest_acc,
+        mathop,
+        VectorMode.RC,
+        input_dimensions=input_dimensions,
+        **run_kwargs,
     )
 
 

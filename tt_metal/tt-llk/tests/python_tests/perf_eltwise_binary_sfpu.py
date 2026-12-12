@@ -225,6 +225,7 @@ def test_perf_eltwise_binary_sfpu_float_extended(
     formats,
     dest_acc,
     mathop,
+    vector_mode,
     run_types,
     loop_factor,
     iterations,
@@ -235,6 +236,7 @@ def test_perf_eltwise_binary_sfpu_float_extended(
         formats,
         dest_acc,
         mathop,
+        vector_mode,
         **_perf_kwargs(
             perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
         ),
