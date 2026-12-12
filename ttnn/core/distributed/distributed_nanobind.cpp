@@ -1251,8 +1251,7 @@ void py_module(nb::module_& mod) {
             using tt::tt_metal::internal::RankSignals;
             const auto signals =
                 DistributedContext::is_initialized() ? RankSignals::StopAndNotify : RankSignals::StopOnly;
-            tt::tt_metal::internal::register_handlers(
-                {.rank_signals = signals, .owner_handles_stop = python_handles_stop});
+            tt::tt_metal::internal::RankSignalHandlers{signals, python_handles_stop}.install();
         },
         nb::arg("python_handles_stop") = false,
         "Reattach existing native rank handlers after Python configures its peer-exit hook.");
