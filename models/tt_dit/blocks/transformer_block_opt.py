@@ -328,7 +328,7 @@ class TransformerBlock(Module):
             0,
         )
 
-        fused_rs = self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+        is_ring = self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
 
         # NOTE: workaround - addcmul is less accurate with fp32 gate input
         spatial_gate_attn = as_bf16(spatial_gate_attn)
@@ -361,7 +361,7 @@ class TransformerBlock(Module):
         )
 
         spatial_gate_ff = as_bf16(spatial_gate_ff)
-        if fused_rs:
+        if is_ring:
             spatial = self.ff.forward_fused_addcmul(
                 spatial_normed,
                 spatial,
@@ -395,7 +395,7 @@ class TransformerBlock(Module):
         )
 
         prompt_gate_ff = as_bf16(prompt_gate_ff)
-        if fused_rs:
+        if is_ring:
             prompt = self.ff_context.forward_fused_addcmul(
                 prompt_normed,
                 prompt,
