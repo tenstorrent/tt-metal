@@ -204,7 +204,7 @@ class FakeBackend:
     def __init__(self, layer_types, fail_at=None, skip=()):
         self.ev, self.layer_types, self.fail_at, self.skip = [], layer_types, fail_at, set(skip)
 
-    def begin(self, b):
+    def begin(self, b, tail=None):
         self.ev.append(("begin", b.user))
 
     def run_chunk(self, b, inp):
@@ -318,6 +318,103 @@ def test_lifecycle_refuses_over_length_before_touching_the_device(layer_types):
     with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
         drv.prefill_forward(list(range(1000)), "b", max_new_tokens=25)
     assert be.ev == [] and drv.slots.bound == {}
+
+
+def test_job_steps_equal_the_one_call_path(layer_types):
+    """D-628: begin_job + step(...) + finish runs the same device / PLE events as prefill_forward, however the steps are cut on chunk boundaries."""
+    prompt = list(range(1, 301))  # 128 + 128 + 44 at chunk 128
+    ref = FakeBackend(layer_types)
+    r0 = _driver(layer_types, ref).prefill_forward(prompt, "a", max_new_tokens=8)
+    for cuts in ([None], [128, 256, None], [256, None], [128, 300]):
+        be = FakeBackend(layer_types)
+        drv = _driver(layer_types, be)
+        job = drv.begin_job(prompt, "a", max_new_tokens=8)
+        assert job.pos == 0 and job.boundaries() == [128, 256, 300] and not job.done
+        for u in cuts:
+            job.step(u)
+            assert drv.state["a"] == d.State.PREFILLING or job.done
+        assert job.done and job.pos == 300
+        r = job.finish()
+        assert be.ev == ref.ev and r.first_token == r0.first_token == 123 and [c.n_real for c in r.chunks] == [128, 128, 44]
+        assert drv.state["a"] == d.State.DONE and drv.slots.bound == {0: "a"}
+
+
+def test_job_keeps_the_lane_bound_between_steps_and_resumes_at_pos(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(1, 301)), "a")
+    assert job.step(128) == 128 and job.pos == 128 and drv.slots.bound == {0: "a"} and drv.state["a"] == d.State.PREFILLING
+    assert job.step(128) == 0  # a call at the current position runs nothing
+    assert job.step(300) == 172 and job.done
+    assert [e for e in be.ev if e[0] == "run"] == [("run", 0), ("run", 1), ("run", 2)] and ("finish", 300) not in be.ev
+    job.finish()
+    assert be.ev[-1] == ("finish", 300)
+
+
+def test_job_cut_inside_a_chunk_is_refused_before_anything_runs(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(1, 301)), "a")
+    with pytest.raises(ValueError, match="not a chunk boundary"):  # allow-pytest.raises: --noconftest
+        job.step(100)
+    assert [e for e in be.ev if e[0] == "run"] == [] and drv.state["a"] == d.State.PREFILLING  # a refused cut does not kill the job
+    job.step(128)
+    with pytest.raises(ValueError, match="finish at chunk"):  # allow-pytest.raises: --noconftest
+        job.finish()
+
+
+def test_job_resumed_from_a_prefix_start_plans_the_tail(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(1, 301)), "a", start=128)
+    assert job.pos == 128 and job.boundaries() == [256, 300]
+    job.step(256)
+    job.step(300)
+    assert job.finish().n_tokens == 300
+
+
+def test_job_cancel_between_steps_releases_the_lane(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(500)), "a")
+    job.step(128)
+    drv.cancel("a")
+    with pytest.raises(d.Cancelled):  # allow-pytest.raises: --noconftest
+        job.step(256)
+    assert [e for e in be.ev if e[0] == "run"] == [("run", 0)] and ("abort", 0) in be.ev
+    assert drv.slots.bound == {} and drv.state["a"] == d.State.CANCELLED and job.closed
+    with pytest.raises(ValueError, match="closed"):  # allow-pytest.raises: --noconftest
+        job.step()
+    assert drv.begin_job([1, 2, 3], "b").pos == 0  # the lane is reusable
+
+
+def test_job_failure_in_a_later_step_aborts_and_frees_the_lane(layer_types):
+    be = FakeBackend(layer_types, fail_at=2)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(500)), "a")
+    job.step(256)
+    with pytest.raises(RuntimeError, match="boom"):  # allow-pytest.raises: --noconftest
+        job.step(384)
+    assert ("abort", 0) in be.ev and drv.slots.bound == {} and drv.state["a"] == d.State.FAILED and job.closed
+
+
+def test_job_abort_gives_the_lane_back_and_is_idempotent(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    job = drv.begin_job(list(range(500)), "a")
+    job.step(128)
+    job.abort()
+    job.abort()
+    assert [e for e in be.ev if e[0] == "abort"] == [("abort", 0)] and drv.slots.bound == {} and drv.state["a"] == d.State.CANCELLED
+
+
+def test_job_begin_failure_releases_the_lane(layer_types):
+    be = FakeBackend(layer_types)
+    drv = _driver(layer_types, be, ple=False)
+    be.begin = lambda b: (_ for _ in ()).throw(RuntimeError("no carries"))
+    with pytest.raises(RuntimeError, match="no carries"):  # allow-pytest.raises: --noconftest
+        drv.begin_job([1, 2, 3], "a")
+    assert drv.slots.bound == {} and drv.state["a"] == d.State.FAILED
 
 
 def test_lifecycle_slot_exhaustion(layer_types):
