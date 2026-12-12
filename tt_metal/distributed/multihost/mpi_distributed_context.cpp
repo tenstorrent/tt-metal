@@ -379,7 +379,7 @@ MpiWait::Interruption MpiWait::interruption() {
             rank_process::exit_rank_immediately();
         }
         if (::gettid() == ::getpid()) {
-            rank_process::owner_handles_stop = true;
+            rank_process::set_stop_owner(rank_process::StopOwner::Application);
         }
     }
     throw std::runtime_error(
@@ -452,17 +452,7 @@ bool MpiWait::test_once(MPI_Request& req, MPI_Status* status) {
 }
 
 void MpiWait::wait_for_request(MPI_Request& req, MPI_Status* status) {
-    static thread_local const bool main_thread = ::gettid() == ::getpid();
-    // Give the main thread time to unwind before the STOP dispatcher exits the process.
-    const bool owns_stop = main_thread && kind != WaitRequest::Collective;
-    if (owns_stop) {
-        ++rank_process::interruptible_waits;
-    }
-    const auto release = ttsl::make_cleanup([owns_stop] {
-        if (owns_stop) {
-            --rank_process::interruptible_waits;
-        }
-    });
+    const auto wait_guard = rank_process::track_interruptible_wait(kind != WaitRequest::Collective);
     while (!test_once(req, status)) {
         pause();
     }
@@ -540,7 +530,8 @@ bool MPIRequest::active() const { return !done_; }
 // A failed rank may have peers blocked in collectives. Only the normal exit path can wait in MPI_Finalize.
 static void handle_mpi_process_exit(int status, void*) {
     if (!job_stop::is_terminating()) {
-        rank_process::owner_handles_stop = false;  // A thread inside MPI_Finalize can no longer unwind.
+        // A thread inside MPI_Finalize can no longer unwind.
+        rank_process::set_stop_owner(rank_process::StopOwner::Worker);
     }
     if (g_launched && g_world_size > 1) {
         if (status != 0 && !job_stop::is_terminating()) {

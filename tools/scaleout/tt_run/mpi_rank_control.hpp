@@ -5,7 +5,8 @@
 
 #include <tt-metalium/mesh/multihost/distributed_exception.hpp>
 
-#include <atomic>
+#include <tt_stl/cleanup.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -83,10 +84,11 @@ RankFailure teardown_outcome();
 }  // namespace job_stop
 
 namespace rank_process {
-// The STOP worker lets an interruptible main-thread wait unwind and claim cleanup.
-// Python can also claim cleanup when it installs its signal handler.
-extern std::atomic<unsigned> interruptible_waits;
-extern std::atomic<bool> owner_handles_stop;
+// Give an interruptible main-thread wait time to claim STOP before the worker exits.
+using WaitGuard = ttsl::Cleanup<void (*)()>;
+[[nodiscard]] std::optional<WaitGuard> track_interruptible_wait(bool can_unwind);
+enum class StopOwner { Worker, Application };
+void set_stop_owner(StopOwner owner);
 
 // Arm the native receiver and select who owns cleanup after a STOP.
 enum class Signals { StopOnly, StopAndNotify };

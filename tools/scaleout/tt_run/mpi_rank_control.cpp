@@ -345,10 +345,21 @@ namespace {
 // STOP can arrive before MPI assigns this process a rank.
 std::atomic<int> world_rank_for_teardown{-1};
 
+std::atomic<unsigned> interruptible_waits{0};
+std::atomic<StopOwner> stop_owner{StopOwner::Worker};
+
 }  // namespace
 
-std::atomic<unsigned> interruptible_waits{0};
-std::atomic<bool> owner_handles_stop{false};
+std::optional<WaitGuard> track_interruptible_wait(bool can_unwind) {
+    static thread_local const bool main_thread = ::gettid() == ::getpid();
+    if (!main_thread || !can_unwind) {
+        return std::nullopt;
+    }
+    ++interruptible_waits;
+    return WaitGuard([] { --interruptible_waits; });
+}
+
+void set_stop_owner(StopOwner owner) { stop_owner.store(owner); }
 
 void set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
 
@@ -372,10 +383,10 @@ void log_teardown_once(const job_stop::RankFailure& outcome) {
 }
 
 static void on_stop() {
-    while (interruptible_waits.load() && !owner_handles_stop.load()) {
+    while (interruptible_waits.load() && stop_owner.load() == StopOwner::Worker) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (!owner_handles_stop.load()) {
+    if (stop_owner.load() == StopOwner::Worker) {
         exit_rank_immediately();
     }
 }
@@ -383,7 +394,7 @@ static void on_stop() {
 void install_signal_handlers(Signals signals, bool owner_will_handle_stop) {
     static std::mutex install_mutex;
     std::lock_guard lock(install_mutex);
-    owner_handles_stop = owner_will_handle_stop;
+    set_stop_owner(owner_will_handle_stop ? StopOwner::Application : StopOwner::Worker);
     rank_control::install_stop_handler(on_stop, signals == Signals::StopAndNotify);
 }
 
@@ -410,7 +421,7 @@ void report_uncaught_exception(bool launched_multi_rank) {
     // that already failed (a timed-out wait) keeps its first reason.
     if (peer_exited) {
         // The wrapper can echo STOP immediately. Let std::exit finish closing the mesh.
-        owner_handles_stop = true;
+        set_stop_owner(StopOwner::Application);
         rank_control::request_job_stop("uncaught C++ exception: " + what);
     } else if (!job_stop::stop_signal_seen()) {
         rank_control::fail(1, "uncaught C++ exception: " + what);
