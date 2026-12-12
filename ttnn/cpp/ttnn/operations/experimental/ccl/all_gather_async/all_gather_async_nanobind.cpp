@@ -231,7 +231,7 @@ void bind_all_gather_async(nb::module_& mod) {
             num_links (int, optional): Number of links to use for the all-gather operation. Defaults to the maximum available.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             topology (ttnn.Topology, optional): The topology configuration to run the operation in. Valid options are Ring and Linear. Defaults to `ttnn.Topology.Ring` for overloads without `cluster_axis`; the cluster-axis overload requires an explicit value.
-            runtime_rows (bool, optional): For a tiled gather on dim -2 that takes the composite path, concatenates with a program that takes the row count at run time, so one program serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
+            runtime_rows (bool, optional): For a tiled gather that takes the composite path, broadcasts with a program that takes the row count at run time, and on dim -2 also concatenates with one, so one program set serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -327,7 +327,7 @@ void bind_all_gather_async(nb::module_& mod) {
             num_links (int, optional): Number of links to use for the all-gather operation. Defaults to the maximum available.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             topology (ttnn.Topology, optional): The topology configuration to run the operation in. Valid options are Ring and Linear. Defaults to `ttnn.Topology.Ring`.
-            runtime_rows (bool, optional): For a tiled gather on dim -2 that takes the composite path, concatenates with a program that takes the row count at run time, so one program serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
+            runtime_rows (bool, optional): For a tiled gather that takes the composite path, broadcasts with a program that takes the row count at run time, and on dim -2 also concatenates with one, so one program set serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
 
         Returns:
             ttnn.Tensor: the all-gathered tensor with reversed device ordering.
