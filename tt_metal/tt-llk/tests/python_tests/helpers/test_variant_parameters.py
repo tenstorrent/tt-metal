@@ -29,6 +29,7 @@ from .llk_params import (
     FastMode,
     FusedSort,
     GatedReduceScale,
+    InitReissue,
     L1Accumulation,
     MathFidelity,
     MathOperation,
@@ -1247,6 +1248,14 @@ class DEST_SYNC(TemplateParameter):
         return (
             f"constexpr auto dest_sync = ckernel::DstSync::Sync{self.dest_sync.name};"
         )
+
+
+@dataclass
+class INIT_REISSUE(TemplateParameter):
+    init_reissue: InitReissue = InitReissue.Once
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool INIT_PER_TILE = {str(self.init_reissue.value).lower()};"
 
 
 @dataclass

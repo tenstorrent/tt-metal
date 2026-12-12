@@ -697,6 +697,13 @@ class UnpackToDest(Enum):
         return str(self.value).lower()
 
 
+class InitReissue(Enum):
+    """How often a kernel reissues its op init: once before the loop, or before every tile."""
+
+    Once = False
+    PerTile = True
+
+
 class Tilize(Enum):
     Yes = True
     No = False

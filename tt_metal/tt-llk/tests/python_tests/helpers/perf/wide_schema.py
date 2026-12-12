@@ -133,6 +133,7 @@ DB_SCHEMA = [
     Column("in1_face_r_dim", "int64", True, "configuration"),
     Column("in1_r_dim", "int64", True, "configuration"),
     Column("in1_read_transposed", "bool", True, "configuration"),
+    Column("init_reissue", "string", True, "configuration"),
     Column("inject_denormal", "int64", True, "configuration"),
     Column("inject_negative_zero", "int64", True, "configuration"),
     Column("input_format", "string", True, "configuration"),
