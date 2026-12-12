@@ -16,14 +16,17 @@
 //   tilize_unpack_execute<P>(...) exact: one tile per UNPACR (unpack's per-tile context hand-shake, straight to
 //                                 Dest included); fast: the whole chunk, one MOP
 //   tilize_math_configure<P>()    exact: copy's configure with a whole-tile MOP (8 moves per SrcA bank); fast: 8-row
-//                                 moves 16 Dest rows apart, a 16-bit view of Dest, the Dest address remap on
+//                                 moves 16 Dest rows apart, a 16-bit view of Dest; both: the Dest address remap on
 //   tilize_math_execute<P>(...)
 //   tilize<On, Pl>(...)           the entry, on the unpack and math threads
 //
 // Departure from the shape: unpack's configure and per-tile step are reused, then the tilize-only fields written
 // over them, rather than a RowMajor branch inside unpack.h (other ops change unpack.h in parallel).
-// The Dest remap bit is owned by every tilize configure (on for fast, off for exact); a per-thread copy of it
-// makes an unchanged bit cost nothing, and a change waits until no other Dest section is in use, as 1.0 does.
+// The Dest address remap: every tilize configure turns it on and nothing turns it off, as in 1.0 (fast_tilize_init
+// sets it, no uninit clears it; the exact plan gives the same bytes either way). The fast plan's math needs it, and
+// a later strided pack (untilize) needs it on from before math wrote Dest, so clearing it would break that op.
+// A per-thread copy makes it cost nothing after the first time; the first time waits until no other Dest
+// section is in use, as 1.0's llk_math_reconfig_remap does.
 
 #include <cstdint>
 
@@ -100,13 +103,12 @@ constexpr std::uint32_t fast_valid_mask = 0x80808080u;
 // SrcA rows per read: 4 tile widths of 16-bit datums, whatever the chunk (a narrower chunk leaves gaps).
 constexpr std::uint32_t fast_srca_stride = 4 * 32 * 2;
 
-// The Dest address remap (remap_addrs, swizzle_32b), as this math thread last wrote it.
+// Whether this math thread already turned the Dest address remap (remap_addrs, swizzle_32b) on.
 inline bool dest_remap_on = false;
 
-template <bool On>
-inline __attribute__((always_inline)) void set_dest_remap()
+inline __attribute__((always_inline)) void dest_remap_turn_on()
 {
-    if (dest_remap_on == On)
+    if (dest_remap_on)
     {
         return;
     }
@@ -115,9 +117,9 @@ inline __attribute__((always_inline)) void set_dest_remap()
     while (hal::sync::semaphore::read<sem::dest_ring_sync>() > 1)
     {
     }
-    platform::rmw<LLK2_FIELD(DEST_ACCESS_CFG_remap_addrs)>(On ? 1 : 0);
-    platform::rmw<LLK2_FIELD(DEST_ACCESS_CFG_swizzle_32b)>(On ? 1 : 0);
-    dest_remap_on = On;
+    platform::rmw<LLK2_FIELD(DEST_ACCESS_CFG_remap_addrs)>(1);
+    platform::rmw<LLK2_FIELD(DEST_ACCESS_CFG_swizzle_32b)>(1);
+    dest_remap_on = true;
 }
 
 template <tilize_params P>
@@ -207,7 +209,7 @@ inline void tilize_math_configure()
         math_configure_common<P.dest_fp32>();
         // MOVA2D writes a 16-bit view of Dest on this path (1.0 clears Fp32_enabled for it too).
         platform::rmw<LLK2_FIELD(ALU_ACC_CTRL_Fp32_enabled)>(0);
-        set_dest_remap<true>();
+        dest_remap_turn_on();
         platform::setc16<CLR_DVALID_SrcA_Disable_ADDR32>(0);
         platform::set_math_addr_mod(ckernel::ADDR_MOD_2, 8, 0, 16);
         hal::mop::program(hal::mop::loop(
@@ -218,7 +220,7 @@ inline void tilize_math_configure()
     }
     else
     {
-        set_dest_remap<false>();
+        dest_remap_turn_on();
         copy_configure<math_copy<P>>();
         if constexpr (!P.straight)
         {
