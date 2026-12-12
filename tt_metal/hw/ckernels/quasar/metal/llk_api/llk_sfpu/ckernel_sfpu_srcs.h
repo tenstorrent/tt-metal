@@ -66,8 +66,10 @@ struct SrcsLayout {
  *        op and packs the result to L1. Op supplies Layout and either calculate() or, with split_release = true,
  *        load() and op_store(); it may supply init_op() and hw_clears_valids.
  *
- * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids; run() calls load(), then issues the unpack of slice g+2,
- * then calls op_store(). The bank-release rule it relies on is stated once, at split_release in ckernel_sfpu_add.h.
+ * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids; run() calls load() and op_store() per slice with the
+ * next unpacks issued around load(): on a 16-bit layout the in0 unpack of slice g+2 before load() and the in1 unpack
+ * between load() and op_store(), on a 32-bit layout the whole pair of slice g+3 after load(). The bank-release rule it
+ * relies on is stated once, at split_release in ckernel_sfpu_add.h.
  *
  * @tparam Op: The op type deriving from this base.
  * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
