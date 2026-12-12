@@ -2,11 +2,13 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import comp_allclose_and_pcc, skip_for_blackhole
+from tt_py_test_utils_common.utility_functions import comp_allclose_and_pcc, run_for_wormhole_b0, skip_for_blackhole
 from loguru import logger
 
 from tests.ttnn.unit_tests.operations.test_utils import (
@@ -14,6 +16,18 @@ from tests.ttnn.unit_tests.operations.test_utils import (
     compute_kernel_options,
     compute_kernel_ids,
     get_lib_dtype,
+)
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_dtype_conversion_params,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
 )
 
 
@@ -619,3 +633,125 @@ def test_clone_dram_sharded(
             assert device.cache_entries_counter.total == first_count
     logger.info(f"cache_entries_counter.total={device.cache_entries_counter.total}")
     assert device.cache_entries_counter.total > 0
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.clone))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.clone))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.clone))
+def test_clone_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Every dtype, layout and interleaved buffer pair the ttnn.clone docstring lists gives an exact copy, NaN,
+    infinity and -0.0 included, in a new buffer with the input's shapes. A block float stores -0.0 as 0.0."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    x = full_range_input((2, 30, 40), dtype)
+    is_block_float = dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)
+    if is_block_float:
+        x.view(-1)[:4] = torch.tensor([math.nan, math.inf, -math.inf, -0.0])
+    input_tensor = ttnn.from_torch(
+        x,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = ttnn.to_torch(input_tensor)
+    if is_block_float:
+        assert_exact(torch.tensor([math.nan, math.inf, -math.inf, 0.0]), expected.view(-1)[:4])
+    for memory_config in (interleaved_memory_config(output_buffer_type), None):
+        output = ttnn.clone(input_tensor, memory_config=memory_config)
+
+        expected_memory_config = input_tensor.memory_config() if memory_config is None else memory_config
+        assert output.dtype == dtype
+        assert output.layout == layout
+        assert output.shape == input_tensor.shape
+        assert output.padded_shape == input_tensor.padded_shape
+        assert output.memory_config() == expected_memory_config
+        if output.memory_config().buffer_type == input_buffer_type:
+            assert output.buffer_address() != input_tensor.buffer_address()
+        assert_exact(expected, ttnn.to_torch(output))
+
+
+_CLONE_FLOATS = (ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
+
+
+@pytest.mark.parametrize("input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.clone, "input", "output"))
+def test_clone_docstring_dtype_conversion(input_dtype, output_dtype, device):
+    """Every dtype change the ttnn.clone docstring lists keeps values the output dtype holds. Integers cover their
+    whole range, and INT32/UINT32 values wrap modulo 2**32. Float zeros compare by value."""
+    check_readable(input_dtype, output_dtype)
+    is_float = input_dtype in _CLONE_FLOATS
+    if is_float:
+        x = convertible_input((2, 30, 40), input_dtype, output_dtype)
+    else:
+        x = full_range_input((2, 30, 40), input_dtype)
+    input_tensor = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(input_tensor)
+    if not is_float:
+        expected = expected.to(torch.int64) & 0xFFFFFFFF
+        if output_dtype == ttnn.int32:
+            expected = torch.where(expected >= 2**31, expected - 2**32, expected)
+
+    output = ttnn.clone(input_tensor, dtype=output_dtype)
+
+    assert output.dtype == output_dtype
+    assert_exact(expected, ttnn.to_torch(output), signed_zeros=not is_float)
+
+
+@run_for_wormhole_b0()
+@pytest.mark.parametrize("input_dtype, output_dtype", [(ttnn.bfloat16, ttnn.float32), (ttnn.float32, ttnn.bfloat16)])
+def test_clone_docstring_float_conversion_nan_and_negative_zero(input_dtype, output_dtype, device):
+    """The ttnn.clone docstring says a float conversion turns NaN into infinity and -0.0 into 0.0 on Wormhole
+    (#51557)."""
+    x = torch.ones(1, 1, 32, 32)
+    x[0, 0, 0, :2] = torch.tensor([math.nan, -0.0])
+    input_tensor = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.to_torch(ttnn.clone(input_tensor, dtype=output_dtype)).to(torch.float32)
+
+    expected = x.clone()
+    expected[0, 0, 0, :2] = torch.tensor([math.inf, 0.0])
+    assert_exact(expected, output)
+
+
+@pytest.mark.parametrize("output_dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_clone_docstring_block_float_shared_exponent(output_dtype, device):
+    """The ttnn.clone docstring says a conversion to a block float rounds each group of 16 values to the exponent of
+    its largest value: 1.0 next to 2**20 becomes 0.0, and 1.0 in another group is kept."""
+    x = torch.ones(1, 1, 32, 32)
+    x[0, 0, 0, 0] = 2.0**20
+    input_tensor = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.to_torch(ttnn.clone(input_tensor, dtype=output_dtype))
+
+    assert output[0, 0, 0, 0] == 2.0**20
+    assert (output[0, 0, 0, 1:16] == 0).all()
+    assert output[0, 0, 1, 0] == 1.0
+
+
+def test_clone_rejects_row_major_dtype_conversion(device, expect_error):
+    """Converting the data type needs a TILE input."""
+    input_tensor = ttnn.from_torch(torch.rand(2, 30, 40), dtype=ttnn.bfloat16, device=device)
+    with expect_error(RuntimeError, "only supported with tile layout"):
+        ttnn.clone(input_tensor, dtype=ttnn.float32)
+
+
+@pytest.mark.parametrize("input_sharded", [True, False], ids=["sharded_to_interleaved", "interleaved_to_sharded"])
+def test_clone_rejects_mixed_sharded_and_interleaved(input_sharded, device, expect_error):
+    """A sharded input with an interleaved output, or the reverse, is not supported."""
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    sharded = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [32, 64], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    input_config, output_config = (
+        (sharded, ttnn.DRAM_MEMORY_CONFIG) if input_sharded else (ttnn.DRAM_MEMORY_CONFIG, sharded)
+    )
+    input_tensor = ttnn.from_torch(
+        torch.rand(1, 1, 64, 64),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=input_config,
+    )
+    with expect_error(RuntimeError, "mixed sharded/interleaved"):
+        ttnn.clone(input_tensor, memory_config=output_config)
