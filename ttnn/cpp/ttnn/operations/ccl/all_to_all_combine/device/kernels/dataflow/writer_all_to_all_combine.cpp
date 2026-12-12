@@ -17,33 +17,6 @@ using namespace ttnn::operations::ccl::common;
 
 namespace detail {
 
-template <
-    uint32_t LinearizedMeshCoord,
-    uint32_t TokensPerDevice,
-    uint32_t MeshRows,
-    uint32_t MeshCols,
-    ReplicateGroup Axis>
-inline uint32_t get_device_idx_from_global_token_idx(const uint32_t t) {
-    constexpr uint32_t Replicate_Group = (Axis == ReplicateGroup::NONE)   ? MeshRows * MeshCols
-                                         : (Axis == ReplicateGroup::COLS) ? MeshRows
-                                                                          : MeshCols;
-    const uint32_t device_in_group = t / TokensPerDevice;
-
-    if constexpr (Axis == ReplicateGroup::NONE) {
-        return device_in_group;
-    } else if (Axis == ReplicateGroup::ROWS) {
-        return (LinearizedMeshCoord / MeshCols) * MeshCols + device_in_group;
-    } else {
-        return device_in_group * MeshCols + LinearizedMeshCoord % MeshCols;
-    }
-}
-
-template <uint32_t TokensPerDevice>
-inline uint32_t get_output_page_idx(const uint32_t t, const uint32_t k) {
-    uint32_t t_idx = t % TokensPerDevice;
-    return k * TokensPerDevice + t_idx;
-}
-
 // Signal combine completion to the replicate group.
 // Templated so the `if constexpr` genuinely discards the unused branch
 // (fabric_multicast_bidirectional_atomic_inc_1d static_asserts a 1D topology).
@@ -121,7 +94,8 @@ void kernel_main() {
     constexpr uint32_t linearized_mesh_coord = get_compile_time_arg_val(15);
     constexpr tt::tt_fabric::Topology topology = tt::tt_fabric::Topology(get_compile_time_arg_val(16));
     constexpr uint32_t locally_reduced = get_compile_time_arg_val(17);
-    constexpr auto output_args = TensorAccessorArgs<18>();
+    constexpr uint32_t output_shard_dim = get_compile_time_arg_val(18);
+    constexpr auto output_args = TensorAccessorArgs<19>();
 
 #ifdef REPLICATE_GROUP_AXIS
     constexpr ReplicateGroup replicate_axis = ReplicateGroup(REPLICATE_GROUP_AXIS);
@@ -218,16 +192,21 @@ void kernel_main() {
                 cb_data.wait_front(1);
                 const uint32_t src_data_l1_ptr = cb_data.get_read_ptr();
 
-                // figure out output page index.
-                const uint32_t output_page_idx = detail::get_output_page_idx<tokens_per_device>(t, k);
+                uint32_t device_in_group;
+                uint32_t local_token;
+                if constexpr (output_shard_dim == 2 && batch_size > 1) {
+                    constexpr uint32_t seq_per_device = seq_size / replicate_group_devices;
+                    const uint32_t batch_idx = t / seq_size;
+                    const uint32_t seq_idx = t % seq_size;
+                    device_in_group = seq_idx / seq_per_device;
+                    local_token = batch_idx * seq_per_device + seq_idx % seq_per_device;
+                } else {
+                    device_in_group = t / tokens_per_device;
+                    local_token = t % tokens_per_device;
+                }
 
-                // figure out which device to send data to and routing
-                const auto dest_device_idx = detail::get_device_idx_from_global_token_idx<
-                    linearized_mesh_coord,
-                    tokens_per_device,
-                    mesh_rows,
-                    mesh_cols,
-                    replicate_axis>(t);
+                const uint32_t output_page_idx = k * tokens_per_device + local_token;
+                const uint32_t dest_device_idx = device_begin_idx + device_in_group * device_stride;
                 const auto& dest_chip_id = dest_chip_ids[dest_device_idx];
 
                 if (dest_device_idx == linearized_mesh_coord) {
