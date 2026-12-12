@@ -55,18 +55,19 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     // todo maybe, subdevice
     auto* mesh_device = topk_tensor.device();
     const auto grid = mesh_device->compute_with_storage_grid_size();
-    // CoreCoord grid = {1,1};
 
-    uint32_t num_cores_x = grid.x;
-    uint32_t num_cores_y = grid.y;
-    CoreRange total_cores({0, 0}, {num_cores_x - 1, num_cores_y - 1});
+    // Split work over metadata pages (batch*seq). Only the cores that get work get kernels and CBs.
+    const auto num_metadata_pages = metadata_tensor.mesh_buffer().num_pages();
+    const auto reduction_size = operation_attributes.reduction_size;
+    const auto [core_page_increments, work_cores] =
+        split_work_to_cores_even_multiples(grid, num_metadata_pages, reduction_size);
 
     // full mapping buffer
     const auto mapping_data_format = datatype_to_dataformat_converter(mapping_tensor.dtype());
     const auto mapping_tensor_cb_id = tt::CBIndex::c_0;
     desc.cbs.push_back(CBDescriptor{
         .total_size = aligned_mapping_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(mapping_tensor_cb_id),
             .data_format = mapping_data_format,
@@ -83,7 +84,7 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
         datatype_to_dataformat_converter(tt::tt_metal::convert_to_data_type<local_experts_t>());
     desc.cbs.push_back(CBDescriptor{
         .total_size = aligned_local_expert_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(local_experts_cb_id),
             .data_format = local_experts_dataformat,
@@ -97,7 +98,7 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     const auto metadata_cb_id = tt::CBIndex::c_2;
     desc.cbs.push_back(CBDescriptor{
         .total_size = metadata_buffer_factor * aligned_metadata_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(metadata_cb_id),
             .data_format = metadata_data_format,
@@ -111,7 +112,7 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     const auto topk_cb_id = tt::CBIndex::c_3;
     desc.cbs.push_back(CBDescriptor{
         .total_size = topk_buffer_factor * aligned_topk_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(topk_cb_id),
             .data_format = topk_data_format,
@@ -124,7 +125,7 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     const auto output_mapping_cb_id = tt::CBIndex::c_4;
     desc.cbs.push_back(CBDescriptor{
         .total_size = output_mapping_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(output_mapping_cb_id),
             .data_format = output_mapping_data_format,
@@ -137,7 +138,7 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     const auto output_reduced_cb_id = tt::CBIndex::c_5;
     desc.cbs.push_back(CBDescriptor{
         .total_size = output_reduced_page_size_bytes,
-        .core_ranges = total_cores,
+        .core_ranges = work_cores,
         .format_descriptors = {{CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(output_reduced_cb_id),
             .data_format = output_reduced_data_format,
@@ -176,12 +177,11 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
     reader_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/reader_all_to_all_combine.cpp";
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = total_cores;
+    reader_desc.core_ranges = work_cores;
     reader_desc.compile_time_args = std::move(reader_ct_args);
     reader_desc.config = ReaderConfigDescriptor{};
 
     const auto output_datum_size_bytes = tt::datum_size(output_mapping_data_format);
-    const auto reduction_size = operation_attributes.reduction_size;
     std::vector<uint32_t> writer_ct_args = {
         local_experts_cb_id,
         metadata_cb_id,
@@ -203,18 +203,12 @@ ProgramDescriptor MoeExpertTokenRemapDeviceOperation::Multicore::create_descript
         "ttnn/cpp/ttnn/operations/data_movement/moe_expert_token_remap/device/kernels/dataflow/"
         "writer_moe_expert_token_remap.cpp";
     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = total_cores;
+    writer_desc.core_ranges = work_cores;
     writer_desc.compile_time_args = std::move(writer_ct_args);
     writer_desc.config = WriterConfigDescriptor{};
 
-    // split work over metadata pages (batch*seq)
-    const auto num_metadata_pages = metadata_tensor.mesh_buffer().num_pages();
-
-    const auto [core_page_increments, all_cores] =
-        split_work_to_cores_even_multiples(grid, num_metadata_pages, reduction_size);
-
     uint32_t page_idx_start = 0, page_idx_end = 0;
-    std::vector<CoreCoord> utilized_cores = corerange_to_cores(all_cores, std::nullopt);
+    std::vector<CoreCoord> utilized_cores = corerange_to_cores(work_cores, std::nullopt);
     TT_FATAL(utilized_cores.size() == core_page_increments.size(), "Internal error");
 
     auto cit = utilized_cores.begin();
