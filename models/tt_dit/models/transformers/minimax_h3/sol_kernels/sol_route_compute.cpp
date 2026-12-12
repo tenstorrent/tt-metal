@@ -5,7 +5,8 @@
 // Sol-Attn pre-pass, route step, compute kernel.
 //
 // Decides which K blocks each local Q block attends exactly. Per unit of work:
-//   1. Mean and variance of the pooled K blocks (phases A..D).
+//   1. Mean and variance of the pooled K blocks (phases A..D; (head, Q-block tile) units receive the mean and E[x^2]
+//      from the reader and run only D).
 //   2. A threshold per Q block from those moments and tau (E..G).
 //   3. Score every (Q block, K block) pair and compare with the threshold (H).
 //   4. OR in the always-keep blocks, AND the valid-block tile (I).
@@ -15,7 +16,8 @@
 // A unit is (head, Q-block tile) when UNITS_PER_SHARD = 0, or (head, K shard) when UNITS_PER_SHARD = 1. A Q-block
 // tile is 32 consecutive Q blocks: one 32-row tile row of the mask. With (head, shard) units a core only has its own
 // shard's K, so the moments are built from partial sums that the reader exchanges between the head's cores (phases
-// CL and C), and the mask leaves as row-major uint32 rows (phase I') instead of tiles.
+// CL and C), and the mask leaves as row-major uint32 rows (phase I') instead of tiles. (head, Q-block tile) units
+// score against every shard's K: the reader streams it one shard at a time, beside that shard's constants.
 //
 // Naming: a "block" is 64 tokens, a "tile" is 32 rows or columns, "padded" means rounded up to a multiple of 32.
 // SHARD_* counts are per K/V shard (one chip of the sequence-parallel ring), ALL_* counts cover every shard.
@@ -78,10 +80,9 @@ void kernel_main() {
     constexpr uint32_t NUM_UNITS = get_compile_time_arg_val(9);
     constexpr uint32_t UNITS_PER_SHARD = get_compile_time_arg_val(10);  // 1: (head, shard); 0: (head, Q-block tile)
 
-    constexpr uint32_t ALL_BLOCK_TILES = NUM_SHARDS * SHARD_BLOCK_TILES;
-    // Pooled-K block tiles a unit reads: its own shard's, or every shard's.
-    constexpr uint32_t K_BLOCK_TILES_PER_UNIT = UNITS_PER_SHARD ? SHARD_BLOCK_TILES : ALL_BLOCK_TILES;
-    constexpr uint32_t K_TILES_PER_UNIT = K_BLOCK_TILES_PER_UNIT * HEAD_DIM_TILES;
+    // Pooled-K tiles of one shard: what a (head, shard) unit holds for the whole unit, and what a (head, Q-block
+    // tile) unit holds while it scores that shard.
+    constexpr uint32_t SHARD_K_TILES = SHARD_BLOCK_TILES * HEAD_DIM_TILES;
     constexpr uint32_t Q_TILES_PER_HEAD = SHARD_BLOCK_TILES * HEAD_DIM_TILES;
     // DST tiles 0..7 are used: the program needs dst_full_sync_en.
     static_assert(HEAD_DIM_TILES <= 4, "moments use DST 0..3 (sums) and 4..7 (sums of squares)");
@@ -91,8 +92,8 @@ void kernel_main() {
     const uint32_t core_index = static_cast<uint32_t>(get_absolute_logical_y()) * GRID_X + get_absolute_logical_x();
     const uint32_t unit_start = core_index * NUM_UNITS / NUM_CORES;
     const uint32_t unit_count = (core_index + 1) * NUM_UNITS / NUM_CORES - unit_start;
-    // The output CB sets the packer format for the whole kernel: it must be a bf16 tile CB.
-    compute_kernel_hw_startup(cb_q_pooled, cb_k_pooled, cb_partial_moments);
+    // The output CB sets the packer format for the whole kernel: it must be a bf16 tile CB present for both unit kinds.
+    compute_kernel_hw_startup(cb_q_pooled, cb_k_pooled, cb_variance);
     if (unit_count == 0) {
         return;
     }
@@ -109,56 +110,58 @@ void kernel_main() {
         const uint32_t q_block_tile_end = UNITS_PER_SHARD ? SHARD_BLOCK_TILES : q_block_tile_begin + 1;
         const uint32_t shard_begin = UNITS_PER_SHARD ? unit % NUM_SHARDS : 0;
         const uint32_t shard_end = UNITS_PER_SHARD ? shard_begin + 1 : NUM_SHARDS;
-        // ---- A/B: per-tile sums and sums of squares of the pooled K.
-        partial_moments.reserve_back(PARTIAL_MOMENT_TILES);
-        tile_regs_acquire();
-        copy_init(cb_k_pooled);
-        add_binary_tile_init();
-        for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
-            k_pooled.wait_front((k_block_tile + 1) * HEAD_DIM_TILES);
+        // ---- A/B ((head, shard) units): per-tile sums and sums of squares of this shard's pooled K.
+        if constexpr (UNITS_PER_SHARD) {
+            partial_moments.reserve_back(PARTIAL_MOMENT_TILES);
+            tile_regs_acquire();
+            copy_init(cb_k_pooled);
+            add_binary_tile_init();
+            for (uint32_t k_block_tile = 0; k_block_tile < SHARD_BLOCK_TILES; ++k_block_tile) {
+                k_pooled.wait_front((k_block_tile + 1) * HEAD_DIM_TILES);
+                for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
+                    if (k_block_tile == 0) {
+                        copy_tile(cb_k_pooled, dim_tile, dim_tile);
+                    } else {
+                        copy_tile(cb_k_pooled, k_block_tile * HEAD_DIM_TILES + dim_tile, 4);
+                        add_binary_tile(dim_tile, 4, dim_tile);
+                    }
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
             for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                if (k_block_tile == 0) {
-                    copy_tile(cb_k_pooled, dim_tile, dim_tile);
-                } else {
+                pack_tile<true>(dim_tile, cb_partial_moments, dim_tile);
+            }
+            tile_regs_release();
+
+            // Squares: copy + SFPU multiply.
+            tile_regs_acquire();
+            copy_init(cb_k_pooled);
+            for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
+                copy_tile(cb_k_pooled, dim_tile, dim_tile);
+            }
+            mul_binary_tile_init();
+            for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
+                mul_binary_tile(dim_tile, dim_tile, dim_tile);
+            }
+            for (uint32_t k_block_tile = 1; k_block_tile < SHARD_BLOCK_TILES; ++k_block_tile) {
+                for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
                     copy_tile(cb_k_pooled, k_block_tile * HEAD_DIM_TILES + dim_tile, 4);
+                    mul_binary_tile_init();
+                    mul_binary_tile(4, 4, 4);
+                    add_binary_tile_init();
                     add_binary_tile(dim_tile, 4, dim_tile);
                 }
             }
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-            pack_tile<true>(dim_tile, cb_partial_moments, dim_tile);
-        }
-        tile_regs_release();
-
-        // Squares: copy + SFPU multiply.
-        tile_regs_acquire();
-        copy_init(cb_k_pooled);
-        for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-            copy_tile(cb_k_pooled, dim_tile, dim_tile);
-        }
-        mul_binary_tile_init();
-        for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-            mul_binary_tile(dim_tile, dim_tile, dim_tile);
-        }
-        for (uint32_t k_block_tile = 1; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
+            tile_regs_commit();
+            tile_regs_wait();
             for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                copy_tile(cb_k_pooled, k_block_tile * HEAD_DIM_TILES + dim_tile, 4);
-                mul_binary_tile_init();
-                mul_binary_tile(4, 4, 4);
-                add_binary_tile_init();
-                add_binary_tile(dim_tile, 4, dim_tile);
+                pack_tile<true>(dim_tile, cb_partial_moments, 4 + dim_tile);
             }
+            tile_regs_release();
+            partial_moments.push_back(PARTIAL_MOMENT_TILES);
+            partial_moments.wait_front(PARTIAL_MOMENT_TILES);
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-            pack_tile<true>(dim_tile, cb_partial_moments, 4 + dim_tile);
-        }
-        tile_regs_release();
-        partial_moments.push_back(PARTIAL_MOMENT_TILES);
-        partial_moments.wait_front(PARTIAL_MOMENT_TILES);
 
         // Per-core constants, read once by the reader.
         ones.wait_front(1);
@@ -187,41 +190,33 @@ void kernel_main() {
             gathered_moments.wait_front(GATHER_TILES);  // every shard's column sums
         }
 
-        // ---- C: column sums of the partial tiles, scaled by 1/num_valid_blocks -> mean and E[x^2].
-        moments.reserve_back(MOMENT_TILES);
-        for (uint32_t batch_first = 0; batch_first < MOMENT_TILES; batch_first += DST_BATCH_TILES) {
-            tile_regs_acquire();
-            if constexpr (UNITS_PER_SHARD) {  // sum over the gather tiles with the shard selectors
+        // ---- C ((head, shard) units): the shards' column sums, scaled by 1/num_valid_blocks -> mean and E[x^2].
+        // (head, Q-block tile) units get the same tiles from the reader (computed by SolPrepass._k_moments).
+        if constexpr (UNITS_PER_SHARD) {
+            moments.reserve_back(MOMENT_TILES);
+            for (uint32_t batch_first = 0; batch_first < MOMENT_TILES; batch_first += DST_BATCH_TILES) {
+                tile_regs_acquire();
                 matmul_init(cb_shard_select, cb_gathered_moments, 0);
                 for (uint32_t i = 0; i < DST_BATCH_TILES; ++i) {
                     for (uint32_t gather_tile = 0; gather_tile < GATHER_TILES; ++gather_tile) {
                         matmul_tiles(cb_shard_select, cb_gathered_moments, batch_first + i, gather_tile, i);
                     }
                 }
-            } else {
-                matmul_init(cb_ones, cb_partial_moments, 0);
+                binop_with_scalar_tile_init();
                 for (uint32_t i = 0; i < DST_BATCH_TILES; ++i) {
-                    matmul_tiles(cb_ones, cb_partial_moments, 0, batch_first + i, i);
+                    mul_unary_tile(i, INV_NUM_VALID_BLOCKS);
                 }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < DST_BATCH_TILES; ++i) {
+                    pack_tile<true>(i, cb_moments, batch_first + i);
+                }
+                tile_regs_release();
             }
-            binop_with_scalar_tile_init();
-            for (uint32_t i = 0; i < DST_BATCH_TILES; ++i) {
-                mul_unary_tile(i, INV_NUM_VALID_BLOCKS);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < DST_BATCH_TILES; ++i) {
-                pack_tile<true>(i, cb_moments, batch_first + i);
-            }
-            tile_regs_release();
-        }
-        moments.push_back(MOMENT_TILES);
-        moments.wait_front(MOMENT_TILES);
-        if constexpr (UNITS_PER_SHARD) {
+            moments.push_back(MOMENT_TILES);
             gathered_moments.pop_front(GATHER_TILES);
-        } else {
-            partial_moments.pop_front(PARTIAL_MOMENT_TILES);
         }
+        moments.wait_front(MOMENT_TILES);
 
         // ---- D: variance = relu(E[x^2] - mean^2), two head-dim tiles at a time.
         variance.reserve_back(HEAD_DIM_TILES);
@@ -320,6 +315,7 @@ void kernel_main() {
             for (uint32_t shard = shard_begin; shard < shard_end; ++shard) {
                 const_or.wait_front(SHARD_BLOCK_TILES);
                 valid_blocks.wait_front(SHARD_BLOCK_TILES);
+                k_pooled.wait_front(SHARD_K_TILES);  // the unit's shard (resident), or this shard (streamed)
 
                 // ---- H: scores against the shard's K blocks, 1 where score > threshold.
                 block_hits.reserve_back(SHARD_BLOCK_TILES);
@@ -329,10 +325,7 @@ void kernel_main() {
                     matmul_init(cb_q_pooled, cb_k_pooled, 1);
                     for (uint32_t col = 0; col < slab_size; ++col) {
                         for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                            const uint32_t k_tile =
-                                ((UNITS_PER_SHARD ? 0 : shard * SHARD_BLOCK_TILES) + slab_first + col) *
-                                    HEAD_DIM_TILES +
-                                dim_tile;
+                            const uint32_t k_tile = (slab_first + col) * HEAD_DIM_TILES + dim_tile;
                             matmul_tiles(cb_q_pooled, cb_k_pooled, first_q_tile + dim_tile, k_tile, col);
                         }
                     }
@@ -427,6 +420,9 @@ void kernel_main() {
                 block_hits.pop_front(SHARD_BLOCK_TILES);
                 const_or.pop_front(SHARD_BLOCK_TILES);
                 valid_blocks.pop_front(SHARD_BLOCK_TILES);
+                if constexpr (!UNITS_PER_SHARD) {
+                    k_pooled.pop_front(SHARD_K_TILES);
+                }
             }
 
             q_squared.pop_front(HEAD_DIM_TILES);
@@ -434,7 +430,9 @@ void kernel_main() {
             threshold.pop_front(1);
         }
 
-        k_pooled.pop_front(K_TILES_PER_UNIT);
+        if constexpr (UNITS_PER_SHARD) {
+            k_pooled.pop_front(SHARD_K_TILES);
+        }
         q_pooled.pop_front(Q_TILES_PER_HEAD);
         moments.pop_front(MOMENT_TILES);
         variance.pop_front(HEAD_DIM_TILES);

@@ -4,9 +4,10 @@
 
 // Sol-Attn pre-pass, route step, reader kernel.
 //
-// Feeds the compute kernel. Per unit: the head's pooled K tiles (this shard's only with (head, shard) units), the
-// head's pooled Q tiles, then per (Q-block tile, shard) the always-keep tiles and the valid-block tiles. Once per
-// core, after the first unit's data: the ones tile and (with (head, shard) units) the shard selector tiles.
+// Feeds the compute kernel. Per unit: with (head, shard) units this shard's pooled K tiles, with (head, Q-block tile)
+// units the head's K moment tiles; the head's pooled Q tiles; then per (Q-block tile, shard) the always-keep tiles,
+// the valid-block tiles and, with (head, Q-block tile) units, that shard's pooled K. Once per core, after the first
+// unit's data: the ones tile and (with (head, shard) units) the shard selector tiles.
 //
 // (head, shard) units: a core only has its shard's K, so the head's cores exchange partial moments. Compute hands
 // this kernel 8 reduced rows (cb_local_moments); they are written into the gather tiles (cb_gathered_moments) at this
@@ -15,8 +16,8 @@
 // the other cores (semaphore 1).
 //
 // Compile-time args: 0..10 as sol_route_compute.cpp (names explained there), then TensorAccessorArgs of q_pooled,
-// k_pooled, const_or, valid_blocks, ones, shard_select (host name shsel), then Q_SHARED.
-// Common runtime args: 0..5 the buffer addresses in that order, 6.. the NoC coordinates of every logical core
+// k_pooled, const_or, valid_blocks, ones, shard_select (host name shsel), moments, then Q_SHARED.
+// Common runtime args: 0..6 the buffer addresses in that order, 7.. the NoC coordinates of every logical core
 // (x | y << 8). Semaphores: 0 moment exchange, 1 Q hand-off.
 
 #include <cstdint>
@@ -29,9 +30,10 @@
 #include "api/tensor/noc_traits.h"
 
 namespace {
-constexpr uint32_t cb_k_pooled = 0, cb_q_pooled = 1, cb_ones = 2, cb_const_or = 6, cb_valid_blocks = 7,
+constexpr uint32_t cb_k_pooled = 0, cb_q_pooled = 1, cb_ones = 2, cb_const_or = 6, cb_valid_blocks = 7, cb_moments = 9,
                    cb_gathered_moments = 23, cb_local_moments = 24, cb_shard_select = 29;
 constexpr uint32_t PARTIAL_MOMENT_TILES = 8;  // HEAD_DIM_TILES sum tiles + HEAD_DIM_TILES sum-of-squares tiles
+constexpr uint32_t MOMENT_TILES = 8;          // HEAD_DIM_TILES mean tiles in 0..3 + HEAD_DIM_TILES E[x^2] tiles in 4..7
 constexpr uint32_t SHARD_SELECT_TILES = 8;
 
 constexpr uint32_t TILE_BYTES = 2048;
@@ -47,9 +49,7 @@ void kernel_main() {
     constexpr uint32_t UNITS_PER_SHARD = get_compile_time_arg_val(10);  // 1: (head, shard); 0: (head, Q-block tile)
 
     constexpr uint32_t ALL_BLOCK_TILES = NUM_SHARDS * SHARD_BLOCK_TILES;
-    // Pooled-K block tiles a unit reads: its own shard's, or every shard's.
-    constexpr uint32_t K_BLOCK_TILES_PER_UNIT = UNITS_PER_SHARD ? SHARD_BLOCK_TILES : ALL_BLOCK_TILES;
-    constexpr uint32_t K_TILES_PER_UNIT = K_BLOCK_TILES_PER_UNIT * HEAD_DIM_TILES;
+    constexpr uint32_t SHARD_K_TILES = SHARD_BLOCK_TILES * HEAD_DIM_TILES;  // pooled-K tiles of one shard
     constexpr uint32_t Q_TILES_PER_HEAD = SHARD_BLOCK_TILES * HEAD_DIM_TILES;
     constexpr auto q_pooled_args = TensorAccessorArgs<11>();
     constexpr auto k_pooled_args = TensorAccessorArgs<q_pooled_args.next_compile_time_args_offset()>();
@@ -57,8 +57,9 @@ void kernel_main() {
     constexpr auto valid_blocks_args = TensorAccessorArgs<const_or_args.next_compile_time_args_offset()>();
     constexpr auto ones_args = TensorAccessorArgs<valid_blocks_args.next_compile_time_args_offset()>();
     constexpr auto shard_select_args = TensorAccessorArgs<ones_args.next_compile_time_args_offset()>();
+    constexpr auto moments_args = TensorAccessorArgs<shard_select_args.next_compile_time_args_offset()>();
     // Q_SHARED: the shard-0 core reads the head's Q and sends it to the other cores (semaphore 1).
-    constexpr uint32_t Q_SHARED = get_compile_time_arg_val(shard_select_args.next_compile_time_args_offset());
+    constexpr uint32_t Q_SHARED = get_compile_time_arg_val(moments_args.next_compile_time_args_offset());
 
     // This core's units, [core_index * NUM_UNITS / NUM_CORES, (core_index + 1) * NUM_UNITS / NUM_CORES).
     constexpr uint32_t NUM_CORES = GRID_X * GRID_Y;
@@ -85,6 +86,7 @@ void kernel_main() {
     const auto valid_blocks = TensorAccessor(valid_blocks_args, get_common_arg_val<uint32_t>(3));
     const auto ones = TensorAccessor(ones_args, get_common_arg_val<uint32_t>(4));
     const auto shard_select = TensorAccessor(shard_select_args, get_common_arg_val<uint32_t>(5));
+    const auto moments = TensorAccessor(moments_args, get_common_arg_val<uint32_t>(6));  // [1, H, 32, 2 * head_dim]
 
     Noc noc;
     auto read_pages = [&](auto& accessor, uint32_t cb_id, uint32_t first_page, uint32_t count) {
@@ -108,7 +110,7 @@ void kernel_main() {
         return peer_core;
     };
     CircularBuffer k_pooled_cb(cb_k_pooled), q_pooled_cb(cb_q_pooled), const_or_cb(cb_const_or),
-        valid_blocks_cb(cb_valid_blocks);
+        valid_blocks_cb(cb_valid_blocks), moments_cb(cb_moments);
     for (uint32_t unit = unit_start; unit < unit_start + unit_count; ++unit) {
         // One of the two ranges is a single value; the loops are the same either way.
         const uint32_t head = UNITS_PER_SHARD ? unit / NUM_SHARDS : unit / SHARD_BLOCK_TILES;
@@ -117,25 +119,36 @@ void kernel_main() {
         const uint32_t shard_begin = UNITS_PER_SHARD ? unit % NUM_SHARDS : 0;
         const uint32_t shard_end = UNITS_PER_SHARD ? shard_begin + 1 : NUM_SHARDS;
 
-        // Pooled K, column-major (tile k_block_tile * HEAD_DIM_TILES + dim_tile). Each column has its own transaction
-        // id and is pushed as it lands; Q is read right behind it.
+        // (head, shard) units: this shard's pooled K, column-major (tile k_block_tile * HEAD_DIM_TILES + dim_tile).
+        // Each column has its own transaction id and is pushed as it lands; Q is read right behind it.
         q_pooled_cb.reserve_back(Q_TILES_PER_HEAD);
         const uint32_t q_addr = q_pooled_cb.get_write_ptr();  // the same address on every core
         const bool q_from_dram = !(Q_SHARED && UNITS_PER_SHARD) || shard_begin == 0;
-        k_pooled_cb.reserve_back(K_TILES_PER_UNIT);
-        {
-            const uint32_t first_k_block_tile = UNITS_PER_SHARD ? shard_begin * SHARD_BLOCK_TILES : 0;
-            for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
+        if constexpr (UNITS_PER_SHARD) {
+            k_pooled_cb.reserve_back(SHARD_K_TILES);
+            for (uint32_t k_block_tile = 0; k_block_tile < SHARD_BLOCK_TILES; ++k_block_tile) {
                 for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
                     noc.async_read<NocOptions::TXN_ID>(
                         k_pooled,
                         k_pooled_cb,
                         TILE_BYTES,
-                        {.page_id =
-                             (head * ALL_BLOCK_TILES + first_k_block_tile + k_block_tile) * HEAD_DIM_TILES + dim_tile},
+                        {.page_id = (head * ALL_BLOCK_TILES + shard_begin * SHARD_BLOCK_TILES + k_block_tile) *
+                                        HEAD_DIM_TILES +
+                                    dim_tile},
                         {.offset_bytes = (k_block_tile * HEAD_DIM_TILES + dim_tile) * TILE_BYTES},
                         {.trid = 1 + (k_block_tile % 7)});
                 }
+            }
+        } else {  // (head, Q-block tile) units: the head's mean tiles to 0..HEAD_DIM_TILES-1, E[x^2] tiles to 4..
+            moments_cb.reserve_back(MOMENT_TILES);
+            for (uint32_t i = 0; i < 2 * HEAD_DIM_TILES; ++i) {
+                const uint32_t slot = i < HEAD_DIM_TILES ? i : 4 + (i - HEAD_DIM_TILES);
+                noc.async_read(
+                    moments,
+                    moments_cb,
+                    TILE_BYTES,
+                    {.page_id = head * 2 * HEAD_DIM_TILES + i},
+                    {.offset_bytes = slot * TILE_BYTES});
             }
         }
         if (q_from_dram) {
@@ -149,13 +162,18 @@ void kernel_main() {
                     {.trid = 8});
             }
         }
-        for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
-            if (k_block_tile >= 7) {  // ids wrap every 7 columns
-                noc.async_read_barrier();
-            } else {
-                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + k_block_tile});
+        if constexpr (UNITS_PER_SHARD) {
+            for (uint32_t k_block_tile = 0; k_block_tile < SHARD_BLOCK_TILES; ++k_block_tile) {
+                if (k_block_tile >= 7) {  // ids wrap every 7 columns
+                    noc.async_read_barrier();
+                } else {
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + k_block_tile});
+                }
+                k_pooled_cb.push_back(HEAD_DIM_TILES);
             }
-            k_pooled_cb.push_back(HEAD_DIM_TILES);
+        } else {
+            noc.async_read_barrier();
+            moments_cb.push_back(MOMENT_TILES);
         }
         if (q_from_dram) {
             noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 8});
@@ -164,7 +182,7 @@ void kernel_main() {
                 const UnicastEndpoint remote;             // below waits for the writes and bumps semaphore 1
                 for (uint32_t peer_shard = 1; peer_shard < NUM_SHARDS; ++peer_shard) {
                     const uint32_t peer_noc_xy =
-                        get_common_arg_val<uint32_t>(6 + core_of_unit(head * NUM_SHARDS + peer_shard));
+                        get_common_arg_val<uint32_t>(7 + core_of_unit(head * NUM_SHARDS + peer_shard));
                     noc.async_write(
                         CoreLocalMem<uint32_t>(q_addr),
                         remote,
@@ -175,7 +193,6 @@ void kernel_main() {
             }
         }
         // Receivers push Q after the exchange.
-
         // Per-core constants, read once.
         if (unit == unit_start) {
             read_pages(ones, cb_ones, 0, 1);
@@ -214,7 +231,7 @@ void kernel_main() {
                     continue;
                 }
                 peer_noc_xy[peer_shard] =
-                    get_common_arg_val<uint32_t>(6 + core_of_unit(head * NUM_SHARDS + peer_shard));  // the peer's core
+                    get_common_arg_val<uint32_t>(7 + core_of_unit(head * NUM_SHARDS + peer_shard));  // the peer's core
                 const uint32_t peer_x = peer_noc_xy[peer_shard] & 0xFF, peer_y = (peer_noc_xy[peer_shard] >> 8) & 0xFF;
                 for (uint32_t run : {left_run, right_run}) {
                     noc.async_write(
@@ -271,9 +288,23 @@ void kernel_main() {
                         {.page_id = first_page + k_block_tile},
                         {.offset_bytes = k_block_tile * TILE_BYTES});
                 }
+                if constexpr (!UNITS_PER_SHARD) {  // this shard's pooled K for the scoring pass
+                    k_pooled_cb.reserve_back(SHARD_K_TILES);
+                    for (uint32_t k_tile = 0; k_tile < SHARD_K_TILES; ++k_tile) {
+                        noc.async_read(
+                            k_pooled,
+                            k_pooled_cb,
+                            TILE_BYTES,
+                            {.page_id = (head * ALL_BLOCK_TILES + shard * SHARD_BLOCK_TILES) * HEAD_DIM_TILES + k_tile},
+                            {.offset_bytes = k_tile * TILE_BYTES});
+                    }
+                }
                 noc.async_read_barrier();
                 const_or_cb.push_back(SHARD_BLOCK_TILES);
                 valid_blocks_cb.push_back(SHARD_BLOCK_TILES);
+                if constexpr (!UNITS_PER_SHARD) {
+                    k_pooled_cb.push_back(SHARD_K_TILES);
+                }
             }
         }
     }
