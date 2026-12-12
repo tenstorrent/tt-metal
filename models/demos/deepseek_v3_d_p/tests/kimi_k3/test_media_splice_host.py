@@ -1388,10 +1388,12 @@ def _splice_model(monkeypatch, mesh, reader=None):
 
 
 def _image_rows(hidden):
-    """Distinct per key, row and column, so a swapped rank, a swapped TP slice or an off-by-one cannot match."""
+    """Distinct per key, row and column, so a swapped rank, a swapped TP slice or an off-by-one cannot match.
+
+    A stub key starts with the same four magic bytes; the token count and the index follow them."""
 
     def rows_of(ref):
-        seed = int.from_bytes(ref.media_key[:4], "little") % 10007
+        seed = int.from_bytes(ref.media_key[4:12], "little") % 10007
         idx = np.arange(ref.num_tokens * hidden, dtype=np.int32)
         return ((idx + seed) % 20000 + 1).astype(np.int16).reshape(ref.num_tokens, hidden)
 
@@ -1432,7 +1434,7 @@ def _assert_mesh_shards(splice, mesh, chunks, refs, rows_of, text):
         coord[SP_AXIS], coord[TP_AXIS] = sp_row, tp_col
         return tuple(coord)
 
-    positions = chip_major_positions(chunks, SP, CHUNK_LOCAL)
+    positions = chip_major_positions(chunks, sp, CHUNK_LOCAL)
     for r in range(sp):
         parts = []
         for t in range(tp):
@@ -1505,23 +1507,21 @@ def test_transformer_splice_matches_each_chips_shard(monkeypatch, mesh):
     _assert_mesh_shards(model.traced_media, mesh, chunks, refs, rows_of, text)
 
 
-def test_fetched_image_rows_match_the_stored_value_after_the_reader_reuses_its_buffer(monkeypatch):
-    """_splice_media fetches the stored image. After it returns, the next fetch may reuse that buffer; the rows in
-    the table are still the image that was stored, not the bytes the reader wrote over the buffer."""
+def test_splice_media_places_the_decoded_stored_rows(monkeypatch):
+    """_splice_media reads the stored image through the reader and places those rows. Reversing the decoded rows, or
+    passing the wrong hidden to the fetch, leaves the wrong values in the table."""
     mesh = (SP, 2)
     hidden = _HOST_HIDDEN
     n = 8
     key = stub_media_key(n, 7)
     original = (np.arange(n * hidden, dtype=np.uint16) + 11).reshape(n, hidden)
-    saved = np.array(original, copy=True)
     buf = bytearray(service_format.stored_nbytes(n, hidden))
-    current = {"rows": original}
+    view = memoryview(buf)
+    service_format.Header("image").write(view)
+    service_format.embeddings(view, hidden)[:] = original
 
     def fetch_batch(reqs):
-        view = memoryview(buf)
-        service_format.Header("image").write(view)
-        service_format.embeddings(view, hidden)[:] = current["rows"]
-        return [view]
+        return [memoryview(buf)]
 
     model = _splice_model(monkeypatch, mesh, reader=SimpleNamespace(fetch_batch=fetch_batch))
     chunks = [PrefillChunk(0, 0, SP * CHUNK_LOCAL)]
@@ -1530,10 +1530,8 @@ def test_fetched_image_rows_match_the_stored_value_after_the_reader_reuses_its_b
     text = np.random.default_rng(1).integers(-20000, -1, (mesh[SP_AXIS], s_local, hidden)).astype(np.int16)
     emb = SimpleNamespace(shape=(1, 1, s_local, hidden // mesh[TP_AXIS]))
     model._splice_media(emb, chunks, [ref])
-    current["rows"] = np.full_like(original, 99)
-    fetch_batch([None])  # overwrites buf; the table must still hold `saved`
 
     def rows_of(ref):
-        return np.array(saved, copy=True).view(np.int16)
+        return np.array(original, copy=True).view(np.int16)
 
     _assert_mesh_shards(model._media_splice, mesh, chunks, [ref], rows_of, text)

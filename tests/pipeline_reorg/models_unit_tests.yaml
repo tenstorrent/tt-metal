@@ -846,6 +846,7 @@
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k2_7.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
     # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
