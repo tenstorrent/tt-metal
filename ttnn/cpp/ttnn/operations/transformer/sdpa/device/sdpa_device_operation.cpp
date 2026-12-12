@@ -735,6 +735,7 @@ Tensor sdpa(
             .paged_cache_geometry =
                 paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
             .output_concat_heads = output_concat_heads,
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
         },
         OperationType::tensor_args_t{
             .q = input_tensor_q,

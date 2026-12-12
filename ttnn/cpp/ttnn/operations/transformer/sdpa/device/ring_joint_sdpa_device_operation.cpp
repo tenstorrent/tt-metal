@@ -1318,7 +1318,8 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
             args.kv_cache_batch_idx.has_value(),
             args.has_kv_pad_rotation(),
             args.circular_kv_cache,
-            args.latent_v_head_dim);
+            args.latent_v_head_dim,
+            args.llk2);
     }
 
     std::vector<Tensor> input_tensors = {tensor_args.input_q, tensor_args.input_k};
@@ -1376,7 +1377,8 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
         tensor_args.v_head_dim(args.latent_v_head_dim),
         args.sliding_window_size,
         args.all_gather_operation_attributes,
-        args.all_gather_tensor_args);
+        args.all_gather_tensor_args,
+        args.llk2);
 }
 
 tt::tt_metal::operation::OpPerformanceModelGeneral<Tensors> RingJointSDPADeviceOperation::create_op_performance_model(
@@ -1742,6 +1744,7 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
         circular_kv_cache,
         resolved_kv_stripe_split,
         dynamic_local_n);
+    operation_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,

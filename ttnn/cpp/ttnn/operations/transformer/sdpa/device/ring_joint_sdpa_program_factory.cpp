@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.hpp"
+#include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
 #include "kernels/chunked_q_mapping.hpp"
 #include "kernels/dataflow/chunked_prefill_utils.hpp"
 #include "kernels/ring_joint_ksplit.hpp"
@@ -34,6 +35,8 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
+#include "tt_stl/reflection.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -3410,6 +3413,63 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode,
     };
+    {
+        // LLK 2.0 (TT_LLK2): swap the compute kernel source when the 2.0 kernel covers this configuration. Read from
+        // the 1.0 kernel's own compile-time args and defines, so the two cannot disagree; everything else stays.
+        namespace llk2 = tt::tt_metal::experimental::llk2;
+        const std::string llk2_id =
+            llk2::kernel_id(ttsl::get_type_name<RingJointSDPADeviceOperation>(), compute_kernel);
+        if (args.llk2.use_llk2(llk2_id)) {
+            const auto& ct = compute_compile_time_args;
+            auto named = [&](std::string_view name) -> std::optional<uint32_t> {
+                for (const auto& [n, v] : compute_kernel.named_compile_time_args) {
+                    if (n == name) {
+                        return v;
+                    }
+                }
+                return std::nullopt;
+            };
+            auto define_is = [&](std::string_view name, std::string_view value) {
+                for (const auto& [n, v] : compute_kernel.defines) {
+                    if (n == name) {
+                        return v == value;
+                    }
+                }
+                return false;
+            };
+            constexpr uint32_t kCbOffset = 49;
+            const uint32_t sq = ct[3], sk = ct[4], kv_local = ct[6];
+            const bool bf16_all = q_df == tt::DataFormat::Float16_b && k_df == tt::DataFormat::Float16_b &&
+                                  v_df == tt::DataFormat::Float16_b && out_df == tt::DataFormat::Float16_b &&
+                                  im_df == tt::DataFormat::Float16_b && stats_df == tt::DataFormat::Float16_b &&
+                                  sum_df == tt::DataFormat::Float16_b && qk_im_df == tt::DataFormat::Float16_b &&
+                                  scalar_df == tt::DataFormat::Float16_b && mask_df == tt::DataFormat::Float16_b;
+            // 1.0's P V row group (streaming_qktv_h) and QK subblock width: the 2.0 kernel rounds in their order.
+            const uint32_t pv_rows = (ct.size() > 23 && ct[23] == 1 && 2 * ct[22] <= 8 && ct[3] >= 2) ? 2u
+                                     : ct.size() > 23                                                 ? ct[23]
+                                                                                                      : 0u;
+            const bool supported =
+                ct.size() > kCbOffset + 24 && pv_rows >= 1 && 2 * pv_rows <= sq && sq % pv_rows == 0 && ct[17] >= 1 &&
+                ct[4] % ct[17] == 0 && !fp32_dest_acc_en && ct[27] == 1 && ct[30] == 0 && ct[31] == 0 && ct[32] == 0 &&
+                ct[33] == 0 && ct[10] == 0 && ct[13] == 0 && ct[35] == 0 && ct[36] == 0 && ct[37] == 0 && ct[38] == 0 &&
+                ct[39] == 0 && ct[48] == 0 && ct.back() == 0 && sk >= 1 && sk <= 16 && kv_local % sk == 0 &&
+                ct[2] <= 8 && named("ksplit_count") == 1u && named("seg_accum") == 0u &&
+                named("dynamic_local_n") == 0u && define_is("GROUPED_KV_SOURCE_COUNT", "1") &&
+                define_is("EXP_APPROX_MODE", "0") && bf16_all && !dst_full_sync_en;
+            if (supported) {
+                compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
+                compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "0");
+                compute_kernel.defines.emplace_back(
+                    "LLK2_MATH_FIDELITY", std::to_string(static_cast<uint32_t>(math_fidelity)));
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_in_format", static_cast<uint32_t>(tt::DataFormat::Float16_b));
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_im_format", static_cast<uint32_t>(tt::DataFormat::Float16_b));
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_out_format", static_cast<uint32_t>(tt::DataFormat::Float16_b));
+            }
+        }
+    }
     if (ksplit_count > 1 || (dynamic_local_n && !use_streaming_compute)) {
         // Code size, not correctness: at O3 the K-split merge epilogue and the fp32 path under dynamic_local_n push
         // the compute binaries past the kernel config buffer ("Program size too large"). O2 fits.

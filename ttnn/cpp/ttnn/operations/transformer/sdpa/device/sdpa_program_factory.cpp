@@ -2024,6 +2024,56 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode,
     };
+    {
+        // LLK 2.0 (TT_LLK2): swap the compute kernel source when the 2.0 kernel covers this configuration, read from
+        // the 1.0 kernel's own compile-time args and defines. Everything else stays.
+        namespace llk2 = tt::tt_metal::experimental::llk2;
+        const std::string llk2_id = llk2::kernel_id(ttsl::get_type_name<SDPAOperation>(), compute_desc);
+        if (operation_attributes.llk2.use_llk2(llk2_id)) {
+            const auto& ct = compute_desc.compile_time_args;
+            auto has_define = [&](std::string_view name) {
+                for (const auto& [n, v] : compute_desc.defines) {
+                    if (n == name) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto define_is = [&](std::string_view name, std::string_view value) {
+                for (const auto& [n, v] : compute_desc.defines) {
+                    if (n == name) {
+                        return v == value;
+                    }
+                }
+                return false;
+            };
+            constexpr auto bf16 = tt::DataFormat::Float16_b;
+            const bool bf16_all = q_df == bf16 && k_df == bf16 && v_df == bf16 && out_df == bf16 && im_df == bf16 &&
+                                  stats_df == bf16 && max_df == bf16 && qk_im_df == bf16 && sum_df == bf16 &&
+                                  scalar_df == bf16;
+            // 1.0's P V row group (streaming_qktv_h) and QK subblock width: the 2.0 kernel rounds in their order.
+            const uint32_t pv_rows = (ct.size() > 14 && ct[14] == 1 && 2 * ct[13] <= 8 && ct[3] >= 2) ? 2u
+                                     : ct.size() > 14                                                 ? ct[14]
+                                                                                                      : 0u;
+            const bool supported = ct.size() > 48 && pv_rows >= 1 && 2 * pv_rows <= ct[3] && ct[3] % pv_rows == 0 &&
+                                   ct[8] >= 1 && ct[5] % ct[8] == 0 && !fp32_dest_acc_en && !dst_full_sync_en &&
+                                   ct[24] == 1 && ct[17] == 0 && ct[18] == 0 && ct[20] == 0 && ct[22] == 0 &&
+                                   ct[23] == 0 && ct[27] == 0 && ct[28] == 0 && ct[29] == 0 && ct[5] >= 1 &&
+                                   ct[5] <= 16 && ct[2] <= 8 && ct[6] >= 1 && ct[25] > (ct[6] - 1) * ct[5] &&
+                                   ct[25] <= ct[6] * ct[5] && define_is("EXP_APPROX_MODE", "0") &&
+                                   !has_define("SDPA_EXACT_FP32_ROW_MAX") && bf16_all &&
+                                   (ct[19] == 0 || ct[26] == 0 || (ct[33] != 0xFFFFFFFFu && mask_df == bf16));
+            if (supported) {
+                compute_desc.kernel_source = "tt_metal/tt-llk/llk2/kernels/sdpa.cpp";
+                compute_desc.defines.emplace_back("LLK2_DEST_FP32", "0");
+                compute_desc.defines.emplace_back(
+                    "LLK2_MATH_FIDELITY", std::to_string(static_cast<uint32_t>(math_fidelity)));
+                compute_desc.named_compile_time_args.emplace_back("llk2_in_format", static_cast<uint32_t>(bf16));
+                compute_desc.named_compile_time_args.emplace_back("llk2_im_format", static_cast<uint32_t>(bf16));
+                compute_desc.named_compile_time_args.emplace_back("llk2_out_format", static_cast<uint32_t>(bf16));
+            }
+        }
+    }
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {
