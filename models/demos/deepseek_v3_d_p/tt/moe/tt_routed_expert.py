@@ -243,7 +243,12 @@ class TtRoutedExpert(LightweightModule):
         mesh_rows, mesh_cols = mesh_device.shape
         gate_tensors, up_tensors, down_tensors = [], [], []
 
-        mode = "build-cache" if device is None else ("load-cache" if torch_weights is None else "convert")
+        if device is not None and torch_weights is None and _cache_name("") is not None:
+            return TtRoutedExpert._load_cached_expert_weights_to_device(
+                experts_per_chip, device, weights_dtype, _cache_name, weights_dram_nd_sharded
+            )
+
+        mode = "build-cache" if device is None else "convert"
         for local_expert_idx in tqdm(range(experts_per_chip), desc=f"Expert weights ({mode})"):
             if torch_weights is not None:
                 gate_weights, up_weights, down_weights = ExpertMapping.gather_weights_for_mesh_distribution(
@@ -269,11 +274,9 @@ class TtRoutedExpert(LightweightModule):
 
             mapper = ExpertMapping.get_weights_mesh_mapper(mesh_device)
 
-            # Host-side in every mode, with the device placement applied afterwards by _to_device.
-            # as_tensor cannot apply it itself: on a cache hit it places the tensor with the memory
-            # config STORED in the tensorbin and ignores the one requested, so an ND-sharded
-            # placement could never reach a cached weight that way. Keeping the cache host-only also
-            # keeps it placement-agnostic, so flipping the layout invalidates nobody's cache.
+            # Host-side, with the device placement applied afterwards by _to_device. Keeping the
+            # cache host-only keeps it placement-agnostic, so flipping the layout invalidates
+            # nobody's cache.
             gate_tt = ttnn.as_tensor(
                 stacked_gate,
                 mesh_mapper=mapper,
@@ -307,6 +310,38 @@ class TtRoutedExpert(LightweightModule):
                 down_tensors.append(_to_device(down_tt))
 
         return (gate_tensors, up_tensors, down_tensors) if device else None
+
+    @staticmethod
+    def _load_cached_expert_weights_to_device(
+        experts_per_chip: int,
+        device: ttnn.MeshDevice,
+        weights_dtype: ttnn.DataType,
+        cache_name,
+        weights_dram_nd_sharded: bool,
+    ):
+        """Loads every expert's cached weights straight to device, reading the next files ahead.
+
+        Loading to device skips the host tensor and the per-tensor pinning of host memory that
+        to_device would do. The file names follow as_tensor's cache naming, and check_cache_complete
+        has already confirmed they exist.
+        """
+        from tqdm import tqdm
+
+        names = [f"local_{i}_{proj}" for i in range(experts_per_chip) for proj in ("gate", "up", "down")]
+        paths = [f"{cache_name(n)}_dtype_{weights_dtype.name}_layout_TILE.tensorbin" for n in names]
+
+        loaded = []
+        with ttnn.operations.core._read_ahead(paths) as files:
+            for path in tqdm(files, total=len(paths), desc="Expert weights (load-cache)"):
+                tensor = ttnn.load_tensor(path, device=device)
+                tensor = ttnn.squeeze(ttnn.squeeze(tensor, dim=0), dim=0)
+                memory_config = routed_expert_weight_memory_config(
+                    device, tensor.shape[-1], dram_nd_sharded=weights_dram_nd_sharded
+                )
+                if tensor.memory_config() != memory_config:
+                    tensor = ttnn.to_memory_config(tensor, memory_config)
+                loaded.append(tensor)
+        return loaded[0::3], loaded[1::3], loaded[2::3]
 
     @staticmethod
     def _convert_expert_biases(
