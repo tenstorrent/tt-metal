@@ -16,7 +16,7 @@
 #include <map>
 #include <string>
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -115,15 +115,15 @@ void set_runtime_args(
 using namespace factory_detail;
 
 std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
-    const FlatRoutedExpertConfig& cfg, const FlatRoutedExpertPlan& p) {
+    const FlatRoutedExpertConfig& /*cfg*/, const FlatRoutedExpertPlan& p) {
     // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
     constexpr uint32_t kPinMinRatio = 8;
     return {
         {"max_experts", flat_max_experts(p)},
         {"rows_per_sub_block", p.row_tiles_per_sub_block * TILE_HEIGHT},
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
-        {"pin_chunk_sub_blocks", cfg.pin},
-        {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u}};
+        {"pin_chunk_sub_blocks", p.pin},
+        {"pin_min_ratio", p.pin ? kPinMinRatio : 0u}};
 }
 
 FlatProgramHandles add_flat_routed_expert_program(
@@ -171,7 +171,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         XR * TILE_HEIGHT);
     const uint32_t x_blk = MT * kKBlk, x_ring_bytes = p.x_ring_blocks * x_blk * x_tile;
     const uint32_t x_bytes = XR * kKBlk * x_tile;  // an x block
-    const uint32_t PIN = cfg.pin;
+    const uint32_t PIN = p.pin;
     TT_FATAL(NR == 2, "flat_routed_expert: two gate/up rectangles");
 
     // ---- per-core pieces ----
@@ -195,7 +195,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
     // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp).
     // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
-    const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
+    const auto props = tt::tt_metal::experimental::get_device_properties(mesh_device);
+    const uint32_t l1_align = props.node_local_mem_alignment();
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
     // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
@@ -268,7 +269,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // ---- compile-time options (kernels/flat_options.hpp) ----
     // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
     const uint32_t meta_bytes = flat_schedule_page_bytes(E);
-    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E);
+    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E, props.dram_alignment());
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = PIN != 0;
     for (uint32_t d = 0; d < ND && dn_reg; ++d) {
@@ -321,6 +322,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;
@@ -605,7 +607,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         TT_FATAL(
             !p.half_width_gate_up || cfg.activation <= 3,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
-        const auto kc = cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync);
+        // (column passes run in a half-sync DST)
+        const auto kc =
+            cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !p.gate_up_col_pass_units);
         // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
         // named compile-time args, common/kernels/expert_activation.hpp)
         auto& activation_args = program.kernels[kc].named_compile_time_args;
@@ -947,7 +951,7 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
                 .offset = patch.offset});
         }
         addresses.arena_cbs = arena_backed_cbs(desc, t.arena.buffer());
-        tt::tt_metal::Program program(desc);
+        tt::tt_metal::Program program(mesh_device, desc);
         write_program_addresses(program, addresses, flat_source_addresses(t), t.arena.buffer());
         workload.add_program(range, std::move(program));
         shared.emplace(range, std::move(addresses));

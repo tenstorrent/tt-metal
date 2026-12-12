@@ -10,7 +10,7 @@
 #include <map>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>

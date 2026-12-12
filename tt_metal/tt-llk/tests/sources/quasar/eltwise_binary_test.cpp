@@ -41,8 +41,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_A                       = params.buffer_A;
     const Operand& buffer_B                       = params.buffer_B;
 #endif
-    // acc_to_dest folds num_tiles_per_accum input tiles into one dest tile; unpack them in one call.
-    const std::uint32_t num_tiles_per_accum = INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
+    // add_tiles / mul_tiles unpack one tile per call; INPUT / OUTPUT is 1 except for acc_to_dest.
+    const std::uint32_t num_tiles_per_call = ACC_TO_DEST ? 1 : INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
 
     {
         START_PERF_MEASURE("INIT")
@@ -57,7 +57,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_accum);
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_call);
         PROFILER_SYNC();
     }
     {
@@ -73,8 +73,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // Accumulation cases unpack two tiles per MOP, exercising per-tile counter resets.
-                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_accum)
+                // One call per input tile, acc_to_dest included.
+                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
                 {
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
                 }

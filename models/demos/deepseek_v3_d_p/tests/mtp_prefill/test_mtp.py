@@ -64,7 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.input_prep import (
     prepare_prefill_input_tensor,
     prepare_prefill_mtp_tokens,
 )
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -131,32 +131,23 @@ _MESH_PARAMS = [
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
-    # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on axis 0 (the GLM 4x4 manifests'
-    # default, TP on the axis-1 ring) or on the axis-1 ring (PREFILL_SP_AXIS=1). An MTP level is a full sparse-MLA
-    # block, so 8x4 at SP on axis 1 (TP=8) is not a GLM layout.
+    # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh, or the [RING, RING] subtorus): SP on axis 0,
+    # TP on axis 1, as the GLM 4x4 stages run.
     pytest.param(
         (4, 4),
         torus_x_device_params(**_MTP_DEVICE_KW),
         2,
         0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp0",
-    ),
-    pytest.param(
-        (4, 4),
-        torus_x_device_params(**_MTP_DEVICE_KW),
-        2,
-        1,
-        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id="torus-x-4x4",
     ),
     pytest.param(
         (4, 4),
         torus_xy_device_params(**_MTP_DEVICE_KW),
         2,
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-xy-4x4-sp1",
+        id="torus-xy-4x4",
     ),
 ]
 
@@ -518,8 +509,7 @@ def test_mtp_build_ttnn_cache(
     mtp_layer_state_dict,
 ):
     """Build the MTP layer's TTNN cache at ``$TT_GLM53_MTP_TTNN_CACHE/<variant>_<arch>_<N>dev/<mesh key>``,
-    the path the runner's MTP predictor reads for this mesh (a 4x4 stage: ``glm_5_3_bh_16dev/4x4`` at the
-    manifests' default SP axis 0, ``4x4_sp1`` with ``PREFILL_SP_AXIS=1``).
+    the path the runner's MTP predictor reads for this mesh (a 4x4 stage: ``glm_5_3_bh_16dev/4x4``).
 
     ``test_mtp_transformer_chunks.py`` builds it behind the trunk on 8x4 only; this builds the module alone,
     on any mesh in ``_MESH_PARAMS``, and runs no forward.
@@ -981,7 +971,9 @@ def test_mtp_multiturn_pcc(
     n_mtp = num_mtp_tokens(num_levels)
 
     def all_gather_sp(rows):
-        return ttnn.all_gather(rows, dim=-2, cluster_axis=sp_axis, num_links=num_links, topology=topology[sp_axis])
+        return get_tt_ccl(mesh_device).high_bw_all_gather_borrowed(
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=sp_axis
+        )
 
     dev_chunks, done = [], 0
     for i, (start, end) in enumerate(chunks):

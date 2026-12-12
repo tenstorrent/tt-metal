@@ -41,7 +41,9 @@ set(DISTRIBUTED_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/host_h2d_leg.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/blitz_decode_pipeline.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/internal_cluster.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/mesh_device_ownership.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/experimental/mesh_device_properties.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/experimental/shard_data_transfer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/layer_completion/layer_completion_queue.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/layer_completion/layer_completion_router.cpp
 )

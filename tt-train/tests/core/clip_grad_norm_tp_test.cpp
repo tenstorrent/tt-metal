@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -24,7 +25,12 @@
 #include "autograd/tensor.hpp"
 #include "core/clip_grad_norm.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "modules/distributed/gpt_block.hpp"
+#include "init/cpu_initializers.hpp"
+#include "modules/module_base.hpp"
+#include "ops/binary_ops.hpp"
+#include "ops/distributed/comm_ops.hpp"
+#include "ops/linear_op.hpp"
+#include "ops/unary_ops.hpp"
 #include "test_utils/mesh_utils.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
@@ -43,9 +49,8 @@ constexpr int kTpAxis = 1;
 constexpr int kShardDim = 3;
 constexpr uint32_t kTpSize = 2U;
 
-// Every intermediate (step1 partial sums, their sum, sqrt, the coefficient, the scaled grads) is stored in
-// bf16, so each stage rounds to 2^-8 relative. Five such stages bound the error at ~2e-2 for gradients of at most
-// a few hundred tiles per device; beyond that step1's bf16 accumulation dominates (see DISABLED_LargeGradientNorm).
+// The norm is computed in fp32; the coefficient and the scaled grads are stored in bf16, so each rounds to 2^-8
+// relative. kRtol leaves room for that.
 constexpr float kRtol = 2e-2F;
 constexpr float kAtol = 1e-3F;
 
@@ -254,15 +259,56 @@ void poison_padding(serialization::NamedParameters& params) {
     }
 }
 
+// A tensor-parallel MLP built from the ops that ttml.modules' ColumnParallelLinear and RowParallelLinear call: fc1
+// takes the replicated input and keeps its output sharded, then GELU, then fc2 all-reduces its partial products and
+// adds the replicated bias. fc1's weight and bias are sharded, fc2's weight is sharded and its bias is replicated.
+class TpMlp : public modules::ModuleBase {
+public:
+    explicit TpMlp(uint32_t embedding_size) {
+        const uint32_t hidden_size = embedding_size * 4U;
+        m_fc1_weight = make_weight({1U, 1U, hidden_size, embedding_size}, embedding_size, *shard_mapper(2));
+        m_fc1_bias = make_weight({1U, 1U, 1U, hidden_size}, embedding_size, *shard_mapper(3));
+        m_fc2_weight = make_weight({1U, 1U, embedding_size, hidden_size}, hidden_size, *shard_mapper(3));
+        m_fc2_bias = make_weight({1U, 1U, 1U, embedding_size}, hidden_size, *replicate_mapper());
+        create_name("tp_mlp");
+        register_tensor(m_fc1_weight, "fc1_weight");
+        register_tensor(m_fc1_bias, "fc1_bias");
+        register_tensor(m_fc2_weight, "fc2_weight");
+        register_tensor(m_fc2_bias, "fc2_bias");
+    }
+
+    autograd::TensorPtr operator()(const autograd::TensorPtr& input) override {
+        constexpr auto tp_axis = static_cast<uint32_t>(kTpAxis);
+        auto hidden = ops::linear_op(ops::distributed::broadcast(input, tp_axis), m_fc1_weight, m_fc1_bias);
+        auto partial = ops::linear_op(ops::gelu(hidden), m_fc2_weight, /*bias=*/nullptr);
+        return ops::add(ops::distributed::all_reduce(partial, /*noop_backward=*/true, tp_axis), m_fc2_bias);
+    }
+
+private:
+    // Uniform in +-1/sqrt(fan_in), as the TP linears initialise their weights.
+    static autograd::TensorPtr make_weight(
+        std::initializer_list<uint32_t> shape, uint32_t fan_in, const ttnn::distributed::TensorToMesh& mapper) {
+        const float bound = 1.0F / std::sqrt(static_cast<float>(fan_in));
+        return autograd::create_tensor(
+            distribute(init::uniform_init(ttnn::Shape(shape), init::UniformRange{-bound, bound}), mapper));
+    }
+
+    autograd::TensorPtr m_fc1_weight;
+    autograd::TensorPtr m_fc1_bias;
+    autograd::TensorPtr m_fc2_weight;
+    autograd::TensorPtr m_fc2_bias;
+};
+
 }  // namespace
 
-class ClipGradNormTpTest : public test_utils::Mesh1x2Fixture, public ::testing::WithParamInterface<ClipGradNormTpCase> {
+class Mesh1x2ClipGradNormTpTest : public test_utils::Mesh1x2Fixture,
+                                  public ::testing::WithParamInterface<ClipGradNormTpCase> {
 protected:
-    ClipGradNormTpTest() : Mesh1x2Fixture(/*seed=*/42) {
+    Mesh1x2ClipGradNormTpTest() : Mesh1x2Fixture(/*seed=*/42) {
     }
 };
 
-TEST_P(ClipGradNormTpTest, MatchesHostReference) {
+TEST_P(Mesh1x2ClipGradNormTpTest, MatchesHostReference) {
     const auto& param = GetParam();
     const uint32_t cores = test_utils::num_worker_cores();
     const uint32_t extra = param.exceed_cores ? cores + 1U : 0U;
@@ -276,8 +322,8 @@ TEST_P(ClipGradNormTpTest, MatchesHostReference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    ClipGradNormTp,
-    ClipGradNormTpTest,
+    Mesh1x2ClipGradNormTp,
+    Mesh1x2ClipGradNormTpTest,
     ::testing::Values(
         ClipGradNormTpCase{.name = "sharded_only", .num_sharded = 3, .num_replicated = 0, .max_norm_ratio = 0.5F},
         ClipGradNormTpCase{.name = "replicated_only", .num_sharded = 0, .num_replicated = 3, .max_norm_ratio = 0.5F},
@@ -298,7 +344,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ClipGradNormTpCase>& info) { return info.param.name; });
 
 // Second call with fresh gradient buffers of the same shapes must hit the program cache and still be correct.
-TEST_F(ClipGradNormTpTest, ProgramCacheHit) {
+TEST_F(Mesh1x2ClipGradNormTpTest, ProgramCacheHit) {
     auto* device = &autograd::ctx().get_device();
 
     auto first = make_grads(2, 2);
@@ -314,7 +360,7 @@ TEST_F(ClipGradNormTpTest, ProgramCacheHit) {
 
 // Gradients of different sizes in one call: step1/step3 take accessor args from the first input only, so each
 // core must still read its own tensor's tile count.
-TEST_F(ClipGradNormTpTest, MixedMultiTileShapes) {
+TEST_F(Mesh1x2ClipGradNormTpTest, MixedMultiTileShapes) {
     auto grads = make_grads(
         {{1U, 1U, 32U, 64U}, {1U, 1U, 64U, 128U}, {2U, 1U, 32U, 256U}},
         {{1U, 1U, 32U, 32U}, {1U, 2U, 64U, 96U}, {1U, 1U, 96U, 32U}});
@@ -324,27 +370,28 @@ TEST_F(ClipGradNormTpTest, MixedMultiTileShapes) {
 
 // Shapes that don't fill whole tiles: the tile padding must not leak into the norm. from_xtensor zero-pads, which
 // would hide a leak (|0|^p = 0), so the padding is filled with a large value first.
-TEST_F(ClipGradNormTpTest, UnalignedShapes) {
+TEST_F(Mesh1x2ClipGradNormTpTest, UnalignedShapes) {
     auto grads = make_grads({{1U, 1U, 20U, 80U}}, {{1U, 1U, 17U, 40U}, {1U, 3U, 5U, 7U}});
     poison_padding(grads.params);
 
     clip_and_verify(grads);
 }
 
-// Sharded grads whose params carry a single placement for the whole mesh, as GPT-2's TP linears produce.
-TEST_F(ClipGradNormTpTest, CollapsedShardPlacement) {
+// Sharded grads whose params carry a single placement for the whole mesh, as a mapper built without a cluster axis
+// gives.
+TEST_F(Mesh1x2ClipGradNormTpTest, CollapsedShardPlacement) {
     auto grads = make_grads(2, 2, /*cluster_axis=*/std::nullopt);
     ASSERT_EQ(grads.params.at("sharded_0")->get_value().tensor_topology().placements().size(), 1U);
 
     clip_and_verify(grads);
 }
 
-// A real TP block rather than synthetic grads: DistributedGPTMLP's column- and row-parallel linears after a forward
-// and backward pass, against the host norm of their gathered grads. Which parameters are sharded comes from the
-// block's structure here, not from the placements clip_grad_norm reads.
-TEST_F(ClipGradNormTpTest, DistributedGptMlpMatchesGatheredGrads) {
+// A real TP block rather than synthetic grads: TpMlp after a forward and backward pass, against the host norm of its
+// gathered grads. Which parameters are sharded comes from the block's structure here, not from the placements
+// clip_grad_norm reads.
+TEST_F(Mesh1x2ClipGradNormTpTest, TpMlpMatchesGatheredGrads) {
     constexpr uint32_t kEmbedding = 64U;
-    modules::distributed::DistributedGPTMLP mlp(kEmbedding, /*dropout_prob=*/0.0F);
+    TpMlp mlp(kEmbedding);
     const auto replicated = replicate_mapper();
     auto input = autograd::create_tensor(distribute(random_bf16_exact({2U, 1U, 32U, kEmbedding}), *replicated));
     auto output = mlp(input);
@@ -353,8 +400,8 @@ TEST_F(ClipGradNormTpTest, DistributedGptMlpMatchesGatheredGrads) {
 
     // The dim each sharded parameter is split on; fc2's bias is the block's one replicated parameter.
     const std::map<std::string, int> sharded_dims = {
-        {"gpt_mlp/fc1/weight", 2}, {"gpt_mlp/fc1/bias", 3}, {"gpt_mlp/fc2/weight", 3}};
-    const std::string replicated_name = "gpt_mlp/fc2/bias";
+        {"tp_mlp/fc1_weight", 2}, {"tp_mlp/fc1_bias", 3}, {"tp_mlp/fc2_weight", 3}};
+    const std::string replicated_name = "tp_mlp/fc2_bias";
     Grads grads;
     grads.params = mlp.parameters();
     ASSERT_EQ(grads.params.size(), sharded_dims.size() + 1U);
@@ -377,7 +424,7 @@ TEST_F(ClipGradNormTpTest, DistributedGptMlpMatchesGatheredGrads) {
 
 // Column-parallel (dim 2), row-parallel (dim 3) and replicated grads are clipped in one step3 launch; each grad must
 // keep its own label rather than one merged from all the launch's inputs.
-TEST_F(ClipGradNormTpTest, PreservesGradTopology) {
+TEST_F(Mesh1x2ClipGradNormTpTest, PreservesGradTopology) {
     serialization::NamedParameters params;
     params["dim2"] = make_param(distribute(random_bf16_exact({1U, 1U, 32U * kTpSize, 32U}), *shard_mapper(2)));
     params["dim3"] = make_param(distribute(random_bf16_exact({1U, 1U, 32U, 32U * kTpSize}), *shard_mapper(3)));
@@ -396,7 +443,7 @@ TEST_F(ClipGradNormTpTest, PreservesGradTopology) {
 }
 
 // A zero norm hits the 1e-6 guard: the coefficient clamps to 1 and the gradients stay zero instead of NaN.
-TEST_F(ClipGradNormTpTest, ZeroGradients) {
+TEST_F(Mesh1x2ClipGradNormTpTest, ZeroGradients) {
     auto grads =
         make_grads(2, 2, kTpAxis, [](const Shape& shape) { return xt::xarray<float>(xt::zeros<float>(shape)); });
 
@@ -407,7 +454,7 @@ TEST_F(ClipGradNormTpTest, ZeroGradients) {
 
 // error_if_nonfinite reads the norm back from every device and throws before anything is scaled; without it, the
 // non-finite norm is returned. A finite norm must pass the check on a mesh.
-TEST_F(ClipGradNormTpTest, NonfiniteNorm) {
+TEST_F(Mesh1x2ClipGradNormTpTest, NonfiniteNorm) {
     using ::testing::HasSubstr;
     using ::testing::ThrowsMessage;
     constexpr float kInf = std::numeric_limits<float>::infinity();
@@ -446,7 +493,7 @@ TEST_F(ClipGradNormTpTest, NonfiniteNorm) {
 }
 
 // Parameters that don't require a grad, or have none yet, are left out of the norm and left untouched.
-TEST_F(ClipGradNormTpTest, SkipsParamsWithoutGrad) {
+TEST_F(Mesh1x2ClipGradNormTpTest, SkipsParamsWithoutGrad) {
     auto grads = make_grads(1, 1);
     const auto frozen_values = random_bf16_exact({1U, 1U, 32U, 32U});
     // set_requires_grad(false) drops the grad, so set the grad on a tensor that never required one.
@@ -467,7 +514,7 @@ TEST_F(ClipGradNormTpTest, SkipsParamsWithoutGrad) {
 
 // A mismatched gradient's error names it: params iterate in no fixed order, so the name is either the gradient found
 // wrong or the one it was compared against.
-TEST_F(ClipGradNormTpTest, RejectsInvalidArguments) {
+TEST_F(Mesh1x2ClipGradNormTpTest, RejectsInvalidArguments) {
     using ::testing::AllOf;
     using ::testing::HasSubstr;
     using ::testing::ThrowsMessage;
@@ -506,15 +553,15 @@ TEST_F(ClipGradNormTpTest, RejectsInvalidArguments) {
 }
 
 // DP x TP: DP on mesh axis 0 and TP on axis 1, as after DDP gradient sync.
-class ClipGradNormTp2x2Test : public test_utils::MeshFixture {
+class Mesh2x2ClipGradNormTpTest : public test_utils::MeshFixture {
 protected:
-    ClipGradNormTp2x2Test() : MeshFixture(tt::tt_metal::distributed::MeshShape(2, 2), /*seed=*/42) {
+    Mesh2x2ClipGradNormTpTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(2, 2), /*seed=*/42) {
     }
 };
 
 // DDP sync leaves the grads replicated across DP, so each DP row reduces its own copy over the TP axis and must reach
 // the same result. Reducing over the DP axis instead would add each TP piece to its own copy.
-TEST_F(ClipGradNormTp2x2Test, EveryDpRowMatchesHostReference) {
+TEST_F(Mesh2x2ClipGradNormTpTest, EveryDpRowMatchesHostReference) {
     auto grads = make_grads(2, 4);
 
     clip_and_verify(grads);
@@ -522,7 +569,7 @@ TEST_F(ClipGradNormTp2x2Test, EveryDpRowMatchesHostReference) {
 
 // Grads sharded on the DP axis (FSDP), on both axes (FSDP x TP), or across the whole mesh under a single placement are
 // each reduced over the axes they are sharded on, alongside TP-sharded and replicated ones.
-TEST_F(ClipGradNormTp2x2Test, ShardedOnAnyAxesMatchesHostReference) {
+TEST_F(Mesh2x2ClipGradNormTpTest, ShardedOnAnyAxesMatchesHostReference) {
     using Shard = ttnn::distributed::MeshMapperConfig::Shard;
     auto grads = make_grads(1, 1);
     add_grad(
@@ -558,10 +605,9 @@ protected:
     }
 };
 
-// step1 accumulates each gradient's Sum[|g|^p] in bf16, so the norm drifts low as gradients grow: about 0.6x the
-// true norm at 4096 tiles (#63505). TODO(tstepanovic): enable with the ttml::metal op, which accumulates in fp32
-// (#64517).
-TEST_F(ClipGradNormTpSingleDeviceTest, DISABLED_LargeGradientNorm) {
+// step1 accumulates each gradient's Sum[|g|^p] in fp32, so the norm holds for large gradients. In bf16 it read about
+// 0.6x the true norm at 4096 tiles (#63505).
+TEST_F(ClipGradNormTpSingleDeviceTest, LargeGradientNorm) {
     auto* device = &autograd::ctx().get_device();
     const auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U * 4096U, 32U}, -1.0F, 1.0F, 42U);
     serialization::NamedParameters params;
@@ -577,4 +623,29 @@ TEST_F(ClipGradNormTpSingleDeviceTest, DISABLED_LargeGradientNorm) {
     auto norm = clip(params, 1.0F);
 
     EXPECT_NEAR(core::to_vector(norm->get_value()).front(), expected, kRtol * expected);
+}
+
+// Each gradient's sum and their total stay in fp32, so the norm of many gradients is within 1e-3 of an fp64
+// reference, below bf16's rounding of it (up to 2^-8). 300 gradients take several step1 launches.
+TEST_F(ClipGradNormTpSingleDeviceTest, ManyGradientsNorm) {
+    auto* device = &autograd::ctx().get_device();
+    serialization::NamedParameters params;
+    double pow_sum = 0.0;
+    for (uint32_t i = 0; i < 300U; ++i) {
+        const auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U, 32U}, -1.0F, 1.0F, 100U + i);
+        const auto name = fmt::format("grad{:03}", i);
+        params[name] = make_param(core::from_xtensor(values, device));
+        // fp64 reference over the bf16-rounded values the device holds.
+        for (const float v : core::to_xtensor(params[name]->get_grad())) {
+            pow_sum += static_cast<double>(v) * v;
+        }
+    }
+    const double expected = std::sqrt(pow_sum);
+
+    auto norm = clip(params, 1.0F);
+
+    // get_value() would give the bf16 view.
+    const auto& native = norm->get_value(autograd::PreferredPrecision::NATIVE);
+    ASSERT_EQ(native.dtype(), ttnn::DataType::FLOAT32);
+    EXPECT_NEAR(core::to_vector(native).front(), expected, 1e-3 * expected);
 }

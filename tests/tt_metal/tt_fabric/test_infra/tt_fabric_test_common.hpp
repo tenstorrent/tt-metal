@@ -334,7 +334,7 @@ public:
         if (new_fabric_config != current_fabric_config_ || fabric_tensix_config != current_fabric_tensix_config_ ||
             reliability_mode != current_fabric_reliability_mode_ ||
             fabric_setup.max_packet_size != current_max_packet_size_ || trimming != current_channel_trimming_ ||
-            fabric_setup.use_vc2 != current_use_vc2_) {
+            fabric_setup.use_vc2 != current_use_vc2_ || fabric_setup.host_rdma != current_host_rdma_) {
             if (are_devices_open_) {
                 log_info(tt::LogTest, "Closing devices and switching to new fabric config: {}", new_fabric_config);
                 close_devices();
@@ -424,7 +424,7 @@ public:
             {
                 perf_breakdown::ScopedDetail phase("sub_enq_dispatch");
                 tt::tt_metal::distributed::EnqueueMeshWorkload(
-                    mesh_device_->mesh_command_queue(), *mesh_workload_, false);
+                    mesh_device_->mesh_command_queue(0), *mesh_workload_, false);
             }
             uint64_t kernels = 0;
             for (auto& [_, program] : mesh_workload_->get_programs()) {
@@ -433,10 +433,10 @@ public:
             perf_breakdown::Collector::get().add_workload(mesh_workload_->get_programs().size(), kernels);
             return;
         }
-        tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *mesh_workload_, false);
+        tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *mesh_workload_, false);
     }
 
-    void wait_for_programs() { tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue()); }
+    void wait_for_programs() { tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0)); }
 
     void close_devices() {
         if (!are_devices_open_) {
@@ -458,6 +458,7 @@ public:
         current_max_packet_size_ = std::nullopt;
         current_channel_trimming_ = {};
         current_use_vc2_ = false;
+        current_host_rdma_ = false;
         are_devices_open_ = false;
     }
 
@@ -734,7 +735,7 @@ public:
 
         // Start non-blocking read
         tt::tt_metal::distributed::ReadShard(
-            mesh_device_->mesh_command_queue(),
+            mesh_device_->mesh_command_queue(0),
             data,
             mesh_buffer,
             device_coord,
@@ -803,7 +804,7 @@ public:
             } else {
                 results_out[logical_core] = std::vector<uint32_t>(num_elements, 0);
             }
-            dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue())
+            dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue(0))
                 .enqueue_read_shard_from_core(
                     tt::tt_metal::distributed::DeviceMemoryAddress{device_coord, virtual_core, address},
                     results_out.at(logical_core).data(),
@@ -812,7 +813,7 @@ public:
         }
     }
 
-    void barrier_reads() const { mesh_device_->mesh_command_queue().finish(); }
+    void barrier_reads() const { mesh_device_->mesh_command_queue(0).finish(); }
 
     void write_buffer_to_ethernet_cores(
         const MeshCoordinate& device_coord,
@@ -823,14 +824,14 @@ public:
         for (const auto& logical_core : cores) {
             auto virtual_core = device->ethernet_core_from_logical_core(logical_core);
 
-            dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue())
+            dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue(0))
                 .enqueue_write_shard_to_core(
                     tt::tt_metal::distributed::DeviceMemoryAddress{device_coord, virtual_core, address},
                     data.data(),
                     data.size(),
                     false);
         }
-        mesh_device_->mesh_command_queue().finish();
+        mesh_device_->mesh_command_queue(0).finish();
     }
 
     // Zero out the l1 range [`address`, `address` + `size_bytes`] on every core in `cores`.
@@ -876,7 +877,7 @@ public:
         uint32_t size_bytes) const {
         auto* device = mesh_device_->impl().get_device(device_coord);
         auto virtual_core = device->worker_core_from_logical_core(logical_core);
-        dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue())
+        dynamic_cast<tt::tt_metal::distributed::FDMeshCommandQueue&>(mesh_device_->mesh_command_queue(0))
             .enqueue_write_shard_to_core(
                 tt::tt_metal::distributed::DeviceMemoryAddress{device_coord, virtual_core, address},
                 data,
@@ -2130,6 +2131,7 @@ private:
     std::optional<uint32_t> current_max_packet_size_{std::nullopt};
     ChannelTrimmingSettings current_channel_trimming_{};
     bool current_use_vc2_{false};
+    bool current_host_rdma_{false};
     // Env-derived trimming rtoptions state, captured once before any test-driven modification
     // (see snapshot_trimming_rtoptions / resolve_channel_trimming_settings).
     struct TrimmingRtOptionsSnapshot {
@@ -2250,6 +2252,7 @@ private:
         current_fabric_reliability_mode_ = reliability_mode;
         current_max_packet_size_ = fabric_setup.max_packet_size;
         current_use_vc2_ = fabric_setup.use_vc2;
+        current_host_rdma_ = fabric_setup.host_rdma;
         are_devices_open_ = true;
     }
 

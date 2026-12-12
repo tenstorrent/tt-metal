@@ -58,7 +58,8 @@ void strided_all_gather_async_minimal_default_helper(
     std::optional<uint32_t> mm_block_ht,
     std::optional<uint32_t> mm_block_wt,
     CoreCoord core_grid_offset = CoreCoord(0, 0),
-    MMSignalAggregatorMode mm_signal_aggregator_mode = MMSignalAggregatorMode::Auto);
+    MMSignalAggregatorMode mm_signal_aggregator_mode = MMSignalAggregatorMode::Auto,
+    bool transposed_input = false);
 
 // Cache-hit patch for a program built by strided_all_gather_async_minimal_default_helper starting at
 // `first_kernel_index`: rewrites the input/output addresses and every caller-supplied semaphore address

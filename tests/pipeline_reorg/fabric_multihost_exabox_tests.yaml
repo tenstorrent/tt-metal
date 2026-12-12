@@ -110,409 +110,160 @@
   release_ready: true
 
 # ============================================================================
-# SC4 express-link routing
+# Packed entries: each runs several tests one after another on the same quad.
+# The sections are shell functions run through run_section
+# (tests/scripts/multihost/fabric_exabox_sections.sh): every section runs even
+# when an earlier one fails, and the job fails at the end listing the failed
+# sections. Each section keeps its former job timeout as its own deadline
+# (run_section --timeout), and the pack timeout is the sum of those deadlines.
 # ============================================================================
 
-- name: "Fabric express links 32x4 sanity (SC4)"
+# ----------------------------------------------------------------------------
+# Express-link routing on the full 32x4 / 4x32 mesh.
+# 4x32 is 32x4 transposed: the express chords run along E/W (dim_idx 1). Its
+# multicast section is the hardware check that Z-facing routers decode the X
+# map on an X-express mesh.
+# ----------------------------------------------------------------------------
+- name: "Fabric express links full mesh: 32x4 + 4x32 sanity and multicast (SC4)"
   cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto"
+    source tests/scripts/multihost/fabric_exabox_sections.sh
+    DESC_DIR="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors"
     FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_common.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}"
-  skus:
-    bh_sc4:
-      timeout: 15
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links 32x4 multicast source-inject APIs (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto"
     UNIT_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/fabric_unit_tests"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${UNIT_BIN}" || { echo "ERROR: missing ${UNIT_BIN}"; exit 1; }
+    SANITY_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_common.yaml"
 
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${UNIT_BIN}" \
-      --gtest_filter='FabricExpress2DTorusXYFixture.TestMeshMulticastSourceInjectApis'
+    express_sanity() {  # MGD
+      require_file "${SANITY_CFG}"
+      ttrun_fabric "$1" "${FABRIC_BIN}" --test_config "${SANITY_CFG}"
+    }
+    express_multicast() {  # MGD
+      ttrun_fabric "$1" "${UNIT_BIN}" \
+        --gtest_filter='FabricExpress2DTorusXYFixture.TestMeshMulticastSourceInjectApis'
+    }
+
+    run_section --timeout 15 "Express links 32x4 sanity" express_sanity "${DESC_DIR}/express_links_32x4_mesh_graph_descriptor.textproto"
+    run_section --timeout 10 "Express links 32x4 multicast source-inject APIs" express_multicast "${DESC_DIR}/express_links_32x4_mesh_graph_descriptor.textproto"
+    run_section --timeout 15 "Express links 4x32 sanity" express_sanity "${DESC_DIR}/express_links_4x32_mesh_graph_descriptor.textproto"
+    run_section --timeout 10 "Express links 4x32 multicast source-inject APIs" express_multicast "${DESC_DIR}/express_links_4x32_mesh_graph_descriptor.textproto"
+    finish_sections
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 50  # 4 sections: 15 + 10 + 15 + 10
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
   sp_config: sc4
   release_ready: false
 
-# The 32x4 jobs transposed: the express chords run along E/W (dim_idx 1). The multicast job is the
-# hardware check that Z-facing routers decode the X map on an X-express mesh.
-- name: "Fabric express links 4x32 sanity (SC4)"
+# ----------------------------------------------------------------------------
+# Express-link routing on Torus-X subtori of the quad: one 8x4 per galaxy,
+# two 16x4, and an 8x4 next to a 24x4. Each MGD gets the Torus-X sanity
+# (topology.TorusX + intra-mesh multicast all-to-all) and the multicast
+# source-inject API test.
+# ----------------------------------------------------------------------------
+- name: "Fabric express links subtorus: quad 8x4, dual 16x4, 8x4+24x4 (SC4)"
   cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_4x32_mesh_graph_descriptor.textproto"
+    source tests/scripts/multihost/fabric_exabox_sections.sh
+    DESC_DIR="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus"
     FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_common.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}"
-  skus:
-    bh_sc4:
-      timeout: 15
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links 4x32 multicast source-inject APIs (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_4x32_mesh_graph_descriptor.textproto"
     UNIT_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/fabric_unit_tests"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${UNIT_BIN}" || { echo "ERROR: missing ${UNIT_BIN}"; exit 1; }
+    ROUTING_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_express_routing_sanity_common.yaml"
 
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${UNIT_BIN}" \
-      --gtest_filter='FabricExpress2DTorusXYFixture.TestMeshMulticastSourceInjectApis'
+    torus_x_sanity() {  # MGD
+      require_file "${ROUTING_CFG}"
+      ttrun_fabric "$1" "${FABRIC_BIN}" --test_config "${ROUTING_CFG}" --filter topology.TorusX
+      ttrun_fabric "$1" "${FABRIC_BIN}" --test_config "${ROUTING_CFG}" --filter name.MeshMulticastAllToAllIntra
+    }
+    torus_x_multicast() {  # MGD
+      ttrun_fabric "$1" "${UNIT_BIN}" \
+        --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
+    }
+
+    for layout in "quad 8x4:quad_8x4" "dual 16x4:dual_16x4" "8x4 plus 24x4:8x4_24x4"; do
+      label=${layout%%:*}
+      mgd="${DESC_DIR}/express_links_${layout##*:}_mesh_graph_descriptor.textproto"
+      run_section --timeout 15 "Express links ${label} Torus-X sanity" torus_x_sanity "${mgd}"
+      run_section --timeout 10 "Express links ${label} multicast source-inject APIs" torus_x_multicast "${mgd}"
+    done
+    finish_sections
   skus:
     bh_sc4:
-      timeout: 10
+      timeout: 75  # 6 sections: 3 x (15 + 10)
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
   team: scaleout
   budget_type: e2e
   sp_config: sc4
   release_ready: false
 
-- name: "Fabric express links quad 8x4 torus sanity (SC4)"
+# ----------------------------------------------------------------------------
+# Multihost runtime: per-mesh heterogeneous fabric config, then MPI teardown.
+#
+# Heterogeneous: the llama8b-audio 4-mesh line MGD's dim_types imply a
+# different config per mesh (4x8 meshes -> FABRIC_2D_TORUS_Y, 4x2 meshes ->
+# FABRIC_2D); the dedicated heterogeneous yaml's groups (no topology specified)
+# make each process run its own mesh's config. HW counterpart of the CPU-only
+# ControlPlaneFixture.TestLlamaLinePerMeshFabricConfig unit test, and the SC4
+# analog of galaxy-fabric-per-mesh-torus-yx. --filter 'name.HeterogeneousFabric*'
+# runs every per-mesh group: unicast neighbor_exchange + all_to_all (intra &
+# inter mesh) plus multicast all_to_all (intra only).
+#
+# Teardown (plan tt-metal #56902, lane L1c): a fault on a remote host. Needs more
+# than one host, so it cannot run in the single-host lane. It runs last because
+# it injects faults and cards are not reset between sections.
+# ----------------------------------------------------------------------------
+- name: "Fabric multihost runtime: per-mesh heterogeneous config + MPI teardown (SC4)"
   cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_quad_8x4_mesh_graph_descriptor.textproto"
-    FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_express_routing_sanity_common.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
+    source tests/scripts/multihost/fabric_exabox_sections.sh
 
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter topology.TorusX
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter name.MeshMulticastAllToAllIntra
+    heterogeneous_sanity() {
+      local mgd="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/llama8b_audio_4mesh_line_mesh_graph_descriptor.textproto"
+      local bin="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
+      local cfg="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_per_mesh_heterogeneous.yaml"
+      local log="${PIPELINE_DIR}/permesh_heterogeneous.log"
+      require_file "${cfg}"
+      # tt_run.py does NOT propagate the test binary's exit code (an mpirun SIGABRT
+      # from a TT_THROW returns 0), so assert test_tt_fabric's own success marker
+      # rather than trusting the shell exit status.
+      # The meshes have different fabric configs, so their routers take different
+      # times to come up, and a mesh can wait on peers in a slower mesh for longer
+      # than the default router sync timeout. tt-run passes TT_* variables to every rank.
+      export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=30000
+      ttrun_fabric "${mgd}" "${bin}" --test_config "${cfg}" --filter 'name.HeterogeneousFabric*' 2>&1 | tee "${log}"
+      if grep -qiE "Boundary exceeded|exited on signal|caught signal|signal 6|Aborted|terminate called|what\(\):|\bFATAL\b" "${log}"; then
+        echo "::error::per-mesh heterogeneous run crashed/aborted"; return 1
+      fi
+      if grep -qE "Tests: [0-9]+ executed, [1-9][0-9]* failed|Result: FAILED" "${log}"; then
+        echo "::error::per-mesh heterogeneous run reported test failures"; return 1
+      fi
+      if ! grep -q "All tests completed successfully" "${log}"; then
+        echo "::error::per-mesh heterogeneous run did not reach the success marker (incomplete/crashed)"; return 1
+      fi
+    }
+
+    mpi_teardown() {
+      # the hosts come from the hostfile SC4 provisions for this job (/etc/ttop/hostfile)
+      local hosts
+      hosts=$(awk 'NF {print $1}' /etc/ttop/hostfile 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
+      if [ -z "${hosts}" ]; then
+        echo "::error::could not resolve the hosts from /etc/ttop/hostfile"; return 1
+      fi
+      echo "hosts: ${hosts}"
+      # the setup action provisions passwordless ssh for the 'user' account and syncs the workspace with `ssh -l user`;
+      # reach the peers as the same account for staging, census and cleanup
+      export TEARDOWN_REMOTE_USER=user
+      # the PR's tt-run, as every other entry runs it: the image's tt-run on PATH is an older copy
+      export TEARDOWN_TTRUN="python3 ${TTRUN_PY}"
+      ./tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts "${hosts}" 2>&1 \
+        | tee "${PIPELINE_DIR}/teardown_multihost.log"
+    }
+
+    run_section --timeout 20 "Per-mesh heterogeneous-config sanity" heterogeneous_sanity
+    run_section --timeout 15 "MPI teardown tests" mpi_teardown
+    finish_sections
   skus:
     bh_sc4:
-      timeout: 15
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links quad 8x4 multicast source-inject APIs (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_quad_8x4_mesh_graph_descriptor.textproto"
-    UNIT_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/fabric_unit_tests"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${UNIT_BIN}" || { echo "ERROR: missing ${UNIT_BIN}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${UNIT_BIN}" \
-      --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
-  skus:
-    bh_sc4:
-      timeout: 10
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links dual 16x4 Torus-X sanity (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_dual_16x4_mesh_graph_descriptor.textproto"
-    FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_express_routing_sanity_common.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter topology.TorusX
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter name.MeshMulticastAllToAllIntra
-  skus:
-    bh_sc4:
-      timeout: 15
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links dual 16x4 multicast source-inject APIs (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_dual_16x4_mesh_graph_descriptor.textproto"
-    UNIT_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/fabric_unit_tests"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${UNIT_BIN}" || { echo "ERROR: missing ${UNIT_BIN}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${UNIT_BIN}" \
-      --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
-  skus:
-    bh_sc4:
-      timeout: 10
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links 8x4 plus 24x4 Torus-X sanity (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_8x4_24x4_mesh_graph_descriptor.textproto"
-    FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_express_routing_sanity_common.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter topology.TorusX
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter name.MeshMulticastAllToAllIntra
-  skus:
-    bh_sc4:
-      timeout: 15
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-- name: "Fabric express links 8x4 plus 24x4 multicast source-inject APIs (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/subtorus/express_links_8x4_24x4_mesh_graph_descriptor.textproto"
-    UNIT_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/fabric_unit_tests"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${UNIT_BIN}" || { echo "ERROR: missing ${UNIT_BIN}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${UNIT_BIN}" \
-      --gtest_filter='FabricExpress2DTorusXFixture.TestMeshMulticastSourceInjectApis'
-  skus:
-    bh_sc4:
-      timeout: 10
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-# Per-mesh heterogeneous fabric config on the multihost SC4 cluster. The
-# llama8b-audio 4-mesh line MGD's dim_types imply a different config per mesh
-# (4x8 meshes -> FABRIC_2D_TORUS_Y, 4x2 meshes -> FABRIC_2D); the dedicated heterogeneous yaml's groups
-# (no topology specified) make each process run its own mesh's config. HW counterpart of
-# the CPU-only ControlPlaneFixture.TestLlamaLinePerMeshFabricConfig unit test,
-# and the SC4 analog of galaxy-fabric-per-mesh-torus-yx. --filter 'name.HeterogeneousFabric*' runs every per-mesh group:
-# unicast neighbor_exchange + all_to_all (intra & inter mesh) plus multicast all_to_all (intra only).
-- name: "Fabric per-mesh heterogeneous-config sanity (SC4)"
-  cmd: |
-    MGD="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/custom_mesh_descriptors/llama8b_audio_4mesh_line_mesh_graph_descriptor.textproto"
-    FABRIC_BIN="${TT_METAL_HOME}/build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-    FABRIC_CFG="${TT_METAL_HOME}/tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_per_mesh_heterogeneous.yaml"
-    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
-    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
-    test -f "${TTRUN_PY}" || { echo "ERROR: missing ${TTRUN_PY}"; exit 1; }
-    test -f "${MGD}" || { echo "ERROR: missing ${MGD}"; exit 1; }
-    test -x "${FABRIC_BIN}" || { echo "ERROR: missing ${FABRIC_BIN}"; exit 1; }
-    test -f "${FABRIC_CFG}" || { echo "ERROR: missing ${FABRIC_CFG}"; exit 1; }
-
-    cd "${TTRUN_CWD}"
-    LOG="${PIPELINE_DIR}/permesh_heterogeneous.log"
-    # tt_run.py does NOT propagate the test binary's exit code (an mpirun SIGABRT
-    # from a TT_THROW returns 0), so assert test_tt_fabric's own success marker
-    # rather than trusting the shell exit status.
-    python3 "${TTRUN_PY}" \
-      --skip-executable-check \
-      --tcp-interface ens5f0np0 \
-      --mesh-graph-descriptor "${MGD}" \
-      --hosts "${RESOLVED_HOSTS}" \
-      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
-      "${FABRIC_BIN}" \
-      --test_config "${FABRIC_CFG}" \
-      --filter 'name.HeterogeneousFabric*' 2>&1 | tee "${LOG}"
-    if grep -qiE "Boundary exceeded|exited on signal|caught signal|signal 6|Aborted|terminate called|what\(\):|\bFATAL\b" "${LOG}"; then
-      echo "::error::per-mesh heterogeneous run crashed/aborted"; exit 1
-    fi
-    if grep -qE "Tests: [0-9]+ executed, [1-9][0-9]* failed|Result: FAILED" "${LOG}"; then
-      echo "::error::per-mesh heterogeneous run reported test failures"; exit 1
-    fi
-    if ! grep -q "All tests completed successfully" "${LOG}"; then
-      echo "::error::per-mesh heterogeneous run did not reach the success marker (incomplete/crashed)"; exit 1
-    fi
-  skus:
-    bh_sc4:
-      timeout: 20
-  owner_id: U08UBDUKH6Z # Neel Nyamagoudar
-  team: scaleout
-  budget_type: e2e
-  sp_config: sc4
-  release_ready: false
-
-# ============================================================================
-# Teardown sanity, multi-host (plan tt-metal #56902, lane L1c): a fault on a
-# remote host. Needs more than one host, so it cannot run in the single-host
-# lane; here on SC4.
-# ============================================================================
-- name: "SC4 MPI Teardown tests"
-  cmd: |
-    set -o pipefail
-    # the hosts come from the hostfile SC4 provisions for this job (/etc/ttop/hostfile, as every other entry in this
-    # lane reads it); nothing in CI writes a generated/ttrun/hostfile before this entry runs
-    HOSTFILE=/etc/ttop/hostfile
-    RESOLVED_HOSTS=$(awk 'NF {print $1}' "${HOSTFILE}" 2>/dev/null | awk '!seen[$0]++' | paste -sd, -)
-    if [ -z "$RESOLVED_HOSTS" ]; then
-      echo "::error::could not resolve the hosts from ${HOSTFILE}"; exit 1
-    fi
-    echo "hosts: $RESOLVED_HOSTS"
-    # the setup action provisions passwordless ssh for the 'user' account and syncs the workspace with `ssh -l user`;
-    # reach the peers as the same account for staging, census and cleanup
-    export TEARDOWN_REMOTE_USER=user
-    # the PR's tt-run, as every other entry runs it: the image's tt-run on PATH is an older copy
-    export TEARDOWN_TTRUN="python3 ${TTRUN_PY}"
-    ./tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts "$RESOLVED_HOSTS" 2>&1 \
-      | tee "${PIPELINE_DIR}/teardown_multihost.log"
-  skus:
-    bh_sc4:
-      timeout: 15  # 6 cross-host cases (one in Phase 1); ~2 min of work plus SC4 setup/network overhead
-  owner_id: U08RRAU5E15 # Ridvan Song
+      timeout: 35  # 2 sections: 20 + 15 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
+  owner_id: U08UBDUKH6Z # Neel Nyamagoudar (heterogeneous); teardown: U08RRAU5E15 Ridvan Song
   team: scaleout
   budget_type: e2e
   sp_config: sc4

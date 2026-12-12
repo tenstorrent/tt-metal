@@ -425,8 +425,8 @@ def _l1_bytes_per_bank(device, num_pages, page_bytes):
     """What the fit check charges a ROW_MAJOR interleaved L1 tensor per bank: whole pages per
     bank at L1 alignment, rounded up to the allocator's DRAM-alignment granule."""
     num_banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
-    granule = ttnn.get_dram_alignment()
-    per_bank = -(-num_pages // num_banks) * _round_up(page_bytes, ttnn.get_l1_alignment())
+    granule = ttnn.get_dram_alignment(device)
+    per_bank = -(-num_pages // num_banks) * _round_up(page_bytes, ttnn.get_l1_alignment(device))
     return _round_up(max(per_bank, granule), granule)
 
 

@@ -1038,10 +1038,6 @@ tests:
     web_viewer_name: "Pages Sweep (Single Row)"
     bandwidth_mode: "combined"
 
-  507:
-    name: "Inline Direct Write Multicast"
-    directory: "direct_write"
-
   508:
     name: "Number of Pages Sweep for DRAM One Hop"
     directory: "dram_neighbour"
@@ -1084,11 +1080,11 @@ tests:
 
   606:
     name: "PCIe Host Write (H2D) Bandwidth Sweep"
-    directory: "device_pcie_loopback"
+    directory: "pcie_write_bw"
 
   607:
     name: "PCIe Host Read (D2H) Bandwidth Sweep"
-    directory: "device_pcie_loopback"
+    directory: "pcie_read_bw"
 
   610:
     name: "Transaction ID - Write After Read"

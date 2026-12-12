@@ -13,6 +13,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/eltwise/unary/device/unary_device_operation.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <cmath>
 #include <cstdint>
@@ -59,7 +60,8 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         case LOGICAL_XOR:
         case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
         case MUL:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case DIV: return !fast_and_approximate_mode || (a == FLOAT32 && b == FLOAT32) || (a == INT32 && b == INT32);
         // logaddexp and logaddexp2 are fused SFPU kernels templated on the destination
         // precision, so the 16-bit formats route to them as well as float32. Which body they
@@ -390,20 +392,65 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
             dtype_b);
     }
 
-    const bool is_8bit_sub = attributes.binary_op_type == BinaryOpType::SUB &&
-                             (input_tensor_a.dtype() == DataType::UINT8 || input_tensor_a.dtype() == DataType::INT8);
-    if (is_8bit_sub) {
-        TT_FATAL(input_tensor_a.device()->arch() != tt::ARCH::QUASAR, "8-bit subtract is not supported on Quasar");
+    const bool is_8bit_wrapping_op =
+        ttnn::operations::binary::utils::is_8bit_wrapping_op(attributes.binary_op_type, input_tensor_a.dtype());
+    if (is_8bit_wrapping_op) {
+        TT_FATAL(
+            input_tensor_a.device()->arch() != tt::ARCH::QUASAR,
+            "8-bit subtract and multiply are not supported on Quasar");
         const auto output_dtype =
             output_tensor.has_value() ? output_tensor->dtype() : attributes.dtype.value_or(input_tensor_a.dtype());
         TT_FATAL(
             output_dtype == input_tensor_a.dtype(),
-            "Output dtype {} must match the input dtype {} for 8-bit subtract",
+            "Output dtype {} must match the input dtype {} for 8-bit subtract and multiply",
             output_dtype,
             input_tensor_a.dtype());
         TT_FATAL(
             attributes.lhs_activations.empty() && attributes.rhs_activations.empty(),
-            "Input activations are not supported for 8-bit subtract (including subalpha)");
+            "Input activations are not supported for 8-bit subtract and multiply (including subalpha)");
+
+        std::optional<DataType> lane_dtype;
+        for (const auto& activation : attributes.post_activations) {
+            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+                const auto target_dtype = unary::utils::typecast_target_dtype(activation);
+                const bool lane_is_float = lane_dtype.has_value() && tt::tt_metal::is_floating_point(*lane_dtype);
+                const bool to_float = target_dtype == DataType::FLOAT32 || target_dtype == DataType::BFLOAT16;
+                TT_FATAL(
+                    to_float || target_dtype == (lane_is_float ? DataType::INT32 : input_tensor_a.dtype()),
+                    "Post activation cast to {} is not supported for 8-bit subtract and multiply. A cast is accepted "
+                    "only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
+                    target_dtype.value_or(DataType::INVALID),
+                    input_tensor_a.dtype());
+                if (target_dtype != input_tensor_a.dtype()) {
+                    const auto source_dtype = unary::utils::typecast_source_dtype(activation);
+                    TT_FATAL(
+                        source_dtype.has_value() &&
+                            (lane_is_float
+                                 ? (*source_dtype == DataType::FLOAT32 || *source_dtype == DataType::BFLOAT16)
+                                 : (*source_dtype == DataType::INT32 || *source_dtype == input_tensor_a.dtype())),
+                        "Post activation cast from {} is not valid here for 8-bit subtract and multiply. The value "
+                        "is {} at this point. A cast must read {}.",
+                        source_dtype.value_or(DataType::INVALID),
+                        lane_is_float ? "floating-point" : "an integer",
+                        lane_is_float ? std::string{"FLOAT32 or BFLOAT16"}
+                                      : fmt::format("INT32 or the input dtype {}", input_tensor_a.dtype()));
+                }
+                lane_dtype = target_dtype;
+            } else {
+                TT_FATAL(
+                    !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+                    "Post activation {} cannot run on a {} value of 8-bit subtract and multiply. Only casts are "
+                    "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
+                    activation.type(),
+                    lane_dtype.value_or(DataType::INT32));
+                unary::validate_integer_input_dtype({activation}, DataType::INT32);
+            }
+        }
+        TT_FATAL(
+            !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+            "Post activations of 8-bit subtract and multiply must end in an integer dtype, but they end in {}. A cast "
+            "to a floating-point dtype is accepted only when a later cast brings the value back to an integer dtype.",
+            lane_dtype.value_or(DataType::INT32));
     }
 
     // These pairs have no conversion into a UINT8 output yet, so the packer would write DEST's raw bits.
@@ -430,7 +477,8 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
         validate_activations(attributes.rhs_activations, input_tensor_b->dtype());
     }
     validate_activations(
-        attributes.post_activations, is_8bit_sub ? DataType::INT32 : attributes.dtype.value_or(input_tensor_a.dtype()));
+        attributes.post_activations,
+        is_8bit_wrapping_op ? DataType::INT32 : attributes.dtype.value_or(input_tensor_a.dtype()));
 
     if (attributes.dtype.has_value() && output_tensor.has_value()) {
         TT_FATAL(
@@ -733,6 +781,35 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
         auto* device = input_tensor_a.device();
         resolved_sub_core_grids =
             device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
+    }
+
+    // A ROW_MAJOR/TILE pair takes the tile path, whose readers treat the row-major buffer as tiles.
+    // Tile both, as ttnn::detail::invoke_binary_ng_impl does for the public ops.
+    if (input_tensor_a.layout() != input_tensor_b.layout()) {
+        const auto tiled = [&](const Tensor& t) {
+            if (t.layout() == Layout::TILE) {
+                return t;
+            }
+            return ttnn::to_layout(
+                t, Layout::TILE, std::nullopt, std::nullopt, t.is_sharded() ? std::nullopt : resolved_sub_core_grids);
+        };
+        return binary_ng(
+            tiled(input_tensor_a),
+            tiled(input_tensor_b),
+            binary_op_type,
+            output_dtype,
+            memory_config,
+            output_tensor,
+            fast_and_approximate_mode,
+            lhs_activations,
+            rhs_activations,
+            post_activations,
+            scalar_value,
+            sub_core_grids,
+            sub_device_id,
+            rtol,
+            atol,
+            equal_nan);
     }
 
     auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
