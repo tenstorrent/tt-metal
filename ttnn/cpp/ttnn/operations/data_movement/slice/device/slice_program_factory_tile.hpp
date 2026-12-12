@@ -13,7 +13,7 @@
 namespace ttnn::prim {
 
 // Returns true when a SliceTileProgramFactory program can serve another row
-// count. That needs an interleaved TILE input of rank 2 or more, an interleaved
+// count. That needs runtime_rows, an interleaved TILE input of rank 2 or more, an interleaved
 // output, unit steps, bounds given as attributes, no sub_core_grids and no
 // preallocated output. Everything that follows the shapes and bounds is then a
 // runtime argument, so the program hash leaves the input's rows and the row
