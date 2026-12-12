@@ -1932,6 +1932,10 @@
       "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
       -k "4x8sp1tp0nl2_ring_is_fsdp0 and not perf and not prod_768p and not real_weights and not ref2va"
+    # Cube sparse attention: its routing and the attention module, quick geometries only.
+    run models/tt_dit/tests/models/minimax_h3/test_block_topk_routing.py -k "4x8 and test_route_cube"
+    run models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py \
+      -k "4x8 and test_vsa_attention and cube and check and quick"
   model: minimax-h3
   skus:
     bh_sc1:

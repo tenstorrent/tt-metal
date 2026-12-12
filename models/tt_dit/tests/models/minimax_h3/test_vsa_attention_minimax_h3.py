@@ -78,6 +78,8 @@ from .vsa_oracle import VSA_INDEX_SENTINEL, coarse_output, coarse_scores, fine_a
 MIN_PCC_GIVEN_MASK = 0.999
 MIN_SELECTION_AGREEMENT = 0.998
 SPARSITY = 0.9
+# Cube sparse attention's keep ratio in test_vsa_attention (one step).
+CUBE_RATIO = 0.5
 NUM_HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
 HIDDEN_SIZE = REAL_BLOCK_CONFIG["hidden_size"]
@@ -112,9 +114,10 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
-def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
+def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int, *, diagonal: bool = False) -> torch.Tensor:
     """[H, S * nb_pad, S * nb_pad] 0/1 (local Q block rows per shard, padded global columns) -> [H, n_blocks,
-    n_blocks] bool in global block ids: the blocks the op attends, i.e. a dense row's real blocks only."""
+    n_blocks] bool in global block ids: the blocks the op attends, i.e. a dense row's real blocks only. With
+    `diagonal` (cube sparse attention) a pad block's row keeps its own block, which the op drops."""
     slot = torch.arange(geometry.sp_factor * nb_pad)
     real_slot = (slot % nb_pad) < geometry.blocks_per_shard
     rows = mask[:, real_slot] != 0
@@ -123,8 +126,11 @@ def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
     assert bool(rows[:, dense].all()), "a prefix query row is not dense"
     assert not bool(rows[:, ~dense][:, :, ~real_slot].any()), "a sparse row selects a padding column"
     kept = rows[:, :, real_slot]
-    assert not bool(kept[:, ~dense][:, :, pad].any()), "a sparse row selects a pad block"
-    assert not bool(kept[:, pad].any()), "a pad block's query row keeps a block"
+    pad_rows = kept[:, pad]
+    if diagonal:
+        pad_rows = pad_rows & ~torch.eye(pad.numel(), dtype=torch.bool)[pad]
+    assert not bool(kept[:, ~dense & ~pad][:, :, pad].any()), "a sparse row selects a pad block"
+    assert not bool(pad_rows.any()), "a pad block's query row keeps a block"
     return kept & ~pad
 
 
@@ -622,7 +628,7 @@ VSA_MIN_SPEEDUP = {
     ],
 )
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
-@pytest.mark.parametrize("attention", ["dense", "vsa", "vsa_vs_dense"])
+@pytest.mark.parametrize("attention", ["dense", "vsa", "cube", "vsa_vs_dense"])
 def test_vsa_attention(
     mesh_device,
     sp_axis,
@@ -692,6 +698,8 @@ def _time_attention(
     request,
 ) -> float | None:
     """`dense` runs the same request at the same rung without VSA, for comparison; it has no oracle, so perf only.
+    `cube` is cube sparse attention at CUBE_RATIO: no gate (the reference's gate is zero, so its coarse term drops
+    out), checked on the device's own selection, which must hold every scored query block's own block.
     Returns the warm-run median (perf only).
 
     Every run logs one ``VSA_ATTENTION_RESULT`` line (arch, mesh, test id, arm, rows, prefix share, padded length, the
@@ -700,7 +708,9 @@ def _time_attention(
     """
     if attention == "dense" and not perf_only:
         pytest.skip("the oracle is VSA; dense attention correctness is test_minimax_h3_attention")
-    vsa = attention == "vsa"
+    vsa, cube = attention == "vsa", attention == "cube"
+    sparse = vsa or cube
+    topk_ratios = (CUBE_RATIO,) if cube else None
     sp = tuple(mesh_device.shape)[sp_axis]
     tp = tuple(mesh_device.shape)[tp_axis]
     if isinstance(prefix_segments, CampaignCase):
@@ -716,7 +726,7 @@ def _time_attention(
             prefix_segments, grid = LOGGED_LAYOUTS[(case.name, case.seconds)]
     seq_len = sum(prefix_segments) + math.prod(grid)
     if rung is None:  # campaign case: the pipeline pads VSA to its tiles' minimum, dense to the packed length
-        rung = padded_sequence_length(vsa_min_padded_len(prefix_segments, grid, sp) if vsa else seq_len, sp)
+        rung = padded_sequence_length(vsa_min_padded_len(prefix_segments, grid, sp) if sparse else seq_len, sp)
     else:
         assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
     logger.info(
@@ -731,8 +741,10 @@ def _time_attention(
     randomize_norm_weights(torch_model)
     torch_model.eval()
     gate_weight = 0.02 * torch.randn(NUM_HEADS * HEAD_DIM, HIDDEN_SIZE)
+    if cube:
+        gate_weight = torch.zeros_like(gate_weight)
     state = dict(torch_model.state_dict())
-    if vsa:
+    if sparse and not cube:
         state["to_gate_compress.weight"] = gate_weight
 
     rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
@@ -755,12 +767,12 @@ def _time_attention(
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
         is_fsdp=is_fsdp,
-        vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY) if vsa else None,
+        vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY, topk_ratios=topk_ratios) if sparse else None,
     )
     tt_model.load_torch_state_dict(state)
 
     host_ms = {}
-    if vsa:
+    if sparse:
         geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
         prepass = VSAPrepass(
             rung=rung,
@@ -771,8 +783,9 @@ def _time_attention(
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
             sp_axis=sp_axis,
+            topk_ratios=topk_ratios,
         )
-        prepass.update(geometry, traced=False)
+        prepass.update(geometry, traced=False, topk_ratio=CUBE_RATIO if cube else None)
         tt_model.set_vsa_prepass(prepass)
 
         if not perf_only:
@@ -798,7 +811,7 @@ def _time_attention(
         host_ms["build_vsa_geometry"] = (time.perf_counter() - t0) * 1e3
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
-        prepass.update(geometry, traced=False)
+        prepass.update(geometry, traced=False, topk_ratio=CUBE_RATIO if cube else None)
         host_ms["prepass.update"] = (time.perf_counter() - t0) * 1e3
         t0 = time.perf_counter()
         tt_model.set_vsa_prepass(prepass)
@@ -905,13 +918,21 @@ def _time_attention(
     )
     out = geometry.unpack_rows(out.reshape(geometry.padded_len, HIDDEN_SIZE).float())
 
-    device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad)
+    device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad, diagonal=cube)
     scored_rows = (geometry.valid_counts > 0) & ~geometry.is_exempt
     # Unscored rows (exempt and pad query blocks) keep the oracle's dense rows; the module computes the exempt rows
     # densely outside the fine op.
     given_kept = oracle_kept.clone()
     given_kept[:, scored_rows] = device_kept[:, scored_rows]
     pcc_given_mask = _pcc(out, reference(given_kept))
+    if cube:
+        # The oracle selects at VSA's sparsity, not the cube count, so only the module's numerics on its own mask are
+        # comparable; the forced diagonal is checked directly.
+        own = torch.nonzero(scored_rows).reshape(-1)
+        assert bool(device_kept[:, own, own].all()), "a scored query block does not keep its own block"
+        logger.info(f"cube {CUBE_RATIO} at rung {rung}: pcc_given_mask {pcc_given_mask:.6f}")
+        assert pcc_given_mask >= MIN_PCC_GIVEN_MASK, pcc_given_mask
+        return
     pcc_independent = _pcc(out, reference(oracle_kept))
 
     device_scored = device_kept[:, scored_rows][:, :, geometry.is_candidate]

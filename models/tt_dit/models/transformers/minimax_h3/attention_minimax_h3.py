@@ -211,10 +211,11 @@ class MiniMaxH3Attention(Module):
         self.rope_trans_mat = bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
 
         # VSA (video sparse attention): selected when a config is given and a geometry-bound pre-pass is set
-        # (`set_vsa_prepass`). The sequence must then be in that geometry's tile order.
+        # (`set_vsa_prepass`). The sequence must then be in that geometry's tile order. Cube sparse attention
+        # (`vsa_config.topk_ratios`) shares the path but has no coarse branch, so no gate.
         self.vsa_config = vsa_config
         self.vsa_prepass: VSAPrepass | None = None
-        if vsa_config is not None:
+        if vsa_config is not None and vsa_config.coarse:
             # Column fracturing hands device d heads [d*n_local, (d+1)*n_local), the heads of its V shard.
             self.to_gate_compress = ColParallelLinear(
                 hidden_size,
@@ -303,7 +304,7 @@ class MiniMaxH3Attention(Module):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")
 
-        if self.vsa_config is not None:
+        if self.vsa_config is not None and self.vsa_config.coarse:
             if "to_gate_compress.weight" not in state:
                 # The base H3 checkpoint carries no gate; a zero gate makes the coarse branch contribute nothing.
                 state["to_gate_compress.weight"] = torch.zeros(self.inner_dim, self.hidden_size)
@@ -687,7 +688,7 @@ class MiniMaxH3Attention(Module):
         # The packed sequence is one attention document and logical_n masks the pad tail, so no mask.
         exp_program_config = self._exp_sdpa_program_config(q_BHNE.shape[2])
         if self.vsa_prepass is not None:
-            routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
+            routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE, coarse=self.vsa_config.coarse)
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])

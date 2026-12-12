@@ -192,8 +192,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
                 self._add_delta(state, key, tensor.float(), generator)
                 dense += 1
                 continue
-            # Sets are VSA gates, which the checkpoint lacks; without `vsa_config` nothing consumes them.
-            if self.vsa_config is None:
+            # Sets are VSA gates, which the checkpoint lacks; without `vsa_config`, or with cube sparse attention (no
+            # coarse branch), nothing consumes them.
+            if self.vsa_config is None or not self.vsa_config.coarse:
                 skipped += 1
                 continue
             state[key] = tensor

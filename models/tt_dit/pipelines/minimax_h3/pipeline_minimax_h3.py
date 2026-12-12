@@ -910,7 +910,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         evicts the video VAE."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
-        # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
+        # whole packed sequence in VSA tile order. t2va / fl2va layouts only. `MiniMaxH3VSAConfig(topk_ratios=...)`
+        # runs cube sparse attention on the same path.
         self.vsa_config = vsa_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
@@ -1998,8 +1999,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         register(self._audio_decoder, self._audio_decoder_spec())
 
     def _transformer_spec(self) -> dict:
-        # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
-        vsa = "_vsa" if self.vsa_config else ""
+        # VSA adds the zero-init `to_gate_compress` weights, so it caches apart; cube sparse attention has no gate.
+        vsa = "_vsa" if self.vsa_config is not None and self.vsa_config.coarse else ""
         return {
             "model_name": MODEL_NAME,
             "subfolder": f"{self.transformer_subfolder}_{self._dit_weight_mode()}{vsa}",
@@ -3335,6 +3336,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self.trace_denoise and not state.warm:
             self.release_traces()
 
+        def cube_ratio(step: int) -> float | None:
+            """Cube sparse attention's keep ratio for `step`; None otherwise. Only the routing buffers change
+            between steps, so the rung's trace replays for every ratio."""
+            if vsa_geometry is None or self.vsa_config.coarse:
+                return None
+            return self.vsa_config.topk_ratio(step, len(timesteps))
+
         if vsa_geometry is not None:
             if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
                 state.vsa_prepass = VSAPrepass(
@@ -3346,8 +3354,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     mesh_device=self.mesh_device,
                     ccl_manager=self.ccl_manager,
                     sp_axis=self.sp_axis,
+                    topk_ratios=self.vsa_config.topk_ratios,
                 )
-            state.vsa_prepass.update(vsa_geometry, traced=traced)
+            state.vsa_prepass.update(vsa_geometry, traced=traced, topk_ratio=cube_ratio(0))
             transformer.set_vsa_prepass(state.vsa_prepass)
 
         t_rope = time.time()
@@ -3574,6 +3583,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     ttnn.add_(self._tt_audio.value, audio_velocity)
                     if i + 1 < len(timesteps):
                         upload_levels(step_levels(i + 1))
+                        if cube_ratio(i + 1) is not None:
+                            state.vsa_prepass.set_topk_ratio(cube_ratio(i + 1), traced=traced)
                     ttnn.synchronize_device(self.mesh_device)
                     if ttnn.using_distributed_env():
                         ttnn.distributed_context_barrier()
