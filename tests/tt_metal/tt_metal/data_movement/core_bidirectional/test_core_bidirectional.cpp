@@ -10,6 +10,7 @@
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
@@ -73,7 +74,58 @@ bool run_dm(distributed::MeshDevice& mesh_device, const CoreBidirectionalConfig&
 
     std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/core_bidirectional/kernels/";
 
-    if (test_config.same_kernel) {
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        // Quasar has no legacy kernels: the same kernels as a Metal 2.0 program, with named compile-time args.
+        Group<KernelSpec> kernels;
+        if (test_config.same_kernel) {
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"sender_and_requestor"},
+                .source = kernels_dir + "sender_and_requestor_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_write_addr", l1_base_write_address},
+                     {"l1_local_read_addr", l1_base_read_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                     {"write_vc", test_config.write_vc}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+        } else {
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"sender"},
+                .source = kernels_dir + "sender_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_write_addr", l1_base_write_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                     {"write_vc", test_config.write_vc}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"requestor"},
+                .source = kernels_dir + "requestor_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_read_addr", l1_base_read_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+        }
+        WorkUnitSpec work_unit{.name = "master_wu", .target_nodes = test_config.master_core_coord};
+        for (const auto& kernel : kernels) {
+            work_unit.kernels.push_back(kernel.unique_id);
+        }
+        program = Program(
+            mesh_device, ProgramSpec{.name = "core_bidirectional_test", .kernels = kernels, .work_units = {work_unit}});
+    } else if (test_config.same_kernel) {
         // Sender and Requestor Kernel
 
         std::string sender_and_requestor_kernel_filename = "sender_and_requestor.cpp";
