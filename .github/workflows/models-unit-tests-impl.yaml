@@ -245,7 +245,7 @@ jobs:
       - name: 🤖 AI job summary
         if: always() && !cancelled()
         continue-on-error: true
-        uses: tenstorrent/tt-github-actions/.github/actions/ai_summary/job@main
+        uses: tenstorrent/tt-github-actions/.github/actions/ai_summary/job@5f18fe6f86d825c87924d5559ac442ac7eca534f
         with:
           config: |
             {
