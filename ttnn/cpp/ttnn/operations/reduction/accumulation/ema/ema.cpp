@@ -15,6 +15,12 @@ Tensor ema(
     std::optional<CoreGrid> core_grid,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config) {
+    // device() is dereferenced below, before the device op validates.
+    TT_FATAL(
+        input_tensor.storage_type() == StorageType::DEVICE,
+        "ema: input tensor must be on device, got storage type: {}",
+        input_tensor.storage_type());
+    TT_FATAL(input_tensor.is_allocated(), "ema: input tensor is not allocated");
     auto grid_size = core_grid.value_or(CoreGrid(0, 0)).to_CoreCoord();
     auto output_mem_config = memory_config.value_or(input_tensor.memory_config());
     auto kernel_config = init_device_compute_kernel_config(

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cmath>
+#include <string_view>
 #include <utility>
 
 #include "ttnn/operations/transformer/sdpa/sdpa.hpp"
@@ -30,6 +31,26 @@ std::optional<ttnn::Tensor> drop_if_empty(const std::optional<ttnn::Tensor>& t) 
     }
     return t;
 }
+
+// Every SDPA entry point dereferences q.device()->arch() (verify_numerical_configuration) before the
+// device op validates. V is optional: the MLA modes pass K only.
+void check_qkv_on_device(
+    std::string_view op_name, const ttnn::Tensor& q, const ttnn::Tensor& k, const ttnn::Tensor* v = nullptr) {
+    auto check = [&](std::string_view which, const ttnn::Tensor& t) {
+        TT_FATAL(
+            t.storage_type() == StorageType::DEVICE,
+            "{}: {} must be on device, got storage type: {}",
+            op_name,
+            which,
+            t.storage_type());
+        TT_FATAL(t.is_allocated(), "{}: {} is not allocated", op_name, which);
+    };
+    check("Q", q);
+    check("K", k);
+    if (v != nullptr) {
+        check("V", *v);
+    }
+}
 }  // namespace
 
 ttnn::Tensor scaled_dot_product_attention(
@@ -49,6 +70,7 @@ ttnn::Tensor scaled_dot_product_attention(
     const std::optional<ttnn::Tensor>& windowed_q_token_offset_tensor,
     bool output_concat_heads,
     const std::optional<ttnn::Tensor>& attn_mask_block_map) {
+    check_qkv_on_device("scaled_dot_product_attention", input_tensor_q, input_tensor_k, &input_tensor_v);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -116,6 +138,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     std::optional<uint32_t> sliding_window_size,
     const std::optional<ttnn::Tensor>& attention_sink) {
+    check_qkv_on_device("chunked_scaled_dot_product_attention", input_tensor_q, input_tensor_k, &input_tensor_v);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -157,6 +180,7 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     std::optional<uint32_t> sliding_window_size,
     const std::optional<ttnn::Tensor>& attention_sink) {
+    check_qkv_on_device("chunked_scaled_dot_product_attention", input_tensor_q, input_tensor_k, &input_tensor_v);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -477,6 +501,11 @@ ttnn::Tensor flash_mla_prefill(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<ttnn::operations::transformer::SDPAProgramConfig> program_config,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config) {
+    check_qkv_on_device(
+        "flash_mla_prefill",
+        input_tensor_q,
+        input_tensor_k,
+        input_tensor_v.has_value() ? &input_tensor_v.value() : nullptr);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -510,6 +539,7 @@ ttnn::Tensor chunked_flash_mla_prefill(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<ttnn::operations::transformer::SDPAProgramConfig> program_config,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config) {
+    check_qkv_on_device("chunked_flash_mla_prefill", input_tensor_q, input_tensor_k);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -546,6 +576,8 @@ ttnn::Tensor ring_distributed_scaled_dot_product_attention(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<ttnn::Tensor>& page_table,
     std::optional<int64_t> chunk_start_idx) {
+    check_qkv_on_device(
+        "ring_distributed_scaled_dot_product_attention", input_tensor_q, input_tensor_k, &input_tensor_v);
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
