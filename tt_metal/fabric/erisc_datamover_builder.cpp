@@ -1474,6 +1474,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
     named_args["ETH_TXQ_SEQ_UPDATE_TIMEOUT"] = this->eth_txq_seq_update_timeout;
+    named_args["ETH_FEC_DECODER_BYPASS"] = this->eth_fec_decoder_bypass ? 1 : 0;
+    named_args["ETH_TXQ_RESEND_TIMEOUT"] = this->eth_txq_resend_timeout;
     named_args["FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR"] = this->fuse_receiver_flush_and_completion_ptr;
     named_args["ENABLE_DEADLOCK_AVOIDANCE"] = final_enable_deadlock_avoidance ? 1 : 0;
     if (final_enable_deadlock_avoidance) {
@@ -2372,6 +2374,11 @@ void FabricEriscDatamoverBuilder::set_wait_for_host_signal(bool wait_for_host_si
 
 void FabricEriscDatamoverBuilder::set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType type) {
     this->firmware_context_switch_type = type;
+}
+
+void FabricEriscDatamoverBuilder::set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles) {
+    this->eth_fec_decoder_bypass = bypass;
+    this->eth_txq_resend_timeout = txq_resend_timeout_cycles;
 }
 
 void FabricEriscDatamoverBuilder::set_eth_txq_seq_update_timeout(uint32_t cycles) {

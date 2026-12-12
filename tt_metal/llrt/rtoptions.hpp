@@ -413,6 +413,9 @@ class RunTimeOptions {
     // Enable fabric VC2 (neighbour exchange, single-hop)
     bool enable_fabric_vc2 = false;
 
+    // EXPERIMENTAL (Blackhole): bypass the Ethernet RX FEC decoder on fabric links while the fabric runs
+    bool fabric_eth_fec_decoder_bypass = false;
+
     // Add a host_rdma sender channel to every fabric router's VC0 (host-initiated RDMA)
     bool enable_fabric_host_rdma = false;
 
@@ -1072,6 +1075,8 @@ public:
 
     // Fabric VC2 enable
     bool get_enable_fabric_vc2() const { return enable_fabric_vc2; }
+    bool get_fabric_eth_fec_decoder_bypass() const { return fabric_eth_fec_decoder_bypass; }
+    void set_fabric_eth_fec_decoder_bypass(bool enable) { fabric_eth_fec_decoder_bypass = enable; }
     void set_enable_fabric_vc2(bool enable) { enable_fabric_vc2 = enable; }
 
     // Fabric host_rdma sender channel enable

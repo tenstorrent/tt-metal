@@ -114,6 +114,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_TRIMMING_PROFILE,                   // Path to channel trimming profile YAML for import
     TT_METAL_FABRIC_TRIMMING_OVERRIDE,                  // Path to channel trimming global override YAML
     TT_METAL_ENABLE_FABRIC_VC2,                         // Enable fabric VC2 (neighbour exchange)
+    TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS,             // Bypass the Ethernet RX FEC decoder on fabric links
     TT_METAL_ENABLE_FABRIC_HOST_RDMA,                   // Enable the host_rdma sender channel (host-injected traffic)
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
@@ -950,6 +951,17 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_VC2=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_VC2: this->enable_fabric_vc2 = true; break;
+
+        // TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS
+        // EXPERIMENTAL (Blackhole): while the fabric runs, each router bypasses its Ethernet link's RX FEC decoder
+        // (about 110 ns less per link crossed) and shortens its TX queues' resend timeout so a frame the decoder no
+        // longer corrects is resent after ~3 us instead of ~30 us. The firmware's values are restored at fabric
+        // teardown. Errors are no longer corrected, only detected and resent; use on links known to be clean.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS=1
+        case EnvVarID::TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS:
+            this->fabric_eth_fec_decoder_bypass = is_env_enabled(value);
+            break;
 
         // TT_METAL_ENABLE_FABRIC_HOST_RDMA
         // Enables host-initiated RDMA over the fabric.
