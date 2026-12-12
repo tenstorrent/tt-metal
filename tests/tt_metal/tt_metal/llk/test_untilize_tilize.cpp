@@ -1267,6 +1267,15 @@ static void run_quasar_tilize_untilize_test(
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
             src_vec[i] = (static_cast<std::uint32_t>((2 * i) + 1) << 16) | static_cast<std::uint32_t>(2 * i);
         }
+    } else if (input_data_format == tt::DataFormat::Float32 && output_data_format == tt::DataFormat::Float16_b) {
+        // Float32 packed down to Float16_b: every datum is a distinct bfloat16 value stored in the upper half of a
+        // float32 (0x3F80 = 1.0, counting up, all finite), so the conversion drops only zero bits and the golden does
+        // not depend on the packer's rounding mode.
+        src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
+        ASSERT_LT(src_vec.size(), 0x7F80u - 0x3F80u);
+        for (std::uint32_t i = 0; i < src_vec.size(); i++) {
+            src_vec[i] = (0x3F80u + i) << 16;
+        }
     } else if (input_data_format == tt::DataFormat::Float32) {
         src_vec.resize(src_dram_buffer_size / sizeof(std::uint32_t));
         for (std::uint32_t i = 0; i < src_vec.size(); i++) {
@@ -1377,6 +1386,18 @@ static void run_quasar_tilize_untilize_test(
         for (auto i = 0; i < golden_unpacked.size(); i++) {
             golden[i] = std::bit_cast<std::uint32_t>(static_cast<float>(golden_unpacked[i]));
         }
+    }
+
+    if (!promotes_8bit_to_dest_width && output_data_format == tt::DataFormat::Float16_b &&
+        input_data_format == tt::DataFormat::Float32) {
+        // Float32 golden narrowed to Float16_b: the source holds bfloat16 values in the upper halves (above), so each
+        // conversion is exact, and two data share a result word.
+        std::vector<bfloat16> golden_bf16;
+        golden_bf16.reserve(golden.size());
+        for (auto word : golden) {
+            golden_bf16.push_back(bfloat16(std::bit_cast<float>(word)));  // exact: the low 16 bits are zero
+        }
+        golden = pack_vector<std::uint32_t, bfloat16>(golden_bf16);
     }
 
     ASSERT_EQ(golden.size(), result_vec.size());
