@@ -649,6 +649,10 @@ class MtpV2Model(Qwen4Model):
         pidx = self.pidx
         if pidx is not None and any(m.chain.pidx is not pidx for m in qsa):
             raise ValueError("paged index: a QSA layer was built without the model's PagedIdx")
+        if pidx is not None and len(pidx.pools) == len(qsa):
+            pidx.layers = len(
+                qsa
+            )  # a truncated model (--layers N): the chain count is what was built, 11 only on the full model
         # the scorer's row is padded to whole S1 chunks: the block map covers those columns (masked top-k picks gather in range)
         width = m0.shape.block_rows if pidx is None else paged_idx.s1_width(m0.shape.block_rows)
         fold = (

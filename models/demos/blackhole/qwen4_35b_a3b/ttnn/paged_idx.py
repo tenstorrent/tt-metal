@@ -76,12 +76,9 @@ def check_options(o) -> None:
     """Every refusal of what the paged index does not cover, at option time (before the multi-minute boot).  ``o`` = ``ModelOptions`` after ``paged`` was built."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv, qsa_flag
 
-    if v2_enabled():
-        if not enabled():
-            raise ValueError(f"{V2_ENV}=1 needs {ENV}=1")
-        raise ValueError(
-            f"{V2_ENV}=1: the S1.v2 scorer is refused until its kernel audit lands (c-idx/AUDIT_IDX_S1V2.md); unset it"
-        )
+    if v2_enabled() and not enabled():
+        raise ValueError(f"{V2_ENV}=1 needs {ENV}=1")
+    # PROVISIONAL (D-629, user order "the round times are huge"): {V2_ENV}=1 = the S1.v2 lane-bound scorer + the TK2 two-stage top-k, wired UNAUDITED (c-idx/AUDIT_IDX_S1V2.md and the TK2 / K3 audits are not done)
     if not enabled():
         return
     if getattr(o, "paged", None) is None:
@@ -98,13 +95,18 @@ def check_options(o) -> None:
         raise ValueError(f"{ENV}=1 needs MTP k = 1, got {o.mtp_k}")
 
 
-def topk(sc, k: int, *, valid_length=None, tier=None):
+def topk(sc, k: int, *, valid_length=None, tier=None, tk2=None, valid=None):
     """THE top-k seam: every index top-k of the model (decode, cold prefill, prefix-hit restore) goes through here, so one tier runs one selection op.  ``sc`` = the score tensor as the stock op takes it
     (decode: bf16 RM ``[1,1,32,W]``, W = ``s1_width``; prefill: ``[1,1,Sq,block_rows]``); returns uint32 RM ids ``[..., k]`` (masked picks may be 0xFFFFFFFF or any masked column: callers drop them with
     ``keep_bits`` / ``valid_length``).  ``valid_length`` (an int, prefill) is forwarded only when given.  ``tier`` is reserved for the two-stage top-k (TK2, D's flag): None = the stock op.
     """
+    if (
+        tier == "tk2"
+    ):  # decode with S1.v2: sc = the shared score buffer [lanes, 1, 1, W]; tk2 = (TopkTwoStage, out [lanes, 1, 1, 512]); valid = [lanes, 1] u32 (the scorer's valid_rows)
+        obj, out = tk2
+        return obj(sc, valid, out)
     if tier not in (None, "stock"):
-        raise ValueError(f"top-k tier {tier!r}: only the stock op is wired (TK2 hooks land with D's flag)")
+        raise ValueError(f"top-k tier {tier!r}: only the stock op and 'tk2' are wired")
     kw = {} if valid_length is None else dict(valid_length=valid_length)
     return ttnn.experimental.topk_large_indices(sc, k=k, **kw)
 
@@ -299,6 +301,29 @@ class PagedIdx:
         if self._score[0] != key:
             raise RuntimeError(f"paged index: score buffer is {self._score[0]}, a chain asked for {key}")
         return self._score[1]
+
+    def tk2(self, dev, lanes: int, width: int):
+        """The shared persistent two-stage top-k ``(TopkTwoStage, out [lanes, 1, 1, 512] u32)`` of the S1.v2 decode (``V2_ENV``): created by the first chain at build (before any capture), memoized like ``score_buf``."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.topk_two_stage import TopkTwoStage
+
+        key = (int(lanes), int(width))
+        collect = (self._pass() or ("",))[0] == "collect"
+        self._event("tk2", key, "memo" if getattr(self, "_tk2", None) is not None else "upload")
+        if getattr(self, "_tk2", None) is None:
+            obj = TopkTwoStage(dev, width=key[1], users=key[0])
+            out = ttnn.from_torch(
+                torch.zeros(key[0], 1, 1, 512, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if collect:
+                return obj, out
+            self._tk2 = (key, obj, out)
+        if self._tk2[0] != key:
+            raise RuntimeError(f"paged index: TK2 is {self._tk2[0]}, a chain asked for {key}")
+        return self._tk2[1], self._tk2[2]
 
     def attach(self, chain) -> None:
         """Before ``freeze``: the chain's pool must be one of ours (the chain built it through ``alloc_pool``), and it gets the table."""

@@ -1093,6 +1093,20 @@ class QsaChipStock:
 
         def mask_topk():
             if self.pidx is not None:  # IDX: the one top-k seam (the scorer masked the columns >= valid_rows with NEG)
+                if (
+                    paged_idx.v2_enabled()
+                ):  # TK2: [nl, 1, 1, 512] ids per lane -> [1, 1, 32, 512] (dead rows: zeros, never read)
+                    ids = paged_idx.topk(
+                        T["sel"],
+                        s.topk,
+                        tier="tk2",
+                        tk2=self.pidx.tk2(self.dev, self.nl, self.s1_width),
+                        valid=I["valid_rows"],
+                    )
+                    r = ttnn.reshape(ids, (1, 1, self.nl, s.topk))
+                    T["ids"] = ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], 0, memory_config=DRAM)
+                    T.pop("sel", None)  # the shared score buffer: never freed
+                    return
                 T["ids"] = paged_idx.topk(T["sel"], s.topk)
                 self._free("sel")
                 return
@@ -1357,10 +1371,14 @@ class QsaChipStock:
                     lanes=self.nl,
                     row0=self.row0,
                     segments=1,
+                    lane_bound=paged_idx.v2_enabled(),  # S1.v2: every lane scored over its OWN live chunks (TK2 clamps its read to the same bound)
                 )
                 self._free("iqr")
 
             def f_s1_sel():  # [nl, 1, 1, W] (the shared persistent score buffer: never freed here) -> [1, 1, 32, W], the rows of the stock top-k (dead rows: zeros, their ids are never read)
+                if paged_idx.v2_enabled():  # TK2 takes the [nl, 1, 1, W] rows as they are
+                    T["sel"] = T.pop("scores")
+                    return
                 r = ttnn.reshape(T.pop("scores"), (1, 1, self.nl, self.s1_width))
                 T["sel"] = ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], 0.0, memory_config=DRAM)
 
