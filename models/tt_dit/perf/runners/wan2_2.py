@@ -14,6 +14,7 @@ accuracy_mode keys (tt side):
   weight_dtype, activation_dtype, math_fidelity, fp32_dest_acc, and ring_sdpa with input_dtype,
   math_fidelity, fp32_dest_acc. Dtypes are ttnn names ("bfloat16", "bfloat8_b"); fidelities are
   MathFidelity names ("LoFi", "HiFi2"). A layer left out keeps the default (bf16, HiFi2).
+  ffn_ff1 also takes output_dtype, the dtype of the ff1 -> ff2 intermediate (e.g. "bfloat8_b").
 - `dbcache`: `null` for no step caching, a `DBCacheConfig` dict for both experts, or
   `{"high_noise": {...}, "low_noise": {...}}`. Left out, the pipeline default applies, which caches
   i2v and not t2v, so configs should always state it.
@@ -65,6 +66,7 @@ LINEAR_LAYERS = (
     "ffn_ff2",
 )
 LINEAR_FIELDS = frozenset({"weight_dtype", "activation_dtype", "math_fidelity", "fp32_dest_acc"})
+FF1_FIELDS = LINEAR_FIELDS | {"output_dtype"}  # output_dtype: the ff1 -> ff2 intermediate
 SDPA_FIELDS = frozenset({"input_dtype", "math_fidelity", "fp32_dest_acc"})
 DBCACHE_EXPERTS = frozenset({"high_noise", "low_noise"})
 
@@ -113,6 +115,8 @@ def _validate_quant(quant: Any, where: str) -> None:
     for layer, settings in quant.items():
         if layer == "ring_sdpa":
             allowed = SDPA_FIELDS
+        elif layer == "ffn_ff1":
+            allowed = FF1_FIELDS
         elif layer in LINEAR_LAYERS:
             allowed = LINEAR_FIELDS
         else:
