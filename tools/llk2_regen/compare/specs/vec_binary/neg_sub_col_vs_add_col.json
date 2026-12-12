@@ -1,0 +1,85 @@
+{
+ "name": "vec_binary_neg_sub_col_vs_add_col",
+ "pattern": "eltwise",
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    384
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "denorm"
+    ]
+   },
+   "role": "tile"
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_binary_op.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32",
+   "1": "UnpackToDestFp32"
+  },
+  "named_compile_args": {
+   "chunk": 3
+  },
+  "defines": {
+   "VB_SUB": "1",
+   "VB_BCAST_COL": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_binary_op_llk2.cpp",
+  "named_compile_args": {
+   "chunk": 3,
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "VB_BCAST_COL": "1",
+   "VB_ADD": "1",
+   "LLK2_DEST_FP32": "1"
+  }
+ },
+ "golden": "x0 - x1[..., :, :1].repeat(1, 1, 2, 1)",
+ "tolerance_class": "sfpu"
+}
