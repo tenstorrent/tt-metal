@@ -508,6 +508,13 @@ class PackReconfig(Enum):
     Relu = "Relu"
 
 
+class PackBlockMethod(Enum):
+    """How the tiny-tile block test packs one DEST block to L1 (Blackhole only)."""
+
+    BlockContiguous = "BlockContiguous"
+    PerTile = "PerTile"
+
+
 class PackerReluType(Enum):
     """
     Relu activation function types for packer operations.

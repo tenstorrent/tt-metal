@@ -33,6 +33,7 @@ from .llk_params import (
     MathFidelity,
     MathOperation,
     NarrowTile,
+    PackBlockMethod,
     PackerReluType,
     PackReconfig,
     PackUntilizeBenchmark,
@@ -2522,6 +2523,20 @@ class PACK_RECONFIG(TemplateParameter):
         return (
             f"enum class PackReconfig {{ {members} }};\n"
             f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
+        )
+
+
+@dataclass
+class PACK_BLOCK_METHOD(TemplateParameter):
+    """Tiny-tile block pack: one _llk_pack_block_contiguous_ call or the per-tile _llk_pack_ baseline."""
+
+    pack_block_method: PackBlockMethod = PackBlockMethod.BlockContiguous
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackBlockMethod)
+        return (
+            f"enum class PackBlockMethod {{ {members} }};\n"
+            f"constexpr PackBlockMethod PACK_BLOCK_METHOD = PackBlockMethod::{self.pack_block_method.name};"
         )
 
 

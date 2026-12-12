@@ -1577,7 +1577,7 @@ PERF_TEST_SCHEMAS = {
         "column_defaults": {"pack_reconfig": "PackReconfig.No"},
     },
     "perf_pack_tiny_tile_block": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dst_index",
@@ -1606,14 +1606,17 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_block_method",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_pack_tiny_tile_block": "perf_pack_tiny_tile_block"},
+        # A baseline without the column packed each block with _llk_pack_block_contiguous_.
+        "column_defaults": {"pack_block_method": "PackBlockMethod.BlockContiguous"},
     },
     "perf_pack_tiny_tile_reconfig": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dst_index",
@@ -1642,6 +1645,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_block_method",
             "tile_cnt",
             "unpack_to_dest",
         ],
@@ -1649,6 +1653,8 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_pack_tiny_tile_reconfig": "perf_pack_tiny_tile_reconfig"
         },
+        # The reconfig kernel always packs with _llk_pack_block_contiguous_.
+        "column_defaults": {"pack_block_method": "PackBlockMethod.BlockContiguous"},
     },
     "perf_pack_untilize": {
         "version": 7,
