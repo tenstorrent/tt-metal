@@ -25,6 +25,9 @@ struct SliceParams {
     // Only the tensor-args overload sets this. The span overload has already rescaled in slice.cpp and
     // leaves it false: rescaling again against the input's padded shape is not idempotent.
     bool output_mem_config_inherited = false;
+    // Opts an interleaved tile slice into the program that serves every row
+    // count (slice_tile_program_is_row_free).
+    bool runtime_rows = false;
 };
 
 struct SliceInputs {
