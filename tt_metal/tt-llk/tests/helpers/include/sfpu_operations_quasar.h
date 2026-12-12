@@ -203,6 +203,8 @@ inline void dispatch_dest_float_layout(const DataFormat family, Fn&& fn)
 
 // SFPU_COMPUTE_API_KERNELS (set by the test) sends exp and float ADD through calculate_exponential / calculate_sfpu_binary,
 // the kernels exp_tile / add_binary_tile call (HW-implied Dest format). Without it they go through the op types.
+// It also sends sigmoid and silu through the init-function overload of llk_math_eltwise_unary_sfpu_init (sigmoid_init as
+// init_func) and calculate_sigmoid / calculate_silu.
 #ifdef SFPU_COMPUTE_API_KERNELS
 inline constexpr bool kComputeApiKernels = true;
 #else
@@ -338,10 +340,23 @@ void init_unary_sfpu_operation_quasar()
     {
         init_signbit();
     }
-    else if constexpr (is_isinf_isnan_op(OPERATION))
+    else if constexpr (is_isinf_isnan_op(OPERATION) || OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu)
     {
-        // What SFPU_UNARY_INIT(<op>) expands to in the Compute API's *_tile_init, so the bare init's dispatch to isinf_isnan_init is what runs.
-        ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>();
+        if constexpr (kComputeApiKernels && (OPERATION == SfpuType::sigmoid || OPERATION == SfpuType::silu))
+        {
+            // signbit's init overwrites macro sequence 0 with a sequence the sigmoid / silu macro cannot work from (and rewrites the
+            // macro control register). The test therefore fails unless the overload init below programs the macro itself, whatever
+            // ran before it in the module.
+            init_signbit();
+            // The init-function overload, with sigmoid_init as init_func: it programs the SFPLOADMACRO sequence (sigmoid_silu_macro_init) before init_func.
+            ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>([] { ckernel::sfpu::sigmoid_init<false>(); });
+        }
+        else
+        {
+            // What SFPU_UNARY_INIT(<op>) expands to in the Compute API's *_tile_init, so the bare init's dispatch to isinf_isnan_init or
+            // sigmoid_silu_macro_init is what runs.
+            ::ckernel::llk_math_eltwise_unary_sfpu_init<OPERATION>();
+        }
     }
     else if constexpr (OPERATION == SfpuType::typecast)
     {
@@ -997,11 +1012,25 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::sigmoid)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_sigmoid_, (ITERATIONS), dst_index, vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_sigmoid, (ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_sigmoid_, (ITERATIONS), dst_index, vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::silu)
     {
-        SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_silu_, (ITERATIONS), dst_index, vector_mode);
+        if constexpr (kComputeApiKernels)
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_silu, (ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, _calculate_silu_, (ITERATIONS), dst_index, vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::rsqrt)
     {

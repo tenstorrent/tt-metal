@@ -624,6 +624,8 @@ class SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE(TemplateParameter):
 class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
     """Quasar: run exp / float ADD through ``calculate_exponential`` / ``calculate_sfpu_binary``, the
     kernels ``exp_tile`` / ``add_binary_tile`` call (HW-implied Dest format), not the op types.
+    Sigmoid and silu go through the init-function overload of ``llk_math_eltwise_unary_sfpu_init``
+    (``sigmoid_init`` as ``init_func``) and ``calculate_sigmoid`` / ``calculate_silu``.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """

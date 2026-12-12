@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
 from dataclasses import dataclass
 from typing import List
 
@@ -1473,6 +1474,10 @@ _SIGMOID_EDGE_BITS = {
 
 SIGMOID_EDGE_GRID_RANGE = 10.0
 
+# The kernels are built with SFPLOADMACRO unless TT_METAL_DISABLE_SFPLOADMACRO=1 (what TestConfig turns into
+# -DDISABLE_SFPLOADMACRO); ttsim has no SFPLOADMACRO, so its CI runs the plain-SFPI build.
+SFPLOADMACRO_ENABLED = os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") != "1"
+
 
 def prepare_sigmoid_edge_inputs(
     src_A: torch.Tensor, input_format: DataFormat
@@ -1512,12 +1517,13 @@ def assert_sigmoid_edge_result(
     reference has no value for as below. The sign of a zero result is not checked: silu multiplies through
     SFPMUL, a MAD whose addend is +0.0, so silu(-0.0) can come back as +0.0.
 
-    Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN depends on its sign:
-    the kernel negates the input and a negated positive NaN turns the exponential path into a finite
-    saturation, so a NaN with the sign bit set returns NaN and one with it clear returns 1.0. That is what
-    the kernel does today, not a contract (tt-metal#68867 tracks it): a kernel that negates through a different instruction (an
-    SFPLOADMACRO MAD) can change it, and then this check names the lanes. The sign the datacopy leaves in
-    Dest decides which: the 32-bit-Dest FPU datacopy (ELWADD) clears the sign of a negative NaN.
+    Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN is NaN when SFPLOADMACRO
+    is enabled: the macro negates through SFPMAD (-1*x+0), which keeps the NaN whatever its sign, and a NaN
+    in gives a NaN out (tt-metal#68867). With DISABLE_SFPLOADMACRO the kernel negates with an SFPMOV sign
+    flip, and a negated positive NaN turns the exponential path into a finite saturation: a NaN with the
+    sign bit set returns NaN and one with it clear returns 1.0; the check keeps that model for those
+    builds. In that build the sign the datacopy leaves in Dest decides which: the 32-bit-Dest FPU datacopy
+    (ELWADD) clears the sign of a negative NaN.
     """
     res = res_tensor.flatten().to(torch.float64)
     ref = golden_tensor.flatten()
@@ -1527,6 +1533,8 @@ def assert_sigmoid_edge_result(
     nan_negative = nan & (x.contiguous().view(in_dtype) < 0)
     if variant.uses_fpu and variant.dest_acc == DestAccumulation.Yes:
         nan_negative = torch.zeros_like(nan_negative)
+    # The SFPMAD negate keeps a NaN of either sign: with SFPLOADMACRO every NaN lane returns NaN.
+    nan_expects_nan = nan if SFPLOADMACRO_ENABLED else nan_negative
 
     ref_nan = torch.isnan(ref)
     close = torch.isclose(res, ref, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL)
@@ -1539,14 +1547,14 @@ def assert_sigmoid_edge_result(
         close_to_one = torch.isclose(
             res, torch.ones_like(res), rtol=0.0, atol=SIGMOID_EDGE_ATOL
         )
-        ok_nan = torch.where(nan_negative, torch.isnan(res), close_to_one)
+        ok_nan = torch.where(nan_expects_nan, torch.isnan(res), close_to_one)
         ok = torch.where(nan, ok_nan, close)
     else:
         ok = torch.where(ref_nan, torch.isnan(res), close)
     bad = ~ok
     assert not bool(bad.any()), (
         f"{mathop.name} differs from its model in {int(bad.sum())} lanes, "
-        f"{int((bad & nan).sum())} of them NaN inputs ({int((bad & nan_negative).sum())} with the sign set)"
+        f"{int((bad & nan).sum())} of them NaN inputs ({int((bad & nan_expects_nan).sum())} expected to return NaN)"
     )
 
 
@@ -2201,7 +2209,8 @@ def run_eltwise_unary_sfpu_quasar(
     """Shared unary SFPU runner for the functional and perf tests.
 
     *format_variant* overrides the resolved route, for routes the resolver never picks.
-    *compute_api_kernels* runs exp through ``calculate_exponential`` instead of the op type.
+    *compute_api_kernels* runs exp through ``calculate_exponential`` instead of the op type; sigmoid and silu through the
+    init-function overload of llk_math_eltwise_unary_sfpu_init and ``calculate_sigmoid`` / ``calculate_silu``.
     *inverse_trig_edges* swaps the stimulus for prepare_inverse_trig_edge_inputs.
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
@@ -2769,6 +2778,36 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_init_func_overload_quasar(
+    mathop,
+    formats,
+    dest_acc,
+    input_dimensions,
+):
+    """sigmoid and silu through the init-function overload of llk_math_eltwise_unary_sfpu_init.
+
+    sigmoid_init is the init_func; the overload programs the SFPLOADMACRO sequence the kernels
+    calculate_sigmoid / calculate_silu issue, which sigmoid_init does not. The kernel runs signbit's init
+    first, which overwrites macro sequence 0 (and rewrites the macro control register), so the result does not
+    depend on which test ran before: without the macro programming in the overload this fails.
+    """
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        compute_api_kernels=True,
     )
 
 
