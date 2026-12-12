@@ -244,16 +244,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
-// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), and
-// the Blackhole tilize MOP handles one tile per invocation. Both pack one tile per call instead.
+constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
+
+// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), the
+// Blackhole tilize MOP handles one tile per invocation, and same-tile mode writes one L1 address. All
+// three pack one tile per call instead.
 inline bool pack_one_tile_per_call(std::uint32_t num_faces)
 {
-    return tilize_en || num_faces != 4;
+    return tilize_en || same_tile || num_faces != 4;
 }
 
 void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, std::uint32_t num_tiles_in_block, std::uint32_t num_faces)
 {
-    if (pack_one_tile_per_call(num_faces))
+    if constexpr (same_tile)
+    {
+        // SDPA's reduce sequence: the first tile overwrites L1 tile `block`, the rest accumulate into it.
+        _llk_pack_reconfig_l1_acc_(0);
+        for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+        {
+            LLK_ASSERT(
+                (dst_index + tile < ckernel::get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>()),
+                "tile exceeds max dest tiles");
+            if (tile == 1)
+            {
+                _llk_pack_reconfig_l1_acc_(1);
+            }
+            _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index + tile, L1_ADDRESS(buffer_Res[block]));
+        }
+    }
+    else if (pack_one_tile_per_call(num_faces))
     {
         for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
         {
@@ -306,6 +325,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         static_assert(PACK_RECONFIG == PackReconfig::No || PACK_RECONFIG == PackReconfig::L1Acc, "This kernel times only the L1 accumulation reconfiguration");
+        static_assert(!(same_tile && PACK_RECONFIG == PackReconfig::L1Acc), "Same-tile mode already toggles L1 accumulation in every block");
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {

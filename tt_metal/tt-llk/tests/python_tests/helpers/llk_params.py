@@ -492,6 +492,17 @@ class L1Accumulation(Enum):
         return str(self.value)
 
 
+class PackL1AccDst(Enum):
+    """L1 tile each Dest tile of a block packs into (the C++ ``PackL1AccDst`` mirrors the Python enum).
+
+    PerTile packs every Dest tile into its own L1 tile. SameTile packs every Dest tile of a block
+    into the block's one L1 tile: the first pack overwrites it, the rest accumulate into it.
+    """
+
+    PerTile = "PerTile"
+    SameTile = "SameTile"
+
+
 class StochasticRounding(Enum):
     No = "StochRndType::None"
     Fpu = "StochRndType::Fpu"

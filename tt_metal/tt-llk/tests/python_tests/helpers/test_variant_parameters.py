@@ -34,6 +34,7 @@ from .llk_params import (
     MathOperation,
     NarrowTile,
     PackerReluType,
+    PackL1AccDst,
     PackReconfig,
     PackUntilizeBenchmark,
     PerfRunType,
@@ -2144,6 +2145,20 @@ class SFPU_DST_ROUNDING_MODE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr ckernel::DstRoundingMode SFPU_DST_ROUNDING_MODE = {self.dst_rounding.cpp_enum_value};"
+
+
+@dataclass
+class L1_ACC_DST(TemplateParameter):
+    """L1 destination of each packed Dest tile (the C++ ``PackL1AccDst`` mirrors the Python enum)."""
+
+    l1_acc_dst: PackL1AccDst = PackL1AccDst.PerTile
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackL1AccDst)
+        return (
+            f"enum class PackL1AccDst {{ {members} }};\n"
+            f"constexpr PackL1AccDst L1_ACC_DST = PackL1AccDst::{self.l1_acc_dst.name};"
+        )
 
 
 @dataclass

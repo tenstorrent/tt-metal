@@ -142,6 +142,7 @@ DB_SCHEMA = [
     Column("iterations", "int64", True, "configuration"),
     Column("k_dimm", "int64", True, "configuration"),
     Column("l1_acc", "string", True, "configuration"),
+    Column("l1_acc_dst", "string", True, "configuration"),
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
     Column("mathop", "string", True, "configuration"),

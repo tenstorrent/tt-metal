@@ -11,11 +11,13 @@ from helpers.golden_generators import (
     TILE_DIMENSIONS,
     DataCopyGolden,
     TilizeGolden,
+    apply_l1_accumulation,
     get_golden_generator,
 )
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
+    PackL1AccDst,
     PackReconfig,
     PerfRunType,
     Tilize,
@@ -34,6 +36,7 @@ from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     L1_ACC,
+    L1_ACC_DST,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -108,6 +111,16 @@ PACK_L1_ACC_SWEEP = dict(
     ],
 )
 
+# Reduce into one tile, as SDPA's streaming max/sum reduce does: every Dest tile of a block packs
+# into that block's one L1 tile, back to back. Accumulation is the point, so l1_acc is Yes only.
+PACK_L1_ACC_SAME_TILE_SWEEP = {
+    **PACK_L1_ACC_SWEEP,
+    "l1_acc": [L1Accumulation.Yes],
+    "tilize": [Tilize.No],
+    "input_dimensions": [[128, 64], [512, 64]],
+    "l1_acc_dst": [PackL1AccDst.SameTile],
+}
+
 
 def _run_pack_l1_acc_test(
     formats,
@@ -124,11 +137,13 @@ def _run_pack_l1_acc_test(
     run_types=None,
     loop_factor=1,
     pack_reconfig=PackReconfig.No,
+    l1_acc_dst=PackL1AccDst.PerTile,
 ):
     """Shared body for the functional and perf L1-accumulation pack tests.
 
     ``blocks`` overrides the (num_blocks, num_tiles_in_block) split that Dest
-    capacity would otherwise choose.
+    capacity would otherwise choose. ``l1_acc_dst`` selects the L1 tile each
+    Dest tile packs into (see ``PackL1AccDst``).
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -171,6 +186,11 @@ def _run_pack_l1_acc_test(
         )
     num_blocks, num_tiles_in_block = blocks
 
+    if l1_acc_dst == PackL1AccDst.SameTile:
+        golden_tensor = _same_tile_golden(
+            golden_tensor, tile_cnt_A, num_blocks, num_tiles_in_block, formats
+        )
+
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -181,6 +201,7 @@ def _run_pack_l1_acc_test(
                 TILIZE(tilize),
                 LOOP_FACTOR(loop_factor),
                 PACK_RECONFIG(pack_reconfig),
+                L1_ACC_DST(l1_acc_dst),
             ],
             "runtimes": [
                 generate_input_dim(input_dimensions, input_dimensions),
@@ -214,6 +235,20 @@ def _run_pack_l1_acc_test(
     _run_functional_pack_l1_acc(
         configuration, formats, tile_cnt_A, num_faces, golden_tensor
     )
+
+
+def _same_tile_golden(
+    golden_tensor, tile_count, num_blocks, num_tiles_in_block, formats
+):
+    """Block b's tiles summed into L1 tile b in pack order; the remaining tiles keep their zero fill."""
+    tiles = golden_tensor.view(tile_count, -1)
+    result = torch.zeros_like(tiles)
+    for block in range(num_blocks):
+        start = block * num_tiles_in_block
+        result[block] = apply_l1_accumulation(
+            list(tiles[start : start + num_tiles_in_block]), formats.output_format
+        )
+    return result.flatten()
 
 
 def _run_functional_pack_l1_acc(
@@ -260,6 +295,29 @@ def test_pack_l1_acc(
 ):
     _run_pack_l1_acc_test(
         formats, dest_acc, l1_acc, tile_dimensions, tilize, dest_index, input_dimensions
+    )
+
+
+@parametrize(**PACK_L1_ACC_SAME_TILE_SWEEP)
+def test_pack_l1_acc_same_tile(
+    formats,
+    dest_acc,
+    l1_acc,
+    tile_dimensions,
+    tilize,
+    dest_index,
+    input_dimensions,
+    l1_acc_dst,
+):
+    _run_pack_l1_acc_test(
+        formats,
+        dest_acc,
+        l1_acc,
+        tile_dimensions,
+        tilize,
+        dest_index,
+        input_dimensions,
+        l1_acc_dst=l1_acc_dst,
     )
 
 

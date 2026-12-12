@@ -1466,7 +1466,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_matmul": "perf_matmul"},
     },
     "perf_pack_l1_acc": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1484,6 +1484,7 @@ PERF_TEST_SCHEMAS = {
             "input_num_blocks",
             "input_num_tiles_in_block",
             "l1_acc",
+            "l1_acc_dst",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -1503,8 +1504,11 @@ PERF_TEST_SCHEMAS = {
             "perf_pack_dest_bank": "perf_pack_l1_acc",
             "perf_pack_l1_acc": "perf_pack_l1_acc",
         },
-        # A baseline without the column ran the loop as PackReconfig.No, so the perf gate matches it there.
-        "column_defaults": {"pack_reconfig": "PackReconfig.No"},
+        # A baseline without these columns ran PackReconfig.No and PackL1AccDst.PerTile, so the perf gate matches it there.
+        "column_defaults": {
+            "pack_reconfig": "PackReconfig.No",
+            "l1_acc_dst": "PackL1AccDst.PerTile",
+        },
     },
     "perf_pack_rows": {
         "version": 1,
