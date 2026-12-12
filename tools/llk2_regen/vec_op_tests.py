@@ -41,6 +41,9 @@ SRCA = {"COPY_VIA_SRCA": "1"}
 INV96, INV5120, EPS = 0x3C2AAAAB, 0x394CCCCD, 0x358637BD
 LO, HI = 0xBF333333, 0x3F0CCCCD  # clamp: -0.7 and 0.55, neither a bf16 value
 FILL = 0x3FC00001  # 1.5000001: not a bf16 value
+# gelu_tanh inputs beyond "activation": the whole curve (tails to -14, tanh saturation) and tiny ones.
+WIDE = {"dist": "uniform", "params": {"lo": -14.0, "hi": 14.0}}
+SMALL = {"dist": "small"}
 
 
 def f32(bits: int) -> float:
@@ -54,14 +57,17 @@ FN = {
     "clamp": ({"VEC_CLAMP": "1"}, lambda s0, s1: f"x0.clamp({f32(s0)!r}, {f32(s1)!r})"),
     "add": ({"VEC_ADD": "1"}, lambda s0, s1: f"x0 + {f32(s0)!r}"),
     "mul": ({"VEC_MUL": "1"}, lambda s0, s1: f"x0 * {f32(s0)!r}"),
+    "gelu_tanh": ({"VEC_GELU_TANH": "1"}, lambda s0, s1: "torch.nn.functional.gelu(x0, approximate='tanh')"),
 }
 LEFT = {"VEC_LEFT_FACES": "1"}
 
 
-def case(name, fn, dtype, fp32_dest, s0=0, s1=0, a=None, b_defines=None, a_defines=None, b_fn=None, b_s0=None):
+def case(
+    name, fn, dtype, fp32_dest, s0=0, s1=0, a=None, b_defines=None, a_defines=None, b_fn=None, b_s0=None, dist=None
+):
     defs, golden = FN[fn]
     b_defs, _ = FN[b_fn or fn]
-    inp = {"shape": SHAPE, "dtype": dtype, "dist": "activation", "special": SPECIALS}
+    inp = {"shape": SHAPE, "dtype": dtype, "dist": "activation", "special": SPECIALS, **(dist or {})}
     g = golden(s0, s1)
     if (a_defines or {}).get("VEC_LEFT_FACES"):
         g = f"torch.where((torch.arange(256) % 32 < 16).reshape(1, 1, 1, 256), {g}, x0)"
@@ -129,9 +135,33 @@ CASES = dict(
         case("mul_bf16_d16_per_tile", "mul", "bfloat16", False, s0=INV96, b_defines={"VEC_PER_TILE": "1"}),
         case("mul_bf16_d16_per_tile_pack", "mul", "bfloat16", False, s0=INV96, b_defines={"VEC_PER_TILE": "1", **PACK}),
         case("add_bf16_d32_runtime", "add", "bfloat16", True, s0=EPS, b_defines={"VEC_RUNTIME": "1"}),
+        # gelu_tanh_tile (fast = false): minimal_matmul's fused activation, fp32 Dest (its matmul result is full FP32 in
+        # Dest: UnpackToDestFp32 is the closest copy), plus bf16 and Tf32 into fp32 Dest, inputs over the whole curve
+        # (tails, saturation) and tiny ones (tanh(u) = u); 1.0's BF16 kernel with a 16-bit Dest; LeftFaces; pack thread.
+        case("gelu_tanh_fp32_d32_straight", "gelu_tanh", "float32", True, a=UTD),
+        case("gelu_tanh_fp32_d32_straight_wide", "gelu_tanh", "float32", True, a=UTD, dist=WIDE),
+        case("gelu_tanh_fp32_d32_straight_small", "gelu_tanh", "float32", True, a=UTD, dist=SMALL),
+        case("gelu_tanh_fp32_d32", "gelu_tanh", "float32", True, b_defines=SRCA),
+        case("gelu_tanh_bf16_d32", "gelu_tanh", "bfloat16", True),
+        case("gelu_tanh_bf16_d32_wide", "gelu_tanh", "bfloat16", True, dist=WIDE),
+        case("gelu_tanh_bf16_d16", "gelu_tanh", "bfloat16", False),
+        case("gelu_tanh_bf16_d16_wide", "gelu_tanh", "bfloat16", False, dist=WIDE),
+        case("gelu_tanh_bf16_d32_left_faces", "gelu_tanh", "bfloat16", True, a_defines=LEFT),
+        case("gelu_tanh_fp32_d32_straight_pack", "gelu_tanh", "float32", True, a=UTD, b_defines=PACK),
+        case("gelu_tanh_bf16_d16_pack", "gelu_tanh", "bfloat16", False, b_defines=PACK),
         # Negative controls: each must fail (bit-exact and the sfpu bound).
         case("neg_mul_scalar", "mul", "bfloat16", False, s0=INV96, b_s0=INV5120),
         case("neg_square_vs_mul", "square", "float32", True, s0=0x3F800000, b_fn="mul", b_defines=SRCA),
+        case("neg_gelu_tanh_vs_hardtanh", "gelu_tanh", "float32", True, a=UTD, s0=LO, s1=HI, b_fn="clamp"),
+        case(
+            "neg_gelu_tanh_left_faces_missing",
+            "gelu_tanh",
+            "float32",
+            True,
+            a=UTD,
+            a_defines=LEFT,
+            b_defines={"VEC_LEFT_FACES": None},
+        ),
         case(
             "neg_left_faces_missing",
             "mul",

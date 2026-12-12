@@ -20,8 +20,10 @@
 //   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
 //   vec_exp(acc)                    1.0 exp_tile, exp_packthread_tile, SDPA's exp_tile_first_column (below)
 //   vec_rsqrt(acc)                  1.0 rsqrt_tile (RsqrtMode::Default); .form = Fast is 1.0's APPROX (math_approx_mode)
+//   vec_gelu_tanh(acc)              1.0 gelu_tanh_tile (fast = false): 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
 // Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, exp_tile_init,
-// exp_packthread_tile_init, rsqrt_tile_init) have no 2.0 call: every vec_ call configures the SFPU itself.
+// exp_packthread_tile_init, rsqrt_tile_init, gelu_tanh_tile_init) have no 2.0 call: every vec_ call configures the
+// SFPU itself.
 //
 // Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
 // refused at compile time (resolver/vec.h, vec_traits):
@@ -137,6 +139,13 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_rsqrt(const Tensor<D, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Rsqrt, M}>(acc);
+}
+
+// GELU, tanh approximation (1.0's gelu_tanh_tile with fast = false, bit-exact in either Dest mode).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_gelu_tanh(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::GeluTanh, M}>(acc);
 }
 
 } // namespace llk
