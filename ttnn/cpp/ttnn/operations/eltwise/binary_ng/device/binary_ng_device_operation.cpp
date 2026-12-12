@@ -915,6 +915,7 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                                           : operations::binary_ng::sharded_tensor_shape_in_pages(output_spec);
         }
     }
+    operation_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
@@ -1028,6 +1029,7 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
                                           : operations::binary_ng::sharded_tensor_shape_in_pages(output_spec);
         }
     }
+    operation_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 

@@ -10,7 +10,7 @@
 //   options  straight to Dest when the format is 32-bit, Dest is 32-bit, .straight and neither .transpose nor
 //            .bcast (the spec's rule): the unpacker writes Dest, math only hands off. .bcast: src -> SrcB and the FPU
 //            broadcasts it (MOVB2D, or ELWADD for Col and for Scalar with a 32-bit Dest). Otherwise src -> SrcA and
-//            the FPU moves it (MOVA2D, ELWADD with a 32-bit Dest).
+//            the FPU moves it (MOVA2D, ELWADD with a 32-bit Dest). .exact_col (Col, 16-bit Dest): MOVB2D 4 rows per op.
 //   work     src's tiles, all compile time; Dest gets src's tile grid
 //   plan     one stream (SrcA, SrcB or Dest), tiles_per_run = every tile. .transpose: the unpacker transposes inside
 //            each face and reads the faces in the order 0, 2, 1, 3, as 1.0's unpack_A does (the face swap the spec
@@ -71,7 +71,7 @@ constexpr Accepts copy_accepts(const Spec& in0, const Spec&, const copy_modifier
     a.tiles     = has_default_tiles(in0.shape);
     a.layout    = is_contiguous(in0) && in0.layout == Layout::Tiled;
     a.formats   = copy_detail::float_ok(in0, m, k) || copy_detail::uint16_ok(in0, m);
-    a.modifiers = !(m.transpose && m.bcast != Broadcast::None);
+    a.modifiers = !(m.transpose && m.bcast != Broadcast::None) && (!m.exact_col || m.bcast == Broadcast::Col);
     a.dest_mode = in0.format != DataFormat::UInt16 || !k.dest_fp32;
     a.runtime   = !has_runtime_size(in0);
     return a;
@@ -128,6 +128,7 @@ constexpr Plan copy_plan(const Spec& in0, const Spec&, const copy_modifiers& m, 
     p.math.format           = c.result.format;
     p.math.broadcast        = m.bcast;
     p.math.straight_to_dest = c.in0.where == Where::Dest;
+    p.math.exact_col_bcast  = m.exact_col && m.bcast == Broadcast::Col && !kernel_settings.dest_fp32;
     return p;
 }
 
