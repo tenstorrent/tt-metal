@@ -11,6 +11,7 @@
 //   VT_W_TILE      in2 is one tile (role "tile", never popped), copied for every triple (the traced lerp's scalar
 //                  weight, broadcast by its reader)
 //   VT_PERMUTED    in1 at Dest 0.., in2 at chunk.., in0 at 2*chunk.. (a above b and c)
+//   VT_SKIP_OP     no op: the copies and the pack only (timing attribution)
 // Named args: num_tiles (harness), chunk, value (addcmul's FP32 bits; laundered so it is a run-time value, as the
 // DiT kernel's scalar_arg). CBs: in0 = c_0, in1 = c_1, in2 = c_2, out = c_16.
 
@@ -72,7 +73,8 @@ void kernel_main() {
             copy_tile(cb_in2, j, c0 + j);
 #endif
         }
-#if defined(VT_ADDCMUL)
+#if defined(VT_SKIP_OP)
+#elif defined(VT_ADDCMUL)
         addcmul_tile_init();
         for (uint32_t j = 0; j < chunk; ++j) {
             addcmul_tile<DataFormat::VT_DF>(a0 + j, b0 + j, c0 + j, a0 + j, value);

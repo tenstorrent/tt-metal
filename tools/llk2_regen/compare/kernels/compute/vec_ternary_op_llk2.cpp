@@ -13,6 +13,7 @@
 //   VT_PACK       .thread = Pack
 //   VT_SWAP_AB    2.0 computes f(in1, in0, in2) (a negative control)
 //   VT_SWAP_AC    2.0 computes f(in2, in1, in0) (a negative control)
+//   VT_SKIP_OP    no op: the copies and the pack only (timing attribution)
 //   COPY_VIA_SRCA copy .straight = false (a Float32 input through SrcA, 1.0's Default unpack mode)
 
 #include <cstdint>
@@ -66,6 +67,10 @@ using AccRing = llk::DestRing<acc_spec>;
 
 template <class A, class B, class C>
 inline auto apply(const A& a, const B& b, const C& c, const std::uint32_t value) {
+#if defined(VT_SKIP_OP)
+    (void)b, (void)c, (void)value;
+    return a;
+#else
 #if defined(VT_SWAP_AB)
 #define VT_ARGS b, a, c
 #elif defined(VT_SWAP_AC)
@@ -80,6 +85,7 @@ inline auto apply(const A& a, const B& b, const C& c, const std::uint32_t value)
     return llk::vec_lerp<vmods>(VT_ARGS);
 #endif
 #undef VT_ARGS
+#endif
 }
 
 }  // namespace
