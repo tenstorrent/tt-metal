@@ -40,7 +40,12 @@ from .pack import (
     pack_uint16,
     pack_uint32,
 )
-from .tile_constants import FACE_C_DIM, MAX_TILE_ELEMENTS, calculate_tile_size_bytes
+from .tile_constants import (
+    FACE_C_DIM,
+    MAX_TILE_ELEMENTS,
+    calculate_tile_size_bytes,
+    get_tile_params,
+)
 from .unpack import unpack_res_tiles
 
 
@@ -106,6 +111,15 @@ class StimuliConfig:
         use_dense_tile_dimensions: bool = False,
         operand_res_tile_size: int = None,
         twos_complement: bool = False,
+        num_faces_A: int = None,
+        num_faces_B: int = None,
+        face_r_dim_A: int = None,
+        face_r_dim_B: int = None,
+        tile_dimensions_A: list[int] = None,
+        tile_dimensions_B: list[int] = None,
+        num_faces_res: int = None,
+        face_r_dim_res: int = None,
+        tile_dimensions_res: list[int] = None,
     ):
 
         # Fields init
@@ -136,11 +150,69 @@ class StimuliConfig:
         self.operand_res_tile_size = operand_res_tile_size
         self.twos_complement = twos_complement
 
+        # Per-operand geometry of a matmul with tiny tiles: operand A is in0 (unpacker 1), operand B is in1 (unpacker 0), each with its own face count,
+        # face rows and tile dimensions; unset, an operand follows num_faces, face_r_dim and tile_dimensions as before.
+        self.per_operand_geometry = any(
+            v is not None
+            for v in (
+                num_faces_A,
+                num_faces_B,
+                face_r_dim_A,
+                face_r_dim_B,
+                tile_dimensions_A,
+                tile_dimensions_B,
+                num_faces_res,
+                face_r_dim_res,
+                tile_dimensions_res,
+            )
+        )
+        common = (num_faces, face_r_dim, tile_dimensions)
+        self.num_faces_A, self.face_r_dim_A, self.tile_dimensions_A = (
+            StimuliConfig._operand_geometry(
+                (num_faces_A, face_r_dim_A, tile_dimensions_A), *common
+            )
+        )
+        self.num_faces_B, self.face_r_dim_B, self.tile_dimensions_B = (
+            StimuliConfig._operand_geometry(
+                (num_faces_B, face_r_dim_B, tile_dimensions_B), *common
+            )
+        )
+        self.num_faces_res, self.face_r_dim_res, self.tile_dimensions_res = (
+            StimuliConfig._operand_geometry(
+                (num_faces_res, face_r_dim_res, tile_dimensions_res), *common
+            )
+        )
+
         # Hardware flags injected by TestConfig via set_use_srcs() / set_srcs_32bit_mode()
         self.use_srcs = False
         self._srcs_32bit_mode = False
 
         self._calculate_tile_sizes()
+
+    @staticmethod
+    def _operand_geometry(own, num_faces, face_r_dim, tile_dimensions):
+        """(num_faces, face_r_dim, tile_dimensions) of one operand from its own (num_faces, face_r_dim, tile_dimensions), unset fields following the common values.
+        An operand given only its tile dimensions derives its faces and rows from them, so the three always describe one tile.
+        """
+        own_faces, own_rows, own_dims = own
+        if own_dims is not None:
+            derived_rows, faces_r, faces_c = get_tile_params(own_dims)
+            num_faces, face_r_dim = faces_r * faces_c, derived_rows
+        return (
+            num_faces if own_faces is None else own_faces,
+            face_r_dim if own_rows is None else own_rows,
+            tile_dimensions if own_dims is None else own_dims,
+        )
+
+    def _geometry(self, operand: str):
+        """(num_faces, face_r_dim, tile_dimensions) of an operand: its own with a per-operand geometry, the common values for the others."""
+        if operand == "A":
+            return self.num_faces_A, self.face_r_dim_A, self.tile_dimensions_A
+        if operand == "B":
+            return self.num_faces_B, self.face_r_dim_B, self.tile_dimensions_B
+        if operand == "Res":
+            return self.num_faces_res, self.face_r_dim_res, self.tile_dimensions_res
+        return self.num_faces, self.face_r_dim, self.tile_dimensions
 
     def _operand_use_srcs(self, operand: str) -> bool:
         # Per-operand SrcS L1 layout when unpack_to_srcs=True but not every buffer uses SrcS (e.g. parallel matmul + exp).
@@ -210,13 +282,13 @@ class StimuliConfig:
         """Compute tile sizes and L1 buffer addresses from current flags."""
         self.tile_size_A_bytes = calculate_tile_size_bytes(
             self.stimuli_A_format,
-            self.tile_dimensions,
+            self.tile_dimensions_A,
             format_tile_sizes,
             use_srcs=self._operand_use_srcs("A"),
         )
         self.tile_size_B_bytes = calculate_tile_size_bytes(
             self.stimuli_B_format,
-            self.tile_dimensions,
+            self.tile_dimensions_B,
             format_tile_sizes,
             use_srcs=self._operand_use_srcs("B"),
         )
@@ -263,11 +335,20 @@ class StimuliConfig:
         else:
             self.buf_res_tile_size = calculate_tile_size_bytes(
                 self.stimuli_res_format,
-                self.tile_dimensions,
+                self.tile_dimensions_res,
                 format_tile_sizes,
                 use_srcs=self._operand_use_srcs("Res"),
                 dest_acc=self._srcs_32bit_mode,
             )
+
+    @property
+    def operand_unpack_words(self):
+        """(tile size of unpacker 0, tile size of unpacker 1) in 16 byte words from the per-operand geometry, or None without one.
+        Unpacker 0 reads in1 (operand B) and unpacker 1 reads in0 (operand A), each strided by its own L1 tile size.
+        """
+        if not self.per_operand_geometry:
+            return None
+        return self.tile_size_B_bytes // 16, self.tile_size_A_bytes // 16
 
     def set_use_srcs(self, unpack_to_srcs: bool):
         """Enable SrcS-interleaved L1 layout. Called by TestConfig."""
@@ -313,6 +394,18 @@ class StimuliConfig:
             f"  buf_b_addr: 0x{self.buf_b_addr:08X}"
             f"  buf_res_addr: 0x{self.buf_res_addr:08X}"
         )
+        if self.per_operand_geometry:
+            lines += (
+                f"  num_faces_A: {self.num_faces_A}"
+                f"  num_faces_B: {self.num_faces_B}"
+                f"  num_faces_res: {self.num_faces_res}"
+                f"  face_r_dim_A: {self.face_r_dim_A}"
+                f"  face_r_dim_B: {self.face_r_dim_B}"
+                f"  face_r_dim_res: {self.face_r_dim_res}"
+                f"  tile_dimensions_A: {self.tile_dimensions_A}"
+                f"  tile_dimensions_B: {self.tile_dimensions_B}"
+                f"  tile_dimensions_res: {self.tile_dimensions_res}"
+            )
         for op in self._active_optional_operands():
             lines += (
                 f"  {self._buf_addr_attr(op['name'])}:"
@@ -689,8 +782,8 @@ class StimuliConfig:
             pack_function_A,
             self.buf_a_addr,
             self.tile_size_A_bytes,
-            self.num_faces,
-            self.face_r_dim,
+            self.num_faces_A,
+            self.face_r_dim_A,
             location,
             self.write_full_tiles,
             use_srcs=self._operand_use_srcs("A"),
@@ -703,8 +796,8 @@ class StimuliConfig:
             pack_function_B,
             self.buf_b_addr,
             self.tile_size_B_bytes,
-            self.num_faces,
-            self.face_r_dim,
+            self.num_faces_B,
+            self.face_r_dim_B,
             location,
             self.write_full_tiles,
             use_srcs=self._operand_use_srcs("B"),
@@ -734,9 +827,9 @@ class StimuliConfig:
             pack_function_A,
             self.buf_a_addr,
             self.tile_size_A_bytes,
-            self.num_faces,
-            self.face_r_dim,
-            self.tile_dimensions,
+            self.num_faces_A,
+            self.face_r_dim_A,
+            self.tile_dimensions_A,
             location,
             use_srcs=self._operand_use_srcs("A"),
             twos_complement=self.twos_complement,
@@ -747,9 +840,9 @@ class StimuliConfig:
             pack_function_B,
             self.buf_b_addr,
             self.tile_size_B_bytes,
-            self.num_faces,
-            self.face_r_dim,
-            self.tile_dimensions,
+            self.num_faces_B,
+            self.face_r_dim_B,
+            self.tile_dimensions_B,
             location,
             use_srcs=self._operand_use_srcs("B"),
             twos_complement=self.twos_complement,
@@ -770,9 +863,10 @@ class StimuliConfig:
         location="0,0",
     ):
         use_srcs = self._operand_use_srcs(operand)
+        num_faces, face_r_dim, tile_dimensions = self._geometry(operand)
         tile_size_bytes = calculate_tile_size_bytes(
             fmt,
-            self.tile_dimensions,
+            tile_dimensions,
             format_tile_sizes,
             use_srcs=use_srcs,
             dest_acc=self._srcs_32bit_mode,
@@ -796,19 +890,25 @@ class StimuliConfig:
         read_data = read_from_device(location, addr, num_bytes=read_bytes_cnt)
 
         # Pass explicit tile_stride_bytes when tiles are densely packed
-        # (use_dense_tile_dimensions or use_srcs). For the backward-compatible
-        # path, pass None so unpack_res_tiles strides at the full 32×32 tile
-        # size and extracts only the needed faces.
+        # (use_dense_tile_dimensions or use_srcs), and when the operand's own
+        # tile_dimensions make its slot smaller than the full 32×32 tile: such a
+        # slot is tile_size_bytes wide in L1 (it is the page size of the kernel's
+        # operand), so the decode has to step by it as the read above counts it.
+        # For the other backward-compatible tiles, pass None so unpack_res_tiles
+        # strides at the full 32×32 tile size and extracts only the needed faces.
+        reduced_slot = tile_size_bytes < format_tile_sizes[fmt]
         stride_bytes = (
-            tile_size_bytes if (self.use_dense_tile_dimensions or use_srcs) else None
+            tile_size_bytes
+            if (self.use_dense_tile_dimensions or use_srcs or reduced_slot)
+            else None
         )
         return unpack_res_tiles(
             read_data,
             fmt,
             count,
             sfpu,
-            self.num_faces,
-            self.face_r_dim,
+            num_faces,
+            face_r_dim,
             tile_stride_bytes=stride_bytes,
             use_srcs=use_srcs,
             dest_acc=self._srcs_32bit_mode,
@@ -836,7 +936,7 @@ class StimuliConfig:
         """
         return calculate_tile_size_bytes(
             fmt,
-            self.tile_dimensions,
+            self._geometry(operand)[2],
             format_tile_sizes,
             use_srcs=self._operand_use_srcs(operand),
             dest_acc=self._srcs_32bit_mode,
@@ -864,10 +964,11 @@ class StimuliConfig:
         # Dense / SrcS layouts pack the whole tile densely, so every byte is
         # meaningful. The backward-compatible layout only writes the first
         # num_faces faces of each (full-size) tile slot.
+        num_faces, face_r_dim, _ = self._geometry(operand)
         meaningful_per_tile = (
             tile_stride
             if (self.use_dense_tile_dimensions or self._operand_use_srcs(operand))
-            else fmt.num_bytes_per_tile(self.num_faces * self.face_r_dim * FACE_C_DIM)
+            else fmt.num_bytes_per_tile(num_faces * face_r_dim * FACE_C_DIM)
         )
 
         if meaningful_per_tile >= tile_stride:
