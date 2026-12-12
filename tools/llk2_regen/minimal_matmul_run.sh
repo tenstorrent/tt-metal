@@ -16,7 +16,8 @@
 #        against the cwd first, so only that file changes. Its own cache suffix (same JIT hash as the real kernel).
 # --neg-korder  the same with LLK2_NEGATIVE_CONTROL=2: each K block's second half summed before its first half (a K
 #        order / L1-accumulation order bug: about 1 ulp, caught only by the bit-exact verdict). Cases with K_block >= 2.
-# Env: REGEN_DATA, REGEN_RUN_ID (default wan22_t2v_qb2-20261211-2106).
+# Env: REGEN_DATA, REGEN_RUN_ID (default wan22_t2v_qb2-20261211-2106), MM_CACHE_TAG (cache tag, default
+#      k-minimal_matmul: give another worktree of this kernel its own JIT caches).
 set -euo pipefail
 usage() { sed -n '6,19p' "$0" >&2; exit 2; }
 [[ $# -ge 2 ]] || usage
@@ -38,7 +39,7 @@ source "$BASE/python_env/bin/activate"
 export TT_METAL_HOME=$WT TT_METAL_RUNTIME_ROOT=$WT
 export PYTHONPATH=$WT/ttnn:$WT:$WT/tools${PYTHONPATH:+:$PYTHONPATH}
 unset TT_LLK2 TT_LLK2_KEEP_1_0 TT_METAL_CCACHE_KERNEL_SUPPORT
-tag=k-minimal_matmul
+tag=${MM_CACHE_TAG:-k-minimal_matmul}
 suffix=""
 [[ $sim == 0 ]] || suffix+="-ttsim"
 [[ $neg == 0 ]] || suffix+="-neg"

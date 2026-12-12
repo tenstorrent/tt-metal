@@ -113,6 +113,24 @@ constexpr std::uint32_t epi_rows         = chunk == N_block_tiles ? epi_rows_for
 using EpiRing                            = llk::DestRing<llk::dst_spec<32 * epi_rows, 32 * chunk, llk::kernel_dest_format>>;
 constexpr const llk::Spec& out_rows_spec = llk::l1_spec<32 * epi_rows, 32 * N_block_tiles, out_format>;
 
+// K-loop subblock of the 2.0 kernel: as wide as the block allows within a Dest section (the epilogue's chunk), then
+// as tall as still fits. Each output tile still adds its K products in k order and is packed with the same L1
+// accumulation, so any subblock shape gives 1.0's bits; a wider one holds one in0 tile per K step and streams the
+// row of in1 tiles (fewer unpacks and runs than 2x2: 5 tiles for 4 products instead of 6) and packs contiguous tiles.
+constexpr std::uint32_t kernel_sub_w = chunk;
+
+constexpr std::uint32_t kernel_sub_h_for(std::uint32_t m, std::uint32_t w)
+{
+    std::uint32_t r = m;
+    while (r > 1 && (m % r != 0 || r * w > dest_section_tiles))
+    {
+        --r;
+    }
+    return r;
+}
+
+constexpr std::uint32_t kernel_sub_h = kernel_sub_h_for(M_block_tiles, kernel_sub_w);
+
 constexpr auto acc_pack     = llk::pack_modifiers {.l1_acc = llk::Toggle::Runtime};
 constexpr auto row_bcast    = llk::eltwise_binary_modifiers {.bcast = llk::Broadcast::Row};
 constexpr auto through_srca = llk::copy_modifiers {.straight = false}; // 1.0's Default unpack mode
@@ -164,6 +182,22 @@ inline __attribute__((always_inline)) void matmul_blocks(
     const std::uint32_t w,
     const bool l1_acc)
 {
+    if constexpr (kernel_sub_h != subblock_h || kernel_sub_w != subblock_w)
+    {
+        // The kernel's own subblock (widest that fits a Dest section) where it tiles exactly the part 1.0 computes.
+        if (h == subblock_h && w == subblock_w && current_M % subblock_h == 0 && current_N % subblock_w == 0 && current_M % kernel_sub_h == 0 &&
+            current_N % kernel_sub_w == 0)
+        {
+            for (std::uint32_t m0 = 0; m0 < current_M; m0 += kernel_sub_h)
+            {
+                for (std::uint32_t n0 = 0; n0 < current_N; n0 += kernel_sub_w)
+                {
+                    subblock<kernel_sub_h, kernel_sub_w>(a, b, o, m0, n0, l1_acc);
+                }
+            }
+            return;
+        }
+    }
     if (h == subblock_h && w == subblock_w)
     {
         for (std::uint32_t m0 = 0; m0 < current_M; m0 += subblock_h)
