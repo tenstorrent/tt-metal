@@ -133,8 +133,8 @@ class _AckSink:
     def __init__(self):
         self.layers = []
 
-    def layers_completed(self, start, end, *_):
-        self.layers += list(range(start, end))
+    def layers_completed(self, *, layer_start, layer_end, **_):
+        self.layers += list(range(layer_start, layer_end))
 
 
 class _Rig:
