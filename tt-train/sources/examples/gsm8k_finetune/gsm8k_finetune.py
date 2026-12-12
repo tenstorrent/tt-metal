@@ -5,7 +5,7 @@
 
 """
 GSM8K Fine-tuning Script
-Fine-tunes a Llama model on the GSM8K math word problems dataset using TT-Metal.
+Fine-tunes GPT-2 small on the GSM8K math word problems dataset using TT-Metal.
 """
 
 import os
@@ -39,7 +39,7 @@ from ttml.datasets import Batch, InMemoryDataloader
 from ttml.trainers import SFTConfig, SFTTrainer
 
 # Configuration
-CONFIG = "training_gsm8k_tinyllama.yaml"
+CONFIG = "training_gsm8k_gpt2s.yaml"
 
 
 def gsm8k_collate_fn(

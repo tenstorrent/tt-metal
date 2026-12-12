@@ -241,7 +241,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
     // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
-    std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio};
+    std::vector<uint32_t> common_ct = {
+        Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
@@ -252,11 +253,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
 
     std::vector<uint32_t> reader_ct = common_ct;
     reader_ct.push_back(0u);  // fused_ring off
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
-    tt::tt_metal::TensorAccessorArgs(*w.buffer()).append_to(reader_ct);  // q placeholder when synthesize_gate
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(k.mesh_tensor()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(w.mesh_tensor()).append_to(reader_ct);  // q placeholder when synthesize_gate
     // Keep the reader CT layout identical to the fused factory. This accessor is unused when fused_ring is off.
-    tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(k.mesh_tensor()).append_to(reader_ct);
     // multicast: on/off per direction (q_mcast_on covers q and w) then the 6 semaphore ids.
     reader_ct.push_back(k_mcast_on);
     reader_ct.push_back(q_mcast_on);
@@ -303,15 +304,15 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // 6 zeros: rt base, two CBs, Sq, rotation-exact flag, key-stripe split. The split is only read on the
     // metadata path (rejected here), so 0 is inert -- but the WIDTH must match the reader.
     reader_ct.insert(reader_ct.end(), 6, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     // Cache-slot metadata, same discipline minus the presence flag: rt base, pages-per-slot, mailbox CB,
     // cache extent, then a placeholder accessor.
     reader_ct.insert(reader_ct.end(), 4, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     // Real-token end: rt base + placeholder accessor, no presence flag (metadata mode is one flag).
     // This path rejects metadata mode, so 0 is inert -- but the WIDTH must match the reader.
     reader_ct.push_back(0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
 
     std::vector<uint32_t> writer_ct = common_ct;
     writer_ct.push_back(0u);                             // fused_ring off
@@ -323,9 +324,10 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     writer_ct.push_back(1u);  // unused block-cyclic run width
     writer_ct.push_back(1u);  // unused logical key stripe count
     writer_ct.push_back(1u);  // unused physical SP size
-    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
+    tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);
     writer_ct.push_back(0u);
     writer_ct.push_back(0u);
+    tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);  // block maxima off: placeholder accessor
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -390,11 +392,18 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
-        program, compute_id, {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        program,
+        compute_id,
+        {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u});
     tt::tt_metal::SetCommonRuntimeArgs(
         program,
         writer_id,
-        {out.mesh_buffer().address(), kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        {out.mesh_buffer().address(),
+         kv_len_tiles,
+         chunk_t,
+         geom.straddle_q_tile,
+         geom.straddle_jump_tiles,
+         /*BlockMaxFrom*/ 0u});
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
             const CoreCoord core{col, row};
@@ -460,7 +469,7 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel);
         const auto geom = device_causal_geometry(args, shared.device_index, shared.tp_index, Sq);
         const std::array<uint32_t, indexer_common::compute::Count> causal_values = {
-            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles};
+            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u};
         std::copy(reader_values.begin(), reader_values.end(), reader_args.data());
         std::copy(causal_values.begin(), causal_values.end(), compute_args.data());
         writer_args[indexer_common::writer::Output] = out_address;

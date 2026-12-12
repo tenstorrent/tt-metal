@@ -39,7 +39,8 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en = false,
     PackMode pack_mode = PackMode::Default,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool exact_col_bcast = false>
 inline void llk_math_eltwise_unary_datacopy_init_impl(
     const ckernel::TensorShape tensor_shape, std::uint32_t dst_format) {
     static_assert(
@@ -59,7 +60,8 @@ inline void llk_math_eltwise_unary_datacopy_init_impl(
         src_b_bcast_type,
         is_int_fpu_en,
         pack_mode,
-        acc_to_dest>(tensor_shape, dst_format);
+        acc_to_dest,
+        exact_col_bcast>(tensor_shape, dst_format);
 }
 
 // Kept for the experimental/2_0 callers; remove when they move to TensorShape.
@@ -144,7 +146,8 @@ template <
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool is_int_fpu_en = false,
     PackMode pack_mode = PackMode::Default,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool exact_col_bcast = false>
 inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand) {
     const std::uint32_t operand_id = get_operand_id(operand);
     llk_math_eltwise_unary_datacopy_init_impl<
@@ -153,7 +156,8 @@ inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand) {
         src_b_bcast_type,
         is_int_fpu_en,
         pack_mode,
-        acc_to_dest>(get_operand_tensor_shape(operand_id), get_operand_dst_format(operand_id));
+        acc_to_dest,
+        exact_col_bcast>(get_operand_tensor_shape(operand_id), get_operand_dst_format(operand_id));
 }
 
 template <BroadcastType src_b_bcast_type = BroadcastType::NONE, bool unpack_to_dest = false>

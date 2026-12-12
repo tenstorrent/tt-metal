@@ -11,40 +11,35 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include <cstdint>
 
 void kernel_main() {
     // Runtime arguments
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);        // DRAM address of input tensor
-    const uint32_t start_ht = get_arg_val<uint32_t>(1);        // Starting height tile index
-    const uint32_t start_wt = get_arg_val<uint32_t>(2);        // Starting width tile index for this core
-    const bool is32_bit_data = get_arg_val<uint32_t>(3) == 1;  // Flag indicating if indices data is 32-bit
+    const uint32_t start_ht = get_arg(args::start_ht);             // Starting height tile index
+    const uint32_t start_wt = get_arg(args::start_wt);             // Starting width tile index for this core
+    const bool is32_bit_data = get_arg(args::is32_bit_data) == 1;  // Flag indicating if indices data is 32-bit
 
     // Compile time args
-    constexpr uint32_t dfb_id_in0 = get_compile_time_arg_val(0);  // Input values circular buffer
-    constexpr uint32_t dfb_id_in1 = get_compile_time_arg_val(1);  // Generated indices circular buffer
-    constexpr uint32_t Ht = get_compile_time_arg_val(2);         // Total height tiles in tensor
-    constexpr uint32_t Wt_local = get_compile_time_arg_val(3);   // Width tiles assigned to this core
-    constexpr uint32_t Wt = get_compile_time_arg_val(4);         // Total width tiles in tensor
+    constexpr uint32_t Ht = get_arg(args::Ht);              // Total height tiles in tensor
+    constexpr uint32_t Wt_local = get_arg(args::Wt_local);  // Width tiles assigned to this core
+    constexpr uint32_t Wt = get_arg(args::Wt);              // Total width tiles in tensor
 
     // Constants
     constexpr uint32_t onetile = 1;
 
-    // DRAM tensor accessor configuration
-    constexpr auto s_args = TensorAccessorArgs<5>();
-    const auto s = TensorAccessor(s_args, src_addr);
+    // DRAM tensor accessor
+    const auto s = TensorAccessor(tensor::input);
 
     const Noc noc;
-    DataflowBuffer dfb_in0(dfb_id_in0);
-    DataflowBuffer dfb_in1(dfb_id_in1);
+    DataflowBuffer dfb_in0(dfb::input);
+    DataflowBuffer dfb_in1(dfb::index);
     const uint32_t tile_bytes_in0 = dfb_in0.get_entry_size();
 
 #if not GENERATE_INDICES
     // Precomputed indices tensor accessor
-    constexpr auto indices_args = TensorAccessorArgs<decltype(s_args)::next_compile_time_args_offset()>();
-    const uint32_t src_indices_addr = get_arg_val<uint32_t>(4);
-    const auto indices_accessor = TensorAccessor(indices_args, src_indices_addr);
+    const auto indices_accessor = TensorAccessor(tensor::indices);
     const uint32_t tile_bytes_in1 = dfb_in1.get_entry_size();
 #endif  // not GENERATE_INDICES
 
@@ -64,10 +59,10 @@ void kernel_main() {
             // Generate corresponding index tile for position tracking during sort
             if (is32_bit_data) {
                 dataflow_kernel_lib::generate_index_tile<uint32_t>(
-                    dfb_id_in1, j);  // Generate indices for width position j
+                    dfb_in1, j);  // Generate indices for width position j
             } else {
                 dataflow_kernel_lib::generate_index_tile<uint16_t>(
-                    dfb_id_in1, j);  // Generate indices for width position j
+                    dfb_in1, j);  // Generate indices for width position j
             }
 #else
             // Read precomputed indices to circular buffer

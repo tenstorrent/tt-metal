@@ -14,6 +14,7 @@
 #include "tt-metalium/vocabulary/mesh_coord.hpp"
 
 #include "ttnn/tensor/storage.hpp"
+#include "storage_checks.hpp"
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
@@ -54,12 +55,7 @@ void validate_mesh_coordinates(
 }
 
 MeshTensor reject_per_core_source(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) {
-    TT_FATAL(
-        !(owning_storage.is_allocated() &&
-          tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(
-              owning_storage.get_mesh_buffer().device_local_config().sharding_args)),
-        "Cannot reinterpret (view / reshape / narrow) a per-core allocated tensor: its shards have per-core "
-        "addresses, which the reinterpreted buffer cannot carry");
+    validate_reinterpretable(owning_storage);
     return reinterpreted_mesh_tensor;
 }
 
@@ -163,6 +159,14 @@ DeviceStorage DeviceStorage::single_shard(
         {tt::tt_metal::distributed::MeshMapperConfig::Replicate{}},
         std::vector<tt::tt_metal::distributed::MeshCoordinate>{coord});
     return shard;
+}
+
+void validate_reinterpretable(const DeviceStorage& storage) {
+    TT_FATAL(
+        !(storage.is_allocated() && tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(
+                                        storage.get_mesh_buffer().device_local_config().sharding_args)),
+        "Cannot reinterpret (view / reshape / narrow) a per-core allocated tensor: its shards have per-core "
+        "addresses, which the reinterpreted buffer cannot carry");
 }
 
 DeviceStorage::DeviceStorage(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) :

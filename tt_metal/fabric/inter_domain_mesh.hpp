@@ -42,6 +42,10 @@ struct InterDomainMesh {
 // chips, the workload's or not).
 InterDomainMesh make_inter_domain_mesh(const MeshGraph& workload, const std::vector<DomainLink>& physical = {});
 
+// The first `planes` links of each chip pair, by a's channel: one per routing plane. A pair with fewer can't carry
+// every plane, so it stops.
+std::vector<DomainLink> links_on_planes(const std::vector<DomainLink>& links, size_t planes);
+
 // The squarest grid over these chips that these links embed.
 InterDomainMesh embed_inter_domain_mesh(const std::map<FabricNodeId, std::set<FabricNodeId>>& links);
 
