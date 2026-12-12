@@ -95,7 +95,7 @@ inline void _llk_math_transpose_dest_emit_face_write_(
     }
 }
 
-// Replay buffer depth; the 32-bit face transpose needs 48 slots as one MOP on the 4-row arch.
+// Slots one REPLAY can address (one bank); the paired 32-bit face layout does not fit them on the 4-row arch, so the RISC issues F0 and F3 there.
 constexpr std::uint32_t TRANSPOSE_DEST_REPLAY_DEPTH = 32;
 
 // Replay slots of one face read or write block, and the 4-block F1/F2 swap (read, read, write, write) with its trailing F0 write.
@@ -104,11 +104,15 @@ constexpr std::uint32_t TRANSPOSE_DEST_SWAP_REPLAY_LEN       = 4 * TRANSPOSE_DES
 constexpr std::uint32_t TRANSPOSE_DEST_F0_WRITE_REPLAY_START = 3 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
 static_assert(TRANSPOSE_DEST_SWAP_REPLAY_LEN <= TRANSPOSE_DEST_REPLAY_DEPTH, "transpose dest F1/F2 swap recording must fit the replay buffer");
 
-// True when the face transpose records only the F1/F2 swap and the RISC issues F0 and F3; selects the recording and the run path.
+// The paired layout is 7 face groups (shared F0 read, then one read and two writes each for {F0,F3} and {F1,F2}); slot 31 is the bank-1 switch slot.
+constexpr std::uint32_t TRANSPOSE_DEST_PAIRED_FACE_GROUPS = 7;
+constexpr std::uint32_t TRANSPOSE_DEST_BANK0_FREE_SLOTS   = TRANSPOSE_DEST_REPLAY_DEPTH - 1;
+
+// True when the paired layout does not fit bank 0: the recording then holds only the F1/F2 swap and the RISC issues F0 and F3.
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 constexpr bool transpose_dest_issue_from_risc_mode()
 {
-    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && 3 * 2 * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_REPLAY_DEPTH;
+    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && TRANSPOSE_DEST_PAIRED_FACE_GROUPS * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_BANK0_FREE_SLOTS;
 }
 
 // Set by init when the 32-bit face transpose is issued from the RISC (4-row arch only).
@@ -128,16 +132,43 @@ inline void _llk_math_transpose_dest_mop_config_()
     constexpr std::uint32_t face_moves      = ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS;
     constexpr std::uint32_t face_replay_len = EN_32BIT_DEST ? (4 * face_moves) : (2 * face_moves);
 
-    if constexpr (!TRANSPOSE_OF_FACES)
+    if constexpr (!EN_32BIT_DEST)
     {
-        load_replay_buf<0, face_replay_len>(
+        // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
+        constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
+        load_replay_buf<0, replay_buf_len>(
             []
             {
-                _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_read_<false>(0, 0);
+                _llk_math_transpose_dest_emit_face_read_<false>(16, 16);
+                _llk_math_transpose_dest_emit_face_read_<false>(32, 32);
+                _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
+
+                _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
+                _llk_math_transpose_dest_emit_face_write_<false>(16, TRANSPOSE_OF_FACES ? 32 : 16);
+                _llk_math_transpose_dest_emit_face_write_<false>(32, TRANSPOSE_OF_FACES ? 16 : 32);
+                _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
             });
 
-        ckernel_template temp(1, 4, TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0));
+        ckernel_template temp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
+        temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+    }
+    else if constexpr (!TRANSPOSE_OF_FACES)
+    {
+        // Two batches of two faces; each batch batches its SrcB reads before its writes.
+        // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
+        constexpr std::uint32_t replay_buf_len = 2 * face_replay_len;
+        load_replay_buf<0, replay_buf_len>(
+            []
+            {
+                _llk_math_transpose_dest_emit_face_read_<true>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 0, ADDR_MOD_2);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
+            });
+
+        ckernel_template temp(1, 2, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
         temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
@@ -154,47 +185,35 @@ inline void _llk_math_transpose_dest_mop_config_()
                 _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
             });
     }
-    else if constexpr (EN_32BIT_DEST)
-    {
-        constexpr std::uint32_t replay_buf_len = 3 * face_replay_len;
-        load_replay_buf<0, replay_buf_len>(
-            []
-            {
-                // F0 face transpose, also replayed for F3.
-                _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
-
-                // Read F1/F2, then write them back swapped.
-                _llk_math_transpose_dest_emit_face_read_<true>(0, 0, ADDR_MOD_0);
-                _llk_math_transpose_dest_emit_face_read_<true>(32, 0, ADDR_MOD_2);
-                _llk_math_transpose_dest_emit_face_write_<true>(32, 0, ADDR_MOD_0);
-                _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
-            });
-
-        ckernel_template temp(1, 1, TT_OP_REPLAY(face_replay_len, replay_buf_len - face_replay_len, 0, 0, 0, 0));
-        temp.set_start_op(TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0));
-        temp.set_end_ops(TT_OP_REPLAY(0, face_replay_len, 0, 0, 0, 0), TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
-        temp.program_bank0_sw_cntl(instrn_buffer);
-    }
     else
     {
-        constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
-        load_replay_buf<0, replay_buf_len>(
+        // One 32-bit face read or write is face_group_len instructions; the paired layout holds TRANSPOSE_DEST_PAIRED_FACE_GROUPS of them.
+        constexpr std::uint32_t face_group_len = TRANSPOSE_DEST_FACE_BLOCK_LEN;
+        constexpr std::uint32_t paired_len     = TRANSPOSE_DEST_PAIRED_FACE_GROUPS * face_group_len;
+
+        static_assert(
+            paired_len <= TRANSPOSE_DEST_BANK0_FREE_SLOTS, "the 4-row arch takes the issue-from-risc branch above, so the paired layout fits bank 0 here");
+
+        load_replay_buf<0, paired_len>(
             []
             {
-                _llk_math_transpose_dest_emit_face_read_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_read_<false>(16, 16);
-                _llk_math_transpose_dest_emit_face_read_<false>(32, 32);
-                _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
+                // Shared read group: F0 at dest RWC 0, F1 at dest RWC 16.
+                _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
 
-                _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<false>(16, 32);
-                _llk_math_transpose_dest_emit_face_write_<false>(32, 16);
-                _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
+                // Pair A {F0, F3}: identity write-back, the last write moves the dest RWC to 16.
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 48);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 0);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 48, ADDR_MOD_0);
+
+                // Pair B {F1, F2}: read F2, write the faces back swapped.
+                _llk_math_transpose_dest_emit_face_read_<true>(32, 16);
+                _llk_math_transpose_dest_emit_face_write_<true>(32, 0);
+                _llk_math_transpose_dest_emit_face_write_<true>(0, 16);
             });
 
-        ckernel_template temp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
-        temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
+        ckernel_template temp(1, 1, TT_OP_REPLAY(face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
+        temp.set_start_op(TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
+        temp.set_end_ops(TT_OP_REPLAY(4 * face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
 }
@@ -241,7 +260,8 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     {
         if (transpose_dest_issue_from_risc)
         {
-            // Same stream as the MOP of the 8-row arch: F0, F1/F2 swap (replay), F3 as F0, then clear SrcB valid.
+            // Same transposes as the 8-row MOP, issued as F0, F1/F2 swap via replay, F3 as F0: the 8-row {F0,F3} then {F1,F2}
+            // layout does not fit one REPLAY here; then clear SrcB valid.
             for (std::uint32_t face = 0; face < 2; face++)
             {
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0);

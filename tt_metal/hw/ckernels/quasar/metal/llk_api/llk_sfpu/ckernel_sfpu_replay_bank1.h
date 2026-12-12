@@ -20,8 +20,8 @@ constexpr std::uint32_t SFPU_REPLAY_BANK_DEPTH = 32;
 // The read ID only flips after an executed REPLAY, so entering bank 1 replays an SFPNOP kept here.
 constexpr std::uint32_t SFPU_REPLAY_BANK_SWITCH_SLOT = SFPU_REPLAY_BANK_DEPTH - 1;
 
-// On Trinity (4-row FPU), the 16-bit transpose_dest and the 32-bit transpose-faces recordings both end in
-// the switch slot; re-init transpose_dest after bank-1 SFPU tiles there. On the 8-row FPU they stop by slot 23.
+// On Trinity (4-row FPU), every transpose_dest recording ends in the switch slot; re-init transpose_dest
+// after bank-1 SFPU tiles there. On the 8-row FPU they stop by slot 27.
 constexpr bool SFPU_REPLAY_BANK_SWITCH_SLOT_FREE = (ELTWISE_MATH_ROWS == 8);
 
 /**
