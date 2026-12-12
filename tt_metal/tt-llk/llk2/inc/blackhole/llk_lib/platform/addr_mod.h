@@ -20,6 +20,12 @@ inline __attribute__((always_inline)) void set_math_addr_mod(
     ckernel::addr_mod_t {.srca = {.incr = srca}, .srcb = {.incr = srcb}, .dest = {.incr = dest}}.set(index);
 }
 
+// Math address modifier that sets the SrcA and Dest counters back to 0.
+inline __attribute__((always_inline)) void set_math_addr_mod_clear(const std::uint8_t index)
+{
+    ckernel::addr_mod_t {.srca = {.clr = 1}, .dest = {.clr = 1}}.set(index);
+}
+
 // Pack address modifier: the source Y and Z counters (increment, clear).
 inline __attribute__((always_inline)) void set_pack_addr_mod(
     const std::uint8_t index, const std::uint8_t y_incr, const std::uint8_t y_clr, const std::uint8_t z_incr, const std::uint8_t z_clr)

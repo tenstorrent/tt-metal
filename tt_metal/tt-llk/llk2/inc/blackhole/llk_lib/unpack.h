@@ -11,7 +11,8 @@
 //   unpack_configure<P>()      both unpackers' formats, descriptors, strides, counters and the MOP; resets the
 //                              config context. Waits for in-flight unpacks first (no context may be in use).
 //   unpack_execute<P>(...)     per tile: an L1 address per stream, one config context per tile (two in flight)
-//   unpack<On, Pl>(...)        the entry: on the unpack thread, configure then execute
+//   unpack<On, Pl>(...)        the entry: on the unpack thread, configure then execute (a plan with no stream:
+//                              only Src valid per tile, see unpack_src_valid_execute)
 //
 // Unpacker 1 is configured even with no B stream, with A's formats, as 1.0's hw startup does for a unary op; in
 // the A-only MOP it only sets SrcB valid (zeroed) so math's SrcA+SrcB instructions can run. A lone SrcB stream (a
@@ -362,6 +363,24 @@ inline __attribute__((always_inline)) void unpack_tile(const std::uint32_t a_byt
     platform::setc16<UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32>(unpack_context == 0 ? 0x0000 : 0x0101);
 }
 
+// A plan with no stream (an op on Dest data that runs through Src, as transpose_dest): per tile, SrcB and SrcA are
+// set valid (zeroed) once the unpackers are idle, so math's movers may use both banks. No config is touched.
+constexpr bool src_valid_only(const unpack_params& p)
+{
+    return p.a.to == Where::None && p.b.to == Where::None;
+}
+
+template <class Count>
+inline __attribute__((always_inline)) void unpack_src_valid_execute(const Count n)
+{
+    for (std::uint32_t i = 0; i < value(n); i++)
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::Unpacker0Idle | hal::sync::StallCondition::Unpacker1Idle>();
+        platform::issue<unpack_detail::srcb_zero_valid>();
+        platform::issue<unpack_detail::srca_zero_valid>();
+    }
+}
+
 // n tiles: stream A from a_byte stepping a_step bytes, stream B likewise.
 template <unpack_params P, class Count>
 inline __attribute__((always_inline)) void unpack_execute(
@@ -383,9 +402,16 @@ inline __attribute__((always_inline)) void unpack(const Counts& counts, const st
         static_assert(Pl.walk.steps == 1 && Pl.walk.runs == 1, "unpack: only one-run walks are ported");
         constexpr unpack_params P = unpack_params_from(Pl);
         constexpr bool swapped    = in0_on_unpacker_b(Pl);
-        unpack_configure<P>();
-        unpack_execute<P>(
-            swapped ? in1_byte : in0_byte, P.a.tile_bytes, swapped ? in0_byte : in1_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+        if constexpr (src_valid_only(P))
+        {
+            unpack_src_valid_execute(value(counts.rows) * value(counts.cols));
+        }
+        else
+        {
+            unpack_configure<P>();
+            unpack_execute<P>(
+                swapped ? in1_byte : in0_byte, P.a.tile_bytes, swapped ? in0_byte : in1_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+        }
     }
 }
 
