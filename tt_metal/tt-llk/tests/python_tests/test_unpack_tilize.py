@@ -6,7 +6,7 @@ import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import effective_dest_acc
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_FACE,
     FACES_PER_TILE,
@@ -77,6 +77,23 @@ UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS = unpack_tilize_input_dimensions(2, 2)
     [_HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[0], TILE_DIMENSIONS[1]],
     [TILE_DIMENSIONS[0], _HALF_32BIT_DEST_TILES * TILE_DIMENSIONS[1]],
 ]
+
+# Float32 lossless tilizes straight into Dest; the pack then converts to the output format.
+UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
+]
+
+# The 32-bit Dest shapes plus rt/ct up to 8 tiles. Past one half of a 32-bit Dest the kernel
+# tilizes into Dest in several blocks.
+UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS = (
+    UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS
+    + [
+        [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
+        for rt_dim, ct_dim in [(2, 4), (4, 2), (4, 4), (8, 1), (1, 8), (8, 8)]
+    ]
+)
 
 # Int32 tilizes straight into Dest at either Dest width.
 UNPACK_TILIZE_INT_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
@@ -165,9 +182,9 @@ def test_unpack_tilize_float(
 
 
 @parametrize(
-    formats=input_output_formats([DataFormat.Float32], same=True),
+    formats=UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS,
     dest_acc=[DestAccumulation.Yes],
-    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    input_dimensions=UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
 )
 def test_unpack_tilize_float32_lossless(
@@ -176,10 +193,14 @@ def test_unpack_tilize_float32_lossless(
     input_dimensions,
     tile_dimensions,
 ):
+    if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
+        pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
+
     unpack_tilize(
         formats,
         unpack_to_dest=True,
-        validate_lossless=True,
+        # Dest holds the Float32 input exactly; a narrower output is rounded by the pack.
+        validate_lossless=formats.output_format == DataFormat.Float32,
         dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
         input_dimensions=input_dimensions,
