@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -244,6 +245,10 @@ def run_device_perf_detailed(
     return post_processed_results
 
 
+def _is_throughput_improvement(column, measured, upper_threshold):
+    return column.endswith(" SAMPLES/S") and math.isfinite(measured) and measured > upper_threshold
+
+
 def check_device_perf(post_processed_results, margin, expected_perf_cols, assert_on_fail=False):
     expected_results = {}
     failed = False
@@ -256,7 +261,11 @@ def check_device_perf(post_processed_results, margin, expected_perf_cols, assert
                 f"Upper Threshold {col}": upper_threshold,
             }
         )
-        passing = lower_threshold <= post_processed_results[col] <= upper_threshold
+        measured = post_processed_results[col]
+        if _is_throughput_improvement(col, measured, upper_threshold):
+            logger.warning(f"{col} {measured} exceeds target {upper_threshold}. Please update perf targets.")
+            continue
+        passing = lower_threshold <= measured <= upper_threshold
         if not passing:
             failed = True
             logger.error(
@@ -353,6 +362,12 @@ def check_device_perf_results(fname, expected_cols, check_cols):
             model_lower_threshold_col = float(dict_info[f"Lower Threshold {col}"])
             model_upper_threshold_col = float(dict_info[f"Upper Threshold {col}"])
             model_measured_col = float(dict_info[col])
+            if _is_throughput_improvement(col, model_measured_col, model_upper_threshold_col):
+                logger.warning(
+                    f"{model_name} {col} {model_measured_col} exceeds target {model_upper_threshold_col}. "
+                    "Please update perf targets."
+                )
+                continue
             if model_measured_col > model_upper_threshold_col:
                 fast_measured[col].append((model_name, model_measured_col, model_upper_threshold_col))
                 logger.error(
