@@ -473,6 +473,15 @@ public:
     // (and far-mesh destinations are unreachable) without VC1 pass-through enabled, so we skip it.
     bool should_skip_test_for_disabled_mesh_passthrough(const ParsedTestConfig& test_config) const;
 
+    // True if the test has high-level patterns and every one of them is mesh_scope: inter_mesh, so it
+    // only sends traffic between meshes.
+    static bool is_inter_mesh_only(const ParsedTestConfig& test_config);
+
+    // Returns true if the test only sends inter-mesh traffic (is_inter_mesh_only) but the system has a
+    // single mesh. Such a test has no pairs to send between, and would otherwise run with no traffic
+    // and pass, so we skip it (SKIP:no_inter_mesh_pairs).
+    bool should_skip_test_for_no_inter_mesh_pairs(const ParsedTestConfig& test_config) const;
+
 private:
     static constexpr uint32_t MIN_RING_TOPOLOGY_DEVICES = 4;
 

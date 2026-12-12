@@ -2484,6 +2484,20 @@ bool TestConfigBuilder::should_skip_test_for_disabled_mesh_passthrough(const Par
     return !tt::tt_metal::MetalContext::instance().rtoptions().get_enable_fabric_mesh_pass_through();
 }
 
+bool TestConfigBuilder::is_inter_mesh_only(const ParsedTestConfig& test_config) {
+    if (!test_config.patterns.has_value() || test_config.patterns.value().empty()) {
+        return false;
+    }
+    return std::all_of(
+        test_config.patterns.value().begin(), test_config.patterns.value().end(), [](const auto& pattern) {
+            return pattern.mesh_scope == MeshTrafficScope::INTER_MESH;
+        });
+}
+
+bool TestConfigBuilder::should_skip_test_for_no_inter_mesh_pairs(const ParsedTestConfig& test_config) const {
+    return is_inter_mesh_only(test_config) && !device_info_provider_.is_multi_mesh();
+}
+
 void TestConfigBuilder::expand_all_devices_uniform_pattern(
     ParsedTestConfig& test, const ParsedTrafficPatternConfig& base_pattern) {
     log_debug(LogTest, "Expanding all_devices_uniform_pattern for test: {}", test.name);
