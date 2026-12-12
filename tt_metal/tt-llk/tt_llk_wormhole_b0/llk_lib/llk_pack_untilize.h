@@ -25,7 +25,7 @@ using namespace ckernel::packer;
  * between rows/faces for the selected layout.
  *
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than a full row of datums.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums.
  */
 template <bool diagonal = false, bool narrow_row = false>
 inline void _llk_pack_untilize_configure_addrmod_()
@@ -71,8 +71,8 @@ inline void _llk_pack_untilize_configure_addrmod_()
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than a full row of datums.
- * @tparam row_num_datums: Number of datums per output row.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
@@ -160,8 +160,9 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks (must be divisible by block_ct_dim).
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
- * @tparam row_num_datums: Number of datums per output row when narrow_row is set.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums), from a single tile
+ *         column: block_ct_dim and full_ct_dim must be 1.
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @param pack_dst_format: Destination (L1) data format.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
@@ -177,6 +178,11 @@ template <
 inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
+    // Each narrow row is read from one face of the dest register, so it holds at most FACE_C_DIM datums.
+    static_assert(!narrow_row || (row_num_datums >= 1 && row_num_datums <= FACE_C_DIM), "row_num_datums must be 1 to FACE_C_DIM for narrow_row packing");
+    // The narrow-row MOP packs one tile: its outer loop is 1 and it has no INCADCZW, and the packer 1-3 start offsets
+    // scale by full_ct_dim, so a wider block would drop tiles and leave gaps between the packers.
+    static_assert(!narrow_row || (block_ct_dim == 1 && full_ct_dim == 1), "narrow_row packing needs block_ct_dim == full_ct_dim == 1");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     _llk_pack_untilize_configure_addrmod_<diagonal, narrow_row>();
@@ -226,8 +232,9 @@ inline void _llk_pack_untilize_uninit_()
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
- * @tparam row_num_datums: Number of datums per output row when narrow_row is set.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums), from a single tile
+ *         column: block_ct_dim and full_ct_dim must be 1.
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @tparam tile_dst_ct_offset: Compile-time column-tile offset into the destination register.
  * @param address: L1 destination base address for the block.
  * @param pack_dst_format: Destination (L1) data format.

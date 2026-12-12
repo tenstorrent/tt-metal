@@ -22,6 +22,7 @@ void kernel_main() {
     constexpr uint32_t W_per_tile = get_arg(args::W_per_tile);
     constexpr uint32_t W_per_tile_last = get_arg(args::W_per_tile_last);
     constexpr uint32_t H_size_bytes = get_arg(args::H_size_bytes);
+    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
     constexpr uint32_t l1_read_offset_bytes = get_arg(args::l1_read_offset_bytes);
 
     const uint32_t stick_size_bytes = H_size_bytes;
@@ -35,10 +36,11 @@ void kernel_main() {
     uint32_t dst_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
 #endif
 
-    // temporary fix until pack_untilze is fully fixed: the host binds the staging buffer (and
-    // defines OUT_STAGING) only when Ht > 8 or on Quasar; otherwise the compute kernel packs straight
-    // into the output shard and there is nothing for this kernel to move.
+    // The host binds the staging buffer (and defines OUT_STAGING) whenever the compute kernel cannot
+    // pack straight into the output shard, which is always on Quasar; otherwise there is nothing for this
+    // kernel to move. Each output row is H_size_bytes of data at the shard's row pitch.
 #if defined(OUT_STAGING) && defined(ARCH_QUASAR)
+    // Quasar writes the rows back to back here, not at output_row_pitch_bytes: #68751.
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
             dfb_src.wait_front(Ht);
@@ -49,7 +51,8 @@ void kernel_main() {
         }
     }
 #elif defined(OUT_STAGING)
-    noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+    // Each write moves one row of H_size_bytes: one NoC packet when that fits in a burst, several otherwise.
+    noc.set_async_write_state<NocOptions::DEFAULT, H_size_bytes>(
         UnicastEndpoint{},
         stick_size_bytes,
         {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
@@ -61,7 +64,7 @@ void kernel_main() {
             uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
             for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
                 CoreLocalMem<uint32_t> src(l1_read_addr);
-                noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                noc.async_write_with_state<NocOptions::DEFAULT, H_size_bytes>(
                     src,
                     UnicastEndpoint{},
                     stick_size_bytes,
@@ -70,7 +73,7 @@ void kernel_main() {
                      .noc_y = (uint32_t)my_y[noc.get_noc_id()],
                      .addr = dst_addr});
                 l1_read_addr += l1_read_offset_bytes;
-                dst_addr += stick_size_bytes;
+                dst_addr += output_row_pitch_bytes;
             }
             noc.async_writes_flushed();
             dfb_src.pop_front(Ht);
