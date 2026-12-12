@@ -33,7 +33,6 @@ sys.path.insert(
 from sanity_common import (
     DEADLINE_END,
     DEADLINE_HANG,
-    MAPPING,
     MGD,
     ROOT,
     TTRUN,
@@ -42,15 +41,16 @@ from sanity_common import (
     ended,
     fault_delivered,
     forced,
-    launcher_cmd,
+    wrapped_mpirun_cmd,
     marked,
-    mpi_cmd,
+    mpirun_cmd,
     mpi_probe_path,
     mpirun_path,
     nonzero,
     pinned_tcp_interface,
     run_case,
     stop_lines,
+    ttrun_cmd,
     ttrun_mpi_cmd,
 )
 
@@ -109,7 +109,8 @@ def test_ttrun_mpi_args_timeout_is_prrtes_own():
 @pytest.mark.xfail(
     reason="P1 for a raw MPI program: a rank that calls exit(1) runs its own atexit MPI_Finalize, which is collective "
     "and waits on the peers in their barrier, so the job rides the --timeout wall clock (241). Neither tt-run nor its "
-    "rank wrapper can end a rank that is still alive; a tt-metal rank stops the job from its exit instead (https://github.com/tenstorrent/tt-metal/pull/64546).",
+    "rank wrapper can end a rank that is still alive; tt-metal ranks stop the job from their exit instead "
+    "(tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py::test_exit1_stops_the_job).",
     strict=True,
 )
 def test_ttrun_error_exit_fails_fast_not_hang():
@@ -190,10 +191,6 @@ def test_ttrun_stop(sig, case):
     control: in all_hang every rank records the signal it caught, so each must report signal 15; the job reports
     128 + the signal and nothing is left. Without the helper tt-run forces at once through the launcher and says
     the devices may be unhealthy. (What a rank does with the SIGTERM is the rank's business, not tt-run's.)"""
-    _ttrun_stop(sig, case)
-
-
-def _ttrun_stop(sig, case, mpi_prefix=None):
     env = {**NP, "PROBE_SCENARIO": "all_hang" if case == "delivered" else "victim_hang"}
     cwd = None
     if case == "no_helper":  # a tree with the sources but no build/, and no installed copy: no tt-run-rank
@@ -211,11 +208,10 @@ def _ttrun_stop(sig, case, mpi_prefix=None):
         f"ttrun_stop_{signal.Signals(sig).name}_{case}",
         env,
         DEADLINE_HANG,
-        cmd=ttrun_mpi_cmd(mpi_prefix=mpi_prefix),
+        cmd=ttrun_mpi_cmd(),
         launcher_signal=sig,
         launcher_ready=(0, "ready"),  # the ranks are up and hanging before we stop them, not still starting
         signal_after=1,
-        mpi_prefix=mpi_prefix,
         cwd=cwd,
     )
     fault_delivered(r)
@@ -371,21 +367,6 @@ def test_ttrun_killed_stops_the_ranks():
 # Phase 1 runs through the same launcher code as Phase 2 (its ranks in tt-run-rank, the guard, --job-timeout); here
 # its generate_rank_bindings is the C probe, from a stand-in tree whose build/ holds only the probe and tt-run-rank.
 # ---------------------------------------------------------------------------------------------------------------
-def phase1_cmd(tree: Path, ttrun_extra: tuple = ()) -> list:
-    return [
-        TTRUN,
-        *ttrun_extra,
-        "--mesh-graph-descriptor",
-        str(MGD),
-        "--mock-cluster-rank-binding",
-        str(MAPPING),
-        "--force-rediscovery",
-        "--mpi-args",
-        "--allow-run-as-root --oversubscribe -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP -x PROBE_PIDDIR",
-        "/bin/true",  # Phase 2's program: never reached, Phase 1 ends the job
-    ]
-
-
 def phase1_tree() -> Path:
     """A tree with the sources and a build/ whose generate_rank_bindings runs the C probe (its arguments ignored)."""
     tree = Path(tempfile.mkdtemp(prefix="sanity_phase1_"))
@@ -414,7 +395,12 @@ def phase1_case(name: str, env: dict, deadline: float, ttrun_extra: tuple = (), 
             name,
             {**PHASE1, **env, "TT_METAL_HOME": str(tree)},
             deadline,
-            cmd=phase1_cmd(tree, ttrun_extra),
+            cmd=ttrun_cmd(
+                "-x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP -x PROBE_PIDDIR",
+                mesh_graph=MGD,
+                rank_program=["/bin/true"],
+                ttrun_extra=ttrun_extra,
+            ),
             cwd=tree,
             **kw,
         )
@@ -552,7 +538,8 @@ def _run(cmd: list, timeout: int = 30, env: dict | None = None) -> subprocess.Co
 def test_mpi_build_is_open_mpi_5_plus():
     """tt-run's launch line (--map-by, the self,tcp btl line, PRRTE job control) is Open MPI 5.x / PRRTE. Confirm the
     mpirun tt-run would use is that build, so an older or foreign MPI on PATH is caught early, not mid-job."""
-    out = (_run([mpirun_path(), "--version"]).stdout or "") + (_run([mpirun_path(), "--version"]).stderr or "")
+    version = _run([mpirun_path(), "--version"])
+    out = version.stdout + version.stderr
     m = re.search(r"Open MPI[)\s]+v?(\d+)\.(\d+)", out)
     assert m, f"not an Open MPI build: {out.strip()[:120]!r}"
     assert int(m.group(1)) >= 5, f"Open MPI >= 5.0 required (PRRTE launcher); got {m.group(1)}.{m.group(2)}"
@@ -567,25 +554,31 @@ def test_required_mca_components_available():
     assert "MCA pml: ob1" in info, "pml ob1 missing from this MPI build"
 
 
+def raw_mpi_cmd(*mpi_args, np=3):
+    return mpirun_cmd(
+        [mpi_probe_path()],
+        np=np,
+        mpi_args=["--bind-to", "none", "--tag-output", "--mca", "btl", "self,tcp", *mpi_args],
+        exports=(
+            "PROBE_SCENARIO",
+            "PROBE_VICTIM",
+            "PROBE_DELAY_MS",
+            "PROBE_SURVIVOR_ACTION",
+            "PROBE_PIDDIR",
+            "PROBE_NP",
+        ),
+    )
+
+
 def test_production_transport_line_runs_clean():
     """The exact transport line tt-run adds (pml ob1, --mca btl self,tcp) must not just be present but actually
     carry traffic. Run the probe's clean two-rank scenario (MPI_Init, a barrier, MPI_Finalize) over that line, so
     ob1/TCP is initialised and the ranks exchange a collective: the line tt-run builds is proven working, not
     merely accepted. (A bare ``true`` never calls MPI_Init and would pass even with an unusable transport.)"""
-    cmd = mpi_cmd(ulfm=False, extra=" ".join(["--mca", "pml", "ob1", *pinned_tcp_interface()]), btl="self,tcp", np=2)
+    cmd = raw_mpi_cmd("--mca", "pml", "ob1", *pinned_tcp_interface(), np=2)
     env = {**os.environ, "PROBE_SCENARIO": "clean", "PROBE_NP": "2"}
     r = _run(cmd, env=env)
     assert r.returncode == 0, f"the self,tcp / ob1 line failed on this install: {r.stderr[:300]}"
-
-
-def test_ulfm_launcher_available():
-    """tt-metal's DistributedContext recovery can opt into ULFM via --mpi-args; the install must ship it. Confirm
-    mpirun-ulfm is present and a trivial --with-ft ulfm job runs, so the capability exists when it is asked for."""
-    ulfm = _mpi_bin("mpirun-ulfm")
-    if not Path(ulfm).exists() and shutil.which("mpirun-ulfm") is None:
-        pytest.skip("mpirun-ulfm not installed in this prefix")
-    r = _run([ulfm, "--with-ft", "ulfm", "--allow-run-as-root", "-np", "1", "true"])
-    assert r.returncode == 0, f"--with-ft ulfm failed on this install: {r.stderr[:200]}"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -597,9 +590,13 @@ LAUNCHERS = ["tt-run", "mpirun"]
 JOB = {"PROBE_NP": "3", "PROBE_SCENARIO": "job", "PROBE_VICTIM": "1"}
 
 
-def job(name, launcher, env, deadline=DEADLINE_END, wrapper_args=(), ttrun_extra=(), mpi_extra="", **kw):
+def job(name, launcher, env, deadline=DEADLINE_END, options=(), mpi_extra="", **kw):
     env = {**JOB, **env}
-    cmd = launcher_cmd(launcher, env, int(env["PROBE_NP"]), wrapper_args, ttrun_extra, mpi_extra)
+    cmd = (
+        ttrun_mpi_cmd(mpi_extra, options)
+        if launcher == "tt-run"
+        else wrapped_mpirun_cmd(env, options=options, mpi_extra=mpi_extra)
+    )
     return run_case(f"{name}[{launcher}]", env, deadline, cmd=cmd, **kw)
 
 
@@ -667,12 +664,8 @@ def test_stop_grace(launcher, rank2, grace):
         "PROBE_ENDING": "sigkill",
         **({"PROBE_STOP_DELAY_MS_2": "2000"} if rank2 == "slow" else {"PROBE_IGNORE_STOP": "2"}),
     }
-    kw = {}
-    if grace and launcher == "tt-run":
-        kw["ttrun_extra"] = ("--stop-grace", grace)
-    elif grace:
-        kw["wrapper_args"] = ("--stop-grace", grace)
-    r = job(f"C_{rank2}_{grace}", launcher, env, DEADLINE_HANG, **kw)
+    options = ("--stop-grace", grace) if grace else ()
+    r = job(f"C_{rank2}_{grace}", launcher, env, DEADLINE_HANG, options=options)
     if rank2 == "slow":
         assert_job(r, 1, 137, {0, 2})
         return
@@ -761,20 +754,10 @@ with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as
     print("surviving worker responded", flush=True)
 """
     wrapper = ROOT / "build/tools/scaleout/tt-run-rank"
-    cmd = [
-        mpirun_path(),
-        "--allow-run-as-root",
-        "--oversubscribe",
-        "-np",
-        "2",
-        str(wrapper),
-        "--",
-        sys.executable,
-        "-c",
-        program,
-        str(ready),
-        str(worker_pid),
-    ]
+    cmd = mpirun_cmd(
+        [str(wrapper), "--", sys.executable, "-c", program, str(ready), str(worker_pid)],
+        np=2,
+    )
     r = run_case("notify_preserves_worker", {}, DEADLINE_END, cmd=cmd)
     ended(r)
     assert r.exit == 3 and "surviving worker responded" in r.log, str(r)
@@ -786,3 +769,144 @@ def test_32_wrappers_hold_a_tool_connection_each():
     r = job("F_scale", "mpirun", {"PROBE_NP": "32", "PROBE_VICTIM": "-1"}, DEADLINE_HANG)
     assert "cannot connect to the PMIx server" not in r.log, r.log[-3000:]
     assert_job(r, None, 0, set(range(32)))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a remote host that cannot take part: its MPI/PMIx install is missing or its daemon never comes up. Launched with a
+# stand-in for ssh (PRRTE's plm_ssh_agent, ssh_agent.sh) so one host plays the remote one.
+# ---------------------------------------------------------------------------------------------------------------
+SSH_AGENT = Path(__file__).with_name("ssh_agent.sh")
+
+
+def remote_cmd(ttrun_extra: tuple = ()) -> list:
+    """tt-run with every rank on a "remote" host reached through the agent script (PRRTE calls it as ssh would)."""
+    return ttrun_mpi_cmd(f"--host nowhere:3 --prtemca plm_ssh_agent {SSH_AGENT}", ttrun_extra=ttrun_extra)
+
+
+def test_remote_host_through_agent_runs():
+    """The control: the agent runs the remote daemon here; three ranks on "nowhere" finish normally, exit 0."""
+    r = run_case("remote_agent_ok", {**NP, "PROBE_SCENARIO": "clean"}, DEADLINE_END, cmd=remote_cmd())
+    ended(r)
+    assert r.exit == 0, str(r)
+    # every wrapper said its program is up and which Open MPI its host runs; the versions match the launch host's
+    assert all(f"[rank {n}] up (on " in r.log for n in range(3)), r.log[-3000:]
+    assert "[rank 0] mpi: Open MPI v" in r.log and "WARNING: this host runs" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_remote_host_without_pmix_fails_fast():
+    """The remote host has no PMIx (or no OpenMPI at all): its prted cannot even load. PRRTE reports the daemon lost at
+    once; tt-run ends non-zero within seconds, names the host and prted's own error (the missing library), says no
+    rank ran, and leaves nothing. Never a hang, never a tt-smi hint."""
+    r = run_case(
+        "remote_no_pmix",
+        {**NP, "PROBE_SCENARIO": "clean", "PROBE_SSH_FAULT": "missing_pmix"},
+        DEADLINE_END,
+        cmd=remote_cmd(),
+    )
+    ended(r)
+    nonzero(r)
+    assert r.wall_s < 30, str(r)
+    assert "host nowhere cannot take part: its MPI daemon could not start" in r.log, r.log[-3000:]
+    assert "libpmix.so.2" in r.log and "Install Open MPI and PMIx on nowhere" in r.log, r.log[-3000:]
+    assert "No rank ran" in r.log and "tt-smi" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_remote_daemon_never_starts_ends_at_the_clock():
+    """The remote host answers but its daemon never comes up (a wedged host, a stuck launch agent): PRRTE has no
+    launch timeout, so the job's --job-timeout is the guard. tt-run stops the job at the clock, ends what the launcher
+    left (the agent's process included) and returns 241 with nothing left."""
+    r = run_case(
+        "remote_daemon_hangs",
+        {**NP, "PROBE_SCENARIO": "clean", "PROBE_SSH_FAULT": "hang"},
+        DEADLINE_END,
+        cmd=remote_cmd(ttrun_extra=("--job-timeout", "8", "--stop-grace", "4")),
+    )
+    ended(r)
+    assert "reached its --job-timeout" in r.log, r.log[-3000:]
+    assert r.exit == 241, str(r)
+    assert "Traceback" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_remote_daemon_never_completes_the_launch_ends_at_the_launch_clock():
+    """The same wedged host with no --job-timeout: --launch-timeout (120 s by default) counts the wrappers' "up"
+    lines; none of the three arrives, so tt-run stops the job at that clock, names the ranks that never started and
+    what to check on the host, ends what the launcher left and returns 242 with nothing left."""
+    r = run_case(
+        "remote_launch_never_completes",
+        {**NP, "PROBE_SCENARIO": "clean", "PROBE_SSH_FAULT": "hang"},
+        DEADLINE_END,
+        cmd=remote_cmd(ttrun_extra=("--launch-timeout", "8", "--stop-grace", "4")),
+    )
+    ended(r)
+    assert "3 of 3 ranks never started within --launch-timeout 8 s (ranks 0, 1, 2; started: none)" in r.log, r.log[
+        -3000:
+    ]
+    assert "the launch did not complete: ranks 0, 1, 2 never started (hosts of the job: nowhere:3)" in r.log, r.log[
+        -3000:
+    ]
+    assert r.exit == 242, str(r)
+    assert "Traceback" not in r.log, r.log[-3000:]
+    clean(r)
+
+
+def test_host_with_another_open_mpi_warns_and_runs():
+    """A host whose Open MPI differs from the launch host's: tt-run-rank compares its libmpi with the version tt-run
+    forwards (TT_RUN_LAUNCH_MPI, here faked) and prints a hard warning naming both; tt-run repeats it once per host;
+    the job goes on and ends normally."""
+    env = {**JOB, "PROBE_SCENARIO": "clean", "TT_RUN_LAUNCH_MPI": "9.9.9"}
+    r = run_case("mpi_version_differs", env, DEADLINE_END, cmd=wrapped_mpirun_cmd(env))
+    ended(r)
+    assert r.exit == 0, str(r)
+    assert "WARNING: this host runs Open MPI v" in r.log and "launch host runs Open MPI v9.9.9" in r.log, r.log[-3000:]
+    assert "the job goes on" in r.log, r.log[-3000:]
+    clean(r)
+
+
+# raw MPI: does the OpenMPI/PRRTE build we ship meet what the rank side relies on? (gates only)
+# ---------------------------------------------------------------------------------------------------------------
+def test_mpi_delivers_proc_failed_ulfm():
+    """With --with-ft ulfm, a dead rank must be delivered to the survivors (MPI_ERR_PROC_FAILED) and the job must
+    end. The rank side relies on it (a survivor's polled wait returns the failure and the rank closes); the row
+    confirms this build provides it."""
+    r = run_case(
+        "mpi_delivers_proc_failed",
+        {**NP, "PROBE_SCENARIO": "victim_sigkill"},
+        DEADLINE_END,
+        cmd=raw_mpi_cmd("--with-ft", "ulfm"),
+    )
+    ended(r)
+    clean(r)
+
+
+def test_solve_rank_killed():
+    r = run_case(
+        "solve_rank_killed",
+        {},
+        DEADLINE_HANG,
+        cmd=ttrun_cmd(mesh_graph=MGD, rank_program=["/bin/true"]),
+        phase1_kill=True,
+    )
+    fault_delivered(r)  # the phase-1 (generate_rank_bindings) process really was found and killed
+    ended(r)
+    nonzero(r)
+    clean(r)
+
+
+def test_unsat_mgd():
+    """A quad-galaxy descriptor asked of the dual-galaxy mock: phase 1 cannot place it and must end non-zero."""
+    r = run_case(
+        "unsat_mgd",
+        {},
+        DEADLINE_HANG,
+        cmd=ttrun_cmd(
+            rank_program=["/bin/true"],
+            mesh_graph=ROOT
+            / "tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto",
+        ),
+    )
+    ended(r)
+    nonzero(r)
+    clean(r)

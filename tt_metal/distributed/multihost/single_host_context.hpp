@@ -29,46 +29,74 @@ public:
 
     void abort(int error_code) const override;
 
-    void barrier() const override;
+    void barrier(OperationTimeout timeout = std::nullopt) const override;
 
     /* ---------------- point‑to‑point ------------------- */
-    void send(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
-    void ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
-    void recv(ttsl::Span<std::byte> buf, Rank source, Tag tag) const override;
+    void send(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const override;
+    void ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout = std::nullopt) const override;
+    void recv(ttsl::Span<std::byte> buf, Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const override;
 
     [[nodiscard]] RequestPtr isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const override;
     [[nodiscard]] RequestPtr irecv(ttsl::Span<std::byte> buf, Rank source, Tag tag) const override;
 
     /* ---------------- collectives ---------------------- */
-    void broadcast(ttsl::Span<std::byte> buf, Rank root) const override;
+    void broadcast(ttsl::Span<std::byte> buf, Rank root, OperationTimeout timeout = std::nullopt) const override;
     void all_reduce(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
     void reduce(
         ttsl::Span<std::byte> send_buf,
         ttsl::Span<std::byte> recv_buf,
         ReduceOp op,
         DType dtype,
-        Rank root) const override;
-    void gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const override;
-    void scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const override;
-    void all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const override;
-    void all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const override;
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void scatter(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        Rank root,
+        OperationTimeout timeout = std::nullopt) const override;
+    void all_gather(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const override;
+    void all_to_all(
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        OperationTimeout timeout = std::nullopt) const override;
     void reduce_scatter(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
     void scan(
-        ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const override;
+        ttsl::Span<std::byte> send_buf,
+        ttsl::Span<std::byte> recv_buf,
+        ReduceOp op,
+        DType dtype,
+        OperationTimeout timeout = std::nullopt) const override;
 
     void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const override;
 
     /* ------------- communicator management ------------- */
-    [[nodiscard]] ContextPtr duplicate() const override;
-    [[nodiscard]] ContextPtr split(Color color, Key key) const override;
-    [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
+    [[nodiscard]] ContextPtr duplicate(OperationTimeout timeout = std::nullopt) const override;
+    [[nodiscard]] ContextPtr split(Color color, Key key, OperationTimeout timeout = std::nullopt) const override;
+    [[nodiscard]] ContextPtr create_sub_context(
+        ttsl::Span<int> ranks, OperationTimeout timeout = std::nullopt) const override;
     void revoke_and_shrink() override;
 
     /* ------------- message snooping ------------- */
-    std::size_t snoop_incoming_msg_size(Rank source, Tag tag) const override;
+    std::size_t snoop_incoming_msg_size(Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const override;
 
 private:
     int rank_{0};

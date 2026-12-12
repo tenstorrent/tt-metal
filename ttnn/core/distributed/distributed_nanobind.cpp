@@ -34,6 +34,7 @@
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
@@ -46,6 +47,7 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "distribution_mode.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -737,7 +739,12 @@ void py_module(nb::module_& mod) {
         nb::arg("worker_l1_size") = DEFAULT_WORKER_L1_SIZE);
     // Release GIL: close can block a long time; other threads need it to run Python (e.g. real-time profiler
     // callbacks).
-    mod.def("close_mesh_device", &close_mesh_device, nb::arg("mesh_device"), nb::call_guard<nb::gil_scoped_release>());
+    mod.def(
+        "close_mesh_device",
+        &tt::tt_metal::internal::close_mesh_device,
+        nb::arg("mesh_device"),
+        nb::arg("wait_for_peers") = true,
+        nb::call_guard<nb::gil_scoped_release>());
 
     auto py_placement_shard = static_cast<nb::class_<MeshMapperConfig::Shard>>(mod.attr("PlacementShard"));
     py_placement_shard.def(nb::init<int>())
@@ -1191,6 +1198,63 @@ void py_module(nb::module_& mod) {
     // Distributed context bindings (moved from distributed_context.cpp)
     using namespace tt::tt_metal::distributed::multihost;
 
+    nb::exception<PeerExitError>(mod, "PeerExitError", PyExc_RuntimeError);
+    mod.def(
+        "peer_exits",
+        []() {
+            nb::list out;
+            for (const auto& e : rank_control::peer_exits()) {
+                nb::dict d;
+                d["rank"] = e.rank;
+                d["exit_code"] = e.exit_code;
+                d["signal"] = e.signal;
+                d["reason"] = e.reason;
+                out.append(d);
+            }
+            return out;
+        },
+        R"doc(
+            Peer exits reported by the local rank wrapper, as dicts with rank, exit_code, signal and reason.
+        )doc");
+    mod.def(
+        "fail_rank",
+        [](int exit_code, const std::string& reason) {
+            if (!DistributedContext::is_initialized() || *DistributedContext::get_current_world()->size() < 2) {
+                return false;  // a world of one has nobody to leave
+            }
+            return rank_control::fail(exit_code, reason);
+        },
+        nb::arg("exit_code"),
+        nb::arg("reason"),
+        "Mark this rank failed: its tt-run-rank wrapper notifies peers; this rank's exit code "
+        "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
+    mod.def("request_job_stop", &rank_control::request_job_stop, nb::arg("reason"));
+    mod.def("has_local_rank_failure", &job_stop::has_local_failure);
+    mod.def("teardown", &rank_process::exit_rank_immediately, "Exit with the recorded failure code or 128 + SIGTERM.");
+    mod.def(
+        "revoke_and_shrink",
+        []() {
+            if (!DistributedContext::is_initialized()) {
+                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+            }
+            nb::gil_scoped_release release;
+            DistributedContext::get_current_world()->revoke_and_shrink();
+        },
+        R"doc(
+            Recover the world after a peer failure reported by the rank wrapper:
+            every survivor calls it (a collective), the dead ranks are dropped and the world is the survivors, with
+            new ranks and size. The collectives work again on it; the mesh devices keep the old world.
+        )doc");
+    mod.def(
+        "install_termination_handler",
+        [](bool python_handles_stop) {
+            using rank_process::Signals;
+            const auto signals = DistributedContext::is_initialized() ? Signals::StopAndNotify : Signals::StopOnly;
+            tt::tt_metal::internal::register_rank_signal_handlers(signals, python_handles_stop);
+        },
+        nb::arg("python_handles_stop") = false,
+        "Reattach existing native rank handlers after Python configures its peer-exit hook.");
+
     // Initialize the distributed context
     mod.def(
         "init_distributed_context",
@@ -1283,23 +1347,31 @@ void py_module(nb::module_& mod) {
                 >>> size_int = int(size)
         )doc");
 
+    const auto operation_timeout = [](std::optional<double> seconds) -> OperationTimeout {
+        if (seconds) {
+            return std::chrono::duration<double>(*seconds);
+        }
+        return std::nullopt;
+    };
+
     // Synchronize all processes
     mod.def(
         "barrier",
-        []() {
+        [operation_timeout](std::optional<double> timeout_seconds) {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
             nb::gil_scoped_release release;
-            DistributedContext::get_current_world()->barrier();
+            DistributedContext::get_current_world()->barrier(operation_timeout(timeout_seconds));
         },
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Synchronize all processes.
 
-            This function blocks until all processes have reached this point.
+            Pass timeout_seconds to bound the wait. The default (None) waits indefinitely.
 
             Raises:
-                RuntimeError: If the distributed context has not been initialized.
+                RuntimeError: If the context is uninitialized, the job is stopping, or the deadline expires.
 
             Example:
                 >>> import ttnn
@@ -1311,7 +1383,7 @@ void py_module(nb::module_& mod) {
     // Allgather a single int from every rank; returns list[int] of length num_ranks.
     mod.def(
         "allgather_int",
-        [](int value) -> std::vector<int> {
+        [operation_timeout](int value, std::optional<double> timeout_seconds) -> std::vector<int> {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1321,15 +1393,17 @@ void py_module(nb::module_& mod) {
             ctx->all_gather(
                 ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&value), sizeof(int)),
                 ttsl::Span<std::byte>(
-                    reinterpret_cast<std::byte*>(recv_buf.data()), static_cast<std::size_t>(num_ranks) * sizeof(int)));
+                    reinterpret_cast<std::byte*>(recv_buf.data()), static_cast<std::size_t>(num_ranks) * sizeof(int)),
+                operation_timeout(timeout_seconds));
             return recv_buf;
         },
         nb::arg("value"),
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Allgather a single integer value from all processes.
 
             Returns a list of length ``num_ranks`` where element ``i`` is the value
-            contributed by rank ``i``.
+            contributed by rank ``i``. Pass timeout_seconds to bound the wait.
 
             Raises:
                 RuntimeError: If the distributed context has not been initialized.
@@ -1338,7 +1412,7 @@ void py_module(nb::module_& mod) {
     // Blocking point-to-point: send raw bytes to dest rank.
     mod.def(
         "send_bytes",
-        [](const nb::bytes& data, int dest, int tag) {
+        [operation_timeout](const nb::bytes& data, int dest, int tag, std::optional<double> timeout_seconds) {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1348,12 +1422,13 @@ void py_module(nb::module_& mod) {
             const auto size = data.size();
             {
                 nb::gil_scoped_release release;
-                ctx->send(ttsl::Span<std::byte>(ptr, size), Rank(dest), Tag(tag));
+                ctx->send(ttsl::Span<std::byte>(ptr, size), Rank(dest), Tag(tag), operation_timeout(timeout_seconds));
             }
         },
         nb::arg("data"),
         nb::arg("dest"),
         nb::arg("tag") = 0,
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Blocking MPI send of raw bytes to rank ``dest``.
 
@@ -1361,15 +1436,34 @@ void py_module(nb::module_& mod) {
                 data (bytes): The bytes to send.
                 dest (int): Destination rank.
                 tag (int): Message tag (default 0).
+                timeout_seconds (float, optional): Maximum wait in seconds (default None).
 
             Raises:
                 RuntimeError: If the distributed context has not been initialized.
         )doc");
 
+    mod.def(
+        "split",
+        [operation_timeout](int color, int key, std::optional<double> timeout_seconds) -> int {
+            if (!DistributedContext::is_initialized()) {
+                throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
+            }
+            const auto& ctx = DistributedContext::get_current_world();
+            nb::gil_scoped_release release;
+            return *ctx->split(Color(color), Key(key), operation_timeout(timeout_seconds))->size();
+        },
+        nb::arg("color"),
+        nb::arg("key"),
+        nb::arg("timeout_seconds") = nb::none(),
+        R"doc(
+            Split the world into sub-contexts by ``color`` (a blocking collective: every rank must call it) and
+            return the size of the sub-context this rank joined. Pass timeout_seconds to bound the wait.
+        )doc");
+
     // Blocking point-to-point: receive ``size`` bytes from source rank; returns bytes.
     mod.def(
         "recv_bytes",
-        [](std::size_t size, int source, int tag) -> nb::bytes {
+        [operation_timeout](std::size_t size, int source, int tag, std::optional<double> timeout_seconds) -> nb::bytes {
             if (!DistributedContext::is_initialized()) {
                 throw std::runtime_error("Distributed context not initialized. Call init_distributed_context() first.");
             }
@@ -1380,13 +1474,15 @@ void py_module(nb::module_& mod) {
                 ctx->recv(
                     ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(buf.data()), buf.size()),
                     Rank(source),
-                    Tag(tag));
+                    Tag(tag),
+                    operation_timeout(timeout_seconds));
             }
             return nb::bytes(buf.data(), buf.size());
         },
         nb::arg("size"),
         nb::arg("source"),
         nb::arg("tag") = 0,
+        nb::arg("timeout_seconds") = nb::none(),
         R"doc(
             Blocking MPI receive of ``size`` bytes from rank ``source``; returns the bytes.
 
@@ -1394,6 +1490,7 @@ void py_module(nb::module_& mod) {
                 size (int): Number of bytes to receive.
                 source (int): Source rank.
                 tag (int): Message tag (default 0).
+                timeout_seconds (float, optional): Maximum wait in seconds (default None).
 
             Returns:
                 bytes: The received data.
@@ -1462,8 +1559,8 @@ void py_module(nb::module_& mod) {
             const auto subcontext_count = world->subcontext_count();
             if (subcontext_id < 0 || subcontext_id >= subcontext_count) {
                 throw std::out_of_range(
-                    "subcontext_id out of range: expected 0 <= subcontext_id < " +
-                    std::to_string(subcontext_count) + ", got " + std::to_string(subcontext_id));
+                    "subcontext_id out of range: expected 0 <= subcontext_id < " + std::to_string(subcontext_count) +
+                    ", got " + std::to_string(subcontext_id));
             }
 
             return world->subcontext_size(SubcontextId{subcontext_id});
@@ -1489,8 +1586,8 @@ void py_module(nb::module_& mod) {
             const auto subcontext_count = world->subcontext_count();
             if (subcontext_id < 0 || subcontext_id >= subcontext_count) {
                 throw std::out_of_range(
-                    "subcontext_id out of range: expected 0 <= subcontext_id < " +
-                    std::to_string(subcontext_count) + ", got " + std::to_string(subcontext_id));
+                    "subcontext_id out of range: expected 0 <= subcontext_id < " + std::to_string(subcontext_count) +
+                    ", got " + std::to_string(subcontext_id));
             }
 
             const auto subcontext_sz = world->subcontext_size(SubcontextId{subcontext_id});

@@ -3417,8 +3417,8 @@ def new_mode_flow(
     type=click.FloatRange(min=0),
     default=LAUNCH_TIMEOUT_S,
     show_default=True,
-    help="Seconds from launch for all ranks to start their programs. On expiry tt-run stops the job and exits 242. "
-    "0 disables the startup deadline.",
+    help="Seconds from launch for all ranks to start their programs and for reported TT-Metal MPI initialization "
+    "to finish. On expiry tt-run stops the job and exits 242. 0 disables the startup deadline.",
 )
 # TODO(https://github.com/tenstorrent/tt-metal/pull/64546): a per-collective timeout in the rank side, so a barrier a
 # peer never joins fails on its own instead of hanging until --job-timeout or a person.

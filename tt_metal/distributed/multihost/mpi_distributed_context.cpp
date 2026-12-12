@@ -3,19 +3,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mpi_distributed_context.hpp"
+#include "impl/context/metal_context.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 #include "dtype_size.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <csignal>
+#include <unistd.h>
 #include <limits>
+#include <numeric>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
 // ULFM extensions.
@@ -162,6 +177,287 @@ bool was_mpi_finalized() noexcept {
 
 #define MPI_CHECK(call) mpi_check((call), #call)
 
+static int g_world_size = 0;
+static bool g_launched = false;  // started by a launcher (PRRTE/PMIx)
+
+constexpr auto wrapper_report_timeout = std::chrono::seconds{2};
+constexpr auto buffer_release_timeout = std::chrono::seconds{2};
+
+enum class WaitRequest { Collective, Barrier, PointToPoint, Recovery };
+
+class MpiWait {
+public:
+    using Clock = std::chrono::steady_clock;
+    MpiWait(
+        MPI_Comm comm,
+        const char* what,
+        OperationTimeout timeout,
+        WaitRequest kind = WaitRequest::Collective,
+        MPI_Group group = MPI_GROUP_NULL) :
+        comm(comm), what(what), timeout(timeout), kind(kind), request_group(group) {}
+
+    void check(MPI_Request* request = nullptr);
+    void check_mpi_result(int rc, const char* call);
+    bool test_once(MPI_Request& request, MPI_Status* status);
+    void begin_wait(OperationTimeout budget) {
+        what = "wait";
+        start = Clock::now();
+        timeout = budget;
+    }
+    void wait_for_request(MPI_Request& request, MPI_Status* status = MPI_STATUS_IGNORE);
+
+    void pause() {
+        using namespace std::chrono_literals;
+        if (Clock::now() - start < 200us) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(delay);
+            delay = std::min(delay * 2, std::chrono::microseconds{1000});
+        }
+    }
+
+private:
+    MPI_Comm comm;
+    const char* what;
+    OperationTimeout timeout;
+    WaitRequest kind;
+    MPI_Group request_group;
+    Clock::time_point start = Clock::now();
+    std::chrono::microseconds delay{20};
+    rank_control::PeerExitCursor peer_exits{};
+    std::optional<rank_control::PeerExit> peer;
+
+    enum class Interruption { None, Stopping, PeerExit, Deadline, MissingReport };
+    Interruption interruption();
+    [[noreturn]] void leave_stopping_wait(bool can_unwind, const std::string& reason = {}) const;
+    void release_buffers(MPI_Request& request, Interruption cause);
+    // MPI may report failure before the wrapper delivers STOP or NOTIFY. Keep the first observation
+    // across test() calls, including when MPI_Test has already cleared the native request handle.
+    int peer_error = MPI_SUCCESS;
+    const char* failed_call = nullptr;
+    Clock::time_point wrapper_deadline{};
+    void observe_result(int rc, const char* call);
+    void read_peer_exit() {
+        while (auto event = peer_exits.next()) {
+            MPI_Group world, group = request_group;
+            MPI_CHECK(MPI_Comm_group(MPI_COMM_WORLD, &world));
+            if (group == MPI_GROUP_NULL) {
+                MPI_CHECK(MPI_Comm_group(comm, &group));
+            }
+            int local = MPI_UNDEFINED;
+            MPI_CHECK(MPI_Group_translate_ranks(world, 1, &event->rank, group, &local));
+            MPI_Group_free(&world);
+            if (request_group == MPI_GROUP_NULL) {
+                MPI_Group_free(&group);
+            }
+            if (local != MPI_UNDEFINED) {
+                peer = std::move(event);
+                return;
+            }
+        }
+    }
+};
+
+static bool peer_failed_error(int rc) {
+    int error_class = MPI_SUCCESS;
+    MPI_Error_class(rc, &error_class);
+#if OMPI_HAS_ULFM
+    return error_class == MPIX_ERR_PROC_FAILED || error_class == MPIX_ERR_PROC_FAILED_PENDING ||
+           error_class == MPIX_ERR_REVOKED;
+#else
+    return false;
+#endif
+}
+
+// World ranks locally known to have failed. Querying for diagnostics should leave the communicator untouched.
+static std::string failed_peers(MPI_Comm comm) {
+#if OMPI_HAS_ULFM
+    MPI_Group failed = MPI_GROUP_NULL;
+    if (MPIX_Comm_get_failed(comm, &failed) != MPI_SUCCESS) {
+        return "";
+    }
+    int n = 0;
+    MPI_Group_size(failed, &n);
+    std::string out;
+    if (n > 0) {
+        MPI_Group world = MPI_GROUP_NULL;
+        MPI_Comm_group(MPI_COMM_WORLD, &world);
+        std::vector<int> local(n), ranks(n, MPI_UNDEFINED);
+        std::iota(local.begin(), local.end(), 0);
+        MPI_Group_translate_ranks(failed, n, local.data(), world, ranks.data());
+        for (int i = 0; i < n; ++i) {
+            out += (i ? ", " : "") + (ranks[i] == MPI_UNDEFINED ? std::string("?") : std::to_string(ranks[i]));
+        }
+        MPI_Group_free(&world);
+    }
+    MPI_Group_free(&failed);
+    return out;
+#else
+    (void)comm;
+    return "";
+#endif
+}
+
+// No wrapper signal came after MPI reported a peer gone: this rank fails on its own, naming the dead peers.
+[[noreturn]] static void throw_peer_failed(MPI_Comm comm, int rc, const char* what) {
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    const std::string who = failed_peers(comm);
+    MPIDistributedException error(
+        Rank{rank},
+        rc,
+        std::string(what) + " failed" + (who.empty() ? "" : ": world rank(s) " + who + " gone") +
+            fmt::format(" and no stop reached this rank within {} s", wrapper_report_timeout.count()));
+    // The peer's wrapper may also be gone. Its peers cannot all acknowledge an ordinary exit notification.
+    rank_control::fail(1, error.what());
+    rank_control::request_job_stop(error.what());
+    throw error;
+}
+
+// After a deadline, peers are already stopping; give MPI bounded time to release its buffer.
+static bool completed_after_interrupt(MPI_Request& request, bool wait_for_peers) {
+    const auto until = MpiWait::Clock::now() + buffer_release_timeout;
+    do {
+        int done = 0;
+        const int rc = MPI_Test(&request, &done, MPI_STATUS_IGNORE);
+        if (request == MPI_REQUEST_NULL || (rc == MPI_SUCCESS && done)) {
+            return true;
+        }
+        if (!wait_for_peers || rc != MPI_SUCCESS) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (MpiWait::Clock::now() < until);
+    return false;
+}
+
+// Returning to the caller can release its storage. Complete the request first, or exit with the buffer intact.
+void MpiWait::release_buffers(MPI_Request& request, Interruption cause) {
+    const bool timed_out = cause == Interruption::Deadline;
+    if (kind == WaitRequest::PointToPoint) {
+        if (MPI_Cancel(&request) == MPI_SUCCESS && completed_after_interrupt(request, timed_out)) {
+            return;
+        }
+        rank_control::request_job_stop("unable to complete interrupted MPI point-to-point request");
+    } else if (kind == WaitRequest::Collective) {
+#if OMPI_HAS_ULFM
+        if (timed_out && MPIX_Comm_revoke(comm) == MPI_SUCCESS && completed_after_interrupt(request, true)) {
+            return;
+        }
+#endif
+        rank_control::request_job_stop(std::string("cannot unwind pending MPI collective: ") + what);
+    } else {
+        return;  // A barrier has no caller-owned buffer.
+    }
+    rank_process::exit_rank_immediately();
+}
+
+MpiWait::Interruption MpiWait::interruption() {
+    if (job_stop::is_terminating()) {
+        return Interruption::Stopping;
+    }
+    if (kind == WaitRequest::Recovery) {
+        return Interruption::None;  // Shrink is already handling failed peers. Only STOP interrupts it.
+    }
+    read_peer_exit();
+    if (peer) {
+        return Interruption::PeerExit;
+    }
+    const auto now = Clock::now();
+    if (timeout && now - start >= *timeout) {
+        return Interruption::Deadline;
+    }
+    if (peer_error != MPI_SUCCESS && now >= wrapper_deadline) {
+        return Interruption::MissingReport;
+    }
+    return Interruption::None;
+}
+
+[[noreturn]] void MpiWait::leave_stopping_wait(bool can_unwind, const std::string& reason) const {
+    if (job_stop::stop_signal_seen()) {
+        if (!can_unwind) {
+            rank_process::exit_rank_immediately();
+        }
+        if (::gettid() == ::getpid()) {
+            rank_process::set_stop_owner(rank_process::StopOwner::Application);
+        }
+    }
+    throw std::runtime_error(
+        "[MPIContext] " + (reason.empty() ? std::string(what) + " abandoned, the job is stopping" : reason));
+}
+
+void MpiWait::check(MPI_Request* request) {
+    const auto cause = interruption();
+    if (cause == Interruption::None) {
+        return;
+    }
+    std::string reason;
+    if (cause == Interruption::Deadline) {
+        reason = fmt::format("{} did not complete within {} s (a peer is wedged or gone)", what, timeout->count());
+        rank_control::fail(1, reason);
+        rank_control::request_job_stop(reason);
+    }
+    if (request && *request != MPI_REQUEST_NULL) {
+        release_buffers(*request, cause);
+    }
+    if (cause == Interruption::Deadline || job_stop::is_terminating()) {
+        leave_stopping_wait(kind != WaitRequest::Collective, reason);
+    }
+    if (cause == Interruption::PeerExit) {
+        int rank = 0;
+        MPI_Comm_rank(comm, &rank);
+        throw PeerExitError(
+            Rank{rank},
+            peer->rank,
+            peer->exit_code,
+            "[MPIContext] rank " + std::to_string(rank) + ": " + what + " abandoned, " + peer->describe());
+    }
+    throw_peer_failed(comm, peer_error, failed_call);
+}
+
+void MpiWait::observe_result(int rc, const char* call) {
+    if (rc == MPI_SUCCESS) {
+        return;
+    }
+    if (!peer_failed_error(rc) || !job_stop::in_rank_wrapper()) {
+        mpi_check(rc, call);
+    }
+    peer_error = rc;
+    failed_call = call;
+    wrapper_deadline = Clock::now() + wrapper_report_timeout;
+}
+
+// A posting or communicator-creation error has no pending request to poll for a wrapper report.
+void MpiWait::check_mpi_result(int rc, const char* call) {
+    if (rc != MPI_SUCCESS) {
+        observe_result(rc, call);
+        MPI_Request no_request = MPI_REQUEST_NULL;
+        wait_for_request(no_request);
+    }
+}
+
+bool MpiWait::test_once(MPI_Request& req, MPI_Status* status) {
+    if (peer_error == MPI_SUCCESS) {
+        int done = 0;
+        observe_result(MPI_Test(&req, &done, status), "MPI_Test");
+        if (done && peer_error == MPI_SUCCESS) {
+            if (job_stop::stop_signal_seen()) {
+                leave_stopping_wait(true);
+            }
+            return true;
+        }
+    }
+    check(&req);
+    return false;
+}
+
+void MpiWait::wait_for_request(MPI_Request& req, MPI_Status* status) {
+    const auto wait_guard = rank_process::track_interruptible_wait(kind != WaitRequest::Collective);
+    while (!test_once(req, status)) {
+        pause();
+    }
+}
+
 MPIDistributedException::MPIDistributedException(Rank rank, int error_code, std::string msg) :
     rank_(rank), error_code_(error_code), message_(std::move(msg)) {
     // retrieve human-readable MPI error string
@@ -183,24 +479,35 @@ const std::string& MPIDistributedException::error_string() const noexcept { retu
 
 /* -------------------------- MPIRequest ---------------------------------- */
 
-Status MPIRequest::wait() {
-    MPI_Status status{};
-    MPI_CHECK(MPI_Wait(&req_, &status));
-    done_ = true;
-
-    int count = 0;
-    MPI_CHECK(MPI_Get_count(&status, MPI_CHAR, &count));
-    return Status{Rank(status.MPI_SOURCE), Tag(status.MPI_TAG), count};
+MPIRequest::MPIRequest(MPI_Request req, MPI_Comm comm) : req_(req) { MPI_CHECK(MPI_Comm_group(comm, &group_)); }
+MPIRequest::~MPIRequest() {
+    if (!was_mpi_finalized()) {
+        MPI_Group_free(&group_);
+    }
 }
 
-std::optional<Status> MPIRequest::test() {
-    MPI_Status status{};
-    int flag = 0;
-    MPI_CHECK(MPI_Test(&req_, &flag, &status));
-    if (!flag) {
-        return std::nullopt;
-    }
+Status MPIRequest::wait(OperationTimeout timeout) { return poll(Poll::UntilComplete, timeout).value(); }
 
+std::optional<Status> MPIRequest::test() { return poll(Poll::Once, std::nullopt); }
+
+std::optional<Status> MPIRequest::poll(Poll mode, OperationTimeout timeout) {
+    if (!progress_) {
+        progress_ = std::make_unique<MpiWait>(MPI_COMM_WORLD, "test", std::nullopt, WaitRequest::PointToPoint, group_);
+    }
+    MPI_Status status{};
+    try {
+        if (mode == Poll::UntilComplete) {
+            progress_->begin_wait(timeout);
+            progress_->wait_for_request(req_, &status);
+        } else if (!progress_->test_once(req_, &status)) {
+            return std::nullopt;
+        }
+    } catch (...) {
+        done_ = req_ == MPI_REQUEST_NULL;
+        progress_.reset();
+        throw;
+    }
+    progress_.reset();
     done_ = true;
     int count = 0;
     MPI_CHECK(MPI_Get_count(&status, MPI_CHAR, &count));
@@ -208,11 +515,11 @@ std::optional<Status> MPIRequest::test() {
 }
 
 void MPIRequest::cancel() {
-    if (done_) {
-        return;
+    if (req_ != MPI_REQUEST_NULL) {
+        MPI_CHECK(MPI_Cancel(&req_));
+        (void)wait();
     }
-    MPI_CHECK(MPI_Cancel(&req_));
-    MPI_CHECK(MPI_Request_free(&req_));
+    progress_.reset();
     done_ = true;
 }
 
@@ -220,10 +527,50 @@ bool MPIRequest::active() const { return !done_; }
 
 /* -------------------------- MPIContext ---------------------------------- */
 
+// A failed rank may have peers blocked in collectives. Only the normal exit path can wait in MPI_Finalize.
+static void handle_mpi_process_exit(int status, void*) {
+    if (!job_stop::is_terminating()) {
+        // A thread inside MPI_Finalize can no longer unwind.
+        rank_process::set_stop_owner(rank_process::StopOwner::Worker);
+    }
+    if (g_launched && g_world_size > 1) {
+        if (status != 0 && !job_stop::is_terminating()) {
+            const std::string reason = "exited with code " + std::to_string(status);
+            rank_control::fail(status, reason);
+            rank_process::exit_rank_immediately();
+        }
+        if (job_stop::is_terminating()) {
+            const auto outcome = job_stop::teardown_outcome();
+            if (status == outcome.code) {
+                rank_process::log_teardown_once(outcome);
+                return;  // Let the remaining process-exit hooks close local resources.
+            }
+            rank_process::exit_rank_immediately();
+        }
+    }
+    MPI_Finalize();
+    if (job_stop::stop_signal_seen()) {
+        rank_process::exit_rank_immediately();
+    }
+}
+
+// Report uncaught exceptions before exiting so the wrapper can apply the job's peer-exit policy.
+[[noreturn]] static void handle_mpi_terminate() {
+    int inited = 0;
+    int finalized = 0;
+    MPI_Initialized(&inited);
+    MPI_Finalized(&finalized);
+    const bool active_multi_rank = inited != 0 && finalized == 0 && g_world_size > 1;
+    rank_process::report_uncaught_exception(active_multi_rank && g_launched);
+    if (active_multi_rank) {
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    std::_Exit(EXIT_FAILURE);
+}
+
 inline void init_env(int& argc, char**& argv) {
     static std::once_flag mpi_once;
     static int provided_thread_level = MPI_THREAD_SINGLE;
-
     std::call_once(mpi_once, [&] {
         // A second MPI_Init aborts the process, so a runtime that something else in the process started is reused.
         // Whoever called MPI_Init owns MPI_Finalize; registering ours as well would finalize twice.
@@ -236,13 +583,28 @@ inline void init_env(int& argc, char**& argv) {
         }
 
         int provided = 0;
-        if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) {
+
+        const bool launched = std::getenv("PMIX_RANK") != nullptr || std::getenv("OMPI_COMM_WORLD_SIZE") != nullptr;
+        if (!launched) {
+            // A forced singleton has no peers. Avoid a shared-memory segment unless the caller chose a transport.
+            setenv("OMPI_MCA_btl", "self", /*overwrite=*/0);
+        }
+        constexpr auto init = rank_control::RuntimeCheckpoint::MPI_INITIALIZATION;
+        rank_control::checkpoint(init, rank_control::CheckpointState::ENTERED);
+        const int init_rc = MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
+        rank_control::checkpoint(init, rank_control::CheckpointState::COMPLETED);
+        if (init_rc != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
         }
         provided_thread_level = provided;
 
-        // Ensure MPI_Finalize is called when the program exits
-        std::atexit([] { MPI_Finalize(); });
+        g_launched = launched;
+        internal::register_mpi_exit_handlers(handle_mpi_process_exit, handle_mpi_terminate);
+
+        // Teardown plan P20: an error with no communicator (a peer's socket closing across hosts) is consulted on
+        // MPI_COMM_SELF, which is MPI_ERRORS_ARE_FATAL by default. Make it return so the survivor sees the failure
+        // and can close its device, instead of the process aborting under the fatal handler.
+        MPI_Comm_set_errhandler(MPI_COMM_SELF, MPI_ERRORS_RETURN);
     });
 
     // Validate AFTER the once-block completes: MPI is initialized exactly once and, when TT-Metal started
@@ -263,10 +625,25 @@ void MPIContext::create(int argc, char** argv) {
     if (current_world_) {
         return;
     }
+    // Arm STOP before MPI_Init_thread if Open MPI already identifies this as a multi-rank job.
+    const char* launch_size = std::getenv("OMPI_COMM_WORLD_SIZE");
+    const bool multi_rank_launch = launch_size && std::atoi(launch_size) > 1;
+    if (multi_rank_launch) {
+        internal::register_rank_signal_handlers(rank_process::Signals::StopOnly);
+    }
     init_env(argc, argv);
 
+    int job_world_size = 0;
+    MPI_CHECK(MPI_Comm_size(MPI_COMM_WORLD, &job_world_size));
+    g_world_size = job_world_size;
+    if (job_world_size > 1) {
+        int job_rank = 0;
+        MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &job_rank));
+        rank_process::set_world_rank(Rank{job_rank});
+        // The workload can now receive peer exits during MPI operations. Before init it can only stop.
+        internal::register_rank_signal_handlers(rank_process::Signals::StopAndNotify);
+    }
     ContextPtr parent = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
-    const int job_world_size = static_cast<int>(*parent->size());
 
     g_mpi_launcher_env_layout = parse_launcher_env_layout_from_env(job_world_size);
 
@@ -372,23 +749,46 @@ MPIContext::MPIContext(MPI_Comm comm, MPI_Group group) : comm_(comm), group_(gro
 Rank MPIContext::rank() const { return Rank(rank_); }
 Size MPIContext::size() const { return Size(size_); }
 bool MPIContext::supports_fault_tolerance() const { return OMPI_HAS_ULFM; }
-void MPIContext::barrier() const { MPI_CHECK(MPI_Barrier(comm_)); }
+void MPIContext::barrier(OperationTimeout timeout) const {
+    // A new wait on the failed communicator must still report the peer until the caller shrinks it.
+    MpiWait wait{comm_, "barrier", timeout, WaitRequest::Barrier};
+    wait.check();
+    MPI_Request req{};
+    wait.check_mpi_result(MPI_Ibarrier(comm_, &req), "MPI_Ibarrier");
+    // MPI_Test clears a completed request. Keep any outstanding barrier for revoke_and_shrink().
+    const auto retain_pending = ttsl::make_cleanup([&] {
+        if (req != MPI_REQUEST_NULL) {
+            std::lock_guard lock(interrupted_barriers_mutex_);
+            interrupted_barriers_.push_back(req);
+        }
+    });
+    wait.wait_for_request(req);
+}
 
 /* ---- point‑to‑point ---------------------------------------------------- */
 
-void MPIContext::send(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::send(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
-    MPI_CHECK(MPI_Send(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_));
+    MpiWait wait{comm_, "send", timeout, WaitRequest::PointToPoint};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Isend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
+void MPIContext::ssend(ttsl::Span<std::byte> buf, Rank dest, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
-    MPI_CHECK(MPI_Ssend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_));
+    MpiWait wait{comm_, "ssend", timeout, WaitRequest::PointToPoint};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Issend(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::recv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
+void MPIContext::recv(ttsl::Span<std::byte> buf, Rank src, Tag tag, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
-    MPI_CHECK(MPI_Recv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, MPI_STATUS_IGNORE));
+    MpiWait wait{comm_, "recv", timeout, WaitRequest::PointToPoint};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, &req));
+    wait.wait_for_request(req);
 }
 
 RequestPtr MPIContext::isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) const {
@@ -396,25 +796,32 @@ RequestPtr MPIContext::isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) cons
     MPI_Request req{};
     MPI_CHECK(MPI_Isend(
         const_cast<std::byte*>(buf.data()), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, comm_);
 }
 
 RequestPtr MPIContext::irecv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, comm_);
 }
 
 /* ---- collectives ------------------------------------------------------- */
 
-void MPIContext::broadcast(ttsl::Span<std::byte> buf, Rank root) const {
+void MPIContext::broadcast(ttsl::Span<std::byte> buf, Rank root, OperationTimeout timeout) const {
     check_size_fits_int(buf.size());
-    MPI_CHECK(MPI_Bcast(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *root, comm_));
+    MpiWait wait{comm_, "broadcast", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Ibcast(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *root, comm_, &req));
+    wait.wait_for_request(req);
 }
 
 void MPIContext::all_reduce(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     check_size_fits_int(send_buf.size());
 
     TT_FATAL(
@@ -435,11 +842,19 @@ void MPIContext::all_reduce(
     // allow in‑place (send == recv) by switching to MPI_IN_PLACE
     void* send_ptr = (send_buf.data() == recv_buf.data()) ? MPI_IN_PLACE : static_cast<void*>(send_buf.data());
 
-    MPI_CHECK(MPI_Allreduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_));
+    MpiWait wait{comm_, "all_reduce", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Iallreduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_, &req));
+    wait.wait_for_request(req);
 }
 
 void MPIContext::reduce(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype, Rank root) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    Rank root,
+    OperationTimeout timeout) const {
     const int elem_sz = static_cast<int>(dtype_size(dtype));
     TT_FATAL(
         send_buf.size() % elem_sz == 0,
@@ -461,10 +876,15 @@ void MPIContext::reduce(
 
     void* send_ptr = (send_buf.data() == recv_buf.data()) ? MPI_IN_PLACE : send_buf.data();
 
-    MPI_CHECK(MPI_Reduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), *root, comm_));
+    MpiWait wait{comm_, "reduce", timeout};
+    MPI_Request req{};
+    MPI_CHECK(
+        MPI_Ireduce(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), *root, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::gather(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root, OperationTimeout timeout) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -475,10 +895,15 @@ void MPIContext::gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> re
             recv_buf.size() == expected, "gather: root recv buffer {} bytes, expected {}", recv_buf.size(), expected);
     }
 
-    MPI_CHECK(MPI_Gather(send_buf.data(), send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, *root, comm_));
+    MpiWait wait{comm_, "gather", timeout};
+    MPI_Request req{};
+    MPI_CHECK(
+        MPI_Igather(send_buf.data(), send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, *root, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root) const {
+void MPIContext::scatter(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, Rank root, OperationTimeout timeout) const {
     const int recv_count = static_cast<int>(recv_buf.size());
     check_size_fits_int(recv_count);
 
@@ -488,10 +913,15 @@ void MPIContext::scatter(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> r
             send_buf.size() == expected, "scatter: root send buffer {} bytes, expected {}", send_buf.size(), expected);
     }
 
-    MPI_CHECK(MPI_Scatter(send_buf.data(), recv_count, MPI_CHAR, recv_buf.data(), recv_count, MPI_CHAR, *root, comm_));
+    MpiWait wait{comm_, "scatter", timeout};
+    MPI_Request req{};
+    MPI_CHECK(
+        MPI_Iscatter(send_buf.data(), recv_count, MPI_CHAR, recv_buf.data(), recv_count, MPI_CHAR, *root, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
+void MPIContext::all_gather(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, OperationTimeout timeout) const {
     const int send_count = static_cast<int>(send_buf.size());
     check_size_fits_int(send_count);
 
@@ -506,10 +936,14 @@ void MPIContext::all_gather(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte
     // allow MPI_IN_PLACE if caller wants to receive in the same buffer
     void* send_ptr = (send_buf.data() == recv_buf.data()) ? MPI_IN_PLACE : send_buf.data();
 
-    MPI_CHECK(MPI_Allgather(send_ptr, send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, comm_));
+    MpiWait wait{comm_, "all_gather", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Iallgather(send_ptr, send_count, MPI_CHAR, recv_buf.data(), send_count, MPI_CHAR, comm_, &req));
+    wait.wait_for_request(req);
 }
 
-void MPIContext::all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf) const {
+void MPIContext::all_to_all(
+    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, OperationTimeout timeout) const {
     const int world = *size();
 
     TT_FATAL(
@@ -528,11 +962,18 @@ void MPIContext::all_to_all(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte
     const int block = static_cast<int>(send_buf.size() / world);
     check_size_fits_int(block);
 
-    MPI_CHECK(MPI_Alltoall(send_buf.data(), block, MPI_CHAR, recv_buf.data(), block, MPI_CHAR, comm_));
+    MpiWait wait{comm_, "all_to_all", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Ialltoall(send_buf.data(), block, MPI_CHAR, recv_buf.data(), block, MPI_CHAR, comm_, &req));
+    wait.wait_for_request(req);
 }
 
 void MPIContext::reduce_scatter(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     const int world = *size();
     const int elem_sz = static_cast<int>(dtype_size(dtype));
 
@@ -561,18 +1002,25 @@ void MPIContext::reduce_scatter(
     const int recv_count = static_cast<int>(recv_elems);  // per-rank element count
     check_size_fits_int(recv_count);
 
-    // --- fixed call -------------------------------------------------------
-    MPI_CHECK(MPI_Reduce_scatter_block(
+    MpiWait wait{comm_, "reduce_scatter", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Ireduce_scatter_block(
         send_buf.data(),      // sendbuf
         recv_buf.data(),      // recvbuf
         recv_count,           // elements per rank
         dtype_to_mpi(dtype),  // element datatype
         reduce_to_mpi(op),    // operation (SUM, MAX, …)
-        comm_));              // communicator
+        comm_,                // communicator
+        &req));
+    wait.wait_for_request(req);
 }
 
 void MPIContext::scan(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op, DType dtype) const {
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op,
+    DType dtype,
+    OperationTimeout timeout) const {
     TT_FATAL(
         send_buf.size() == recv_buf.size(), "scan: send size {} != recv size {}", send_buf.size(), recv_buf.size());
 
@@ -588,31 +1036,101 @@ void MPIContext::scan(
 
     void* send_ptr = (send_buf.data() == recv_buf.data()) ? MPI_IN_PLACE : send_buf.data();
 
-    MPI_CHECK(MPI_Scan(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_));
+    MpiWait wait{comm_, "scan", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Iscan(send_ptr, recv_buf.data(), count, dtype_to_mpi(dtype), reduce_to_mpi(op), comm_, &req));
+    wait.wait_for_request(req);
 }
 /* ---- communicator management ------------------------------------------ */
 
-ContextPtr MPIContext::duplicate() const {
+ContextPtr MPIContext::duplicate(OperationTimeout timeout) const {
     MPI_Comm dup = MPI_COMM_NULL;
-    MPI_CHECK(MPI_Comm_dup(comm_, &dup));
+    MpiWait wait{comm_, "duplicate", timeout};
+    MPI_Request req{};
+    MPI_CHECK(MPI_Comm_idup(comm_, &dup, &req));
+    wait.wait_for_request(req);
     return std::make_shared<MPIContext>(dup);
 }
 
-ContextPtr MPIContext::split(Color color, Key key) const {
-    MPI_Comm split_comm;
+// MPI_Comm_split and MPI_Comm_create_group have no non-blocking form, so a blocking call to either is a wait no
+// signal can end: a rank whose peer failed mid-open would sit in it until the force. The call runs on a helper
+// thread instead and this thread polls it the way wait_for_request polls a request: the stop flag ends the wait at
+// once and the operation timeout ends it with a job stop. The helper thread is then abandoned with its own copy
+// of the state; a stopping rank leaves through _exit without finalizing MPI, so it never has to return.
+namespace {
+struct BlockingCallState {
+    std::atomic<bool> done{false};
+    int rc = MPI_SUCCESS;
+    MPI_Comm out = MPI_COMM_NULL;
+};
+}  // namespace
+
+static int run_leaveable(
+    MPI_Comm comm,
+    const char* what,
+    OperationTimeout timeout,
+    const std::function<int(MPI_Comm&)>& call,
+    MPI_Comm& out,
+    WaitRequest kind = WaitRequest::Collective) {
+    MpiWait wait{comm, what, timeout, kind};
+    int thread_level = MPI_THREAD_SINGLE;
+    MPI_Query_thread(&thread_level);
+    if (thread_level < MPI_THREAD_MULTIPLE) {
+        if (timeout) {
+            TT_THROW("MPIContext: a timeout for {} requires MPI_THREAD_MULTIPLE", what);
+        }
+        return call(out);  // no second thread may call MPI: the plain blocking call, as before
+    }
+    auto state = std::make_shared<BlockingCallState>();
+    std::thread([state, call] {
+        state->rc = call(state->out);
+        state->done.store(true, std::memory_order_release);
+    }).detach();
+    for (;;) {
+        if (state->done.load(std::memory_order_acquire)) {
+            if (state->rc != MPI_SUCCESS && kind != WaitRequest::Recovery) {
+                wait.check_mpi_result(state->rc, what);
+            }
+            out = state->out;
+            return state->rc;
+        }
+        wait.check();
+        wait.pause();
+    }
+}
+
+ContextPtr MPIContext::split(Color color, Key key, OperationTimeout timeout) const {
+    MPI_Comm split_comm = MPI_COMM_NULL;
     if (*color == SPLIT_COLOR_UNDEFINED) {
         color = Color(MPI_UNDEFINED);
     }
-    MPI_CHECK(MPI_Comm_split(comm_, *color, *key, &split_comm));
+    const MPI_Comm comm = comm_;
+    const int c = *color;
+    const int k = *key;
+    mpi_check(
+        run_leaveable(
+            comm_,
+            "split",
+            timeout,
+            [comm, c, k](MPI_Comm& out) { return MPI_Comm_split(comm, c, k, &out); },
+            split_comm),
+        "MPI_Comm_split");
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, OperationTimeout timeout) const {
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
 
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
-    if (MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm) != MPI_SUCCESS) {
+    const MPI_Comm comm = comm_;
+    const MPI_Group grp = sub_grp;
+    if (run_leaveable(
+            comm_,
+            "create_sub_context",
+            timeout,
+            [comm, grp](MPI_Comm& out) { return MPI_Comm_create_group(comm, grp, 0 /*tag*/, &out); },
+            sub_comm) != MPI_SUCCESS) {
         // sub_comm is not valid, we are not in the group
         MPI_Group_free(&sub_grp);
         throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group failed: not in the group");
@@ -640,7 +1158,23 @@ void MPIContext::translate_ranks_to_other_ctx(
         group_, static_cast<int>(ranks.size()), ranks.data(), mpi_context->group(), translated_ranks.data()));
 }
 
-void MPIContext::abort(int error_code) const { MPI_Abort(comm_, error_code); }
+void MPIContext::abort(int error_code) const {
+    if (size_ <= 1) {
+        // A singleton has no peers to abort. Let its normal exit handlers run.
+        std::exit(error_code);
+    }
+    // Leave as a failed rank: this rank exits with the code and its wrapper ends the job, so the other ranks get
+    // SIGTERM and close their devices. MPI_Abort (every rank killed where it stands) only without a wrapper.
+    if (g_launched) {
+        const std::string reason = "abort(" + std::to_string(error_code) + ")";
+        rank_control::fail(error_code, reason);
+        if (job_stop::in_rank_wrapper()) {
+            rank_control::request_job_stop(reason);
+            rank_process::exit_rank_immediately();
+        }
+    }
+    MPI_Abort(comm_, error_code);
+}
 
 void MPIContext::revoke_and_shrink() {
 #if (!OMPI_HAS_ULFM)
@@ -653,7 +1187,26 @@ void MPIContext::revoke_and_shrink() {
 
     MPI_Comm new_comm = MPI_COMM_NULL;
     MPI_Group new_group = MPI_GROUP_NULL;
-    MPI_CHECK(MPIX_Comm_shrink(comm_, &new_comm));
+    const MPI_Comm comm = comm_;
+    mpi_check(
+        run_leaveable(
+            comm,
+            "shrink",
+            std::nullopt,
+            [comm](MPI_Comm& out) { return MPIX_Comm_shrink(comm, &out); },
+            new_comm,
+            WaitRequest::Recovery),
+        "MPIX_Comm_shrink");
+    {
+        std::lock_guard lock(interrupted_barriers_mutex_);
+        for (auto& request : interrupted_barriers_) {
+            const int rc = MPI_Wait(&request, MPI_STATUS_IGNORE);
+            if (rc != MPI_SUCCESS && !peer_failed_error(rc)) {
+                mpi_check(rc, "MPI_Wait on revoked barrier");
+            }
+        }
+        interrupted_barriers_.clear();
+    }
     MPI_Comm_group(new_comm, &new_group);
 
     MPI_Comm_set_errhandler(new_comm, MPI_ERRORS_RETURN);
@@ -684,24 +1237,30 @@ bool MPIContext::is_revoked() {
     TT_THROW("is_revoked() requires MPI ULFM support which is not available in this build");
 #else
     int flag = 0;
-    // MPI_Comm_test_inter is safe to call even if the communicator is revoked
-    // don't need to check error code
-    MPI_Comm_test_inter(comm_, &flag);
+    MPI_CHECK(MPIX_Comm_is_revoked(comm_, &flag));
     return flag != 0;
 #endif
 }
 
-std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag) const {
+std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag, OperationTimeout timeout) const {
     int size_bytes = 0;
     MPI_Status status;
-    MPI_CHECK(MPI_Probe(*source, *tag, comm_, &status));
+    // A polled probe, for the same reason as wait_for_request: a blocking MPI_Probe never returns on a signal.
+    MpiWait wait{comm_, "probe", timeout};
+    for (int found = 0; found == 0;) {
+        wait.check_mpi_result(MPI_Iprobe(*source, *tag, comm_, &found, &status), "MPI_Iprobe");
+        if (found == 0) {
+            wait.check();
+            wait.pause();
+        }
+    }
     MPI_CHECK(MPI_Get_count(&status, MPI_CHAR, &size_bytes));
     return static_cast<std::size_t>(size_bytes);
 }
 
 MPIContext::~MPIContext() {
-    if (was_mpi_finalized()) {
-        return;  // MPI_Finalize() already called
+    if (job_stop::is_terminating() || was_mpi_finalized()) {
+        return;  // Collective communicator release is unsafe with an absent peer.
     }
     // comm_ vs group_: different object types. MPI_COMM_WORLD is predefined at MPI_Init; MPI_Finalize tears
     // down the whole runtime — never MPI_Comm_free(MPI_COMM_WORLD). MPI_Comm_group(comm_, &group_) allocates

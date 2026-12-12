@@ -382,6 +382,10 @@ void get_current_world_and_expect_mpi(bool expect_mpi) {
     int mpi_initialized = 0;
     MPI_Initialized(&mpi_initialized);
     EXPECT_EQ(mpi_initialized != 0, expect_mpi) << "MPI_Initialized after get_current_world()";
+    // Inspect the live context: even an explicitly forced MPI singleton uses Open MPI's own session files.
+    for (const auto& entry : fs::directory_iterator(tmp_dir(*scratch))) {
+        EXPECT_FALSE(entry.path().filename().string().starts_with("tt_mpi_singleton.")) << entry.path();
+    }
     mark_child_ran(*scratch);
 }
 
@@ -443,6 +447,41 @@ TEST(MpiResourceCleanupChild, MpiWorldOfTwo) {
     ASSERT_EQ(*world->size(), 2) << "launched by mpirun -np 2 but did not get an MPI world of two ranks";
     world->barrier();
     mark_child_ran(*scratch, *world->rank());
+}
+
+// Application code can inspect a peer exit through the public context header alone.
+TEST(DistributedContextException, PeerExitPublicInterface) {
+    const multihost::PeerExitError error(multihost::Rank{2}, 1, 137, "rank 1 exited");
+    const multihost::DistributedException& failure = error;
+    EXPECT_EQ(*failure.rank(), 2);
+    EXPECT_EQ(error.peer_rank(), 1);
+    EXPECT_EQ(failure.error_code(), 137);
+    EXPECT_STREQ(failure.what(), "rank 1 exited");
+}
+
+// Run these checks on the ranks themselves. The parent checks the job exit and MPI leftovers.
+class DistributedContextWait : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (!std::getenv("OMPI_COMM_WORLD_SIZE")) {
+            GTEST_SKIP() << "requires a two-rank launch";
+        }
+        const auto& world = DistributedContext::get_current_world();
+        ASSERT_EQ(*world->size(), 2);
+        world->barrier();
+        if (*world->rank() == 1) {
+            std::this_thread::sleep_for(std::chrono::seconds{2});
+        }
+    }
+};
+
+TEST_F(DistributedContextWait, LatePeerWithinDeadline) {
+    DistributedContext::get_current_world()->barrier(std::chrono::seconds{5});
+}
+
+TEST_F(DistributedContextWait, NoDeadlineWithMetalOperationTimeout) {
+    ASSERT_STREQ(std::getenv("TT_METAL_OPERATION_TIMEOUT_SECONDS"), "0.2");
+    DistributedContext::get_current_world()->barrier();
 }
 
 }  // namespace

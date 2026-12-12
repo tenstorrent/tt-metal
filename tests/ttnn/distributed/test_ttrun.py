@@ -2250,14 +2250,18 @@ if sys.argv[4] == "crash":
         assert origin == "rank 2 on h4" and "/build/tt-run-rank" in message
 
     @pytest.mark.parametrize(
-        "started, timeout, expected_rc",
+        "started, init_delay, timeout, expected_rc",
         [
-            pytest.param(2, 1.5, 242, id="case=rank_missing"),
-            pytest.param(3, 1.5, 0, id="case=all_started"),
-            pytest.param(2, 0, 0, id="case=disabled"),
+            pytest.param(2, None, 1.5, 242, id="case=rank_missing"),
+            pytest.param(3, None, 1.5, 0, id="case=all_started"),
+            pytest.param(3, 0, 1.5, 0, id="case=mpi_initialized"),
+            pytest.param(3, 1, 1.5, 242, id="case=shared_budget"),
+            pytest.param(2, None, 0, 0, id="case=disabled"),
         ],
     )
-    def test_run_launcher_startup_guard(self, started, timeout, expected_rc, wrapper, guard_exe, monkeypatch):
+    def test_run_launcher_startup_guard(
+        self, started, init_delay, timeout, expected_rc, wrapper, guard_exe, monkeypatch
+    ):
         from ttnn.distributed import ttrun as m
 
         monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: wrapper)
@@ -2267,7 +2271,25 @@ if sys.argv[4] == "crash":
         commands = [f"echo '[rank {r}] up (on h{r // 2}, pid {11 + r})' >&2" for r in ranks]
         warning = "[rank 1] WARNING: this host runs Open MPI v4.1.6 but the launch host runs Open MPI v5.0.7rc2 (on h0)"
         commands.extend([f"echo {shlex.quote(warning)} >&2"] * 2)
-        commands.append("exec sleep 2.5")  # the job can outlive a completed or disabled startup deadline
+        if init_delay is not None:
+            # In the shared-budget case both intervals fit separately, but their sum exceeds the deadline.
+            for state in (m.CheckpointState.ENTERED, m.CheckpointState.COMPLETED):
+                frame = json.dumps(
+                    dict(code=m.ReportCode.MPI_INITIALIZATION, rank=0, host="h0", checkpoint_state=state)
+                )
+                commands.extend([f"sleep {init_delay}", f"echo {shlex.quote('[tt-run-rank] report ' + frame)} >&2"])
+        if init_delay == 0:
+            # An unfinished application milestone with ID 702 must not keep MPI startup pending.
+            app = dict(
+                code=m.ReportCode.APPLICATION_CHECKPOINT,
+                checkpoint_id=int(m.ReportCode.MPI_INITIALIZATION),
+                checkpoint_state=m.CheckpointState.ENTERED,
+                rank=0,
+                host="h0",
+            )
+            commands.append(f"echo {shlex.quote('[tt-run-rank] report ' + json.dumps(app))} >&2")
+        if not init_delay:
+            commands.append("exec sleep 2.5")  # the workload can outlive a completed or disabled startup deadline
         checkpoints = []
         text, rc = self._logged_rc(
             lambda: m.run_launcher(
@@ -2282,12 +2304,20 @@ if sys.argv[4] == "crash":
         assert rc == expected_rc, text
         if timeout:
             assert {r.rank for r in checkpoints if r.code == m.ReportCode.PROGRAM_STARTED} == set(ranks)
-        if expected_rc:
+        if init_delay == 0:
+            assert any(r.code == m.ReportCode.APPLICATION_CHECKPOINT for r in checkpoints), text
+            assert [r.checkpoint_state for r in checkpoints if r.code == m.ReportCode.MPI_INITIALIZATION] == [
+                m.CheckpointState.ENTERED,
+                m.CheckpointState.COMPLETED,
+            ]
+        if expected_rc and started < 3:
             assert rc == m.LAUNCH_TIMEOUT_EXIT_CODE, text
             assert (
                 "1 of 3 ranks never started within --launch-timeout 1.5 s (ranks 2; started: 0 on h0, 1 on h0)" in text
             )
             assert "the launch did not complete: ranks 2 never started" in text, text
+        elif expected_rc:
+            assert "MPI_Init_thread did not finish within --launch-timeout 1.5 s (ranks 0 on h0)" in text, text
         assert text.count("MPI versions differ across the job's hosts (h0") == 1, text
 
     @pytest.mark.parametrize("case", ["done", "ttrun_died", "ranks_ignore_the_stop", "no_helper"])
@@ -3270,9 +3300,13 @@ class TestRankReport:
             detail="same display text",
         )
         assert m.RankReport.from_json(json.dumps(frame)).checkpoint_id is None
-        for checkpoint_id in (0, 17, 0xFFFFFFFF):
+        # An application may choose a number that is also a runtime report code.
+        for checkpoint_id in (0, 17, int(m.ReportCode.MPI_INITIALIZATION), 0xFFFFFFFF):
             report = m.RankReport.from_json(json.dumps(dict(frame, checkpoint_id=checkpoint_id)))
-            assert report.checkpoint_id == checkpoint_id
+            assert report.code == m.ReportCode.APPLICATION_CHECKPOINT and report.checkpoint_id == checkpoint_id
+        runtime = dict(frame, code=m.ReportCode.MPI_INITIALIZATION)
+        assert m.RankReport.from_json(json.dumps(runtime)).checkpoint_id is None
+        assert m.RankReport.from_json(json.dumps(dict(runtime, checkpoint_id=17))) is None
         for invalid in (-1, 2**32, True, "17", None):
             assert m.RankReport.from_json(json.dumps(dict(frame, checkpoint_id=invalid))) is None
 

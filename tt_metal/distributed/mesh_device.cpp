@@ -66,6 +66,7 @@
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
 #include "common/env_lib.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 
 #include "allocator/l1_banking_allocator.hpp"
 #include "impl/device/mock_allocator.hpp"
@@ -1197,7 +1198,7 @@ bool MeshDeviceImpl::close() {
 
 uint64_t MeshDeviceImpl::close_count() { return mesh_device_close_count.load(std::memory_order_acquire); }
 
-bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
+bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper, bool wait_for_peers) {
     TTZoneScopedD(MISC);
     mesh_device_close_count.fetch_add(1, std::memory_order_acq_rel);
 
@@ -1210,9 +1211,17 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
 
-        if (distributed_context_) {
-            // Wait for all ranks to be ready to close the mesh device before proceeding.
-            distributed_context_->barrier();
+        if (wait_for_peers && distributed_context_ && !multihost::job_stop::is_terminating()) {
+            try {
+                distributed_context_->barrier();
+            } catch (const multihost::PeerExitError&) {
+                // A departed peer cannot participate in this close. Finish releasing local resources.
+            } catch (const std::exception&) {
+                if (!multihost::job_stop::is_terminating()) {
+                    throw;
+                }
+                // This rank or its job is stopping. Continue the usual local teardown.
+            }
         }
 
         // TODO #20966: Remove these calls
@@ -1907,6 +1916,9 @@ bool MeshDeviceImpl::initialize_impl(
     ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
     bool /*minimal*/) {
     TT_FATAL(!this->is_initialized(), "MeshDevice is already initialized!");
+    if (multihost::job_stop::in_rank_wrapper()) {
+        metal_context().device_manager()->track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
+    }
 
     // If the mesh device has no local devices, do not attempt to initialize it.
     if (local_devices_.empty()) {

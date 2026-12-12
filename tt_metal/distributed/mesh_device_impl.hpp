@@ -449,7 +449,7 @@ public:
     std::vector<CoreCoord> dram_sender_logical_cores(const IDevice* device, uint32_t bank_id) const;
 
     bool close() override;
-    bool close_impl(MeshDevice* pimpl_wrapper);
+    bool close_impl(MeshDevice* pimpl_wrapper, bool wait_for_peers = true);
     static uint64_t close_count();  // MeshDevice closes so far.
     /// A handle that expires when this MeshDevice's devices close: every MeshDevice that holds them, such as a submesh
     /// and its parent, has released them.

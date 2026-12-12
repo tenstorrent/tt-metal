@@ -6,6 +6,8 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <exception>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
@@ -30,6 +32,8 @@ class DistributedContext;
 
 namespace tt::tt_metal::internal {
 class ServiceCoreManager;
+// Register these together when TT-Metal takes ownership of MPI finalization.
+void register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate);
 }  // namespace tt::tt_metal::internal
 
 namespace tt::tt_metal {
@@ -253,8 +257,8 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    // Caller holds g_instance_mutex.
+    static void register_device_exit_handlers_locked();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode

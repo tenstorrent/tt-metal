@@ -202,7 +202,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group teardown-sanity-ttmetal
   skus:
     cpu_medium:
-      timeout: 12
+      timeout: 25
   team: scaleout
   budget_type: unit
   arch: wormhole_b0

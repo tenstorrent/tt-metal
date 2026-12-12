@@ -84,6 +84,7 @@ if(USE_MPI)
 endif()
 
 add_library(distributed OBJECT ${DISTRIBUTED_SRC})
+target_include_directories(distributed PRIVATE ${Metalium_SOURCE_DIR}/tools/scaleout)
 
 # Enable unity builds for faster compilation
 TT_ENABLE_UNITY_BUILD(distributed)
@@ -103,6 +104,7 @@ target_link_libraries(
         Metalium::Metal::LLRT
         TT::Metalium::HostDevCommon
         FlatBuffers::FlatBuffers
+        nlohmann_json::nlohmann_json
 )
 add_dependencies(distributed metalium_GeneratedHeaders)
 

@@ -2,13 +2,17 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import atexit
 import contextlib
+import os
+import signal
+import sys
+import threading
 import functools
 
 from typing import List, Dict, Optional, Callable, Tuple, Optional, Callable, Union, List
 
 import ttnn
-
 
 MeshDevice = ttnn._ttnn.multi_device.MeshDevice
 DispatchCoreType = ttnn._ttnn.device.DispatchCoreType
@@ -673,7 +677,7 @@ def open_mesh_device(
     """
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
-    return ttnn._ttnn.multi_device.open_mesh_device(
+    mesh_device = ttnn._ttnn.multi_device.open_mesh_device(
         l1_small_size=l1_small_size,
         trace_region_size=trace_region_size,
         num_command_queues=num_command_queues,
@@ -683,15 +687,134 @@ def open_mesh_device(
         physical_device_ids=physical_device_ids,
         worker_l1_size=worker_l1_size,
     )
+    _install_rank_hooks()  # the open created the world if nothing had
+    return mesh_device
 
 
 def close_mesh_device(mesh_device):
     """
     close_mesh_device(multi_device: ttnn.Multi) -> None:
 
-    Close the device and remove it from the device cache.
+    Close the device and remove it from the device cache. A rank interrupted by Ctrl-C reports the failure
+    to its wrapper before continuing the normal device close.
     """
-    return ttnn._ttnn.multi_device.close_mesh_device(mesh_device)
+    exc = sys.exc_info()[1]
+    # An outer scope can still recover from a peer exit. Close this mesh locally while unwinding.
+    peer_exited = isinstance(exc, ttnn.PeerExitError)
+    if exc is not None and not peer_exited:
+        _handle_rank_failure(exc)
+    return ttnn._ttnn.multi_device.close_mesh_device(mesh_device, wait_for_peers=not peer_exited)
+
+
+_rank_pid = None  # the process that installed the rank hooks; a forked child inherits them and must not act
+
+
+def _handle_rank_failure(exc):
+    """Report the first failure. Ctrl-C and an uncaught peer exit let the owner finish cleanup."""
+    if os.getpid() != _rank_pid:
+        return
+    if isinstance(exc, SystemExit):
+        if exc.code in (0, None):
+            return
+        code = exc.code if isinstance(exc.code, int) else 1
+    else:
+        code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+    text = str(exc)  # Native rank control formats the failure report for both C++ and Python.
+    reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
+    if isinstance(exc, ttnn.PeerExitError):
+        ttnn._ttnn.multi_device.request_job_stop(reason)
+        return
+    first_failure = ttnn._ttnn.multi_device.fail_rank(code, reason)
+    if first_failure and not isinstance(exc, KeyboardInterrupt):
+        ttnn._ttnn.multi_device.teardown()
+
+
+def _install_rank_hooks():
+    """
+    Install the main-thread STOP and peer-notification hooks. The native receiver also interrupts MPI waits.
+    """
+
+    global _rank_pid
+    if _rank_pid is not None or os.getenv("TT_METAL_SIMULATOR") or int(ttnn._ttnn.multi_device.get_size()) < 2:
+        return
+    _rank_pid = os.getpid()
+    previous_excepthook = sys.excepthook
+
+    exiting_after_peer = False
+
+    def excepthook(etype, value, tb):
+        nonlocal exiting_after_peer
+        if isinstance(value, ttnn.PeerExitError) and os.getpid() == _rank_pid:
+            # Notify peers before a custom traceback hook can block. Other failures print before immediate exit.
+            exiting_after_peer = True
+            _handle_rank_failure(value)
+            previous_excepthook(etype, value, tb)
+            return
+        previous_excepthook(etype, value, tb)
+        _handle_rank_failure(value)
+        if isinstance(value, KeyboardInterrupt) and os.getpid() == _rank_pid:
+            # The owner is already unwinding. A later job-wide STOP must leave its cleanup running.
+            if signal.getsignal(signal.SIGTERM) is on_rank_signal:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(128 + signal.SIGINT)
+
+    sys.excepthook = excepthook
+
+    seen_exits = 0
+
+    def on_interpreter_exit():
+        # CPython resets callable handlers to SIG_DFL before libc runs the MPI exit hook.
+        if os.getpid() != _rank_pid:
+            return
+        if exiting_after_peer and signal.getsignal(signal.SIGUSR1) is on_rank_signal:
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        if signal.getsignal(signal.SIGTERM) is on_rank_signal:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if not exiting_after_peer:
+                ttnn._ttnn.multi_device.install_termination_handler(False)
+
+    def on_rank_signal(signum, frame):
+        nonlocal seen_exits
+        if signum == signal.SIGTERM:
+            if os.getpid() != _rank_pid:
+                signal.signal(signum, signal.SIG_DFL)
+                signal.raise_signal(signum)
+                return
+            # The wrapper and PRRTE can both deliver this STOP. Keep a second delivery from
+            # interrupting finally or the native destructors during interpreter shutdown.
+            signal.signal(signum, signal.SIG_IGN)
+            # Our own failure report also triggers job-wide STOP. Preserve the original
+            # exception when CPython delivers that echo on return from the native wait.
+            if (
+                exiting_after_peer
+                or isinstance(sys.exc_info()[1], KeyboardInterrupt)
+                or ttnn._ttnn.multi_device.has_local_rank_failure()
+            ):
+                return
+            raise SystemExit(128 + signum)
+        if exiting_after_peer or os.getpid() != _rank_pid:
+            return
+        exits = ttnn._ttnn.multi_device.peer_exits()
+        if len(exits) > seen_exits:
+            seen_exits = len(exits)
+            if sys.exc_info()[0] is None:
+                e = exits[-1]
+                raise ttnn.PeerExitError(f"rank {e['rank']} exited with code {e['exit_code']}: {e['reason']}")
+
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread and os.getenv("TT_RUN_RANK_EVENTS_FD") and signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL:
+        signal.signal(signal.SIGUSR1, on_rank_signal)
+    python_handles_stop = main_thread and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    if python_handles_stop:
+        signal.signal(signal.SIGTERM, on_rank_signal)
+        atexit.register(on_interpreter_exit)
+    ttnn._ttnn.multi_device.install_termination_handler(python_handles_stop)
+
+
+def init_distributed_context():
+    """Create the distributed context (MPI_Init) and install the rank hooks."""
+    ttnn._ttnn.multi_device.init_distributed_context()
+    _install_rank_hooks()
 
 
 @contextlib.contextmanager
