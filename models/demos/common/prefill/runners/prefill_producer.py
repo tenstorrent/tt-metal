@@ -876,7 +876,7 @@ def _read_slot_kv_and_check_pcc(
         return _read_slot_kv_and_check_pcc_m3(table, device_map, slot_id, real_len, trace_dir)
     if ADAPTER.name == "llama_3p1_8b":
         return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "gpt_oss_d_p":
+    if ADAPTER.name in ("gpt_oss_d_p", "ergo_d_p"):
         return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
     if hasattr(ADAPTER, "read_slot_kv_and_check_pcc"):
         return ADAPTER.read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
@@ -1169,7 +1169,8 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
 
     mc = ADAPTER.model_config
     n_kv, head_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM
-    rotary_dim = getattr(mc, "ROTARY_DIM", head_dim)
+    # A half-split (HF Llama-style) golden K is permuted to the device's interleaved RoPE layout.
+    rotary_dim = getattr(mc, "ROTARY_DIM", head_dim) if getattr(mc, "GOLDEN_K_HALF_SPLIT", True) else 0
     half = rotary_dim // 2
     perm = list(range(head_dim))
     for m in range(rotary_dim):
