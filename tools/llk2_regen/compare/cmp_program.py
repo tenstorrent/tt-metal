@@ -24,6 +24,12 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
                 row-major; the out CB holds the whole Mb x Nb block (pushed once, row-major).
     reduce_col: rt [Wt, Ht]                     named {Wt, Ht}   in0 streams one column of Ht tiles per step;
                 out [.., 32, W] (row 0 valid); in1 = scaler tile (role "tile").
+    row_stats:  rt [Ht, Wt]                     named {Ht, Wt, out_tiles}
+                (pattern_args {out_tiles} default 2, {valid_rows} default 32)
+                in0 [.., H, W] streams one row of Wt tiles per step; out [.., H, 32 * out_tiles], out_tiles tiles per
+                tile row (e.g. Welford's mean and variance tiles), rows 0 .. valid_rows - 1 of each tile valid (the
+                rest is whatever Dest held); every other input is preloaded whole (all its tiles, the same on every
+                core, never popped): tables, initial states.
 - the caller adds its own compile_args, named_compile_args and defines; the compute config comes from the side.
 """
 from __future__ import annotations
@@ -316,6 +322,36 @@ def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
     )
 
 
+def plan_row_stats(in_specs: list[dict], max_cores: int, args: dict) -> Plan:
+    shape = list(in_specs[0]["shape"])
+    b, ht, wt = _tiles(shape)
+    k = int(args.get("out_tiles", 2))
+    vr = int(args.get("valid_rows", 32))
+    extra = [_tiles(list(s["shape"])) for s in in_specs[1:]]
+    units = b * ht
+    n = _split(units, max_cores)
+    per = units // n
+    wins, outs = [], []
+    for c in range(n):
+        pre = [Window(0, 1, eb * eh * ew, eb * eh * ew) for eb, eh, ew in extra]
+        wins.append([Window(c * per * wt, per, wt, wt, per_step=wt)] + pre)
+        outs.append(Window(c * per * k, 1, per * k, per * k))
+    return Plan(
+        "row_stats",
+        shape[:-1] + [32 * k],
+        (Ellipsis,) if vr == 32 else (Ellipsis, [h for h in range(shape[-2]) if h % 32 < vr], slice(None)),
+        n,
+        per,
+        wins,
+        outs,
+        [per, wt],
+        {"Ht": per, "Wt": wt, "out_tiles": k},
+        [2 * wt] + [eb * eh * ew for eb, eh, ew in extra],
+        2 * k,
+        {"rows_per_core": per},
+    )
+
+
 def make_plan(
     pattern: str, in_specs: list[dict], out_dtype: str, max_cores: int, fp32_dest: bool, args: dict | None = None
 ) -> Plan:
@@ -331,8 +367,12 @@ def make_plan(
         plan = plan_matmul_block(in_specs, max_cores, args or {})
     elif pattern in ("reduce_row", "reduce_col"):
         plan = plan_reduce(in_specs, max_cores, pattern.split("_")[1])
+    elif pattern == "row_stats":
+        plan = plan_row_stats(in_specs, max_cores, args or {})
     else:
-        raise ValueError(f"unknown pattern {pattern!r}: eltwise, matmul, matmul_block, reduce_row, reduce_col")
+        raise ValueError(
+            f"unknown pattern {pattern!r}: eltwise, matmul, matmul_block, reduce_row, reduce_col, row_stats"
+        )
     l1 = sum(t * b for t, b in zip(plan.in_cb_tiles, in_bytes)) + plan.out_cb_tiles * TILE_BYTES[canon_dtype(out_dtype)]
     if l1 > L1_BUDGET:
         raise ValueError(f"{pattern}: CBs need {l1} B per core > {L1_BUDGET}; use a smaller shape or more cores")

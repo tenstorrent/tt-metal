@@ -29,6 +29,9 @@ enum class VecFunction : std::uint16_t
     Hardtanh,  // min(max(x, lo), hi) (1.0's clamp_tile)
     AddScalar, // x + s
     MulScalar, // x * s
+    // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
+    Welford,         // fold each row of tiles into a running mean / M2 per column
+    WelfordFinalize, // mean and M2 / n into row 0
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.

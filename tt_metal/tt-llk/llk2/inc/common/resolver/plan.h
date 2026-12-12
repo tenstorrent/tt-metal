@@ -124,6 +124,7 @@ struct MathPlan
     VecFunction vec             = VecFunction::None;
     VecForm vec_form            = VecForm::Exact;
     VecRegion vec_region        = VecRegion::All;
+    bool vec_table              = false; // the function reads a table in L1 on its thread (vec_welford's reciprocals)
     std::uint32_t scale         = 0;
     ReduceOp reduce             = ReduceOp::None;
     bool by_product             = false;

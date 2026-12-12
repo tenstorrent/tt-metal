@@ -1,0 +1,68 @@
+{
+ "name": "vec_welford_neg_no_accumulate",
+ "pattern": "row_stats",
+ "pattern_args": {
+  "out_tiles": 2,
+  "valid_rows": 4
+ },
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    1,
+    128,
+    512
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation"
+  },
+  {
+   "shape": [
+    1,
+    1,
+    32,
+    96
+   ],
+   "dtype": "float32",
+   "dist": "recip_table"
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_welford.cpp",
+  "named_compile_args": {
+   "start0": 0,
+   "lut_words": 3072
+  },
+  "defines": {
+   "WELFORD_LUT": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_welford_llk2.cpp",
+  "named_compile_args": {
+   "start0": 0,
+   "lut_words": 3072,
+   "in0_format": 5,
+   "out_format": 0,
+   "block": 1,
+   "start_skew": 0,
+   "count_skew": 0
+  },
+  "defines": {
+   "WELFORD_LUT": "1",
+   "LLK2_DEST_FP32": "1",
+   "WELFORD_NO_ACCUMULATE": "1"
+  }
+ },
+ "tolerance_class": "sfpu",
+ "golden": "torch.cat([torch.nn.functional.pad(x0.mean(-1).reshape(*x0.shape[:-2], -1, 1, 32), (0, 0, 0, 31)).reshape(*x0.shape[:-1], 32), torch.nn.functional.pad(x0.var(-1, unbiased=False).reshape(*x0.shape[:-2], -1, 1, 32), (0, 0, 0, 31)).reshape(*x0.shape[:-1], 32)], -1)"
+}
