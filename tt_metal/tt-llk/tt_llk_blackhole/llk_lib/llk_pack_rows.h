@@ -9,7 +9,9 @@
 #include "ckernel.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
+#include "hal/counters/adc.h"
+#include "hal/mop.h"
+#include "hal/pack.h"
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_pack_common.h"
@@ -18,73 +20,43 @@
  * @brief Configures address modification modes for row packing.
  *
  * Address mods are applied automatically after each PACR instruction to update counters.
- * - ADDR_MOD_0: Increment Y by 1 (advance to next row in dest)
- * - ADDR_MOD_1: Clear Y to 0 (reset for next tile)
+ * - hal::AddressModifier::AddrMod0: Increment Y by 1 (advance to next row in dest)
+ * - hal::AddressModifier::AddrMod1: Clear Y to 0 (reset for next tile)
  */
 inline void _llk_pack_rows_configure_addrmod_()
 {
-    ckernel::addr_mod_pack_t {
-        .y_src = {.incr = 1},
-    }
-        .set(ADDR_MOD_0);
-
-    ckernel::addr_mod_pack_t {
-        .y_src = {.incr = 0, .clr = 1, .cr = 0},
-    }
-        .set(ADDR_MOD_1);
+    constexpr hal_lib::addr_mod::Pack next_row {.y_src = {.incr = 1}};
+    constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_row>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
 }
 
 /**
  * @brief Configures the MOP template for packing rows.
  *
  * The MOP uses a single outer loop with num_rows inner iterations:
- * - Each inner iteration packs one row (16 datums) using ADDR_MOD_0 (Y += 1)
- * - The last outer loop iteration uses ADDR_MOD_1 with Last=1 to reset Y to 0 after num_rows rows
+ * - Each inner iteration packs one row (16 datums) using hal::AddressModifier::AddrMod0 (Y += 1)
+ * - The last outer loop iteration uses hal::AddressModifier::AddrMod1 with Last=1 to reset Y to 0 after num_rows rows
  *
  * @param num_rows: Number of rows to pack from the destination register.
  */
 inline void _llk_pack_rows_mop_config_(const std::uint32_t num_rows)
 {
-    constexpr std::uint32_t ZERO_OUTPUT_FLAG = p_pacr::P_ZERO_OUTPUT_DISABLED;
-    constexpr std::uint32_t MOP_OUTER_LOOP   = 1;
-    const std::uint32_t MOP_INNER_LOOP       = num_rows;
+    constexpr auto packer = hal::pack::Packer0.operation();
 
-    ckernel::ckernel_template tmp(
-        MOP_OUTER_LOOP,
-        MOP_INNER_LOOP,
-        TT_OP_PACR(
-            p_pacr::CFG_CTXT_0,
-            p_pacr::NO_ROW_PAD_ZERO,
-            p_pacr::DST_ACCESS_NORMAL_MODE,
-            ADDR_MOD_0,
-            p_pacr::ADDR_CNT_CTXT_0,
-            ZERO_OUTPUT_FLAG,
-            p_pacr::SINGLE_INTF_ACTIVE,
-            0, // OvrdThreadId
-            0, // Concat
-            p_pacr::NO_CTXT_CTRL,
-            0, // Flush
-            0) // Last
-    );
+    constexpr std::uint32_t MOP_OUTER_LOOP = 1;
+    const std::uint32_t MOP_INNER_LOOP     = num_rows;
 
+    // Normal dest access, single interface, ADDR_MOD_0 (Y += 1), zero output disabled.
+    constexpr std::uint32_t row =
+        packer.transfer(hal::pack::Transfer {.address_modifier = hal::AddressModifier::AddrMod0, .interfaces = hal::pack::ReadInterfaces::Row0});
     // Last outer loop instruction must have Last=1 to close the block
     // and use ADDR_MOD_1 to reset Y counter
-    tmp.set_last_outer_loop_instr(TT_OP_PACR(
-        p_pacr::CFG_CTXT_0,
-        p_pacr::NO_ROW_PAD_ZERO,
-        p_pacr::DST_ACCESS_NORMAL_MODE,
-        ADDR_MOD_1,
-        p_pacr::ADDR_CNT_CTXT_0,
-        ZERO_OUTPUT_FLAG,
-        p_pacr::SINGLE_INTF_ACTIVE,
-        0, // OvrdThreadId
-        0, // Concat
-        p_pacr::NO_CTXT_CTRL,
-        0, // Flush
-        1) // Last
-    );
+    constexpr std::uint32_t last_row = packer.transfer(hal::pack::Transfer {
+        .address_modifier = hal::AddressModifier::AddrMod1, .interfaces = hal::pack::ReadInterfaces::Row0, .boundary = hal::pack::TileBoundary::Last});
 
-    tmp.program();
+    // Outer count is 1, so the last-inner op is never issued (production leaves it equal to the loop op).
+    hal::mop::program(hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_row));
 }
 
 /**
@@ -118,13 +90,14 @@ inline void _llk_pack_rows_init_(const std::uint32_t num_rows)
 
     // To ensure that Y_POS counter gets reset to 0 after the operation is completed,
     // we need to set pack_reads_per_xy_plane to 1. When Y_POS counter hits that value, it will reset.
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(y_pos_counter_limit);
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::PackCounters::pack_reads_per_xy_plane, hal::cfg::Sec::S0, y_pos_counter_limit>();
 
+    namespace adc = hal::counters::adc;
     // Set the packer X counter to pack the specified number of datums per row
-    TTI_SETADCXX(p_setadc::PAC, row_num_datums - 1, 0x0);
+    adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = row_num_datums - 1}}.for_clients<adc::Client::Packers>()>();
 
     // Reset Z/W counters
-    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b1111);
+    adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
 /**
@@ -146,12 +119,12 @@ inline void _llk_pack_rows_(const std::uint32_t tile_index, const std::uint32_t 
     // Set the tile index in dest to read from
     set_dst_write_addr(tile_index);
 
-    ckernel::packer::program_packer_destination(address);
+    hal_lib::program_packer_destination(address);
 
-    ckernel::ckernel_template::run();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
     // Reset Z counters after pack operation
-    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+    hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}.for_clients<hal::counters::adc::Client::Packers>()>();
 }
 
 /**
