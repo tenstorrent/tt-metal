@@ -328,8 +328,9 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
 }
 
 // The packs' state in one word: bytes 2-3 are the channel-1 W stride last written (_llk_pack_block_closed_ records it
-// and writes the stride on every call; nothing reads it in this PR); bytes 0 and 1 are unused. Unread, its stores drop.
+// and writes the stride on every call; nothing reads it in this PR); byte 0 is the fast untilize's open mark, byte 1 unused. Unread, its stores drop.
 [[maybe_unused]] alignas(4) static std::uint8_t pack_state[4] = {0, 0, 0, 0};
+constexpr std::uint8_t LLK_PACK_STATE_FU_OPEN = 0xff;
 inline std::uint32_t pack_ch1_w_stride()
 {
     std::uint16_t stride;
@@ -454,6 +455,23 @@ inline std::uint32_t llk_pack_context()
         return (half & 0xff) != 0 ? 1 + sfpu : 0;
     }
 }
+
+// W offset state: base and stride last programmed, and the tile the next block starts at; anything that writes
+// L1_Dest_addr or the channel-1 W stride makes it stale (LLK_PACK_W_INVALIDATE).
+[[maybe_unused]] static bool pack_w_valid               = false;
+#define LLK_PACK_W_INVALIDATE() (pack_w_valid = false)
+#define LLK_PACK_FAST_UNTILIZE_MARK_OPEN() (pack_state[0] = LLK_PACK_STATE_FU_OPEN)
+#define LLK_PACK_FAST_UNTILIZE_OPEN() (pack_state[0] == LLK_PACK_STATE_FU_OPEN)
+
+// Set by the fast untilize init, cleared by nothing; the block packs close an open one first. Only
+// llk_pack_fast_untilize.h sets pack_fast_untilize_linked, so other kernels compile no close.
+template <DstSync>
+inline constexpr bool pack_fast_untilize_linked = false;
+// Set together with the open mark by the fast untilize init and never cleared, so seen && OPEN() equals OPEN(). It is kept for
+// kernels that include llk_pack_fast_untilize.h without calling the init: the static is never written there, so the test folds to
+// false and the pack state word is not read.
+[[maybe_unused]] static bool pack_fast_untilize_seen         = false;
+[[maybe_unused]] static std::uint32_t pack_fast_untilize_src = 0;
 
 template <PackMode pack_mode = PackMode::Default>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
