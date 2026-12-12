@@ -48,4 +48,9 @@ grep -qE '^- Exception to "Device jobs never run on a box serving users\.".*#438
 O=$(mktemp); $TTP occupancy $BOX --step test --fresh > $O 2>&1; rc=$?
 if [ $rc != 0 ]; then echo "BUSY ttp occupancy $BOX rc $rc: $(head -c 200 $O | tr '\n' ' ')"; rm -f $O; exit 75; fi
 rm -f $O
-$TTP lock $BOX -- $SSH -o ServerAliveInterval=30 $BOX $T/bin/gate1598.sh submit "$@"
+# The serving project's read-only warm-cover check, right before the submit (message id 5011): no pass, no submit.
+W=$($P/harness/bin/fasth3-warm-cover $BOX); rc=$?
+if [ $rc != 0 ]; then echo "BUSY warm-cover: $W"; exit 75; fi
+echo "COVER $W"
+# The same ssh call first reads the serving project's deploy mark on the box: present, nothing is submitted.
+$TTP lock $BOX -- $SSH -o ServerAliveInterval=30 $BOX "if [ -e /etc/ltx-host/deploying ]; then echo 'BUSY /etc/ltx-host/deploying is present on $BOX: nothing is submitted'; exit 75; fi;" $T/bin/gate1598.sh submit "$@"

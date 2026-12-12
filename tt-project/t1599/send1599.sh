@@ -32,6 +32,10 @@ submit)
   TAG=${2:?tag}; BUDGET=${3:?budget}; LABEL=${4:?label}; MORE=${5:-}
   case "$TAG$BUDGET$LABEL$MORE" in *[!A-Za-z0-9_./-]*) echo "send1599: tag, budget, label and file: letters, digits, _ . / -"; exit 2 ;; esac
   occ
+  # The serving project's read-only warm-cover check, right before the submit (message id 5011): no pass, no submit.
+  W=$($P/harness/bin/fasth3-warm-cover $BOX); wrc=$?
+  if [ $wrc != 0 ]; then echo "$(now) BUSY warm-cover: $W"; exit 75; fi
+  echo "COVER $W"
   OUT=$($P/harness/bin/ttp lock $BOX -- $SSH $BOX $T/bin/submit1599.sh submit $TAG $BUDGET $LABEL $PLAN $MORE 2>&1); rc=$?
   echo "$(now) submit $TAG $LABEL rc=$rc: $(printf '%s\n' "$OUT" | tail -n 1 | cut -c1-240)" | tee -a $D/send/sent.log
   exit $rc
