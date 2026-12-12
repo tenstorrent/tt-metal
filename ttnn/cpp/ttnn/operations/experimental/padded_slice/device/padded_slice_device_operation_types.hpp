@@ -16,7 +16,7 @@ struct PaddedSliceParams {
     // A row-major interleaved input's program serves every start and input
     // size, and H and W ends past the input read zeros (see
     // padded_slice_rm_is_shape_free).
-    const bool runtime_shapes = false;
+    const bool runtime_shape = false;
 };
 
 struct PaddedSliceInputs {
