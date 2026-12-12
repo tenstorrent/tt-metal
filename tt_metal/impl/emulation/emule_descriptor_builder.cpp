@@ -394,10 +394,6 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                 kd.num_threads = procs.num_threads;
                 kd.is_quasar_compute = kd.is_compute && (qck != nullptr);
             }
-            TT_FATAL(
-                k.global_semaphore_binding_handles().empty(),
-                "Kernel '{}' binds a GlobalSemaphore, which emulation does not support yet",
-                k.kernel_source().name());
             // Metal 2.0 binding handles (mirror build_metal2_snapshot).
             kd.bindings.is_metal2 = k.is_metal2_kernel();
             kd.bindings.rta_names = k.get_runtime_arg_names();
@@ -440,6 +436,13 @@ EmuleProgramDescriptor build_emule_descriptor(Program& program, IDevice* device)
                 kd.bindings.scratch.push_back(
                     ScratchBinding{name, size_bytes, addr_crta_word, llk ? serialize_llk_metadata(*llk, arch) : ""});
             });
+            k.process_global_semaphore_binding_handles([&kd](const std::string& name, uint32_t addr_crta_word) {
+                kd.bindings.global_sem.push_back(GlobalSemBinding{name, addr_crta_word});
+            });
+            k.process_fabric_connection_binding_handles(
+                [&kd](const std::string& name, uint32_t rta_word, uint32_t num_targets) {
+                    kd.bindings.fabric_connection.push_back(FabricConnectionBinding{name, rta_word, num_targets});
+                });
             kd.bindings.crta_vararg_offset = k.get_crta_layout().vararg_section_offset;
             kd.bindings.rta_vararg_offset = k.get_rta_layout().vararg_section_offset;
             {
