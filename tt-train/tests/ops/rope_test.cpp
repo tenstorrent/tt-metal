@@ -2,7 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #include <fmt/format.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <stdexcept>
+#include <vector>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
@@ -588,6 +595,78 @@ TEST_F(RoPETest, PerRowPositionsMatchScalarRoPE) {
             }
         }
     }
+}
+
+TEST_F(RoPETest, CustomInvFreqMatchesDefaultAndHostReference) {
+    constexpr uint32_t seq_len = 32U;
+    constexpr uint32_t head_dim = 64U;
+    constexpr float theta = 10000.0F;
+
+    // 1. Passing the standard theta-derived frequencies matches default build_rope_params bit-for-bit.
+    std::vector<float> standard_freqs(head_dim / 2U);
+    for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+        const float exp = 2.0F * static_cast<float>(i) / static_cast<float>(head_dim);
+        standard_freqs[i] = 1.0F / std::pow(theta, exp);
+    }
+    const auto default_params = ops::build_rope_params(seq_len, head_dim, theta);
+    const auto explicit_params = ops::build_rope_params(seq_len, head_dim, theta, {}, standard_freqs);
+    EXPECT_TRUE(
+        xt::all(xt::equal(core::to_xtensor(explicit_params.cos_cache), core::to_xtensor(default_params.cos_cache))));
+    EXPECT_TRUE(
+        xt::all(xt::equal(core::to_xtensor(explicit_params.sin_cache), core::to_xtensor(default_params.sin_cache))));
+
+    // 2. Non-standard frequencies (e.g. YaRN-like scaling) match host cos/sin and differ from default theta.
+    std::vector<float> custom_freqs(head_dim / 2U);
+    for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+        custom_freqs[i] = 0.25F / static_cast<float>(i + 1U);
+    }
+    const auto custom_params = ops::build_rope_params(seq_len, head_dim, theta, {}, custom_freqs);
+    xt::xarray<float> want_cos = xt::empty<float>({1U, 1U, seq_len, head_dim});
+    xt::xarray<float> want_sin = xt::empty<float>({1U, 1U, seq_len, head_dim});
+    for (uint32_t pos = 0; pos < seq_len; ++pos) {
+        for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+            const float angle = std::fmod(static_cast<float>(pos) * custom_freqs[i], 2.0F * std::numbers::pi_v<float>);
+            want_cos(0, 0, pos, 2U * i) = std::cos(angle);
+            want_cos(0, 0, pos, 2U * i + 1U) = std::cos(angle);
+            want_sin(0, 0, pos, 2U * i) = std::sin(angle);
+            want_sin(0, 0, pos, 2U * i + 1U) = std::sin(angle);
+        }
+    }
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(custom_params.cos_cache), want_cos, 1e-2, 1e-2));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(custom_params.sin_cache), want_sin, 1e-2, 1e-2));
+    EXPECT_FALSE(xt::allclose(
+        core::to_xtensor(custom_params.cos_cache), core::to_xtensor(default_params.cos_cache), 1e-2, 1e-2));
+}
+
+TEST_F(RoPETest, CustomInvFreqRejectsBadArguments) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+
+    const std::vector<float> ok(32U, 0.1F);
+    ops::RopeScalingParams scaled;
+    scaled.scaling_factor = 4.0F;
+
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, scaled, ok); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("cannot be combined")));
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::vector<float>(31U, 0.1F)); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("head_dim / 2")));
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::vector<float>(64U, 0.1F)); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("head_dim / 2")));
+
+    auto with_nan = ok;
+    with_nan[5] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, with_nan); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be finite")));
+
+    auto with_inf = ok;
+    with_inf[3] = std::numeric_limits<float>::infinity();
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, with_inf); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be finite")));
 }
 
 }  // namespace ttml::modules::tests

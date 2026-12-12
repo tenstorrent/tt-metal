@@ -5,6 +5,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "autograd/tensor.hpp"
 
@@ -79,11 +81,15 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
 
 ttnn::Tensor gen_trans_mat();
 
+// Builds cos/sin caches and per-row tables for RoPE. When `inv_freq` is provided, it must hold `head_dim / 2` finite
+// pair frequencies (e.g. YaRN or other caller-computed scalings), used directly instead of deriving frequencies from
+// `theta` and `rope_scaling_params` (must not be combined with `rope_scaling_params.scaling_factor != 1.0F`).
 RotaryEmbeddingParams build_rope_params(
     uint32_t sequence_length,
     uint32_t head_dim,
     float theta = 10000.0F,
-    RopeScalingParams rope_scaling_params = RopeScalingParams{});
+    RopeScalingParams rope_scaling_params = RopeScalingParams{},
+    const std::optional<std::vector<float>>& inv_freq = std::nullopt);
 // Throws an exception if the input is bad, parameters are bad, or the two are
 // incompatible with one another.
 void validate_rope_input_and_params(const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params);

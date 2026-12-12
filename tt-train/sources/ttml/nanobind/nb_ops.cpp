@@ -529,7 +529,10 @@ void py_module(nb::module_& m) {
             nb::arg("sequence_length"),
             nb::arg("head_dim"),
             nb::arg("theta") = 10000.0F,
-            nb::arg("rope_scaling_params") = RopeScalingParams{});
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("inv_freq") = nb::none(),
+            "Build RoPE cos/sin caches and per-row tables. Optional `inv_freq` supplies `head_dim // 2` finite pair "
+            "frequencies (e.g. YaRN) instead of deriving them from `theta` and `rope_scaling_params`.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,

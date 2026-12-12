@@ -4,6 +4,7 @@
 
 #include "ops/rope_op.hpp"
 
+#include <cmath>
 #include <numbers>
 #include <unordered_map>
 
@@ -290,21 +291,31 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     const xt::xarray<uint32_t>& positions,
     float theta,
     const RopeScalingParams& p,
-    const ttnn::distributed::TensorToMesh* mesh_mapper) {
+    const ttnn::distributed::TensorToMesh* mesh_mapper,
+    const std::optional<std::vector<float>>& custom_inv_freq = std::nullopt) {
     const auto sequence_length = static_cast<uint32_t>(positions.size());
-    // pair indices: 0,0,1,1,2,2,... size=head_dim
-    xt::xarray<uint32_t> pair_idx_u = xt::arange<uint32_t>(head_dim) / 2u;  // integer divide
-    xt::xarray<float> pair_idx = xt::cast<float>(pair_idx_u);
+    xt::xarray<float> inv_freq;
+    if (custom_inv_freq.has_value()) {
+        inv_freq = xt::empty<float>({static_cast<std::size_t>(head_dim)});
+        for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+            inv_freq(2U * i) = (*custom_inv_freq)[i];
+            inv_freq(2U * i + 1U) = (*custom_inv_freq)[i];
+        }
+    } else {
+        // pair indices: 0,0,1,1,2,2,... size=head_dim
+        xt::xarray<uint32_t> pair_idx_u = xt::arange<uint32_t>(head_dim) / 2u;  // integer divide
+        xt::xarray<float> pair_idx = xt::cast<float>(pair_idx_u);
 
-    // exponent = 2 * floor(i/2) / head_dim
-    pair_idx *= 2.0F / static_cast<float>(head_dim);
+        // exponent = 2 * floor(i/2) / head_dim
+        pair_idx *= 2.0F / static_cast<float>(head_dim);
 
-    // inv_freq[i] = 1 / (theta ** exponent[i])
-    xt::xarray<float> inv_freq = 1.0f / xt::pow(theta, pair_idx);  // [D]
+        // inv_freq[i] = 1 / (theta ** exponent[i])
+        inv_freq = 1.0f / xt::pow(theta, pair_idx);  // [D]
 
-    // Apply NTK scaling to base frequencies (recommended)
-    if (p.scaling_factor != 1.0f) {
-        inv_freq = apply_rope_scaling(inv_freq, p);  // [D]
+        // Apply NTK scaling to base frequencies (recommended)
+        if (p.scaling_factor != 1.0f) {
+            inv_freq = apply_rope_scaling(inv_freq, p);  // [D]
+        }
     }
 
     // positions column vector [L,1]
@@ -356,7 +367,11 @@ ttnn::Tensor gen_trans_mat() {
 }
 
 RotaryEmbeddingParams build_rope_params(
-    uint32_t sequence_length, uint32_t head_dim, float theta, RopeScalingParams scaling_params) {
+    uint32_t sequence_length,
+    uint32_t head_dim,
+    float theta,
+    RopeScalingParams scaling_params,
+    const std::optional<std::vector<float>>& inv_freq) {
     if (head_dim % 32U != 0U) {
         throw std::invalid_argument(fmt::format("RoPE head_dim must be divisible by 32, but is {}", head_dim));
     }
@@ -366,6 +381,21 @@ RotaryEmbeddingParams build_rope_params(
     }
     if (head_dim == 0U) {
         throw std::invalid_argument("RoPE head_dim must be non-zero.");
+    }
+    if (inv_freq.has_value()) {
+        if (scaling_params.scaling_factor != 1.0F) {
+            throw std::invalid_argument(
+                "RoPE inv_freq cannot be combined with non-default rope_scaling_params.scaling_factor");
+        }
+        if (inv_freq->size() != head_dim / 2U) {
+            throw std::invalid_argument(fmt::format(
+                "RoPE inv_freq must have length head_dim / 2 ({}), got {}", head_dim / 2U, inv_freq->size()));
+        }
+        for (size_t i = 0; i < inv_freq->size(); ++i) {
+            if (!std::isfinite((*inv_freq)[i])) {
+                throw std::invalid_argument(fmt::format("RoPE inv_freq[{}] must be finite, got {}", i, (*inv_freq)[i]));
+            }
+        }
     }
 
     // If ParallelismContext is initialized and CP is enabled, shard freqs across the CP axis.
@@ -392,7 +422,7 @@ RotaryEmbeddingParams build_rope_params(
         }
     }
 
-    auto [sin_freqs, cos_freqs] = gen_freqs_at(head_dim, positions, theta, scaling_params, mapper.get());
+    auto [sin_freqs, cos_freqs] = gen_freqs_at(head_dim, positions, theta, scaling_params, mapper.get(), inv_freq);
     auto trans_mat = gen_trans_mat();
     auto to_table = [local_seq_len, head_dim](const ttnn::Tensor& freqs) {
         return ttnn::to_layout(ttnn::reshape(freqs, ttnn::Shape{local_seq_len, head_dim}), ttnn::Layout::ROW_MAJOR);
