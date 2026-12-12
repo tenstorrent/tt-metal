@@ -1435,6 +1435,14 @@ def test_concat_dtype_uint8_sharded_s2s_tiled(device):
     assert torch.equal(got, torch.cat(torch_inputs, dim=3))
 
 
+def test_concat_host_tensor_raises(expect_error):
+    torch_input_tensor = torch.ones((2, 3, 4, 4), dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    with expect_error(RuntimeError, "Input tensor must be on device"):
+        ttnn.concat([input_tensor, input_tensor], dim=-1)
+
+
 # INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
 # Both inputs are TILE and height sharded, so a last-dim concat reaches ConcatS2STiledProgramFactory with and without
 # groups. A width that is not a multiple of 32 cannot reach it: the factory requires logical and padded width to match.
