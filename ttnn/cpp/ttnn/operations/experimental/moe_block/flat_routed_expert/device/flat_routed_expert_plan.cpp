@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -445,6 +446,9 @@ FlatRoutedExpertPlan make_plan(
                 // M4 and MT=2 row passes on 16-column units like DeepSeek-V4-Pro (-24.3% at 4x4-10240), while K2.7
                 // (pairs) stays unchanged on x_ring=24 MT=2.
                 std::vector<uint32_t> x_rings(kXRingBlocks.begin(), kXRingBlocks.end());
+                if (const char* v = std::getenv("MOE_FLAT_NO_XRING48"); v && std::atoi(v) != 0) {
+                    x_rings.erase(std::remove(x_rings.begin(), x_rings.end(), 48u), x_rings.end());
+                }
                 if (std::find(x_rings.begin(), x_rings.end(), k_blocks) == x_rings.end()) {
                     x_rings.push_back(k_blocks);
                     std::sort(x_rings.begin(), x_rings.end(), std::greater<uint32_t>());
@@ -525,11 +529,21 @@ FlatRoutedExpertPlan make_plan(
     // Cap MT to 2 (64 rows) when half-sync row passes would split MT=4 anyway: eliminates multi-pass stall, keeps
     // 3 down h-buffers + larger x_ring, and reduces combine tail latency.
     constexpr uint32_t kHalfSyncRowPassMtCap = 2;
-    const uint32_t effective_mt_max = (p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles)
-                                          ? std::min(MT_MAX, kHalfSyncRowPassMtCap)
-                                          : MT_MAX;
+    const char* no_mt2cap_env = std::getenv("MOE_FLAT_NO_MT2CAP");
+    const bool no_mt2cap = no_mt2cap_env && std::atoi(no_mt2cap_env) != 0;
+    const uint32_t effective_mt_max =
+        (!no_mt2cap && p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles)
+            ? std::min(MT_MAX, kHalfSyncRowPassMtCap)
+            : MT_MAX;
     const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
     p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
+    log_info(
+        tt::LogOp,
+        "flat_routed_expert plan: x_ring_blocks {} mt {} (mt_cap {}, row_passes {})",
+        p.x_ring_blocks,
+        p.row_tiles_per_sub_block,
+        mt_cap,
+        p.gate_up_row_passes);
     // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
     // blocks of 3 tiles a row (13.5 KB: K3, V4.1-Flash, M3) as 2 pieces, pair blocks (9 KB: GLM-5.3 / -Flash, K2.7)
     // whole (flat us at Galaxy loads, 1 / 2 / 4 pieces: K3 1328.3 / 1294.1 / 1347.5, V4.1-Flash 634.6 / 609.3 / -,
