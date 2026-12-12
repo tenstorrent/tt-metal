@@ -147,23 +147,38 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     }
 
     // The unpack of slice g + ahead is issued while slice g is processed. A split_release op (load() / op_store())
-    // frees the SrcS read bank in load(), so its unpack runs two slices ahead (two banks): the in0 unpack goes before
-    // load() (its SrcS write waits for the bank to be released) and the in1 unpack right after it. Other ops run one
-    // ahead. g runs over num_tiles * slices.
-    constexpr std::uint32_t ahead = Op::split_release ? 2 : 1;
+    // frees the SrcS read bank in load(), so its unpack runs further ahead. A 16-bit layout runs two slices ahead
+    // (two banks): the in0 unpack goes before load() (its SrcS write waits for the bank to be released) and the in1
+    // unpack right after it. A 32-bit layout issues the whole pair of slice g+3 right after load(), so the L1 read
+    // overlaps the SFPU work. Other ops run one ahead. g runs over num_tiles * slices.
+    constexpr bool early_pair = Op::split_release && Op::Layout::is_32bit;
+    // Bound on `ahead`, measured on the Quasar emulator (Float32, 16 slices per tile, the SFPU thread held for 256
+    // SFPNOPs before each load phase): the early pair 3, 4, 6, 8, 12 and 16 slices ahead completes with correct
+    // results. At 16 every slice of the tile is unpacked before the first load(). No stall was found up to
+    // `slices >= ahead`; measure again before raising 3.
+    constexpr std::uint32_t ahead = Op::split_release ? (early_pair ? 3 : 2) : 1;
     if constexpr (Op::split_release) {
         static_assert(
             Op::hw_clears_valids,
             "split_release ops release the SrcS banks themselves (SFPLOAD done bit, SFPNOP after the stores)");
-        static_assert(slices >= 2, "the prologue unpacks slices 0 and 1 of tile 0");
+        static_assert(slices >= ahead, "the prologue unpacks the first `ahead` slices, at most 3");
     }
     const std::uint32_t total = num_tiles * slices;
 
-    // Prologue: the first `ahead` slices of tile 0.
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
-    _llk_unpack_srcs_binary_();  // g = 0
-    if constexpr (ahead == 2) {
-        _llk_unpack_srcs_binary_();  // g = 1, same tile (slices >= 2)
+    auto set_tile_if_slice0 = [](std::uint32_t pair) {
+        if (pair % slices == 0) {
+            // Slice 0 of a tile follows the last UNPACR2 of the previous tile in order, so it cannot retarget it.
+            TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, (pair / slices) * slices);
+        }
+    };
+    auto unpack_pair = [&](std::uint32_t pair) {
+        set_tile_if_slice0(pair);
+        _llk_unpack_srcs_binary_();
+    };
+
+    // Prologue: pairs 0 .. ahead-1.
+    for (std::uint32_t pair = 0; pair < ahead; ++pair) {
+        unpack_pair(pair);
     }
 
     std::uint32_t g = 0;
@@ -172,27 +187,27 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
         _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
 
         for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
-            const bool unpack_ahead = g + ahead < total;
-            if (unpack_ahead) {
-                if ((g + ahead) % slices == 0) {
-                    // Slice 0 of the next tile; follows the last UNPACR2 of the previous tile in order, so it cannot
-                    // retarget it.
-                    TT_SET_SRC_TILE_FACE_ROW_IDX(
-                        p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + ahead) / slices) * slices);
+            if constexpr (early_pair) {
+                Op::load();  // last SFPLOAD has done=1: SrcS read bank released
+                if (g + ahead < total) {
+                    unpack_pair(g + ahead);
                 }
-                if constexpr (Op::split_release) {
+                Op::op_store();  // the write bank is handed to the packer after the last SFPSTORE (see the add op)
+            } else if constexpr (Op::split_release) {
+                const bool unpack_ahead = g + ahead < total;
+                if (unpack_ahead) {
+                    set_tile_if_slice0(g + ahead);
                     _llk_unpack_srcs_binary_in0_<trisc::BFD_ID_UNP2_SLICE0>();  // slice g+2, bank still held
-                } else {
-                    _llk_unpack_srcs_binary_();  // slice g + 1
                 }
-            }
-            if constexpr (Op::split_release) {
                 Op::load();  // last SFPLOAD has done=1: SrcS read bank released
                 if (unpack_ahead) {
                     _llk_unpack_srcs_binary_in1_<trisc::BFD_ID_UNP2_SLICE1>();  // slice g+2 into the released bank
                 }
                 Op::op_store();  // the write bank is handed to the packer after the last SFPSTORE (see the add op)
             } else {
+                if (g + ahead < total) {
+                    unpack_pair(g + ahead);
+                }
                 Op::calculate();
                 if constexpr (!Op::hw_clears_valids) {
                     _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
