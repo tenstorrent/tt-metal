@@ -30,6 +30,7 @@
 #include "llk_sfpu/ckernel_sfpu_binary_max_min.h"
 #include "llk_sfpu/ckernel_sfpu_binary_remainder.h"
 #include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
+#include "llk_sfpu/ckernel_sfpu_bitwise.h"
 #include "llk_sfpu/ckernel_sfpu_bitwise_not.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
@@ -1272,6 +1273,21 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::bitwise_not)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_bitwise_not, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
+    {
+        // The scalar matches UNARY_BITWISE_SCALAR in sfpu_dispatch_constants.py.
+        constexpr auto BW = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
+                            : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
+                                                                  : UnaryBitwiseOp::XOR;
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_unary_bitwise,
+            (APPROX_MODE, BW, DataFormat::Int32, ITERATIONS),
+            dst_index,
+            vector_mode,
+            0x70FF00F5u /* scalar */);
     }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
     {
