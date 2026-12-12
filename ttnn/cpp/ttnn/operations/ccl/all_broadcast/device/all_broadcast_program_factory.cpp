@@ -510,7 +510,7 @@ ttnn::device_operation::MeshWorkloadArtifacts AllBroadcastProgramFactory::create
 }
 
 bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input) {
-    return input.layout() == ttnn::TILE_LAYOUT &&
+    return operation_attributes.runtime_rows && input.layout() == ttnn::TILE_LAYOUT &&
            input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
            operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;
 }
