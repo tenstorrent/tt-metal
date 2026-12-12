@@ -121,6 +121,12 @@ inline std::optional<std::filesystem::path> find_latest_manifest(const std::file
     return *run_directory / file_name;
 }
 
+// Whether `name` is a single non-empty path component (no path separators, not "." or "..", no embedded NUL).
+inline bool is_single_path_component(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." && name.find('/') == std::string_view::npos &&
+           name.find('\\') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+
 // One capture's folder in its run's folder. A run can be captured many times, and each capture's files sit in a
 // folder named by its capture id.
 inline std::filesystem::path make_capture_directory(

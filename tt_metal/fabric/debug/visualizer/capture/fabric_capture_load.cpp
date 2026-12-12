@@ -22,6 +22,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::capture {
@@ -149,7 +150,7 @@ LoadedCapture load_capture(const std::filesystem::path& record_path) {
     CaptureRecord record = parse_capture_record(document);
     // The .bin is named, not pathed, so it's always the one beside its record.
     TT_FATAL(
-        std::filesystem::path(record.bin.file).filename() == record.bin.file,
+        visualizer::is_single_path_component(record.bin.file),
         "Fabric capture: the capture record {} names its .bin \"{}\", which isn't a file name",
         record_path.string(),
         record.bin.file);

@@ -95,7 +95,7 @@ struct PlannedRouter {
 struct PlannedChip {
     // The chip, written as its path, such as "M0/C7".
     FabricNodeId path{MeshId{0}, 0};
-    manifest::HexU64 asic_id;
+    tt::tt_metal::AsicID asic_id{0};
     std::vector<PlannedRouter> routers;
 
     bool operator==(const PlannedChip&) const = default;
