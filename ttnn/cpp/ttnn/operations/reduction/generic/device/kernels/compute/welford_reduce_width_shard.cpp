@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -86,14 +87,19 @@ void kernel_main() {
     copy_tile(dfb::gathered, 0 /*in_tile_index*/, mean_dst);
     two_pass_stats_restore_compact_state(mean_dst);
     two_pass_stats_save_state<false /*dual_m2*/>(mean_dst);
-#pragma GCC unroll 8
+    // Precompute each merged population's reciprocal so the TRISCs can loop without FP32 division.
+    static constexpr auto reciprocal_bits = []() {
+        std::array<uint32_t, shards - 1> values{};
+        for (uint32_t j = 1; j < shards; ++j) {
+            values[j - 1] = __builtin_bit_cast(uint32_t, 1.0f / ((j + 1) * count));
+        }
+        return values;
+    }();
     for (uint32_t i = 1; i < shards; ++i) {
         copy_tile(dfb::gathered, i, incoming_dst);
         two_pass_stats_restore_compact_state(incoming_dst);
         two_pass_stats_combine_block<false /*dual_m2*/>(
-            mean_dst,
-            __builtin_bit_cast(uint32_t, 1.0f / ((i + 1) * count)),
-            __builtin_bit_cast(uint32_t, float(count)));
+            mean_dst, reciprocal_bits[i - 1], __builtin_bit_cast(uint32_t, float(count)));
     }
     gathered.pop_front(shards);
     // Re-acquire a clean destination section for the sparse result row.
