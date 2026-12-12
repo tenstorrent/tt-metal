@@ -25,7 +25,7 @@ ttnn::Tensor padded_slice(
     const MemoryConfig& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& /*pad_value*/,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     // Ensure start and end vectors have matching sizes and correct tensor rank
 
     const auto& input_shape = input_tensor.logical_shape();
@@ -68,9 +68,9 @@ ttnn::Tensor padded_slice(
     std::array<uint32_t, 2> shard_shape = memory_config.shard_spec().value().shape;
     bool no_pad = (shard_shape[1] == input_tensor.padded_shape()[3]);
     bool rm_input = input_tensor.layout() == Layout::ROW_MAJOR;
-    // No-op check. It is skipped with runtime_shapes, because that program
+    // No-op check. It is skipped with runtime_shape, because that program
     // serves the other starts and sizes too.
-    if (no_step && starts_zero && ends_max && no_pad && rm_input && !runtime_shapes) {
+    if (no_step && starts_zero && ends_max && no_pad && rm_input && !runtime_shape) {
         return ret_adjustment(input_tensor);
     }
 
@@ -135,7 +135,7 @@ ttnn::Tensor padded_slice(
         ttnn::Shape(modified_step),
         memory_config,
         optional_output_tensor,
-        runtime_shapes);
+        runtime_shape);
 
     // If padded_slice should return a sharded tensor, then the op must created the sharded tensor in the requested
     // memory config
@@ -161,7 +161,7 @@ template ttnn::Tensor padded_slice<int>(
     const MemoryConfig& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    bool runtime_shapes);
+    bool runtime_shape);
 
 template ttnn::Tensor padded_slice<uint32_t>(
     const ttnn::Tensor& input_tensor,
@@ -171,6 +171,6 @@ template ttnn::Tensor padded_slice<uint32_t>(
     const MemoryConfig& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    bool runtime_shapes);
+    bool runtime_shape);
 
 }  // namespace ttnn::experimental
