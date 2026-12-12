@@ -36,10 +36,20 @@ constexpr std::uint32_t pack_untilize_block_start(std::uint32_t rt, std::uint32_
     return rt * FULL_CT_DIM + block * BLOCK_CT_DIM;
 }
 
-inline void check_pack_untilize_shape(std::uint32_t num_faces, std::uint32_t tile_count)
+inline void check_pack_untilize_shape(std::uint32_t tile_count)
 {
-    LLK_ASSERT(!PACK_UNTILIZE_IS_PERF || num_faces == ckernel::TILE_NUM_FACES, "Pack-untilize perf requires full tiles");
     LLK_ASSERT(tile_count == FULL_RT_DIM * FULL_CT_DIM, "TILE_CNT must match FULL_RT_DIM * FULL_CT_DIM");
+}
+
+// Rows per face: 16 for full tiles, 1 for pool's 1x32 tiles.
+template <typename T>
+std::uint32_t test_face_r_dim([[maybe_unused]] const T& params)
+{
+#ifdef SPEED_OF_LIGHT
+    return TEST_FACE_R_DIM;
+#else
+    return params.TEST_FACE_R_DIM;
+#endif
 }
 
 constexpr static std::uint32_t format_size_in_bytes(std::uint32_t data_format)
@@ -85,14 +95,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(ckernel::FACE_R_DIM, num_faces);
-    check_pack_untilize_shape(num_faces, TILE_CNT);
+    const std::uint32_t face_r_dim          = test_face_r_dim(params);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    check_pack_untilize_shape(TILE_CNT);
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, face_r_dim, face_r_dim, num_faces, num_faces);
         PROFILER_SYNC();
     }
 
@@ -155,8 +166,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
     constexpr bool is_int_fpu_en            = false;
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(ckernel::FACE_R_DIM, num_faces);
-    check_pack_untilize_shape(num_faces, TILE_CNT);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(test_face_r_dim(params), num_faces);
+    check_pack_untilize_shape(TILE_CNT);
 
     {
         START_PERF_MEASURE("INIT")
@@ -257,9 +268,10 @@ constexpr bool UNTILIZE                               = true;
 constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNTILIZE, false /* tilize */>;
 
 template <typename T>
-std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
+std::uint32_t functional_pack_address(
+    const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t face_r_dim, std::uint32_t num_faces, std::uint32_t output_format)
 {
-    const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
+    const std::uint32_t num_datums_in_tile = face_r_dim * FACE_C_DIM * num_faces;
     const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
     const std::uint32_t block_stride_16B =
         (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
@@ -267,7 +279,8 @@ std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::ui
 }
 
 template <typename T>
-std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t block, std::uint32_t num_faces, std::uint32_t output_format)
+std::uint32_t pack_address(
+    const T& params, std::uint32_t rt, std::uint32_t block, std::uint32_t face_r_dim, std::uint32_t num_faces, std::uint32_t output_format)
 {
     if constexpr (PACK_UNTILIZE_IS_PERF)
     {
@@ -275,14 +288,14 @@ std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t bloc
     }
     else
     {
-        return functional_pack_address(params, rt, block, num_faces, output_format);
+        return functional_pack_address(params, rt, block, face_r_dim, num_faces, output_format);
     }
 }
 
-inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
+inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t face_r_dim, std::uint32_t num_faces)
 {
     _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+        output_address, output_format, face_r_dim, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -290,14 +303,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-    const std::uint32_t NUM_DATUMS_IN_TILE = FACE_R_DIM * FACE_C_DIM * num_faces;
-    check_pack_untilize_shape(num_faces, TILE_CNT);
+    const std::uint32_t face_r_dim         = test_face_r_dim(params);
+    const std::uint32_t NUM_DATUMS_IN_TILE = face_r_dim * FACE_C_DIM * num_faces;
+    check_pack_untilize_shape(TILE_CNT);
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
+            formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, face_r_dim, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
+        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, face_r_dim, num_faces);
         PROFILER_SYNC();
     }
 
@@ -318,7 +333,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        untilize_block(pack_address(params, rt, block, num_faces, formats.pack_dst), formats.pack_dst, num_faces);
+                        untilize_block(pack_address(params, rt, block, face_r_dim, num_faces, formats.pack_dst), formats.pack_dst, face_r_dim, num_faces);
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
@@ -331,7 +346,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    _llk_pack_untilize_uninit_wrapper_(formats.pack_src, FACE_R_DIM);
+    _llk_pack_untilize_uninit_wrapper_(formats.pack_src, face_r_dim);
 }
 
 #endif
