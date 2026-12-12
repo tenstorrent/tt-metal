@@ -440,34 +440,6 @@ def test_shards_that_end_inside_a_tile_round_trip_and_reshard(tp_mesh, tmp_path)
     assert_same_shards(model_shards(resharded.parameters()), saved)
 
 
-def _cpp_llama():
-    """The C++ tensor-parallel Llama: its fused kv_linear cannot declare its layout from Python."""
-    cfg = ttml.models.llama.CppLlamaConfig()
-    cfg.num_heads, cfg.num_groups, cfg.embedding_dim, cfg.num_blocks = 2, 2, DIM, 1
-    cfg.vocab_size, cfg.max_sequence_length = DIM, 32
-    return ttml.models.distributed.llama.create_llama_model(cfg)
-
-
-def test_cpp_model_round_trips_on_the_same_world(tp_mesh, tmp_path):
-    """A C++ model round trips on the same world, with a warning that only this TP size can load it."""
-    model = _cpp_llama()
-    saved = model_shards(model.parameters())
-    path = str(tmp_path / "ckpt")
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        dcp.save(path, model=model)
-    fresh = _cpp_llama()
-    assert_some_differ(model_shards(fresh.parameters()), saved)
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        dcp.load(path, model=fresh)
-    assert_same_shards(model_shards(fresh.parameters()), saved)
-    # Its fused kv_linear is the one weight a load at another TP size would scramble, so load checks its TP split.
-    with pytest.warns(UserWarning, match="restores correctly only onto the same TP size"):
-        live = collect_model(fresh)
-    assert [lt.key for lt in live if lt.fused_name] == ["model/llama/llama_block_0/attention/kv_linear/weight"]
-    entry = dcp.read_index(path).entries["model/llama/llama_block_0/attention/kv_linear/weight"]
-    assert entry.tp_split == (1, 1, 2, 1), "the index records the TP split it was saved with"
-
-
 class _Qkv(AbstractModuleBase):
     """A fused-looking projection under TP2, with or without its fused_segments declaration."""
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import os
 import re
 import signal
 import socket
@@ -576,7 +577,7 @@ def run_diag(
     # Host FRU inventory (BMC identity: part numbers, serials, mfg dates) —
     # store-only forensics alongside the chip-level snapshot checks; runs even
     # when the tt-smi snapshot itself failed.
-    fru_read.result()
+    fru_text = fru_read.result()
     snap_phase.checks.extend(fru_phase.checks)
     _finish(report, snap_phase, t0, summary=True)
 
@@ -587,6 +588,14 @@ def run_diag(
     logs_dir = output_dir / "logs"
     resets.KNOWN_DROPPED.clear()
     resets.KNOWN_DROPPED.update([cfg["known_dropped_tray"]] if cfg.get("known_dropped_tray") else [])
+
+    # The tests name each failing chip's tray serial from the same FRU text the report holds, so the two cannot
+    # disagree, and a test needs neither sudo nor the BMC.
+    if fru_text and "TT_FRU_FILE" not in os.environ:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fru_file = logs_dir / "fru_print.txt"
+        fru_file.write_text(fru_text)
+        os.environ["TT_FRU_FILE"] = str(fru_file)
 
     # Phase 2: reset loop + per-reset snapshot revalidations
     reset_phase = Phase(name="reset_loop")

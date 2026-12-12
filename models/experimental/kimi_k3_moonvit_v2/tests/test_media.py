@@ -8,9 +8,11 @@ copied into `reference/`. The device side, load and encode, is `test_media_encod
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -21,13 +23,38 @@ from PIL import Image
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision_processing import KimiK3VisionProcessor
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media, _stub_rows, tokenizer_source
-from models.experimental.kimi_k3_moonvit_v2.tests.common import MEDIA_CONFIG, MEDIA_PAD, random_array
+from models.experimental.kimi_k3_moonvit_v2.service.media import (
+    TOKENIZER_FILES,
+    KimiK3Media,
+    _stub_rows,
+    tokenizer_source,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.common import (
+    MEDIA_CONFIG,
+    MEDIA_PAD,
+    random_array,
+    write_synthetic_tokenizer,
+)
+from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
 
+requires_checkpoint = pytest.mark.skipif(
+    not os.environ.get(CHECKPOINT_ENV), reason=f"set ${CHECKPOINT_ENV} to a Kimi-K3 checkpoint folder"
+)
 REFERENCE_DIR = Path(__file__).parents[1] / "reference"
 TEXT_HIDDEN = 7168
+
+
+@pytest.fixture(scope="module")
+def media_args(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("tokenizer")
+    return write_synthetic_tokenizer(directory), str(directory)
+
+
+@pytest.fixture
+def media(media_args) -> KimiK3Media:
+    return KimiK3Media(*media_args)
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +66,7 @@ def processor() -> KimiK3VisionProcessor:
 # (height, width): unresized, odd sizes the padding rounds up, resized by the side limit (7168 px), and the
 # largest grid HF makes (510x132 patches, over `in_patch_limit` after the padding).
 @pytest.mark.parametrize("hw", [(1024, 1024), (20, 33), (48, 49), (1080, 1920), (300, 8000), (1, 1), (7377, 1889)])
-def test_prepare_matches_hf(processor, hw):
-    media = KimiK3Media(MEDIA_CONFIG)
+def test_prepare_matches_hf(media, processor, hw):
     array = random_array(*hw)
     item = media.prepare("image", array)
 
@@ -53,17 +79,17 @@ def test_prepare_matches_hf(processor, hw):
     _, h, w = grid_thws[0].tolist()
     assert (item.grid_h, item.grid_w) == (h // 2, w // 2)
     assert item.n_tokens == h * w // 4
-    assert media.placeholder_token_ids == {"image": MEDIA_PAD}
     assert (item.height, item.width) == hw
     assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
 
 
+@requires_checkpoint
 def test_expansion_matches_hf_prompt():
     """The frontend renders the chat with one <|media_pad|> per image, and expansion replaces each: that must give
     the ids HF gets from the same chat with its processor's image prompts, each <|media_pad|> widened to the image's
     embeddings as the model does."""
     media = KimiK3Media(MEDIA_CONFIG)
-    tokenizer = media.tokenizer
+    tokenizer = hf_tokenizer()
     # (height, width): unresized, padded, resized by the side limit, and sizes whose digits cross 3-digit groups.
     items = [media.prepare("image", random_array(*hw)) for hw in [(1080, 1920), (20, 33), (300, 8000), (1, 1)]]
     content = [{"type": "image_url", "image_url": {"url": f"file://{i}.png"}} for i in range(len(items))]
@@ -81,21 +107,65 @@ def test_expansion_matches_hf_prompt():
     assert ours == hf_ids
 
 
-def test_tokenizer_source(monkeypatch):
-    """The local checkpoint folder when $KIMI_K3_HF_MODEL names one, else the Hugging Face repo."""
+def hf_tokenizer():
+    """The checkpoint's own tokenizer, which runs its `tokenization_kimi.py`."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(os.environ[CHECKPOINT_ENV], trust_remote_code=True, local_files_only=True)
+
+
+@requires_checkpoint
+def test_tokenizer_matches_the_checkpoints_own():
+    """KimiTokenizer, built from the data files, gives the ids of the checkpoint's own tokenizer: image prompts of
+    many sizes, text around special tokens, and every special token's id."""
+    ours, hf = KimiK3Media(MEDIA_CONFIG).tokenizer, hf_tokenizer()
+    rng = np.random.default_rng(0)
+    sizes = [(1, 1), (999, 1000), (1889, 7377), (65536, 100000), *rng.integers(1, 20000, (500, 2)).tolist()]
+    texts = [KimiK3VisionProcessor.make_image_prompt(width, height) for width, height in sizes]
+    texts += ["", "hello <|media_pad|> world\n", "图像 1x2", "<|im_end|>[EOS]<|reserved_token_163700|>"]
+    for text in texts:
+        assert ours.encode(text) == hf.encode(text), text
+        assert ours.decode(ours.encode(text)) == text, text
+    for token, token_id in ours.special_tokens.items():
+        assert hf.convert_tokens_to_ids(token) == token_id, token
+
+
+def test_tokenizer_source(monkeypatch, tmp_path, expect_error):
+    """The folder given, else the one $KIMI_K3_HF_MODEL names; an error, not a download, when a file is missing."""
+    for name in TOKENIZER_FILES:
+        (tmp_path / name).touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "tiktoken.model").touch()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(other))
+    assert tokenizer_source(str(tmp_path)) == str(tmp_path)
+    with expect_error(FileNotFoundError, f"{other} has no tokenizer_config.json"):
+        tokenizer_source()
+    monkeypatch.setenv(CHECKPOINT_ENV, str(tmp_path))
+    assert tokenizer_source() == str(tmp_path)
+    monkeypatch.delenv(CHECKPOINT_ENV)
+    with expect_error(ValueError, "no checkpoint folder for Kimi's tokenizer: pass weights_path or set"):
+        tokenizer_source()
+
+
+def test_constructor_takes_the_checkpoint_folder(monkeypatch, media_args):
+    """`weights_path` alone is enough: the tokenizer loads with $KIMI_K3_HF_MODEL unset."""
+    config, folder = media_args
     monkeypatch.delenv(CHECKPOINT_ENV, raising=False)
-    assert tokenizer_source() == "moonshotai/Kimi-K3"
-    monkeypatch.setenv(CHECKPOINT_ENV, "/weights/Kimi-K3")
-    assert tokenizer_source() == "/weights/Kimi-K3"
+    media = KimiK3Media(config, weights_path=folder)
+    assert media.placeholder_token_ids == {"image": config["media_placeholder_token_id"]}
+    assert media.tokenizer.special_tokens["<|media_pad|>"] == media.placeholder_token_ids["image"]
 
 
-def test_constructor_loads_the_tokenizer(expect_error):
+def test_constructor_loads_the_tokenizer(monkeypatch, media_args, expect_error):
     """The constructor loads the tokenizer, once per process, and checks it against config.json's placeholder."""
-    media = KimiK3Media(MEDIA_CONFIG)
-    assert media.tokenizer is KimiK3Media(MEDIA_CONFIG).tokenizer
-    assert media.tokenizer.convert_tokens_to_ids("<|media_pad|>") == MEDIA_PAD
-    with expect_error(ValueError, "to 163605, config.json's media_placeholder_token_id is 163606"):
-        KimiK3Media({**MEDIA_CONFIG, "media_placeholder_token_id": MEDIA_PAD + 1})
+    config, folder = media_args
+    monkeypatch.setenv(CHECKPOINT_ENV, folder)
+    media = KimiK3Media(config)
+    assert media.tokenizer is KimiK3Media(config).tokenizer
+    pad = config["media_placeholder_token_id"]
+    with expect_error(ValueError, f"to {pad}, config.json's media_placeholder_token_id is {pad + 1}"):
+        KimiK3Media({**config, "media_placeholder_token_id": pad + 1})
 
 
 @pytest.mark.parametrize(
@@ -108,14 +178,44 @@ def test_constructor_loads_the_tokenizer(expect_error):
         ("image", random_array(0, 28), "non-empty"),
     ],
 )
-def test_prepare_rejects(expect_error, kind, array, message):
+def test_prepare_rejects(media, expect_error, kind, array, message):
     with expect_error(ValueError, message):
-        KimiK3Media(MEDIA_CONFIG).prepare(kind, array)
+        media.prepare(kind, array)
 
 
-def test_prepare_takes_read_only_and_flipped_images():
+@pytest.mark.parametrize("size", [(100, 57), (8000, 300)], ids=["100x57", "8000x300_resized"])
+@pytest.mark.parametrize("mode, transparency", (("RGB", False), *NON_RGB), ids=["RGB", *NON_RGB_IDS])
+def test_prepare_image_matches_hf(media, processor, mode, transparency, size):
+    """prepare_image takes the decoded image in its own mode and matches HF for every mode, resized or not; the
+    item outlives the image."""
+    image = mode_image(mode, *size, transparency=transparency)
+    hf = processor.preprocess([{"type": "image", "image": image.copy()}])
+    item = media.prepare_image(image)
+    if mode == "RGB":
+        assert np.array_equal(item.pixels, media.prepare("image", np.asarray(image)).pixels)
+    image.close()
+    assert (item.width, item.height) == size and item.pixels.shape[2] == 3
+    pixel_values, grid_thws = pixels_to_patches(item.pixels, media.config)
+    assert torch.equal(grid_thws, hf["grid_thws"]) and torch.equal(pixel_values, hf["pixel_values"])
+
+
+def test_prepare_image_concurrently(media):
+    """The service shares one media module across requests and closes each image as soon as prepare returns."""
+
+    def prepare(seed):
+        with mode_image("RGBA", 96, 65, seed=seed) as image:
+            return media.prepare_image(image)
+
+    seeds = range(8)
+    expected = [prepare(seed).pixels.copy() for seed in seeds]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        items = list(pool.map(prepare, seeds))
+    for item, pixels in zip(items, expected):
+        assert np.array_equal(item.pixels, pixels)
+
+
+def test_prepare_takes_read_only_and_flipped_images(media):
     """prepare takes a read-only image, and a flipped or channel-swapped view like its copy."""
-    media = KimiK3Media(MEDIA_CONFIG)
     image = random_array(100, 60)
     read_only = image.copy()
     read_only.flags.writeable = False
@@ -124,9 +224,9 @@ def test_prepare_takes_read_only_and_flipped_images():
         assert np.array_equal(media.prepare("image", view).pixels, media.prepare("image", view.copy()).pixels)
 
 
-def test_image_pickles_out_of_band():
+def test_image_pickles_out_of_band(media):
     """The service sends items between processes: the pixels go out of band, so the stream stays small."""
-    item = KimiK3Media(MEDIA_CONFIG).prepare("image", random_array(672, 896))
+    item = media.prepare("image", random_array(672, 896))
     buffers = []
     stream = pickle.dumps(item, protocol=5, buffer_callback=buffers.append)
     assert len(stream) < 4096
@@ -135,14 +235,14 @@ def test_image_pickles_out_of_band():
     assert np.array_equal(back.pixels, item.pixels)
 
 
-def test_prepare_does_not_import_ttnn():
+def test_prepare_does_not_import_ttnn(media_args):
     """The constructor, prepare and stored_nbytes run where the service prepares images, which may have no ttnn
-    (expansion too; the constructor imports only transformers and the tokenizer). A fresh interpreter, since this one
+    (expansion too; the constructor imports only tiktoken). A fresh interpreter, since this one
     has ttnn imported already."""
     code = (
         "import sys, numpy as np\n"
         "from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media\n"
-        f"media = KimiK3Media({MEDIA_CONFIG!r})\n"
+        f"media = KimiK3Media(*{media_args!r})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
         "media.stored_nbytes(item)\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
@@ -150,18 +250,17 @@ def test_prepare_does_not_import_ttnn():
     subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).parents[4])
 
 
-def test_device_params():
+def test_device_params(media):
     import ttnn
     from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_MAX_PACKET_PAYLOAD_BYTES
 
-    params = KimiK3Media(MEDIA_CONFIG).device_params
+    params = media.device_params
     assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
     assert params["fabric_router_config"].max_packet_payload_size_bytes == RING_MAX_PACKET_PAYLOAD_BYTES
     assert params["trace_region_size"] > 0
 
 
-def test_encode_before_load(expect_error):
-    media = KimiK3Media(MEDIA_CONFIG)
+def test_encode_before_load(media, expect_error):
     item = media.prepare("image", random_array(28, 28))
     with expect_error(RuntimeError, "encode before load"):
         media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])
@@ -219,8 +318,8 @@ def test_output_rows_rejects(expect_error, rows, error, message):
         check_output_rows(rows)
 
 
-def stub_media() -> KimiK3Media:
-    media = KimiK3Media(MEDIA_CONFIG)
+@pytest.fixture
+def stub_media(media) -> KimiK3Media:
     media.load(None, "", "image", {"stub_embeddings": True})
     return media
 
@@ -229,12 +328,13 @@ def slot(media: KimiK3Media, item, extra: int = 0) -> memoryview:
     return memoryview(bytearray(media.stored_nbytes(item) + extra))
 
 
-def test_stub_encode_is_deterministic():
+def test_stub_encode_is_deterministic(media_args):
     """With stub_embeddings, load and encode use no chip: the stored value is a header and seeded rows."""
-    items = [KimiK3Media(MEDIA_CONFIG).prepare("image", random_array(56, 84, seed=s)) for s in (0, 1)]
     values = []
     for _ in range(2):
-        media = stub_media()
+        media = KimiK3Media(*media_args)
+        media.load(None, "", "image", {"stub_embeddings": True})
+        items = [media.prepare("image", random_array(56, 84, seed=s)) for s in (0, 1)]
         bufs = [slot(media, item) for item in items]
         media.encode(items, bufs)
         media.close()
@@ -248,9 +348,9 @@ def test_stub_encode_is_deterministic():
     assert torch.isfinite(rows).all() and rows.abs().max() > 0
 
 
-def test_encode_checks_every_slot_first(expect_error):
+def test_encode_checks_every_slot_first(stub_media, expect_error):
     """A slot of the wrong size, read-only or not C-contiguous raises before any slot is written."""
-    media = stub_media()
+    media = stub_media
     items = [media.prepare("image", random_array(56, 84, seed=s)) for s in (0, 1)]
     good, size = slot(media, items[0]), media.stored_nbytes(items[1])
     bad_slots = (
@@ -268,9 +368,9 @@ def test_encode_checks_every_slot_first(expect_error):
     media.close()
 
 
-def test_encode_takes_slots_of_any_format():
+def test_encode_takes_slots_of_any_format(stub_media):
     """A slot is cast to bytes: a uint16 memoryview gets the same value as a byte one."""
-    media = stub_media()
+    media = stub_media
     item = media.prepare("image", random_array(56, 84))
     as_bytes, as_uint16 = slot(media, item), slot(media, item).cast("H")
     media.encode([item, item], [as_bytes, as_uint16])
@@ -278,8 +378,8 @@ def test_encode_takes_slots_of_any_format():
     media.close()
 
 
-def test_load_twice(expect_error):
-    media = stub_media()
+def test_load_twice(stub_media, expect_error):
+    media = stub_media
     with expect_error(RuntimeError, "load after load: close first"):
         media.load(None, "", "image", {"stub_embeddings": True})
     media.close()
@@ -300,21 +400,62 @@ def test_load_twice(expect_error):
         (".", object(), {"stub_embeddings": "yes"}, "stub_embeddings must be a bool"),
     ],
 )
-def test_load_rejects_before_ttnn(expect_error, weights_path, mesh, options, message):
+def test_load_rejects_before_ttnn(media, expect_error, weights_path, mesh, options, message):
     """Bad inputs raise before load touches ttnn or the chips."""
-    media = KimiK3Media(MEDIA_CONFIG)
     with expect_error(ValueError, message):
         media.load(mesh, weights_path, "image", options)
     with expect_error(ValueError, "does not accept video"):
         media.load(mesh, weights_path, "video", options)
 
 
-def test_stub_does_not_import_ttnn():
+@pytest.mark.parametrize(
+    "directions,message",
+    [
+        ({(0, 1): 0, (1, 2): 3, (2, 3): 1, (3, 0): 2, (1, 0): 1, (2, 1): 2, (3, 2): 0, (0, 3): 3}, None),
+        ({(0, 1): 0, (1, 2): 0, (2, 3): 0, (3, 0): 0, (1, 0): 1, (2, 1): 1, (3, 2): 1, (0, 3): 1}, None),
+        ({(0, 1): 3, (1, 2): 3, (2, 3): 3, (3, 0): 2, (1, 0): 2, (2, 1): 2, (3, 2): 2, (0, 3): 3}, "chip 0 reaches"),
+        ({(0, 1): 0, (1, 2): 0, (2, 3): 0, (3, 0): None, (1, 0): 1, (2, 1): 1, (3, 2): 1, (0, 3): None}, "chip 0"),
+    ],
+    ids=["galaxy_square", "torus", "galaxy_line", "no_route"],
+)
+def test_check_ring(monkeypatch, expect_error, directions, message):
+    """A ring passes and a line raises: on a line an end chip leaves for both neighbours in one direction. The
+    square and line tables are what a Galaxy reports for device ids 0,4,8,12 and 0,1,2,3."""
+    import ttnn
+
+    from models.experimental.kimi_k3_moonvit_v2.tt.ccl import check_ring
+
+    class Mesh:
+        shape = (1, 4)
+
+        def get_fabric_node_id(self, coord):
+            return coord[1]
+
+    monkeypatch.setattr(ttnn, "get_eth_forwarding_direction", lambda mesh, src, dst: directions[(src, dst)])
+    if message is None:
+        check_ring(Mesh(), 1)
+    else:
+        with expect_error(ValueError, message):
+            check_ring(Mesh(), 1)
+
+
+def test_check_ring_takes_one_row(expect_error):
+    """A mesh of more than one row is refused before any route is read: only one row would be checked."""
+    from models.experimental.kimi_k3_moonvit_v2.tt.ccl import check_ring
+
+    class Mesh:
+        shape = (2, 4)
+
+    with expect_error(ValueError, r"one row of chips along mesh axis 1, got a \(2, 4\) mesh"):
+        check_ring(Mesh(), 1)
+
+
+def test_stub_does_not_import_ttnn(media_args):
     """A stub load and encode, as the service runs them without a ring, import no ttnn."""
     code = (
         "import sys, numpy as np\n"
         "from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media\n"
-        f"media = KimiK3Media({MEDIA_CONFIG!r})\n"
+        f"media = KimiK3Media(*{media_args!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
         "media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])\n"
@@ -324,9 +465,9 @@ def test_stub_does_not_import_ttnn():
     subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).parents[4])
 
 
-def test_encode_writes_every_item_of_a_call():
+def test_encode_writes_every_item_of_a_call(stub_media):
     """An encode call of two images writes each slot in full, header and rows, as a call of that image alone does."""
-    media = stub_media()
+    media = stub_media
     items = [media.prepare("image", random_array(56, 84)), media.prepare("image", random_array(84, 140, seed=1))]
     together = [memoryview(bytearray(b"\xff" * media.stored_nbytes(item))) for item in items]
     media.encode(items, together)
@@ -339,10 +480,10 @@ def test_encode_writes_every_item_of_a_call():
     media.close()
 
 
-def test_stub_encode_writes_a_value_prefill_reads():
+def test_stub_encode_writes_a_value_prefill_reads(stub_media):
     """The prefill reads a stored value from the store, read-only, with format.Header.read and format.embeddings, and
     expects one row per <|media_pad|> of the image's expansion (the media ref's num_tokens)."""
-    media = stub_media()
+    media = stub_media
     item = media.prepare("image", random_array(100, 60))
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
@@ -351,6 +492,6 @@ def test_stub_encode_writes_a_value_prefill_reads():
     fetched = memoryview(bytes(buf))  # as the store hands it back
     assert media_format.Header.read(fetched).kind == "image"
     rows = media_format.embeddings(fetched, TEXT_HIDDEN)
-    (pads,) = [n for token, n in media.expansion(item) if token == MEDIA_PAD]
+    (pads,) = [n for token, n in media.expansion(item) if token == media.placeholder_token_ids["image"]]
     assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
     assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))

@@ -270,6 +270,24 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
     }
 }
 
+// PackReconfig::L1Acc: one pass over the blocks is one conv2d K loop (pack_reconfig_l1_acc before every
+// block, reset to 0 after it). Block 0 overwrites L1, later blocks accumulate onto it when L1_ACC is set.
+inline void pack_l1_acc_block_reconfig(int block, int l1_acc)
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(block == 0 ? 0 /* enable */ : l1_acc);
+    }
+}
+
+inline void pack_l1_acc_reset()
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -301,10 +319,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        reconfigure_packer_l1_acc(L1_ACC);
+        _llk_pack_reconfig_l1_acc_(L1_ACC);
         PROFILER_SYNC();
     }
     {
+        static_assert(PACK_RECONFIG == PackReconfig::No || PACK_RECONFIG == PackReconfig::L1Acc, "This kernel times only the L1 accumulation reconfiguration");
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -315,8 +334,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
+                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
+                    if constexpr (PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                    }
                 }
+                pack_l1_acc_reset();
             }
         }
         else
@@ -326,9 +352,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
                     _llk_packer_wait_for_math_done_();
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
+                pack_l1_acc_reset();
             }
         }
         PROFILER_SYNC();

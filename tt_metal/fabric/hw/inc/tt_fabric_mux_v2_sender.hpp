@@ -172,14 +172,14 @@ public:
 
     // Write payload after the header region; does not commit (pair with flush below).
     FORCE_INLINE void send_payload_without_header_non_blocking_from_address(
-        uint32_t source_address, size_t size_bytes) {
+        uintptr_t source_address, size_t size_bytes) {
         const uint64_t slot_noc_addr = this->current_slot_noc_addr();
         send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING>(
             source_address, 1, size_bytes, slot_noc_addr + sizeof(PACKET_HEADER_TYPE));
     }
 
     // Write header (+ optional co-located payload) at slot start, then commit.
-    FORCE_INLINE void send_payload_flush_non_blocking_from_address(uint32_t source_address, size_t size_bytes) {
+    FORCE_INLINE void send_payload_flush_non_blocking_from_address(uintptr_t source_address, size_t size_bytes) {
         ASSERT(size_bytes <= channel_buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(source_address))));
@@ -215,14 +215,14 @@ public:
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking_from_address(
-        uint32_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = noc_index) {
+        uintptr_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = noc_index) {
         ASSERT(packet_size_bytes <= channel_buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
 
         const uint32_t slot_l1_addr = this->current_slot_l1_addr();
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, packet_source_l1_addr, slot_l1_addr, packet_size_bytes);
+            noc, this->data_noc_cmd_buf, to_noc_local_l1_addr(packet_source_l1_addr), slot_l1_addr, packet_size_bytes);
         if constexpr (EAGER_STAGING) {
             commit_or_stage_stateful(noc);
         } else {
@@ -232,9 +232,9 @@ public:
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking(
-        uint32_t payload_source_l1_addr,
+        uintptr_t payload_source_l1_addr,
         uint32_t payload_size_bytes,
-        uint32_t header_source_l1_addr,
+        uintptr_t header_source_l1_addr,
         uint8_t noc = noc_index) {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
@@ -243,11 +243,15 @@ public:
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
             noc,
             this->data_noc_cmd_buf,
-            payload_source_l1_addr,
+            to_noc_local_l1_addr(payload_source_l1_addr),
             slot_l1_addr + sizeof(PACKET_HEADER_TYPE),
             payload_size_bytes);
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, header_source_l1_addr, slot_l1_addr, sizeof(PACKET_HEADER_TYPE));
+            noc,
+            this->data_noc_cmd_buf,
+            to_noc_local_l1_addr(header_source_l1_addr),
+            slot_l1_addr,
+            sizeof(PACKET_HEADER_TYPE));
         if constexpr (EAGER_STAGING) {
             commit_or_stage_stateful(noc);
         } else {

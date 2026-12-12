@@ -330,30 +330,29 @@ MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] 
     ],
 }
 MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 45661695707 / job 139385717492, one sample), with the routed expert
-    # overlapped with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
-    # eager-dispatch regression and cannot see MLA.
+    # Mean of per-chunk medians on bh_sc1_high_power (runs 48718004576 and 48934224239).
+    # Host-dispatch bound and flat with depth, so this row catches an eager-dispatch regression.
     (36, 20, 10): [
-        0.229,
-        0.228,
-        0.229,
-        0.229,
-        0.236,
-        0.236,
-        0.230,
-        0.228,
-        0.233,
-        0.232,
-        0.234,
-        0.234,
-        0.233,
-        0.235,
-        0.230,
-        0.229,
-        0.229,
-        0.228,
-        0.229,
-        0.228,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.212,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.212,
+        0.212,
+        0.209,
     ],
 }
 
@@ -1662,8 +1661,8 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4
-        # on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4
+        # on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(
@@ -1672,9 +1671,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
@@ -1684,9 +1683,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -2339,6 +2338,9 @@ def run_chunked_transformer_updated(
         # One copy of the KV cache per iteration, allocated before any capture: a buffer allocated while a trace is
         # live can land on its scratch and be overwritten by the next replay. Compared after the last iteration.
         det_copies = [ttnn.allocate_tensor_on_device(det_storage.spec, mesh_device) for _ in range(num_iters)]
+        # Same for the copy's program: built after capture, its program-cache buffer would be live across replays.
+        if use_trace:
+            ttnn.copy(det_storage, det_copies[0])
 
     # use_trace: capture the chunk forward ONCE, then replay it per chunk. The per-chunk scalars
     # (slot_id / actual_start / actual_end) cannot be host arguments on a captured program, so they move
@@ -3219,8 +3221,8 @@ def test_ds_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on the
-        # axis-0 line, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4 on the
+        # axis-1 ring, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
         # perf gate's baselines are 8x4's.
         pytest.param(
             (4, 4),
@@ -3230,10 +3232,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
@@ -3243,10 +3245,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
