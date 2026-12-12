@@ -78,3 +78,11 @@
 - Boxes at 15:16 PST: f201 gate BUSY at 14:58 and 15:14 PST (serving job inside its limit); om-f3-gbh02 free but has no ref2va lane
   (no `transformer_ref`, no ref2v adapter); f202 lock probe busy. So f201 stays the box; the chain holds at the gate and writes WAIT lines.
 - First-job note to sulphur queued (to be filed as 3df115bba5ae6841): serve line stays at 2714361fe8e8 until the pair passes.
+- 15:17 PST: `ttp detach t1716-rows` (pid 4173702) runs `/home/smarton/fasth3/data/t1716/rows-at.sh 1797121440`: writes the raw, unjudged
+  device rows to `/home/smarton/fasth3/data/t1716/DEVICE-ROWS-1716.tsv` at 16:24 PST and again when the chain ends (model-free; `rows1716.py`).
+- Run 6689 handed off `waiting` (probe: CHAIN-END or the chain's rc file exists, or 17:15 PST). Its hand-off carries NO `followups`
+  entries: hand them in at the final hand-off, once the before arm's device split says which matter: (1) `prepare_references` reuse keyed
+  on the input bytes (about 0.09 s a request on host); (2) ref2va prompt encode reuse; (3) kept rows for video-reference frames;
+  (4) ponytail notes: trim the kept rows in a `finally`, move the two new tests to their own file; (5) the pre-existing pre-commit
+  failure at `models/tt_dit/tools/diffvae_bench.py:756` (models importing tests); (6) `bin/fasth3-gap-row` once seconds are measured.
+- The chain does not call `ttp progress report result`; record `ttp obligation progress o671` by hand at each wake.
