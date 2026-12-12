@@ -740,6 +740,60 @@ uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s) 
     return (uint32_t)two_uint16s.first | ((uint32_t)two_uint16s.second << 16);
 }
 
+namespace {
+ttnn::Shape default_tile_padded_shape(const ttnn::Tensor& tensor) {
+    return tt::tt_metal::TensorSpec(
+               tensor.logical_shape(),
+               tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
+        .padded_shape();
+}
+}  // namespace
+
+bool has_non_default_tile_padding(const ttnn::Tensor& tensor) {
+    if (tensor.layout() != Layout::TILE || tensor.is_sharded()) {
+        return false;
+    }
+    return tensor.padded_shape() != default_tile_padded_shape(tensor);
+}
+
+bool padding_tiles_precede_data(const ttnn::Tensor& tensor) {
+    if (!has_non_default_tile_padding(tensor)) {
+        return false;
+    }
+    const auto& padded = tensor.padded_shape();
+    const auto default_padded = default_tile_padded_shape(tensor);
+    const auto& tile = tensor.tensor_spec().tile();
+    const int rank = static_cast<int>(padded.rank());
+    // Both shapes in tiles, in page order: the outer dims, then tile rows, then tile columns.
+    const auto tiles = [&](const ttnn::Shape& shape, int dim) {
+        if (dim == rank - 1) {
+            return shape[dim] / tile.get_width();
+        }
+        return dim == rank - 2 ? shape[dim] / tile.get_height() : shape[dim];
+    };
+    int first = 0;
+    while (tiles(padded, first) == tiles(default_padded, first)) {
+        ++first;
+    }
+    // The default pages are a prefix of the padded ones only if every dim outside the first larger one holds a single
+    // tile and every dim inside it is unpadded.
+    for (int dim = 0; dim < first; ++dim) {
+        if (tiles(default_padded, dim) != 1) {
+            return true;
+        }
+    }
+    for (int dim = first + 1; dim < rank; ++dim) {
+        if (tiles(padded, dim) != tiles(default_padded, dim)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor) {
+    return has_non_default_tile_padding(tensor) ? ttnn::reshape(tensor, tensor.logical_shape()) : tensor;
+}
+
 uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
     // No default, so -Wswitch rejects a new DataType without a case here.
     switch (dtype) {

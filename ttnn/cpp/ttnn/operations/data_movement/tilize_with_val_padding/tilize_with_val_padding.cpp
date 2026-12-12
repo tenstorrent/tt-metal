@@ -24,7 +24,9 @@ using MassagedTilizeVal = MassagedOperation<ttnn::Tensor, const ttnn::Tensor&>;
 using MassagedTilizeValParams = MassagedOperationParams<ttnn::Tensor, const ttnn::Tensor&>;
 
 MassagedTilizeVal build_ndiml_tilize_val(
-    BaseTilizeValType base_tilize, const std::optional<CoreRangeSet>& sub_core_grids) {
+    BaseTilizeValType base_tilize,
+    const ttnn::Shape& output_padded_shape,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     auto original_shape = std::make_shared<Shape>();
     return MassagedTilizeVal(MassagedTilizeValParams{
         .predicate = [](const ttnn::Tensor& input_tensor) -> bool { return input_tensor.logical_shape().rank() > 4; },
@@ -34,14 +36,33 @@ MassagedTilizeVal build_ndiml_tilize_val(
             return std::make_tuple(squeezed_tensor);
         },
         .post_transform = [=](const ttnn::Tensor& output) -> ttnn::Tensor {
-            auto unsqueezed_tensor = ttnn::reshape(
+            // The requested padded shape is passed on, or reshape would rebuild the tiles on the default padding.
+            // That view is only right when dims 1..rank-4 are unpadded: squeeze folds dims 0..rank-4 into one, so
+            // the 4D output holds every logical batch first and the padding batches after them, while a padded
+            // middle dim would expect padding batches between logical ones. In that case the default-padding
+            // reshape reads the logical batches in order instead.
+            const auto rank = original_shape->rank();
+            bool middle_dims_unpadded = true;
+            for (size_t i = 1; i + 4 <= rank; ++i) {
+                middle_dims_unpadded = middle_dims_unpadded && output_padded_shape[i] == (*original_shape)[i];
+            }
+            if (!middle_dims_unpadded) {
+                return ttnn::reshape(
+                    output,
+                    *original_shape,
+                    std::nullopt /*Memory Config*/,
+                    std::nullopt /*pad value*/,
+                    TileReshapeMapMode::CACHE,
+                    sub_core_grids);
+            }
+            return ttnn::reshape(
                 output,
                 *original_shape,
+                output_padded_shape,
                 std::nullopt /*Memory Config*/,
                 std::nullopt /*pad value*/,
                 TileReshapeMapMode::CACHE,
                 sub_core_grids);
-            return unsqueezed_tensor;
         },
         .operation = std::move(base_tilize)});
 }
@@ -208,7 +229,8 @@ ttnn::Tensor tilize_with_val_padding(
             sub_core_grids);
     };
 
-    return operations::data_movement::build_ndiml_tilize_val(base_tilize, sub_core_grids)(input_tensor);
+    return operations::data_movement::build_ndiml_tilize_val(
+        base_tilize, output_padded_shape, sub_core_grids)(input_tensor);
 }
 
 ttnn::Tensor tilize_with_val_padding(
