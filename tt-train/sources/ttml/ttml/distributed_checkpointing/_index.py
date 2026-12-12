@@ -34,13 +34,30 @@ import struct
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
 from ._layouts import Transform, transform_from_json
 from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
+
+_T = TypeVar("_T")
+
+
+def alias_map(items: Iterable[tuple[str, Iterable[str], _T]], prefix: str = "") -> dict[str, _T]:
+    """Map every primary key and any tied alias from ``live_keys`` (matching and stripped of ``prefix``) to its value.
+    A primary key wins over an alias; among aliases, the first seen wins."""
+    mapping: dict[str, _T] = {}
+    cut = len(prefix)
+    for key, live_keys, value in items:
+        if key.startswith(prefix):
+            mapping[key[cut:]] = value
+        for alias in live_keys:
+            if alias.startswith(prefix):
+                mapping.setdefault(alias[cut:], value)
+    return mapping
+
 
 FORMAT = "ttml-dcp"
 VERSION = 1
@@ -105,12 +122,7 @@ class Index:
 
     def live_key_map(self) -> dict[str, str]:
         """Every live name any entry was seen under, mapped to its entry key."""
-        mapping: dict[str, str] = {}
-        for key, entry in self.entries.items():
-            mapping[key] = key
-            for live in entry.live_keys:
-                mapping.setdefault(live, key)
-        return mapping
+        return alias_map((key, entry.live_keys, key) for key, entry in self.entries.items())
 
     def to_json(self) -> dict:
         label_ids: dict[Label, int] = {}
