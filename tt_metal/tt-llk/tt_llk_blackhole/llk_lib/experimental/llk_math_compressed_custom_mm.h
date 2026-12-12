@@ -14,6 +14,10 @@
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
 #include "experimental/llk_math_custom_mm.h"
+#include "hal/counters/rwc.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "llk_math_common.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -34,14 +38,12 @@ constexpr std::uint32_t COMPRESSED_CUSTOM_MM_REPLAY_LEN = 3;
 
 inline void _llk_math_compressed_custom_mm_mop_config_()
 {
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        COMPRESSED_CUSTOM_MM_REPLAY_LEN,
+    hal::replay::record<hal::replay::BufferRange {ckernel::math::replay_buf_offset, COMPRESSED_CUSTOM_MM_REPLAY_LEN}>(
         []
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod0>(); // F0 @ F0 => 0
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod1>(); // F0 @ F1 (F2 if transpose) => 16
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod0>(); // F1 @ F2 (F1 if transpose) => 0
         });
 }
 
@@ -69,11 +71,12 @@ inline void _llk_math_compressed_custom_mm_init_()
     {
         // Give back the SrcB bank that the unpack init's first clear handed over.
         // MATH first, so the previous op's last SrcB flip has landed before SRCB_VLD is tested.
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
-        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
+        hal::sync::wait::stall<hal::sync::StallTarget::Math, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SrcBValid>();
+        namespace rwc = hal::counters::rwc;
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
     }
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
 }
 
 /**
@@ -96,7 +99,12 @@ inline void _llk_math_compressed_custom_mm_(
     static_assert(!custom_mm_split_acc(layout), "compressed_custom_mm: the SplitAcc layouts are not supported, see the init");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
-    math::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
+
+    namespace sync = hal::sync;
+    namespace rwc  = hal::counters::rwc;
+    constexpr hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset, COMPRESSED_CUSTOM_MM_REPLAY_LEN};
+    constexpr rwc::MathCounter reset_abd_release_b {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B};
 
     const std::uint32_t* meta_ptr = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     std::uint32_t index           = 0;
@@ -110,11 +118,12 @@ inline void _llk_math_compressed_custom_mm_(
             std::uint32_t fmt = meta & 0x3;
             if (fmt != 0)
             {
-                TTI_REPLAY(ckernel::math::replay_buf_offset, COMPRESSED_CUSTOM_MM_REPLAY_LEN, 0, 0);
-                TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+                hal::replay::run<replay_range>();
+                hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>();
             }
             else
             {
+                // TTI_ADDRMOD_ONLY is an SFPLOAD, so it stays a raw TTI.
                 TTI_ADDRMOD_ONLY(ADDR_MOD_2);
             }
             index++;
@@ -132,14 +141,14 @@ inline void _llk_math_compressed_custom_mm_(
         std::uint32_t fmt = meta & 0x3;
         if (fmt != 0)
         {
-            TTI_REPLAY(ckernel::math::replay_buf_offset, COMPRESSED_CUSTOM_MM_REPLAY_LEN, 0, 0);
-            TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+            hal::replay::run<replay_range>();
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>();
         }
         else
         {
             // Wait for math to drain first, so SRCB_VLD is tested on the bank the previous MVMUL's CLR_AB flipped to
-            TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::MATH | ckernel::p_stall::SRCB_VLD);
-            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
+            sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
+            rwc::set<reset_abd_release_b>();
         }
         index++;
         if (index == 10)

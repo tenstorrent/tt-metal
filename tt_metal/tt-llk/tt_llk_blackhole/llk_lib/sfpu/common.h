@@ -8,6 +8,8 @@
 
 #include "ckernel.h"
 #include "cmath_common.h"
+#include "hal/sync.h"
+#include "hal_lib/math_common.h"
 #include "sfpi.h"
 #include "tensor_shape.h"
 
@@ -44,14 +46,14 @@ inline void assert_dest_index_valid(std::uint32_t dst_index, [[maybe_unused]] co
 /// Start an SFPU calculation on Dest tile @p dst_index: point Dest at it and wait for the math pipe to drain.
 inline void calculation_start(const std::uint32_t dst_index)
 {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal::sync::wait::stall<hal::sync::StallTarget::Sfpu, hal::sync::StallCondition::MathIdle>();
 }
 
 /// End an SFPU calculation: reset the Dest address.
 inline void calculation_end()
 {
-    math::clear_dst_reg_addr();
+    hal_lib::clear_dst_reg_addr();
 }
 
 /// RAII pair of @ref calculation_start and @ref calculation_end.

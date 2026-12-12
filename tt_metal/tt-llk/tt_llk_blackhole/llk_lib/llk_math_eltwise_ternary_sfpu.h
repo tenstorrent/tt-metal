@@ -19,5 +19,5 @@ template <SfpuType sfpu_op>
 inline void _llk_math_eltwise_ternary_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 }

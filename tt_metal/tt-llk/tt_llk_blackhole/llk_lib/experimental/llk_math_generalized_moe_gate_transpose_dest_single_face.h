@@ -9,11 +9,66 @@
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
+
+namespace hal_lib
+{
+namespace generalized_moe_gate_transpose
+{
+namespace move = hal::move;
+
+inline __attribute__((always_inline)) void transpose_srcb()
+{
+    hal::tensix_registers::SrcB.transpose();
+}
+
+inline constexpr std::uint32_t TRNSPSRCB = hal::tensix_registers::SrcB.operation().transpose();
+
+// SrcB face 1 is the transpose scratch.
+inline constexpr std::uint32_t scratch = move::face(1).row(0);
+
+// Dst rows Base..Base+7, one row each, onto the even scratch rows 16, 18, ..., 30.
+template <std::uint32_t Base>
+inline constexpr hal_lib::Strided<move::Dst, move::SrcB> rows_to_even_scratch {
+    .first       = {.from_row = Base, .to_row = scratch, .number_of_rows = move::rows::One, .address_modifier = hal::AddressModifier::AddrMod3},
+    .count       = 8,
+    .from_stride = 1,
+    .to_stride   = 2};
+
+// The even scratch rows back onto Dst rows Base..Base+7; the last move advances the Dst base by ADDR_MOD_2.
+template <std::uint32_t Base>
+inline constexpr hal_lib::Strided<move::SrcB, move::Dst> even_scratch_to_rows {
+    .first                  = {.from_row = scratch, .to_row = Base, .number_of_rows = move::rows::One, .address_modifier = hal::AddressModifier::AddrMod3},
+    .count                  = 8,
+    .from_stride            = 2,
+    .to_stride              = 1,
+    .final_address_modifier = hal::AddressModifier::AddrMod2};
+
+// The same four Dst rows from Row onto the first and the last four scratch rows (16..19 and 28..31).
+template <std::uint32_t Row>
+inline constexpr hal_lib::Strided<move::Dst, move::SrcB> four_rows_to_scratch_ends {
+    .first       = {.from_row = Row, .to_row = scratch, .number_of_rows = move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod3},
+    .count       = 2,
+    .from_stride = 0,
+    .to_stride   = 12};
+
+inline __attribute__((always_inline)) void wait_sfpu_math_srcb()
+{
+    namespace sync = hal::sync;
+    sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SfpuIdle | sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
+}
+} // namespace generalized_moe_gate_transpose
+} // namespace hal_lib
 
 namespace ckernel
 {
@@ -24,93 +79,56 @@ constexpr std::uint32_t transpose_dest_tile_offset = 64; // 1 tile x 64 rows per
 template <bool is_32bit>
 inline void generalized_moe_gate_transpose_dest_single_face_configure_addrmod()
 {
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = transpose_dest_tile_offset},
-    }
-        .set(ADDR_MOD_2);
+    namespace addr_mod = hal_lib::addr_mod;
 
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0},
-    }
-        .set(ADDR_MOD_3);
+    constexpr addr_mod::Math next_dest_tile {.dest = {.incr = transpose_dest_tile_offset}};
+    constexpr addr_mod::Math hold {};
+    addr_mod::set<hal::AddressModifier::AddrMod2, next_dest_tile>();
+    addr_mod::set<hal::AddressModifier::AddrMod3, hold>();
 }
 
 template <std::uint32_t num_tiles = 1, bool is_32bit>
 inline void generalized_moe_gate_transpose_dest_single_face_step0_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
     // For 16-bit data, simple single-pass transpose
     // Load replay buffer with the transpose sequence for one 16x16 face (face 0: rows 0-15)
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        16,
+    replay::record<replay::BufferRange {ckernel::math::replay_buf_offset, 16}>(
         []
         {
-            // Move 8 rows from DEST to SrcB interleaved (1 row at a time)
-            TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 0);
-            TTI_MOVD2B(0, 18, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 1);
-            TTI_MOVD2B(0, 20, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 2);
-            TTI_MOVD2B(0, 22, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 3);
-            TTI_MOVD2B(0, 24, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 4);
-            TTI_MOVD2B(0, 26, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 5);
-            TTI_MOVD2B(0, 28, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 6);
-            TTI_MOVD2B(0, 30, ADDR_MOD_3, p_movd2b::MOV_1_ROW, 7);
-
-            // Move 8 rows from SrcB back to DEST interleaved (1 row at a time)
-            TTI_MOVB2D(0, 16, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 0);
-            TTI_MOVB2D(0, 18, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 1);
-            TTI_MOVB2D(0, 20, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 2);
-            TTI_MOVB2D(0, 22, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 3);
-            TTI_MOVB2D(0, 24, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 4);
-            TTI_MOVB2D(0, 26, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 5);
-            TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 6);
-            TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 7);
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::rows_to_even_scratch<0>>();
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::even_scratch_to_rows<0>>();
         });
 
-    std::uint32_t d2b_instr = TT_OP_REPLAY(math::replay_buf_offset, 8, 0, 0);
-    std::uint32_t b2d_instr = TT_OP_REPLAY(math::replay_buf_offset + 8, 8, 0, 0);
+    constexpr std::uint32_t d2b_instr = replay::get_operation(replay::BufferRange {ckernel::math::replay_buf_offset, 8});
+    constexpr std::uint32_t b2d_instr = replay::get_operation(replay::BufferRange {ckernel::math::replay_buf_offset + 8, 8});
 
-    ckernel_template tmp(num_tiles, 1, d2b_instr, TT_OP_TRNSPSRCB);
-    tmp.set_end_op(b2d_instr);
-    tmp.program();
+    mop::program(mop::loop(num_tiles, mop::loop(1, d2b_instr, hal_lib::generalized_moe_gate_transpose::TRNSPSRCB), b2d_instr));
 }
 
 template <std::uint32_t num_tiles = 1, bool is_32bit>
 inline void generalized_moe_gate_transpose_dest_single_face_step1_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
     // For 16-bit data, simple single-pass transpose
     // Load replay buffer with the transpose sequence for one 16x16 face (face 0: rows 0-15)
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        11,
+    constexpr replay::BufferRange range {ckernel::math::replay_buf_offset, 11};
+    replay::record<range>(
         []
         {
-            // Move 4 rows from DEST to SrcB (4 rows at a time)
-            // This will place the first 2 rows in the first 2 columns, and the last 2 rows in the last 2 columns
-            TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
-            TTI_MOVD2B(0, 28, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
-
-            TTI_TRNSPSRCB;
-
-            // Move 8 rows from SrcB back to DEST interleaved (1 row at a time)
-            TTI_MOVB2D(0, 16, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 0);
-            TTI_MOVB2D(0, 18, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 1);
-            TTI_MOVB2D(0, 20, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 2);
-            TTI_MOVB2D(0, 22, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 3);
-            TTI_MOVB2D(0, 24, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 4);
-            TTI_MOVB2D(0, 26, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 5);
-            TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, 6);
-            TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 7);
+            // After the transpose the first 2 rows land in the first 2 columns, the last 2 rows in the last 2 columns
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::four_rows_to_scratch_ends<0>>();
+            hal_lib::generalized_moe_gate_transpose::transpose_srcb();
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::even_scratch_to_rows<0>>();
         });
-    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 11, 0, 0);
 
-    ckernel_template tmp(num_tiles, 1, replay_instr);
-    tmp.program();
+    mop::program(mop::loop(num_tiles, mop::loop(1, replay::get_operation(range))));
 }
 
 // step1_hi: clone of step1 with two knobs:
@@ -121,30 +139,20 @@ inline void generalized_moe_gate_transpose_dest_single_face_step1_configure_mop(
 template <std::uint32_t num_tiles, bool is_32bit, std::uint32_t d2b_dst, std::uint32_t b2d_base>
 inline void generalized_moe_gate_transpose_dest_single_face_step1_hi_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        11,
+    constexpr replay::BufferRange range {ckernel::math::replay_buf_offset, 11};
+    replay::record<range>(
         []
         {
-            TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, d2b_dst);
-            TTI_MOVD2B(0, 28, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, d2b_dst);
-
-            TTI_TRNSPSRCB;
-
-            TTI_MOVB2D(0, 16, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 0);
-            TTI_MOVB2D(0, 18, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 1);
-            TTI_MOVB2D(0, 20, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 2);
-            TTI_MOVB2D(0, 22, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 3);
-            TTI_MOVB2D(0, 24, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 4);
-            TTI_MOVB2D(0, 26, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 5);
-            TTI_MOVB2D(0, 28, ADDR_MOD_3, p_movb2d::MOV_1_ROW, b2d_base + 6);
-            TTI_MOVB2D(0, 30, ADDR_MOD_2, p_movb2d::MOV_1_ROW, b2d_base + 7);
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::four_rows_to_scratch_ends<d2b_dst>>();
+            hal_lib::generalized_moe_gate_transpose::transpose_srcb();
+            hal_lib::move<hal_lib::generalized_moe_gate_transpose::even_scratch_to_rows<b2d_base>>();
         });
-    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 11, 0, 0);
 
-    ckernel_template tmp(num_tiles, 1, replay_instr);
-    tmp.program();
+    mop::program(mop::loop(num_tiles, mop::loop(1, replay::get_operation(range))));
 }
 
 // Plain (non-transposed) FPU copy of 4 DEST rows [src..src+3] -> [dst..dst+3], across the 3 data
@@ -154,47 +162,59 @@ inline void generalized_moe_gate_transpose_dest_single_face_step1_hi_configure_m
 template <std::uint32_t num_tiles, bool is_32bit, std::uint32_t src, std::uint32_t dst, std::uint32_t srcb = 16>
 inline void generalized_moe_gate_copy4rows_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     static_assert(!is_32bit, "32-bit is not supported");
     // srcb selects the 4-row SrcB scratch window (16/20/24/28). Back-to-back copy4rows calls use
     // DISJOINT srcb windows so a later MOVB2D cannot read a previous copy's SrcB leftover.
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        5,
+    // Dst rows src..src+3 into the SrcB window, then back one row at a time onto dst..dst+3 (no transpose); the
+    // last move advances the Dst base by ADDR_MOD_2.
+    constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> stash_four_rows {
+        .from_row = src, .to_row = srcb, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod3};
+    constexpr hal_lib::Strided<hal::move::SrcB, hal::move::Dst> restore_four_rows {
+        .first                  = {.from_row = srcb, .to_row = dst, .number_of_rows = hal::move::rows::One, .address_modifier = hal::AddressModifier::AddrMod3},
+        .count                  = 4,
+        .final_address_modifier = hal::AddressModifier::AddrMod2};
+    constexpr replay::BufferRange range {ckernel::math::replay_buf_offset, 5};
+    replay::record<range>(
         []
         {
-            TTI_MOVD2B(0, srcb, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, src);        // DEST rows src..+3 -> SrcB srcb..+3
-            TTI_MOVB2D(0, srcb + 0, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 0); // SrcB srcb -> DEST dst+0 (no transpose)
-            TTI_MOVB2D(0, srcb + 1, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 1);
-            TTI_MOVB2D(0, srcb + 2, ADDR_MOD_3, p_movb2d::MOV_1_ROW, dst + 2);
-            TTI_MOVB2D(0, srcb + 3, ADDR_MOD_2, p_movb2d::MOV_1_ROW, dst + 3); // ADDR_MOD_2 advances base by 64
+            hal::fpu::MatrixUnit.transfer<stash_four_rows>();
+            hal_lib::move<restore_four_rows>();
         });
-    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 5, 0, 0);
-    ckernel_template tmp(num_tiles, 1, replay_instr);
-    tmp.program();
+    mop::program(mop::loop(num_tiles, mop::loop(1, replay::get_operation(range))));
 }
 
 template <std::uint32_t num_tiles = 1, bool is_32bit>
 inline void generalized_moe_gate_transpose_dest_single_face_step2_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     static_assert(!is_32bit, "32-bit is not supported for single face transpose");
-    ckernel::load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        4,
+    // Dst rows 0..7 into the scratch face (two four-row moves), and after the transpose its first row back onto Dst
+    // row 0, advancing the Dst base by ADDR_MOD_2.
+    constexpr hal::move::Span<hal::move::Dst, hal::move::SrcB> eight_rows_to_scratch {
+        .from_row         = 0,
+        .to_row           = hal_lib::generalized_moe_gate_transpose::scratch,
+        .rows             = hal::move::rows::Eight,
+        .address_modifier = hal::AddressModifier::AddrMod3};
+    constexpr hal::move::Transfer<hal::move::SrcB, hal::move::Dst> first_scratch_row_to_row0 {
+        .from_row         = hal_lib::generalized_moe_gate_transpose::scratch,
+        .to_row           = 0,
+        .number_of_rows   = hal::move::rows::One,
+        .address_modifier = hal::AddressModifier::AddrMod2};
+    constexpr replay::BufferRange range {ckernel::math::replay_buf_offset, 4};
+    replay::record<range>(
         []
         {
-            // Move 8 rows from DEST to SrcB (4 rows at a time)
-            TTI_MOVD2B(0, 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
-            TTI_MOVD2B(0, 20, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 4);
-
-            TTI_TRNSPSRCB;
-
-            // Move 1 row from SrcB back to DEST
-            TTI_MOVB2D(0, 16, ADDR_MOD_2, p_movb2d::MOV_1_ROW, 0);
+            hal_lib::move<eight_rows_to_scratch>();
+            hal_lib::generalized_moe_gate_transpose::transpose_srcb();
+            hal::fpu::MatrixUnit.transfer<first_scratch_row_to_row0>();
         });
-    std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 4, 0, 0);
 
-    ckernel_template tmp(num_tiles, 1, replay_instr);
-    tmp.program();
+    mop::program(mop::loop(num_tiles, mop::loop(1, replay::get_operation(range))));
 }
 
 // Initialize for single face transpose
@@ -211,7 +231,7 @@ inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step0_init
     generalized_moe_gate_transpose_dest_single_face_step0_configure_mop<4, is_32bit>();
     // Transpose-dest is a data-movement op -> PRESERVE. Route through the tracker (not a raw write) so a
     // later matmul/eltwise-binary re-establishes DEFAULT instead of skipping and inheriting this keep flag.
-    math::_configure_preserve_zero_flag_state_();
+    ckernel::math::_configure_preserve_zero_flag_state_();
 }
 
 // Initialize for single face transpose
@@ -243,9 +263,9 @@ template <bool is_fp32_dest_acc_en, bool is_32bit = false>
 inline void _llk_math_generalized_moe_gate_copy4rows_()
 {
     static_assert(!(is_32bit || is_fp32_dest_acc_en), "32-bit / fp32 dest accum not supported");
-    math::reset_counters(p_setrwc::SET_ABD_F);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCB_VLD);
-    ckernel_template::run();
+    hal_lib::reset_counters_abd_f();
+    hal_lib::generalized_moe_gate_transpose::wait_sfpu_math_srcb();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 }
 
 // step1_hi init/runner — tunable knobs (d2b_dst, b2d_base) for the high-group experiment.
@@ -259,22 +279,22 @@ template <bool is_fp32_dest_acc_en, bool is_32bit = false>
 inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step1_hi_()
 {
     static_assert(!(is_32bit || is_fp32_dest_acc_en), "32-bit and fp32 dest accum enable are not supported for single face transpose");
-    math::reset_counters(p_setrwc::SET_ABD_F);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCB_VLD);
-    ckernel_template::run();
+    hal_lib::reset_counters_abd_f();
+    hal_lib::generalized_moe_gate_transpose::wait_sfpu_math_srcb();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 }
 
 template <bool is_fp32_dest_acc_en, bool is_32bit = false>
 inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step0_()
 {
     static_assert(!(is_32bit || is_fp32_dest_acc_en), "32-bit and fp32 dest accum enable are not supported for single face transpose");
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 
     // Wait for SFPU and SrcB to be available
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCB_VLD);
+    hal_lib::generalized_moe_gate_transpose::wait_sfpu_math_srcb();
 
     // Run the 16-bit single-face transpose MOP
-    ckernel_template::run();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 }
 
 // Perform in-place transpose on face 0 (rows 0-15) of a single tile in DEST
@@ -285,13 +305,13 @@ inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step1_()
 {
     static_assert(!(is_32bit || is_fp32_dest_acc_en), "32-bit and fp32 dest accum enable are not supported for single face transpose");
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 
     // Wait for SFPU and SrcB to be available
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCB_VLD);
+    hal_lib::generalized_moe_gate_transpose::wait_sfpu_math_srcb();
 
     // Run the 16-bit single-face transpose MOP
-    ckernel_template::run();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 }
 
 // Perform in-place transpose on face 0 (rows 0-15) of a single tile in DEST
@@ -300,16 +320,18 @@ inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step1_()
 template <bool is_fp32_dest_acc_en, bool is_32bit = false>
 inline void _llk_math_generalized_moe_gate_transpose_dest_single_face_step2_()
 {
+    namespace rwc = hal::counters::rwc;
+
     static_assert(!(is_32bit || is_fp32_dest_acc_en), "32-bit and fp32 dest accum enable are not supported for single face transpose");
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reset_counters_abd_f();
 
     // Wait for SFPU and SrcB to be available
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCB_VLD);
+    hal_lib::generalized_moe_gate_transpose::wait_sfpu_math_srcb();
 
-    ckernel_template::run();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
-    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}>();
 }
 
 } // namespace ckernel
