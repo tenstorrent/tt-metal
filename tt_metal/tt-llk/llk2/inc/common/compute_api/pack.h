@@ -11,12 +11,15 @@
 //   l1_acc  the run-time switch when Mods.l1_acc is Toggle::Runtime
 //   returns dst owned by Pack·Packer
 // Modifiers (pack_modifiers): relu (None/Zero/MinThreshold/MaxThreshold) and relu_threshold (16 bits, in the
-// Dest format's upper half), l1_acc (Off/On/Runtime), sum_tiles (every src tile added into dst's one tile).
+// Dest format's upper half), l1_acc (Off/On/Runtime), sum_tiles (every src tile added into dst's one tile),
+// untilize (dst a row-major L1 tensor, l1_rows_spec or a column window of one: src's tiles as rows; 1.0's
+// pack_untilize_dest; src at most 8 tiles wide).
 
 #include "compute_api/checks.h"
 #include "kernel_settings.h"
 #include "llk_lib/pack.h"
 #include "llk_lib/sync.h"
+#include "llk_lib/untilize.h"
 #include "resolver/pack.h"
 #include "resolver/work_counts.h"
 #include "tensor/tensor.h"
@@ -35,7 +38,14 @@ inline auto pack(const Tensor<SS, RS>& src, const Tensor<SD, RD>& dst, const boo
     llk_lib::acquire<Thread::Pack, Exu::Packer, SS>();
     llk_lib::acquire<Thread::Pack, Exu::Packer, SD>();
     const auto counts = work_counts<r.work>(src, dst);
-    llk_lib::pack<Thread::Pack, r.plan>(counts, src.address, dst.address, l1_acc);
+    if constexpr (M.untilize)
+    {
+        llk_lib::pack_untilize<Thread::Pack, r.plan>(counts, src.address, dst.address);
+    }
+    else
+    {
+        llk_lib::pack<Thread::Pack, r.plan>(counts, src.address, dst.address, l1_acc);
+    }
     return as_owned<Thread::Pack, Exu::Packer>(dst);
 }
 

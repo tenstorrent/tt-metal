@@ -42,7 +42,7 @@ struct pack_modifiers
     Relu relu                    = Relu::None;
     std::uint32_t relu_threshold = 0; // the threshold's bits in the Dest format (16 bits), for the threshold forms
     Toggle l1_acc                = Toggle::Off;
-    bool untilize                = false; // not ported
+    bool untilize                = false; // Dest tiles -> row-major L1 rows (dst a row-major tensor), as pack_untilize_dest
     bool sum_tiles               = false; // add every Dest tile into the one L1 tile of dst
 };
 
@@ -62,6 +62,16 @@ struct datacopy_modifiers
 {
     // Go straight to Dest when the spec's rule allows (32-bit format, 32-bit Dest). false keeps 1.0's Default
     // path through SrcA, where a Float32 input is Tf32 in SrcA.
+    bool straight = true;
+};
+
+// untilize(src, dst): L1 tiles -> row-major L1 rows, through Dest.
+struct untilize_modifiers
+{
+    // Allow the fast plan (2/3/4-tile chunks laid out in Dest for four-interface packs; 1.0's fast_untilize) where
+    // it applies: Float16_b in and out, at least 2 tiles wide. false: always the plain plan (1.0's pack_untilize).
+    bool fast = true;
+    // As copy's: a 32-bit format with a 32-bit Dest goes straight to Dest (1.0's UnpackToDestFp32), or through SrcA.
     bool straight = true;
 };
 
