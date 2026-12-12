@@ -205,7 +205,7 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
         // The flag stays out of the full hash. Where it has no effect, the
         // program is the same either way.
         TypecastParams without_flag = args;
-        without_flag.runtime_shapes = false;
+        without_flag.runtime_rows = false;
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
@@ -241,7 +241,7 @@ Tensor typecast(
     bool bfp8_pack_precise,
     const std::optional<Tensor>& preallocated_output,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     return ttnn::device_operation::launch<TypecastDeviceOperation>(
         TypecastParams{
             .input_dtype = input.dtype(),
@@ -251,7 +251,7 @@ Tensor typecast(
             .preserve_fp32_precision = preserve_fp32_precision,
             .bfp8_pack_precise = bfp8_pack_precise,
             .sub_core_grids = sub_core_grids,
-            .runtime_shapes = runtime_shapes,
+            .runtime_rows = runtime_rows,
         },
         TypecastInputs{.input = input, .preallocated_output = preallocated_output});
 }
