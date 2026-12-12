@@ -385,7 +385,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary_sfpu": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "approx_mode",
             "block_ct_dim",
@@ -417,6 +417,7 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "sfpu_bcast_dim",
+            "sfpu_bcast_normalize",
             "sign_magnitude",
             "tile_cnt",
             "unpack_to_dest",

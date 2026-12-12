@@ -4,7 +4,7 @@
 import itertools
 import math
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Dict
 
@@ -74,6 +74,7 @@ from helpers.test_variant_parameters import (
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
     ZERO_POINT,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
@@ -792,6 +793,8 @@ def sfpu_binary(
             ITERATIONS(iterations),
             BROADCAST_TYPE(bcast),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
         ],
@@ -1577,6 +1580,8 @@ def _run_sfpu_binary_word_pairs(
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             # The shared math driver reads this for every op. These ops do not use it.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
@@ -3016,6 +3021,8 @@ def _run_sfpu_add_top_row(
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
         ],
@@ -3130,8 +3137,8 @@ def test_eltwise_binary_sfpu_add_top_row_int32_across_zero(formats, dest_acc, ma
 # =============================================================================
 # Broadcast kernel
 #
-# SFPU binary with row/column broadcast (BCAST_COL / BCAST_ROW). Uses its own
-# 3-tile kernel source (sources/sfpu_binary_bcast_test.cpp) with a custom init
+# SFPU binary with row/column broadcast (BCAST_COL / BCAST_ROW), and the normalize
+# forms. Uses its own kernel source (sources/sfpu_binary_bcast_test.cpp) with a custom init
 # and full-tile driver; InstrModLoadStore::DEFAULT works for any float dest
 # format (compute is FP32). Unpack is always BroadcastType::NONE; the dim lives
 # in dest as SFPU_BCAST_DIM, not unpack BROADCAST_TYPE.
@@ -3165,6 +3172,53 @@ BCAST_SWEEP = dict(
 )
 
 
+# The layernorm / groupnorm (Welford) forms of the same kernel file, (x - mean) * inv_std with the
+# statistics broadcast from column 0 (or element [0, 0] for Scalar), in place on the data tile:
+# sfpu_normalize_bcast_col, _col_two_tiles (two data tiles), sfpu_residual_normalize_bcast_col
+# ((x + residual - mean) * inv_std) and sfpu_normalize_bcast_scalar. "None" is the plain bcast.
+_BCAST_NORMALIZE_VARIANTS = ("None", "Col", "ColTwoTiles", "ResidualCol", "Scalar")
+
+
+@dataclass
+class SFPU_BCAST_NORMALIZE(TemplateParameter):
+    """Selects the form sources/sfpu_binary_bcast_test.cpp runs (BCAST_NORMALIZE)."""
+
+    sfpu_bcast_normalize: str = "None"
+
+    def convert_to_cpp(self) -> str:
+        index = _BCAST_NORMALIZE_VARIANTS.index(self.sfpu_bcast_normalize)
+        return f"constexpr std::uint32_t BCAST_NORMALIZE = {index};"
+
+
+# The compute API requires a 32-bit Dest. Float16_b inputs reach it through SrcA, Float32
+# unpacks to Dest. Statistics are drawn as Welford leaves them: any mean, inv_std > 0.
+NORMALIZE_BCAST_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32, DataFormat.Float16_b], same=True),
+    sfpu_bcast_normalize=["Col", "ColTwoTiles", "ResidualCol", "Scalar"],
+    dest_acc=[DestAccumulation.Yes],
+)
+
+
+def _normalize_bcast_stimuli(formats, variant):
+    """Data tiles (buffer_A), [mean, inv_std] tiles (buffer_B) and the row-major golden tiles."""
+    gen = torch.Generator().manual_seed(0)
+    dtype = format_dict[formats.input_format]
+    data_tiles = 2 if variant in ("ColTwoTiles", "ResidualCol") else 1
+    data = torch.empty(data_tiles, 32, 32).uniform_(-4.0, 4.0, generator=gen).to(dtype)
+    mean = torch.empty(32, 32).uniform_(-1.0, 1.0, generator=gen).to(dtype)
+    inv_std = torch.empty(32, 32).uniform_(0.25, 2.0, generator=gen).to(dtype)
+
+    # The SFPU's float32 sequence: x + residual, then + (-mean), then * inv_std.
+    x = data.to(torch.float32)
+    if variant == "Scalar":
+        m, s = mean[0, 0].float(), inv_std[0, 0].float()
+    else:
+        m, s = mean[:, :1].float(), inv_std[:, :1].float()
+    inputs = [x[0] + x[1]] if variant == "ResidualCol" else list(x)
+    golden = torch.stack([(t - m) * s for t in inputs])
+    return data, torch.stack((mean, inv_std)), golden
+
+
 def _golden_sfpu_binary_bcast(
     src_A: torch.Tensor,
     src_B: torch.Tensor,
@@ -3196,6 +3250,7 @@ def _run_sfpu_binary_bcast(
     dest_acc,
     *,
     src_B_override=None,
+    normalize="None",
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -3205,29 +3260,27 @@ def _run_sfpu_binary_bcast(
 ):
     input_dimensions = [32, 32]
 
-    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_dimensions,
-    )
-
-    # The broadcast operand is the one tile in buffer_B; an explicit src_B controls it fully.
-    if src_B_override is not None:
-        if src_B_override.numel() != src_B.numel():
-            raise ValueError("SFPU bcast override must be exactly one tile")
-        src_B = src_B_override.to(src_B.dtype).flatten()
-
-    # Bfp8_b stimuli are effectively Float16_b in dest after unpack; golden
-    # computes and tilizes at that precision to match.
-    golden_format = (
-        DataFormat.Float16_b
-        if formats.input_format == DataFormat.Bfp8_b
-        else formats.input_format
-    )
-    golden_tensor = _golden_sfpu_binary_bcast(
-        src_A, src_B, broadcast_type, _BCAST_BINARY_OPS[mathop], golden_format
-    )
+    if normalize != "None":
+        data, stats, golden_rm = _normalize_bcast_stimuli(formats, normalize)
+        tile_cnt_A, tile_cnt_B, tile_cnt_res = len(data), len(stats), len(golden_rm)
+        stimuli_A = tilize_block(
+            data.flatten(), [32 * tile_cnt_A, 32], formats.input_format
+        ).flatten()
+        stimuli_B = tilize_block(
+            stats.flatten(), [32 * tile_cnt_B, 32], formats.input_format
+        ).flatten()
+        golden_tensor = tilize_block(
+            golden_rm.flatten(),
+            [32 * tile_cnt_res, 32],
+            stimuli_format=formats.output_format,
+        ).flatten()
+    else:
+        stimuli_A, stimuli_B, golden_tensor, tile_cnt_A, tile_cnt_B = (
+            _sfpu_binary_bcast_stimuli(
+                formats, broadcast_type, mathop, input_dimensions, src_B_override
+            )
+        )
+        tile_cnt_res = 1
 
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, input_dimensions, TILE_DIMENSIONS
@@ -3249,6 +3302,7 @@ def _run_sfpu_binary_bcast(
             ITERATIONS(iterations),
             BROADCAST_TYPE(LlkBroadcastType.None_),
             SFPU_BCAST_DIM(broadcast_type),
+            SFPU_BCAST_NORMALIZE(normalize),
             # Unread by this kernel. Present so the report columns match sfpu_binary.
             SFPU_DST_ROUNDING_MODE(),
             SIGN_MAGNITUDE_FORMAT(False),
@@ -3264,14 +3318,14 @@ def _run_sfpu_binary_bcast(
             OUT_ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(
-            tilize_block(src_A, input_dimensions, formats.input_format).flatten(),
+            stimuli_A,
             formats.input_format,
-            tilize_block(src_B, input_dimensions, formats.input_format).flatten(),
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
-            tile_count_res=1,
+            tile_count_res=tile_cnt_res,
         ),
         "dest_acc": dest_acc,
         "unpack_to_dest": unpack_to_dest,
@@ -3300,6 +3354,42 @@ def _run_sfpu_binary_bcast(
     assert_against_contract(mathop, formats, dest_acc, golden_tensor, res_tensor)
 
 
+def _sfpu_binary_bcast_stimuli(
+    formats, broadcast_type, mathop, input_dimensions, src_B_override
+):
+    """Tilized buffer_A / buffer_B stimuli, the golden and the tile counts of the plain bcast."""
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+    )
+
+    # The broadcast operand is the one tile in buffer_B; an explicit src_B controls it fully.
+    if src_B_override is not None:
+        if src_B_override.numel() != src_B.numel():
+            raise ValueError("SFPU bcast override must be exactly one tile")
+        src_B = src_B_override.to(src_B.dtype).flatten()
+
+    # Bfp8_b stimuli are effectively Float16_b in dest after unpack; golden
+    # computes and tilizes at that precision to match.
+    golden_format = (
+        DataFormat.Float16_b
+        if formats.input_format == DataFormat.Bfp8_b
+        else formats.input_format
+    )
+    golden_tensor = _golden_sfpu_binary_bcast(
+        src_A, src_B, broadcast_type, _BCAST_BINARY_OPS[mathop], golden_format
+    )
+    return (
+        tilize_block(src_A, input_dimensions, formats.input_format).flatten(),
+        tilize_block(src_B, input_dimensions, formats.input_format).flatten(),
+        golden_tensor,
+        tile_cnt_A,
+        tile_cnt_B,
+    )
+
+
 @parametrize(**BCAST_SWEEP)
 def test_eltwise_binary_sfpu_bcast(
     formats,
@@ -3319,6 +3409,26 @@ def test_eltwise_binary_sfpu_bcast(
         dest_acc = DestAccumulation.Yes
 
     _run_sfpu_binary_bcast(formats, sfpu_bcast_dim, mathop, dest_acc, **run_kwargs)
+
+
+@parametrize(**NORMALIZE_BCAST_SWEEP)
+def test_eltwise_binary_sfpu_normalize_bcast(
+    formats, sfpu_bcast_normalize, dest_acc, **run_kwargs
+):
+    # The kernel reads neither the mathop nor (beyond its init) the bcast dim; they label the
+    # report row: a subtract-then-scale, broadcast from a column or a scalar.
+    _run_sfpu_binary_bcast(
+        formats,
+        (
+            LlkBroadcastType.Scalar
+            if sfpu_bcast_normalize == "Scalar"
+            else LlkBroadcastType.Column
+        ),
+        MathOperation.SfpuElwsub,
+        dest_acc,
+        normalize=sfpu_bcast_normalize,
+        **run_kwargs,
+    )
 
 
 # BCAST_COL loads the even columns, so SFPU lanes 1..7 hold the discarded tile columns 2, 4, ..., 14;
