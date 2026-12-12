@@ -516,7 +516,7 @@ def _run_matmul_custom_no_mop_tiny(
     ), "Assert against golden failed"
 
 
-# Float16_b is exact at LoFi on Quasar; Float32 sweeps every fidelity phase.
+# Float16_b math keeps one fidelity phase on Quasar; only Float32->Float32 (Tf32) sweeps every phase.
 TINY_NO_MOP_FORMATS = (
     input_output_formats([DataFormat.Float16_b]) + MATMUL_FLOAT32_FORMATS
 )
