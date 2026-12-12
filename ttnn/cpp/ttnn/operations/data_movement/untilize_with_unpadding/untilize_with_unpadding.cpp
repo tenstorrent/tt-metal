@@ -79,7 +79,7 @@ Tensor untilize_with_unpadding(
     const std::optional<MemoryConfig>& memory_config,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     // UInt8 needs 32-bit Dest on WH/BH.
     bool fp32_dest_acc_en = operations::data_movement::requires_32bit_dest(input_tensor.dtype());
 
@@ -237,7 +237,7 @@ Tensor untilize_with_unpadding(
             fp32_dest_acc_en,
             enough_space_height,
             sub_core_grids,
-            runtime_shapes);
+            runtime_rows);
     };
 
     return ttnn::operations::data_movement::build_ndiml_untilize_val(
