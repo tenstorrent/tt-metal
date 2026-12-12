@@ -75,15 +75,16 @@ MODES = ("untraced", "traced")
 # K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy 4x4 boxes' long entries with an indexer:
 # full layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
 # mode's dispatch / gather-only time from both builds run back to back on one Galaxy. Galaxy: the mean of two CI runs on
-# different hosts.
+# different hosts. Run 48934224239 refreshes faster Galaxy GLM and Galaxy 4x4 K3.1 warm timings
+# after the sparse MLA fusion, including the GLM real-data cases below.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.17, 1.74, 4.03, 3.69),
-        "glm_5_3": (2.32, 1.73, 4.00, 3.54),
-        "glm_5_3-no_indexer": (1.48, 1.11, 1.50, 1.13),
+        "glm_5_3": (2.24, 1.67, 4.00, 3.54),
+        "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
+        "kimi_k3_1": (1.91, 1.69, 3.82, 3.54),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
@@ -111,12 +112,12 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.47, 1.95, 4.60, 4.09),
+        "L58-median": (2.40, 1.88, 4.60, 4.09),
         "L42-max": (2.57, 2.05, 5.90, 5.42),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (1.57, 1.16, 1.73, 1.28),
-        "L42-max": (1.68, 1.28, 2.41, 1.99),
+        "L58-median": (1.47, 1.11, 1.68, 1.21),
+        "L42-max": (1.59, 1.22, 2.28, 1.93),
     },
     "kimi_k3_1": {
         "L31-median": (2.37, 1.99, 4.47, 4.13),
