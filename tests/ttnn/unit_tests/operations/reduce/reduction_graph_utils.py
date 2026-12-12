@@ -34,5 +34,12 @@ def assert_width_shard_placement(device, data, shards, op):
     if workers > grid.x * grid.y:
         pytest.skip(f"Need {workers} cores for the {shards}-shard regression")
     trace = captured_graph(lambda: op(data, dim=-1, keepdim=True, correction=False))
-    counts = {core_count(n["params"]["core_range_set"]) for n in trace if n["node_type"] == "dataflow_buffer_allocate"}
+    buffers = [n["params"] for n in trace if n["node_type"] == "dataflow_buffer_allocate"]
+    counts = {core_count(buf["core_range_set"]) for buf in buffers}
     assert counts == {workers}, f"Expected {workers} workers for {shards} shards per tile row, got {counts}"
+    if shards > 1:
+        # Bound per-core L1 usage without depending on buffer order or a particular core grid.
+        input_tiles = data.padded_shape[-1] // 32 // shards + 1  # Includes the common anchor.
+        state_tiles = 1 + shards  # One local tile and one gathered tile per shard.
+        max_bytes = (input_tiles + state_tiles + 1) * 32 * 32 * 4  # Includes the FP32 output.
+        assert sum(int(buf["size"]) for buf in buffers) <= max_bytes

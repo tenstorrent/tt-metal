@@ -382,7 +382,7 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
 
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
     # Ignoring the reservation would admit 1 MiB of one-core replay at 8192,
-    # or 592 KiB per core for eight shards at 32768. Neither fits ordinary L1.
+    # or 556 KiB per core for eight shards at 32768. Neither fits ordinary L1.
     kwargs = dict(dim=-1, keepdim=True, correction=True, sub_core_grids=core_grid if width == 8192 else None)
     # Warm the cache while L1_SMALL is empty, before allocating the sentinel.
     for ttnn_op in (ttnn.var, ttnn.std):
