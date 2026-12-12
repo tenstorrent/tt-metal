@@ -185,18 +185,8 @@ def test_clamp_clip_float_bounds(device, ttnn_op, min_val, max_val):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#64582: ttnn.clip has only float bounds, so int32 input is clipped in float32 instead of int32",
-)
 def test_clip_int_bounds(device):
-    """clip(x, INT32_MIN, INT32_MAX) on int32 must return x unchanged as int32.
-
-    | Input range | Check | Reason                                             |
-    |-------------|-------|----------------------------------------------------|
-    | all         | exact | torch.clip keeps int32 for int bounds; ttnn.clip   |
-    |             |       | returns float32 and rounds |x| > 2^24              |
-    """
+    """Full-range integer bounds preserve the dtype and values of an int32 tensor."""
     input_tensor = generate_int32_values()
 
     tt_in = to_int32_tt_tensor(input_tensor, device)

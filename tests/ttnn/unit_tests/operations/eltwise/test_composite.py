@@ -163,6 +163,63 @@ def test_unary_composite_clip_ttnn(input_shapes, min_val, max_val, device, expec
         assert comp_pass
 
 
+def test_unary_composite_clip_int_scalar_bounds(device):
+    torch.manual_seed(0)
+    lo = 2**24 + 1  # 16777217, not representable in float32
+    hi = 2**31 - 2  # 2147483646
+    in_data = torch.tensor([0, 1, 16777216, 16777217, 16777218, 2147483646, 2147483647, -5], dtype=torch.int32)
+    input_tensor = ttnn.from_torch(in_data, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tensor = ttnn.clip(input_tensor, lo, hi)
+    golden = torch.clip(in_data.to(torch.int64), lo, hi)
+    assert torch.equal(ttnn.to_torch(output_tensor).to(torch.int64), golden)
+
+
+@pytest.mark.parametrize("lo, hi", [(16777217, None), (None, -16777217), (-16777219, 16777219)])
+def test_unary_composite_clip_int_one_sided_bounds(device, lo, hi):
+    in_data = torch.tensor(
+        [-2147483647, -16777219, -16777218, -16777217, -5, 0, 16777216, 16777217, 16777219, 2147483647],
+        dtype=torch.int32,
+    )
+    input_tensor = ttnn.from_torch(in_data, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tensor = ttnn.clip(input_tensor, lo, hi)
+    golden = torch.clip(in_data.to(torch.int64), lo, hi)
+    assert torch.equal(ttnn.to_torch(output_tensor).to(torch.int64), golden)
+
+
+@pytest.mark.parametrize("lo, hi", [(-10, 1.0), (0, 6.0), (-1.5, 2)])
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+def test_unary_composite_clip_mixed_int_float_bounds(device, lo, hi, dtype):
+    torch.manual_seed(0)
+    in_data = torch.randn((1, 1, 32, 32), dtype=torch.float32) * 20
+    input_tensor = ttnn.from_torch(in_data, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tensor = ttnn.clip(input_tensor, lo, hi)
+    golden = torch.clip(ttnn.to_torch(input_tensor).float(), float(lo), float(hi))
+    assert torch.equal(ttnn.to_torch(output_tensor).float(), golden)
+
+
+@pytest.mark.parametrize("lo, hi", [(0, None), (None, 10)])
+def test_unary_composite_clip_float_tensor_one_sided_int_bound(device, lo, hi):
+    in_data = torch.tensor([[-3.0e7, -12.0, 0.5, 9.0, 3.0e7] + [0.0] * 27] * 32, dtype=torch.float32)
+    input_tensor = ttnn.from_torch(in_data, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tensor = ttnn.clip(input_tensor, lo, hi)
+    golden = torch.clip(in_data, lo, hi)
+    assert torch.equal(ttnn.to_torch(output_tensor), golden)
+
+
+def test_unary_composite_clip_float_control(device):
+    torch.manual_seed(0)
+    in_data = torch.randn((1, 1, 4, 4), dtype=torch.float32)
+    input_tensor = ttnn.from_torch(in_data, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tensor = ttnn.clip(input_tensor, -0.5, 0.5)
+    golden = torch.clip(in_data, -0.5, 0.5)
+    assert torch.equal(ttnn.to_torch(output_tensor), golden)
+
+
 @pytest.mark.parametrize(
     "input_shapes",
     (torch.Size([1, 1, 89600, 32]),),

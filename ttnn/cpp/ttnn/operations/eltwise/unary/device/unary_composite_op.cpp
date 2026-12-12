@@ -226,18 +226,38 @@ Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_m
 // Function Clip
 // use clip y = min( max( x, min_value), max_value) by broadcast
 // Ref: https://pytorch.org/docs/stable/generated/torch.clamp.html#torch.clamp
+Tensor clip_with_scalar_bounds(
+    const Tensor& input_a,
+    std::optional<std::variant<float, std::int32_t>> min,
+    std::optional<std::variant<float, std::int32_t>> max,
+    const std::optional<MemoryConfig>& output_mem_config) {
+    using Bound = std::optional<std::variant<float, std::int32_t>>;
+    auto is_int = [](const Bound& b) { return b.has_value() && std::holds_alternative<std::int32_t>(*b); };
+    // Integer bounds are exact only on an INT32 input when every given bound is an int; a missing side then
+    // means the int32 limit, not clamp's +-16775716 placeholder. Every other mix runs in float, as before.
+    const bool int_path =
+        input_a.dtype() == DataType::INT32 && (min.has_value() || max.has_value()) && (!min.has_value() || is_int(min)) &&
+        (!max.has_value() || is_int(max));
+    if (int_path) {
+        const std::int32_t lo = min.has_value() ? std::get<std::int32_t>(*min) : std::numeric_limits<std::int32_t>::min();
+        const std::int32_t hi = max.has_value() ? std::get<std::int32_t>(*max) : std::numeric_limits<std::int32_t>::max();
+        return clamp(input_a, Bound{lo}, Bound{hi}, output_mem_config);
+    }
+    auto as_float = [](const Bound& b) -> Bound {
+        if (!b.has_value()) {
+            return std::nullopt;
+        }
+        return std::visit([](auto v) { return static_cast<float>(v); }, *b);
+    };
+    return clamp(input_a, as_float(min), as_float(max), output_mem_config);
+}
+
 Tensor clip(
     const Tensor& input_a,
     std::optional<float> min,
     std::optional<float> max,
     const std::optional<MemoryConfig>& output_mem_config) {
-    // Convert float optionals to variant optionals
-    std::optional<std::variant<float, std::int32_t>> min_variant =
-        min ? std::make_optional<std::variant<float, std::int32_t>>(std::in_place_type<float>, *min) : std::nullopt;
-    std::optional<std::variant<float, std::int32_t>> max_variant =
-        max ? std::make_optional<std::variant<float, std::int32_t>>(std::in_place_type<float>, *max) : std::nullopt;
-
-    return clamp(input_a, min_variant, max_variant, output_mem_config);
+    return clip_with_scalar_bounds(input_a, min, max, output_mem_config);
 }
 
 Tensor clip(

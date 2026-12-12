@@ -14,6 +14,11 @@ Tensor multigammaln(const Tensor& x, const std::optional<MemoryConfig>& output_m
 Tensor var_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config = std::nullopt);
 Tensor std_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config = std::nullopt);
 Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_mem_config = std::nullopt);
+Tensor clip_with_scalar_bounds(
+    const Tensor& input_a,
+    std::optional<std::variant<float, std::int32_t>> min = std::nullopt,
+    std::optional<std::variant<float, std::int32_t>> max = std::nullopt,
+    const std::optional<MemoryConfig>& output_mem_config = std::nullopt);
 Tensor clip(
     const Tensor& input_a,
     std::optional<float> min = std::nullopt,
