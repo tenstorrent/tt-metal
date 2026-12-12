@@ -590,7 +590,7 @@ def test_sort_uint16_index_correctness_multicore(n, hi, descending, device):
     [
         # ROW_MAJOR UINT16 sort — pre_sort_transform_tensor pads the last dim
         # to the next power of two (>= 64), so Wt = next_pow2(n) / TILE_WIDTH.
-        # UINT16 + ROW_MAJOR uses SORT_WT_THRESHOLD_UINT16_ROW_MAJOR = 32 so
+        # UINT16 + ROW_MAJOR uses SORT_WT_THRESHOLD_ROW_MAJOR_32BIT = 32 so
         # Wt <= 32 (n <= 1024) routes to SingleCore RM and everything above
         # (including the Wt = 64 boundary that used to OOM in SingleCore) routes
         # to MultiCore RM, whose reader/writer now also do UInt16<->Float32.
@@ -606,7 +606,7 @@ def test_sort_uint16_index_correctness_multicore(n, hi, descending, device):
 def test_sort_uint16_row_major_correctness(n, hi, descending, device):
     """
     Regression test for UINT16 sort in ROW_MAJOR layout across both SingleCore
-    (Wt <= 64) and MultiCore (Wt > 64) factories.  All values in [0, 65535] must
+    (Wt <= 32) and MultiCore (Wt > 32) factories.  All values in [0, 65535] must
     round-trip through the UInt16↔Float32 conversion loops with exact indices.
     """
     torch.manual_seed(0)
@@ -631,6 +631,34 @@ def test_sort_uint16_row_major_correctness(n, hi, descending, device):
 
     assert_equal(golden_vals, dev_vals)
     assert_equal(golden_idx, dev_idx)
+
+
+@pytest.mark.parametrize(
+    "shape, descending",
+    [
+        # FLOAT32 + ROW_MAJOR shares the UINT16 threshold: Wt <= 32 (n <= 1024) stays on
+        # SingleCore RM, and 32 < Wt <= 64, whose SingleCore CBs do not fit in L1, goes to MultiCore RM.
+        ([32, 1024], False),  # pad 1024 -> Wt=32, SingleCore RM (upper SingleCore bound)
+        ([32, 1025], False),  # pad 2048 -> Wt=64, MultiCore RM
+        ([32, 2048], True),
+        ([64, 2048], False),  # two tile rows
+        ([2, 1, 32, 1500], True),
+    ],
+)
+def test_sort_fp32_row_major_wide(shape, descending, device):
+    torch.manual_seed(0)
+    n = shape[-1]
+    rows = math.prod(shape[:-1])
+    # Distinct values with more significant bits than TF32 keeps, so a precision loss shows.
+    x_torch = (torch.stack([torch.randperm(n) for _ in range(rows)]).float() * 0.25 - n / 8) * (1 + 2**-20)
+    x_torch = x_torch.reshape(shape)
+
+    ttnn_input = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    ttnn_vals, ttnn_idx = ttnn.sort(ttnn_input, dim=-1, descending=descending)
+
+    golden_vals, golden_idx = torch.sort(x_torch, dim=-1, descending=descending)
+    assert_equal(golden_vals, ttnn.to_torch(ttnn_vals))
+    assert_equal(golden_idx, ttnn.to_torch(ttnn_idx).to(torch.int64))
 
 
 def create_descending_tensor(shape, dim, dtype=torch.bfloat16):
