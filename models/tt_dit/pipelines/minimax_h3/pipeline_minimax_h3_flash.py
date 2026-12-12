@@ -1,0 +1,338 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from loguru import logger
+from safetensors import safe_open
+
+import ttnn
+
+from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
+from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .scheduler import MiniMaxH3Scheduler
+from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
+
+FLASH_REPO_ID = "VideoRebirthAI/hyperflow-h3-flash"
+FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
+
+FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
+
+FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
+    4: (1.0, 0.681872, 0.205019, 0.036496, 0.0),
+    6: (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0),
+    8: (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0),
+}
+FLASH_DEFAULT_FORWARDS = 6
+
+_FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
+_ENDPOINT_PREFIX = "endpoint_time_embedder."
+_TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
+_BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
+
+
+@dataclass(frozen=True)
+class MiniMaxH3FlashLayout:
+    gate: float
+    num_layers: int
+    dropped_blocks: tuple[int, ...]
+    time_embed_dim: int
+
+    @classmethod
+    def from_config(cls, config: dict) -> MiniMaxH3FlashLayout:
+        if config.get("quantization"):
+            method = config["quantization"].get("method")
+            raise ValueError(f"Flash partition is quantized ({method!r}); load a `*_bf16` partition instead")
+        if "hyperflow_gate" not in config:
+            raise ValueError("not a HyperFlow H3 Flash config: no `hyperflow_gate`")
+        num_layers = int(config["num_layers"])
+        dropped = tuple(sorted(int(b) for b in config.get("dropped_blocks") or ()))
+        if any(not 0 <= b < num_layers for b in dropped):
+            raise ValueError(f"dropped_blocks {list(dropped)} out of range for {num_layers} layers")
+        return cls(
+            gate=float(config["hyperflow_gate"]),
+            num_layers=num_layers,
+            dropped_blocks=dropped,
+            time_embed_dim=int(config["time_embed_dim"]),
+        )
+
+    @property
+    def kept_blocks(self) -> tuple[int, ...]:
+        dropped = set(self.dropped_blocks)
+        return tuple(b for b in range(self.num_layers) if b not in dropped)
+
+    @property
+    def padded_time_embed_dim(self) -> int:
+        return -(-self.time_embed_dim // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+
+    def base_config(self, config: dict) -> dict:
+        base = {k: v for k, v in config.items() if k not in _FLASH_CONFIG_KEYS}
+        base["num_layers"] = len(self.kept_blocks)
+        base["time_embed_dim"] = self.padded_time_embed_dim
+        base["temb_from_host"] = True
+        return base
+
+
+@dataclass(frozen=True)
+class MiniMaxH3FlashTimeEmbedding:
+    time: dict[str, torch.Tensor]
+    endpoint: dict[str, torch.Tensor]
+    gate: float
+    width: int
+    freq_dim: int = 256
+    max_period: float = 10000.0
+
+    def project(self, t: torch.Tensor) -> torch.Tensor:
+        half = self.freq_dim // 2
+        freqs = torch.exp(-torch.log(torch.tensor(self.max_period, dtype=torch.float64)) * torch.arange(half) / half)
+        arg = t.double().reshape(-1, 1) * freqs
+        return torch.cat([torch.cos(arg), torch.sin(arg)], dim=-1)
+
+    @staticmethod
+    def _embed(state: dict[str, torch.Tensor], freq: torch.Tensor) -> torch.Tensor:
+        hidden = torch.nn.functional.silu(freq @ state["linear_1.weight"].double().T + state["linear_1.bias"].double())
+        return hidden @ state["linear_2.weight"].double().T + state["linear_2.bias"].double()
+
+    def __call__(self, t: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+        emb_t = self._embed(self.time, self.project(t))
+        emb_r = self._embed(self.endpoint, self.project(r))
+        temb = emb_t + self.gate * (emb_r - emb_t)
+        return torch.nn.functional.pad(temb, (0, self.width - temb.shape[1])).float()
+
+
+def densify_lowrank(state: dict[str, torch.Tensor]) -> int:
+    downs = [key[: -len(".down.weight")] for key in state if key.endswith(".down.weight")]
+    for name in downs:
+        down = state.pop(f"{name}.down.weight")
+        up = state.pop(f"{name}.up.weight", None)
+        if up is None:
+            raise KeyError(f"{name}.down.weight has no matching {name}.up.weight")
+        if up.shape[1] != down.shape[0]:
+            raise ValueError(f"{name}: up {tuple(up.shape)} and down {tuple(down.shape)} disagree on the rank")
+        if f"{name}.weight" in state:
+            raise KeyError(f"{name} is both factored and dense")
+        state[f"{name}.weight"] = (up.float() @ down.float()).to(down.dtype)
+    stray = [key for key in state if key.endswith(".up.weight")]
+    if stray:
+        raise KeyError(f"factored weights without a `down` half: {stray[:4]}")
+    return len(downs)
+
+
+def compact_blocks(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> None:
+    renumber = {old: new for new, old in enumerate(layout.kept_blocks)}
+    moved = {}
+    for key in [key for key in state if _BLOCK_KEY.match(key)]:
+        index, rest = _BLOCK_KEY.match(key).groups()
+        index = int(index)
+        if index not in renumber:
+            raise KeyError(f"{key} belongs to dropped block {index}")
+        moved[f"transformer_blocks.{renumber[index]}.{rest}"] = state.pop(key)
+    state.update(moved)
+
+
+def pad_time_embed_dim(state: dict[str, torch.Tensor], width: int) -> None:
+    for key, tensor in list(state.items()):
+        if re.fullmatch(r"(endpoint_)?time_embedder\.linear_2\.(weight|bias)", key):
+            pad = (0, 0, 0, width - tensor.shape[0]) if tensor.ndim == 2 else (0, width - tensor.shape[0])
+        elif re.fullmatch(r"(transformer_blocks\.\d+\.adaln_proj|norm_out)\.linear\.weight", key):
+            pad = (0, width - tensor.shape[1])
+        else:
+            continue
+        if any(p < 0 for p in pad):
+            raise ValueError(f"{key} {tuple(tensor.shape)} is wider than the padded time_embed_dim {width}")
+        state[key] = torch.nn.functional.pad(tensor, pad)
+
+
+def flash_state_to_base(
+    state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    pad_time_embed_dim(state, layout.padded_time_embed_dim)
+    endpoint = {key[len(_ENDPOINT_PREFIX) :]: state.pop(key) for key in list(state) if key.startswith(_ENDPOINT_PREFIX)}
+    if set(endpoint) != set(_TIME_EMBEDDER_KEYS):
+        raise KeyError(f"endpoint_time_embedder holds {sorted(endpoint)}, expected {sorted(_TIME_EMBEDDER_KEYS)}")
+    densify_lowrank(state)
+    compact_blocks(state, layout)
+    return state, endpoint
+
+
+def resolve_flash_dir(
+    subfolder: str, *, flash_path: str | os.PathLike | None = None, allow_download: bool | None = None
+) -> Path:
+    explicit = flash_path or os.environ.get(FLASH_PATH_ENV)
+    if explicit:
+        directory = Path(explicit)
+        if not (directory / subfolder / "config.json").is_file():
+            raise WeightsNotFoundError(f"{directory} holds no Flash partition {subfolder}/")
+        return directory
+
+    from huggingface_hub import snapshot_download
+
+    patterns = [f"{subfolder}/*"]
+    try:
+        return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns, local_files_only=True))
+    except Exception:
+        pass
+    if allow_download is None:
+        allow_download = os.environ.get(ALLOW_DOWNLOAD_ENV) == "1"
+    if not allow_download:
+        raise WeightsNotFoundError(
+            f"HyperFlow H3 Flash partition {subfolder}/ not found. Point {FLASH_PATH_ENV} at a clone of "
+            f"{FLASH_REPO_ID}, or re-run with {ALLOW_DOWNLOAD_ENV}=1."
+        )
+    logger.info(f"Downloading {FLASH_REPO_ID} {subfolder}/ (~28 GB)")
+    return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns))
+
+
+class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
+    def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
+        task = kwargs.get("task", "t2va")
+        if task not in FLASH_SUBFOLDERS:
+            raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
+        self.flash_subfolder = FLASH_SUBFOLDERS[task]
+        self.flash_dir = resolve_flash_dir(self.flash_subfolder, flash_path=flash_path)
+        directory = self.flash_dir / self.flash_subfolder
+        self._flash_config = json.loads((directory / "config.json").read_text())
+        self.flash_layout = MiniMaxH3FlashLayout.from_config(self._flash_config)
+        self._flash_digest = hashlib.sha256(
+            b"".join(
+                (directory / name).read_bytes()
+                for name in ("config.json", "diffusion_pytorch_model.safetensors.index.json")
+                if (directory / name).is_file()
+            )
+        ).hexdigest()
+        self.densified_linears: int | None = None
+        stored = self.read_flash_tensors(
+            [f"{p}{k}" for p in ("time_embedder.", _ENDPOINT_PREFIX) for k in _TIME_EMBEDDER_KEYS]
+        )
+        self.time_embedding = MiniMaxH3FlashTimeEmbedding(
+            time={k: stored[f"time_embedder.{k}"] for k in _TIME_EMBEDDER_KEYS},
+            endpoint={k: stored[_ENDPOINT_PREFIX + k] for k in _TIME_EMBEDDER_KEYS},
+            gate=self.flash_layout.gate,
+            width=self.flash_layout.padded_time_embed_dim,
+            freq_dim=int(self._flash_config["freq_dim"]),
+        )
+        for name, value, expected in (
+            ("video_shift", kwargs.get("video_shift"), VIDEO_SHIFT),
+            ("audio_shift", kwargs.get("audio_shift"), AUDIO_SHIFT),
+        ):
+            if value is not None and float(value) != expected:
+                raise ValueError(f"Flash grids were distilled at {name} {expected:g}, got {value}")
+        super().__init__(**kwargs)
+
+    @classmethod
+    def _base_partitions(cls, task: str) -> tuple[str, ...]:
+        return ("text_encoder", "vae", "audio_vae")
+
+    @classmethod
+    def create_pipeline(
+        cls,
+        *,
+        mesh_device: ttnn.MeshDevice,
+        weights_dir: str | os.PathLike | None = None,
+        flash_path: str | os.PathLike | None = None,
+        **kwargs,
+    ) -> MiniMaxH3FlashPipeline:
+        return super().create_pipeline(
+            mesh_device=mesh_device, weights_dir=weights_dir, flash_path=flash_path, **kwargs
+        )
+
+    def contract(self, num_forwards: int) -> MiniMaxH3HyperFlow:
+        if num_forwards not in FLASH_SIGMA_GRIDS:
+            raise ValueError(f"Flash samples {sorted(FLASH_SIGMA_GRIDS)} forwards, got {num_forwards}")
+        return MiniMaxH3HyperFlow(
+            version="flash",
+            gate=self.flash_layout.gate,
+            sigmas=FLASH_SIGMA_GRIDS[num_forwards],
+            video_shift=VIDEO_SHIFT,
+            audio_shift=AUDIO_SHIFT,
+        )
+
+    def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
+        if num_inference_steps is None:
+            num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
+        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _read_config(self, subfolder: str) -> dict:
+        if subfolder != self.transformer_subfolder:
+            return super()._read_config(subfolder)
+        config = {k: v for k, v in self._flash_config.items() if not k.startswith("_")}
+        return self.flash_layout.base_config(config)
+
+    def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
+        if subfolder != self.transformer_subfolder:
+            return super()._read_safetensors(subfolder)
+        from safetensors.torch import load_file
+
+        directory = self.flash_dir / self.flash_subfolder
+        index = json.loads((directory / "diffusion_pytorch_model.safetensors.index.json").read_text())
+        state: dict[str, torch.Tensor] = {}
+        for shard in sorted(set(index["weight_map"].values())):
+            state.update(load_file(str(directory / shard)))
+        factored = sum(key.endswith(".down.weight") for key in state)
+        state, _ = flash_state_to_base(state, self.flash_layout)
+        self.densified_linears = factored
+        logger.info(
+            f"flash {self.flash_subfolder}: {factored} factored linears densified, blocks "
+            f"{list(self.flash_layout.dropped_blocks)} dropped ({len(self.flash_layout.kept_blocks)} kept), "
+            f"time_embed_dim {self.flash_layout.time_embed_dim} -> {self.flash_layout.padded_time_embed_dim}"
+        )
+        return state
+
+    def _dit_weight_mode(self) -> str:
+        return f"{super()._dit_weight_mode()}_flash_{self.flash_subfolder}_{self._flash_digest[:12]}"
+
+    def read_flash_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
+        directory = self.flash_dir / self.flash_subfolder
+        index = directory / "diffusion_pytorch_model.safetensors.index.json"
+        weight_map = json.loads(index.read_text())["weight_map"]
+        tensors = {}
+        for key in keys:
+            with safe_open(str(directory / weight_map[key]), framework="pt", device="cpu") as handle:
+                tensors[key] = handle.get_tensor(key)
+        return tensors
+
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if endpoint is None:
+            raise ValueError("Flash has no single-time mode: every step needs its endpoints")
+        return self.time_embedding(timestep, endpoint), None
+
+    def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
+        if self._warming:
+            return super()._build_schedulers(num_inference_steps)
+        contract = self.contract(int(num_inference_steps) - 1)
+        scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
+        audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
+        scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.video_shift))
+        audio_scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.audio_shift))
+        return scheduler, audio_scheduler
+
+    def _step_endpoints(
+        self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return 1.0 - scheduler.sigmas[1:].float(), 1.0 - audio_scheduler.sigmas[1:].float()
+
+
+__all__ = [
+    "FLASH_DEFAULT_FORWARDS",
+    "FLASH_PATH_ENV",
+    "FLASH_SIGMA_GRIDS",
+    "FLASH_SUBFOLDERS",
+    "MiniMaxH3FlashLayout",
+    "MiniMaxH3FlashPipeline",
+    "MiniMaxH3FlashTimeEmbedding",
+    "compact_blocks",
+    "densify_lowrank",
+    "flash_state_to_base",
+    "pad_time_embed_dim",
+    "resolve_flash_dir",
+]
