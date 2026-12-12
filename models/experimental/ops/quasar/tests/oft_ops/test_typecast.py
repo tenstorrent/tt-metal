@@ -53,7 +53,6 @@ def _host_int(tt_tensor, shape):
 def test_typecast_bf16_to_uint32(ttnn_mesh_device, reset_seeds, shape):
     """Prescaled features (x * 2^20, non-negative) -> uint32. Integer-valued bf16 inputs: exact."""
     U.xfail_uint32_on_quasar()
-    U.xfail_int32_typecast_on_quasar()
     u32 = U.uint32_dtype()
     mesh = ttnn_mesh_device
     x = torch.randint(0, 2**20, shape).to(torch.bfloat16)  # bf16 rounding keeps them integers
@@ -77,7 +76,6 @@ def test_typecast_bf16_to_uint32(ttnn_mesh_device, reset_seeds, shape):
 def test_typecast_uint32_to_bf16(ttnn_mesh_device, reset_seeds, shape):
     """uint32 integral image -> bf16 (values kept below 2^31 so the int32 host view is exact)."""
     U.xfail_uint32_on_quasar()
-    U.xfail_int32_typecast_on_quasar()
     u32 = U.uint32_dtype()
     mesh = ttnn_mesh_device
     x = torch.randint(0, 2**30, shape, dtype=torch.int32)

@@ -143,15 +143,6 @@ def op(name: str, *, experimental: bool = False):
     return getattr(ttnn.experimental if experimental else ttnn, name)
 
 
-def xfail_int32_typecast_on_quasar() -> None:
-    """xfail on Quasar for an int32 ``ttnn.typecast`` (the uint32 stand-in).
-
-    bf16 -> int32 and int32 -> bf16 are wrong past a core's first tile: the Quasar typecast kernel's fp16
-    load / store modes misread a 32-bit Dest (#69020).
-    """
-    xfail_on_quasar("ttnn.typecast between bf16 and int32 is wrong past a core's first tile on Quasar (#69020)")
-
-
 def xfail_no_quasar_port(op_name: str) -> None:
     """xfail on Quasar for an op whose mainline factory builds legacy kernels and has no port yet."""
     xfail_on_quasar(f"{op_name} has no Quasar port: its mainline factory builds legacy DataMovementKernels")

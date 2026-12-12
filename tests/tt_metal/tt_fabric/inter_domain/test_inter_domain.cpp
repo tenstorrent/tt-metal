@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
@@ -28,10 +29,10 @@
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <internal/cluster.hpp>
 
@@ -167,13 +168,39 @@ std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t> packets_sent(
     return sent;
 }
 
+// The meshes whose cables `mesh` can send on: itself and its neighbours, or with VC1 pass-through every mesh of its
+// inter-mesh component.
+std::set<uint32_t> meshes_reached(const MeshGraph& mesh_graph, uint32_t mesh, bool pass_through) {
+    const auto& inter_mesh = mesh_graph.get_inter_mesh_connectivity();
+    std::set<uint32_t> reach{mesh};
+    std::vector<uint32_t> pending{mesh};
+    while (!pending.empty()) {
+        const uint32_t from = pending.back();
+        pending.pop_back();
+        if (from >= inter_mesh.size()) {
+            continue;
+        }
+        for (const auto& chip : inter_mesh[from]) {
+            for (const auto& [neighbour, _] : chip) {
+                if (reach.insert(*neighbour).second && pass_through) {
+                    pending.push_back(*neighbour);
+                }
+            }
+        }
+    }
+    return reach;
+}
+
 // Each domain is one process per mesh, or per host of a mesh, of the MGD; processes meet through files in
 // TT_INTER_DOMAIN_DIR.
-//   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable by the pair among
-//   those
-//     its mesh reaches (its own mesh's and its neighbours'): from the exit chip straight onto it, from its mesh VC0 to
-//     the exit chip, from a neighbour VC0 then VC1 across the boundary; landing on the peer's chip, then VC2 across its
-//     domain. A sending chip and cable at a time (Sanity), or all together (AllPairs).
+//   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable this mesh can reach.
+//     Without VC1 pass-through that is its own mesh and its neighbours. With pass-through (a domain whose meshes are
+//     more than one hop apart) it is every mesh in this mesh's inter-mesh component. The packet rides VC0 in the
+//     source mesh, VC1 through later meshes of the source domain to the cable, and VC2 across the destination domain.
+//     A chip that is itself this mesh's exit toward a farther cable injects on VC0 onto that inter-mesh link: the
+//     unicast map is local-deliver, and the next mesh's landing rebuilds it. An interior chip's packet reaches that
+//     same exit with a local-deliver map, and the edge router's exit_action turns it onto the same VC0 link.
+//     A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh (TT_METAL_FABRIC_TELEMETRY=1).
 enum class Mode { Sanity, AllPairs, Routes };
@@ -379,14 +406,11 @@ void run(Mode mode) {
             std::vector<uint64_t> to;
         };
         std::vector<Send> sends;
-        // the cables this mesh reaches: its own and its neighbours' (VC1 crosses one mesh boundary, as intermesh
-        // traffic does)
-        std::set<uint32_t> reach{my_mesh};
-        for (const auto& chip : mesh_graph.get_inter_mesh_connectivity()[my_mesh]) {
-            for (const auto& [neighbour, _] : chip) {
-                reach.insert(*neighbour);
-            }
-        }
+        // Cables this mesh can send on. VC1 crosses one mesh boundary unless pass-through is on, in which case it
+        // keeps crossing until the cable. Pass-through is the builder's choice for a domain more than one hop wide.
+        const bool pass_through =
+            control_plane.get_fabric_context().get_builder_context().requires_intermesh_vc_mesh_pass_through();
+        const auto reach = meshes_reached(mesh_graph, my_mesh, pass_through);
         std::vector<const Cable*> by_index;
         for (const auto& [_, cable] : cables) {
             if (reach.contains(cable.exit.mesh)) {
@@ -395,7 +419,11 @@ void run(Mode mode) {
         }
         if (by_index.empty()) {
             log_warning(
-                tt::LogTest, "domain {} mesh {}: no cable within one mesh boundary, sends nothing", *domain, my_mesh);
+                tt::LogTest,
+                "domain {} mesh {}: no cable {}, sends nothing",
+                *domain,
+                my_mesh,
+                pass_through ? "in this mesh's inter-mesh component" : "within one mesh boundary");
         }
         if (mode == Mode::Routes) {
             for (const auto& [_, cable] : cables) {
@@ -498,7 +526,7 @@ void run(Mode mode) {
                                  : "another mesh");
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(send.from)), std::move(single));
-                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+                distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
             }
         }
         for (auto& [_, programs] : waves) {
@@ -507,7 +535,7 @@ void run(Mode mode) {
                 workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
             }
             // not waited on until the checks: where a send stalls, the routers' counts show the link
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, false);
         }
         log_info(tt::LogTest, "domain {} mesh {} round {}: {} sends", *domain, my_mesh, round, sent.sent.size());
         write_file(mine(std::to_string(round) + ".sent"), to_text(sent));
@@ -650,7 +678,7 @@ void run(Mode mode) {
                 longest);
         }
         if (all_at_once) {
-            distributed::Finish(mesh->mesh_command_queue());
+            distributed::Finish(mesh->mesh_command_queue(0));
         }
         step("received");
 
@@ -1183,7 +1211,7 @@ TEST(InterDomain, RelayingPlanes) {
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(coord_of.at(pr.from_asic)), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
     };
     auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
         // its bytes land first: then the landing chip has forwarded every packet
@@ -1359,9 +1387,9 @@ TEST(InterDomain, RelayingPlanes) {
             };
             const std::tuple<uint64_t, uint32_t, uint32_t> port_channel{exit_asic, port.eth_chan, ~0u};
             add(port_channel, exit_asic, port.peer_asic, slot_base[i], std::nullopt, 0, through_port);
-            // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays into
-            // its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane (so what
-            // crosses the peer on an aux link's plane was split off).
+            // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays
+            // into its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane (so
+            // what crosses the peer on an aux link's plane was split off).
             for (const auto& [far, _] : peer_rx) {
                 if (far_only && !mine_routed[i].owned) {
                     break;
@@ -1412,7 +1440,7 @@ TEST(InterDomain, RelayingPlanes) {
                 node_of.at(asic));
             distributed::MeshWorkload workload;
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, true);
+            distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, true);
         }
         step("sent");
 
@@ -1497,8 +1525,8 @@ TEST(InterDomain, RelayingPlanes) {
             if (const char* want = std::getenv("TT_INTER_DOMAIN_EXPECT_Z_AUX"); want != nullptr && *want == '1') {
                 const bool z = std::any_of(to_other_chips.begin(), to_other_chips.end(), [&](const auto& kv) {
                     return std::any_of(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
-                        return get_inter_domain_port_asic(port) == kv.first.first &&
-                               port.eth_chan == kv.first.second && port.direction == RoutingDirection::Z;
+                        return get_inter_domain_port_asic(port) == kv.first.first && port.eth_chan == kv.first.second &&
+                               port.direction == RoutingDirection::Z;
                     });
                 });
                 EXPECT_TRUE(z) << "TT_INTER_DOMAIN_EXPECT_Z_AUX=1, but no Z aux link relayed a stream";

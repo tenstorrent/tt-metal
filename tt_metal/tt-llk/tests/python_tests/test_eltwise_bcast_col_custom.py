@@ -26,9 +26,9 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import (
-    flat_axes,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
@@ -91,11 +91,45 @@ class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
 # Tile shape of the srcA operand: 32x32 is a full tile (num_faces=4), 16x32 a "tiny tile" (one
 # face-row, num_faces=2). Shared with the perf module so the two sweeps stay aligned.
 BCAST_COL_CUSTOM_TILE_DIMENSIONS = [[32, 32], [16, 32]]
-# (ct_dim, num_blocks): ct_dim column tiles per dest section, num_blocks sections. Widths up to 8
-# fit one section; (8, 4) spans four, exercising dest bank switching in the custom pipeline.
-BCAST_COL_CUSTOM_BLOCK_SHAPES = [(ct_dim, 1) for ct_dim in range(1, 9)] + [(8, 4)]
+# (ct_dim, num_blocks): ct_dim column tiles per dest section, num_blocks sections. The multi-block
+# shapes fill a half-sync section (8 tiles at dest_acc=No, 4 at Yes) and span four, so each section
+# is reused and dest bank switching and the section clear are exercised at both Dest widths.
+BCAST_COL_CUSTOM_BLOCK_SHAPES = [(ct_dim, 1) for ct_dim in range(1, 9)] + [
+    (4, 4),
+    (8, 4),
+]
 # Each column tile is tile_rows x 32; srcA is one row of ct_dim * num_blocks tiles.
 _BCST_COL_RT_DIM = 1
+
+
+def get_bcast_col_custom_block_shapes(dest_acc):
+    """The shapes whose blocks fill at most one dest section, and a multi-block shape only when
+    it fills the section (the split the harness derives). dest_acc=No keeps (8, 4); dest_acc=Yes
+    halves the section to 4 tiles, which drops ct_dim above 4 and keeps (4, 4)."""
+    capacity = max_dest_tiles(dest_acc, DestSync.Half)
+    return [
+        (ct_dim, num_blocks)
+        for ct_dim, num_blocks in BCAST_COL_CUSTOM_BLOCK_SHAPES
+        if ct_dim <= capacity and (num_blocks == 1 or ct_dim == capacity)
+    ]
+
+
+def get_bcast_col_custom_ct_dims(dest_acc):
+    return list(
+        dict.fromkeys(
+            ct_dim for ct_dim, _ in get_bcast_col_custom_block_shapes(dest_acc)
+        )
+    )
+
+
+def get_bcast_col_custom_num_blocks(dest_acc, ct_dim):
+    return [
+        num_blocks
+        for ct, num_blocks in get_bcast_col_custom_block_shapes(dest_acc)
+        if ct == ct_dim
+    ]
+
+
 _CPP_SOURCE = "sources/eltwise_bcast_col_custom_test.cpp"
 
 
@@ -454,11 +488,12 @@ def _run_eltwise_bcast_col_custom(
         ]
     ),
     mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
-    dest_acc=[DestAccumulation.No],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     math_fidelity=ALL_MATH_FIDELITIES,
     broadcast_type=[BroadcastType.Column],
     tile_dimensions=BCAST_COL_CUSTOM_TILE_DIMENSIONS,
-    **flat_axes(("ct_dim", "num_blocks"), BCAST_COL_CUSTOM_BLOCK_SHAPES),
+    ct_dim=get_bcast_col_custom_ct_dims,
+    num_blocks=get_bcast_col_custom_num_blocks,
 )
 def test_eltwise_bcast_col_custom(
     formats,

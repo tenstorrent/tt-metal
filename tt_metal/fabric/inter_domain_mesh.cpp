@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -13,7 +14,7 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 #include <tt_stl/assert.hpp>
 
 namespace tt::tt_fabric {
@@ -192,6 +193,30 @@ InterDomainMesh make_inter_domain_mesh(const MeshGraph& workload, const std::vec
         }
     }
     TT_THROW("inter-domain: the links embed no grid over the domain's {} chips", links.size());
+}
+
+std::vector<DomainLink> links_on_planes(const std::vector<DomainLink>& links, size_t planes) {
+    std::map<std::pair<FabricNodeId, FabricNodeId>, std::vector<DomainLink>> by_pair;
+    for (const auto& l : links) {
+        by_pair[std::minmax(l.a, l.b)].push_back(l);
+    }
+    std::vector<DomainLink> kept;
+    for (auto& [pair, pair_links] : by_pair) {
+        TT_FATAL(
+            pair_links.size() >= planes,
+            "inter-domain: {} and {} have {} link(s), fewer than the fabric's {} routing planes",
+            pair.first,
+            pair.second,
+            pair_links.size(),
+            planes);
+        const FabricNodeId first = pair.first;
+        const auto chan = [first](const DomainLink& l) { return l.a == first ? l.a_chan : l.b_chan; };
+        std::sort(pair_links.begin(), pair_links.end(), [&](const DomainLink& x, const DomainLink& y) {
+            return chan(x) < chan(y);
+        });
+        kept.insert(kept.end(), pair_links.begin(), pair_links.begin() + static_cast<std::ptrdiff_t>(planes));
+    }
+    return kept;
 }
 
 InterDomainMesh embed_inter_domain_mesh(const std::map<FabricNodeId, std::set<FabricNodeId>>& links) {

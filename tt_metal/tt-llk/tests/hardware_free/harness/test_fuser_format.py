@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Fused sources must not depend on the host's clang-format when LLK_FUSER_FORMAT=0."""
+"""Fused sources are unformatted, so they do not depend on the host's clang-format, unless LLK_FUSER_FORMAT=1."""
 
 from __future__ import annotations
 
@@ -52,23 +52,39 @@ def fake_host(tmp_path, monkeypatch):
     return render
 
 
-def test_pinned_off_is_host_independent(fake_host, monkeypatch):
-    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+def test_default_is_unformatted_and_host_independent(fake_host):
     with_tool = fake_host(True, "a")
+    state_with_tool = kernel_generator.format_state()
     without_tool = fake_host(False, "b")
     assert with_tool == without_tool == list(SOURCES)
+    assert state_with_tool == kernel_generator.format_state() == "off"
+
+
+def test_pinned_off_matches_the_default(fake_host, monkeypatch):
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    assert fake_host(True, "a") == fake_host(False, "b") == list(SOURCES)
     assert kernel_generator.format_state() == "off"
 
 
-def test_default_formats_when_tool_present(fake_host):
-    assert fake_host(True, "a") != list(SOURCES)
-    assert fake_host(False, "b") == list(SOURCES)
-    assert kernel_generator.format_state() == "none"
+def test_format_on_request_formats_and_keys_on_the_version(fake_host, monkeypatch):
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "1")
+    formatted = fake_host(True, "a")
+    assert formatted != list(SOURCES)
+    assert all(out.startswith("// formatted") for out in formatted)
+    assert kernel_generator.format_state() == "on:clang-format version 0"
+
+
+def test_format_on_request_without_clang_format_is_an_error(fake_host, monkeypatch):
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "1")
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        RuntimeError, match="needs clang-format"
+    ):
+        fake_host(False, "a")
 
 
 def test_formatter_version_is_in_the_cache_key(tmp_path, monkeypatch):
     # Two clang-format versions, one source, one cache directory: the second must not reuse the first's output.
-    monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "1")
     outputs = []
     for version in ("1", "2"):
         tool_dir = tmp_path / f"v{version}"
@@ -200,9 +216,13 @@ def _hash_config(FuserConfig):
 
 def test_variant_id_follows_the_format_state(tmp_path, monkeypatch):
     # One artifacts dir, one case, LLK_FUSER_FORMAT flipped: the second run must not reuse the first's variant.
-    pinned = _variant_id(monkeypatch, tmp_path, "0")
-    assert pinned == _variant_id(monkeypatch, tmp_path, "0")
-    assert pinned != _variant_id(monkeypatch, tmp_path, None)
+    default = _variant_id(monkeypatch, tmp_path, None)
+    assert default == _variant_id(monkeypatch, tmp_path, "0")
+    tool_dir = _fake_formatter(tmp_path, "host", "0")
+    monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+    # The default does not depend on the host's clang-format; a request for formatting does.
+    assert default == _variant_id_on_path(monkeypatch, None)
+    assert default != _variant_id_on_path(monkeypatch, "1")
 
 
 def _fake_formatter(tmp_path, name, version):
@@ -291,13 +311,13 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
 
 
 def test_second_build_after_a_format_change_regenerates(tmp_path, monkeypatch):
-    # One artifacts dir: pinned off, then the default with a clang-format on PATH, then a newer clang-format.
+    # One artifacts dir: pinned off, then formatting requested with a clang-format on PATH, then a newer clang-format.
     artefacts = tmp_path / "artefacts"
     monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
     first_id, first_existed, first_done, first_src = _fused_build(
         tmp_path, monkeypatch, artefacts
     )
-    monkeypatch.delenv("LLK_FUSER_FORMAT")
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "1")
     tool_dir = _fake_formatter(tmp_path, "host", "0")
     monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
     second_id, second_existed, second_done, second_src = _fused_build(
@@ -321,14 +341,17 @@ def test_variant_id_follows_the_formatter_version(tmp_path, monkeypatch):
     for version in ("1", "2"):
         tool_dir = _fake_formatter(tmp_path, f"v{version}", version)
         monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
-        ids.append(_variant_id_on_path(monkeypatch))
+        ids.append(_variant_id_on_path(monkeypatch, "1"))
     assert ids[0] != ids[1]
 
 
-def _variant_id_on_path(monkeypatch):
+def _variant_id_on_path(monkeypatch, state):
     from fuser.fuser_config import FuserConfig
 
-    monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    if state is None:
+        monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
+    else:
+        monkeypatch.setenv("LLK_FUSER_FORMAT", state)
     config = _hash_config(FuserConfig)
     config.generate_variant_hash()
     return config.variant_id
