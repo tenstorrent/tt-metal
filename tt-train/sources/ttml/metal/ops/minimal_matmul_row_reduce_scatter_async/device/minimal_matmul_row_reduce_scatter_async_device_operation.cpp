@@ -30,8 +30,7 @@ void check_leading_dims_are_one(const ttnn::Shape& shape, std::string_view name)
     for (int i = 0; i < static_cast<int>(shape.rank()) - 2; ++i) {
         TT_FATAL(
             shape[i] == 1,
-            "{}: every dim of {} before the last two must be 1 (the rows are scattered as one [M, N] matrix), but dim "
-            "{} is {} (shape {}).",
+            "{}: every dim of {} before the last two must be 1, but dim {} is {} (shape {}).",
             kOp,
             name,
             i,
@@ -178,7 +177,19 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         x_shape.rank(),
         w_shape.rank(),
         buffer_shape.rank());
-    check_leading_dims_are_one(x_shape, "input");
+    // The input's dims before its last two are batch entries. They stack along its rows as stored: along M, or along
+    // K with transpose_a, where K of one entry must then be whole tiles.
+    uint32_t entries = 1;
+    for (int i = 0; i < static_cast<int>(x_shape.rank()) - 2; ++i) {
+        entries *= x_shape[i];
+    }
+    TT_FATAL(
+        !attrs.transpose_a || entries == 1 || x_shape[-2] % TILE_HEIGHT == 0,
+        "{}: with transpose_a the input's batch entries stack along K, so K of one entry ({}) must be a multiple of "
+        "{}",
+        kOp,
+        x_shape[-2],
+        TILE_HEIGHT);
     check_leading_dims_are_one(w_shape, "weight");
     check_leading_dims_are_one(buffer_shape, "persistent_buffer");
     // The factory takes the tile counts from the padded shapes.
@@ -190,7 +201,7 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
     const int n_dim = attrs.transpose_b ? -2 : -1;
     const int k_dim = attrs.transpose_b ? -1 : -2;
     const uint32_t M = x_shape[attrs.transpose_a ? -1 : -2];
-    const uint32_t K = x_shape[attrs.transpose_a ? -2 : -1];
+    const uint32_t K = attrs.transpose_a ? entries * x_shape[-2] : x_shape[-1];
     const uint32_t N = w_shape[n_dim];
     TT_FATAL(
         K == w_shape[k_dim],
@@ -212,11 +223,13 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         TILE_HEIGHT,
         attrs.ring_size * TILE_HEIGHT);
     TT_FATAL(N % TILE_WIDTH == 0, "N ({}) must be a multiple of {}", N, TILE_WIDTH);
-    // The buffer holds the whole product: every stripe's running sum passes through each device on its way.
+    // The buffer holds the whole product, the rows of every batch entry: every stripe's running sum passes through
+    // each device on its way.
+    const uint32_t product_rows = x.logical_volume() / K;
     TT_FATAL(
-        buffer_shape[-2] == M && buffer_shape[-1] == N,
+        buffer_shape[-2] == product_rows && buffer_shape[-1] == N,
         "persistent_buffer must hold the full [M, N] = [{}, {}] product, got [{}, {}]",
-        M,
+        product_rows,
         N,
         buffer_shape[-2],
         buffer_shape[-1]);
@@ -284,8 +297,14 @@ MinimalMatmulRowReduceScatterAsyncDeviceOperation::spec_return_value_t
 MinimalMatmulRowReduceScatterAsyncDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     const auto& x = tensor_args.input_tensor;
-    // [.., M / ring_size, N]: each device keeps its own stripe of the summed rows.
+    // [.., M / ring_size, N]: each device keeps its own stripe of the summed rows. With transpose_a the batch entries
+    // are part of K, so the output has none.
     ttnn::Shape output_shape(x.logical_shape());
+    if (attrs.transpose_a) {
+        for (int i = 0; i < static_cast<int>(output_shape.rank()) - 2; ++i) {
+            output_shape[i] = 1;
+        }
+    }
     output_shape[-2] = x.logical_shape()[attrs.transpose_a ? -1 : -2] / attrs.ring_size;
     output_shape[-1] = tensor_args.weight_tensor.logical_shape()[attrs.transpose_b ? -2 : -1];
     // Interleaved DRAM unless the caller asks for something else, whatever layout the input has.

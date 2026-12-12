@@ -44,7 +44,13 @@ inline BlockRegion block_region(uint32_t stripe, uint32_t mb, uint32_t nb, const
 
 // Reads `rows` rows of an in0 block ([M, K] tiles, a row after the other) for one K block. With transpose_a the tiles
 // come from a [K, M] tensor and are still transposed inside.
-template <uint32_t K_block_tiles, bool transpose_a, typename Accessor>
+template <
+    uint32_t K_block_tiles,
+    bool transpose_a,
+    uint32_t stripe_tiles,
+    uint32_t batch,
+    uint32_t ring_size,
+    typename Accessor>
 inline void read_in0_block(
     const Accessor& input,
     uint32_t cb_id,
@@ -58,6 +64,7 @@ inline void read_in0_block(
     CircularBuffer cb(cb_id);
     const uint32_t base = cb.get_write_ptr();
     for (uint32_t m = 0; m < rows; m++) {
+        const uint32_t row = mmrs::input_row<stripe_tiles, batch, ring_size>(row0 + m);
         uint32_t ptr = base + (m * K_block_tiles * tile_bytes);
         for (uint32_t i = 0; i < K_block_tiles; i++, ptr += tile_bytes) {
             const uint32_t k = k_start + i;
@@ -68,7 +75,7 @@ inline void read_in0_block(
                     input,
                     CoreLocalMem<uint32_t>(ptr),
                     tile_bytes,
-                    {.page_id = mmrs::input_page<transpose_a>(row0 + m, k, M_tiles, K_tiles)},
+                    {.page_id = mmrs::input_page<transpose_a>(row, k, M_tiles, K_tiles)},
                     {});
             }
         }
