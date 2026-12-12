@@ -223,6 +223,8 @@ class FuserConfig(TestConfig):
         if self.BUILD_MODE == BuildMode.PRODUCE:
             return
 
+        self.operand_registry.write_inputs_to_l1(self.TENSIX_LOCATION)
+
         logger.info("Running perf test for run type: {}", run_type.name)
         runs = []
         for run_index in range(run_count):
