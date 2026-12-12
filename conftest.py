@@ -141,10 +141,12 @@ class CIv2ModelDownloadUtils_:
 
         ci_data_dir = os.environ.get("TT_CI_DATA_DIR")
         if ci_data_dir:
-            ci_data_path = Path(ci_data_dir) / urlparse(endpoint).path.lstrip("/")
+            url_dirs = urlparse(endpoint).path.split("/")[1:-1]
+            ci_data_path = Path(ci_data_dir).joinpath(*[d for d in url_dirs if d])
             if ci_data_path.is_dir():
+                ci_data_base = Path(ci_data_dir).joinpath(*[d for d in url_dirs[:5] if d])
                 logger.info(f"Reading {model_path} from CI data directory {ci_data_path}, not from {endpoint}")
-                return ci_data_path
+                return ci_data_base / Path(model_path)
             logger.info(f"{ci_data_path} not found, downloading from {endpoint}")
 
         try:
