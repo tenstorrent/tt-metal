@@ -124,3 +124,42 @@ def test_padded_slice_block_sharded_offset_grid(device, origin, orientation_name
     )
     assert list(output.shape) == end
     _assert_same(output, src[..., : end[3]])
+
+
+@pytest.mark.parametrize("orientation_name, orientation", ORIENTATIONS, ids=[name for name, _ in ORIENTATIONS])
+@pytest.mark.parametrize("origin", ORIGINS)
+def test_padded_slice_tile_block_sharded_offset_grid(device, origin, orientation_name, orientation):
+    """TILE input with block-sharded output on an offset grid: shard indices are grid-relative."""
+    _skip_if_grid_too_small(device, origin)
+    start = [0, 0, 0, 0]
+    end = [1, 1, 64, 128]
+    step = [1, 1, 1, 1]
+    torch.manual_seed(_seed(origin, f"padded_slice_tile_{orientation_name}"))
+    # 32 extra rows past the slice end while keeping 4 width tiles across 2 shard columns (2 tiles/shard).
+    src = torch.randn((1, 1, 96, 128), dtype=torch.bfloat16)
+
+    interleaved = ttnn.from_torch(
+        src,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_mem_config = _block_sharded(origin, (32, 64), orientation)
+    preallocated = ttnn.from_torch(
+        torch.full(end, 9.0, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=output_mem_config,
+    )
+    output = ttnn.experimental.padded_slice(
+        interleaved,
+        start,
+        end,
+        step,
+        memory_config=output_mem_config,
+        output_tensor=preallocated,
+    )
+    assert list(output.shape) == end
+    _assert_same(output, src[..., : end[2], : end[3]])
