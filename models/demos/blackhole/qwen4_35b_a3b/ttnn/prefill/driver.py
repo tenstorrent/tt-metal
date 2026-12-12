@@ -135,6 +135,12 @@ def plan_chunks(
     while pos < n_tokens:
         end = min((pos // chunk + 1) * chunk, n_tokens, *[s for s in cuts if s > pos][:1])
         n = end - pos
+        if buckets:
+            if end != n_tokens and n not in buckets and not allow_pad_mid:
+                # D-633: a piece that ends mid-prompt (an off-grid resume's first chunk, a split at the tip record) runs as the largest built width that fits, the rest in the next iterations: every
+                # piece is an exact width, so no chunk is padded in the middle of the prompt (the widths are powers of two over ALIGN: any multiple of ALIGN decomposes exactly)
+                end = pos + max(w for w in buckets if w <= n)
+                n = end - pos
         pad = -(-n // ALIGN) * ALIGN
         if buckets:
             pad = next(w for w in buckets if w >= pad)  # exists: pad <= chunk <= buckets[-1]
@@ -440,6 +446,7 @@ class PrefillDriver:
         on_chunk: Callable | None = None,
         reserve_rows: int | None = None,
         on_reserve: Callable | None = None,
+        splits: Sequence[int] = (),
     ) -> PrefillResult:
         """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included.
 
@@ -458,7 +465,9 @@ class PrefillDriver:
         if start and vision is not None:
             raise ValueError("an image request cannot resume from the prefix cache")
         self.slots.fit(prompt.size, max_new_tokens)
-        plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows, start=start)  # validates ``start``
+        plan = plan_chunks(
+            prompt.size, self.chunk, self.slots.slot_rows, start=start, splits=splits
+        )  # validates ``start``; ``splits`` = the off-grid record positions (the tip record, D-633)
         binding = self.slots.bind(request_id, user)
         if self.pages is not None:
             try:

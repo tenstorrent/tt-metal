@@ -100,9 +100,13 @@ def test_off_grid_start_resyncs_to_the_cold_grid_and_pad_mid_needs_the_flag(monk
     )  # 4096 + 1280: first chunk to 8192 = 2816 rows (a multiple of 128: natural width, no pad)
     assert tup(p) == [(5376, 2816, 2816, False), (8192, 3808, 3840, True)]
     monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKETS)
-    with pytest.raises(ValueError, match="allow_pad_mid"):  # allow-pytest.raises: --confcutdir=tests
-        d.plan_chunks(12000, start=5376)  # 2816 -> bucket 4096 in the middle of the prompt
-    p = d.plan_chunks(12000, start=5376, allow_pad_mid=True)
+    p = d.plan_chunks(
+        12000, start=5376
+    )  # D-633: 2816 = 2048 + 512 + 256, every piece an exact built width (no pad in the middle)
+    assert tup(p) == [
+        (5376, 2048, 2048, False), (7424, 512, 512, False), (7936, 256, 256, False), (8192, 3808, 4096, True)
+    ]  # fmt: skip
+    p = d.plan_chunks(12000, start=5376, allow_pad_mid=True)  # the flag keeps the one padded piece (T1b, not wired)
     assert tup(p) == [(5376, 2816, 4096, False), (8192, 3808, 4096, True)]
     assert d.plan_chunks(5500, start=5376, allow_pad_mid=False)[0].last  # a single last chunk is padded as always
 
@@ -117,8 +121,9 @@ def test_splits_cut_the_cold_chunks_and_the_tip_split_of_a_prompt(monkeypatch):
     assert d.plan_chunks(9000, splits=(9000, 10000)) == d.plan_chunks(9000)  # entries >= n are ignored
     assert d.plan_chunks(9000, splits=(4096,)) == d.plan_chunks(9000)  # a split on a grid point changes nothing
     monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKETS)
-    with pytest.raises(ValueError, match="allow_pad_mid"):  # allow-pytest.raises: --confcutdir=tests
-        d.plan_chunks(n, splits=(tip,))  # the 768-row piece pads to 1024
+    q = d.plan_chunks(n, splits=(tip,))  # D-633: the 768-row piece runs as 512 + 256 (exact widths)
+    assert [(c.start, c.n_real, c.n_pad) for c in q][-3:] == [(8192, 512, 512), (8704, 256, 256), (8960, 40, 128)]
+    assert q[-1].last and not any(c.last for c in q[:-1])
     q = d.plan_chunks(n, splits=(tip,), allow_pad_mid=True)
     assert [(c.start, c.n_real, c.n_pad) for c in q][-2:] == [(8192, 768, 1024), (8960, 40, 128)]
     assert q[-1].last and not any(c.last for c in q[:-1])
@@ -159,3 +164,43 @@ def test_random_plans_tile_the_suffix_exactly_and_end_on_the_grid_a_split_or_n(b
             assert c.end % g == 0 or c.end in splits
         for c in plan:
             assert c.n_real <= g and c.n_pad >= c.n_real and c.n_pad % d.ALIGN == 0
+
+
+@pytest.mark.parametrize("start", [0, 128, 1280, 5376, 8064, 12160])
+@pytest.mark.parametrize("n", [9000, 16384 + 77, 40000])
+def test_tip_plan_tiles_the_prompt_with_exact_widths_and_a_chunk_end_at_the_tip(monkeypatch, start, n):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKETS)
+    tip = n // 128 * 128
+    if start >= n:
+        return
+    p = d.plan_chunks(n, start=start, splits=(tip,))
+    assert p[0].start == start and p[-1].end == n and p[-1].last
+    for a, b in zip(p, p[1:]):
+        assert a.end == b.start and a.n_real == a.n_pad  # every mid chunk is an exact built width
+    if tip > start and tip < n:
+        assert tip in [c.end for c in p]  # the tip record can be taken
+
+
+def test_e4m3_pool_refuses_a_dense_chunk_with_history_so_a_short_prompt_never_gets_a_tip_plan(monkeypatch):
+    """D-633 first AgentX run: a 739-token prompt resumed at its tip (640) ran a dense chunk with p0 > 0, whose history read does not exist on the fp8 pool (NotImplementedError = engine death)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import prefill_admissible
+
+    for k, v in (
+        ("QWEN4_PF_QSA_ROWS", "1"),
+        ("QWEN4_PAGED_IDX", "1"),
+        ("QWEN4_PAGED_IDX_V2", "1"),
+        ("QWEN4_KV_FMT", "e4m3"),
+    ):
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKETS)
+    assert "fp8_e4m3" in prefill_admissible(739, 1048576, start=640)  # resume in the dense regime
+    assert "fp8_e4m3" in prefill_admissible(
+        1500, 1048576, splits=(1408,)
+    )  # a tip split leaves a dense piece at p0 = 1024
+    assert prefill_admissible(739, 1048576) is None  # the cold chunk (p0 = 0) is fine
+    assert (
+        prefill_admissible(3000, 1048576, splits=(2944,)) is None
+    )  # 0..2048 dense at p0 = 0, the rest sparse (rows path)
+    assert prefill_admissible(5000, 1048576, start=4864, splits=(4992,)) is None
+    monkeypatch.setenv("QWEN4_KV_FMT", "bf16")
+    assert prefill_admissible(739, 1048576, start=640) is None  # the bf16 pool reads history

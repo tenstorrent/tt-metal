@@ -67,6 +67,7 @@ RING_CHIPS = (0, 1, 2, 3)
 DRAFT_ZERO_ENV = "QWEN4_DRAFT_ZERO"  # A12 (D-551): 1 = zero the draft chain's pages of a lane at admission (ttnn/draft_zero.py); default 0 = nothing changes
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 LANE_BOUND_ENV = "QWEN4_PREFIX_CACHE_LANE_BOUND_IDX"  # 1: the prefix cache runs on the per-lane index SLAB (no QWEN4_PAGED_IDX): a hit is valid only on the donor's lane with the slab untouched since its commit.  Set by window scripts only, never in a serving env
+TIP_ENV = "QWEN4_PREFIX_TIP"  # =1: PrefixCache(tip=True), D-633
 A12_ENV = "QWEN4_A12_DRAFT_ZERO"  # 1: device-side zero of the draft chain's new pages at admission (needs ``model.zero_draft_pages``); default 0 = nothing changes
 
 
@@ -449,6 +450,8 @@ class Qwen4MTPForCausalLM:
             arena_slots=slots,
             store=DeviceRecordStore(driver.backend, slots),
             grid=drv.grid_chunk(4096),
+            tip=os.environ.get(TIP_ENV, "0")
+            == "1",  # D-633: a record at the last full page of every prompt (off the grid): the next turn resumes there, not at the 4096 point below it
             slab_guard=os.environ.get(LANE_BOUND_ENV, "0")
             == "1",  # the per-lane index slab: a hit only where the lane still holds the chain
         )
@@ -714,6 +717,7 @@ class Qwen4MTPForCausalLM:
                     "[qwen4] bind call=%d row=%d/%d slot=%d lane=%d pair=%d n=%d digest=%s round=%d live_before=%s %.2f s",
                     self._calls, i + 1, N, slots[i], lane, lane // max(1, self.B // 2), len(ids_i), prompt_digest(ids_i), self.stats.rounds, live_before, time.perf_counter() - t1,
                 )  # fmt: skip
+                self._l1_note(f"after bind call={self._calls} n={len(ids_i)}")
                 if h is not None:
                     logger.info(
                         "[qwen4] prefix call=%d row=%d/%d lane=%d pair=%d n=%d hit=%d digest=%s",
@@ -879,10 +883,23 @@ class Qwen4MTPForCausalLM:
                     continue
                 tag = self._new_tag()
                 kw = {} if x is None else {"pin": x.pin}  # the hold's pinned chain becomes the lane's own references
-                pending[i] = (
-                    tag,
-                    self.prefix.begin(lane, ids, starts[i], self.context if x is None else x.tokens, req=tag, **kw),
-                )
+                h = self.prefix.begin(lane, ids, starts[i], self.context if x is None else x.tokens, req=tag, **kw)
+                if self.prefix.tip and (h.start % self.prefix.grid or self._offgrid(h)):
+                    # D-633: an off-grid resume / a tip split makes chunks the cold plan never has: replay the device preconditions of every piece on the host (a violation kills the engine); on a refusal
+                    # the row is opened again capped to the grid point below (the cold plan's own chunks)
+                    why = prefill_admissible(h.n, self.context, start=h.start, splits=self._offgrid(h))
+                    if why:
+                        logger.warning("[qwen4] tip plan refused for req=%s n=%d start=%d: %s", tag, h.n, h.start, why)
+                        self.prefix.abort(h)
+                        self.paged.release(lane)
+                        cap = h.start // self.prefix.grid * self.prefix.grid
+                        h = self.prefix.begin(
+                            lane, ids, min(starts[i], cap), self.context if x is None else x.tokens, req=tag
+                        )
+                        h.positions = [
+                            p for p in h.positions if p % self.prefix.grid == 0
+                        ]  # the cold plan's own chunks: no tip split for this request
+                pending[i] = (tag, h)
         except BaseException as e:
             for i, (_, h) in pending.items():
                 if h is not None:
@@ -892,6 +909,10 @@ class Qwen4MTPForCausalLM:
                 raise Qwen4RequestError(f"no KV pages for lane {lane}: {e}") from e
             raise
         return pending
+
+    def _offgrid(self, h):
+        """D-633: the record positions of ``h`` that are off the 4096 grid (the tip) = the extra chunk ends of its plan."""
+        return tuple(p for p in h.positions if p % self.prefix.grid) if self.prefix is not None else ()
 
     def _zero_fresh(self, b, fresh):
         """The driver's ``on_reserve(binding, fresh)`` for ``QWEN4_DRAFT_ZERO=1``: ``fresh`` = ``PagedKV.take_fresh`` = the logical pages [lo, hi) newly mapped (None: none; static slab: the lane's whole slot) -> b5's
@@ -907,6 +928,25 @@ class Qwen4MTPForCausalLM:
         tag = f"s{self._seq}"
         self._seq += 1
         return tag
+
+    def _l1_note(self, what, dump=False):
+        """D-631 diagnostic: L1 / L1_SMALL allocator state per bank (a prefill program whose static CBs end above the lowest L1 buffer kills the engine); ``dump``: the allocator's buffer list into QWEN4_L1_DUMP_DIR."""
+        if self.io is None:
+            return
+        try:
+            import ttnn
+
+            l1 = ttnn.get_memory_view(self.io.mesh, ttnn.BufferType.L1)
+            sm = ttnn.get_memory_view(self.io.mesh, ttnn.BufferType.L1_SMALL)
+            logger.info(
+                "[qwen4] L1 %s: allocated %d B/bank, free %d B, largest free block %d B; l1_small allocated %d B",
+                what, l1.total_bytes_allocated_per_bank, l1.total_bytes_free_per_bank, l1.largest_contiguous_bytes_free_per_bank, sm.total_bytes_allocated_per_bank,
+            )  # fmt: skip
+            if dump:
+                d = os.environ.get("QWEN4_L1_DUMP_DIR", "/tmp")
+                ttnn.dump_device_memory_state(self.io.mesh, f"{d}/l1dump_{int(time.time())}_")
+        except Exception as e:  # diagnostic only
+            logger.warning("[qwen4] L1 note failed: %s", e)
 
     def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
         """``h`` = the open ``PrefixCache`` handle of a row ``_begin_rows`` already reserved the lane for (``tag`` = the one it was opened under); it is committed when the prefill succeeds, aborted when it fails.  ``reserve`` =
@@ -928,6 +968,7 @@ class Qwen4MTPForCausalLM:
                 start=h.start,
                 restore=lambda b: self.prefix.restore(h, b),
                 on_chunk=lambda b, end: self.prefix.on_chunk(h, end, b),
+                splits=self._offgrid(h),
             )
         if self._a12 is not None:
             kw["on_reserve"] = self._a12  # A12: after every page of the lane is mapped, before any chunk
@@ -946,6 +987,10 @@ class Qwen4MTPForCausalLM:
             logger.error(
                 "[qwen4] prefill FAILED: lane %d n=%d tag=%s round=%d", lane, len(ids), tag, self.stats.rounds
             )  # D-339: a raising persist_guard / device error names its lane and width
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as _qp
+
+            logger.error("[qwen4] last pre-indexer L1 probe: %s", _qp.L1_LAST[0])
+            self._l1_note("at the prefill failure", dump=True)
             raise
         self._tags[lane] = tag
         if h is not None:

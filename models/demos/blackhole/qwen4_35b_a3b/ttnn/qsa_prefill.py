@@ -34,6 +34,35 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_rows as rw
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import DTYPES, dm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_stock import DRAM, TILE, _rope, _u32, sparse_kv_format
 
+L1_LAST: list = [None]  # D-631 diagnostic: (tag, allocated B/bank, largest free block) at the latest pre-indexer probe
+_L1_MIN: list = [None]
+_L1_DUMPS: list = [0]
+
+
+def _l1_probe(mesh, tag: str) -> None:
+    """D-631: the indexer's static CBs end at 174016 and any L1 buffer at the region bottom kills the engine.  Record the L1 allocator state before the call; an allocation above the lowest one
+    seen (the persistent decode L1) is logged and, twice per process, dumped (QWEN4_L1_DUMP_DIR) so the live buffer is named while it is still alive.
+    """
+    try:
+        v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        a, big = v.total_bytes_allocated_per_bank, v.largest_contiguous_bytes_free_per_bank
+        L1_LAST[0] = (tag, a, big)
+        if _L1_MIN[0] is None or a < _L1_MIN[0]:
+            _L1_MIN[0] = a
+        if a > _L1_MIN[0]:
+            print(
+                f"[qwen4] L1 ANOMALY before indexer {tag}: allocated {a} B/bank (base {_L1_MIN[0]}), largest free block {big}",
+                flush=True,
+            )
+            if _L1_DUMPS[0] < 2:
+                _L1_DUMPS[0] += 1
+                ttnn.dump_device_memory_state(
+                    mesh, f"{os.environ.get('QWEN4_L1_DUMP_DIR', '/tmp')}/l1pre_{int(time.time())}_{_L1_DUMPS[0]}_"
+                )
+    except Exception as e:  # diagnostic only
+        print(f"[qwen4] L1 probe failed: {e}", flush=True)
+
+
 DENSE_CTX = 2051  # last context length whose selection is "everything"
 MASK_NEG = -1.0e9
 BIG = float(2**30)  # exactly representable in bf16
@@ -183,6 +212,12 @@ def chunk_violation(
     if (paged_idx.enabled() if page_aligned is None else page_aligned) and p0 % paged_idx.PAGE:
         return f"paged index: chunk start {p0} is not a multiple of {paged_idx.PAGE} (one index page = 32 compressed blocks)"
     if p0 + t <= DENSE_CTX:
+        if p0 > 0 and os.environ.get("QWEN4_KV_FMT", "bf16") == "e4m3":
+            # D-633: the dense regime attends over the lane's history through ``_read_history`` (``ttnn.embedding`` over a bf16 pool); the e4m3 pool has no reader (R1 kv_gather_rows is not built) and the chunk raises
+            # NotImplementedError, which kills the engine (the tip record's first AgentX run: a 739-token prompt resumed at 640)
+            return (
+                f"dense chunk at p0 {p0} (+{t}) must read its history from the fp8_e4m3 pool: no reader is built (R1)"
+            )
         return None  # dense regime: no indexer / topk
     block_rows = ctx // ratio + TILE  # T of the index cache (QsaShape.block_rows)
     if rows_enabled() if rows is None else rows:
@@ -1250,7 +1285,12 @@ class QsaPrefill:
             if whole
             else ttnn.slice(iqr, (0, 0, blk.a, 0), (1, s.idx_heads, blk.a + blk.n, s.idx_dim), memory_config=DRAM)
         )
+        if iq.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            # D-631: ``indexer_score_dsa`` allocates its [n, rows] scores with q's memory config; an L1 q (small tail chunks) puts them in L1, where n = 256 at ~117K rows (3 row pages per bank) fills the region down
+            # to the allocator base and the op's static CBs (end 174016) clash with it at enqueue, killing the engine
+            iq = ttnn.to_memory_config(iq, DRAM)
         key, slot = (ch.idx, user) if stage is None else (stage, None)
+        _l1_probe(self.dev, f"p0={p0} a={blk.a} n={blk.n} kvl={kvl}")
         sc = ttnn.experimental.indexer_score_dsa(
             iq,
             key,
