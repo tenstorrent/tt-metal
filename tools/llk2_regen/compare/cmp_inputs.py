@@ -7,9 +7,11 @@ Usage: imported by compare.py / timing.py / case files; `python cmp_inputs.py` r
 
 An input spec is a dict:
   {"shape": [1, 1, 256, 256], "dtype": "bfloat16",
-   "dist": "normal" | "uniform" | "lognormal" | "constant" | "arange" | "reduce_scaler" | <preset>,
+   "dist": "normal" | "uniform" | "lognormal" | "constant" | "arange" | "reduce_scaler" | "recip_table" | <preset>,
    "params": {...},                      # mean/std, lo/hi, value, ... (defaults below)
    "special": {"fraction": 0.01, "values": ["nan", "inf", "-inf", "zero", "-zero", "denorm", "max", "-max"]}}
+recip_table: a float32 tensor whose TILE-layout words read in L1 order (tile by tile, face by face, row by row) are
+1/1, 1/2, 1/3, ... (IEEE float32 divisions): a reciprocal lookup table a kernel reads by address (Welford).
 Presets (realistic ranges): activation = normal(0, 1); weight = normal(0, 0.02); positive = uniform(0.1, 4);
 logits = normal(0, 3); small = normal(0, 1e-3); unit = uniform(-1, 1).
 reduce_scaler: tt-metal's reduce scaler tile (prepare_reduce_scaler): row 0 of every 16x16 face = params.value, the
@@ -84,6 +86,23 @@ def canon_dtype(name: str) -> str:
         raise ValueError(f"unknown dtype {name!r}; known {sorted(DTYPE_ALIASES)}") from None
 
 
+def _recip_table(shape: list[int]) -> torch.Tensor:
+    """Host tensor whose tilized words, in L1 order, are 1/(i + 1)."""
+    *lead, h, w = shape
+    if h % 32 or w % 32:
+        raise ValueError(f"recip_table: shape {shape} must be whole 32x32 tiles")
+    n = int(torch.tensor(shape).prod())
+    vals = torch.ones(n, dtype=torch.float32) / torch.arange(1, n + 1, dtype=torch.float32)
+    r = torch.arange(h).reshape(h, 1)
+    c = torch.arange(w).reshape(1, w)
+    tile = (r // 32) * (w // 32) + c // 32
+    face = ((r % 32) // 16) * 2 + (c % 32) // 16
+    word = tile * 1024 + face * 256 + (r % 16) * 16 + c % 16
+    lead_n = n // (h * w)
+    idx = torch.arange(lead_n).reshape(lead_n, 1, 1) * (h * w) + word.reshape(1, h, w)
+    return vals[idx].reshape(shape)
+
+
 def generate(spec: dict, seed: int, index: int) -> torch.Tensor:
     """Host tensor (float32, or int32 for integer formats) for input `index` of a comparison."""
     shape = [int(s) for s in spec["shape"]]
@@ -110,6 +129,8 @@ def generate(spec: dict, seed: int, index: int) -> torch.Tensor:
     elif dist == "reduce_scaler":
         x = torch.zeros(shape)
         x[..., ::16, :] = float(params.get("value", 1.0))
+    elif dist == "recip_table":
+        x = _recip_table(shape)
     elif dist == "randint":
         x = torch.randint(int(params.get("lo", 0)), int(params.get("hi", 100)), shape, generator=g, dtype=torch.int32)
     else:
