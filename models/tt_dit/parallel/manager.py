@@ -896,18 +896,14 @@ class CCLManager:
         )
 
     def _usable(self, topology):
-        # Per mesh axis, `topology` (None: the fabric's own) if it can run there, else its fallback
-        # (Ring -> Linear, Torus -> Mesh): what the ops pick.
-        if topology is None and ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED:
-            # No fabric topology to read: get_fabric_topology throws (control_plane.cpp:3185).
-            return [ttnn.Topology.Linear] * self.mesh_device.shape.dims()
-        # TODO: drop the probe once ttnn.get_usable_topology takes a mesh device (follow-up).
-        probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
-        usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
-        ttnn.deallocate(probe)
-        # Per-axis CCLs run Ring or Linear: a 2-D fabric's Torus is a ring on that axis, its Mesh a line.
-        to_axis = {ttnn.Topology.Torus: ttnn.Topology.Ring, ttnn.Topology.Mesh: ttnn.Topology.Linear}
-        return [to_axis.get(t, t) for t in usable]
+        # Per mesh axis: Ring where the fabric wraps that axis and `topology` (None: the fabric's own) allows a
+        # ring, else Linear. Per-axis CCLs run only Ring or Linear.
+        fabric = ttnn.get_fabric_config(self.mesh_device)
+        ring_ok = topology in (None, ttnn.Topology.Ring, ttnn.Topology.Torus)
+        return [
+            ttnn.get_axis_topology(self.mesh_device, fabric, axis) if ring_ok else ttnn.Topology.Linear
+            for axis in range(self.mesh_device.shape.dims())
+        ]
 
     def set_topology(self, op, topology, mesh_axis):
         if self._usable(topology)[mesh_axis] != topology:

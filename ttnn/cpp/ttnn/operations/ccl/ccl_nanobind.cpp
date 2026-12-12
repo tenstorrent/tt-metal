@@ -75,6 +75,35 @@ void bind_common(nb::module_& mod) {
         )doc");
 
     mod.def(
+        "get_axis_topology",
+        [](const tt::tt_metal::distributed::MeshDevice& mesh_device,
+           tt::tt_fabric::FabricConfig fabric_config,
+           uint32_t cluster_axis) { return ttnn::ccl::get_axis_topology(mesh_device, fabric_config, cluster_axis); },
+        nb::arg("mesh_device"),
+        nb::arg("fabric_config"),
+        nb::arg("cluster_axis"),
+        R"doc(
+            Resolve the CCL topology (Ring or Linear) for one axis of the mesh device.
+
+            Returns ``Ring`` only when ``fabric_config`` wraps ``cluster_axis`` (``FABRIC_1D_RING``, or a 2-D torus
+            config that names that axis) and the closing link along that axis is wired on this mesh; otherwise
+            ``Linear``. Unlike ``get_usable_topology`` it needs no tensor.
+
+            Args:
+                mesh_device (ttnn.MeshDevice): The mesh device the CCL runs on.
+                fabric_config (ttnn.FabricConfig): The fabric configuration, from ``ttnn.get_fabric_config``.
+                cluster_axis (int): Cluster axis the CCL operates along.
+
+            Returns:
+                ttnn.Topology: ``Ring`` or ``Linear``.
+
+            Example:
+                >>> import ttnn
+                >>> topology = ttnn.get_axis_topology(mesh_device, ttnn.get_fabric_config(mesh_device), 1)
+                >>> output = ttnn.reduce_scatter(input_tensor, dim=3, cluster_axis=1, topology=topology)
+        )doc");
+
+    mod.def(
         "get_num_links",
         [](const tt::tt_metal::distributed::MeshDevice& mesh_device, const std::optional<size_t>& cluster_axis) {
             TT_FATAL(
