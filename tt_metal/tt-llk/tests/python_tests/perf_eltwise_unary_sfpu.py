@@ -21,7 +21,7 @@ from helpers.llk_params import (
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
-from test_eltwise_unary_sfpu import eltwise_unary_sfpu
+from test_eltwise_unary_sfpu import CUMSUM_SWEEP, RAND_SWEEP, eltwise_unary_sfpu
 
 _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Abs,
@@ -444,6 +444,41 @@ def test_perf_eltwise_unary_sfpu_quick_gelu(
     perf_report, formats, mathop, dest_acc, input_dimensions
 ):
     _extra_slice_run(perf_report, formats, mathop, dest_acc, False, input_dimensions)
+
+
+# Cumsum (cumsum_tile: a whole-tile column scan, RC_custom) and Rand (rand_tile_init's seed, then
+# rand_tile per face) are outside the registry-driven main sweep; these slices measure their
+# functional sweeps. Cumsum runs first = true, so every tile clears its carried column sums.
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(**CUMSUM_SWEEP)
+def test_perf_eltwise_unary_sfpu_cumsum(
+    perf_report, formats, mathop, dest_acc, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        unpacks_to_dest(formats.input_format, dest_acc),
+        input_dimensions,
+    )
+
+
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(**RAND_SWEEP)
+def test_perf_eltwise_unary_sfpu_rand(
+    perf_report, formats, mathop, dest_acc, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        unpacks_to_dest(formats.input_format, dest_acc),
+        input_dimensions,
+    )
 
 
 # clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:
