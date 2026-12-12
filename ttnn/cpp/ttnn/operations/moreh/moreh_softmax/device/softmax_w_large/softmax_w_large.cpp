@@ -6,6 +6,7 @@
 // fp32_dest_acc_en path (this factory sets the compute KernelSpec opt_level to O3, matching legacy).
 // At -O2 GCC fails to constant-fold the LLK addrmod SETC16 inline-asm immediate in this larger fp32 TU
 // and JIT aborts with "impossible constraint in 'asm'"; at O3 it folds and no source workaround is needed.
+// See tenstorrent/tt-metal#67145.
 
 #include "ttnn/operations/moreh/moreh_softmax/device/moreh_softmax_device_operation.hpp"
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
