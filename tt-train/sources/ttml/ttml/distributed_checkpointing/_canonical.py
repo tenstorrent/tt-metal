@@ -368,9 +368,6 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             seen_keys[lt.key] = name
             info = lt.info
             check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
-            if info.dtype not in LOGICAL_DTYPES:
-                supported = ", ".join(sorted(LOGICAL_DTYPES))
-                raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {info.dtype}")
             if (
                 arr.ndim > len(info.canonical_shape)
                 or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
