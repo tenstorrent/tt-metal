@@ -55,13 +55,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     {
         // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
         START_PERF_MEASURE("REINIT")
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     {
@@ -122,7 +122,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_math_matmul_init_no_mop_<MATH_FIDELITY, THROTTLE_LEVEL>(
-            TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /* partial_face */, 0 /* transpose */, CT_DIM, RT_DIM);
+            TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /* partial_face */, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         PROFILER_SYNC();
@@ -132,10 +132,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // without re-recording the replay/MOP. The TILE_LOOP below runs on the reinitialized state.
         START_PERF_MEASURE("REINIT")
 #ifdef ARCH_BLACKHOLE
-        matmul_configure_addrmod_reinit<MATH_FIDELITY, THROTTLE_LEVEL>(false /* transpose */);
+        matmul_configure_addrmod_reinit<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES);
         math::reset_counters(p_setrwc::SET_ABD_F);
 #else
-        matmul_reinit_no_mop<MATH_FIDELITY, THROTTLE_LEVEL>(false /* transpose */, CT_DIM, RT_DIM);
+        matmul_reinit_no_mop<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
 #endif
         PROFILER_SYNC();
     }
