@@ -229,6 +229,7 @@ DB_SCHEMA = [
     Column("num_chunks", "int64", True, "configuration"),
     Column("num_rows", "int64", True, "configuration"),
     Column("reinit_after_copy", "bool", True, "configuration"),
+    Column("reinit_per_block", "bool", True, "configuration"),
     Column("scale_flags", "string", True, "configuration"),
     Column("seg_base", "int64", True, "configuration"),
     Column("sort_direction", "string", True, "configuration"),

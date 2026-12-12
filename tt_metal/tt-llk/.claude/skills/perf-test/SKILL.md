@@ -246,7 +246,10 @@ skips the Dest clear and always packs bank 0, so part of the gap to
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
 - Uninit calls (`_llk_unpack_tilize_uninit_...`) go after the `TILE_LOOP`
-  zone, for every run type.
+  zone, for every run type. The exception is a template axis that measures
+  production's per-block init/uninit cadence (`REINIT_PER_BLOCK` in
+  `unpack_tilize_test.cpp`): it brackets each block inside `TILE_LOOP` and
+  skips the trailing uninit.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 

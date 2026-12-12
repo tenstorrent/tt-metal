@@ -61,11 +61,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 std::uint32_t read_offset = 0;
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; ++i)
                 {
+                    // REINIT_PER_BLOCK brackets every block row with init and uninit, as kernels that
+                    // call tilize_init / tilize_block / tilize_uninit per block do.
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_tilize_init_wrapper_(
+                            formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, face_r_dim, false /* narrow_tile */, num_faces);
+                    }
                     const std::uint32_t tile_row_addr = is_perf ? L1_ADDRESS(PERF_INPUT_A + (i % 8) * 0x1000) : L1_ADDRESS(buffer_A[read_offset]);
                     for (std::uint32_t j = 0; j < BLOCK_CT_DIM; ++j)
                     {
                         _llk_unpack_tilize_wrapper_(
                             tile_row_addr, j, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, face_r_dim, num_faces, false /*narrow_tile*/);
+                    }
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
                     }
                     read_offset += BLOCK_CT_DIM;
                 }
@@ -73,7 +84,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
+    // With REINIT_PER_BLOCK the loop already ran the uninit; PACK_ISOLATE skips the loop.
+    if constexpr (!REINIT_PER_BLOCK || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+    {
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
+    }
 }
 
 #endif

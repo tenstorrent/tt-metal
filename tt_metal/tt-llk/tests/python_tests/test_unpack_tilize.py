@@ -33,6 +33,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     TEST_FACE_DIMS,
     TILE_COUNT,
+    UNPACK_TILIZE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
 from helpers.tile_constants import get_tile_params
@@ -94,6 +95,18 @@ UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS = (
         for rt_dim, ct_dim in [(2, 4), (4, 2), (4, 4), (8, 1), (1, 8), (8, 8)]
     ]
 )
+
+# Per-block reinit (tilize_init / tilize_block / tilize_uninit around every block row): the
+# float formats of the row-major tilize call sites, up to 4 block rows of 1, 4 and 8 tiles.
+UNPACK_TILIZE_REINIT_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+UNPACK_TILIZE_REINIT_INPUT_DIMENSIONS = [
+    [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
+    for rt_dim in range(1, 5)
+    for ct_dim in (1, 4, 8)
+]
 
 # Int32 tilizes straight into Dest at either Dest width.
 UNPACK_TILIZE_INT_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
@@ -208,6 +221,24 @@ def test_unpack_tilize_float32_lossless(
 
 
 @parametrize(
+    formats=UNPACK_TILIZE_REINIT_FORMATS,
+    dest_acc=unpack_tilize_float_dest_acc,
+    input_dimensions=UNPACK_TILIZE_REINIT_INPUT_DIMENSIONS,
+)
+def test_unpack_tilize_reinit_per_block(
+    formats,
+    dest_acc,
+    input_dimensions,
+):
+    unpack_tilize(
+        formats,
+        dest_acc=dest_acc,
+        input_dimensions=input_dimensions,
+        reinit_per_block=True,
+    )
+
+
+@parametrize(
     formats=input_output_formats([DataFormat.Int32]),
     dest_acc=UNPACK_TILIZE_INT_DEST_ACC,
     input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
@@ -264,6 +295,7 @@ def unpack_tilize(
     dest_acc=None,
     tile_dimensions=None,
     input_dimensions=None,
+    reinit_per_block=False,
     *,
     is_perf=False,
     perf_report=None,
@@ -329,6 +361,7 @@ def unpack_tilize(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
+            UNPACK_TILIZE_REINIT_PER_BLOCK(reinit_per_block),
         ],
         "runtimes": [
             generate_input_dim(
