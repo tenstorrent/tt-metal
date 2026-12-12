@@ -263,7 +263,10 @@ skips the Dest clear and always packs bank 0, so part of the gap to
   thread.
 - Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone
   after `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
-  thread, for every run type. See the zone rules above.
+  thread, for every run type. See the zone rules above. The exception is a
+  template axis that measures production's per-block init/uninit cadence
+  (`REINIT_PER_BLOCK` in `unpack_tilize_test.cpp`): it brackets each block
+  inside `TILE_LOOP` and skips the trailing uninit.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 
