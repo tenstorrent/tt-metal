@@ -268,6 +268,22 @@ class WanPipelineConfig:
         )
 
 
+def parallel_overrides(mesh_shape, *, sp_axis: int, tp_axis: int) -> dict[str, object]:
+    """`WanPipelineConfig.default` keywords for sequence parallel on `sp_axis` and tensor parallel on
+    `tp_axis`: the DiT is split sp x tp, the VAE height over tp and width over sp, the encoder over tp.
+
+    For `WanPipeline.create_pipeline(config_overrides=...)`, with the mesh axes a test or the perf
+    harness picks.
+    """
+    shape = tuple(mesh_shape)
+    sp, tp = (shape[sp_axis], sp_axis), (shape[tp_axis], tp_axis)
+    return {
+        "dit_parallel_config": DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
+        "vae_parallel_config": VaeHWParallelConfig.from_tuples(height=tp, width=sp),
+        "encoder_parallel_config": EncoderParallelConfig.from_tuple(tp),
+    }
+
+
 @dataclass
 class TransformerState:
     model: WanTransformer3DModel

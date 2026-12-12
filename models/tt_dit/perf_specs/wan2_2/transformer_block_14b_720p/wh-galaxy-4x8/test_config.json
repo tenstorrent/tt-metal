@@ -1,0 +1,31 @@
+{
+  "note": "test_transformer_wan.py::test_wan_transformer_block 14b-720p",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "transformer_block"
+  },
+  "accuracy_mode": {},
+  "machine_spec": "wh-galaxy-4x8",
+  "input_spec": {
+    "case": "14b-720p",
+    "T": 21,
+    "H": 90,
+    "W": 160,
+    "prompt_seq_len": 512,
+    "seed": 0,
+    "block": 0
+  },
+  "output_spec": {
+    "kind": "tensor",
+    "timing": {
+      "warmup_runs": 1,
+      "timed_runs": 3
+    }
+  },
+  "perf_spec": {
+    "time.total_s": {
+      "gate": "report",
+      "unit": "s"
+    }
+  }
+}

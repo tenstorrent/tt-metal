@@ -8,12 +8,12 @@ import os
 from pathlib import Path
 
 import numpy as np
-import torch
 from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.pipelines.wan.pipeline_wan_i2v import center_crop_to_aspect
+from models.tt_dit.utils import video_checks
+from models.tt_dit.utils.fractal import create_fractal_image  # noqa: F401 -- re-exported for the tests
 
 
 # A photo from the repo, so CI needs no download. 2048x1365, so the pipeline center-crops it to each
@@ -144,31 +144,18 @@ def check_timings(measured, limits, label):
     ]
 
 
-def create_fractal_image(width: int, height: int) -> Image.Image:
-    """Deterministic synthetic conditioning image for the I2V tests (no image file needed in CI)."""
-    c = np.linspace(-2.0, 1.0, width)[None, :] + 1j * np.linspace(-1.5, 1.5, height)[:, None]
-    z = np.zeros_like(c)
-    img = np.zeros(c.shape, dtype=np.uint8)
-    for i in range(32):
-        z = z * z + c
-        img[(img == 0) & (np.abs(z) > 2)] = 255 - 8 * i
-    return Image.fromarray(np.dstack((img, np.roll(img, width // 10, 1), np.roll(img, height // 10, 0))), "RGB")
-
-
 def check_output_sanity(frames, *, num_frames, height, width, log=True):
     """Guard against a distributed pipeline that 'runs' but emits corrupt/blank/frozen frames.
 
     Cheap, reference-free statistical checks (shape, finiteness, range, spatial variance, temporal
-    motion) -- not a full quality gate. Thresholds sit well below any real video so they only fire
-    on genuinely broken output, never on run-to-run noise.
+    motion) -- not a full quality gate. The statistics and floors are `utils.video_checks`, which the
+    perf harness reports as its sanity metrics.
 
     Args:
         frames: video array/tensor of shape (num_frames, height, width, 3), uint8, batch dim removed.
         num_frames, height, width: expected output geometry.
     """
-    if isinstance(frames, torch.Tensor):
-        frames = frames.cpu().numpy()
-    frames = np.asarray(frames)
+    frames = video_checks.as_frames(frames)
 
     # Geometry: the distributed VAE decode must produce the full requested video.
     expected_shape = (num_frames, height, width, 3)
@@ -182,15 +169,16 @@ def check_output_sanity(frames, *, num_frames, height, width, log=True):
     assert 0 <= vmin and vmax <= 255, f"Output outside uint8 range: [{vmin}, {vmax}]"
 
     # Not a flat/blank buffer (all-black or a single constant colour) -- a common corruption mode.
-    global_std = float(frames.std())
-    assert global_std > 1.0, f"Output has near-zero variance (std={global_std:.3f}); frames look blank/corrupt"
+    global_std = video_checks.frame_std(frames)
+    assert (
+        global_std > video_checks.MIN_STD
+    ), f"Output has near-zero variance (std={global_std:.3f}); frames look blank/corrupt"
 
     # Temporal motion: the video must animate, not repeat one static frame.
-    # int16 cast avoids uint8 wraparound in the difference.
-    mean_frame_delta = float(np.abs(np.diff(frames.astype(np.int16), axis=0)).mean())
+    mean_frame_delta = video_checks.mean_frame_delta(frames)
     assert (
-        mean_frame_delta > 0.5
-    ), f"Consecutive frames are near-identical (mean delta={mean_frame_delta:.3f}); video appears frozen/static"
+        mean_frame_delta is not None and mean_frame_delta > video_checks.MIN_MEAN_FRAME_DELTA
+    ), f"Consecutive frames are near-identical (mean delta={mean_frame_delta}); video appears frozen/static"
 
     if log:
         logger.info(
@@ -199,14 +187,14 @@ def check_output_sanity(frames, *, num_frames, height, width, log=True):
         )
 
 
-def check_first_frame_matches_seed(frames, *, seed_image, width, height, pcc_floor=0.3):
+def check_first_frame_matches_seed(frames, *, seed_image, width, height, pcc_floor=video_checks.MIN_FIRST_FRAME_PCC):
     """Seed-agnostic correctness signal for I2V: decoded frame 0 must resemble the seed image.
 
     The pipeline conditions frame 0 on the seed image (VAE-encodes it into the first latent frame),
     so the decoded first frame must strongly resemble the seed. This catches a broken
     image-conditioning path, and unlike VBench it works regardless of seed content (fractal or
     natural). VAE round-trip + denoising means it won't be pixel-identical, so we gate on
-    correlation, not equality.
+    correlation, not equality (`utils.video_checks.first_frame_pcc`).
 
     Args:
         frames: decoded video array/tensor, shape (num_frames, height, width, 3), batch dim removed.
@@ -217,14 +205,9 @@ def check_first_frame_matches_seed(frames, *, seed_image, width, height, pcc_flo
             conditioning path (near-zero correlation); a healthy round-trip correlates well above it.
             Tighten once real values are observed.
     """
-    f0 = frames[0]
-    if isinstance(f0, torch.Tensor):
-        f0 = f0.cpu().numpy()
-    f0 = np.asarray(f0).astype(np.float64)
-    seed = center_crop_to_aspect(seed_image.convert("RGB"), width, height).resize((width, height))
-    seed = np.asarray(seed).astype(np.float64)
-    assert f0.shape == seed.shape, f"frame-0 shape {f0.shape} != seed shape {seed.shape}"
-    pcc = float(np.corrcoef(f0.ravel(), seed.ravel())[0, 1])
+    first = video_checks.as_frames(frames)[0]
+    assert first.shape[:2] == (height, width), f"frame-0 shape {first.shape} != ({height}, {width}, 3)"
+    pcc = video_checks.first_frame_pcc(frames, seed_image)
     logger.info(f"I2V frame-0 vs seed-image correlation (PCC) = {pcc:.4f}")
     assert pcc > pcc_floor, (
         f"Decoded frame 0 barely correlates with the seed image (PCC={pcc:.3f}); "

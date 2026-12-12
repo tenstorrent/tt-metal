@@ -1,0 +1,9 @@
+{
+  "quality.psnr": {
+    "low": 35.0,
+    "unit": "dB"
+  },
+  "quality.pcc": {
+    "low": 0.99
+  }
+}

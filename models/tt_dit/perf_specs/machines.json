@@ -1,0 +1,79 @@
+{
+  "_note": "Machines a perf spec can name in machine_spec. ci_run_type is the BenchmarkData run_type CI reports under.",
+  "cpu": {
+    "arch": "cpu",
+    "system": "host",
+    "mesh_shape": null,
+    "topology": null
+  },
+  "bh-qb-2x2": {
+    "arch": "blackhole",
+    "system": "quietbox_2",
+    "mesh_shape": [
+      2,
+      2
+    ],
+    "topology": "linear",
+    "ci_run_type": "BH_QB"
+  },
+  "wh-t3k-2x4": {
+    "arch": "wormhole_b0",
+    "system": "t3k",
+    "mesh_shape": [
+      2,
+      4
+    ],
+    "topology": "linear",
+    "ci_run_type": "WH_T3K"
+  },
+  "bh-lb-2x4": {
+    "arch": "blackhole",
+    "system": "loudbox",
+    "mesh_shape": [
+      2,
+      4
+    ],
+    "topology": "linear",
+    "ci_run_type": "BH_LB"
+  },
+  "wh-galaxy-4x8": {
+    "arch": "wormhole_b0",
+    "system": "galaxy",
+    "mesh_shape": [
+      4,
+      8
+    ],
+    "topology": "ring",
+    "ci_run_type": "WH_GLX"
+  },
+  "bh-galaxy-4x8": {
+    "arch": "blackhole",
+    "system": "galaxy",
+    "mesh_shape": [
+      4,
+      8
+    ],
+    "topology": "ring",
+    "ci_run_type": "BH_GLX"
+  },
+  "bh-galaxy-4x8-line": {
+    "arch": "blackhole",
+    "system": "galaxy",
+    "mesh_shape": [
+      4,
+      8
+    ],
+    "topology": "linear",
+    "ci_run_type": "BH_GLX"
+  },
+  "bh-quad-4x32": {
+    "arch": "blackhole",
+    "system": "quad_galaxy",
+    "mesh_shape": [
+      4,
+      32
+    ],
+    "topology": "ring",
+    "ci_run_type": "BH_QG"
+  }
+}

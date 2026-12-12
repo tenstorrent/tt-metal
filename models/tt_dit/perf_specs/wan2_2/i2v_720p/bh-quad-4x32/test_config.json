@@ -1,0 +1,94 @@
+{
+  "note": "test_performance_wan.py bh_4x32sp1tp0 resolution_720p i2v, cached as WanPipelineConfig.default caches i2v",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "i2v_dbcache_default",
+    "dbcache": {
+      "high_noise": {
+        "Fn_compute_blocks": 1,
+        "Bn_compute_blocks": 0,
+        "residual_diff_threshold": 0.12,
+        "max_continuous_cached_steps": 2,
+        "warmup_interval": 2,
+        "taylorseer_order": 1,
+        "cfg_diff_compute_separate": true,
+        "max_warmup_steps": 4,
+        "max_cached_steps": 8
+      },
+      "low_noise": {
+        "Fn_compute_blocks": 1,
+        "Bn_compute_blocks": 0,
+        "residual_diff_threshold": 0.12,
+        "max_continuous_cached_steps": 2,
+        "warmup_interval": 2,
+        "taylorseer_order": 1,
+        "cfg_diff_compute_separate": true,
+        "max_warmup_steps": 2,
+        "max_cached_steps": 20
+      }
+    }
+  },
+  "machine_spec": "bh-quad-4x32",
+  "input_spec": {
+    "case": "i2v-720p",
+    "task": "i2v",
+    "prompt": "A close-up of a beautiful butterfly landing on a flower, wings gently moving in the breeze.",
+    "seeds": [
+      42
+    ],
+    "width": 1280,
+    "height": 720,
+    "num_frames": 81,
+    "num_inference_steps": 40,
+    "image": {
+      "generator": "fractal"
+    }
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.058,
+      "high": 0.29,
+      "unit": "s"
+    },
+    "time.denoising_s": {
+      "low": 24.0,
+      "high": 59.0,
+      "unit": "s"
+    },
+    "time.vae_s": {
+      "low": 0.28,
+      "high": 1.2,
+      "unit": "s"
+    },
+    "time.total_s": {
+      "low": 25.0,
+      "high": 62.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (i2v, 4x32, 720, bh)"
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    },
+    "sanity.first_frame_pcc": {
+      "low": 0.3,
+      "gate": "report",
+      "note": "check_first_frame_matches_seed floor; never gated on the fractal seed"
+    }
+  }
+}

@@ -1,0 +1,112 @@
+{
+  "note": "test_performance_wan.py 2x4_sp0tp1_bf8_lofi resolution_480p t2v",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "all_bf8_lofi",
+    "quant": {
+      "self_attn_qkv": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_q": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_kv": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_out": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ffn_ff1": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ffn_ff2": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "self_attn_out": {
+        "weight_dtype": "bfloat16",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ring_sdpa": {
+        "input_dtype": "bfloat8_b",
+        "math_fidelity": "HiFi2",
+        "fp32_dest_acc": false
+      }
+    },
+    "dbcache": null
+  },
+  "machine_spec": "wh-t3k-2x4",
+  "input_spec": {
+    "case": "t2v-480p",
+    "task": "t2v",
+    "prompt": "A close-up of a beautiful butterfly landing on a flower, wings gently moving in the breeze.",
+    "seeds": [
+      42
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.0,
+      "high": 0.1,
+      "unit": "s"
+    },
+    "time.denoising_s": {
+      "low": 0.0,
+      "high": 800.0,
+      "unit": "s"
+    },
+    "time.vae_s": {
+      "low": 0.0,
+      "high": 9.0,
+      "unit": "s"
+    },
+    "time.total_s": {
+      "low": 0.0,
+      "high": 850.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 2x4, 480, wh)"
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    }
+  }
+}
