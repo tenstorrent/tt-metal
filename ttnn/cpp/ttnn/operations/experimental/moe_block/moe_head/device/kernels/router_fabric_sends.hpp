@@ -49,7 +49,7 @@ struct RouterLogitsStreamArgs {
     uint32_t arrival_zone_address;       // the owner's router cores' arrival zone ("arr")
     uint32_t arrival_counter_address;    // their arrival counters: 16 B a slot
     uint32_t tiles_per_sub_block;        // a sub-block's fp32 tiles
-    uint32_t fp32_tiles_per_packet;      // a packet's fp32 tiles
+    uint32_t packet_bytes;               // a packet's payload: the fabric's, 64 B aligned (a sub-block's bytes split)
     uint32_t handoff_target;             // a sub-block's hand-off word when it is in
     uint32_t sub_block_slots;            // sub-block slots a unit: core i in slot i % slots, then core i + slots told
     uint32_t slot_free_address;          // a router core's slot-free word of this direction: 16 B a unit
@@ -73,7 +73,7 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
     args.arrival_zone_address = moe_block_args::arg(arg_index++);
     args.arrival_counter_address = moe_block_args::arg(arg_index++);
     args.tiles_per_sub_block = moe_block_args::arg(arg_index++);
-    args.fp32_tiles_per_packet = moe_block_args::arg(arg_index++);
+    args.packet_bytes = moe_block_args::arg(arg_index++);
     args.handoff_target = moe_block_args::arg(arg_index++);
     args.sub_block_slots = moe_block_args::arg(arg_index++);
     args.slot_free_address = moe_block_args::arg(arg_index++);
@@ -88,7 +88,10 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 struct RouterLogitsStream {
     const RouterLogitsStreamArgs& args;
     uint32_t unit = 0, core = 0;
+    uint32_t routed_unit = 0xFFFFFFFFu;  // (the unit the header is routed to: a route a unit, not a packet)
 
+    // the header was routed elsewhere (tell_started): route it again at the next packet
+    void forget_route() { routed_unit = 0xFFFFFFFFu; }
     bool done() const { return unit >= args.num_units; }
     // send what is ready; blocking: until everything is sent
     template <typename Connection, typename Header>
@@ -112,40 +115,39 @@ struct RouterLogitsStream {
             }
             const uint32_t core_noc = args.cores[core], noc_x = moe_head_port_words::kNocX.get(core_noc),
                            noc_y = moe_head_port_words::kNocY.get(core_noc);
-            const uint32_t tiles = args.tiles_per_sub_block, packet_tiles_max = args.fp32_tiles_per_packet;
+            // (a sub-block is contiguous at both ends: split into whole payloads, not whole tiles - at a 6 KB payload
+            // a tile a packet would leave a third of each empty)
+            const uint32_t sub_block_bytes = args.tiles_per_sub_block * moe_block_tiles::kFp32TileBytes;
             const uint32_t source_address =
-                args.partials_address +
-                ((unit * args.sub_block_slots + core % args.sub_block_slots) * tiles) * moe_block_tiles::kFp32TileBytes;
-            const uint32_t destination_address =
-                args.arrival_zone_address + unit_slot * tiles * moe_block_tiles::kFp32TileBytes;
-            for (uint32_t first_tile = 0; first_tile < tiles; first_tile += packet_tiles_max) {
-                const uint32_t packet_tiles =
-                    tiles - first_tile < packet_tiles_max ? tiles - first_tile : packet_tiles_max;
-                const uint64_t destination_noc_address =
-                    get_noc_addr(noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kFp32TileBytes);
+                args.partials_address + (unit * args.sub_block_slots + core % args.sub_block_slots) * sub_block_bytes;
+            const uint32_t destination_address = args.arrival_zone_address + unit_slot * sub_block_bytes;
+            for (uint32_t offset = 0; offset < sub_block_bytes; offset += args.packet_bytes) {
+                const uint32_t bytes =
+                    sub_block_bytes - offset < args.packet_bytes ? sub_block_bytes - offset : args.packet_bytes;
+                const uint64_t destination_noc_address = get_noc_addr(noc_x, noc_y, destination_address + offset);
                 noc_async_writes_flushed();  // (the header's previous packet has left)
-                (void)fabric_set_unicast_route(
-                    header,
-                    static_cast<uint16_t>(moe_head_port_words::kLogitsUnitChipId.get(unit_word)),
-                    static_cast<uint16_t>(mesh_id));
-                if (first_tile + packet_tiles_max >= tiles) {
+                if (routed_unit != unit) {
+                    (void)fabric_set_unicast_route(
+                        header,
+                        static_cast<uint16_t>(moe_head_port_words::kLogitsUnitChipId.get(unit_word)),
+                        static_cast<uint16_t>(mesh_id));
+                    routed_unit = unit;
+                }
+                if (offset + bytes >= sub_block_bytes) {
                     header->to_noc_fused_unicast_write_atomic_inc(
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                             destination_noc_address,
                             get_noc_addr(noc_x, noc_y, args.arrival_counter_address + 16 * unit_slot),
                             1,
                             true},
-                        packet_tiles * moe_block_tiles::kFp32TileBytes);
+                        bytes);
                 } else {
                     header->to_noc_unicast_write(
-                        tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address},
-                        packet_tiles * moe_block_tiles::kFp32TileBytes);
+                        tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address}, bytes);
                 }
                 connection.wait_for_empty_write_slot();
                 connection.send_current_slot_non_blocking(
-                    source_address + first_tile * moe_block_tiles::kFp32TileBytes,
-                    packet_tiles * moe_block_tiles::kFp32TileBytes,
-                    reinterpret_cast<uint32_t>(header));
+                    source_address + offset, bytes, reinterpret_cast<uint32_t>(header));
             }
             if (core + args.sub_block_slots < args.num_cores) {  // (the slot's next core may write it once it left)
                 noc_async_writes_flushed();

@@ -1290,6 +1290,29 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
                 )
 
+    def test_every_model_uses_per_run_shm_names_in_ci(self):
+        """In CI every model names its service and ring after the run, so a leftover on a shared host can't block it."""
+        sc1 = dict(config="sc1", hosts=self.SC4_HOSTS[:1])
+        legs = (
+            ("kimi_k3_sc1", "kimi_k3", sc1),
+            ("kimi_k3_packed_sc1", "kimi_k3", {**sc1, "args": ["--variant", "packed"]}),
+            ("kimi_k3_1_sc4", "kimi_k3_1", dict(hosts=self.SC4_HOSTS)),
+            ("mistral4_sc1", "mistral4", {}),
+        )
+        for service_prefix, model, kwargs in legs:
+            with self.subTest(service_prefix):
+                extra_env = {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+                result, records = self.run_harness(model, extra_env=extra_env, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                service_id = f"{service_prefix}_123_2"
+                self.assertEqual(runner["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(producer["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(
+                    runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
+                )
+
     def test_glm54_keeps_default_shm_names_outside_ci_and_takes_a_callers(self):
         result, records = self.run_harness("glm54")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

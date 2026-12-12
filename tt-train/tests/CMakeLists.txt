@@ -129,14 +129,14 @@ target_compile_options(ttml_tests PRIVATE -fPIC)
 tt_reuse_precompile_headers(ttml_tests ttml_pch)
 install(TARGETS ttml_tests RUNTIME COMPONENT ttml-validation)
 
-# Suppress false-positive -Wnonnull from xtensor internals on GCC < 13.
-# At -O3, GCC over-inlines xbroadcast::has_linear_assign and wrongly flags std::equal as null.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
+# GCC emits a false -Wnonnull for the std::equal in xtensor's xbroadcast::has_linear_assign.
+# This is GCC bug 105705, which is open and has no fixed release.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set_source_files_properties(
         ops/binary_ops_bw_test.cpp
         PROPERTIES
             COMPILE_OPTIONS
-                "-Wno-nonnull"
+                "-Wno-error=nonnull"
     )
 endif()
 

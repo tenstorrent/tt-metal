@@ -155,10 +155,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
             )
         self.model.media_embedding_reader = self.media_embedding_reader
-        traced = self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
-        logger.info(
-            f"Kimi media splice traced: one {traced.height}-row table per chip, staged in place before each replay"
-        )
+        self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
+        logger.info("Kimi media splice traced: one fixed table per chip, staged in place before each replay")
 
     def _arm_media(self, media_refs) -> bool:
         """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
