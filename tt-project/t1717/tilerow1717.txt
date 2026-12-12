@@ -1,0 +1,36 @@
+ladders: pipeline_minimax_h3 (imported)
+request: 1344x768, 243 frames (10 s), text 997 rows, latent 48x84, first+last picture anchors; sp_factor 8 (4x8) / 32 (quad); max_mixed_tiles 16
+audio ref  seq len cond vid cond aud | rung 4x8 rung quad | mixed@4x8 tile_rows | dyn pad mixed tile_rows | mixed@quad tile_rows | build s
+------------------------------------------------------------------------------------------------------------------------------------------
+   4.46 s    76757     2016      358 |    76800     86016 |         6      True |   76800     6      True |          4      True |   0.039
+      5 s    76799     2016      400 |    76800     86016 |         6      True |   76800     6      True |          4      True |   0.023
+    6.5 s    76919     2016      520 |    90368     86016 |         6      True |   77056     6      True |          4      True |   0.038
+   7.29 s    76983     2016      584 |    90368     86016 |         6      True |   77056     6      True |          4      True |   0.017
+      8 s    77039     2016      640 |    90368     86016 |         6      True |   77056     6      True |          4      True |   0.027
+     none    76399     2016        0 |    76800     86016 |         5      True |   76544     5      True |          3      True |   0.016
+frames 243, latent frames 72, target audio latents 405 (assumed 10 s = 243 frames)
+tilerow_remap host time at the 4x8 rung, per row above: 1 ms, 1 ms, 0 ms, 0 ms, 0 ms, 0 ms
+
+rung on the 4x8 ladder, audio reference 1.0 to 10.0 s in 0.5 s steps
+    L  seq len rung 4x8 tile_rows@rung tile_rows@dyn
+    1    76479    76800           True          True
+  1.5    76519    76800           True          True
+    2    76559    76800           True          True
+  2.5    76599    76800           True          True
+    3    76639    76800           True          True
+  3.5    76679    76800           True          True
+    4    76719    76800           True          True
+  4.5    76759    76800           True          True
+    5    76799    76800           True          True
+  5.5    76839    90368           True          True
+    6    76879    90368           True          True
+  6.5    76919    90368           True          True
+    7    76959    90368           True          True
+  7.5    76999    90368           True          True
+    8    77039    90368           True          True
+  8.5    77079    90368           True          True
+    9    77119    90368           True          True
+  9.5    77159    90368           True          True
+   10    77199    90368           True          True
+4x8 rung changes: ['5 -> 5.5 s: 76800 -> 90368']
+tile_rows flips on the grid: none
