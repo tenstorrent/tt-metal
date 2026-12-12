@@ -13,8 +13,8 @@
 
 # For max allowed timeout refer to .github/time_budget.yaml
 
-- name: CI-ONLY Wan2.2-T2V-A14B 480p op profile with LLK 2.0 on (checkpoint ab)
-  # CI EXPERIMENT BRANCH ONLY (LLK 2.0 regen checkpoint ab branch, not for merge): device time per op of the 480p T2V
+- name: CI-ONLY Wan2.2-T2V-A14B 480p op profile with LLK 2.0 on (checkpoint c)
+  # CI EXPERIMENT BRANCH ONLY (LLK 2.0 regen checkpoint c branch, not for merge): device time per op of the 480p T2V
   # perf test on the 2x2 mesh with LLK 2.0 on (TT_LLK2=1), so the 2.0 ring SDPA, dit_rmsnorm and line_reduction
   # kernels get their first device times on the real 4-chip ring. The trace hook stays on, so trace_to_kernels.py /
   # trace_phase_share.py join this run's device data with its own kernel ids. Run on the Ivan-compiler branch; the

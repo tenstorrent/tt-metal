@@ -1635,7 +1635,8 @@
   budget_type: e2e
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
-  # CI-ONLY (LLK 2.0 regen checkpoint 'ab' branch, not for merge): one QB2 job checks the whole model with LLK 2.0.
+  # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): one QB2 job checks the whole model with LLK 2.0 and
+  # takes the final measurement (run branch 131bbd6d82, stage 6 ended).
   # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
   #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
   #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
@@ -1645,12 +1646,17 @@
   #    After each leg's perf + VBench step, the pipeline test (2x2 linear fsdp1 480p; its CLIP mean >= 30 gate prints
   #    "CLIP scores: ... mean=" into the leg; its one-clip VBench gate off with RUN_VBENCH=0, as main does on Blackhole)
   #    with the leg's TT_LLK2.
+  #    Then the leg's final measurement (LLK Study protocol): 2 separate processes of the same perf test at the same
+  #    config (480p, 81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
+  #    videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), no VBench. With WAN_FINAL_LABEL=<leg> and
+  #    WAN_FINAL_PROC=<n> the test prints one "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total="
+  #    line per timed video (seconds) instead of its results table, so these runs never overwrite the leg's rows.
   # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
   # Dropped: the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2 runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
   # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
   # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
-  # tt-smi -r before a perf or pipeline step that follows a new failure). The job fails if any unit, perf, VBench or
-  # pipeline (CLIP) step failed.
+  # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
+  # VBench, pipeline (CLIP) or final-measurement step failed.
   cmd: |
     unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
@@ -1703,6 +1709,12 @@
       reset_if_failed "pipeline_$lab"
       run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
         -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
+      # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
+      for P in 1 2; do
+        reset_if_failed "final_${lab}_p$P"
+        run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
+          WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      done
     done
     # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
     python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
@@ -1713,8 +1725,9 @@
   model_family: Wan
   skus:
     bh_quietbox_2:
-      # CI-ONLY: unit tests (at most 60 min) + two legs (perf test with 5 videos, VBench scoring and the pipeline test;
-      # main's 115-min QB2 timeout covers one such leg). The job itself is capped at GitHub's 360-min default.
+      # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
+      # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
+      # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
       timeout: 330
       tier: 1
       release_ready: true
