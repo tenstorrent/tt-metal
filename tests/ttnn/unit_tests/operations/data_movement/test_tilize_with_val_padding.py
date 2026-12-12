@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import os
 import pytest
 import torch
 import ttnn
@@ -804,13 +803,7 @@ def test_tilize_with_val_padding_unaligned_row_width(device, input_shape, output
 # path corrupts odd rows when the block is a single column tile (ct_dim == 1), so that
 # case is rejected by the op guard (tt-llk narrow 8-bit tilize bug).
 # Uses the multicore reader (production path); the single-core reader is broken legacy.
-# Runs on Blackhole hardware only: it is a Blackhole-specific path, and the simulator does
-# not implement the 8-bit tensix elementwise/unpack ops it exercises
-# (UnimplementedFunctionality: tensix_elw_op src_fmt=10).
-@pytest.mark.skipif(
-    not is_blackhole() or bool(os.environ.get("TT_METAL_SIMULATOR")),
-    reason="FP8_E4M3 tilize runs only on Blackhole hardware (not implemented in the simulator)",
-)
+@pytest.mark.skipif(not is_blackhole(), reason="FP8_E4M3 tilize runs only on Blackhole")
 def test_tilize_with_val_padding_fp8_unaligned_row_width(device):
     """FP8_E4M3 tilize_with_val_padding where the row byte size (width × 1) is not a
     multiple of 4: verifies that padding is written exactly and real data is preserved."""

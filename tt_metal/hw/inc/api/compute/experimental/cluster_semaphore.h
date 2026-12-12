@@ -21,7 +21,7 @@ namespace ckernel {
  *
  * Backed by cluster semaphore register `index`, a 16-bit counter. The kernel picks the index
  * (0..TENSIX_GLOBAL_SEM_USER_COUNT - 1; 27-31 are reserved); the host does not allocate it.
- * Unsupported on ttsim, which does not model these registers.
+ * Unsupported on ttsim, which refuses its take-by-read and post-by-write register accesses.
  *
  *  - One producer and one consumer per semaphore. The waits are reads, then up() or down() is a separate
  *    access, so a second producer or consumer could act in between. Each register access is atomic; up(n) with

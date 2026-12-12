@@ -455,6 +455,10 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
     if (!is_quasar && params.assert_type == dev_msgs::DebugAssertHwFault) {
         GTEST_SKIP() << "HW Fault tests only run on Quasar";
     }
+    if (params.assert_type == dev_msgs::DebugAssertHwFault &&
+        MetalContext::instance().rtoptions().is_ttsim_simulator()) {
+        GTEST_SKIP() << "ttsim stops at the first hardware fault by design";
+    }
     this->RunTestOnDevice(
         [&params](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
             RunTest(fixture, mesh_device, params.processor, params.assert_type, params.hw_assert_cause);
