@@ -40,6 +40,59 @@ struct ConnectivityValidationConfig {
     bool fail_on_warning = false;
 };
 
+// Host-side QSFP-DD module reset of missing links, run on every retrain iteration before the
+// ERISC link reset. Each MPI rank resets only the cages on its own host, through the tt-qsfp
+// tool from the tt-syseng-diag package (>= 0.2.0; IPMI I2C, needs passwordless sudo for ipmitool).
+struct QsfpModuleResetConfig {
+    bool enabled = false;
+    std::string tool_path = "tt-qsfp";    // bare name is resolved through PATH
+    uint32_t settle_seconds = 1;          // cluster-wide wait after all hosts reset their modules
+    uint32_t tool_timeout_seconds = 120;  // per tool invocation (one per UBB)
+    bool dry_run = false;                 // forwards --dry-run to the tool
+    // Run the tool through `ssh <this host>` instead of directly. Needed when this process runs
+    // inside a container as an unprivileged uid: the host's sudo rules (often from SSSD/LDAP) are
+    // not visible in there, but passwordless ssh to every host already is an mpirun precondition.
+    bool via_ssh = false;
+};
+
+// One QSFP-DD cage on the local host: UBB (tray) 1..4 and port 1..14.
+struct QsfpCage {
+    uint32_t tray_id = 0;
+    uint32_t port_id = 0;
+    auto operator<=>(const QsfpCage&) const = default;
+};
+
+// Outcome of one module reset on one cage. The first seven mirror tt-qsfp's per-port error_code
+// (ok, failed, not_present, bus_fault, bmc_timeout, ipmi_unavail, not_supported) and its exit
+// status 0..7; the rest describe the tool invocation itself.
+enum class QsfpResetResult {
+    Ok,               // module reset and confirmed back (exit 0 / "ok")
+    Failed,           // port answered but the reset did not take (exit 1 / "failed")
+    NotPresent,       // cage is empty (exit 3 / "not_present")
+    BusFault,         // board or bus fault (exit 4 / "bus_fault")
+    BmcTimeout,       // BMC did not answer (exit 5 / "bmc_timeout")
+    IpmiUnavailable,  // ipmitool or passwordless sudo missing on the host (exit 6 / "ipmi_unavail")
+    NotSupported,     // module does not advertise the feature (exit 7 / "not_supported")
+    UsageError,       // bad argument (exit 2)
+    TimedOut,         // the invocation hit --qsfp-reset-timeout-s (exit 124 from timeout(1))
+    SshFailed,        // --qsfp-reset-via-ssh and ssh itself failed (exit 255)
+    ToolError,        // could not start the tool, no parsable output, or an unknown exit code
+};
+
+const char* to_string(QsfpResetResult result);
+
+// True for outcomes that will not change within a run (tool missing, sudo/ipmitool missing, bad
+// arguments): the caller stops invoking the tool on this host instead of repeating the failure.
+bool is_permanent_qsfp_reset_failure(QsfpResetResult result);
+
+// Per-cage tally across the retrain iterations of one run.
+struct QsfpCageResetStats {
+    uint32_t attempts = 0;
+    uint32_t ok = 0;
+    QsfpResetResult last = QsfpResetResult::ToolError;
+    std::string last_detail;  // tool's "detail" for the last non-ok outcome, empty when last == Ok
+};
+
 // ============================================================================
 // Utility Functions
 // ============================================================================
@@ -89,6 +142,31 @@ std::vector<EthChannelIdentifier> collect_retrained_link_identifiers(
 void log_link_retrain_summary(
     const std::unordered_map<EthChannelIdentifier, uint32_t>& link_retrain_counts,
     uint32_t total_retrain_iterations,
+    const std::filesystem::path& output_path);
+
+// QSFP-DD cages on this host that carry a local endpoint of a missing link. On-board (TRACE) and
+// unknown ports have no module and are skipped. Sorted, deduplicated.
+std::vector<QsfpCage> collect_local_qsfp_cages(
+    const tt_metal::AsicTopology& missing_topology, const PhysicalSystemDescriptor& physical_system_descriptor);
+
+// Outcome and the tool's detail string for one cage.
+struct QsfpCageResetOutcome {
+    QsfpResetResult result = QsfpResetResult::ToolError;
+    std::string detail;
+};
+
+// Resets the given cages on this host with tt-qsfp, one invocation per UBB (`reset --format json`),
+// and returns one outcome per requested cage from the tool's per-port error codes, falling back to
+// its exit status when the JSON cannot be used. Never throws; the caller is expected to carry on
+// with the ERISC link reset regardless of the outcomes.
+std::map<QsfpCage, QsfpCageResetOutcome> reset_local_qsfp_modules(
+    const std::vector<QsfpCage>& cages, const QsfpModuleResetConfig& config, const std::string& hostname);
+
+// Prints the per-cage QSFP module reset tallies for this host and writes them to
+// <output_path>/qsfp_module_reset_report_<hostname>.csv (one file per host, so ranks never share a file).
+void log_qsfp_module_reset_summary(
+    const std::map<QsfpCage, QsfpCageResetStats>& qsfp_reset_stats,
+    const std::string& hostname,
     const std::filesystem::path& output_path);
 
 void log_unretrainable_channels(
