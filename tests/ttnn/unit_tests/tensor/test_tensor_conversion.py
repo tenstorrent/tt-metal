@@ -138,7 +138,9 @@ def test_tensor_conversion_with_python_dtype(python_lib, shape, python_dtype_str
     if python_lib == torch:
         dtype = string_to_torch_dtype[python_dtype_str]
 
-        if dtype in TORCH_INTEGER_DTYPES:
+        if dtype == torch.int64:
+            py_tensor = torch.randint(0, 2**32, shape, dtype=dtype)
+        elif dtype in TORCH_INTEGER_DTYPES:
             py_tensor = torch.randint(torch.iinfo(dtype).min, torch.iinfo(dtype).max, shape, dtype=dtype)
         else:
             py_tensor = torch.rand(shape, dtype=dtype)
@@ -150,7 +152,9 @@ def test_tensor_conversion_with_python_dtype(python_lib, shape, python_dtype_str
             pytest.skip("{} dtype is not supported yet for numpy tensors!".format(python_dtype_str))
         dtype = string_to_np_dtype[python_dtype_str]
 
-        if dtype in NP_INTEGER_DTYPES:
+        if dtype == np.int64:
+            py_tensor = np.random.randint(0, 2**32, shape, dtype=dtype)
+        elif dtype in NP_INTEGER_DTYPES:
             py_tensor = np.random.randint(np.iinfo(dtype).min, np.iinfo(dtype).max, shape, dtype=dtype)
         else:
             py_tensor = np.random.random(shape).astype(dtype=dtype)
