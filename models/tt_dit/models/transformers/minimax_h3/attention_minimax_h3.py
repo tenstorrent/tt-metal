@@ -23,6 +23,8 @@ from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
+from .sol_attn import SolAttnState
+from .sol_prepass import BLOCK as SOL_BLOCK
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
@@ -297,6 +299,9 @@ class MiniMaxH3Attention(Module):
             math_approx_mode=False,
             fp32_dest_acc_en=False,
         )
+
+        # Set by the transformer when Sol-Attn is on; `sol.active` gates it per call.
+        self.sol: SolAttnState | None = None
 
     # ------------------------------------------------------------------ weights
 
@@ -686,11 +691,16 @@ class MiniMaxH3Attention(Module):
         # Sequence is fractured across SP, so attention must gather K/V around the ring.
         # The packed sequence is one attention document and logical_n masks the pad tail, so no mask.
         exp_program_config = self._exp_sdpa_program_config(q_BHNE.shape[2])
+        sol_out = None
+        if self.vsa_prepass is None and self.sol is not None and self.sol.active and self.sol.supports(q_BHNE.shape[2]):
+            sol_out = self._sparse_ring_sdpa(q_BHNE, k_BHNE, v_BHNE, logical_n)
         if self.vsa_prepass is not None:
             routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])
+        elif sol_out is not None:
+            spatial_BHNE = sol_out
         elif exp_program_config is not None:
             spatial_BHNE, _prompt, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                 q_BHNE,
@@ -807,6 +817,81 @@ class MiniMaxH3Attention(Module):
         )
         if addcmul_residual is not None and not fuse_gate:
             out = ttnn.addcmul(addcmul_residual, out, addcmul_gate)
+        return out
+
+    def _sparse_ring_sdpa(
+        self, q_BHNE: ttnn.Tensor, k_BHNE: ttnn.Tensor, v_BHNE: ttnn.Tensor, logical_n: ttnn.Tensor | None
+    ) -> ttnn.Tensor | None:
+        """Block-sparse ring attention: the pre-pass picks the exact blocks, the rest go through pooled K / V. None when
+        the op rejects this shard's shape; the caller then runs dense."""
+        assert self.use_ring, "Sol-Attn is a ring attention"
+        if ttnn.is_trace_capture_active(self.mesh_device):
+            raise RuntimeError("Sol-Attn is eager-only: the routing pre-pass writes host constants per request")
+        sol = self.sol
+        # With the length tensor the host length is only a placeholder: the padded length keeps it out of the program hash.
+        length_tensor = logical_n if sol.length_tensor else None
+        rows_global = q_BHNE.shape[2] * self.parallel_config.sequence_parallel.factor
+        # The pre-pass reads the dtype the op reads, so cast first; the pooled K / V come back in K's dtype.
+        cast_kv = k_BHNE.dtype != sol.kv_dtype
+        if cast_kv:
+            k_BHNE = ttnn.typecast(k_BHNE, sol.kv_dtype)
+            v_BHNE = ttnn.typecast(v_BHNE, sol.kv_dtype)
+        routed = sol.route(
+            q_BHNE,
+            k_BHNE,
+            v_BHNE,
+            mesh_device=self.mesh_device,
+            ccl_manager=self.ccl_manager,
+            sp_axis=self.sp_mesh_axis,
+            sp_factor=self.parallel_config.sequence_parallel.factor,
+            scale=self.head_dim**-0.5,
+        )
+        try:
+            out = ttnn.transformer.sparse_ring_sdpa(
+                q_BHNE,
+                k_BHNE,
+                v_BHNE,
+                routed["block_mask"],
+                routed["pooled_k"],
+                routed["pooled_v"],
+                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                    k_BHNE.shape, 2, self.sp_mesh_axis, dtype=k_BHNE.dtype, capacity=self.kv_gather_capacity
+                ),
+                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                    v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
+                ),
+                logical_n=rows_global if length_tensor is not None else sol.logical_n,
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
+                    q_chunk_size=SOL_BLOCK,
+                    k_chunk_size=sol.k_chunk_for(q_BHNE.shape[2]),
+                    exp_approx_mode=False,
+                    matmul_math_fidelity=ttnn.MathFidelity.LoFi if sol.lofi else None,
+                ),
+                compute_kernel_config=self.sdpa_compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_mesh_axis),
+                num_links=self.ccl_manager.num_links,
+                cluster_axis=self.sp_mesh_axis,
+                mesh_device=self.mesh_device,
+                topology=self.ccl_manager.topology,
+                subdevice_id=self.ccl_manager.ccl_sub_device_id,
+                ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
+                use_column_major_ccl=True,
+                block_size=SOL_BLOCK,
+                logical_n_tensor=length_tensor,
+            )
+        except RuntimeError as err:
+            # The op validates the shard's shape (L1, piece count) when it builds its program, before any dispatch.
+            if "SparseRingSDPA" not in str(err):
+                raise
+            sol.reject(q_BHNE.shape[2], str(err))
+            out = None
+        for t in routed.values():
+            ttnn.deallocate(t)
+        if cast_kv:
+            ttnn.deallocate(k_BHNE)
+            ttnn.deallocate(v_BHNE)
         return out
 
     def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor) -> dict:
