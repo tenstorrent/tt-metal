@@ -632,14 +632,12 @@ def test_int32_reduce_column_average_exact(band):
 # Cells where Quasar departs from the shared golden, which models the Wormhole/Blackhole pipeline: a
 # NaN leaving a 16-bit Dest packs as an infinity, and the SFPSWAP order ranks +NaN above every finite
 # value. Quasar keeps a Float16_b NaN as a NaN in L1, and its Min over a +NaN lane returns the NaN
-# on both formats. Measured on tt-perfsim; the emulator fails the same cells. They stay in the sweep
-# as strict xfails, so a fix to Quasar or to the golden turns them into XPASS failures.
+# on both formats. Measured on tt-perfsim; tracked in #69552. They stay in the sweep as strict
+# xfails, so a fix to Quasar or to the golden turns them into XPASS failures.
 _FLOAT16B_NAN_PACK_REASON = (
-    "Quasar packs a Float16_b NaN as NaN; the WH/BH golden expects +inf"
+    "Quasar packs a Float16_b NaN as NaN; the WH/BH golden expects +inf (#69552)"
 )
-_MIN_NAN_REASON = (
-    "Quasar SFPSWAP Min over a +NaN lane returns NaN; the WH/BH golden returns 1.0"
-)
+_MIN_NAN_REASON = "Quasar SFPSWAP Min over a +NaN lane returns NaN; the WH/BH golden returns 1.0 (#69552)"
 _QUASAR_SPECIALS_DIVERGENCES = {
     **{
         (DataFormat.Float16_b, pool, edge_class): _FLOAT16B_NAN_PACK_REASON
