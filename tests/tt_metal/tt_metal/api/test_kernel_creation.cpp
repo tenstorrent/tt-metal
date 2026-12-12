@@ -117,6 +117,9 @@ TEST_F(CompileProgramWithKernelPathEnvVarFixture, TensixNonExistentKernel) {
 }
 
 TEST_F(MeshDispatchFixture, TensixKernelMetaSourceCodeShowsInlineSource) {
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar has no legacy kernels; this tests CreateKernelFromString (legacy kernel API)";
+    }
     const std::string kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy.cpp";
     const std::string inline_source = "void kernel_main() {}";
 
