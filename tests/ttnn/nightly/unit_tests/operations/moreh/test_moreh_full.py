@@ -276,6 +276,47 @@ def test_moreh_full_float_interleaved(device, input_shape, fill_value, dtype, la
     assert torch.equal(torch_output, tt_output_cpu)
 
 
+_GRID_2X1 = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+
+@pytest.mark.parametrize(
+    "input_shape, memory_config",
+    [
+        pytest.param([1, 1, 4, 7000], ttnn.DRAM_MEMORY_CONFIG, id="interleaved"),  # 14000 B page
+        pytest.param(
+            [1, 1, 64, 3],
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(_GRID_2X1, [32, 3], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+            id="height_sharded",
+        ),  # 6 B page
+        pytest.param(
+            [2, 64, 3],
+            ttnn.MemoryConfig(
+                buffer_type=ttnn.BufferType.L1,
+                nd_shard_spec=ttnn.NdShardSpec(ttnn.Shape([1, 32, 3]), _GRID_2X1, ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+            id="nd_sharded",
+        ),  # 6 B page
+    ],
+)
+@pytest.mark.parametrize("fill_value", [0, 1.5])
+def test_moreh_full_unaligned_row_major_page(device, input_shape, memory_config, fill_value):
+    """Row-major bf16 pages that are not a multiple of the L1 or DRAM alignment. A write of the aligned page size reads
+    past the one-page buffer the writer fills; only Watcher's NoC sanitizer sees that, so run these with Watcher."""
+    tt_output = ttnn.moreh_full(
+        input_shape,
+        fill_value,
+        device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=memory_config,
+    )
+    assert torch.equal(ttnn.to_torch(tt_output), torch.full(input_shape, fill_value, dtype=torch.bfloat16))
+
+
 ####################################################################################################
 # ND sharded tests
 ####################################################################################################
