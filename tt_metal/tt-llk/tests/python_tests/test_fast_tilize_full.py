@@ -19,10 +19,12 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    CONFIGURE_REMAP,
     LOOP_FACTOR,
     NUM_FACES,
     NUM_GUARD_TILES,
     PERF_RUN_TYPE,
+    REINIT_PER_ROW,
     TILE_COUNT,
     generate_input_dim,
 )
@@ -51,6 +53,19 @@ FAST_TILIZE_FORMATS = [
 FAST_TILIZE_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
 FAST_TILIZE_CT_DIMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 64]
 
+# Shared with perf_fast_tilize_full.py: init -> one tile row -> uninit inside
+# TILE_LOOP, the cycle pool2d runs per tile row, with the default and the
+# skip-remap math init. ct 5 is the unit_dim 2 + 3 row (chunk state reset by
+# the per-row init).
+FAST_TILIZE_REINIT_PER_ROW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    dest_acc=FAST_TILIZE_DEST_ACC,
+    ct_dim=[2, 4, 5, 8],
+    configure_remap=[True, False],
+)
+# Two rows in the functional run, so the second row re-inits after an uninit.
+FAST_TILIZE_REINIT_PER_ROW_LOOP_FACTOR = 2
+
 
 @parametrize(
     formats=FAST_TILIZE_FORMATS,
@@ -58,6 +73,29 @@ FAST_TILIZE_CT_DIMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 64]
     dimensions=[(1, ct_dim) for ct_dim in FAST_TILIZE_CT_DIMS],
 )
 def test_fast_tilize_full(formats, dest_acc, dimensions):
+    _run_fast_tilize_full(formats, dest_acc, dimensions)
+
+
+@parametrize(**FAST_TILIZE_REINIT_PER_ROW_SWEEP)
+def test_fast_tilize_reinit_per_row(formats, dest_acc, ct_dim, configure_remap):
+    _run_fast_tilize_full(
+        formats,
+        dest_acc,
+        (1, ct_dim),
+        reinit_per_row=True,
+        configure_remap=configure_remap,
+        loop_factor=FAST_TILIZE_REINIT_PER_ROW_LOOP_FACTOR,
+    )
+
+
+def _run_fast_tilize_full(
+    formats,
+    dest_acc,
+    dimensions,
+    reinit_per_row=False,
+    configure_remap=True,
+    loop_factor=1,
+):
     input_height_tiles, input_width_tiles = dimensions
     assert input_width_tiles >= 1, "ct_dim must be >= 1"
 
@@ -78,11 +116,15 @@ def test_fast_tilize_full(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(reinit_per_row),
+            CONFIGURE_REMAP(configure_remap),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1),
+            LOOP_FACTOR(loop_factor),
             NUM_FACES(4),
             NUM_GUARD_TILES(0),
         ],
@@ -180,7 +222,11 @@ def test_fast_tilize_large(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(False),
+            CONFIGURE_REMAP(True),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
@@ -253,7 +299,11 @@ def test_fast_tilize_overflow_guard(formats, dest_acc, dimensions):
     configuration = TestConfig(
         "sources/fast_tilize_bh_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(False),
+            CONFIGURE_REMAP(True),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),

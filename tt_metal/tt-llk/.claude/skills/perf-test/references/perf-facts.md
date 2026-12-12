@@ -59,6 +59,10 @@ comparison.
   end, so a zone that only one thread fills is still opened, empty, on every
   thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
   the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+  A zone that is empty on every thread times only skew, and its `L1_TO_L1`
+  can come out negative (`-1`), which the runner rejects. When a template
+  moves all of the zone's work elsewhere (`REINIT_PER_ROW` in
+  `fast_tilize_bh_test.cpp`), open the zone on no thread for that build.
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
   `TILE_LOOP` down significantly even when its instructions are unchanged.
