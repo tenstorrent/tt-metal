@@ -51,6 +51,6 @@ Tensor slice_write(
     const ttnn::Shape& slice_start,
     const ttnn::Shape& slice_end,
     const ttnn::Shape& step,
-    bool runtime_shapes = false);
+    bool runtime_shape = false);
 
 }  // namespace ttnn::prim

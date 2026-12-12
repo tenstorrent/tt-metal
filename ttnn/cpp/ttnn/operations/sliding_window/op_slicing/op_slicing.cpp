@@ -438,7 +438,7 @@ static void run_fixed_sliced_op(
                 memory_config->second,
                 std::nullopt,
                 std::nullopt,
-                /*runtime_shapes=*/true);
+                /*runtime_shape=*/true);
             auto sliced_output_tensors = op_slice_attr->run_L1_op(sliced_input_tensor, output_start, output_end);
             TT_FATAL(
                 sliced_output_tensors.size() == output_tensors.size(),
@@ -458,7 +458,7 @@ static void run_fixed_sliced_op(
                     ttsl::SmallVector<uint32_t>{
                         batch_size, std::get<0>(output_end), std::get<1>(output_end), output_channels},
                     ttsl::SmallVector<uint32_t>{1, 1, 1, 1},
-                    /*runtime_shapes=*/true);
+                    /*runtime_shape=*/true);
             }
         }
     }
