@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Host-only checks of vec's Resolver rules (resolver/vec.h) and its per-thread parameters, all at compile time.
+// Usage: g++ -std=c++20 -Iinc/common -Iinc/blackhole -fsyntax-only tests/host/vec_test.cpp   (from llk2/)
+//        add -DLLK2_DEST_FP32=1 for the 32-bit Dest checks. Run by tools/llk2_regen/llk2_host_tests.sh.
+
+#include "resolver/vec.h"
+
+namespace
+{
+
+using namespace llk;
+
+constexpr const Spec& acc      = dst_spec<32, 128, kernel_dest_format>;
+constexpr const Spec& acc2x2   = dst_spec<64, 64, kernel_dest_format>;
+constexpr const Spec& one_tile = tile_spec<acc>;
+constexpr const Spec &other    = dst_spec < 32, 128, kernel_settings.dest_fp32 ? DataFormat::Float16_b : DataFormat::Float32 > ;
+constexpr const Spec& l1       = l1_spec<32, 128, DataFormat::Float16_b>;
+constexpr const Spec& wide     = dst_spec<64, 128, kernel_dest_format>;
+constexpr const Spec& window   = spec_object<narrowed(wide, TileX, 2)>; // 2x2 of a 2x4 Dest grid
+constexpr const Spec& u16      = dst_spec<32, 128, DataFormat::UInt16>;
+
+constexpr vec_call square {VecFunction::Square, {}};
+constexpr vec_call mul_left {VecFunction::MulScalar, {VecForm::Exact, VecRegion::LeftFaces, Thread::Math}};
+constexpr vec_call fill_pack {VecFunction::Fill, {VecForm::Exact, VecRegion::All, Thread::Pack}};
+constexpr vec_call hardtanh {VecFunction::Hardtanh, {}};
+constexpr vec_call add {VecFunction::AddScalar, {}};
+constexpr vec_call square_fast {VecFunction::Square, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call square_even {VecFunction::Square, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call square_unpack {VecFunction::Square, {VecForm::Exact, VecRegion::All, Thread::Unpack}};
+constexpr vec_call none {VecFunction::None, {}};
+
+// Every function of the item, on a block, a 2x2 grid and one tile.
+static_assert(accepted<vec_op, acc, acc, square>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, mul_left>);
+static_assert(accepted<vec_op, one_tile, one_tile, fill_pack>);
+static_assert(accepted<vec_op, acc, acc, hardtanh>);
+static_assert(accepted<vec_op, acc, acc, add>);
+
+// The Plan: no unpack, the function as data, no fidelity, the result is the operand.
+static_assert(resolved<vec_op, acc, acc, square>.plan.walk.steps == 0);
+static_assert(resolved<vec_op, acc, acc, square>.plan.in0.to == Where::None);
+static_assert(resolved<vec_op, acc, acc, square>.plan.math.vec == VecFunction::Square);
+static_assert(resolved<vec_op, acc2x2, acc2x2, mul_left>.plan.math.vec_region == VecRegion::LeftFaces);
+static_assert(resolved<vec_op, acc2x2, acc2x2, mul_left>.work.tile_rows == 2);
+static_assert(resolved<vec_op, acc2x2, acc2x2, mul_left>.work.tile_cols == 2);
+static_assert(resolved<vec_op, acc, acc, square>.config.math_fidelity == 0);
+static_assert(same(resolved<vec_op, acc, acc, square>.config.result, acc));
+static_assert(resolved<vec_op, acc, acc, square>.plan.math.dest_fp32 == kernel_settings.dest_fp32);
+
+// Run-time sizes: tile rows, or the columns of one tile row.
+static_assert(accepted<vec_op, runtime_rows<acc2x2>, runtime_rows<acc2x2>, square>);
+static_assert(resolved<vec_op, runtime_rows<acc2x2>, runtime_rows<acc2x2>, square>.work.rows_from == CountSource::In0TileY);
+static_assert(accepted<vec_op, runtime_cols<acc>, runtime_cols<acc>, square>);
+static_assert(resolved<vec_op, runtime_cols<acc>, runtime_cols<acc>, square>.work.cols_from == CountSource::In0TileX);
+static_assert(!accepted_parts<vec_op, runtime_cols<acc2x2>, runtime_cols<acc2x2>, square>.runtime);
+
+// Rejections name their part.
+static_assert(!accepted_parts<vec_op, l1, l1, square>.storage);
+static_assert(!accepted_parts<vec_op, other, other, square>.dest_mode);
+static_assert(!accepted_parts<vec_op, u16, u16, square>.formats);
+static_assert(!accepted_parts<vec_op, window, window, square>.layout);
+static_assert(!accepted_parts<vec_op, acc, acc, square_fast>.modifiers);   // no Fast form
+static_assert(!accepted_parts<vec_op, acc, acc, square_even>.modifiers);   // not on the even columns
+static_assert(!accepted_parts<vec_op, acc, acc, square_unpack>.modifiers); // the unpacker has no SFPU
+static_assert(!accepted_parts<vec_op, acc, acc, none>.modifiers);
+
+} // namespace
+
+int main()
+{
+    return 0;
+}
