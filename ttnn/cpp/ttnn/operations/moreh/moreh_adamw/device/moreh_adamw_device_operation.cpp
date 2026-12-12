@@ -168,6 +168,7 @@ ttnn::operations::moreh::moreh_adamw::MorehAdamWDeviceOperation::tensor_return_v
     const std::optional<ttnn::MemoryConfig>& memory_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_adamw::MorehAdamWDeviceOperation;
+    operations::check_tensor_on_device(param_in, "moreh_adamw", "param_in");
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .lr = lr.value_or(0.001f),
