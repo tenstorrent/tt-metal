@@ -546,6 +546,15 @@ for _id, (_k, _n, _nr, *_rest) in MM_DIT.items():
     _register(
         f"mm_{_id}_r", (lambda i, n: lambda d, seed: _mm_dit(d, seed, i, n))(_id, _nr), _MMK + _id, [_k, _nr], False
     )
+# 13 output cores on a 12- or 11-wide grid: the in0 multicast rectangle's second row has idle cores, which run
+# mcast_tail_reservation.cpp (the traced N = 30720 shape does the same with 107 cores)
+_register(
+    "mm_tail_r",
+    lambda d, seed: _mm_dit(d, seed, "3bfb4bd3", 13 * 9 * 32),
+    "matmul_mcast_tail_reservation_eec1acaf",
+    [2560, 13 * 9 * 32],
+    False,
+)
 _register(
     "neg_mm_dit",
     lambda d, seed: _mm_dit(d, seed, "3bfb4bd3", MM_DIT["3bfb4bd3"][2], neg=True),
