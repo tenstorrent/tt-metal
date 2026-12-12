@@ -113,7 +113,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
 
     // Poison: one merge, called only for its effect on the constant registers; its DEST output is
-    // discarded. Safe without a preceding phases-steps call: the merge records and replays nothing.
+    // discarded. Safe without a preceding phases-steps call: on Blackhole the merge does record
+    // and replay a group body, but it records before it replays, so it never reads a slot some
+    // earlier call was supposed to have filled.
     _llk_math_wait_for_dest_available_<DST_SYNC>();
     _llk_math_eltwise_unary_sfpu_params_(
         []
