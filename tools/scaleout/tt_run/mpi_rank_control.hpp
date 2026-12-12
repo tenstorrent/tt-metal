@@ -5,8 +5,10 @@
 
 #include <tt-metalium/mesh/multihost/distributed_exception.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -81,4 +83,37 @@ bool is_terminating() noexcept;
 RankFailure teardown_outcome();
 }  // namespace job_stop
 
+namespace rank_process {
+// The STOP worker lets an interruptible main-thread wait unwind and claim cleanup.
+// Python can also claim cleanup when it installs its signal handler.
+extern std::atomic<unsigned> interruptible_waits;
+extern std::atomic<bool> owner_handles_stop;
+
+// Runs on the rank-control worker after SIGTERM.
+void on_stop();
+void report_uncaught_exception(bool launched_multi_rank);
+void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
+enum class ExitMode { ExitImmediately, FinishExitHandlers };
+// FinishExitHandlers is for the process exit hook when the rank is already exiting with its interrupt status.
+void teardown(ExitMode mode = ExitMode::ExitImmediately);
+}  // namespace rank_process
+
 }  // namespace tt::tt_metal::distributed::multihost
+
+namespace tt::tt_metal::internal {
+
+// MetalContext installs each group when its owning runtime reaches the corresponding startup stage.
+enum class RankSignals { StopOnly, StopAndNotify };
+struct MpiExitHandlers {
+    void (*on_process_exit)(int, void*);
+    std::terminate_handler on_terminate;
+};
+struct HandlerRegistration {
+    bool device_cleanup = false;
+    std::optional<RankSignals> rank_signals = std::nullopt;
+    bool owner_handles_stop = false;
+    std::optional<MpiExitHandlers> mpi_exit = std::nullopt;
+};
+void register_handlers(const HandlerRegistration& registration);
+
+}  // namespace tt::tt_metal::internal

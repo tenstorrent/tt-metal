@@ -35,6 +35,8 @@ class DistributedContext;
 
 namespace tt::tt_metal::internal {
 class ServiceCoreManager;
+struct HandlerRegistration;
+void register_handlers(const HandlerRegistration& registration);
 }  // namespace tt::tt_metal::internal
 
 namespace tt::tt_metal {
@@ -261,8 +263,9 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    friend void internal::register_handlers(const internal::HandlerRegistration& registration);
+    // Caller holds the process-wide handler registration mutex.
+    static void register_handlers_locked(const internal::HandlerRegistration& registration);
     std::vector<std::weak_ptr<distributed::MeshDevice>> take_meshes_for_rank_exit();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
