@@ -17,6 +17,10 @@
 
 namespace tt::tt_metal {
 
+namespace distributed {
+class MeshDevice;
+}
+
 namespace experimental {
 class DispatchContext;
 }  // namespace experimental
@@ -51,6 +55,10 @@ public:
     void check_dispatch_mode(bool fast_dispatch);
     // True if dispatch firmware is active on this device pool
     bool is_dispatch_firmware_active() const;
+    // A wrapped rank can exit with mesh owners still on the stack.
+    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
+    std::vector<std::weak_ptr<distributed::MeshDevice>> take_meshes_for_rank_exit();
+
     // Called by the mesh device
     void initialize_profiler();
     void initialize_fabric_and_dispatch_fw();
@@ -96,6 +104,9 @@ private:
     std::unordered_map<uint32_t, uint32_t> worker_thread_to_cpu_core_map_;
     std::unordered_map<uint32_t, uint32_t> completion_queue_reader_to_cpu_core_map_;
     std::unordered_set<ChipId> rt_profiler_device_init_complete_;
+    std::mutex rank_exit_mutex_;
+    std::vector<std::weak_ptr<distributed::MeshDevice>> meshes_for_rank_exit_;
+
     void init_firmware_on_active_devices();
     void activate_device(ChipId id);
 

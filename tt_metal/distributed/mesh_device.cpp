@@ -1916,7 +1916,9 @@ bool MeshDeviceImpl::initialize_impl(
     ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
     bool /*minimal*/) {
     TT_FATAL(!this->is_initialized(), "MeshDevice is already initialized!");
-    metal_context().track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
+    if (multihost::job_stop::in_rank_wrapper()) {
+        metal_context().device_manager()->track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
+    }
 
     // If the mesh device has no local devices, do not attempt to initialize it.
     if (local_devices_.empty()) {

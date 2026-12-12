@@ -6,13 +6,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
-#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <ranges>
 #include <set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -74,14 +72,10 @@ std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
-bool registered_device_exit_handlers = false;
-
-struct MetalContext::HandlerRegistration {
-    struct DeviceExit {};
-    std::variant<DeviceExit, internal::RankSignalHandlers, internal::MpiExitHandlers> hooks;
-};
-
 namespace {
+
+// Keep the device/simulator exit hooks adjacent even if MPI initializes on another thread.
+std::mutex exit_registration_mutex;
 
 void check_context_id(ContextId context_id) {
     TT_FATAL(context_id.get() >= 0, "context_id {} is invalid.", context_id);
@@ -443,7 +437,7 @@ MetalContext& MetalContext::instance(ContextId context_id) {
             }
         }
         create_default_instance_implicit_locked();
-        register_handlers({HandlerRegistration::DeviceExit{}});
+        register_handlers_locked();
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
     }
     return *instance;
@@ -470,7 +464,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    register_handlers({HandlerRegistration::DeviceExit{}});
+    register_handlers_locked();
 
     // Allow only one instance connected to a silicon cluster
     if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
@@ -513,66 +507,50 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
     }
 }
 
-void MetalContext::track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh) {
-    if (distributed::multihost::job_stop::in_rank_wrapper()) {
-        std::lock_guard lock(rank_exit_mutex_);
-        std::erase_if(meshes_for_rank_exit_, [](const auto& entry) { return entry.expired(); });
-        meshes_for_rank_exit_.push_back(std::move(mesh));
+void internal::register_rank_signal_handlers(
+    distributed::multihost::rank_process::Signals signals, bool owner_handles_stop) {
+    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
+        distributed::multihost::rank_process::install_signal_handlers(signals, owner_handles_stop);
     }
 }
 
-std::vector<std::weak_ptr<distributed::MeshDevice>> MetalContext::take_meshes_for_rank_exit() {
-    std::lock_guard lock(rank_exit_mutex_);
-    return std::exchange(meshes_for_rank_exit_, {});
+void internal::register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate) {
+    std::lock_guard lock(exit_registration_mutex);
+    ::on_exit(on_process_exit, nullptr);
+    std::set_terminate(on_terminate);
 }
 
-void internal::RankSignalHandlers::install() const { MetalContext::register_handlers({*this}); }
-
-void internal::MpiExitHandlers::install() const { MetalContext::register_handlers({*this}); }
-
-void MetalContext::register_handlers(const HandlerRegistration& registration) {
-    using namespace distributed::multihost;
-    // Registration also runs before a device exists and during device construction.
-    static std::mutex registration_mutex;
-    std::lock_guard lock(registration_mutex);
-    if (const auto* rank = std::get_if<internal::RankSignalHandlers>(&registration.hooks)) {
-        if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-            rank_process::owner_handles_stop = rank->owner_handles_stop;
-            rank_control::install_stop_handler(
-                rank_process::on_stop, rank->signals == internal::RankSignals::StopAndNotify);
-        }
-    } else if (const auto* mpi = std::get_if<internal::MpiExitHandlers>(&registration.hooks)) {
-        ::on_exit(mpi->on_process_exit, nullptr);
-        std::set_terminate(mpi->on_terminate);
-    } else if (!registered_device_exit_handlers) {
-        // Registered first so it runs after destroy_all_instances.
-        install_simulator_termination_handler();
-        std::atexit([]() {
-            // Don't check device count because the destruction order is complicated and we can't guarantee that the
-            // client isn't holding onto devices on process exit.
-            if (distributed::multihost::job_stop::is_terminating()) {
-                for (const auto& slot : g_instances) {
-                    auto* context = slot.load(std::memory_order_acquire);
-                    if (!context) {
-                        continue;
-                    }
-                    // Children (including remote-only views) can hold the parent's local storage.
-                    // Detach the list before close: the last mesh can destroy its MetalContext.
-                    const auto meshes = context->take_meshes_for_rank_exit();
-                    for (const auto& entry : meshes | std::views::reverse) {
-                        if (auto mesh = entry.lock(); mesh && mesh->is_initialized()) {
-                            internal::close_mesh_device(*mesh, /*wait_for_peers=*/false);
-                        }
-                    }
+static void destroy_contexts_at_exit() {
+    if (distributed::multihost::job_stop::is_terminating()) {
+        for (const auto& slot : g_instances) {
+            auto* context = slot.load(std::memory_order_acquire);
+            if (!context) {
+                continue;
+            }
+            // Closing the last mesh may destroy its context. Detach the list before closing any mesh.
+            const auto meshes = context->device_manager()->take_meshes_for_rank_exit();
+            for (const auto& entry : meshes | std::views::reverse) {
+                if (auto mesh = entry.lock(); mesh && mesh->is_initialized()) {
+                    internal::close_mesh_device(*mesh, /*wait_for_peers=*/false);
                 }
             }
-            MetalContext::destroy_all_instances(false);
-        });
-        // Registered last so it runs before destroy_all_instances, and a signal arriving during that
-        // teardown bounds it instead of starting a second exit.
-        install_simulator_exit_guard();
-        registered_device_exit_handlers = true;
+        }
     }
+    // A client can still own devices at process exit.
+    MetalContext::destroy_all_instances(/*check_device_count=*/false);
+}
+
+void MetalContext::register_handlers_locked() {
+    static bool registered = false;
+    if (registered) {
+        return;
+    }
+    std::lock_guard lock(exit_registration_mutex);
+    // Exit hooks run in reverse order: guard, device cleanup, simulator termination.
+    install_simulator_termination_handler();
+    std::atexit(destroy_contexts_at_exit);
+    install_simulator_exit_guard();
+    registered = true;
 }
 
 void MetalContext::teardown_dispatch_state() {

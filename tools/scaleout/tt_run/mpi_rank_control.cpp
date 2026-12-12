@@ -368,13 +368,20 @@ void teardown(ExitMode mode) {
     }
 }
 
-void on_stop() {
+static void on_stop() {
     while (interruptible_waits.load() && !owner_handles_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (!owner_handles_stop.load()) {
         teardown();
     }
+}
+
+void install_signal_handlers(Signals signals, bool owner_will_handle_stop) {
+    static std::mutex install_mutex;
+    std::lock_guard lock(install_mutex);
+    owner_handles_stop = owner_will_handle_stop;
+    rank_control::install_stop_handler(on_stop, signals == Signals::StopAndNotify);
 }
 
 void report_uncaught_exception(bool launched_multi_rank) {

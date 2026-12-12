@@ -26,24 +26,14 @@ namespace tt {
 class Cluster;
 }  // namespace tt
 
-namespace tt::tt_metal::distributed {
-class MeshDevice;
-class MeshDeviceImpl;
-}
-
 namespace tt::tt_metal::distributed::multihost {
 class DistributedContext;
 }
 
 namespace tt::tt_metal::internal {
 class ServiceCoreManager;
-struct RankSignalHandlers;
-// TT-Metal installs this pair only when it owns MPI finalization.
-struct MpiExitHandlers {
-    void (*on_process_exit)(int, void*);
-    std::terminate_handler on_terminate;
-    void install() const;
-};
+// Register these together when TT-Metal takes ownership of MPI finalization.
+void register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate);
 }  // namespace tt::tt_metal::internal
 
 namespace tt::tt_metal {
@@ -256,9 +246,6 @@ public:
 
 private:
     friend class ttsl::Indestructible<MetalContext>;
-    friend class distributed::MeshDeviceImpl;
-    friend struct internal::RankSignalHandlers;
-    friend struct internal::MpiExitHandlers;
 
     // Construct MetalContext to use the given MetalEnv and assign it context id. The MetalEnv must not be
     // destroyed while its associated MetalContext instance is alive.
@@ -270,12 +257,8 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    struct HandlerRegistration;
-    static void register_handlers(const HandlerRegistration& registration);
-
-    // An uncaught exception can leave a mesh owner on the stack when a wrapped rank exits.
-    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
-    std::vector<std::weak_ptr<distributed::MeshDevice>> take_meshes_for_rank_exit();
+    // Register handlers -- caller already holds the instance lock
+    static void register_handlers_locked();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
@@ -335,9 +318,6 @@ private:
     std::unordered_set<InitializerKey> risc_fw_init_done_;
 
     std::unique_ptr<DispatchMemMap> dispatch_mem_map_;
-
-    std::mutex rank_exit_mutex_;
-    std::vector<std::weak_ptr<distributed::MeshDevice>> meshes_for_rank_exit_;
 
     // We are using a thread_local to allow each thread to have its own command queue id stack.
     // This not only allows consumers to set active command queue for a thread

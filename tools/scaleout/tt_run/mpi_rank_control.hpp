@@ -88,8 +88,9 @@ namespace rank_process {
 extern std::atomic<unsigned> interruptible_waits;
 extern std::atomic<bool> owner_handles_stop;
 
-// Runs on the rank-control worker after SIGTERM.
-void on_stop();
+// Arm the native receiver and select who owns cleanup after a STOP.
+enum class Signals { StopOnly, StopAndNotify };
+void install_signal_handlers(Signals signals, bool owner_will_handle_stop);
 void report_uncaught_exception(bool launched_multi_rank);
 void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
 enum class ExitMode { ExitImmediately, FinishExitHandlers };
@@ -101,12 +102,8 @@ void teardown(ExitMode mode = ExitMode::ExitImmediately);
 
 namespace tt::tt_metal::internal {
 
-// MPI startup and the Python binding both configure the native rank signal receiver.
-enum class RankSignals { StopOnly, StopAndNotify };
-struct RankSignalHandlers {
-    RankSignals signals;
-    bool owner_handles_stop = false;
-    void install() const;
-};
+// TT-Metal registration respects the simulator's signal ownership.
+void register_rank_signal_handlers(
+    distributed::multihost::rank_process::Signals signals, bool owner_handles_stop = false);
 
 }  // namespace tt::tt_metal::internal

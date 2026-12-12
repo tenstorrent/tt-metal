@@ -87,6 +87,6 @@ first installed callback once. Reinstalling the handlers preserves that callback
 | Stop-grace parsing and PMIx tool connections shared by both executables | [Launcher helpers](../src/tt_run_common.cpp) |
 | Reporting over the inherited pipe, signal dispatch, failure state, and peer history | [Rank control implementation](mpi_rank_control.cpp) |
 | Encoding and decoding JSON frames | [Report codec](rank_report_json.cpp) |
-| Registering the native signal and process-exit callbacks | [MetalContext registration](../../../tt_metal/impl/context/metal_context.cpp) |
-| Deciding whether a departed rank interrupts a particular MPI wait | [MPI context](../../../tt_metal/distributed/multihost/mpi_distributed_context.cpp) |
+| Registering rank signals, MPI process-exit callbacks, and device/simulator cleanup | [TT-Metal registration](../../../tt_metal/impl/context/metal_context.cpp) |
+| Owning MPI finalization and deciding whether a departed rank interrupts a wait | [MPI context](../../../tt_metal/distributed/multihost/mpi_distributed_context.cpp) |
 | Cleaning up a workload and exiting on STOP | [Rank STOP callback and exit path](mpi_rank_control.cpp) and [wrapper supervision of orphaned workers](../README_tt_run_rank.md) |
