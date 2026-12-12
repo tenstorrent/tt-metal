@@ -39,16 +39,16 @@ constexpr std::uint8_t MATH_SEMAPHORE        = 1;
 constexpr std::uint8_t PC_BUF_SEMAPHORE_BASE = 32; // base address for semaphores in PC buffer. FIXME: must be kept in sync with SEM_COUNT parameter... ugly...
 constexpr std::uint8_t PARAM_ITERATIONS      = 0;
 
-volatile std::uint32_t *const reg_base        = reinterpret_cast<volatile std::uint32_t *>(0xFFB10000);
-volatile std::uint32_t *const pc_buf_base     = reinterpret_cast<volatile std::uint32_t *>(PC_BUF_BASE);
-volatile std::uint32_t *const regfile         = reinterpret_cast<volatile std::uint32_t *>(REGFILE_BASE);
-volatile std::uint32_t *const instrn_buffer   = reinterpret_cast<volatile std::uint32_t *>(INSTRN_BUF_BASE);
-volatile std::uint32_t *const mailbox_base[4] = {
+static volatile std::uint32_t *const reg_base        = reinterpret_cast<volatile std::uint32_t *>(0xFFB10000);
+static volatile std::uint32_t *const pc_buf_base     = reinterpret_cast<volatile std::uint32_t *>(PC_BUF_BASE);
+static volatile std::uint32_t *const regfile         = reinterpret_cast<volatile std::uint32_t *>(REGFILE_BASE);
+static volatile std::uint32_t *const instrn_buffer   = reinterpret_cast<volatile std::uint32_t *>(INSTRN_BUF_BASE);
+static volatile std::uint32_t *const mailbox_base[4] = {
     reinterpret_cast<volatile std::uint32_t *>(TENSIX_MAILBOX0_BASE),
     reinterpret_cast<volatile std::uint32_t *>(TENSIX_MAILBOX1_BASE),
     reinterpret_cast<volatile std::uint32_t *>(TENSIX_MAILBOX2_BASE),
     reinterpret_cast<volatile std::uint32_t *>(TENSIX_MAILBOX3_BASE)};
-volatile std::uint32_t *const replay_mmap = reinterpret_cast<std::uint32_t volatile *>(INSTRN_BUF_BASE + (1 << 10));
+static volatile std::uint32_t *const replay_mmap = reinterpret_cast<std::uint32_t volatile *>(INSTRN_BUF_BASE + (1 << 10));
 
 inline void mmio_register_write(register_space_e space, std::uint32_t addr, std::uint32_t data)
 {
