@@ -15,6 +15,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::operations::data_movement {
 
@@ -23,6 +24,10 @@ struct PermuteDeviceOperation {
         const ttsl::SmallVector<uint32_t> dims;
         const MemoryConfig output_mem_config;
         const float pad_value = 0.0f;
+        // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key. With it on, the
+        // program factories select the 2.0 compute kernels they support
+        // (data_movement/common/llk2_datamove_select.hpp).
+        tt::tt_metal::experimental::llk2::Switch llk2{};
     };
     struct tensor_args_t {
         const Tensor& input_tensor;

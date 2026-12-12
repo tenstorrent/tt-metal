@@ -15,6 +15,7 @@
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -516,6 +517,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreBlockInter
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
     };
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TilizeWithValPaddingDeviceOperation", operation_attributes.llk2, input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 

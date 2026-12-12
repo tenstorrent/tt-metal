@@ -234,7 +234,10 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
         auto as_u32 = ttnn::typecast(staged, DataType::UINT32, ttnn::DRAM_MEMORY_CONFIG);
         auto permuted_u32 = ttnn::device_operation::launch<OperationType>(
             OperationType::operation_attributes_t{
-                .dims = dims, .output_mem_config = ttnn::DRAM_MEMORY_CONFIG, .pad_value = pad_value},
+                .dims = dims,
+                .output_mem_config = ttnn::DRAM_MEMORY_CONFIG,
+                .pad_value = pad_value,
+                .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch()},
             OperationType::tensor_args_t{.input_tensor = as_u32, .optional_output_tensor = std::nullopt});
         const auto cast_mc = final_memory_config.is_sharded() ? interleaved_l1 : final_memory_config;
         auto as_8bit = optional_output_tensor.has_value()
@@ -247,7 +250,10 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
     const MemoryConfig output_mem_config = memory_config.value_or(input_tensor.memory_config());
     const auto attributes = [&](const MemoryConfig& mem_config) {
         return OperationType::operation_attributes_t{
-            .dims = dims, .output_mem_config = mem_config, .pad_value = pad_value};
+            .dims = dims,
+            .output_mem_config = mem_config,
+            .pad_value = pad_value,
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch()};
     };
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
         input_tensor,

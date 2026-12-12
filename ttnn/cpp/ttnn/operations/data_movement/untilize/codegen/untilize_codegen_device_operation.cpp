@@ -84,7 +84,9 @@ ttsl::hash::hash_t UntilizeCodegenDeviceOperation::compute_program_hash(
 
 Tensor untilize_codegen(const Tensor& input, tt::tt_metal::MemoryConfig output_mem_config) {
     return ttnn::device_operation::launch<UntilizeCodegenDeviceOperation>(
-        UntilizeCodegenOperationAttributes{.output_mem_config = std::move(output_mem_config)},
+        UntilizeCodegenOperationAttributes{
+            .output_mem_config = std::move(output_mem_config),
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch()},
         UntilizeCodegenTensorArgs{.input = input});
 }
 

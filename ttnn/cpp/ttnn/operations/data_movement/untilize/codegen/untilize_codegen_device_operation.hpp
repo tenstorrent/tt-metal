@@ -11,6 +11,7 @@
 #include "ttnn/tensor/memory_config/memory_config.hpp"
 #include "ttnn/types.hpp"
 #include "untilize_codegen_program_factory.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::prim {
 
@@ -20,6 +21,9 @@ struct UntilizeCodegenTensorArgs {
 
 struct UntilizeCodegenOperationAttributes {
     tt::tt_metal::MemoryConfig output_mem_config;
+    // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key. With it on, the program
+    // factories select the 2.0 compute kernels they support (data_movement/common/llk2_datamove_select.hpp).
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 using UntilizeCodegenTensorReturnValue = Tensor;

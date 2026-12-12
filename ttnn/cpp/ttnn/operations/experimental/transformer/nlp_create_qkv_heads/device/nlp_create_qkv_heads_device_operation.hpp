@@ -15,6 +15,7 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::operations::experimental::transformer {
 
@@ -30,6 +31,10 @@ struct NlpCreateHeadsDeviceOperation {
         // Interleaved input only: the row count is a runtime arg and one program serves every sequence
         // length of a given width and dtype. Ignored for sharded input. Default: one program per row count.
         bool runtime_rows = false;
+        // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key. With it on, the
+        // program factories select the 2.0 compute kernels they support
+        // (data_movement/common/llk2_datamove_select.hpp).
+        tt::tt_metal::experimental::llk2::Switch llk2{};
     };
 
     struct tensor_args_t {

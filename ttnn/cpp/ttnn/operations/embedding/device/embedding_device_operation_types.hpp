@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ttnn/tensor/tensor.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::prim {
 
@@ -19,6 +20,9 @@ struct EmbeddingParams {
     // Fused tilized gather with an interleaved output: derive the per-core rows on device so one
     // program serves every index length and table row count. Default: main's host split.
     bool runtime_rows = false;
+    // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key. With it on, the program
+    // factories select the 2.0 compute kernels they support (data_movement/common/llk2_datamove_select.hpp).
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct EmbeddingInputs {

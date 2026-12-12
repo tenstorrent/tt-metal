@@ -272,6 +272,7 @@ ttsl::hash::hash_t NlpCreateHeadsDeviceOperation::compute_program_hash(
         operation_attributes.output_mem_config,
         operation_attributes.q_head_split,
         operation_attributes.runtime_rows,
+        operation_attributes.llk2,
         hash_spec_without_rows(tensor_args.input_tensor_q),
         hash_spec_without_rows(tensor_args.input_tensor_kv),
         tensor_args.optional_output_tensors.size());
@@ -415,7 +416,8 @@ std::tuple<Tensor, Tensor, Tensor> nlp_create_qkv_heads(
         .kv_tied = kv_tied,
         .output_mem_config = memory_config.value_or(input_tensor_q.memory_config()),
         .q_head_split = q_head_split,
-        .runtime_rows = runtime_rows};
+        .runtime_rows = runtime_rows,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch()};
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor_q = input_tensor_q,
         .input_tensor_kv = input_tensor_kv,

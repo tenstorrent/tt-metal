@@ -19,6 +19,7 @@
 #include "ttnn/operations/data_movement/untilize_with_unpadding/device/untilize_with_unpadding_device_operation.hpp"
 #include "ttnn/operations/data_movement/untilize/device/untilize_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -339,6 +340,9 @@ UntilizeWithUnpaddingMultiCoreNDShardedProgramFactory::create_program_artifacts(
         {ND_OUTPUT, output_mesh_tensor},
     };
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "UntilizeWithUnpaddingDeviceOperation", operation_attributes.llk2, input.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
         .run_params = std::move(run_args),

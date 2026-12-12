@@ -21,6 +21,7 @@
 #include "untilize_codegen_cb_plan.hpp"
 #include "untilize_codegen_device_operation.hpp"
 #include "untilize_codegen_supported.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -429,6 +430,13 @@ ProgramDescriptor UntilizeCodegenProgramFactory::create_descriptor(
     const Tensor& input = tensor_args.input;
     const Tensor& output = tensor_return_value;
 
+    // LLK 2.0: with the switch on, the ported compute kernels of the program are their 2.0 twins.
+    auto llk2_select = [&](ProgramDescriptor desc) {
+        ttnn::operations::llk2_datamove::select_compute_kernels(
+            desc, "UntilizeCodegenDeviceOperation", operation_attributes.llk2, input.device()->arch());
+        return desc;
+    };
+
     CommonArgs a{};
     a.device = input.device();
     a.dram_alignment = tt::tt_metal::experimental::get_device_properties(*a.device).dram_alignment();
@@ -495,14 +503,14 @@ ProgramDescriptor UntilizeCodegenProgramFactory::create_descriptor(
     bool tile_aligned = logical_shape[-2] % TILE_HEIGHT == 0 && logical_shape[-1] % TILE_WIDTH == 0;
     if (!tile_aligned) {
         if (auto desc = build_with_unpadding(a, wt, total_tile_rows, logical_shape[-2], logical_shape[-1], h)) {
-            return std::move(*desc);
+            return llk2_select(std::move(*desc));
         }
         throw_no_codegen_cb_plan(a.usable_l1);
     }
 
     if (total_tile_rows == 1 && wt > 1) {
         if (auto desc = build_column_parallel(a, wt)) {
-            return std::move(*desc);
+            return llk2_select(std::move(*desc));
         }
         throw_no_codegen_cb_plan(a.usable_l1);
     }
@@ -513,13 +521,13 @@ ProgramDescriptor UntilizeCodegenProgramFactory::create_descriptor(
         uint32_t ncol = choose_2d_ncol(total_tile_rows, wt, valid_cores);
         if (ncol >= 2) {
             if (auto desc = build_2d_column(a, wt, total_tile_rows, ncol)) {
-                return std::move(*desc);
+                return llk2_select(std::move(*desc));
             }
             throw_no_codegen_cb_plan(a.usable_l1);
         }
     }
     if (auto desc = build_main_split(a, wt, total_tile_rows)) {
-        return std::move(*desc);
+        return llk2_select(std::move(*desc));
     }
     throw_no_codegen_cb_plan(a.usable_l1);
 }

@@ -483,6 +483,7 @@ ttnn::Tensor tilize(
             .use_low_perf = use_low_perf,
             .tile = tile,
             .sub_core_grids = sub_core_grids,
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
         },
         TilizeInputs{input_tensor, std::nullopt});
 }

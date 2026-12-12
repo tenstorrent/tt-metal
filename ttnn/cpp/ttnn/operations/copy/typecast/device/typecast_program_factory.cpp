@@ -14,6 +14,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 namespace ttnn::prim {
 
@@ -259,6 +260,9 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TypecastDeviceOperation", args.llk2, tensor_args.input.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
@@ -392,6 +396,9 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TypecastDeviceOperation", args.llk2, tensor_args.input.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
