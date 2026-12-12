@@ -18,12 +18,13 @@
 //   vec_hardtanh(acc, lo, hi)       1.0 clamp_tile: min(max(x, lo), hi)
 //   vec_add_scalar(acc, s)          1.0 add_unary_tile
 //   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
+//   vec_rsqrt(acc)                  1.0 rsqrt_tile (RsqrtMode::Default); .form = Fast is 1.0's APPROX (math_approx_mode)
 // Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init) have no 2.0 call:
 // every vec_ call configures the SFPU itself.
 //
 // Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
 // refused at compile time (resolver/vec.h, vec_traits):
-//   .form    Exact (default); Fast / Polynomial for the functions that have them (none of these five)
+//   .form    Exact (default); Fast / Polynomial for the functions that have them (rsqrt: Fast)
 //   .region  All (default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), where a reduce leaves
 //            column 0; LeftFacesEvenColumns: their even columns (for exp's first-column form)
 //   .thread  Thread::Math (default) or Thread::Pack: the thread whose SFPU runs it. The call acquires acc for the
@@ -107,6 +108,13 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_mul_scalar(const Tensor<D, RD>& acc, const std::uint32_t s)
 {
     return detail::vec<vec_call {VecFunction::MulScalar, M}>(acc, s);
+}
+
+// 1 / sqrt(x). .form: Exact (1.0 rsqrt_tile without APPROX) or Fast (with APPROX).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_rsqrt(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Rsqrt, M}>(acc);
 }
 
 } // namespace llk

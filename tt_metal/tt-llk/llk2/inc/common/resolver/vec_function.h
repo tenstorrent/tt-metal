@@ -29,6 +29,7 @@ enum class VecFunction : std::uint16_t
     Hardtanh,  // min(max(x, lo), hi) (1.0's clamp_tile)
     AddScalar, // x + s
     MulScalar, // x * s
+    Rsqrt,     // 1 / sqrt(x)
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.
