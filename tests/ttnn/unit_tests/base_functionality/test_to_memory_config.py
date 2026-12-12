@@ -2855,3 +2855,33 @@ def test_create_sharded_memory_config_height_sharded_tile_layout_pads_to_tiles(d
         torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
     )
     assert_equal(torch_input, ttnn.to_torch(tensor))
+
+
+def test_create_sharded_memory_config_tile_layout_accepts_subtile_shard():
+    memory_config = ttnn.create_sharded_memory_config_(
+        (1, 1, 64, 16),
+        ttnn.CoreGrid(x=2, y=1),
+        ttnn.ShardStrategy.HEIGHT,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        tile_layout=True,
+    )
+    assert tuple(memory_config.shard_spec.shape) == (32, 16)
+
+
+def test_create_sharded_memory_config_two_core_grids_span_both_grids():
+    grid_1 = ttnn.CoreGrid(x=2, y=3)
+    grid_2 = ttnn.CoreGrid(x=4, y=5)
+    memory_config = ttnn.create_sharded_memory_config_(
+        (1, 1, 2 * 3 + 4 * 5, 64),
+        [grid_1, grid_2],
+        ttnn.ShardStrategy.HEIGHT,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    shard_grid = memory_config.shard_spec.grid
+    assert shard_grid.num_cores() == grid_1.x * grid_1.y + grid_2.x * grid_2.y
+    ranges = {(r.start.x, r.start.y, r.end.x, r.end.y) for r in shard_grid.ranges()}
+    assert ranges == {(0, 0, 1, 2), (0, 3, 3, 7)}
+    grid_size = shard_grid.bounding_box().grid_size()
+    assert grid_size.x == max(grid_1.x, grid_2.x)
+    assert grid_size.y == grid_1.y + grid_2.y
