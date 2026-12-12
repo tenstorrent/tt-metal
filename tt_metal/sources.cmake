@@ -176,6 +176,7 @@ set(TT_METAL_PUBLIC_API
     api/internal/cluster.hpp
     api/internal/cluster_noc_helpers.hpp
     api/internal/mesh_device.hpp
+    api/internal/metal_context.hpp
     api/internal/rank_process.hpp
     api/internal/disaggregation/kv_chunk_address_table.hpp
     api/internal/disaggregation/kv_chunk_table_cache.hpp

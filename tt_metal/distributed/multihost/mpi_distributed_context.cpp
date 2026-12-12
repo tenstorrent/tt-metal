@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mpi_distributed_context.hpp"
-#include "impl/context/metal_context.hpp"
+#include <internal/metal_context.hpp>
 #include <internal/rank_process.hpp>
 #include "tt_run/mpi_rank_control.hpp"
 #include "dtype_size.hpp"
@@ -607,7 +607,7 @@ inline void init_env(int& argc, char**& argv) {
         provided_thread_level = provided;
 
         g_launched = launched;
-        MetalContext::register_mpi_exit_handlers(handle_mpi_process_exit, handle_mpi_terminate);
+        internal::register_mpi_exit_handlers(handle_mpi_process_exit, handle_mpi_terminate);
 
         // Teardown plan P20: an error with no communicator (a peer's socket closing across hosts) is consulted on
         // MPI_COMM_SELF, which is MPI_ERRORS_ARE_FATAL by default. Make it return so the survivor sees the failure
@@ -637,7 +637,7 @@ void MPIContext::create(int argc, char** argv) {
     const char* launch_size = std::getenv("OMPI_COMM_WORLD_SIZE");
     const bool multi_rank_launch = launch_size && std::atoi(launch_size) > 1;
     if (multi_rank_launch) {
-        MetalContext::register_rank_handlers(rank_process::Signals::StopOnly);
+        internal::register_rank_handlers(internal::RankSignals::StopOnly);
     }
     init_env(argc, argv);
 
@@ -649,7 +649,7 @@ void MPIContext::create(int argc, char** argv) {
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &job_rank));
         rank_process::set_world_rank(Rank{job_rank});
         // The workload can now receive peer exits during MPI operations. Before init it can only stop.
-        MetalContext::register_rank_handlers(rank_process::Signals::StopAndNotify);
+        internal::register_rank_handlers(internal::RankSignals::StopAndNotify);
     }
     ContextPtr parent = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
 

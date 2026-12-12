@@ -36,7 +36,7 @@ for failure reports and STOP and NOTIFY delivery. Application code can catch `Pe
 [Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
 and records the first local failure.
 The [MPI context](mpi_distributed_context.cpp) chooses between normal finalization and local teardown.
-The [workload exit path](distributed_context.cpp) also handles uncaught Python rank failures.
+The [workload exit path](../../impl/context/rank_process.cpp) also handles uncaught Python rank failures.
 With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) reaps orphaned workers after the workload exits.
 
 | Trigger | Workload action | Coordination |
