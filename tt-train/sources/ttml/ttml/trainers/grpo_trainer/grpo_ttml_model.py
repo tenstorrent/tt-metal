@@ -306,8 +306,9 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     Norms, o_proj and down_proj are live handles into ttml's parameter
     store; do not mutate ttml's parameters between this call and
     ``update_weights``. The fused projections are the exception: ttml
-    stores Q, K and V as one ``qkv_linear/weight`` (rows Q, then K, then V)
-    and gate/up as one ``w_gate_up/weight`` (rows gate, then up), so
+    stores Q, K and V as one ``qkv_linear/weight`` and gate/up as one
+    ``w_gate_up/weight``, in the row order each layer declares
+    (``fused_segments``, whose names are the HF projections' prefixes), so
     q/k/v_proj and gate/up_proj are ``ttnn.slice`` copies (newly allocated,
     ~1.2 GB in total for Llama-3.2-1B-Instruct; freed with the dict).
 
@@ -353,6 +354,14 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
 
     out: dict[str, ttnn.Tensor] = {}
 
+    def split_fused(weight: ttnn.Tensor, layer, hf_prefix: str) -> None:
+        """Slice a fused weight into the projections its layer declares, in the declared row order: segment ``q``
+        becomes ``<hf_prefix>.q_proj.weight``."""
+        start = 0
+        for name, size in layer.weight.checkpoint_layout["fused"][1]:
+            out[f"{hf_prefix}.{name}_proj.weight"] = rows(weight, start, start + size)
+            start += size
+
     # Tied: same handle exposed under both HF keys.
     fc = get("Llama/fc/weight")
     out["model.embed_tokens.weight"] = fc
@@ -370,9 +379,7 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
             f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
         )
-        out[f"model.layers.{i}.self_attn.q_proj.weight"] = rows(qkv, 0, H)
-        out[f"model.layers.{i}.self_attn.k_proj.weight"] = rows(qkv, H, H + kv_dim)
-        out[f"model.layers.{i}.self_attn.v_proj.weight"] = rows(qkv, H + kv_dim, H + 2 * kv_dim)
+        split_fused(qkv, model.blocks[i].attention.qkv_linear, f"model.layers.{i}.self_attn")
         out[f"model.layers.{i}.self_attn.o_proj.weight"] = get(f"{p}/attention/out_linear/weight")
 
         gate_up = get(f"{p}/mlp/w_gate_up/weight")
@@ -380,8 +387,7 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         assert gate_up_shape == (1, 1, 2 * intermediate, H), (
             f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * intermediate}, {H})"
         )
-        out[f"model.layers.{i}.mlp.gate_proj.weight"] = rows(gate_up, 0, intermediate)
-        out[f"model.layers.{i}.mlp.up_proj.weight"] = rows(gate_up, intermediate, 2 * intermediate)
+        split_fused(gate_up, model.blocks[i].mlp.w_gate_up, f"model.layers.{i}.mlp")
         out[f"model.layers.{i}.mlp.down_proj.weight"] = get(f"{p}/mlp/w2/weight")
 
     return out

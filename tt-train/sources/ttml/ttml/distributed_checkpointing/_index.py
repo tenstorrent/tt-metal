@@ -37,7 +37,7 @@ from typing import Any, Iterator, Sequence
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
-from ._layouts import Transform, transform_from_json
+from ._layouts import FusedSegments, Transform, fused_from_json, transform_from_json
 from ._topology import Label
 
 FORMAT = "ttml-dcp"
@@ -77,6 +77,9 @@ class Entry:
     # Per dim, how many shards the mesh axes other than the tensor's FSDP axis split it into at save: the TP split,
     # which decides the row order of a fused weight (FSDP splits rows already in canonical order).
     tp_split: tuple[int, ...] = field(kw_only=True)
+    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None for any other tensor.
+    # Load refuses a live tensor whose declaration differs (``check_fused_segments_match``).
+    fused: FusedSegments | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -213,6 +216,8 @@ def _entry_to_json(entry: Entry, label_id: int) -> dict:
     if entry.state_path:
         value["state_path"] = list(entry.state_path)
     value["tp_split"] = list(entry.tp_split)
+    if entry.fused is not None:
+        value["fused"] = entry.fused.to_json()
     return value
 
 
@@ -248,6 +253,20 @@ def _transform(key: str, value: Any, global_shape: tuple[int, ...], canonical_sh
             f"{list(canonical_shape)}"
         )
     return transform
+
+
+def _fused(key: str, value: Any, global_shape: tuple[int, ...]) -> FusedSegments:
+    """An entry's fused segments, checked against its global shape: the dim within its rank, the sizes summing to
+    that dim's extent."""
+    try:
+        fused = fused_from_json(value)
+    except LayoutError as err:
+        raise CheckpointError(f"index entry {key!r}: {err}") from None
+    if fused.dim >= len(global_shape) or sum(fused.sizes) != global_shape[fused.dim]:
+        raise CheckpointError(
+            f"index entry {key!r}: fused segments {fused.describe()} do not fit its global shape {list(global_shape)}"
+        )
+    return fused
 
 
 def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
@@ -293,6 +312,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         )
     canonical_shape = _shape(key, "canonical_shape", value["canonical_shape"], ndim)
     transform = _transform(key, value["transform"], global_shape, canonical_shape)
+    fused = _fused(key, value["fused"], global_shape) if "fused" in value else None
     return Entry(
         key=key,
         role=str(value["role"]),
@@ -307,6 +327,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         param_ref=value.get("param_ref"),
         state_path=tuple(value.get("state_path", [])),
         tp_split=tuple(tp_split),
+        fused=fused,
     )
 
 

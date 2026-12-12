@@ -32,7 +32,7 @@ from ttml.modules.parameter import Parameter
 
 from ._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError, TopologyError
 from ._index import Entry
-from ._layouts import DECLARATIONS, Identity, Segments, Transform, declared_transform
+from ._layouts import DECLARATIONS, Identity, Segments, Transform, declared_transform, fused_declaration
 from ._planner import TensorInfo
 from ._topology import Label, Placement, global_shape, tp_split
 
@@ -161,8 +161,8 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
                 unknown = sorted(set(declaration) - set(DECLARATIONS))
                 if unknown:
                     raise LayoutError(
-                        f"{fqn}: checkpoint_layout declares {unknown}; the declarations are 'fused' (dim, segment "
-                        f"sizes) and 'logical_extent' (dim, logical rows)"
+                        f"{fqn}: checkpoint_layout declares {unknown}; the declarations are 'fused' (dim, ((name, "
+                        f"size), ...)) and 'logical_extent' (dim, logical rows)"
                     )
                 declarations[id(tensor)] = dict(declaration)
     return names, declarations
@@ -212,12 +212,15 @@ def collect_model(model) -> list[LiveTensor]:
         label = label_of(value)
         local_shape = tuple(int(n) for n in value.shape)
         declaration = declarations.get(id(tensor), {})
+        fused = fused_declaration(declaration["fused"], len(local_shape), key) if "fused" in declaration else None
+        fsdp_axis = fsdp_axis_of(tensor)
         transform = declared_transform(
             global_shape(label, local_shape),
             label,
-            fused=declaration.get("fused"),
+            fused=fused,
             logical_extent=declaration.get("logical_extent"),
             key=key,
+            fsdp_axis=fsdp_axis,
         )
         _lint_fusion(key, label, declaration, tensor)
         live_keys = tuple(sorted({key, *(f"model/{n}" for n in names.get(id(tensor), []))}))
@@ -230,7 +233,8 @@ def collect_model(model) -> list[LiveTensor]:
             local_shape,
             transform,
             live_keys,
-            tp_split=tp_split(label, fsdp_axis_of(tensor), len(local_shape)),
+            tp_split=tp_split(label, fsdp_axis, len(local_shape)),
+            fused=fused,
         )
         fused_name = bool(_FUSION_HINT.search(_module_name(key)))
         live.append(LiveTensor(key, tensor, info, fused_name=fused_name))
@@ -293,6 +297,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
                         f"{key} is not keyed by a parameter of the model; saved with an identity layout", stacklevel=3
                     )
                     transform, live_keys, ref, fsdp_axis, fused_name = Identity(), (key,), None, None, False
+                    fused = None
                 else:
                     if local_shape != param.info.local_shape:
                         raise CheckpointError(
@@ -312,6 +317,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
                     ref = param.key
                     fsdp_axis = fsdp_axis_of(param.tensor)  # the moments are sharded like their parameter
                     fused_name = param.fused_name
+                    fused = param.info.fused  # the moments hold their parameter's segments in its row order
                 info = TensorInfo(
                     key,
                     "optimizer_state",
@@ -324,6 +330,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
                     ref,
                     path,
                     tp_split=tp_split(label, fsdp_axis, len(local_shape)),
+                    fused=fused,
                 )
                 live.append(LiveTensor(key, tensor, info, fused_name=fused_name))
         elif isinstance(node, dict):
@@ -365,6 +372,34 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
             f"{list(after)}, so its segments would be scrambled. Declare fused_segments where the layer is built, "
             f"or load at the TP size and with the declarations it was saved with"
         )
+
+
+def check_fused_segments_match(live: LiveTensor, entry: Entry) -> None:
+    """Refuse to load a fused weight whose declared segments differ from the checkpoint's.
+
+    The planner maps rows through each side's own transform, so it would copy canonical rows ``[k; v]`` into a weight
+    that declares ``(v, k)`` without a word when the sizes agree, and into ``(q, k, v)`` from ``(k, q, v)`` whenever
+    the total does: every segment's rows would load under another segment's name. Both sides must declare the same
+    names, sizes and order on the same dim, or neither side may declare any: a checkpoint saved without segments
+    cannot say which rows hold which projection, and a live weight without them cannot say where they go."""
+    saved, wanted = entry.fused, live.info.fused
+    if saved == wanted:
+        return
+    if saved is None:
+        raise LayoutError(
+            f"{live.key}: the live model declares the fused segments {wanted.describe()}, but the checkpoint records "
+            f"none for it, so which of its rows hold which segment is unknown"
+        )
+    if wanted is None:
+        raise LayoutError(
+            f"{live.key}: the checkpoint holds the fused segments {saved.describe()}, but the live model declares "
+            f"none; declare fused_segments where the layer is built"
+        )
+    raise LayoutError(
+        f"{live.key}: the checkpoint holds the fused segments {saved.describe()}, but the live model declares "
+        f"{wanted.describe()}; the fused layout changed since the save, and loading would put rows under the wrong "
+        f"segment"
+    )
 
 
 def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None:

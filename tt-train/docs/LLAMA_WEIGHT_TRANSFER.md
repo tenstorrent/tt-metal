@@ -186,7 +186,10 @@ embedding `(V, H)` / gamma `(H,)` shapes from §2 exactly.
   first (`[0, n_h·D)`), then K, then V, and gate/up as a single
   `w_gate_up/weight` of shape `(1, 1, 2·I, H)` with gate rows first. The
   exporter splits these into `q_proj` / `k_proj` / `v_proj` and
-  `gate_proj` / `up_proj` via `ttnn.slice`. These slices are *newly
+  `gate_proj` / `up_proj` via `ttnn.slice`, in the row order each layer
+  declares (`fused_segments`, whose names are the HF projections'
+  prefixes; Llama's order comes from `QKV_SEGMENTS` and
+  `GATE_UP_SEGMENTS`). These slices are *newly
   allocated* tensors (~`((n_h + 2·n_kv)·D + 2·I)·H·sizeof(bf16)·L` bytes
   total; ~1.2 GB for Llama-3.2-1B-Instruct) and can be freed immediately
   after `update_weights` returns.

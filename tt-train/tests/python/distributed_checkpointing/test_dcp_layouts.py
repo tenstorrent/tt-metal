@@ -15,11 +15,14 @@ from dcp_oracle import canonical_of, device_global, per_shard_fused, world
 from ttml.distributed_checkpointing._boxes import Box, boxes_tile
 from ttml.distributed_checkpointing._errors import LayoutError
 from ttml.distributed_checkpointing._layouts import (
+    FusedSegments,
     Identity,
     Pad,
     Segments,
     check_fused_segments,
     declared_transform,
+    fused_declaration,
+    fused_from_json,
     fused_segments,
     padded_extent,
     transform_from_json,
@@ -29,6 +32,11 @@ from ttml.distributed_checkpointing._topology import Placement
 TP4 = world([Placement.shard(2)], (4,))
 DP2_TP1 = world([Placement.replicate(), Placement.shard(2)], (2, 1))  # a TP layer's label on a TP-1 axis
 FSDP2_TP4_COLS = world([Placement.shard(3), Placement.shard(2)], (2, 4))  # FSDP's default dim on a TP weight
+
+
+def qkv(*sizes: int, dim: int = 2) -> FusedSegments:
+    """A fused declaration of ``sizes``, its segments named in order."""
+    return FusedSegments(dim, tuple("qkvwxyz"[: len(sizes)]), sizes)
 
 
 @pytest.mark.parametrize("sizes, shards", [((4, 2, 2), 2), ((128, 64, 64), 8), ((96, 96), 4), ((8, 8), 1)])
@@ -120,26 +128,34 @@ def test_segments_refuse_boxes_and_shapes_past_their_extent(expect_error):
 def test_declared_transform_from_declarations(expect_error):
     assert isinstance(declared_transform((1, 1, 64, 64), TP4), Identity)
     assert declared_transform((1, 1, 192, 64), TP4, logical_extent=(2, 130)) == Pad(2, 130, 192)
-    assert declared_transform((1, 1, 64, 32), TP4, fused=(2, (32, 16, 16))) == fused_segments(2, (32, 16, 16), 4)
-    assert isinstance(declared_transform((1, 1, 64, 32), DP2_TP1, fused=(2, (32, 16, 16))), Identity)
-    assert declared_transform((1, 1, 64, 32), FSDP2_TP4_COLS, fused=(2, (32, 16, 16))) == fused_segments(
+    assert declared_transform((1, 1, 64, 32), TP4, fused=qkv(32, 16, 16)) == fused_segments(2, (32, 16, 16), 4)
+    assert isinstance(declared_transform((1, 1, 64, 32), DP2_TP1, fused=qkv(32, 16, 16)), Identity)
+    assert declared_transform((1, 1, 64, 32), FSDP2_TP4_COLS, fused=qkv(32, 16, 16)) == fused_segments(
         2, (32, 16, 16), 4
     ), "FSDP on the columns leaves the fused rows to TP"
     with expect_error(LayoutError, "sum to"):
-        declared_transform((1, 1, 64, 32), TP4, fused=(2, (32, 16)))
+        declared_transform((1, 1, 64, 32), TP4, fused=qkv(32, 16))
+    # fully_shard cuts a weight into contiguous pieces: FSDP alone on the fused rows leaves them canonical.
+    fsdp4_rows = world([Placement.replicate(), Placement.shard(2)], (1, 4))
+    assert isinstance(declared_transform((1, 1, 64, 32), fsdp4_rows, fused=qkv(32, 16, 16), fsdp_axis=1), Identity)
+    assert declared_transform((1, 1, 64, 32), fsdp4_rows, fused=qkv(32, 16, 16)) == fused_segments(
+        2, (32, 16, 16), 4
+    ), "the same label's split on a tensor-parallel axis interleaves the segments"
 
 
 def test_declared_dims_count_from_the_end_and_are_range_checked(expect_error):
     # Labels hold non-negative dims; a declared -2 is dim 2, so it must get dim 2's interleave and padding.
-    assert declared_transform((1, 1, 64, 32), TP4, fused=(-2, (32, 16, 16))) == fused_segments(2, (32, 16, 16), 4)
+    from_end = fused_declaration((-2, (("q", 32), ("k", 16), ("v", 16))), 4)
+    assert from_end == qkv(32, 16, 16)
+    assert declared_transform((1, 1, 64, 32), TP4, fused=from_end) == fused_segments(2, (32, 16, 16), 4)
     assert declared_transform((1, 1, 192, 64), TP4, logical_extent=(-2, 130)) == Pad(2, 130, 192)
     fsdp2_rows_tp4 = world([Placement.shard(2), Placement.shard(2)], (2, 4))
     with expect_error(LayoutError, "2 mesh axes shard"):
-        declared_transform((1, 1, 64, 32), fsdp2_rows_tp4, fused=(-2, (32, 16, 16)))
+        declared_transform((1, 1, 64, 32), fsdp2_rows_tp4, fused=from_end)
     with expect_error(LayoutError, r"fused_segments \(dim 2\) and logical_extent \(dim 2\) both declared"):
-        declared_transform((1, 1, 64, 32), TP4, fused=(-2, (32, 16, 16)), logical_extent=(2, 60))
+        declared_transform((1, 1, 64, 32), TP4, fused=from_end, logical_extent=(-2, 60))
     with expect_error(LayoutError, "model/w: fused_segments declares dim 5, out of range for a rank-4 tensor"):
-        declared_transform((1, 1, 64, 32), TP4, fused=(5, (32, 16, 16)), key="model/w")
+        fused_declaration((5, (("q", 32), ("k", 16), ("v", 16))), 4, key="model/w")
     with expect_error(LayoutError, "logical_extent declares dim -5"):
         declared_transform((1, 1, 64, 32), TP4, logical_extent=(-5, 10))
 
@@ -148,27 +164,27 @@ def test_declaration_errors_name_the_key(expect_error):
     with expect_error(LayoutError, "model/fc/weight: pad: logical extent 200"):
         declared_transform((1, 1, 192, 64), TP4, logical_extent=(2, 200), key="model/fc/weight")
     with expect_error(LayoutError, "model/qkv: fused_segments: segment size 90"):
-        declared_transform((1, 1, 96, 64), TP4, fused=(2, (90, 6)), key="model/qkv")
+        declared_transform((1, 1, 96, 64), TP4, fused=qkv(90, 6), key="model/qkv")
 
 
 def test_declared_transform_refuses_layouts_it_cannot_describe(expect_error):
     # A weight both fused and padded, along one dim or two: no layer declares one, and no transform describes it.
     with expect_error(LayoutError, r"model/w: fused_segments \(dim 2\) and logical_extent \(dim 2\) both declared"):
-        declared_transform((1, 1, 64, 32), TP4, fused=(2, (32, 16, 16)), logical_extent=(2, 60), key="model/w")
+        declared_transform((1, 1, 64, 32), TP4, fused=qkv(32, 16, 16), logical_extent=(2, 60), key="model/w")
     with expect_error(LayoutError, r"fused_segments \(dim 2\) and logical_extent \(dim 3\) both declared"):
-        declared_transform((1, 1, 64, 192), TP4, fused=(2, (32, 16, 16)), logical_extent=(3, 130))
+        declared_transform((1, 1, 64, 192), TP4, fused=qkv(32, 16, 16), logical_extent=(3, 130))
     # FSDP sharding the fused rows next to TP, which would make the label's count describe an interleave the weight
     # does not have: at TP 1 (fused_segments would claim 2 shards where the rows are canonical) and at TP 4.
     fsdp2_rows_tp1 = world([Placement.shard(2), Placement.shard(2)], (2, 1))
     with expect_error(LayoutError, "model/qkv: fused_segments on dim 2, which 2 mesh axes shard"):
-        declared_transform((1, 1, 64, 32), fsdp2_rows_tp1, fused=(2, (32, 16, 16)), key="model/qkv")
+        declared_transform((1, 1, 64, 32), fsdp2_rows_tp1, fused=qkv(32, 16, 16), key="model/qkv")
     fsdp2_rows_tp4 = world([Placement.shard(2), Placement.shard(2)], (2, 4))
     with expect_error(LayoutError, "2 mesh axes shard"):
-        declared_transform((1, 1, 64, 32), fsdp2_rows_tp4, fused=(2, (32, 16, 16)))
+        declared_transform((1, 1, 64, 32), fsdp2_rows_tp4, fused=qkv(32, 16, 16))
 
 
 def test_check_fused_segments(expect_error):
-    """check_fused_segments is the one check of a fused declaration."""
+    """check_fused_segments checks a fused declaration's sizes against the fused dim and its TP shards."""
     assert check_fused_segments([128, 64.0, 64], 256, 4) == (128, 64, 64), "sizes come back as ints"
     with expect_error(LayoutError, "sum to 254 but the fused dim has 256 rows"):
         check_fused_segments((128, 64, 62), 256, 2)
@@ -177,3 +193,49 @@ def test_check_fused_segments(expect_error):
     for sizes, shards in (((), 1), ((128, 0, 128), 1), ((256,), 0)):
         with expect_error(LayoutError, "bad sizes"):
             check_fused_segments(sizes, 256, shards)
+
+
+def test_a_fused_declaration_names_every_segment(expect_error):
+    """The index records each segment's name, so that a load can tell a reordered weight from its own: a declaration
+    of sizes alone is refused, and the names must be distinct non-empty strings."""
+    assert fused_declaration((2, (("q", 32), ("k", 16), ("v", 16))), 4) == qkv(32, 16, 16)
+    assert fused_declaration((-1, [["gate", np.int64(8)], ["up", 8]]), 4) == FusedSegments(3, ("gate", "up"), (8, 8))
+    for bad, message in (
+        (
+            (2, (32, 16, 16)),
+            r"model/w: fused_segments \(2, \(32, 16, 16\)\) is not \(dim, \(\(name, size\), \.\.\.\)\)",
+        ),
+        ((2, ()), "every segment is named"),
+        ((2, (("q", 32, 16),)), "every segment is named"),
+        ((2, (("q", 32), ("q", 32))), r"model/w: fused_segments: segment names \['q', 'q'\] repeat a name"),
+        ((2, (("", 32), ("k", 32))), "must be non-empty strings"),
+        ((2, ((0, 32), ("k", 32))), "must be non-empty strings"),
+        ((2, (("q", 0), ("k", 32))), r"sizes \[0, 32\] must be positive"),
+        ((2, (("q", 32.0), ("k", 32))), "the dim and every size must be ints"),
+        ((2.0, (("q", 32), ("k", 32))), "the dim and every size must be ints"),
+    ):
+        with expect_error(LayoutError, message):
+            fused_declaration(bad, 4, key="model/w")
+
+
+def test_fused_segments_round_trip_through_json(expect_error):
+    segments = FusedSegments(2, ("gate", "up"), (64, 64))
+    assert segments.describe() == "[gate 64, up 64] on dim 2"
+    assert fused_from_json(segments.to_json()) == segments
+    for bad in (
+        [2, ["gate", "up"], [64, 64]],
+        {"dim": 2, "names": ["gate", "up"]},
+        {"dim": 2, "names": ["gate", "up"], "sizes": [64]},
+        {"dim": -1, "names": ["gate", "up"], "sizes": [64, 64]},
+        {"dim": 2, "names": ["gate", "up"], "sizes": [64, 0]},
+        {"dim": 2, "names": ["gate", "up"], "sizes": [64, "64"]},
+        {"dim": 2, "names": ["gate", "up"], "sizes": [64, 64], "order": "rows"},
+        {"dim": 2, "names": "gu", "sizes": [64, 64]},  # a string of names, one letter each
+        {"dim": "2", "names": ["gate", "up"], "sizes": [64, 64]},
+        {"dim": 2.0, "names": ["gate", "up"], "sizes": [64, 64]},
+        {"dim": True, "names": ["gate", "up"], "sizes": [64, 64]},
+    ):
+        with expect_error(LayoutError, "malformed fused segments"):
+            fused_from_json(bad)
+    with expect_error(LayoutError, "repeat a name"):
+        fused_from_json({"dim": 2, "names": ["up", "up"], "sizes": [64, 64]})

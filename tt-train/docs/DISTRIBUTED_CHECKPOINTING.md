@@ -155,7 +155,8 @@ that no loading rank needs half of (one split over three or more ranks) is read 
 readers, which rank 0 elects; and a chunk that is its one destination shard, as in a same-world load, is read straight
 into that shard's host array. Otherwise each overlap is read as contiguous runs of a sub-box. The live model and
 optimizer are untouched until every check that needs no device has passed: keys, shapes, dtypes, layouts, optimizer
-param groups, the TP split of fused-looking weights, data file sizes, and the train state.
+param groups, the TP split of fused-looking weights, the declared segments of fused weights, data file sizes, and the
+train state.
 
 ---
 
@@ -184,7 +185,8 @@ that reads it never need to match.
    no saved source loads as zeros) or `segments` (device start, canonical start, length). Each transform maps a box to a
    few boxes, so none ever needs a whole tensor. Each entry also records the tensor's TP split, how many shards the mesh
    axes other than its FSDP axis cut each dim into, so a load can tell when a fused weight saved without a declaration
-   would come back scrambled.
+   would come back scrambled, and a fused weight's declared segments by name, so a load can tell when the model now
+   fuses other segments or orders them differently.
 5. **Load intersects.** Each destination shard's box goes to canonical coordinates through the destination's transform,
    then into the saved device layout through the inverse of the saved transform, and is intersected with the saved
    chunks. Each overlap is one read of a sub-box. The reads, plus any padding fills, must tile the destination shard
@@ -208,19 +210,25 @@ columns  0..1023 1024..2047 2048..3071 3072..4095
 
 **Why a canonical layout is needed.** Llama's attention fuses Q, K and V into one column-parallel weight and builds it
 per TP shard, so its global rows run `[Q0; K0; V0; Q1; K1; V1; ...]` and the order changes with the TP size. The layer
-declares its segment sizes, `fused_segments=(4096, 1024, 1024)` for an 8B model; from that and the label, save records
-a `segments` map to the canonical `[Q; K; V]` order, and a load onto another TP size maps canonical rows back to its own
-interleave. The MLP's fused `[gate; up]` weight works the same way. A padded vocab weight declares its logical row count
-instead and gets a `pad` transform.
+declares its segments by name and size, `fused_segments=(("q", 4096), ("k", 1024), ("v", 1024))` for an 8B model; from
+that and the label, save records a `segments` map to the canonical `[Q; K; V]` order, and a load onto another TP size
+maps canonical rows back to its own interleave. The MLP's fused `[gate; up]` weight works the same way. A padded vocab
+weight declares its logical row count instead and gets a `pad` transform.
 
 ### Declaring layouts in a model
 
 Topology labels describe how a tensor is split, which is all a checkpoint needs for most weights. The two facts a label
 cannot carry are declared where the layer is built:
 
-- **A fused projection** declares its segment sizes along the fused dim. `ttml.modules.ColumnParallelLinear` takes
-  them as `fused_segments=(...)` and records them on its weight (and bias). Another layer can set the attribute
-  itself: `weight.checkpoint_layout = {"fused": (dim, (size_0, size_1, ...))}`.
+- **A fused projection** declares its segments along the fused dim, each by name and size, in row order.
+  `ttml.modules.ColumnParallelLinear` and `ttml.modules.LinearLayer` take them as
+  `fused_segments=(("q", 4096), ("k", 1024), ("v", 1024))` and record them on the weight (and bias). Another layer can
+  set the attribute itself: `weight.checkpoint_layout = {"fused": (dim, ((name_0, size_0), (name_1, size_1), ...))}`.
+  Name each segment for the projection it holds, in the order the op that consumes the weight reads them; Llama takes
+  that order from one constant per layer (`QKV_SEGMENTS`, `GATE_UP_SEGMENTS`), which its HF loader also follows and a
+  test checks against the op. The index records the names with the sizes at every TP size, and `load` refuses
+  (`LayoutError`) a live weight that declares other segments, the same ones in another order, or none, rather than
+  load each segment's rows under another's name.
 - **A padded vocab weight** declares its logical row count: `weight.checkpoint_layout = {"logical_extent": (dim, rows)}`.
 
 `save` checks every declaration against the tensor's label and refuses one that does not fit. A weight whose name
@@ -238,9 +246,10 @@ Every check is on metadata, so none of them reads a tensor twice.
 - **Load:** every shape and box in the index is checked as it is decoded; the saved chunks tile their global shape;
   reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a weight whose name
   suggests a fused projection is refused when the TP split it leaves undescribed differs between the checkpoint and the
-  live model; each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology label
-  is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels, would
-  turn into wrong boxes.
+  live model; a fused weight is refused unless the live model declares the segments the checkpoint records (names,
+  sizes and order); each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology
+  label is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels,
+  would turn into wrong boxes.
 
 ---
 
@@ -405,7 +414,8 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
         "nbytes": [12582912],
         "crc32": ["281ccafc", "4aa7d189", ...]
       },
-      "tp_split": [1, 1, 4, 1]
+      "tp_split": [1, 1, 4, 1],
+      "fused": {"dim": 2, "names": ["q", "k", "v"], "sizes": [4096, 1024, 1024]}
     },
     ...
   },
@@ -423,7 +433,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | `world` | The saving world: the group size and, per rank, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. A record only; load never requires the loading world to match it. |
 | `files` | Every data file with its byte size and writer (world rank, mesh id, coordinate). Load checks each file's size before placing anything. |
 | `labels` | Every distinct topology label the writer trusted, once each: a model's keys share a handful, and each lists every device's mesh coordinate. |
-| `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, and `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into. |
+| `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into, and, for a fused weight and its optimizer moments, `fused`: the declared segments' dim, names and sizes in row order. |
 | `chunks` | Columnar, one row per unique box: offsets, sizes, file, data offset, byte count, CRC32. A whole-chunk read checks the checksum. `sizes` and `nbytes` are stored once when every row has the same value. |
 | `scalars` | Typed optimizer scalars: steps, learning rates, betas, and each param group's members. |
 

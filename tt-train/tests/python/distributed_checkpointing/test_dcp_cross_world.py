@@ -82,10 +82,11 @@ CASES = {
         4,
     ),
     # Two-device cases, which a 2-chip CI host can run. TP1 -> TP2: the fused rows spread over the shards and the vocab
-    # padding grows from 160 to 192 rows.
-    "1x2_fsdp->1x2_tp": (
-        _world("1x2", "dp,fsdp", ("--fsdp",), "bh_1_2_line_line.textproto"),
-        _world("1x2", "dp,tp", ("--tp",), "bh_1_2_line_line.textproto"),
+    # padding grows from 160 to 192 rows. FSDP cuts the fused weights' rows and the fused qkv bias's columns into
+    # contiguous pieces, which stay in canonical order.
+    "1x2_fsdp_bias->1x2_tp": (
+        _world("1x2", "dp,fsdp", ("--fsdp", "--bias"), "bh_1_2_line_line.textproto"),
+        _world("1x2", "dp,tp", ("--tp", "--bias"), "bh_1_2_line_line.textproto"),
         2,
     ),
     # TP2 -> one device, with the fused qkv bias and LoRA's fused lora_B trained.

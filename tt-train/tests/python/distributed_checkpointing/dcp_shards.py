@@ -98,3 +98,11 @@ def assert_some_differ(actual: dict, expected: dict) -> None:
     assert any(
         not np.array_equal(a, e) for key in expected for a, e in zip(actual[key], expected[key])
     ), "precondition: fresh state differs"
+
+
+def assert_every_key_differs(actual: dict, expected: dict) -> None:
+    """A precondition: every key of the fresh state differs from the saved one, so a load that leaves any key as it
+    was fails the comparison after it."""
+    assert actual.keys() == expected.keys(), sorted(set(actual) ^ set(expected))[:4]
+    unchanged = [key for key in expected if all(np.array_equal(a, e) for a, e in zip(actual[key], expected[key]))]
+    assert not unchanged, f"precondition: equal to the saved state before the load: {unchanged}"

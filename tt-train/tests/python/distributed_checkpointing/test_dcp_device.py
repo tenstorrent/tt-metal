@@ -35,7 +35,7 @@ import ttml.distributed_checkpointing as dcp
 from ttml.common.schedulers import CosineAnnealingScheduler
 from ttml.distributed_checkpointing import _load, _save
 from ttml.distributed_checkpointing._index import staging_dir
-from ttml.distributed_checkpointing._layouts import Pad, fused_segments
+from ttml.distributed_checkpointing._layouts import FusedSegments, Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import collect_model
 from ttml.fsdp import _ShardedState
 from ttml.modules import AbstractModuleBase, Buffer, ColumnParallelLinear, LinearLayer, ModuleList, Parameter
@@ -280,7 +280,8 @@ def test_save_refuses_a_staging_directory_it_did_not_create(tp_mesh, tmp_path, m
 class _LoraQKV(AbstractModuleBase):
     def __init__(self, dim: int) -> None:
         super().__init__()
-        base = ColumnParallelLinear(dim, 2 * dim, has_bias=False, fused_segments=(dim, dim // 2, dim // 2))
+        segments = (("q", dim), ("k", dim // 2), ("v", dim // 2))
+        base = ColumnParallelLinear(dim, 2 * dim, has_bias=False, fused_segments=segments)
         self.qkv_linear = LoraColumnParallelLinear(base, LoraConfig(rank=8))
 
     def forward(self, x):
@@ -305,15 +306,18 @@ def test_lora_declares_the_rows_it_adds_to(tp_mesh, tmp_path, expect_error):
     segments = (DIM, DIM // 2, DIM // 2)
     assert infos["weight"].transform == fused_segments(2, segments, 2)
     assert infos["lora_B"].transform == fused_segments(2, segments, 2), "lora_B follows the base's per-shard rows"
+    assert infos["weight"].fused == infos["lora_B"].fused == FusedSegments(2, ("q", "k", "v"), segments), "by name"
     # On a padded head lora_B carries the vocab padding too, so it reshards across TP sizes like the head does.
     infos = {"/".join(lt.key.rsplit("/", 2)[-2:]): lt.info for lt in collect_model(_LoraHeads(DIM))}
     for head in ("tp_head", "head"):
         assert infos[f"{head}/weight"].transform == Pad(2, 100, 128)
         assert infos[f"{head}/lora_B"].transform == Pad(2, 100, 128), head
-    # The layer only records its declaration; a bad one is refused by the first save, before anything is written.
+    with expect_error(ValueError, "must name every segment"):
+        ColumnParallelLinear(DIM, 96, has_bias=False, fused_segments=(64, 32))
+    # Named segments are only recorded by the layer; a bad one is refused by the first save, before anything is written.
     for segments, message in (
-        ((63, 33), "segment size 63 is not divisible by the 2 shards"),
-        ((32, 32), r"fused_segments \(32, 32\) sum to 64 but the fused dim has 96 rows"),
+        ((("q", 63), ("kv", 33)), "segment size 63 is not divisible by the 2 shards"),
+        ((("q", 32), ("kv", 32)), r"fused_segments \(32, 32\) sum to 64 but the fused dim has 96 rows"),
     ):
         layer = ColumnParallelLinear(DIM, 96, has_bias=False, fused_segments=segments)
         with expect_error(dcp.LayoutError, message):
@@ -463,7 +467,7 @@ def test_undeclared_fused_weight_needs_same_row_order(tp_mesh, tmp_path, expect_
     assert_same_shards(model_shards(same.parameters()), saved)
 
     # Declaring the segments now would read TP2's per-shard rows as canonical ones: refused, nothing placed.
-    declared = _Qkv(DIM, fused_segments=(DIM, DIM // 2, DIM // 2))
+    declared = _Qkv(DIM, fused_segments=(("q", DIM), ("k", DIM // 2), ("v", DIM // 2)))
     before = model_shards(declared.parameters())
     with expect_error(
         dcp.LayoutError,
