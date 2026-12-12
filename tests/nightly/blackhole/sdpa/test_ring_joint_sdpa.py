@@ -7890,6 +7890,91 @@ def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
         close_ring_joint_sdpa_runtime(runtime)
 
 
+def ring_joint_worker_cores(runtime, ccl_column_start):
+    cols, rows = runtime.sdpa_compute_grid
+    return ttnn.CoreRangeSet(
+        {
+            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cols - 1, rows - 1)),
+            ttnn.CoreRange(
+                ttnn.CoreCoord(runtime.ccl_column, ccl_column_start), ttnn.CoreCoord(runtime.ccl_column, rows - 1)
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases([{"no_sink": (False,), "sink": (True,)}, NON_CAUSAL_SHAPE_AXIS], {"sink-padded"}),
+)
+def test_ring_joint_attention_extra_worker_cores_accuracy(
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, use_attention_sink, expect_error
+):
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        free = 2 * runtime.num_links  # the all-gather takes 2 cores per link
+        cols, rows = runtime.sdpa_compute_grid
+        workers = cols * rows + rows - free
+        case = dict(
+            heads_per_chip=math.ceil(workers / math.ceil(local_seq / q_chunk_size)),  # every worker gets Q chunks
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            use_attention_sink=use_attention_sink,
+        )
+        run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            program_config_kwargs={"sub_core_grids": ring_joint_worker_cores(runtime, free)},
+            **case,
+        )
+        with expect_error(RuntimeError, "overlaps the all-gather"):
+            run_ring_joint_non_causal(
+                runtime,
+                MESH_CONFIG,
+                program_config_kwargs={"sub_core_grids": ring_joint_worker_cores(runtime, free - 1)},
+                **case,
+            )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize(
+    "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    [(6, 7232, 244, 192, 512), (10, 9472, 0, 256, 512)],
+    ids=["h6_n7232", "h10_n9472"],
+)
+def test_ring_joint_attention_extra_worker_cores_perf(heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size):
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        nh, sq = heads_per_chip * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+        torch.manual_seed(1234)
+        inputs = tuple(fa_rand(1, nh, sq, 128) for _ in range(3))
+        variants = {"rect": None, "extra": {"sub_core_grids": ring_joint_worker_cores(runtime, 2 * runtime.num_links)}}
+        times = {name: [] for name in variants}
+        for _ in range(2):
+            for name, kwargs in variants.items():
+                _, ms = run_ring_joint_non_causal(
+                    runtime,
+                    MESH_CONFIG,
+                    heads_per_chip=heads_per_chip,
+                    local_seq=local_seq,
+                    pad_rows=pad_rows,
+                    q_chunk_size=q_chunk_size,
+                    k_chunk_size=k_chunk_size,
+                    use_attention_sink=True,
+                    program_config_kwargs=kwargs,
+                    inputs=inputs,
+                    check_rows=256,
+                    timed_iterations=10,
+                )
+                times[name].append(round(ms, 3))
+        logger.info(f"extra worker cores perf {nh} heads x {sq - pad_rows} rows: ms per call {times}")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("v_tiles", [16, 17], ids=["v512", "v544_tail"])
 def test_ring_mla_split_accumulation_cancellation(v_tiles):
