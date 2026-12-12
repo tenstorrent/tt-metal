@@ -89,6 +89,33 @@ def test_transpose_wh_int8_min_value(device, shape, layout, num_shard_cores):
     assert torch.equal(got, x.transpose(-2, -1))
 
 
+@pytest.mark.parametrize(
+    "dtype, pad_value, expected_pad",
+    [
+        (ttnn.int32, 5.0, 5),
+        (ttnn.int32, -7.9, -7),
+        (ttnn.int32, 3e10, 2**31 - 1),
+        (ttnn.uint32, 5.0, 5),
+    ],
+    ids=["int32", "int32_truncates", "int32_saturates", "uint32"],
+)
+@pytest.mark.parametrize("op", ["transpose", "permute"])
+def test_transpose_hc_integer_pad_value(device, op, dtype, pad_value, expected_pad):
+    """pad_value is a number for integer outputs too: INT32 used to get the float's bit pattern (5.0 -> 1084227584)."""
+    torch_input = torch.arange(3 * 64 * 32, dtype=torch.int32).reshape(1, 3, 64, 32)
+    input_tensor = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if op == "transpose":
+        result = ttnn.transpose(input_tensor, 1, 2, pad_value=pad_value)
+    else:
+        result = ttnn.permute(input_tensor, (0, 2, 1, 3), pad_value=pad_value)
+
+    assert list(result.shape) == [1, 64, 3, 32]
+    with_padding = ttnn.to_torch(ttnn.reshape(result, result.padded_shape, result.padded_shape)).to(torch.int64)
+    assert torch.equal(with_padding[:, :, :3, :], torch_input.permute(0, 2, 1, 3).to(torch.int64))
+    assert torch.all(with_padding[:, :, 3:, :] == expected_pad)
+
+
 # A specless DRAM-sharded output makes transpose synthesize the shard grid; it must stay on DRAM
 # banks for every sharding kind, else allocation hits a "no DRAM bank" fatal (only block fails pre-fix).
 @pytest.mark.parametrize(

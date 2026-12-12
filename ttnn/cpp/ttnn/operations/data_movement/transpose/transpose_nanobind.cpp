@@ -13,6 +13,7 @@
 #include "ttnn-nanobind/bind_function.hpp"
 
 #include "transpose.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::data_movement::detail {
 
@@ -28,7 +29,7 @@ void bind_transpose(nb::module_& mod) {
 
             Keyword Args:
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`: an interleaved input keeps its memory configuration, and an L1 sharded input gives an L1 output, sharded or interleaved depending on the input's shard spec and on the dimensions swapped. A given ``memory_config`` sets the output's memory configuration.
-                pad_value (float, optional): value that fills the tile padding that the transpose exposes on a ``BFLOAT16``, ``FLOAT32`` or ``UINT32`` TILE output when exactly one of ``dim1`` and ``dim2`` is among the last two dimensions. Must be `0.0` when ``dim1`` and ``dim2`` are both among the last two dimensions or both outside them. For an ``INT32`` TILE output it must be `0.0`. Defaults to `0.0`.
+                pad_value (float, optional): value that fills the tile padding that the transpose exposes on a ``BFLOAT16``, ``FLOAT32``, ``INT32`` or ``UINT32`` TILE output when exactly one of ``dim1`` and ``dim2`` is among the last two dimensions. Integer outputs truncate it toward zero and saturate. Must be `0.0` when ``dim1`` and ``dim2`` are both among the last two dimensions or both outside them. Defaults to `0.0`.
 
             Returns:
                 ttnn.Tensor: the output tensor, with the same dtype and layout as the input.
@@ -68,8 +69,19 @@ void bind_transpose(nb::module_& mod) {
 
         // Overload 1: with memory_config
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, int64_t, int64_t, const std::optional<ttnn::MemoryConfig>&, float>(
-                &ttnn::transpose),
+            +[](const ttnn::Tensor& input_tensor,
+                int64_t dim1,
+                int64_t dim2,
+                const std::optional<ttnn::MemoryConfig>& memory_config,
+                float pad_value) {
+                return ttnn::transpose(
+                    input_tensor,
+                    dim1,
+                    dim2,
+                    memory_config,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor"),
             nb::arg("dim1"),
             nb::arg("dim2"),
@@ -79,7 +91,14 @@ void bind_transpose(nb::module_& mod) {
 
         // Overload 2: without memory_config
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, int64_t, int64_t, float>(&ttnn::transpose),
+            +[](const ttnn::Tensor& input_tensor, int64_t dim1, int64_t dim2, float pad_value) {
+                return ttnn::transpose(
+                    input_tensor,
+                    dim1,
+                    dim2,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor"),
             nb::arg("dim1"),
             nb::arg("dim2"),

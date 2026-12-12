@@ -13,6 +13,7 @@
 #include "ttnn-nanobind/bind_function.hpp"
 
 #include "permute.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 namespace ttnn::operations::data_movement::detail {
 
@@ -26,7 +27,7 @@ void bind_permute(nb::module_& mod) {
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`: an interleaved input keeps its memory configuration, and for a sharded input the output's memory configuration is derived from the input's. A ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED input whose last two dims are not both multiples of 32 gives an L1 interleaved output when ``dims`` moves any dimension.
-            pad_value (float, optional): value used to fill the tile padding that a permute exposes on ``BFLOAT16``, ``FLOAT32`` and ``UINT32`` TILE tensors. Defaults to `0.0`.
+            pad_value (float, optional): value used to fill the tile padding that a permute exposes on ``BFLOAT16``, ``FLOAT32``, ``INT32`` and ``UINT32`` TILE tensors. Integer tensors truncate it toward zero and saturate. Defaults to `0.0`.
 
         Returns:
             ttnn.Tensor: the output tensor, with the same dtype and layout as the input.
@@ -67,18 +68,30 @@ void bind_permute(nb::module_& mod) {
         mod,
         doc,
         ttnn::overload_t(
-            nb::overload_cast<
-                const ttnn::Tensor&,
-                const ttsl::SmallVector<int64_t>&,
-                const std::optional<ttnn::MemoryConfig>&,
-                float>(&ttnn::permute),
+            +[](const ttnn::Tensor& input_tensor,
+                const ttsl::SmallVector<int64_t>& dims,
+                const std::optional<ttnn::MemoryConfig>& memory_config,
+                float pad_value) {
+                return ttnn::permute(
+                    input_tensor,
+                    dims,
+                    memory_config,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor").noconvert(),
             nb::arg("dims"),
             nb::kw_only(),
             nb::arg("memory_config") = nb::none(),
             nb::arg("pad_value") = 0.0f),
         ttnn::overload_t(
-            nb::overload_cast<const ttnn::Tensor&, const ttsl::SmallVector<int64_t>&, float>(&ttnn::permute),
+            +[](const ttnn::Tensor& input_tensor, const ttsl::SmallVector<int64_t>& dims, float pad_value) {
+                return ttnn::permute(
+                    input_tensor,
+                    dims,
+                    ttnn::operations::data_movement::numeric_pad_value_to_op_pad_value(
+                        input_tensor.dtype(), pad_value));
+            },
             nb::arg("input_tensor").noconvert(),
             nb::arg("dims"),
             nb::arg("pad_value") = 0.0f));

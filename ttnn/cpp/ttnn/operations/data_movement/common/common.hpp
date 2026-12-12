@@ -24,8 +24,8 @@ namespace ttnn::operations::data_movement {
 
 // 32-bit Dest covers true 32-bit datums and the 8-bit integer formats BH reconstructs via int-FPU.
 inline bool requires_32bit_dest(tt::DataFormat fmt) {
-    return fmt == tt::DataFormat::Float32 || fmt == tt::DataFormat::Int32 ||
-           fmt == tt::DataFormat::UInt32 || fmt == tt::DataFormat::UInt8 || fmt == tt::DataFormat::Int8;
+    return fmt == tt::DataFormat::Float32 || fmt == tt::DataFormat::Int32 || fmt == tt::DataFormat::UInt32 ||
+           fmt == tt::DataFormat::UInt8 || fmt == tt::DataFormat::Int8;
 }
 inline bool requires_32bit_dest(tt::tt_metal::DataType dtype) {
     return dtype == tt::tt_metal::DataType::FLOAT32 || dtype == tt::tt_metal::DataType::INT32 ||
@@ -367,6 +367,11 @@ uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s);
 // Packs `value` as `dtype` into a 32-bit word; 16-bit types fill both halves, UINT8 fills all four bytes,
 // UINT8 and 32-bit integers truncate, integer types saturate.
 uint32_t pack_scalar_into_uint32(DataType dtype, float value);
+
+// transpose and permute take an INT32 pad value as the int32's bit pattern carried in the float, which is how the
+// INT32 max/min reductions pass their sentinels. Converts a numeric pad value, as a Python caller gives it, to that
+// form; other dtypes pass through.
+float numeric_pad_value_to_op_pad_value(DataType dtype, float value);
 
 template <typename OpOutputType, typename... OpInputTypes>
 struct MassagedOperationParams {
