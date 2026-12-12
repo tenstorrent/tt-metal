@@ -32,7 +32,7 @@ CapturePlan make_plan() {
         .arch = tt::ARCH::BLACKHOLE,
         .chips =
             {{.path = manifest::parse_chip_path("M0/C0"),
-              .asic_id = {0xa},
+              .asic_id = tt::tt_metal::AsicID{0xa},
               .routers =
                   {make_router("M0/C0/E0", 0, {1, 1}),
                    make_router("M0/C0/E1", 1, {2, 1}),
@@ -40,10 +40,10 @@ CapturePlan make_plan() {
                    make_router("M0/C0/E3", 3, {9, 9}),
                    make_router("M0/C0/E4", 4, {6, 1})}},
              {.path = manifest::parse_chip_path("M0/C1"),
-              .asic_id = {0xb},
+              .asic_id = tt::tt_metal::AsicID{0xb},
               .routers = {make_router("M0/C1/E0", 0, {1, 1})}},
              {.path = manifest::parse_chip_path("M0/C2"),
-              .asic_id = {0xc},
+              .asic_id = tt::tt_metal::AsicID{0xc},
               .routers = {make_router("M0/C2/E0", 0, {1, 1})}}},
     };
 }
@@ -55,7 +55,7 @@ ClusterFacts make_facts() {
         .cluster_id = "bh-glx-120-c02u14",
         .chips =
             {{.chip = 0,
-              .asic_id = {0xa},
+              .asic_id = tt::tt_metal::AsicID{0xa},
               .arch = tt::ARCH::BLACKHOLE,
               .eth_cores_by_channel =
                   {manifest::CoreCoordinates{1, 1},
@@ -64,10 +64,10 @@ ClusterFacts make_facts() {
                    manifest::CoreCoordinates{4, 1},
                    manifest::CoreCoordinates{6, 1}}},
              {.chip = 1,
-              .asic_id = {0xc},
+              .asic_id = tt::tt_metal::AsicID{0xc},
               .arch = tt::ARCH::WORMHOLE_B0,
               .eth_cores_by_channel = {manifest::CoreCoordinates{1, 1}}}},
-        .skipped_cores = {{.asic_id = {0xa}, .core = {6, 1}, .reason = "heartbeat stalled"}},
+        .skipped_cores = {{.asic_id = tt::tt_metal::AsicID{0xa}, .core = {6, 1}, .reason = "heartbeat stalled"}},
     };
 }
 

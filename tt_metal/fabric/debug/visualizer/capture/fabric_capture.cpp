@@ -19,7 +19,8 @@ namespace tt::tt_fabric::capture {
 
 namespace {
 
-// Whether the record says anything the manifest names on this rank wasn't read in full.
+// Whether the record has any recorded problem: a missing/mismatched chip, a non-FOUND core location (including
+// CORE_MISMATCH), or any failed read.
 bool has_recorded_problems(const CaptureRecord& record) {
     const auto is_failed = [](const ReadRecord& read) { return read.error.has_value(); };
     const auto has_failed_read = [&](const RouterRecord& router) {
@@ -31,7 +32,7 @@ bool has_recorded_problems(const CaptureRecord& record) {
     return std::ranges::any_of(record.chips, [&](const ChipRecord& chip) {
         return chip.location != ChipLocation::FOUND ||
                std::ranges::any_of(chip.routers, [&](const RouterRecord& router) {
-                   return !router.target.is_read() || has_failed_read(router);
+                   return router.target.location != CoreLocation::FOUND || has_failed_read(router);
                });
     });
 }

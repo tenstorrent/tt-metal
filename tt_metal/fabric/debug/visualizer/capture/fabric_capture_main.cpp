@@ -86,7 +86,7 @@ int run_capture(const cxxopts::ParseResult& options) {
 
     std::cerr << "fabric_capture: wrote " << result.paths.record_path.string() << " and its .bin\n";
     if (result.outcome == capture::CaptureOutcome::PROBLEMS_RECORDED) {
-        std::cerr << "fabric_capture: not everything the manifest names was read; the record says what's missing\n";
+        std::cerr << "fabric_capture: recorded problems during capture; see the record for details\n";
         return k_exit_problems_recorded;
     }
     return k_exit_complete;

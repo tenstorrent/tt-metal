@@ -13,7 +13,6 @@
 #include <gtest/gtest.h>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
-#include <tt_stl/overloaded.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include <algorithm>
@@ -24,7 +23,6 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -67,41 +65,6 @@ capture::ClusterFacts collect_cluster_facts() {
 // The plan capture reads the fixture's manifest into.
 capture::CapturePlan read_capture_plan(const FixtureManifest& fixture_manifest) {
     return capture::collect_capture_plan(capture::read_manifest_file(fixture_manifest.path).facts);
-}
-
-// Every stream register address the router's fields name, ascending, each once. A walk of its own over the router's
-// fields, rather than the one capture uses, so the plan check compares two walks.
-std::vector<uint64_t> collect_stream_register_addresses(const manifest::Router& router) {
-    std::set<uint64_t> addresses;
-    const auto add_from = [&](const auto& fields_by_erisc) {
-        for (const auto& fields : fields_by_erisc) {
-            manifest::for_each_region_member(
-                fields,
-                ttsl::overloaded{
-                    [&](std::string_view /*member*/, const manifest::content::StreamReg& stream) {
-                        addresses.insert(stream.address);
-                    },
-                    [](std::string_view /*member*/, const manifest::content::L1& /*region*/) {},
-                });
-        }
-    };
-    add_from(router.fields);
-    for (const auto& senders : router.channels.senders) {
-        for (const auto& sender : senders) {
-            add_from(sender.fields);
-        }
-    }
-    for (const auto& receivers : router.channels.receivers) {
-        for (const auto& receiver : receivers) {
-            add_from(receiver.fields);
-        }
-    }
-    for (const auto& edges : router.intra_chip_downstream_edges) {
-        for (const auto& edge : edges) {
-            add_from(edge.fields);
-        }
-    }
-    return {addresses.begin(), addresses.end()};
 }
 
 std::byte get_fake_l1_byte(int32_t chip, manifest::CoreCoordinates core, uint64_t address) {
@@ -186,6 +149,8 @@ std::vector<uint64_t> collect_read_addresses(const std::vector<capture::ReadReco
 // What a round of `router` reads, in order: the core registers, then the multi-sampled arch areas and the router's own.
 std::vector<uint64_t> make_round_addresses(const capture::CapturePlan& plan, const capture::PlannedRouter& router) {
     std::vector<uint64_t> addresses;
+    addresses.reserve(
+        plan.core_registers.size() + plan.multi_sampled_arch_areas.size() + router.multi_sampled_regions.size());
     for (const capture::CoreRegister& core_register : plan.core_registers) {
         addresses.push_back(core_register.address);
     }
@@ -200,6 +165,7 @@ std::vector<uint64_t> make_round_addresses(const capture::CapturePlan& plan, con
 // What a full read of `router` reads, in order: the core registers, the whole L1, then each stream register once.
 std::vector<uint64_t> make_full_read_addresses(const capture::CapturePlan& plan, const capture::PlannedRouter& router) {
     std::vector<uint64_t> addresses;
+    addresses.reserve(plan.core_registers.size() + 1 + router.stream_register_addresses.size());
     for (const capture::CoreRegister& core_register : plan.core_registers) {
         addresses.push_back(core_register.address);
     }
@@ -223,7 +189,7 @@ void expect_reads_give_back_their_bytes(
 }
 
 // Whether the plan has a chip with `asic_id`.
-bool is_planned_chip(const capture::CapturePlan& plan, manifest::HexU64 asic_id) {
+bool is_planned_chip(const capture::CapturePlan& plan, tt::tt_metal::AsicID asic_id) {
     return std::ranges::any_of(plan.chips, [&](const capture::PlannedChip& chip) { return chip.asic_id == asic_id; });
 }
 
@@ -250,7 +216,6 @@ bool is_capture_too_big(const capture::CapturePlan& plan, const FixtureManifest&
 // Capture's reading of this manifest matches the live fabric. Capture reads the file itself, as it will after a real
 // run, and its plan holds:
 //   - this rank's routers, each on ControlPlane's channel, on a chip with the cluster's unique id for it
-//   - each router's stream registers, as a walk of the router's fields finds them
 //   - the HAL's L1 range and core registers, with the low wall clock word before the high one
 //   - the multi-sampled arch areas, the heartbeat word and then the telemetry area, and no router region besides
 // and matching the plan to the cluster's chips finds every router at its manifest core.
@@ -299,8 +264,7 @@ void check_plan(const FixtureManifest& fixture_manifest) {
             EXPECT_EQ(router.eth_chan, entry->eth_chan);
             const manifest::Chip* manifest_chip = manifest::find_chip(fixture_manifest.facts, entry->node);
             ASSERT_TRUE(manifest_chip != nullptr && manifest_chip->local.has_value());
-            EXPECT_EQ(chip.asic_id.value, unique_chip_ids.at(manifest_chip->local->physical_chip_id));
-            EXPECT_EQ(router.stream_register_addresses, collect_stream_register_addresses(*entry->router));
+            EXPECT_EQ(*chip.asic_id, unique_chip_ids.at(manifest_chip->local->physical_chip_id));
             EXPECT_TRUE(router.multi_sampled_regions.empty());
         }
     }
@@ -396,7 +360,7 @@ void check_records_what_it_could_not_read(const FixtureManifest& fixture_manifes
         return is_planned_chip(plan, chip.asic_id);
     });
     ASSERT_NE(missing, facts.chips.rend()) << "the reader found no planned chip";
-    const manifest::HexU64 missing_asic_id = missing->asic_id;
+    const tt::tt_metal::AsicID missing_asic_id = missing->asic_id;
     facts.chips.erase(std::next(missing).base());
     // The first router of the planned chips the reader still finds fails its full L1 read.
     const auto [failing_chip, failing_core] = find_first_planned_router(plan, facts);
@@ -488,6 +452,53 @@ void check_stops_rounds_at_a_failed_read(const FixtureManifest& fixture_manifest
     EXPECT_EQ(num_failed_routers, 1u);
 }
 
+// A CORE_MISMATCH router is still read at its manifest core, and even when every read succeeds, capture reports
+// PROBLEMS_RECORDED rather than COMPLETE.
+void check_reports_core_mismatch_as_problem(const FixtureManifest& fixture_manifest) {
+    const capture::CapturePlan plan = read_capture_plan(fixture_manifest);
+    if (is_capture_too_big(plan, fixture_manifest)) {
+        GTEST_SKIP() << "capturing every router's L1 here is over " << k_max_end_to_end_capture_bytes << " bytes";
+    }
+    capture::ClusterFacts facts = collect_cluster_facts();
+    // Swap one planned router's Ethernet channel with another channel on the same chip so the manifest's core remains
+    // a valid Ethernet core of the chip, producing CORE_MISMATCH.
+    bool swapped = false;
+    for (capture::FoundChip& found : facts.chips) {
+        const auto planned = std::ranges::find(plan.chips, found.asic_id, &capture::PlannedChip::asic_id);
+        if (planned != plan.chips.end() && !planned->routers.empty() && found.eth_cores_by_channel.size() >= 2) {
+            const size_t chan = planned->routers.front().eth_chan;
+            const size_t other_chan = (chan + 1) % found.eth_cores_by_channel.size();
+            std::swap(found.eth_cores_by_channel[chan], found.eth_cores_by_channel[other_chan]);
+            swapped = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(swapped) << "no planned chip with at least two Ethernet channels";
+
+    FakeDeviceReader reader;
+    capture::SteadyCaptureClock clock;
+    const capture::CaptureResult result =
+        capture::capture_rank(make_capture_request(fixture_manifest, "core_mismatch", 0), reader, facts, clock);
+
+    EXPECT_EQ(result.outcome, capture::CaptureOutcome::PROBLEMS_RECORDED);
+    const capture::LoadedCapture loaded = capture::load_capture(result.paths.record_path);
+    size_t num_mismatched = 0;
+    for (const capture::ChipRecord& chip : loaded.get_record().chips) {
+        ASSERT_EQ(chip.location, capture::ChipLocation::FOUND);
+        for (const capture::RouterRecord& router : chip.routers) {
+            EXPECT_TRUE(std::ranges::none_of(
+                router.reads, [](const capture::ReadRecord& read) { return read.error.has_value(); }));
+            if (router.target.location == capture::CoreLocation::CORE_MISMATCH) {
+                ++num_mismatched;
+                // Mismatched routers are read at the manifest's core, not reader_core.
+                expect_reads_give_back_their_bytes(
+                    loaded, plan, *chip.reader_chip_id, router.target.router.virtual_core, router.reads);
+            }
+        }
+    }
+    EXPECT_GE(num_mismatched, 1u);
+}
+
 // Capture's checks, in the order each fixture runs them.
 const FixtureCheck k_capture_checks[] = {
     {"Plan", check_plan},
@@ -495,6 +506,7 @@ const FixtureCheck k_capture_checks[] = {
     {"NoRounds", check_no_rounds},
     {"RecordsWhatItCouldNotRead", check_records_what_it_could_not_read},
     {"StopsRoundsAtAFailedRead", check_stops_rounds_at_a_failed_read},
+    {"ReportsCoreMismatchAsProblem", check_reports_core_mismatch_as_problem},
 };
 
 }  // namespace

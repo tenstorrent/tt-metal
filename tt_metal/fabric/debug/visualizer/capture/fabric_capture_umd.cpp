@@ -116,7 +116,7 @@ ClusterFacts collect_umd_cluster_facts(tt::umd::Cluster& cluster) {
         const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
         FoundChip found{
             .chip = chip,
-            .asic_id = manifest::HexU64{descriptor.get_chip_unique_ids().at(chip)},
+            .asic_id = tt::tt_metal::AsicID{descriptor.get_chip_unique_ids().at(chip)},
             .arch = descriptor.get_arch(chip),
         };
         found.eth_cores_by_channel.reserve(soc.get_num_eth_channels());

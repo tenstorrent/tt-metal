@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <unistd.h>
@@ -146,6 +148,61 @@ TEST_F(CaptureFilesTest, NeverReplacesACaptureOrLeavesAHalfOne) {
     EXPECT_THROW(make_capture_file_paths(directory_, "first", 0, 1), std::exception);
     EXPECT_THROW(writer.finish(), std::exception);
     EXPECT_EQ(read_file(paths.bin_path).size(), std::string("an earlier capture").size());
+}
+
+// Two overlapping writers in the same process for the same destination use distinct temporary files: the first to
+// finish publishes its own intact bytes, and the second neither truncates them on open, mutates them while open, nor
+// overwrites them on finish.
+TEST_F(CaptureFilesTest, OverlappingWritersInSameProcessDoNotClobberEachOther) {
+    const std::filesystem::path bin_path = directory_ / "shared.bin";
+    const RouterTarget router{
+        .router = {.path = manifest::parse_router_path("M0/C0/E0")}, .location = CoreLocation::FOUND};
+    // Larger than std::ofstream's buffer so writes flush to the OS file before close.
+    constexpr uint32_t k_chunk_size = 16 * 1024;
+    const std::vector<std::byte> first_bytes(k_chunk_size, std::byte{0x11});
+    const std::vector<std::byte> second_bytes(k_chunk_size, std::byte{0x22});
+
+    {
+        CaptureBinWriter first(bin_path);
+        first.append_router(router, {}, {.reads = {{.size_bytes = k_chunk_size, .bytes = first_bytes}}});
+
+        // Constructing and writing to a second writer for the same path must not truncate or overwrite `first`'s bytes.
+        CaptureBinWriter second(bin_path);
+        second.append_router(router, {}, {.reads = {{.size_bytes = k_chunk_size, .bytes = second_bytes}}});
+
+        const visualizer::FileDigest digest = first.finish();
+        EXPECT_EQ(digest.size_bytes, first_bytes.size());
+        EXPECT_EQ(read_file(bin_path), first_bytes);
+
+        // Appending more to the still-open second writer must not mutate the published file, and finish() must fail.
+        second.append_router(router, {}, {.reads = {{.size_bytes = k_chunk_size, .bytes = second_bytes}}});
+        EXPECT_EQ(read_file(bin_path), first_bytes);
+        EXPECT_THROW(second.finish(), std::exception);
+    }
+
+    // After both writers are gone, only the published .bin remains (no leftover temp files).
+    EXPECT_EQ(read_file(bin_path), first_bytes);
+    size_t entries = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+        (void)entry;
+        ++entries;
+    }
+    EXPECT_EQ(entries, 1u);
+}
+
+// Capture IDs must be a single directory name so captures stay under <run>/captures/<capture_id>/.
+TEST_F(CaptureFilesTest, RejectsInvalidCaptureIds) {
+    for (const std::string_view bad_id : {"", ".", "..", "../escape", "nested/id", "nested\\id", "/abs/id"}) {
+        SCOPED_TRACE(std::string(bad_id));
+        EXPECT_FALSE(visualizer::is_single_path_component(bad_id));
+        EXPECT_THROW(make_capture_file_paths(directory_, bad_id, 0, 1), std::exception);
+    }
+    const std::string nul_id("abc\0def", 7);
+    EXPECT_FALSE(visualizer::is_single_path_component(nul_id));
+    EXPECT_THROW(make_capture_file_paths(directory_, nul_id, 0, 1), std::exception);
+
+    EXPECT_TRUE(visualizer::is_single_path_component("20261105T221500Z"));
+    EXPECT_TRUE(visualizer::is_single_path_component("capture.1-a_b"));
 }
 
 // Sets an environment variable, or unsets it for null, until the end of the scope, then puts back what was there.

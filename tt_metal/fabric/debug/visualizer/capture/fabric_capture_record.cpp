@@ -29,7 +29,7 @@ nlohmann::ordered_json make_capture_record_json(const CaptureRecord& record) {
     out["file_kind"] = std::string(visualizer::k_capture_file_kind);
     // The record's own members follow, each as the serializer writes it. Held, since items() refers into it.
     nlohmann::ordered_json members = visualizer::write_json(record);
-    for (auto& member : members.items()) {
+    for (const auto& member : members.items()) {
         out[member.key()] = std::move(member.value());
     }
     return out;

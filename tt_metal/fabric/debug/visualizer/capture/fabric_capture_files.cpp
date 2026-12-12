@@ -4,6 +4,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_files.hpp"
 
+#include <atomic>
 #include <ios>
 #include <string>
 #include <system_error>
@@ -20,9 +21,12 @@ namespace tt::tt_fabric::capture {
 
 namespace {
 
-// Where a file is written before it's moved to its name: beside it, so the move stays on one filesystem.
+// Where a file is written before it's moved to its name: beside it, so the move stays on one filesystem, and unique
+// per writer so overlapping writers in the same process don't share a temporary file.
 std::filesystem::path make_temporary_path(const std::filesystem::path& path) {
-    return path.string() + ".tmp." + std::to_string(::getpid());
+    static std::atomic<uint64_t> next_id{0};
+    const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+    return path.string() + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(id);
 }
 
 // Moves `from` to `to`, failing if `to` already exists. A hard link refuses an existing name, where a rename would
@@ -38,6 +42,11 @@ void move_without_replacing(const std::filesystem::path& from, const std::filesy
 
 CaptureFilePaths make_capture_file_paths(
     const std::filesystem::path& run_directory, std::string_view capture_id, uint32_t mpi_rank, uint32_t world_size) {
+    TT_FATAL(
+        visualizer::is_single_path_component(capture_id),
+        "Fabric capture: capture id \"{}\" must be a single directory name (non-empty, no path separators, not \".\" "
+        "or \"..\")",
+        capture_id);
     const std::filesystem::path directory = visualizer::make_capture_directory(run_directory, capture_id);
     const std::string stem = visualizer::make_capture_file_stem(mpi_rank, world_size);
     CaptureFilePaths paths{

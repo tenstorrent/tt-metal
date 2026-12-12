@@ -22,7 +22,7 @@ struct FoundChip {
     // The reader's id for the chip, which reads address it by.
     int32_t chip = 0;
     // The chip's unique id, as the manifest's asic_id holds it.
-    manifest::HexU64 asic_id;
+    tt::tt_metal::AsicID asic_id{0};
     tt::ARCH arch = tt::ARCH::Invalid;
     // Each Ethernet channel's core, indexed by channel. Null for a channel the chip doesn't have.
     std::vector<std::optional<manifest::CoreCoordinates>> eth_cores_by_channel;
@@ -31,7 +31,7 @@ struct FoundChip {
 // An Ethernet core topology discovery skipped, such as one whose base firmware heartbeat stalled. Its chip was still
 // found, and the core can still be read.
 struct DiscoverySkippedCore {
-    manifest::HexU64 asic_id;
+    tt::tt_metal::AsicID asic_id{0};
     manifest::CoreCoordinates core;
     std::string reason;
 
