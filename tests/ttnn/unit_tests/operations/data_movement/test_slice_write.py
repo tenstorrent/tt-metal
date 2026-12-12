@@ -221,8 +221,8 @@ def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
     assert_equal(torch_out, ttnn.to_torch(tt_out))
 
 
-def test_slice_write_runtime_shapes_tiled_sharded(device):
-    """With runtime_shapes, a tiled height-sharded slice of one extent writes
+def test_slice_write_runtime_shape_tiled_sharded(device):
+    """With runtime_shape, a tiled height-sharded slice of one extent writes
     into outputs of several sizes at several starts with one program, clipped to
     the output's H and W where the slice reaches past them.
 
@@ -256,7 +256,7 @@ def test_slice_write_runtime_shapes_tiled_sharded(device):
             [0, h_start, w_start, 0],
             [1, h_start + slice_h, w_start + slice_w, channels],
             [1, 1, 1, 1],
-            runtime_shapes=True,
+            runtime_shape=True,
         )
         entries.append(device.num_program_cache_entries() - before)
         valid_h = min(slice_h, out_h - h_start)
