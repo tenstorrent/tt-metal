@@ -14,10 +14,10 @@ from typing import List, Optional, Tuple, Union
 
 import torch
 from loguru import logger
+from models.common.generation_utils import get_logits_processor
 from tqdm import tqdm
 
 import ttnn
-from models.common.generation_utils import get_logits_processor
 
 from . import ttnn_optimized_functional_whisper
 from .ttnn_optimized_functional_whisper import WHISPER_BATCH_SIZE
@@ -1492,27 +1492,26 @@ class WhisperGenerator:
 
         # Process timestamps if requested
         if return_timestamps_for_prefix and full_token_sequences:
-            # Extract timestamps for each batch item
-            segments_with_timestamps = []
-            for batch_idx in range(unpadded_batch_size):
-                if full_token_sequences[batch_idx]:
-                    token_sequence = torch.tensor(full_token_sequences[batch_idx])
-                    audio_duration = audio_durations[batch_idx] if audio_durations else None
-                    segments = self._extract_timestamps_from_tokens(token_sequence, self.processor, audio_duration)
-                    segments_with_timestamps.append(segments)
-                else:
-                    segments_with_timestamps.append([])
-
             # Per-item format: segments for items that want timestamps, plain text for others
             return_timestamps_per_item = (
                 return_timestamps if isinstance(return_timestamps, list) else [return_timestamps] * unpadded_batch_size
             )
             final_result = []
             for batch_idx in range(unpadded_batch_size):
-                if return_timestamps_per_item[batch_idx]:
-                    final_result.append(segments_with_timestamps[batch_idx])
+                want_timestamps = return_timestamps_per_item[batch_idx]
+                tokens = full_token_sequences[batch_idx]
+                audio_duration = audio_durations[batch_idx] if audio_durations else None
+                segments = (
+                    self._extract_timestamps_from_tokens(
+                        torch.tensor(tokens), self.processor, audio_duration, strip_text=want_timestamps
+                    )
+                    if tokens
+                    else []
+                )
+                if want_timestamps:
+                    final_result.append(segments)
                 else:
-                    final_result.append(" ".join(seg["text"] for seg in segments_with_timestamps[batch_idx]).strip())
+                    final_result.append("".join(seg["text"] for seg in segments).strip())
 
             # Yield final result (works for both streaming and non-streaming)
             # For streaming mode, include is_final=True to mark this as the final result
@@ -1629,7 +1628,9 @@ class WhisperGenerator:
         return True, "quality_good"
 
     @staticmethod
-    def _extract_timestamps_from_tokens(token_ids: torch.Tensor, processor, audio_duration: float = None) -> List[dict]:
+    def _extract_timestamps_from_tokens(
+        token_ids: torch.Tensor, processor, audio_duration: float = None, *, strip_text: bool = True
+    ) -> List[dict]:
         """
         Extract timestamps from generated token IDs and segment the text.
         """
@@ -1655,9 +1656,13 @@ class WhisperGenerator:
                     segment_text = processor.batch_decode(text_tokens_tensor, skip_special_tokens=True)[0]
 
                     # Only add non-empty segments
-                    if segment_text.strip():
+                    if segment_text and (not strip_text or segment_text.strip()):
                         segments.append(
-                            {"text": segment_text.strip(), "start": current_start_time, "end": timestamp_seconds}
+                            {
+                                "text": segment_text.strip() if strip_text else segment_text,
+                                "start": current_start_time,
+                                "end": timestamp_seconds,
+                            }
                         )
 
                 # Start new segment
@@ -1676,7 +1681,7 @@ class WhisperGenerator:
 
             text_tokens_tensor = torch.tensor([current_text_tokens])
             segment_text = processor.batch_decode(text_tokens_tensor, skip_special_tokens=True)[0]
-            if segment_text.strip():
+            if segment_text and (not strip_text or segment_text.strip()):
                 # For the final segment, we don't have an end timestamp, so we'll use a reasonable estimate
                 # Use audio duration to cap the estimation if available
                 if audio_duration is not None:
@@ -1689,7 +1694,7 @@ class WhisperGenerator:
 
                 segments.append(
                     {
-                        "text": segment_text.strip(),
+                        "text": segment_text.strip() if strip_text else segment_text,
                         "start": current_start_time,
                         "end": current_start_time + estimated_duration,
                     }
