@@ -5,11 +5,14 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/mesh_program_descriptor.hpp>
+#include <tt-metalium/experimental/program_performance_descriptor.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/distributed/types.hpp"
@@ -17,6 +20,19 @@
 #include "ttnn/types.hpp"
 
 namespace ttnn {
+
+namespace experimental {
+
+using tt::tt_metal::experimental::ProgramPerformanceDescriptor;
+
+// The work the programs of a MeshProgramDescriptor declare for the op profiler: one declaration for every device's
+// program, or one per mesh coordinate range, each equal to the range of one of its programs (a program whose range is
+// not listed declares nothing). Each declaration is the work of one program on one device.
+using MeshProgramPerformance = std::variant<
+    ProgramPerformanceDescriptor,
+    std::vector<std::pair<ttnn::MeshCoordinateRange, ProgramPerformanceDescriptor>>>;
+
+}  // namespace experimental
 
 // GenericOp exposes everything needed to construct and write an operation on device for the user.
 // This includes: cb attributes, data movement attributes, compute attributes, rt args, compile time args.
@@ -31,6 +47,16 @@ Tensor generic_op(
 
 // Convenience entry point for single ProgramDescriptor (SPMD mode)
 Tensor generic_op(const std::vector<Tensor>& io_tensors, const tt::tt_metal::ProgramDescriptor& program_descriptor);
+
+// As above, with the work the programs declare, which the op profiler reports (experimental). Execution ignores it.
+Tensor generic_op(
+    const std::vector<Tensor>& io_tensors,
+    const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor,
+    const std::optional<experimental::MeshProgramPerformance>& performance);
+Tensor generic_op(
+    const std::vector<Tensor>& io_tensors,
+    const tt::tt_metal::ProgramDescriptor& program_descriptor,
+    const std::optional<experimental::ProgramPerformanceDescriptor>& performance);
 
 namespace experimental {
 

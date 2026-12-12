@@ -6,13 +6,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -120,6 +124,31 @@ void prepare_generic_op_from_python(
     ttnn::prim::prepare_generic_op(io_tensors, spec.programs, run_args.programs, std::move(views));
 }
 
+// generic_op on a MeshProgramDescriptor as Python calls it: a per-range performance declaration is a dict from
+// MeshCoordinateRange, as MeshProgramDescriptor takes its programs, read while the GIL is held.
+Tensor mesh_program_generic_op_from_python(
+    const std::vector<Tensor>& io_tensors,
+    const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor,
+    const std::optional<std::variant<ttnn::experimental::ProgramPerformanceDescriptor, nb::dict>>& performance) {
+    std::optional<ttnn::experimental::MeshProgramPerformance> declared;
+    if (performance) {
+        if (const auto* one = std::get_if<ttnn::experimental::ProgramPerformanceDescriptor>(&*performance)) {
+            declared = *one;
+        } else {
+            std::vector<std::pair<ttnn::MeshCoordinateRange, ttnn::experimental::ProgramPerformanceDescriptor>>
+                per_range;
+            for (const auto& [range, program_performance] : std::get<nb::dict>(*performance)) {
+                per_range.emplace_back(
+                    nb::cast<ttnn::MeshCoordinateRange>(range),
+                    nb::cast<ttnn::experimental::ProgramPerformanceDescriptor>(program_performance));
+            }
+            declared = std::move(per_range);
+        }
+    }
+    const nb::gil_scoped_release release;
+    return ttnn::generic_op(io_tensors, mesh_program_descriptor, declared);
+}
+
 }  // namespace
 
 // Defined in generic_op_device_operation.cpp
@@ -169,6 +198,15 @@ void bind_generic_operation(nb::module_& mod) {
                 kernel specifications, computational buffer configurations, semaphores, and other execution
                 parameters. Use ProgramDescriptor for SPMD mode (same program on all devices) or
                 MeshProgramDescriptor for explicit per-device control.
+            performance (ttnn.experimental.ProgramPerformanceDescriptor, optional): Experimental. The work each
+                program does on one device: DRAM bytes read and written, FLOPs and math fidelity. Execution ignores
+                it; the op profiler reports it in ATTRIBUTES (declared_dram_bytes_read, declared_dram_bytes_written,
+                declared_flops, declared_math_fidelity: the largest over the mesh's programs) and in the PM columns.
+                With a MeshProgramDescriptor, one declaration applies to every device's program, or a dict from
+                ttnn.MeshCoordinateRange to ttnn.experimental.ProgramPerformanceDescriptor declares per program, each
+                range equal to that program's range. For a program made by merge_program_descriptors, declare the
+                merged program's work. The op profiler caches op info per program and declaration, so calls with other
+                declared values report their own.
 
         Returns:
             ttnn.Tensor: Handle to the output tensor, the last entry of io_tensors. When the tensors are not all on
@@ -191,17 +229,25 @@ void bind_generic_operation(nb::module_& mod) {
         )doc";
 
     // Overload for MeshProgramDescriptor (explicit mesh control)
-    auto mesh_program_overload = ttnn::overload_t(
-        static_cast<Tensor (*)(const std::vector<Tensor>&, const tt::tt_metal::experimental::MeshProgramDescriptor&)>(
-            &ttnn::generic_op),
+    auto mesh_program_overload = ttnn::gil_held_overload_t(
+        static_cast<Tensor (*)(
+            const std::vector<Tensor>&,
+            const tt::tt_metal::experimental::MeshProgramDescriptor&,
+            const std::optional<std::variant<ttnn::experimental::ProgramPerformanceDescriptor, nb::dict>>&)>(
+            &mesh_program_generic_op_from_python),
         nb::arg("io_tensors"),
-        nb::arg("mesh_program_descriptor"));
+        nb::arg("mesh_program_descriptor"),
+        nb::arg("performance") = nb::none());
 
     // Overload for ProgramDescriptor (SPMD mode - broadcasts to all devices)
     auto program_overload = ttnn::overload_t(
-        static_cast<Tensor (*)(const std::vector<Tensor>&, const tt::tt_metal::ProgramDescriptor&)>(&ttnn::generic_op),
+        static_cast<Tensor (*)(
+            const std::vector<Tensor>&,
+            const tt::tt_metal::ProgramDescriptor&,
+            const std::optional<ttnn::experimental::ProgramPerformanceDescriptor>&)>(&ttnn::generic_op),
         nb::arg("io_tensors"),
-        nb::arg("program_descriptor"));
+        nb::arg("program_descriptor"),
+        nb::arg("performance") = nb::none());
 
     ttnn::bind_function<"generic_op">(mod, doc.c_str(), mesh_program_overload, program_overload);
 
