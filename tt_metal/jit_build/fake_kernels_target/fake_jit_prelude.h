@@ -4,21 +4,10 @@
 
 #pragma once
 
-#include "api/compute/common.h"
-#include "internal/risc_attribs.h"
-#include "internal/firmware_common.h"
-#include "api/debug/waypoint.h"
-#include "api/debug/dprint.h"
-#include "internal/debug/stack_usage.h"
-#include "tt_metal/hw/firmware/src/trisc.cc"
+#include <cstdint>
 
-// Those values come from generated chlkc_descriptors.h, so hardcode values here for fake JIT builds
-
-// chlkc_descriptors.h (scalars)
-constexpr bool DST_ACCUM_MODE = false;
-#define DST_SYNC_MODE DstSync::SyncHalf
-constexpr bool APPROX = true;
-constexpr std::int32_t MATH_FIDELITY = 255;
+#ifdef COMPILE_FOR_TRISC
+// Stub values normally generated in chlkc_descriptors.h.
 
 // chlkc_descriptors.h (pack data format arrays)
 constexpr unsigned char pack_src_format[32] = {
@@ -105,3 +94,22 @@ constexpr uint8_t unpack_num_faces_r_dim[32] = {
 constexpr uint8_t unpack_num_faces_c_dim[32] = {
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 };
+
+// chlkc_descriptors.h (scalars)
+#include "ckernel_defs.h"
+#include "llk_defs.h"
+constexpr bool DST_ACCUM_MODE = false;
+#define DST_SYNC_MODE DstSync::SyncHalf
+constexpr bool APPROX = true;
+constexpr ckernel::MathFidelity MATH_FIDELITY = ckernel::MathFidelity::HiFi4;
+#endif  // COMPILE_FOR_TRISC
+
+#include "internal/risc_attribs.h"
+#include "internal/firmware_common.h"
+#include "api/compile_time_args.h"
+#ifdef COMPILE_FOR_TRISC
+#include "api/compute/common.h"
+#endif
+#include "api/debug/waypoint.h"
+#include "api/debug/dprint.h"
+#include "internal/debug/stack_usage.h"
