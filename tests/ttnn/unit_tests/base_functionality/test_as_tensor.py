@@ -169,6 +169,79 @@ def test_as_tensor_cache_hit_applies_requested_memory_config(tmp_path, device):
     assert torch.allclose(ttnn.to_torch(l1_tensor), torch_input_tensor)
 
 
+def test_as_tensor_cache_hit_rebuilds_on_shape_change(tmp_path, device):
+    cache_file_name = tmp_path / "cache_file"
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        cache_file_name=cache_file_name,
+    )
+    ttnn.as_tensor(torch.rand((64, 32), dtype=torch.float32), **kwargs)
+
+    torch_input_tensor = torch.rand((32, 64), dtype=torch.float32)
+    tensor = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    assert tuple(tensor.shape) == (32, 64)
+    assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
+
+
+def test_as_tensor_cache_hit_rebuilds_on_rank_change(tmp_path, device):
+    cache_file_name = tmp_path / "cache_file"
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        cache_file_name=cache_file_name,
+    )
+    ttnn.as_tensor(torch.rand((64, 32), dtype=torch.float32), **kwargs)
+
+    torch_input_tensor = torch.rand((1, 64, 32), dtype=torch.float32)
+    tensor = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    assert tuple(tensor.shape) == (1, 64, 32)
+    assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
+
+
+def test_as_tensor_cache_hit_rebuilds_tile_on_device(tmp_path, device):
+    cache_file_name = tmp_path / "cache_file"
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        cache_file_name=cache_file_name,
+    )
+    ttnn.as_tensor(torch.rand((4, 8), dtype=torch.float32), **kwargs)
+
+    torch_input_tensor = torch.rand((2, 2), dtype=torch.float32)
+    tensor = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    assert tuple(tensor.shape) == (2, 2)
+    assert torch.equal(ttnn.to_torch(tensor), torch_input_tensor)
+
+
+def test_as_tensor_cache_hit_keeps_matching_shape(tmp_path, device):
+    cache_file_name = tmp_path / "cache_file"
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        cache_file_name=cache_file_name,
+    )
+    torch_input_tensor = torch.rand((64, 32), dtype=torch.float32)
+    created = ttnn.as_tensor(torch_input_tensor, **kwargs)
+    assert tuple(created.shape) == (64, 32)
+    cache_path = next(tmp_path.iterdir())
+    mtime = cache_path.stat().st_mtime_ns
+
+    # A same-shape call must still hit the cache instead of overwriting it.
+    loaded = ttnn.as_tensor(torch.zeros_like(torch_input_tensor), **kwargs)
+    assert tuple(loaded.shape) == (64, 32)
+    assert torch.equal(ttnn.to_torch(loaded), torch_input_tensor)
+    assert cache_path.stat().st_mtime_ns == mtime
+
+
 def test_as_tensor_cache_hit_applies_requested_sharded_memory_config(tmp_path, device):
     torch_input_tensor = torch.rand((64, 32), dtype=torch.float32)
     kwargs = dict(
@@ -275,3 +348,24 @@ def test_as_tensor_cache_load_failure_regenerates_file_with_repair(cache_with_fa
     assert torch.equal(ttnn.to_torch(tensor), replacement)
     monkeypatch.setattr(ttnn._ttnn.tensor, "load_tensor_flatbuffer", real_load)  # read it back with the real loader
     assert torch.equal(ttnn.to_torch(ttnn.load_tensor(cache_path)), replacement)
+
+
+def test_as_tensor_cache_hit_without_source_tensor(tmp_path):
+    kwargs = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, cache_file_name=tmp_path / "cache_file")
+    source = torch.rand(7, 3)
+    ttnn.as_tensor(source, **kwargs)
+
+    assert torch.equal(ttnn.to_torch(ttnn.as_tensor(None, **kwargs)), source)
+
+
+def test_as_tensor_shape_mismatch_keeps_cache_without_repair(tmp_path, expect_error):
+    kwargs = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, cache_file_name=tmp_path / "cache_file")
+    ttnn.as_tensor(torch.rand(7, 3), **kwargs)
+    (cache_path,) = tmp_path.iterdir()
+    original = cache_path.read_bytes()
+
+    with ttnn.as_tensor_cache_repair(False):
+        with expect_error(RuntimeError, "holds shape"):
+            ttnn.as_tensor(torch.rand(3, 7), **kwargs)
+
+    assert cache_path.read_bytes() == original
