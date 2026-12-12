@@ -18,6 +18,10 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
                 as the whole Kt x Nt block (row-major, tile (k, n) at index k*Nt + n); out row-major Mt x Nt.
     reduce_row: rt [Ht, Wt]                     named {Ht, Wt}   in0 [.., H, W] streams one row of Wt tiles per
                 step; out [.., H, 32] (column 0 valid); in1 = scaler tile (role "tile").
+    matmul_block: rt [Knb, Mb, Kb, Nb, sub_h, sub_w]   named the same   (pattern_args {Mb, Nb, Kb, sub_h, sub_w};
+                in0 = A [M, K], in1 = B [K, N], 2-D) minimal_matmul's blocking: a core owns one Mb x Nb output
+                block; per step (Knb = Kt / Kb steps) in0 gets its Mb x Kb block and in1 its Kb x Nb block, both
+                row-major; the out CB holds the whole Mb x Nb block (pushed once, row-major).
     reduce_col: rt [Wt, Ht]                     named {Wt, Ht}   in0 streams one column of Ht tiles per step;
                 out [.., 32, W] (row 0 valid); in1 = scaler tile (role "tile").
 - the caller adds its own compile_args, named_compile_args and defines; the compute config comes from the side.
@@ -214,6 +218,46 @@ def plan_matmul(in_specs: list[dict], max_cores: int, in_bytes: list[int]) -> Pl
     )
 
 
+def plan_matmul_block(in_specs: list[dict], max_cores: int, args: dict) -> Plan:
+    if len(in_specs) != 2:
+        raise ValueError("matmul_block: exactly two inputs (A, B)")
+    sa, sb = list(in_specs[0]["shape"]), list(in_specs[1]["shape"])
+    if len(sa) != 2 or len(sb) != 2:
+        raise ValueError("matmul_block: 2-D inputs")
+    _, mt, kt = _tiles(sa)
+    _, kt2, nt = _tiles(sb)
+    mb, nb, kb, sh, sw = (int(args[k]) for k in ("Mb", "Nb", "Kb", "sub_h", "sub_w"))
+    if kt != kt2 or mt % mb or nt % nb or kt % kb or mb % sh or nb % sw:
+        raise ValueError(f"matmul_block: {sa} x {sb} does not split into blocks {args}")
+    knb = kt // kb
+    n = (mt // mb) * (nt // nb)
+    if n > max_cores:
+        raise ValueError(f"matmul_block: {n} blocks > {max_cores} cores")
+    wins, outs = [], []
+    for mi in range(mt // mb):
+        for ni in range(nt // nb):
+            m0, n0 = mi * mb, ni * nb
+            a_win = Window(m0 * kt, mb, kb, kt, nbatch=knb, batch_stride=kb, per_step=mb * kb)
+            b_win = Window(n0, kb, nb, nt, nbatch=knb, batch_stride=kb * nt, per_step=kb * nb)
+            wins.append([a_win, b_win])
+            outs.append(Window(m0 * nt + n0, mb, nb, nt))
+    rt = [knb, mb, kb, nb, sh, sw]
+    return Plan(
+        "matmul_block",
+        [sa[0], sb[1]],
+        (Ellipsis,),
+        n,
+        knb,
+        wins,
+        outs,
+        rt,
+        dict(zip(("Knb", "Mb", "Kb", "Nb", "sub_h", "sub_w"), rt)),
+        [2 * mb * kb, 2 * kb * nb],
+        mb * nb,
+        {"Knb": knb, "blocks": n},
+    )
+
+
 def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
     shape = list(in_specs[0]["shape"])
     b, ht, wt = _tiles(shape)
@@ -272,7 +316,9 @@ def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
     )
 
 
-def make_plan(pattern: str, in_specs: list[dict], out_dtype: str, max_cores: int, fp32_dest: bool) -> Plan:
+def make_plan(
+    pattern: str, in_specs: list[dict], out_dtype: str, max_cores: int, fp32_dest: bool, args: dict | None = None
+) -> Plan:
     if len(in_specs) > MAX_IN:
         raise ValueError(f"at most {MAX_IN} inputs")
     in_bytes = [TILE_BYTES[canon_dtype(s.get("dtype", "bfloat16"))] for s in in_specs]
@@ -281,10 +327,12 @@ def make_plan(pattern: str, in_specs: list[dict], out_dtype: str, max_cores: int
         plan = plan_eltwise(in_specs, max_cores, dest_tiles)
     elif pattern == "matmul":
         plan = plan_matmul(in_specs, max_cores, in_bytes)
+    elif pattern == "matmul_block":
+        plan = plan_matmul_block(in_specs, max_cores, args or {})
     elif pattern in ("reduce_row", "reduce_col"):
         plan = plan_reduce(in_specs, max_cores, pattern.split("_")[1])
     else:
-        raise ValueError(f"unknown pattern {pattern!r}: eltwise, matmul, reduce_row, reduce_col")
+        raise ValueError(f"unknown pattern {pattern!r}: eltwise, matmul, matmul_block, reduce_row, reduce_col")
     l1 = sum(t * b for t, b in zip(plan.in_cb_tiles, in_bytes)) + plan.out_cb_tiles * TILE_BYTES[canon_dtype(out_dtype)]
     if l1 > L1_BUDGET:
         raise ValueError(f"{pattern}: CBs need {l1} B per core > {L1_BUDGET}; use a smaller shape or more cores")
