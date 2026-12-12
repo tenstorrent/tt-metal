@@ -313,17 +313,6 @@ jobs:
           echo "The following workflows have failed:"
           jq -r '.[]' "${GITHUB_WORKSPACE}/regression-notification-inputs/failed-workflows.json"
           # Add any additional failure handling steps here
-      - name: Post regressions to Slack
-        id: slack-report
-        if: ${{ github.event.inputs.skip-slack != 'true' }}
-        continue-on-error: true
-        uses: ./.github/actions/slack-report-analyze-workflow-data
-        with:
-          channel_id: ${{ github.event.inputs.slack-channel-id || secrets.FULL_CI_TRIAGE_CHANNEL }}
-          regressed_workflows_path: ${{ github.workspace }}/regression-notification-inputs/regressed-workflows.json
-          alert_all_message_path: ${{ github.workspace }}/regression-notification-inputs/alert-all-message.txt
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
       - name: Record Slack notification status
         if: ${{ always() }}
         id: slack-status
