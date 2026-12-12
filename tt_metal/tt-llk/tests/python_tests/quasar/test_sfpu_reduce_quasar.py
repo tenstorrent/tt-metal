@@ -238,7 +238,7 @@ def _reduce_test_config_kwargs(
     dest_acc,
     loop_factor=1,
 ):
-    """Kernel configuration shared by the sweep and the Int32 range-end guard."""
+    """Kernel configuration shared by the sweep and, through _run_reduce_block, every edge guard."""
     return {
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
@@ -522,6 +522,20 @@ def test_sfpu_reduce_dest_depth_quasar(formats, pool_type, blocks):
     )
 
 
+def _assert_int32_lanes_equal(expected, result, label):
+    """Exact per-lane Int32 comparison, logging the first mismatches."""
+    expected = expected.to(torch.int64)
+    result = result.to(torch.int64)
+    wrong = (expected != result).nonzero().flatten().tolist()
+    if wrong:
+        detail = "\n".join(
+            f"  idx={i}: expected={int(expected[i])} device={int(result[i])}"
+            for i in wrong[:12]
+        )
+        logger.info("\n{}: {} mismatched lanes\n{}", label, len(wrong), detail)
+    assert not wrong, f"{len(wrong)} mismatched lanes for {label} (see log)"
+
+
 @pytest.mark.quasar
 @pytest.mark.parametrize(
     "mathop", [MathOperation.ReduceColumn, MathOperation.ReduceRow]
@@ -554,45 +568,11 @@ def test_int32_reduce_extreme(mathop, pool_type, injected_value, base_range):
         mathop, pool_type, injected_value, base_range
     )
 
-    golden = golden_slice.to(torch.int64)
-    res = res_slice.to(torch.int64)
-
-    mismatch = golden != res
-    num_mismatch = int(mismatch.sum().item())
-
-    if num_mismatch:
-        idxs = torch.nonzero(mismatch).flatten().tolist()
-        detail = "\n".join(
-            f"  idx={i}: golden={int(golden[i])} device={int(res[i])}"
-            for i in idxs[:12]
-        )
-        logger.info(
-            "\n{} {} injected={}: {} mismatched lanes\n{}",
-            pool_type,
-            mathop,
-            int(injected_value),
-            num_mismatch,
-            detail,
-        )
-
-    assert num_mismatch == 0, (
-        f"{num_mismatch} mismatched reduction lanes for {pool_type} {mathop} "
-        f"injected={int(injected_value)} over base_range={base_range} (see log)"
+    _assert_int32_lanes_equal(
+        golden_slice,
+        res_slice,
+        f"{pool_type} {mathop} injected={int(injected_value)} over base_range={base_range}",
     )
-
-
-def _assert_int32_lanes_equal(expected, result, label):
-    """Exact per-lane Int32 comparison, logging the first mismatches."""
-    expected = expected.to(torch.int64)
-    result = result.to(torch.int64)
-    wrong = (expected != result).nonzero().flatten().tolist()
-    if wrong:
-        detail = "\n".join(
-            f"  idx={i}: expected={int(expected[i])} device={int(result[i])}"
-            for i in wrong[:12]
-        )
-        logger.info("\n{}: {} mismatched lanes\n{}", label, len(wrong), detail)
-    assert not wrong, f"{len(wrong)} mismatched lanes for {label} (see log)"
 
 
 @pytest.mark.quasar
@@ -649,20 +629,31 @@ def test_int32_reduce_column_average_exact(band):
     _assert_int32_lanes_equal(expected, result, f"Int32 column Average band '{band}'")
 
 
-# Classes whose fold sees or emits a NaN. The shared golden models the Wormhole/Blackhole pipeline:
-# a NaN leaving a 16-bit Dest packs as an infinity, and the fp32 SFPSWAP order ranks +NaN above
-# every finite value. Quasar on the performance model departs from both (a Float16_b NaN reaches L1
-# as a NaN; Float32 Min over a +NaN lane returns the NaN), and neither has been measured on the
-# emulator or silicon, so those cells stay out until the golden learns Quasar's behaviour.
-_NAN_REDUCE_SPECIAL_CLASSES = ("nan",)
-
-
-def get_reduce_special_classes(pool_type: ReducePool) -> list[str]:
-    """Specials classes whose answer is NaN-free on Quasar: Sum/Average turn both_inf into NaN."""
-    excluded = set(_NAN_REDUCE_SPECIAL_CLASSES)
-    if pool_type in (ReducePool.Sum, ReducePool.Average):
-        excluded.add("both_inf")
-    return [c for c in sorted(_REDUCE_SPECIAL_CLASSES) if c not in excluded]
+# Cells where Quasar departs from the shared golden, which models the Wormhole/Blackhole pipeline: a
+# NaN leaving a 16-bit Dest packs as an infinity, and the SFPSWAP order ranks +NaN above every finite
+# value. Quasar keeps a Float16_b NaN as a NaN in L1, and its Min over a +NaN lane returns the NaN
+# on both formats. Measured on tt-perfsim; the emulator fails the same cells. They stay in the sweep
+# as strict xfails, so a fix to Quasar or to the golden turns them into XPASS failures.
+_FLOAT16B_NAN_PACK_REASON = (
+    "Quasar packs a Float16_b NaN as NaN; the WH/BH golden expects +inf"
+)
+_MIN_NAN_REASON = (
+    "Quasar SFPSWAP Min over a +NaN lane returns NaN; the WH/BH golden returns 1.0"
+)
+_QUASAR_SPECIALS_DIVERGENCES = {
+    **{
+        (DataFormat.Float16_b, pool, edge_class): _FLOAT16B_NAN_PACK_REASON
+        for pool, edge_class in [
+            (ReducePool.Sum, "nan"),
+            (ReducePool.Average, "nan"),
+            (ReducePool.Max, "nan"),
+            (ReducePool.Sum, "both_inf"),
+            (ReducePool.Average, "both_inf"),
+        ]
+    },
+    (DataFormat.Float32, ReducePool.Min, "nan"): _MIN_NAN_REASON,
+    (DataFormat.Float16_b, ReducePool.Min, "nan"): _MIN_NAN_REASON,
+}
 
 
 @pytest.mark.quasar
@@ -673,19 +664,27 @@ def get_reduce_special_classes(pool_type: ReducePool) -> list[str]:
         InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     ],
     pool_type=REDUCE_POOLS,
-    edge_class=get_reduce_special_classes,
+    # Only the stimulus depends on the class; every class builds one 32x32 tile on the same kernel.
+    edge_class=runtime(sorted(_REDUCE_SPECIAL_CLASSES)),
     mathop=[MathOperation.ReduceColumn, MathOperation.ReduceRow],
 )
-def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
+def test_float_reduce_specials(request, mathop, pool_type, edge_class, formats):
     """IEEE specials through the fold: a reduce propagates one poisoned lane to its whole output.
 
-    Each class puts its specials in reduced lane 0 only (see _build_reduce_specials_tile): +/-inf
-    absorb for Max/Sum and are transparent for Min, both_inf must still answer +inf / -inf for
-    Max / Min, and signed_zero asserts only that the fold returns a zero. Cells whose answer is a
-    NaN are narrowed out; see _NAN_REDUCE_SPECIAL_CLASSES.
+    +inf absorbs for Max, -inf for Min, either for Sum/Average; both_inf must still answer +inf /
+    -inf for Max / Min. Those classes put their specials in reduced lane 0 only; all_inf and
+    signed_zero fill the tile (see _build_reduce_specials_tile). signed_zero asserts only that the
+    fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too. Cells
+    where Quasar departs from the golden are xfailed; see _QUASAR_SPECIALS_DIVERGENCES.
 
     dest_acc follows the format, the one legal unpack-to-dest width, and both cells carry specials.
     """
+    divergence = _QUASAR_SPECIALS_DIVERGENCES.get(
+        (formats.input_format, pool_type, edge_class)
+    )
+    if divergence is not None:
+        request.node.add_marker(pytest.mark.xfail(reason=divergence, strict=True))
+
     dest_acc = dest_acc_for(formats.input_format)
     assert specials_safe(formats.input_format, formats.output_format, dest_acc), (
         f"{formats.input_format.name}->{formats.output_format.name} at dest_acc={dest_acc} no "
@@ -698,5 +697,5 @@ def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     golden_slice, res_slice = _run_reduce_block(mathop, pool_type, tile, formats)
 
     assert passed_test(
-        golden_slice, res_slice, formats.output_format
+        golden_slice, res_slice, formats.output_format, custom_atol=0, custom_rtol=0
     ), f"{pool_type} {mathop} on the '{edge_class}' class disagreed with the golden"
