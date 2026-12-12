@@ -936,7 +936,7 @@ Result conv2d_DRAM(
         flattened_padded_output_shape,
         std::nullopt,
         std::nullopt,
-        fixed_slices ? TileReshapeMapMode::RUNTIME_SHAPES : TileReshapeMapMode::CACHE);
+        fixed_slices ? TileReshapeMapMode::RUNTIME_ROWS : TileReshapeMapMode::CACHE);
 
     return {dram_output_tensor, output_height, output_width, weight_tensor_on_device, bias_tensor_on_device};
 }
