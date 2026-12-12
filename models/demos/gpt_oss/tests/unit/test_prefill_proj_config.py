@@ -18,6 +18,7 @@ import ttnn
 from models.demos.gpt_oss.tt.attention.config import (
     PREFILL_PROJ_2D,
     PREFILL_PROJ_L1_BYTES,
+    PREFILL_PROJ_L1_MARGIN,
     PREFILL_PROJ_TP,
     ProgramConfig,
     prefill_proj_program_config,
@@ -118,6 +119,7 @@ def test_get_prefill_proj_config_gate(monkeypatch, blackhole, tp):
     monkeypatch.setattr(ttnn.device, "is_blackhole", lambda _: blackhole)
     mesh_device = MagicMock()
     mesh_device.compute_with_storage_grid_size.return_value = ttnn.CoreCoord(11, 10)
+    mesh_device.lowest_occupied_compute_l1_address.return_value = None  # nothing resident in L1
     pc = GPTOSSAttentionProgramConfig()
     m = 8192
     x_qkv = _fake((1, 1, m, 2880), ttnn.bfloat8_b)
@@ -135,6 +137,51 @@ def test_get_prefill_proj_config_gate(monkeypatch, blackhole, tp):
     assert pc.get_prefill_proj_config(mesh_device, "qkv", _fake((1, 1, m, 2880), ttnn.float32), w_qkv, tp) is None
     # Batched [B, 1, S, K] inputs keep the default.
     assert pc.get_prefill_proj_config(mesh_device, "qkv", _fake((2, 1, m, 2880), ttnn.bfloat8_b), w_qkv, tp) is None
+
+
+@pytest.mark.parametrize("m", [8192, 4 * 8192])
+def test_get_prefill_proj_config_fits_below_resident_l1(monkeypatch, m):
+    """With a buffer resident in L1 (the batch-32 dense model) and no prefill_l1_end, the config's circular buffers are
+    budgeted below the lowest L1 buffer allocated now: the same config as passing that budget explicitly. With nothing
+    in L1 the default budget holds. (S = 8192 x 4 users clashed at L1 1118976 before.)"""
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda _: True)
+    l1_base, resident = 112576, 1118976
+    monkeypatch.setattr(ttnn, "get_allocator_base_address", lambda *_: l1_base)
+    mesh_device = MagicMock()
+    mesh_device.compute_with_storage_grid_size.return_value = ttnn.CoreCoord(11, 10)
+    pc = GPTOSSAttentionProgramConfig()
+    x_o, w_o = _fake((1, 1, m, 1024), ttnn.bfloat8_b), _fake((1, 1, 1024, 2880), ttnn.bfloat8_b)
+    args = (ttnn.CoreCoord(11, 10), m // 32, 1024 // 32, 2880 // 32, "o")
+    common = dict(tp=PREFILL_PROJ_TP, in0_dtype=ttnn.bfloat8_b, weight_dtype=ttnn.bfloat8_b)
+
+    mesh_device.lowest_occupied_compute_l1_address.return_value = resident
+    got = pc.get_prefill_proj_config(mesh_device, "o", x_o, w_o, PREFILL_PROJ_TP)
+    budget = resident - l1_base - PREFILL_PROJ_L1_MARGIN
+    assert repr(got) == repr(prefill_proj_program_config(*args, l1_bytes=budget, **common))
+
+    mesh_device.lowest_occupied_compute_l1_address.return_value = None
+    got = pc.get_prefill_proj_config(mesh_device, "o", x_o, w_o, PREFILL_PROJ_TP)
+    assert repr(got) == repr(prefill_proj_program_config(*args, **common))
+
+
+@pytest.mark.parametrize("resident", [None, 1118976])
+def test_prefill_sdpa_candidates_with_resident_l1(monkeypatch, resident):
+    """The prefill SDPA's halved-chunk fallbacks are offered when L1 holds a resident buffer even without
+    prefill_l1_end (the batch-32 dense model: S = 16384 clashed), and only the tuned config with nothing in L1. The
+    tuned config always comes first, so a config that fits is never changed."""
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda _: True)
+    mesh_device = MagicMock()
+    mesh_device.compute_with_storage_grid_size.return_value = ttnn.CoreCoord(11, 10)
+    mesh_device.lowest_occupied_compute_l1_address.return_value = resident
+    pc = GPTOSSAttentionProgramConfig()
+    candidates = pc.prefill_sdpa_config_candidates(mesh_device, 16384)
+    tuned = (candidates[0].q_chunk_size, candidates[0].k_chunk_size)
+    assert pc.prefill_l1_floor(mesh_device) == (resident or 0)
+    if resident is None:
+        assert len(candidates) == 1
+    else:
+        sizes = [(c.q_chunk_size, c.k_chunk_size) for c in candidates]
+        assert sizes[0] == tuned and sizes[-1] == (ttnn.TILE_SIZE, ttnn.TILE_SIZE) and len(sizes) > 1
 
 
 @pytest.mark.parametrize("num_experts, tuned", [(32, True), (128, False)], ids=["gpt-oss-20b", "gpt-oss-120b"])
