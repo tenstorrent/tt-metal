@@ -15,6 +15,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PERF_RUN_TYPE,
+    REINIT_PER_ROW,
     TILE_COUNT,
     generate_input_dim,
 )
@@ -59,6 +60,15 @@ PERF_DIMENSIONS = generate_input_dimensions(16)
 DIMENSIONS = generate_input_dimensions(25)
 DIMENSIONS += [d for d in PERF_DIMENSIONS if d not in DIMENSIONS]
 
+# Shared with perf_fast_tilize.py: init -> one tile row -> uninit per row, the
+# cycle pool2d runs. Two rows so the functional run re-inits after an uninit;
+# ct 5 is the unit_dim 2 + 3 row.
+FAST_TILIZE_REINIT_PER_ROW_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dimensions=[(2, ct_dim) for ct_dim in (2, 4, 5, 8)],
+)
+
 
 @skip_for_blackhole
 @parametrize(
@@ -73,11 +83,20 @@ def test_fast_tilize(
     dest_acc,
     dimensions,
 ):
-
-    input_height, input_width = dimensions
-
     if formats.input == DataFormat.Bfp8_b:
         pytest.skip("Bfp8_b input format is not supported for fast tilize")
+
+    _run_fast_tilize(formats, dest_acc, dimensions)
+
+
+@skip_for_blackhole
+@parametrize(**FAST_TILIZE_REINIT_PER_ROW_SWEEP)
+def test_fast_tilize_reinit_per_row(formats, dest_acc, dimensions):
+    _run_fast_tilize(formats, dest_acc, dimensions, reinit_per_row=True)
+
+
+def _run_fast_tilize(formats, dest_acc, dimensions, reinit_per_row=False):
+    input_height, input_width = dimensions
 
     input_dimensions = [input_height * 32, input_width * 32]
 
@@ -94,7 +113,10 @@ def test_fast_tilize(
     configuration = TestConfig(
         "sources/fast_tilize_test.cpp",
         formats,
-        templates=[PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        templates=[
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            REINIT_PER_ROW(reinit_per_row),
+        ],
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_cnt_A),

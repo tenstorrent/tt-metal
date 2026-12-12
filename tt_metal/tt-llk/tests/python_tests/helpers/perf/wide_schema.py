@@ -179,6 +179,7 @@ DB_SCHEMA = [
     Column("reduce_block_ct_dim", "int64", True, "configuration"),
     Column("reduce_pool", "string", True, "configuration"),
     Column("reinit_mode", "int64", True, "configuration"),
+    Column("reinit_per_row", "bool", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
     Column("respect_trigger", "bool", True, "configuration"),

@@ -6,6 +6,10 @@
 // Supports arbitrary ct_dim >= 2 via stride-preserving unit_dim={4,2,3}.
 // Width 1 uses standard tilize fallback.
 // Supports PERF_RUN_TYPE for performance measurements.
+// REINIT_PER_ROW moves the fast-tilize init and uninit of every thread into
+// TILE_LOOP around each row, the init -> row -> uninit cycle that pool2d and
+// modulated_deform_conv2d run per tile row; hw_configure stays in INIT.
+// CONFIGURE_REMAP=false selects the skip-remap math init (fast_tilize_init_skip_remap).
 
 #include <cstdint>
 
@@ -70,6 +74,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_A          = params.buffer_A;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
     // Row-only contract: one row of tiles per call. Multi-row iteration belongs
     // in the caller. See fast_tilize_metal_api_test.cpp for the reference pattern.
 #ifdef SPEED_OF_LIGHT
@@ -111,37 +118,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
         return;
     }
 
+    // Fast-tilize uses compat 16-bit DEST. When dest_acc=Yes, format inference
+    // may derive a 32-bit unpack_A_dst (e.g. Tf32). Override to Float16_b so the
+    // unpack produces 16-bit SrcA data and CH1_Z stride is correct.
+    const std::uint32_t unpack_dst = is_fp32_dest_acc_en ? ckernel::to_underlying(DataFormat::Float16_b) : formats.unpack_A_dst;
     {
         START_PERF_MEASURE("INIT")
-        // Fast-tilize uses compat 16-bit DEST. When dest_acc=Yes, format inference
-        // may derive a 32-bit unpack_A_dst (e.g. Tf32). Override to Float16_b so the
-        // unpack produces 16-bit SrcA data and CH1_Z stride is correct.
-        if constexpr (is_fp32_dest_acc_en)
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            unpack_dst,
+            formats.unpack_B_dst,
+            FACE_R_DIM,
+            FACE_R_DIM,
+            4 /* unpA_num_faces */,
+            4 /* unpB_num_faces */);
+        if constexpr (!per_row_init)
         {
-            const std::uint32_t compat_dst = ckernel::to_underlying(DataFormat::Float16_b);
-            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                formats.unpack_A_src,
-                formats.unpack_B_src,
-                compat_dst,
-                formats.unpack_B_dst,
-                FACE_R_DIM,
-                FACE_R_DIM,
-                4 /* unpA_num_faces */,
-                4 /* unpB_num_faces */);
-            _llk_unpack_fast_tilize_init_(compat_dst, BLOCK_CT_DIM, unit_dims[0]);
-        }
-        else
-        {
-            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                formats.unpack_A_src,
-                formats.unpack_B_src,
-                formats.unpack_A_dst,
-                formats.unpack_B_dst,
-                FACE_R_DIM,
-                FACE_R_DIM,
-                4 /* unpA_num_faces */,
-                4 /* unpB_num_faces */);
-            _llk_unpack_fast_tilize_init_(formats.unpack_A_dst, BLOCK_CT_DIM, unit_dims[0]);
+            _llk_unpack_fast_tilize_init_(unpack_dst, BLOCK_CT_DIM, unit_dims[0]);
         }
         // Base address is programmed per-call inside _llk_unpack_fast_tilize_block_
         // via _llk_unpack_configure_single_address_ (respects current cfg context).
@@ -161,6 +155,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             std::uint32_t prev_chunk = unit_dims[0];
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
+                if constexpr (per_row_init)
+                {
+                    // The init programs unit_dims[0], so a fresh row starts without a reinit_xdim.
+                    _llk_unpack_fast_tilize_init_(unpack_dst, BLOCK_CT_DIM, unit_dims[0]);
+                    prev_chunk = unit_dims[0];
+                }
                 std::uint32_t col_offset = 0;
                 for (std::uint32_t u = 0; u < units_per_row; u++)
                 {
@@ -175,11 +175,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_unpack_fast_tilize_block_(chunk_base, 0 /* tile_index */, formats.unpack_A_src, chunk, 4 /* num_faces */);
                     col_offset += chunk;
                 }
+                if constexpr (per_row_init)
+                {
+                    _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+                }
             }
         }
     }
+    // With REINIT_PER_ROW the uninit runs per row inside TILE_LOOP; no thread opens an
+    // UNINIT zone then, since an empty zone only times noise. A mocked thread still uninits.
+    if constexpr (!REINIT_PER_ROW)
     {
         ZONE_SCOPED("UNINIT")
+        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    }
+    else if constexpr (!per_row_init)
+    {
         _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
     }
 }
@@ -198,6 +209,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE;
 #ifdef SPEED_OF_LIGHT
     static_assert(BLOCK_RT_DIM == 1, "fast_tilize_bh_test: row-only — set BLOCK_RT_DIM=1");
     static_assert(BLOCK_CT_DIM > 1 || PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "fast_tilize width-1 fallback implements L1_TO_L1 only");
@@ -233,11 +247,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
         return;
     }
 
+    if constexpr (!CONFIGURE_REMAP)
+    {
+        // Skip-remap callers rely on an earlier op having enabled the Dest remap.
+        // Stand in for that op here, outside the zones.
+        _llk_math_reconfig_remap_(true /* remap_enable */);
+    }
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_fast_tilize_init_<is_fp32_dest_acc_en>(formats.math);
+        if constexpr (!per_row_init)
+        {
+            _llk_math_fast_tilize_init_<is_fp32_dest_acc_en, CONFIGURE_REMAP>(formats.math);
+        }
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -255,17 +278,32 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Each unit consumes 4 dvalids and fills a full DEST half-bank.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
+                if constexpr (per_row_init)
+                {
+                    _llk_math_fast_tilize_init_<is_fp32_dest_acc_en, CONFIGURE_REMAP>(formats.math);
+                }
                 for (std::uint32_t u = 0; u < units_per_row; u++)
                 {
                     _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                     _llk_math_fast_tilize_block_<is_fp32_dest_acc_en>(0, formats.math, unit_dim);
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
+                if constexpr (per_row_init)
+                {
+                    _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+                }
             }
         }
     }
+    // With REINIT_PER_ROW the uninit runs per row inside TILE_LOOP; no thread opens an
+    // UNINIT zone then, since an empty zone only times noise. A mocked thread still uninits.
+    if constexpr (!REINIT_PER_ROW)
     {
         ZONE_SCOPED("UNINIT")
+        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    }
+    else if constexpr (!per_row_init)
+    {
         _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
     }
 }
@@ -284,6 +322,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_Res        = params.buffer_Res;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
 #ifdef SPEED_OF_LIGHT
     static_assert(BLOCK_RT_DIM == 1, "fast_tilize_bh_test: row-only — set BLOCK_RT_DIM=1");
     static_assert(BLOCK_CT_DIM > 1 || PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "fast_tilize width-1 fallback implements L1_TO_L1 only");
@@ -347,8 +388,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
             _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
                 formats.pack_src, formats.pack_dst, SCALE_DATUM_SIZE(formats.pack_dst, TILE_C_DIM * TILE_R_DIM));
-            _llk_pack_fast_tilize_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
-                0 /* use_32bit_dest */, formats.pack_dst, unit_dims[0], 4 /* num_faces */, formats.pack_src);
+            if constexpr (!per_row_init)
+            {
+                _llk_pack_fast_tilize_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
+                    0 /* use_32bit_dest */, formats.pack_dst, unit_dims[0], 4 /* num_faces */, formats.pack_src);
+            }
         }
         {
             START_PERF_MEASURE("TILE_LOOP")
@@ -370,6 +414,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
+                    if constexpr (per_row_init)
+                    {
+                        // The init programs unit_dims[0], so a fresh row starts without a reinit_unit_dim.
+                        _llk_pack_fast_tilize_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
+                            0 /* use_32bit_dest */, formats.pack_dst, unit_dims[0], 4 /* num_faces */, formats.pack_src);
+                        prev_udim = unit_dims[0];
+                    }
                     _llk_pack_fast_tilize_row_begin_(L1_ADDRESS(buffer_Res[0]));
 
                     for (std::uint32_t u = 0; u < units_per_row; u++)
@@ -394,15 +445,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
 
                     _llk_pack_fast_tilize_row_end_();
+                    if constexpr (per_row_init)
+                    {
+                        if constexpr (pack_free_runs)
+                        {
+                            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+                        }
+                        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
+                            formats.pack_dst, FACE_R_DIM, 4 /* num_faces */, formats.pack_src);
+                    }
                 }
             }
         }
+        // With REINIT_PER_ROW the uninit runs per row inside TILE_LOOP; no thread opens an
+        // UNINIT zone then, since an empty zone only times noise. A mocked thread still uninits.
+        if constexpr (!REINIT_PER_ROW)
         {
             ZONE_SCOPED("UNINIT")
             if constexpr (pack_free_runs)
             {
                 TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
             }
+            _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, 4 /* num_faces */, formats.pack_src);
+        }
+        else if constexpr (!per_row_init)
+        {
             _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, 4 /* num_faces */, formats.pack_src);
         }
 

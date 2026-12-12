@@ -127,12 +127,22 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 @dataclass
 class CONFIGURE_REMAP(TemplateParameter):
-    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+    """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 
     configure_remap: bool = True
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
+class REINIT_PER_ROW(TemplateParameter):
+    """Fast tilize: run init, one tile row and uninit inside TILE_LOOP for every row, as pool2d does."""
+
+    reinit_per_row: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_ROW = {str(self.reinit_per_row).lower()};"
 
 
 @dataclass

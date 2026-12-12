@@ -16,9 +16,11 @@ from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
+    CONFIGURE_REMAP,
     LOOP_FACTOR,
     NUM_FACES,
     NUM_GUARD_TILES,
+    REINIT_PER_ROW,
     TILE_COUNT,
     generate_input_dim,
 )
@@ -26,6 +28,7 @@ from test_fast_tilize_full import (
     FAST_TILIZE_CT_DIMS,
     FAST_TILIZE_DEST_ACC,
     FAST_TILIZE_FORMATS,
+    FAST_TILIZE_REINIT_PER_ROW_SWEEP,
 )
 
 SAME_FORMATS = [f for f in FAST_TILIZE_FORMATS if f.input_format == f.output_format]
@@ -73,9 +76,40 @@ def test_perf_fast_tilize_bfp(
 
 
 # ---------------------------------------------------------------------------
+# Per-row init -> row -> uninit cycle (pool2d), default and skip-remap init
+# ---------------------------------------------------------------------------
+@pytest.mark.perf
+@skip_for_wormhole
+@skip_for_quasar
+@parametrize(**FAST_TILIZE_REINIT_PER_ROW_SWEEP, loop_factor=[32])
+def test_perf_fast_tilize_reinit_per_row(
+    perf_report, formats, dest_acc, ct_dim, configure_remap, loop_factor
+):
+    _run_fast_tilize_perf(
+        perf_report,
+        formats,
+        dest_acc,
+        1,
+        ct_dim,
+        loop_factor,
+        reinit_per_row=True,
+        configure_remap=configure_remap,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Shared helper
 # ---------------------------------------------------------------------------
-def _run_fast_tilize_perf(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor):
+def _run_fast_tilize_perf(
+    perf_report,
+    formats,
+    dest_acc,
+    rt_dim,
+    ct_dim,
+    loop_factor,
+    reinit_per_row=False,
+    configure_remap=True,
+):
     tile_count = rt_dim * ct_dim
     dimensions = (rt_dim * 32, ct_dim * 32)
 
@@ -83,7 +117,10 @@ def _run_fast_tilize_perf(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_f
         "sources/fast_tilize_bh_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
-        templates=[],
+        templates=[
+            REINIT_PER_ROW(reinit_per_row),
+            CONFIGURE_REMAP(configure_remap),
+        ],
         runtimes=[
             generate_input_dim(dimensions, dimensions),
             TILE_COUNT(tile_count),
