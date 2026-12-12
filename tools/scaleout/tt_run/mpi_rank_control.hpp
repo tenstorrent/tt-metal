@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -102,18 +101,12 @@ void teardown(ExitMode mode = ExitMode::ExitImmediately);
 
 namespace tt::tt_metal::internal {
 
-// MetalContext installs each group when its owning runtime reaches the corresponding startup stage.
+// MPI startup and the Python binding both configure the native rank signal receiver.
 enum class RankSignals { StopOnly, StopAndNotify };
-struct MpiExitHandlers {
-    void (*on_process_exit)(int, void*);
-    std::terminate_handler on_terminate;
-};
-struct HandlerRegistration {
-    bool device_cleanup = false;
-    std::optional<RankSignals> rank_signals = std::nullopt;
+struct RankSignalHandlers {
+    RankSignals signals;
     bool owner_handles_stop = false;
-    std::optional<MpiExitHandlers> mpi_exit = std::nullopt;
+    void install() const;
 };
-void register_handlers(const HandlerRegistration& registration);
 
 }  // namespace tt::tt_metal::internal

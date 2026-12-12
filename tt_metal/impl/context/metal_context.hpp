@@ -6,6 +6,7 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -27,6 +28,7 @@ class Cluster;
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
+class MeshDeviceImpl;
 }
 
 namespace tt::tt_metal::distributed::multihost {
@@ -35,8 +37,13 @@ class DistributedContext;
 
 namespace tt::tt_metal::internal {
 class ServiceCoreManager;
-struct HandlerRegistration;
-void register_handlers(const HandlerRegistration& registration);
+struct RankSignalHandlers;
+// TT-Metal installs this pair only when it owns MPI finalization.
+struct MpiExitHandlers {
+    void (*on_process_exit)(int, void*);
+    std::terminate_handler on_terminate;
+    void install() const;
+};
 }  // namespace tt::tt_metal::internal
 
 namespace tt::tt_metal {
@@ -86,9 +93,6 @@ public:
 
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
-
-    // An uncaught exception can leave a mesh owner on the stack when a wrapped rank exits.
-    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
 
     // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
     // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
@@ -252,6 +256,9 @@ public:
 
 private:
     friend class ttsl::Indestructible<MetalContext>;
+    friend class distributed::MeshDeviceImpl;
+    friend struct internal::RankSignalHandlers;
+    friend struct internal::MpiExitHandlers;
 
     // Construct MetalContext to use the given MetalEnv and assign it context id. The MetalEnv must not be
     // destroyed while its associated MetalContext instance is alive.
@@ -263,9 +270,11 @@ private:
     // Caller holds the g_instance mutex.
     static ContextId create_default_instance_implicit_locked();
 
-    friend void internal::register_handlers(const internal::HandlerRegistration& registration);
-    // Caller holds the process-wide handler registration mutex.
-    static void register_handlers_locked(const internal::HandlerRegistration& registration);
+    struct HandlerRegistration;
+    static void register_handlers(const HandlerRegistration& registration);
+
+    // An uncaught exception can leave a mesh owner on the stack when a wrapped rank exits.
+    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
     std::vector<std::weak_ptr<distributed::MeshDevice>> take_meshes_for_rank_exit();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)

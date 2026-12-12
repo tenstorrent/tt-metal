@@ -12,6 +12,7 @@
 #include <ranges>
 #include <set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -74,6 +75,11 @@ std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
 bool registered_device_exit_handlers = false;
+
+struct MetalContext::HandlerRegistration {
+    struct DeviceExit {};
+    std::variant<DeviceExit, internal::RankSignalHandlers, internal::MpiExitHandlers> hooks;
+};
 
 namespace {
 
@@ -437,7 +443,7 @@ MetalContext& MetalContext::instance(ContextId context_id) {
             }
         }
         create_default_instance_implicit_locked();
-        internal::register_handlers({.device_cleanup = true});
+        register_handlers({HandlerRegistration::DeviceExit{}});
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
     }
     return *instance;
@@ -464,7 +470,7 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    internal::register_handlers({.device_cleanup = true});
+    register_handlers({HandlerRegistration::DeviceExit{}});
 
     // Allow only one instance connected to a silicon cluster
     if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
@@ -520,25 +526,25 @@ std::vector<std::weak_ptr<distributed::MeshDevice>> MetalContext::take_meshes_fo
     return std::exchange(meshes_for_rank_exit_, {});
 }
 
-void internal::register_handlers(const HandlerRegistration& registration) {
-    // MPI-only ranks can reach this before a device exists, or while a context is being constructed.
+void internal::RankSignalHandlers::install() const { MetalContext::register_handlers({*this}); }
+
+void internal::MpiExitHandlers::install() const { MetalContext::register_handlers({*this}); }
+
+void MetalContext::register_handlers(const HandlerRegistration& registration) {
+    using namespace distributed::multihost;
+    // Registration also runs before a device exists and during device construction.
     static std::mutex registration_mutex;
     std::lock_guard lock(registration_mutex);
-    MetalContext::register_handlers_locked(registration);
-}
-
-void MetalContext::register_handlers_locked(const internal::HandlerRegistration& registration) {
-    using namespace distributed::multihost;
-    if (registration.rank_signals && std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        rank_process::owner_handles_stop = registration.owner_handles_stop;
-        rank_control::install_stop_handler(
-            rank_process::on_stop, *registration.rank_signals == internal::RankSignals::StopAndNotify);
-    }
-    if (registration.mpi_exit) {
-        ::on_exit(registration.mpi_exit->on_process_exit, nullptr);
-        std::set_terminate(registration.mpi_exit->on_terminate);
-    }
-    if (registration.device_cleanup && !registered_device_exit_handlers) {
+    if (const auto* rank = std::get_if<internal::RankSignalHandlers>(&registration.hooks)) {
+        if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
+            rank_process::owner_handles_stop = rank->owner_handles_stop;
+            rank_control::install_stop_handler(
+                rank_process::on_stop, rank->signals == internal::RankSignals::StopAndNotify);
+        }
+    } else if (const auto* mpi = std::get_if<internal::MpiExitHandlers>(&registration.hooks)) {
+        ::on_exit(mpi->on_process_exit, nullptr);
+        std::set_terminate(mpi->on_terminate);
+    } else if (!registered_device_exit_handlers) {
         // Registered first so it runs after destroy_all_instances.
         install_simulator_termination_handler();
         std::atexit([]() {
