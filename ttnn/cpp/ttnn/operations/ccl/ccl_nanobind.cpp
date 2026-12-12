@@ -78,7 +78,14 @@ void bind_common(nb::module_& mod) {
         "get_axis_topology",
         [](const tt::tt_metal::distributed::MeshDevice& mesh_device,
            tt::tt_fabric::FabricConfig fabric_config,
-           uint32_t cluster_axis) { return ttnn::ccl::get_axis_topology(mesh_device, fabric_config, cluster_axis); },
+           uint32_t cluster_axis) {
+            TT_FATAL(
+                cluster_axis < mesh_device.shape().dims(),
+                "cluster axis {} is out of range for mesh shape rank {}",
+                cluster_axis,
+                mesh_device.shape().dims());
+            return ttnn::ccl::get_axis_topology(mesh_device, fabric_config, cluster_axis);
+        },
         nb::arg("mesh_device"),
         nb::arg("fabric_config"),
         nb::arg("cluster_axis"),

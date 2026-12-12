@@ -144,3 +144,9 @@ def test_manager_without_fabric(mesh_device: ttnn.MeshDevice, topology) -> None:
     """With fabric off nothing wraps: every axis runs Linear, even where the mesh is ring-wired."""
     manager = CCLManager(mesh_device, topology=topology)
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevice, expect_error) -> None:
+    with expect_error(RuntimeError, "out of range"):
+        ttnn.get_axis_topology(mesh_device, ttnn.get_fabric_config(mesh_device), 2)
