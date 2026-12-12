@@ -138,7 +138,16 @@ template <std::uint32_t H, std::uint32_t W, class A, class B, class O>
 inline __attribute__((always_inline)) void subblock(const A& a, const B& b, const O& o, const std::uint32_t m0, const std::uint32_t n0, const bool l1_acc)
 {
     using Ring = llk::DestRing<llk::spec_object<llk::make_spec<32 * H, 32 * W, llk::kernel_dest_format, 32, 32>(llk::Storage::Dest)>>;
-    auto y     = llk::matmul(llk::rows<H>(a, m0), llk::cols<W>(b, n0), llk::reserve_back<Ring>());
+#if defined(LLK2_NEGATIVE_CONTROL) && LLK2_NEGATIVE_CONTROL == 2
+    // Negative control 2 only (a test twin defines it): the K block's second half is summed before its first half.
+    constexpr std::uint32_t kh = K_block_tiles / 2;
+    const auto a_rows          = llk::rows<H>(a, m0);
+    const auto b_cols          = llk::cols<W>(b, n0);
+    auto y0                    = llk::matmul(llk::cols<K_block_tiles - kh>(a_rows, kh), llk::rows<K_block_tiles - kh>(b_cols, kh), llk::reserve_back<Ring>());
+    auto y                     = llk::matmul(llk::cols<kh>(a_rows, 0), llk::rows<kh>(b_cols, 0), y0);
+#else
+    auto y = llk::matmul(llk::rows<H>(a, m0), llk::cols<W>(b, n0), llk::reserve_back<Ring>());
+#endif
     llk::pack<acc_pack>(y, llk::cols<W>(llk::rows<H>(o, m0), n0), l1_acc);
     llk::release(y);
 }
@@ -245,8 +254,8 @@ void kernel_main()
             {
                 auto a = llk::peek_front<in0_spec>(dfb_in0);
                 auto b = llk::wait_front<in1_spec>(dfb_in1);
-#ifdef LLK2_NEGATIVE_CONTROL
-                // Negative control only (a test twin defines it): the last K block is dropped.
+#if defined(LLK2_NEGATIVE_CONTROL) && LLK2_NEGATIVE_CONTROL == 1
+                // Negative control 1 only (a test twin defines it): the last K block is dropped.
                 if (k_block + 1 != K_num_blocks)
 #endif
                     matmul_blocks(a, b, acc_block, current_M, current_N, h, w, k_block > 0);

@@ -332,8 +332,10 @@ def _ckc(fidelity, fp32, approx):
     )
 
 
-def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75):
+def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75, special_values=False, in0_dtype=None):
     (shape, wshape, bias, gelu, ternary, chunks, blocks, fid, fp32, approx, din, dout) = VARIANTS[key]
+    expect_miss = in0_dtype is not None and in0_dtype != din  # an untraced in0 format: the factory keeps 1.0
+    din = in0_dtype or din
     shape = list(in0_shape or shape)
     k, n = wshape
     rows = math.prod(shape[:-1])
@@ -346,7 +348,12 @@ def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75):
         subblock_w=sw,
         compute_with_storage_grid_size=ttnn.CoreCoord(*GRID),
     )
-    x = _dev(generate({"shape": shape, "dist": "activation"}, seed, 0), device, DTYPES[din])
+    xt = generate({"shape": shape, "dist": "activation"}, seed, 0)
+    if special_values:  # NaN and +-Inf in a few rows of in0: 1.0 and 2.0 must propagate them identically
+        flat = xt.reshape(-1, k)
+        for r, c, v in ((3, 7, math.nan), (40, 100, math.inf), (77, 3, -math.inf), (130, 64, math.nan)):
+            flat[r % flat.shape[0], c % k] = v
+    x = _dev(xt, device, DTYPES[din])
     w = _dev(generate({"shape": wshape, "dist": "weight", "params": {"std": k**-0.5}}, seed, 1), device)
     b = _dev(generate({"shape": [1, n], "dist": "weight", "params": {"std": 0.5}}, seed, 2), device) if bias else None
     ck = _ckc(fid, fp32, approx)
@@ -366,6 +373,8 @@ def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75):
         "fp32_dest_acc_en": fp32,
         "math_approx_mode": approx,
         "dtypes": {"in0": din, "out": dout},
+        "special_values": special_values,
+        "expect_miss": expect_miss,
     }
     if ternary:
         gate_shape = [1, 1, rows, n] if rowwise_gate else [1, 1, 1, n]
@@ -423,7 +432,15 @@ def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75):
             ttnn.deallocate(o)
         return out[0]
 
-    return {"run": run, "launch": first, "meta": meta, "tolerance_class": "composite"}
+    # bit_exact on top of the composite class: the 2.0 kernel keeps 1.0's order everywhere, and a K or L1-accumulation
+    # order bug (about 1 bf16 ulp) would pass the composite tolerance alone.
+    return {
+        "run": run,
+        "launch": first,
+        "meta": meta,
+        "tolerance_class": "composite",
+        "tolerance_extra": {"bit_exact": True},
+    }
 
 
 def _make(key, **kw):
@@ -451,11 +468,25 @@ s_4738aab5 = _make("4738aab5", in0_shape=[1, 1, 32 * 81, 64])
 s_42c8f4a7 = _make("42c8f4a7", in0_shape=[1, 1, 32 * 81, 5120])
 s_01a28afb = _make("01a28afb", in0_shape=[1, 1, 32 * 217, 5120])
 s_50300040 = _make("50300040", in0_shape=[1, 1, 32 * 81, 5120])
+s_b86cac23 = _make("b86cac23", in0_shape=[1, 1, 32 * 81, 5120])
+s_526b638a = _make("526b638a", in0_shape=[1, 1, 32 * 161, 6912])
+s_89c3cec5 = _make("89c3cec5", in0_shape=[1, 1, 32 * 241, 5120])
+s_ternary_rowwise = _make("42c8f4a7", in0_shape=[1, 1, 32 * 81, 5120], rowwise_gate=True)
+# NaN / +-Inf in in0 (bit-exact against 1.0, NaN payloads included): bias epilogue (Float32 intermediate, fp32 Dest),
+# plain copy epilogue through SrcA, gelu_tanh, the addcmul ternary, and a bf16 Dest / bf16 intermediate variant.
+n_d9aea57f_s1 = _make("d9aea57f_s1", special_values=True)
+n_2cdd58d6_s1 = _make("2cdd58d6_s1", special_values=True)
+n_3911d089_s1 = _make("3911d089_s1", special_values=True)
+n_f737bddb = _make("f737bddb", special_values=True)
+n_42c8f4a7 = _make("42c8f4a7", in0_shape=[1, 1, 32 * 81, 5120], special_values=True)
+# An untraced format under a traced key (Float32 in0 on 3911d089, 16-bit Dest): the factory keeps 1.0 and B prints
+# LLK2_SWITCH_MISS (the runner requires it); A and B are then the same 1.0 kernel.
+m_3911d089_fp32_in0 = _make("3911d089_s1", in0_dtype="fp32")
 # FUSE_TERNARY with a full gate (broadcast_ternary_b = 0): same variant, the run-time arg's other branch.
 x_ternary_rowwise = _make("42c8f4a7", rowwise_gate=True)
 x_ternary_rowwise.__name__ = "x_ternary_rowwise"
 
-CASES = [n for n in list(globals()) if n.startswith(("v_", "x_"))]  # the s_ cases are for ttsim only
+CASES = [n for n in list(globals()) if n.startswith(("v_", "x_", "n_", "m_"))]  # the s_ cases are for ttsim only
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "list":

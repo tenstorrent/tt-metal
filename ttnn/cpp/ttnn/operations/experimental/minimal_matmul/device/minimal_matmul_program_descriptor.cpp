@@ -167,55 +167,68 @@ namespace minimal_matmul_llk2 {
 
 constexpr const char* kKernel = "tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp";
 
-// "d:<defines>|n:<named CT args>|mf:<fidelity>|fp32:<0|1>|apx:<0|1>|dfs:<0|1>" -> kernels.json id.
+// "d:<defines>|n:<named CT args>|mf:<fidelity>|fp32:<0|1>|apx:<0|1>|dfs:<0|1>|f:<DFB formats>" -> kernels.json id.
 const std::map<std::string, std::string>& traced_variants() {
     static const std::map<std::string, std::string> table{
 #define MM_N(kb, knb, mb, mc, nb, nbpc, sh, sw)                                                               \
     "|n:K_block_tiles=" #kb ";K_num_blocks=" #knb ";M_block_tiles=" #mb ";M_cores=" #mc ";N_block_tiles=" #nb \
     ";N_blocks_per_core=" #nbpc ";subblock_h=" #sh ";subblock_w=" #sw                                         \
     ";swiglu_block_float_output=0;swiglu_in_k_loop=0;"
+// The traced CB formats (kernels.json "formats"; the intermediate follows fp32): any other combination keeps 1.0.
+#define MM_F_BIAS "|f:in0=Float16_b;in1=Float16_b;out=Float16_b;bias=Float16_b;"
+#define MM_F_NO_BIAS "|f:in0=Float16_b;in1=Float16_b;out=Float16_b;"
+#define MM_F_TERNARY \
+    "|f:in0=Float16_b;in1=Float16_b;out=Float16_b;bias=Float16_b;ternary_a=Float16_b;ternary_b=Float16_b;"
+#define MM_F_FP32_IN0_OUT "|f:in0=Float32;in1=Float16_b;out=Float32;bias=Float16_b;"
 #define MM_GELU                                                                         \
     "SFPU_OP_FUNC_ACTIVATION=gelu_tanh_tile(fused_act_dst_id);;SFPU_OP_GELU_INCLUDE=1;" \
     "SFPU_OP_INIT_ACTIVATION=gelu_tanh_tile_init();;"
-        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_b86cac23"},
-        {"d:FUSE_BIAS=1;" MM_N(8, 27, 8, 11, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 27, 8, 11, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_526b638a"},
-        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_01a28afb"},
-        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_89c3cec5"},
-        {"d:FUSE_BIAS=1;FUSE_TERNARY=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+        {"d:FUSE_BIAS=1;FUSE_TERNARY=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0" MM_F_TERNARY,
          "minimal_matmul_compute_metal2_42c8f4a7"},
-        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:1|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_426b59aa"},
-        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 2, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 2, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0" MM_F_FP32_IN0_OUT,
          "minimal_matmul_compute_metal2_50300040"},
-        {"d:FUSE_BIAS=1;" MM_N(8, 1, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 1, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_4738aab5"},
-        {"d:FUSE_BIAS=1;" MM_N(8, 2, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:0|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(8, 2, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:0|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_3911d089"},
-        {"d:FUSE_BIAS=1;" MM_N(3, 2, 1, 11, 2, 1, 1, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(3, 2, 1, 11, 2, 1, 1, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_d9aea57f"},
-        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_4bc6fe9d"},
-        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_f737bddb"},
-        {"d:FUSE_BIAS=1;" MM_N(1, 1, 4, 11, 1, 1, 4, 1) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:FUSE_BIAS=1;" MM_N(1, 1, 4, 11, 1, 1, 4, 1) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_BIAS,
          "minimal_matmul_compute_metal2_6c7c5eb4"},
-        {"d:" MM_N(8, 16, 8, 10, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_2cdd58d6"},
-        {"d:" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+        {"d:" MM_N(8, 16, 8, 10, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_NO_BIAS,
+         "minimal_matmul_compute_metal2_2cdd58d6"},
+        {"d:" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_NO_BIAS,
          "minimal_matmul_compute_metal2_4e0bdbad"},
-        {"d:" MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_c60bfcdc"},
-        {"d:" MM_N(8, 20, 8, 10, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_f7fe7004"},
+        {"d:" MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_NO_BIAS,
+         "minimal_matmul_compute_metal2_c60bfcdc"},
+        {"d:" MM_N(8, 20, 8, 10, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0" MM_F_NO_BIAS,
+         "minimal_matmul_compute_metal2_f7fe7004"},
 #undef MM_GELU
+#undef MM_F_FP32_IN0_OUT
+#undef MM_F_TERNARY
+#undef MM_F_NO_BIAS
+#undef MM_F_BIAS
 #undef MM_N
     };
     return table;
 }
 
 // The traced variant this compute kernel is, or nullopt. Only the forms the 2.0 kernel implements reach the table
-// lookup: bias / addcmul (bf16 gate) / gelu_tanh epilogues, no SwiGLU, no throttle, the formats tested.
+// lookup: bias / addcmul (bf16 gate) / gelu_tanh epilogues, no SwiGLU, no throttle; the key holds the DFB formats.
 std::optional<std::string> variant_id(
     tt::ARCH arch,
     const std::map<std::string, std::string>& compute_defines,
@@ -224,8 +237,7 @@ std::optional<std::string> variant_id(
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool dst_full_sync_en,
-    const std::vector<tt::DataFormat>& in_formats,
-    tt::DataFormat out_format) {
+    const std::vector<std::pair<std::string, tt::DataFormat>>& dfb_formats) {
     if (arch != tt::ARCH::BLACKHOLE || dst_full_sync_en) {
         return std::nullopt;
     }
@@ -236,14 +248,6 @@ std::optional<std::string> variant_id(
         if (!known) {
             return std::nullopt;
         }
-    }
-    for (const auto f : in_formats) {
-        if (f != tt::DataFormat::Float16_b && f != tt::DataFormat::Float32) {
-            return std::nullopt;
-        }
-    }
-    if (out_format != tt::DataFormat::Float16_b && out_format != tt::DataFormat::Float32) {
-        return std::nullopt;
     }
     std::string key = "d:";
     for (const auto& [k, v] : compute_defines) {  // std::map: sorted
@@ -262,6 +266,14 @@ std::optional<std::string> variant_id(
                                                                                 : "Invalid";
     key += std::string("|mf:") + fidelity + "|fp32:" + (fp32_dest_acc_en ? "1" : "0") +
            "|apx:" + (math_approx_mode ? "1" : "0") + "|dfs:" + (dst_full_sync_en ? "1" : "0");
+    // Each bound DFB's format, in binding order: only the traced combination of each key selects 2.0.
+    key += "|f:";
+    for (const auto& [name, f] : dfb_formats) {
+        if (f != tt::DataFormat::Float16_b && f != tt::DataFormat::Float32) {
+            return std::nullopt;
+        }
+        key += name + "=" + (f == tt::DataFormat::Float32 ? "Float32" : "Float16_b") + ";";
+    }
     const auto it = traced_variants().find(key);
     if (it == traced_variants().end()) {
         return std::nullopt;
@@ -315,8 +327,7 @@ struct MatmulGrid {
     bool has_in1_receivers;
 };
 
-MatmulGrid resolve_matmul_grid(
-    const MinimalMatmulParams& operation_attributes, const MinimalMatmulInputs& tensor_args) {
+MatmulGrid resolve_matmul_grid(const MinimalMatmulParams& operation_attributes, const MinimalMatmulInputs& tensor_args) {
     const Tensor& input_tensor = tensor_args.input_tensor;
     const auto grid_size = operation_attributes.config.has_value()
                                ? operation_attributes.config->compute_with_storage_grid_size
@@ -1025,19 +1036,25 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         {"swiglu_in_k_loop", swiglu_in_k_loop ? 1u : 0u},
         {"swiglu_block_float_output", swiglu_block_float_output ? 1u : 0u},
     };
+    // The KernelSpec's compile-time args are built from the same list the LLK 2.0 key is (they cannot drift apart).
+    KernelSpec::CompileTimeArgs compute_cta;
+    for (const auto& [name, value] : compute_named_args) {
+        compute_cta.emplace(name, value);
+    }
 
     // LLK 2.0: with the switch on, a traced variant compiles the 2.0 twin instead (same DFBs, args and data movement;
     // the 2.0 kernel also reads its Dest mode and fidelity from two defines).
     std::filesystem::path compute_source(
         "ttnn/cpp/ttnn/operations/experimental/minimal_matmul/device/kernels/compute_metal2.cpp");
     if (operation_attributes.llk2.on) {
-        std::vector<tt::DataFormat> llk2_in_formats{in0_data_format, in1_data_format};
+        std::vector<std::pair<std::string, tt::DataFormat>> llk2_formats{
+            {"in0", in0_data_format}, {"in1", in1_data_format}, {"out", output_data_format}};
         if (use_bias) {
-            llk2_in_formats.push_back(in2_data_format);
+            llk2_formats.emplace_back("bias", in2_data_format);
         }
         if (use_fused_ternary) {
-            llk2_in_formats.push_back(ternary_a_data_format);
-            llk2_in_formats.push_back(ternary_c_data_format);
+            llk2_formats.emplace_back("ternary_a", ternary_a_data_format);
+            llk2_formats.emplace_back("ternary_b", ternary_c_data_format);
         }
         const auto llk2_id = minimal_matmul_llk2::variant_id(
             device->arch(),
@@ -1047,8 +1064,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
             fp32_dest_acc_en,
             math_approx_mode,
             dst_full_sync_en,
-            llk2_in_formats,
-            output_data_format);
+            llk2_formats);
         if (llk2_id.has_value() && !fuse_swiglu && operation_attributes.llk2.use_llk2(*llk2_id)) {
             compute_source = minimal_matmul_llk2::kKernel;
             compute_defines["LLK2_DEST_FP32"] = fp32_dest_acc_en ? "1" : "0";
@@ -1071,19 +1087,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         .compiler_options =
             {.defines = to_defines(compute_defines), .opt_level = tt::tt_metal::KernelBuildOptLevel::O3},
         .dfb_bindings = std::move(compute_dfb_bindings),
-        .compile_time_args =
-            {
-                {"K_num_blocks", K_blocks},
-                {"M_block_tiles", M_block_tiles},
-                {"K_block_tiles", K_block_tiles},
-                {"N_block_tiles", N_block_tiles},
-                {"M_cores", in0_parallel_axis_cores},
-                {"N_blocks_per_core", N_blocks_per_core},
-                {"subblock_h", subblock_h},
-                {"subblock_w", subblock_w},
-                {"swiglu_in_k_loop", swiglu_in_k_loop ? 1u : 0u},
-                {"swiglu_block_float_output", swiglu_block_float_output ? 1u : 0u},
-            },
+        .compile_time_args = std::move(compute_cta),
         .runtime_arg_schema = compute_schema,
         .hw_config = compute_hw,
     });

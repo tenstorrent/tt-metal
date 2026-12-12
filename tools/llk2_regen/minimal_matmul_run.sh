@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# Usage: tools/llk2_regen/minimal_matmul_run.sh <stock|ivan|ivan-fold> [--sim] [--neg] -- <cmd ...>
+# Usage: tools/llk2_regen/minimal_matmul_run.sh <stock|ivan|ivan-fold> [--sim] [--neg | --neg-korder] -- <cmd ...>
 #
 # Runs <cmd> (e.g. python3 tools/llk2_regen/minimal_matmul_kernel_tests.py OUT) in this worktree's own build (its
 # _ttnn.so on PYTHONPATH, the base's python_env for the rest) with the named compiler and a JIT cache of its own:
@@ -14,14 +14,16 @@
 # --neg  the negative-control twin (pass absolute paths in <cmd>): cwd is a scratch root whose tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp
 #        defines LLK2_NEGATIVE_CONTROL (the last K block dropped) and includes the real kernel; kernel paths resolve
 #        against the cwd first, so only that file changes. Its own cache suffix (same JIT hash as the real kernel).
+# --neg-korder  the same with LLK2_NEGATIVE_CONTROL=2: each K block's second half summed before its first half (a K
+#        order / L1-accumulation order bug: about 1 ulp, caught only by the bit-exact verdict). Cases with K_block >= 2.
 # Env: REGEN_DATA, REGEN_RUN_ID (default wan22_t2v_qb2-20261211-2106).
 set -euo pipefail
-usage() { sed -n '6,17p' "$0" >&2; exit 2; }
+usage() { sed -n '6,19p' "$0" >&2; exit 2; }
 [[ $# -ge 2 ]] || usage
 comp=$1; shift
 sim=0; neg=0
 while [[ $# -gt 0 && $1 != -- ]]; do
-    case $1 in --sim) sim=1 ;; --neg) neg=1 ;; *) usage ;; esac
+    case $1 in --sim) sim=1 ;; --neg) neg=1 ;; --neg-korder) neg=2 ;; *) usage ;; esac
     shift
 done
 [[ ${1:-} == -- ]] || usage
@@ -40,6 +42,8 @@ tag=k-minimal_matmul
 suffix=""
 [[ $sim == 0 ]] || suffix+="-ttsim"
 [[ $neg == 0 ]] || suffix+="-neg"
+neg_tag=""
+[[ $neg != 2 ]] || { suffix+="k"; neg_tag=_korder; }
 case $comp in
     stock)
         export TT_METAL_SFPI_PATH=$REGEN_DATA/$RUN_ID/compilers/sfpi-8.5.0
@@ -52,11 +56,11 @@ case $comp in
 esac
 echo "minimal_matmul_run: compiler=$comp sim=$sim neg=$neg TT_METAL_SFPI_PATH=$TT_METAL_SFPI_PATH TT_METAL_CACHE=$TT_METAL_CACHE sha=$(git -C "$WT" rev-parse --short HEAD) dirty=$(git -C "$WT" status --porcelain | wc -l)"
 cd "$WT"
-if [[ $neg == 1 ]]; then
-    root=$REGEN_DATA/$RUN_ID/evidence/k:minimal_matmul_compute_metal2_b86cac23/neg_root
+if [[ $neg != 0 ]]; then
+    root=$REGEN_DATA/$RUN_ID/evidence/k:minimal_matmul_compute_metal2_b86cac23/neg_root${neg_tag:-}
     mkdir -p "$root/tt_metal/tt-llk/llk2/kernels"
-    printf '%s\n' '// Negative-control twin (tools/llk2_regen/minimal_matmul_run.sh --neg): the last K block is dropped.' \
-        '#define LLK2_NEGATIVE_CONTROL 1' "#include \"$WT/tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp\"" \
+    printf '%s\n' '// Negative-control twin (tools/llk2_regen/minimal_matmul_run.sh --neg / --neg-korder).' \
+        "#define LLK2_NEGATIVE_CONTROL $neg" "#include \"$WT/tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp\"" \
         > "$root/tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp"
     cd "$root"
 fi

@@ -96,6 +96,11 @@ def run_case(dev, name: str, seed: int, tol_class: str, out_dir: Path) -> dict:
         res["meta"] = case.get("meta", {})
         tol, src = resolve_tolerance(None, case.get("tolerance"), RUN_DIR, tol_class)
         tol = {k: v for k, v in tol.items() if k in TOL_KEYS}  # drop the class's notes ("covers", "note")
+        # The case's own requirements on top of the class (bit_exact: a K or L1-accumulation order bug moves outputs by
+        # about 1 bf16 ulp, inside the composite tolerance).
+        if case.get("tolerance_extra"):
+            tol.update(case["tolerance_extra"])
+            src += " + case " + ",".join(sorted(case["tolerance_extra"]))
         res["tolerance"], res["tolerance_source"] = check_tol(tol), src
         outs = {}
         for side, env in (("a", env_a), ("b", env_b)):
@@ -107,7 +112,7 @@ def run_case(dev, name: str, seed: int, tol_class: str, out_dir: Path) -> dict:
                 res[side]["wall_s"] = round(time.time() - t0, 3)
             res[side]["switch_lines"] = sorted(set(lines))
         res["outputs"], ok = _compare_outputs(outs["a"], outs["b"], tol, DEFAULT_REL_FLOOR_FRAC)
-        g = golden(res["meta"], seed)
+        g = None if res["meta"].get("special_values") else golden(res["meta"], seed)
         if g is not None:
             gs = g if isinstance(g, list) else [g]
             for e, (_, a), (_, b), ref in zip(res["outputs"], outs["a"], outs["b"], gs):
@@ -122,7 +127,12 @@ def run_case(dev, name: str, seed: int, tol_class: str, out_dir: Path) -> dict:
             res["notes"].append(
                 "no LLK2_SWITCH_ACTIVE line on B (printed once per process: only the first case has it)"
             )
-        res["verdict"] = "pass" if ok else "fail"
+        # A traced variant must select 2.0 (no MISS); a case marked expect_miss (an untraced format) must keep 1.0.
+        expect_miss = bool(res["meta"].get("expect_miss"))
+        res["switch_ok"] = bool(misses) == expect_miss
+        if not res["switch_ok"]:
+            res["notes"].append("expected LLK2_SWITCH_MISS on B" if expect_miss else "unexpected LLK2_SWITCH_MISS on B")
+        res["verdict"] = "pass" if ok and res["switch_ok"] else "fail"
     except Exception as e:  # noqa: BLE001
         res["error"] = f"{type(e).__name__}: {e}"
         res["traceback"] = traceback.format_exc()

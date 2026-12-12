@@ -9,19 +9,21 @@
 #   ivan   every case, Ivan 0b10 rebuild with CI flags and the rvtt_config dump (the judge), then fold_check.sh
 #          over that cache                                                        -> OUT_ROOT/ivan, ivan_fold.txt
 #   neg    the negative-control twin (last K block dropped) on Ivan, expected to fail -> OUT_ROOT/neg
+#   negk   the K-order twin (each K block's halves swapped: ~1 ulp) on Ivan, expected to fail -> OUT_ROOT/negk
 #   stock  every case with SFPI 8.5.0                                              -> OUT_ROOT/stock
 #   time_ivan, time_stock   timing.py kernel, 1.0 vs 2.0 interleaved, one case per variant -> OUT_ROOT/time_<c>
-# STEP defaults to: ivan neg stock. Each step's log is OUT_ROOT/<step>.log; the script's exit is the number
+# STEP defaults to: ivan neg negk stock. Each step's log is OUT_ROOT/<step>.log; the script's exit is the number
 # of steps that did not end as expected.
 set -uo pipefail
-[[ $# -ge 1 ]] || { sed -n '6,16p' "$0" >&2; exit 2; }
+[[ $# -ge 1 ]] || { sed -n '6,17p' "$0" >&2; exit 2; }
 out=$1; shift
 steps=("$@")
-[[ ${#steps[@]} -gt 0 ]] || steps=(ivan neg stock)
+[[ ${#steps[@]} -gt 0 ]] || steps=(ivan neg negk stock)
 WT=$(cd "$(dirname "$0")/../.." && pwd)
 run=$WT/tools/llk2_regen/minimal_matmul_run.sh
 tests=$WT/tools/llk2_regen/minimal_matmul_kernel_tests.py
 neg_cases=(v_b86cac23 v_42c8f4a7 v_2cdd58d6 v_6c7c5eb4 v_d9aea57f_s1)
+negk_cases=(v_b86cac23 v_42c8f4a7 v_2cdd58d6 v_3911d089_s1 v_d9aea57f_s1)  # K_block_tiles >= 2
 cases_file=$WT/tools/llk2_regen/compare/cases/minimal_matmul.py
 # one case per variant, its traced shape, by device-time share
 time_cases=(v_b86cac23 v_526b638a v_01a28afb v_89c3cec5 v_42c8f4a7 v_426b59aa v_50300040 v_4738aab5 v_3911d089
@@ -40,6 +42,10 @@ for s in "${steps[@]}"; do
         neg)
             "$run" ivan --neg -- python3 "$tests" "$out/neg" "${neg_cases[@]}" --expect-fail > "$out/neg.log" 2>&1 \
                 || bad=$((bad + 1))
+            ;;
+        negk)
+            "$run" ivan --neg-korder -- python3 "$tests" "$out/negk" "${negk_cases[@]}" --expect-fail \
+                > "$out/negk.log" 2>&1 || bad=$((bad + 1))
             ;;
         stock)
             "$run" stock -- python3 "$tests" "$out/stock" > "$out/stock.log" 2>&1 || bad=$((bad + 1))
