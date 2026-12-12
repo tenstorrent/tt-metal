@@ -617,425 +617,436 @@ def test_gpt_oss_demo(
             f"Invalid input prompts: {input_prompts}. Expected a list of prompts, a single-item list, or a string path to a json file."
         )
 
-    # Prepare GPT-OSS with tt_transformers infrastructure
-    profiler.start(f"generator_setup", iteration=batch_idx)
-    (
-        model_args,
-        model,
-        page_table,
-        tt_kv_cache,
-        tokenizer,
-        processor,
-        paged_attention_config,
-    ) = prepare_gpt_oss_generator_args(
-        num_devices=num_devices,
-        data_parallel=data_parallel,
-        mesh_device=mesh_device,
-        global_batch_size=global_batch_size,
-        optimizations=optimizations,
-        max_seq_len=actual_max_seq_len,
-        page_params=page_params,
-        paged_attention=paged_attention,
-        mesh_config=mesh_config,  # Pass our refactored mesh config
-        state_dict=state_dict,
-        users_row_sharded=users_row_sharded,
-        long_context_mode=long_context_mode,
-    )
-
-    # Create generator (match tt-transformers pattern)
-    generator = Generator(model, model_args, mesh_device, processor=processor, tokenizer=tokenizer)
-
-    profiler.end(f"generator_setup", iteration=batch_idx)
-
-    # Create on-device sampling params
-    SAMPLING_BATCH_SIZE = 32
-    greedy = sampling_params["temperature"] == 0
-    enable_log_probs = sampling_params.get("enable_log_probs", False)
-    num_logprobs = sampling_params.get("num_logprobs", 0)
-    device_sampling_params = SamplingParams(
-        temperature=[sampling_params["temperature"]] * SAMPLING_BATCH_SIZE,
-        top_k=[1] * SAMPLING_BATCH_SIZE if greedy else [40] * SAMPLING_BATCH_SIZE,
-        top_p=[1.0] * SAMPLING_BATCH_SIZE if greedy else [sampling_params["top_p"]] * SAMPLING_BATCH_SIZE,
-        enable_log_probs=[enable_log_probs] * SAMPLING_BATCH_SIZE,
-        num_logprobs=[num_logprobs] * SAMPLING_BATCH_SIZE,
-    )
-
-    # On-device sampling is disabled when per-device padded vocab exceeds the 64K
-    # cap (e.g. tp=1 on a single Blackhole card → 262K-padded vocab). In that case
-    # fall back to host-side sampling. Only greedy is supported for the fallback.
-    on_device_sampling_supported = all(getattr(m, "sampling", None) is not None for m in model)
-    if not on_device_sampling_supported:
-        assert greedy, (
-            "On-device sampling is unavailable on this mesh (per-device vocab > 64K) "
-            "and the host-side fallback only supports greedy decoding. "
-            f"Got temperature={sampling_params['temperature']}."
-        )
-        assert not enable_log_probs, "Host-side sampling fallback does not support logprobs."
-        logger.info("On-device sampling unavailable; using host-side greedy argmax for decode.")
-
-    # Prepare input prompts
-    logger.info(f"Reading inputs...")
-    profiler.start("loading_inputs")
-
-    if long_context_mode:
-        # Expand to full batch: 1 real user + (users_per_row - 1) padding users per row
-        # Padding users get minimal prompts (single token)
-        padding_prompt = "."  # Minimal prompt for padding users
-        input_prompts = []
-        for row in range(mesh_device.shape[0]):
-            input_prompts.append(real_prompts[row])  # User 0 of each row gets real prompt
-            input_prompts.extend([padding_prompt] * (users_per_row - 1))  # Padding users
-        logger.info(
-            f"Long-context mode: {num_real_users} real users with 128k context, {global_batch_size - num_real_users} padding users"
-        )
-    elif users_row_sharded and len(real_prompts) < global_batch_size:
-        # Randomize prompt order per row to help debug bad output patterns
-        # This ensures each row gets the same prompts but in different order
-        import random
-
-        random.seed(42)  # Fixed seed for reproducibility
-        input_prompts = []
-        num_prompts = len(real_prompts)
-        for row in range(mesh_device.shape[0]):
-            # Create a shuffled copy of prompts for this row
-            row_prompts = real_prompts.copy()
-            random.shuffle(row_prompts)
-            # Repeat if needed to fill users_per_row slots
-            row_prompts_extended = (row_prompts * ((users_per_row // num_prompts) + 1))[:users_per_row]
-            input_prompts.extend(row_prompts_extended)
-        logger.info(f"Row-sharded mode: randomized {num_prompts} prompts per row (seed=42)")
-    else:
-        input_prompts = real_prompts
-
-    profiler.end("loading_inputs")
-
-    # Create repeat batches (like tt-transformers)
-    repeat_batch_prompts = []
-    if is_seqlen_sweep:
-        # Load each seqlen step from its own file; skip steps exceeding the mesh's seqlen cap.
-        # Extract target seqlen from filename (e.g. "input_data_long_16k.json" -> "16k" -> 16384).
-        from pathlib import Path
-
-        for sweep_file in seqlen_sweep_files:
-            label = Path(sweep_file).stem.split("_")[-1]  # e.g. "16k"
-            if not (label.endswith("k") and label[:-1].isdigit()):
-                continue
-            step_len = int(label[:-1]) * 1024
-            if step_len > actual_max_seq_len:
-                logger.info(
-                    f"Seqlen sweep step ({step_len // 1024}k) skipped: exceeds mesh cap of {actual_max_seq_len // 1024}k"
-                )
-                continue
-            step_prompts, _ = load_inputs(sweep_file, num_real_users, instruct=False)
-            repeat_batch_prompts.append(step_prompts)
-    else:
-        for i in range(repeat_batches):
-            repeat_batch_prompts.append(
-                [input_prompts[(j + i) % len(input_prompts)] for j in range(len(input_prompts))]
-            )
-
-    num_tokens_generated_decode = []
-
-    logger.info("Starting inference...")
-    logger.debug(f"Page table: {page_table}")
-
-    # Main inference loop for repeat batches (like tt-transformers)
-    for batch_idx, input_prompts_batch in enumerate(repeat_batch_prompts):
-        logger.info(f"Processing batch {batch_idx}")
-
-        # Preprocess inputs (reusing tt_transformers function)
-        profiler.start(f"preprocess_prefill_inputs", iteration=batch_idx)
+    try:
+        # Prepare GPT-OSS with tt_transformers infrastructure
+        profiler.start(f"generator_setup", iteration=batch_idx)
         (
-            input_tokens_prefill_pt,
-            encoded_prompts,
-            decoding_pos,
-            prefill_lens,
-        ) = preprocess_inputs_prefill(
-            input_prompts_batch,
-            tokenizer,
             model_args,
-            instruct=False,
-            max_generated_tokens=max_generated_tokens,
-            max_prefill_len=max_seq_len,
+            model,
+            page_table,
+            tt_kv_cache,
+            tokenizer,
+            processor,
+            paged_attention_config,
+        ) = prepare_gpt_oss_generator_args(
+            num_devices=num_devices,
+            data_parallel=data_parallel,
+            mesh_device=mesh_device,
+            global_batch_size=global_batch_size,
+            optimizations=optimizations,
+            max_seq_len=actual_max_seq_len,
+            page_params=page_params,
+            paged_attention=paged_attention,
+            mesh_config=mesh_config,  # Pass our refactored mesh config
+            state_dict=state_dict,
+            users_row_sharded=users_row_sharded,
+            long_context_mode=long_context_mode,
         )
 
-        input_tokens_prefill_pt = torch.stack(input_tokens_prefill_pt).view(global_batch_size, -1)
-        profiler.end(f"preprocess_prefill_inputs", iteration=batch_idx)
+        # Create generator (match tt-transformers pattern)
+        generator = Generator(model, model_args, mesh_device, processor=processor, tokenizer=tokenizer)
 
-        logger.info(f"Input prompt: {input_prompts_batch[0]}")
-        logger.info(f"Encoded length: {prefill_lens[0]} tokens")
+        profiler.end(f"generator_setup", iteration=batch_idx)
 
-        # Clear KV caches for repeat batches (like tt-transformers)
-        if batch_idx != 0:
-            # Fix for ND hangs with multiple repeat batches
-            generator.prev_page_table = None
+        # Create on-device sampling params
+        SAMPLING_BATCH_SIZE = 32
+        greedy = sampling_params["temperature"] == 0
+        enable_log_probs = sampling_params.get("enable_log_probs", False)
+        num_logprobs = sampling_params.get("num_logprobs", 0)
+        device_sampling_params = SamplingParams(
+            temperature=[sampling_params["temperature"]] * SAMPLING_BATCH_SIZE,
+            top_k=[1] * SAMPLING_BATCH_SIZE if greedy else [40] * SAMPLING_BATCH_SIZE,
+            top_p=[1.0] * SAMPLING_BATCH_SIZE if greedy else [sampling_params["top_p"]] * SAMPLING_BATCH_SIZE,
+            enable_log_probs=[enable_log_probs] * SAMPLING_BATCH_SIZE,
+            num_logprobs=[num_logprobs] * SAMPLING_BATCH_SIZE,
+        )
 
-            for i in range(len(model)):
-                for layer in model[i].layers:
-                    k_cache, v_cache = layer.self_attn.layer_past
-                    k_cache = ttnn.mul(k_cache, 0, output_tensor=k_cache)
-                    v_cache = ttnn.mul(v_cache, 0, output_tensor=v_cache)
+        # On-device sampling is disabled when per-device padded vocab exceeds the 64K
+        # cap (e.g. tp=1 on a single Blackhole card → 262K-padded vocab). In that case
+        # fall back to host-side sampling. Only greedy is supported for the fallback.
+        on_device_sampling_supported = all(getattr(m, "sampling", None) is not None for m in model)
+        if not on_device_sampling_supported:
+            assert greedy, (
+                "On-device sampling is unavailable on this mesh (per-device vocab > 64K) "
+                "and the host-side fallback only supports greedy decoding. "
+                f"Got temperature={sampling_params['temperature']}."
+            )
+            assert not enable_log_probs, "Host-side sampling fallback does not support logprobs."
+            logger.info("On-device sampling unavailable; using host-side greedy argmax for decode.")
 
-        # Prefill phase
+        # Prepare input prompts
+        logger.info(f"Reading inputs...")
+        profiler.start("loading_inputs")
+
         if long_context_mode:
-            # Long-context mode: prefill only the real users (user 0 of each row)
-            # Other users are padding and don't need prefill
-            logger.info(f"Long-context prefill: processing {num_real_users} real users...")
-            profiler.start(f"compile_prefill", iteration=batch_idx)
-
-            prefilled_token = torch.zeros(global_batch_size, dtype=torch.long)
-            real_user_indices = [row * users_per_row for row in range(mesh_device.shape[0])]
-
-            model_id = 0  # data_parallel=1, single model
-
-            for i, user_id in enumerate(real_user_indices):
-                user_prefill_len = prefill_lens[user_id]
-                padded_len = get_padded_prefill_len(user_prefill_len)
-
-                # Pad tokens to required length (multiple of 32 / power of 2)
-                user_tokens_raw = input_tokens_prefill_pt[user_id : user_id + 1, :user_prefill_len]
-                user_tokens = torch.cat(
-                    [user_tokens_raw, torch.zeros(1, padded_len - user_prefill_len, dtype=torch.long)], dim=-1
-                )
-                user_page_table = page_table[user_id : user_id + 1]
-
-                logger.info(
-                    f"Prefilling user {user_id} (row {i}) with {user_prefill_len} tokens (padded to {padded_len})..."
-                )
-
-                # Use single-user prefill
-                # Note: user_id=0 because page_table is already sliced for this user
-                # (batch_idx for fill_cache should be 0 since page_table has shape [1, blocks]).
-                # global_user_id tells the model which mesh row to target for KV cache filling.
-                logits = generator.prefill_forward_single_user_text(
-                    user_tokens,
-                    page_table=user_page_table,
-                    user_id=0,
-                    last_token_idx=user_prefill_len - 1,
-                    kv_cache=tt_kv_cache[model_id],
-                    model_id=model_id,
-                    global_user_id=user_id,  # Pass actual global user_id for mesh row targeting
-                )
-                # Convert ttnn.Tensor to torch.Tensor for argmax
-                # For multi-device tensors, extract from device 0 first
-                if not isinstance(logits, torch.Tensor):
-                    tt_output_tensor = ttnn.get_device_tensors(logits)[0]
-                    logits = ttnn.to_torch(tt_output_tensor)
-                # Logits shape may be [batch_per_row, vocab_size], select user 0 of the row
-                if logits.dim() > 1 and logits.shape[0] > 1:
-                    logits = logits[0]  # Select first user's logits
-                prefilled_token[user_id] = torch.argmax(logits.view(-1)).item()
-
-            profiler.end(f"compile_prefill", iteration=batch_idx)
-
-            # Skip second timing pass for long-context mode - it's too expensive
-            # Just copy compile time as inference time for metrics
-            profiler.start(f"inference_prefill", iteration=batch_idx)
-            profiler.end(f"inference_prefill", iteration=batch_idx)
-
-            # For padding users, generate a dummy token (they won't be used meaningfully)
-            for user_id in range(global_batch_size):
-                if user_id not in real_user_indices:
-                    prefilled_token[user_id] = tokenizer.eos_token_id
-
-            logger.info(f"Prefill finished for {num_real_users} real users")
-        elif users_row_sharded:
-            # Row-parallel batched prefill through generator infrastructure
-            logger.info("Starting row-parallel batched prefill through generator...")
-            profiler.start(f"compile_prefill", iteration=batch_idx)
-            generator.prefill_forward_text(
-                input_tokens_prefill_pt,
-                page_table=page_table,
-                kv_cache=tt_kv_cache,
-                prompt_lens=decoding_pos,
-                enable_trace=enable_prefill_trace,
-                warmup_prefill=warmup_prefill,
-                sampling_params=device_sampling_params,
+            # Expand to full batch: 1 real user + (users_per_row - 1) padding users per row
+            # Padding users get minimal prompts (single token)
+            padding_prompt = "."  # Minimal prompt for padding users
+            input_prompts = []
+            for row in range(mesh_device.shape[0]):
+                input_prompts.append(real_prompts[row])  # User 0 of each row gets real prompt
+                input_prompts.extend([padding_prompt] * (users_per_row - 1))  # Padding users
+            logger.info(
+                f"Long-context mode: {num_real_users} real users with 128k context, "
+                f"{global_batch_size - num_real_users} padding users"
             )
-            profiler.end(f"compile_prefill", iteration=batch_idx)
-            logger.info("Row-parallel prefill compilation done")
+        elif users_row_sharded and len(real_prompts) < global_batch_size:
+            # Randomize prompt order per row to help debug bad output patterns
+            # This ensures each row gets the same prompts but in different order
+            import random
 
-            # Clear KV caches before timed run
-            for i in range(len(model)):
-                for layer_obj in model[i].layers:
-                    k_cache, v_cache = layer_obj.self_attn.layer_past
-                    ttnn.mul(k_cache, 0, output_tensor=k_cache)
-                    ttnn.mul(v_cache, 0, output_tensor=v_cache)
-
-            profiler.start(f"inference_prefill", iteration=batch_idx)
-            prefill_result = generator.prefill_forward_text(
-                input_tokens_prefill_pt,
-                page_table=page_table,
-                kv_cache=tt_kv_cache,
-                prompt_lens=decoding_pos,
-                enable_trace=enable_prefill_trace,
-                warmup_prefill=False,
-                sampling_params=device_sampling_params,
-            )
-            if isinstance(prefill_result, tuple):
-                prefilled_token = prefill_result[0].squeeze(-1)
-            else:
-                prefilled_token = torch.argmax(prefill_result, dim=-1)
-            profiler.end(f"inference_prefill", iteration=batch_idx)
-            logger.info("Row-parallel batched prefill finished")
-
+            random.seed(42)  # Fixed seed for reproducibility
+            input_prompts = []
+            num_prompts = len(real_prompts)
+            for row in range(mesh_device.shape[0]):
+                # Create a shuffled copy of prompts for this row
+                row_prompts = real_prompts.copy()
+                random.shuffle(row_prompts)
+                # Repeat if needed to fill users_per_row slots
+                row_prompts_extended = (row_prompts * ((users_per_row // num_prompts) + 1))[:users_per_row]
+                input_prompts.extend(row_prompts_extended)
+            logger.info(f"Row-sharded mode: randomized {num_prompts} prompts per row (seed=42)")
         else:
-            # Standard sequential prefill (batch_size < num_rows)
-            # DEMO_SKIP_COMPILE_PREFILL=1 skips the compile-only prefill, for slow targets such as the Quasar emulator.
-            # The reported prefill time then includes kernel compile time.
-            if os.environ.get("DEMO_SKIP_COMPILE_PREFILL", "0") != "1":
-                logger.info("Starting prefill warmup...")
+            input_prompts = real_prompts
+
+        profiler.end("loading_inputs")
+
+        # Create repeat batches (like tt-transformers)
+        repeat_batch_prompts = []
+        if is_seqlen_sweep:
+            # Load each seqlen step from its own file; skip steps exceeding the mesh's seqlen cap.
+            # Extract target seqlen from filename (e.g. "input_data_long_16k.json" -> "16k" -> 16384).
+            from pathlib import Path
+
+            for sweep_file in seqlen_sweep_files:
+                label = Path(sweep_file).stem.split("_")[-1]  # e.g. "16k"
+                if not (label.endswith("k") and label[:-1].isdigit()):
+                    continue
+                step_len = int(label[:-1]) * 1024
+                if step_len > actual_max_seq_len:
+                    logger.info(
+                        f"Seqlen sweep step ({step_len // 1024}k) skipped: "
+                        f"exceeds mesh cap of {actual_max_seq_len // 1024}k"
+                    )
+                    continue
+                step_prompts, _ = load_inputs(sweep_file, num_real_users, instruct=False)
+                repeat_batch_prompts.append(step_prompts)
+        else:
+            for i in range(repeat_batches):
+                repeat_batch_prompts.append(
+                    [input_prompts[(j + i) % len(input_prompts)] for j in range(len(input_prompts))]
+                )
+
+        num_tokens_generated_decode = []
+
+        logger.info("Starting inference...")
+        logger.debug(f"Page table: {page_table}")
+
+        # Main inference loop for repeat batches (like tt-transformers)
+        for batch_idx, input_prompts_batch in enumerate(repeat_batch_prompts):
+            logger.info(f"Processing batch {batch_idx}")
+
+            # Preprocess inputs (reusing tt_transformers function)
+            profiler.start(f"preprocess_prefill_inputs", iteration=batch_idx)
+            (
+                input_tokens_prefill_pt,
+                encoded_prompts,
+                decoding_pos,
+                prefill_lens,
+            ) = preprocess_inputs_prefill(
+                input_prompts_batch,
+                tokenizer,
+                model_args,
+                instruct=False,
+                max_generated_tokens=max_generated_tokens,
+                max_prefill_len=max_seq_len,
+            )
+
+            input_tokens_prefill_pt = torch.stack(input_tokens_prefill_pt).view(global_batch_size, -1)
+            profiler.end(f"preprocess_prefill_inputs", iteration=batch_idx)
+
+            logger.info(f"Input prompt: {input_prompts_batch[0]}")
+            logger.info(f"Encoded length: {prefill_lens[0]} tokens")
+
+            # Clear KV caches for repeat batches (like tt-transformers)
+            if batch_idx != 0:
+                # Fix for ND hangs with multiple repeat batches
+                generator.prev_page_table = None
+
+                for i in range(len(model)):
+                    for layer in model[i].layers:
+                        k_cache, v_cache = layer.self_attn.layer_past
+                        k_cache = ttnn.mul(k_cache, 0, output_tensor=k_cache)
+                        v_cache = ttnn.mul(v_cache, 0, output_tensor=v_cache)
+
+            # Prefill phase
+            if long_context_mode:
+                # Long-context mode: prefill only the real users (user 0 of each row)
+                # Other users are padding and don't need prefill
+                logger.info(f"Long-context prefill: processing {num_real_users} real users...")
+                profiler.start(f"compile_prefill", iteration=batch_idx)
+
+                prefilled_token = torch.zeros(global_batch_size, dtype=torch.long)
+                real_user_indices = [row * users_per_row for row in range(mesh_device.shape[0])]
+
+                model_id = 0  # data_parallel=1, single model
+
+                for i, user_id in enumerate(real_user_indices):
+                    user_prefill_len = prefill_lens[user_id]
+                    padded_len = get_padded_prefill_len(user_prefill_len)
+
+                    # Pad tokens to required length (multiple of 32 / power of 2)
+                    user_tokens_raw = input_tokens_prefill_pt[user_id : user_id + 1, :user_prefill_len]
+                    user_tokens = torch.cat(
+                        [user_tokens_raw, torch.zeros(1, padded_len - user_prefill_len, dtype=torch.long)], dim=-1
+                    )
+                    user_page_table = page_table[user_id : user_id + 1]
+
+                    logger.info(
+                        f"Prefilling user {user_id} (row {i}) with {user_prefill_len} tokens "
+                        f"(padded to {padded_len})..."
+                    )
+
+                    # Use single-user prefill
+                    # Note: user_id=0 because page_table is already sliced for this user
+                    # (batch_idx for fill_cache should be 0 since page_table has shape [1, blocks]).
+                    # global_user_id tells the model which mesh row to target for KV cache filling.
+                    logits = generator.prefill_forward_single_user_text(
+                        user_tokens,
+                        page_table=user_page_table,
+                        user_id=0,
+                        last_token_idx=user_prefill_len - 1,
+                        kv_cache=tt_kv_cache[model_id],
+                        model_id=model_id,
+                        global_user_id=user_id,  # Pass actual global user_id for mesh row targeting
+                    )
+                    # Convert ttnn.Tensor to torch.Tensor for argmax
+                    # For multi-device tensors, extract from device 0 first
+                    if not isinstance(logits, torch.Tensor):
+                        tt_output_tensor = ttnn.get_device_tensors(logits)[0]
+                        logits = ttnn.to_torch(tt_output_tensor)
+                    # Logits shape may be [batch_per_row, vocab_size], select user 0 of the row
+                    if logits.dim() > 1 and logits.shape[0] > 1:
+                        logits = logits[0]  # Select first user's logits
+                    prefilled_token[user_id] = torch.argmax(logits.view(-1)).item()
+
+                profiler.end(f"compile_prefill", iteration=batch_idx)
+
+                # Skip second timing pass for long-context mode - it's too expensive
+                # Just copy compile time as inference time for metrics
+                profiler.start(f"inference_prefill", iteration=batch_idx)
+                profiler.end(f"inference_prefill", iteration=batch_idx)
+
+                # For padding users, generate a dummy token (they won't be used meaningfully)
+                for user_id in range(global_batch_size):
+                    if user_id not in real_user_indices:
+                        prefilled_token[user_id] = tokenizer.eos_token_id
+
+                logger.info(f"Prefill finished for {num_real_users} real users")
+            elif users_row_sharded:
+                # Row-parallel batched prefill through generator infrastructure
+                logger.info("Starting row-parallel batched prefill through generator...")
                 profiler.start(f"compile_prefill", iteration=batch_idx)
                 generator.prefill_forward_text(
-                    input_tokens_prefill_pt[:1],
+                    input_tokens_prefill_pt,
+                    page_table=page_table,
+                    kv_cache=tt_kv_cache,
+                    prompt_lens=decoding_pos,
+                    enable_trace=enable_prefill_trace,
+                    warmup_prefill=warmup_prefill,
+                    sampling_params=device_sampling_params,
+                )
+                profiler.end(f"compile_prefill", iteration=batch_idx)
+                logger.info("Row-parallel prefill compilation done")
+
+                # Clear KV caches before timed run
+                for i in range(len(model)):
+                    for layer_obj in model[i].layers:
+                        k_cache, v_cache = layer_obj.self_attn.layer_past
+                        ttnn.mul(k_cache, 0, output_tensor=k_cache)
+                        ttnn.mul(v_cache, 0, output_tensor=v_cache)
+
+                profiler.start(f"inference_prefill", iteration=batch_idx)
+                prefill_result = generator.prefill_forward_text(
+                    input_tokens_prefill_pt,
+                    page_table=page_table,
+                    kv_cache=tt_kv_cache,
+                    prompt_lens=decoding_pos,
+                    enable_trace=enable_prefill_trace,
+                    warmup_prefill=False,
+                    sampling_params=device_sampling_params,
+                )
+                if isinstance(prefill_result, tuple):
+                    prefilled_token = prefill_result[0].squeeze(-1)
+                else:
+                    prefilled_token = torch.argmax(prefill_result, dim=-1)
+                profiler.end(f"inference_prefill", iteration=batch_idx)
+                logger.info("Row-parallel batched prefill finished")
+
+            else:
+                # Standard sequential prefill (batch_size < num_rows)
+                # DEMO_SKIP_COMPILE_PREFILL=1 skips the compile-only prefill, for slow targets such as the Quasar
+                # emulator. The reported prefill time then includes kernel compile time.
+                if os.environ.get("DEMO_SKIP_COMPILE_PREFILL", "0") != "1":
+                    logger.info("Starting prefill warmup...")
+                    profiler.start(f"compile_prefill", iteration=batch_idx)
+                    generator.prefill_forward_text(
+                        input_tokens_prefill_pt[:1],
+                        page_table=page_table,
+                        kv_cache=tt_kv_cache,
+                        prompt_lens=decoding_pos,
+                        enable_trace=enable_prefill_trace,
+                        warmup_prefill=warmup_prefill,
+                    )
+                    profiler.end(f"compile_prefill", iteration=batch_idx)
+                    logger.info("Finished prefill warmup")
+                else:
+                    logger.info("Skipping compile-only prefill (DEMO_SKIP_COMPILE_PREFILL=1)")
+                    profiler.start(f"compile_prefill", iteration=batch_idx)
+                    profiler.end(f"compile_prefill", iteration=batch_idx)
+
+                logger.info(f"Starting prefill...")
+                profiler.start(f"inference_prefill", iteration=batch_idx)
+                logits = generator.prefill_forward_text(
+                    input_tokens_prefill_pt,
                     page_table=page_table,
                     kv_cache=tt_kv_cache,
                     prompt_lens=decoding_pos,
                     enable_trace=enable_prefill_trace,
                     warmup_prefill=warmup_prefill,
                 )
-                profiler.end(f"compile_prefill", iteration=batch_idx)
-                logger.info("Finished prefill warmup")
-            else:
-                logger.info("Skipping compile-only prefill (DEMO_SKIP_COMPILE_PREFILL=1)")
-                profiler.start(f"compile_prefill", iteration=batch_idx)
-                profiler.end(f"compile_prefill", iteration=batch_idx)
+                prefilled_token = torch.argmax(logits, dim=-1)
+                profiler.end(f"inference_prefill", iteration=batch_idx)
+                logger.info(f"Prefill finished")
 
-            logger.info(f"Starting prefill...")
-            profiler.start(f"inference_prefill", iteration=batch_idx)
-            logits = generator.prefill_forward_text(
-                input_tokens_prefill_pt,
-                page_table=page_table,
-                kv_cache=tt_kv_cache,
-                prompt_lens=decoding_pos,
-                enable_trace=enable_prefill_trace,
-                warmup_prefill=warmup_prefill,
-            )
-            prefilled_token = torch.argmax(logits, dim=-1)
-            profiler.end(f"inference_prefill", iteration=batch_idx)
-            logger.info(f"Prefill finished")
+            logger.info(f"First generated token: '{tokenizer.decode(prefilled_token[0])}'")
 
-        logger.info(f"First generated token: '{tokenizer.decode(prefilled_token[0])}'")
-
-        # Initialize generation state like tt_transformers
-        all_outputs = [encoded_prompts[b][: prefill_lens[b]] for b in range(global_batch_size)]
-        for user in range(global_batch_size):
-            user_tok = int(prefilled_token[user].item())
-            all_outputs[user].append(user_tok)
-
-        user_done = [False] * global_batch_size
-        current_pos = torch.tensor([decoding_pos[b] for b in range(global_batch_size)])
-        out_tok = prefilled_token
-
-        # Define real_user_indices for long_context_mode (user 0 of each row)
-        real_user_indices = set(row * users_per_row for row in range(mesh_device.shape[0]))
-
-        # In long_context_mode, mark padding users as done immediately
-        if long_context_mode:
+            # Initialize generation state like tt_transformers
+            all_outputs = [encoded_prompts[b][: prefill_lens[b]] for b in range(global_batch_size)]
             for user in range(global_batch_size):
-                if user not in real_user_indices:
-                    user_done[user] = True
+                user_tok = int(prefilled_token[user].item())
+                all_outputs[user].append(user_tok)
 
-        # Generation loop (matching tt_transformers structure)
-        logger.info(f"Starting decode loop...")
-        iteration = 0
-        users_decoding = True
+            user_done = [False] * global_batch_size
+            current_pos = torch.tensor([decoding_pos[b] for b in range(global_batch_size)])
+            out_tok = prefilled_token
 
-        profiler.start(f"inference_decode", iteration=batch_idx)
-        while users_decoding and iteration < max_generated_tokens:
-            if iteration == 0:
-                profiler.start(f"compile_decode", iteration=batch_idx)
-            else:
-                profiler.start(f"inference_decode_time_{iteration}", iteration=batch_idx)
+            # Define real_user_indices for long_context_mode (user 0 of each row)
+            real_user_indices = set(row * users_per_row for row in range(mesh_device.shape[0]))
 
-            # Decode forward — on-device sampling when available, host-side
-            # greedy argmax otherwise (1×1 Blackhole, etc.)
-            if on_device_sampling_supported:
-                reload_decode_inputs = iteration == 0 or not enable_decode_trace
-                out_tok, _ = generator.decode_forward(
-                    out_tok,
-                    current_pos,
-                    enable_trace=enable_decode_trace,
-                    page_table=page_table,
-                    kv_cache=tt_kv_cache,
-                    sampling_params=device_sampling_params,
-                    reload_inputs=reload_decode_inputs,
-                    reload_page_table=False,
-                    reload_sampling_params=True,
-                    reset_sampling_state=iteration == 0,
-                )
-            else:
-                # decode_forward returns (logits, log_probs) when sampling_params=None.
-                logits, _ = generator.decode_forward(
-                    out_tok,
-                    current_pos,
-                    enable_trace=enable_decode_trace,
-                    page_table=page_table,
-                    kv_cache=tt_kv_cache,
-                    sampling_params=None,
-                    reload_inputs=True,
-                    reload_page_table=False,
-                    reload_sampling_params=False,
-                    reset_sampling_state=False,
-                )
-                out_tok = torch.argmax(logits, dim=-1).view(-1)
+            # In long_context_mode, mark padding users as done immediately
+            if long_context_mode:
+                for user in range(global_batch_size):
+                    if user not in real_user_indices:
+                        user_done[user] = True
 
-            if iteration == 0:
-                profiler.end(f"compile_decode", iteration=batch_idx)
-                decode_iteration_time = profiler.get_duration("compile_decode", iteration=batch_idx)
-            else:
-                profiler.end(f"inference_decode_time_{iteration}", iteration=batch_idx)
-                decode_iteration_time = profiler.get_duration(f"inference_decode_time_{iteration}", iteration=batch_idx)
+            # Generation loop (matching tt_transformers structure)
+            logger.info(f"Starting decode loop...")
+            iteration = 0
+            users_decoding = True
 
-            # Print perf after every iteration
-            tokens_per_second_per_user = 1 / decode_iteration_time
-            logger.debug(
-                f"Iteration {iteration}: {1000*decode_iteration_time:.0f}ms @ {tokens_per_second_per_user:.1f} tok/s/user ({global_batch_size*tokens_per_second_per_user:.1f} tok/s throughput)"
-            )
-
-            current_pos += 1
-
-            # Save output token
-            for user in range(global_batch_size):
-                user_tok = out_tok[user].item()
-                if user_tok != tokenizer.eos_token_id and user_done[user] == False:
-                    all_outputs[user].append(user_tok)
-                elif stop_at_eos:
-                    user_done[user] = True
-                    logger.debug(f"User {user} finished decoding at iteration {iteration}")
-                    if all(user_done):
-                        users_decoding = False
+            profiler.start(f"inference_decode", iteration=batch_idx)
+            while users_decoding and iteration < max_generated_tokens:
+                if iteration == 0:
+                    profiler.start(f"compile_decode", iteration=batch_idx)
                 else:
-                    all_outputs[user].append(user_tok)
+                    profiler.start(f"inference_decode_time_{iteration}", iteration=batch_idx)
 
-            iteration += 1
+                # Decode forward — on-device sampling when available, host-side
+                # greedy argmax otherwise (1×1 Blackhole, etc.)
+                if on_device_sampling_supported:
+                    reload_decode_inputs = iteration == 0 or not enable_decode_trace
+                    out_tok, _ = generator.decode_forward(
+                        out_tok,
+                        current_pos,
+                        enable_trace=enable_decode_trace,
+                        page_table=page_table,
+                        kv_cache=tt_kv_cache,
+                        sampling_params=device_sampling_params,
+                        reload_inputs=reload_decode_inputs,
+                        reload_page_table=False,
+                        reload_sampling_params=True,
+                        reset_sampling_state=iteration == 0,
+                    )
+                else:
+                    # decode_forward returns (logits, log_probs) when sampling_params=None.
+                    logits, _ = generator.decode_forward(
+                        out_tok,
+                        current_pos,
+                        enable_trace=enable_decode_trace,
+                        page_table=page_table,
+                        kv_cache=tt_kv_cache,
+                        sampling_params=None,
+                        reload_inputs=True,
+                        reload_page_table=False,
+                        reload_sampling_params=False,
+                        reset_sampling_state=False,
+                    )
+                    out_tok = torch.argmax(logits, dim=-1).view(-1)
 
-        profiler.end(f"inference_decode", iteration=batch_idx)
+                if iteration == 0:
+                    profiler.end(f"compile_decode", iteration=batch_idx)
+                    decode_iteration_time = profiler.get_duration("compile_decode", iteration=batch_idx)
+                else:
+                    profiler.end(f"inference_decode_time_{iteration}", iteration=batch_idx)
+                    decode_iteration_time = profiler.get_duration(
+                        f"inference_decode_time_{iteration}", iteration=batch_idx
+                    )
 
-        # Final output for this batch (like tt_transformers)
-        logger.info("Finished decoding, printing the final outputs...\n")
-        for i, (output, prompt) in enumerate(zip(all_outputs, input_prompts_batch)):
-            # In long_context_mode, skip printing padding users
-            if long_context_mode and i not in real_user_indices:
-                continue
+                # Print perf after every iteration
+                tokens_per_second_per_user = 1 / decode_iteration_time
+                logger.debug(
+                    f"Iteration {iteration}: {1000*decode_iteration_time:.0f}ms @ "
+                    f"{tokens_per_second_per_user:.1f} tok/s/user "
+                    f"({global_batch_size*tokens_per_second_per_user:.1f} tok/s throughput)"
+                )
 
-            text = tokenizer.decode(output)
-            prompt_including_assistant_tags = tokenizer.decode(model_args[0].encode_prompt(prompt))
-            text_after_prompt = text.replace(prompt_including_assistant_tags, "", 1)
-            short_prompt = (
-                (prompt[:100] + "\n<long prompt not printed in full>\n" + prompt[-100:])
-                if len(prompt) > 200
-                else prompt
-            )
-            user_label = f"USER {i} (row {i // max(users_per_row,1)})" if long_context_mode else f"USER {i}"
-            logger.info(
-                f"\n==REPEAT BATCH {batch_idx}\n=={user_label} - PROMPT\n{short_prompt} \n=={user_label} - OUTPUT\n{text_after_prompt.strip()}\n"
-            )
+                current_pos += 1
 
-        num_tokens_generated_decode.append(iteration)  # Save the number of tokens generated for each repeat batch
+                # Save output token
+                for user in range(global_batch_size):
+                    user_tok = out_tok[user].item()
+                    if user_tok != tokenizer.eos_token_id and user_done[user] == False:
+                        all_outputs[user].append(user_tok)
+                    elif stop_at_eos:
+                        user_done[user] = True
+                        logger.debug(f"User {user} finished decoding at iteration {iteration}")
+                        if all(user_done):
+                            users_decoding = False
+                    else:
+                        all_outputs[user].append(user_tok)
 
-    # Performance metrics calculation (like tt-transformers)
-    profiler.end("run")
+                iteration += 1
+
+            profiler.end(f"inference_decode", iteration=batch_idx)
+
+            # Final output for this batch (like tt_transformers)
+            logger.info("Finished decoding, printing the final outputs...\n")
+            for i, (output, prompt) in enumerate(zip(all_outputs, input_prompts_batch)):
+                # In long_context_mode, skip printing padding users
+                if long_context_mode and i not in real_user_indices:
+                    continue
+
+                text = tokenizer.decode(output)
+                prompt_including_assistant_tags = tokenizer.decode(model_args[0].encode_prompt(prompt))
+                text_after_prompt = text.replace(prompt_including_assistant_tags, "", 1)
+                short_prompt = (
+                    (prompt[:100] + "\n<long prompt not printed in full>\n" + prompt[-100:])
+                    if len(prompt) > 200
+                    else prompt
+                )
+                user_label = f"USER {i} (row {i // max(users_per_row,1)})" if long_context_mode else f"USER {i}"
+                logger.info(
+                    f"\n==REPEAT BATCH {batch_idx}\n=={user_label} - PROMPT\n{short_prompt} "
+                    f"\n=={user_label} - OUTPUT\n{text_after_prompt.strip()}\n"
+                )
+
+            num_tokens_generated_decode.append(iteration)  # Save the number of tokens generated for each repeat batch
+
+        # Performance metrics calculation (like tt-transformers)
+        profiler.end("run")
+    finally:
+        prefetch.stop(mesh_device)
 
     # Calculate performance metrics for the first batch only
     compile_prefill_time = profiler.get_duration("compile_prefill")

@@ -22,7 +22,6 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     SHAPES,
     V,
     assert_accuracy,
-    hw_only,
     make_inputs,
 )
 
@@ -32,7 +31,6 @@ ROWS_PER_DEVICE = 2
 INPUTS = ("q", "k", "v", "g", "beta")
 
 
-@hw_only
 @pytest.mark.parametrize("mesh_device", [(1, 1), (1, 2)], ids=["1x1", "1x2"], indirect=True)
 @pytest.mark.parametrize(
     "dtype, norm", [pytest.param(ttnn.float32, False, id="fp32"), pytest.param(ttnn.bfloat16, True, id="bf16-norm")]

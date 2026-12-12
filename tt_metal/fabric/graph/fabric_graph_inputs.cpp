@@ -5,6 +5,7 @@
 #include "fabric_graph_inputs.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -12,11 +13,11 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
+#include "tt_metal/fabric/physical_node_id.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "llrt/tt_cluster.hpp"
@@ -271,10 +272,21 @@ std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_p
     return relays;
 }
 
-std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter) {
-    const auto relays = relay_planes(perimeter);
+std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter, const std::vector<Port>& domain_ports) {
+    // a down link relays only on a plane its chip routes on: the down links take the planes after the live ones, so one
+    // past the chip's planes carries nothing (a chip with no domain port is its whole domain and keeps them all)
+    std::map<FabricNodeId, std::set<uint32_t>> chip_planes;
+    for (const auto& p : domain_ports) {
+        chip_planes[p.node].insert(p.plane);
+    }
+    std::vector<PerimeterPort> kept;
+    std::copy_if(perimeter.begin(), perimeter.end(), std::back_inserter(kept), [&](const PerimeterPort& p) {
+        const auto it = chip_planes.find(p.node);
+        return p.link_trained || it == chip_planes.end() || it->second.contains(p.plane);
+    });
+    const auto relays = relay_planes(kept);
     std::vector<Port> ports;
-    for (const auto& p : perimeter) {
+    for (const auto& p : kept) {
         std::optional<uint32_t> relay_plane;
         if (!p.link_trained) {
             const auto it = relays.find({p.node, *p.direction, p.plane});
@@ -331,25 +343,52 @@ std::vector<ChannelPort> ports_from_domain_links(
     return out;
 }
 
-void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain) {
-    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> planes;
+std::vector<Port> on_vc2_planes(
+    const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes) {
+    std::vector<Port> kept;
+    std::copy_if(ports.begin(), ports.end(), std::back_inserter(kept), [&](const Port& p) {
+        return !planes || p.plane < *planes || !domain.direction(p.node, p.peer);
+    });
+    return kept;
+}
+
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes) {
+    std::map<FabricNodeId, std::map<RoutingDirection, std::set<uint32_t>>> on;
+    std::map<std::pair<FabricNodeId, RoutingDirection>, bool> vc2_only;
     for (const auto& p : ports) {
         if (const auto d = domain.direction(p.node, p.peer)) {
-            planes[p.node][*d].insert(p.plane);
+            on[p.node][*d].insert(p.plane);
+            vc2_only[{p.node, *d}] = p.capability == EdgeCapability::INTRADOMAIN;
         }
     }
-    for (const auto& [node, by_direction] : planes) {
-        const auto& [d0, p0] = *by_direction.begin();
+    for (const auto& [node, by_direction] : on) {
+        if (!planes) {
+            const auto& [d0, p0] = *by_direction.begin();
+            for (const auto& [d, p] : by_direction) {
+                TT_FATAL(
+                    p.size() == p0.size(),
+                    "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in "
+                    "every domain direction",
+                    node,
+                    p0.size(),
+                    enchantum::to_string(d0),
+                    p.size(),
+                    enchantum::to_string(d));
+            }
+            continue;
+        }
         for (const auto& [d, p] : by_direction) {
             TT_FATAL(
-                p.size() == p0.size(),
-                "inter-domain: {} has {} routing planes toward {} but {} toward {}; VC2 needs the same count in every "
-                "domain direction (routing-plane-count mismatches aren't supported yet)",
+                p.size() == *planes && *p.rbegin() + 1 == *planes,
+                "inter-domain: {} has {} routing plane(s), highest {}, toward {} ({}), but the control plane routes "
+                "the "
+                "fabric on {}; VC2 needs every one in each domain direction",
                 node,
-                p0.size(),
-                enchantum::to_string(d0),
                 p.size(),
-                enchantum::to_string(d));
+                *p.rbegin(),
+                enchantum::to_string(d),
+                vc2_only.at({node, d}) ? "its VC2-only links" : "its routers",
+                *planes);
         }
     }
 }

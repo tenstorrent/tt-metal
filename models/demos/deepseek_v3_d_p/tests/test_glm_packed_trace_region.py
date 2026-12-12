@@ -52,7 +52,12 @@ def _captures(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0):
     rt._controllers_by_real_count = {}
     rt._forward_traced = lambda kv: None
     rt._forward_traced_with_empty_tail = lambda kv, real, capture: None
-    view = lambda mesh, kind: SimpleNamespace(num_banks=1, total_bytes_free_per_bank=region.size - region.used)
+    # (one contiguous region: its largest free run is all of its free space)
+    view = lambda mesh, kind: SimpleNamespace(
+        num_banks=1,
+        total_bytes_free_per_bank=region.size - region.used,
+        largest_contiguous_bytes_free_per_bank=region.size - region.used,
+    )
     monkeypatch.setattr(runtime_module.ttnn, "get_memory_view", view)
     monkeypatch.setattr(runtime_module.ttnn, "synchronize_device", lambda mesh: None)
     monkeypatch.setattr(runtime_module, "SubDeviceTraceController", lambda mesh: _Controller(region, partial_mb * MB))

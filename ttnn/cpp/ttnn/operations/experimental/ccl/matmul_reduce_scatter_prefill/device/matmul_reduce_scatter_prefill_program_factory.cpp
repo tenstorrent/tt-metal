@@ -409,7 +409,7 @@ std::optional<MatmulReduceScatterPrefillParams>& mrs_last_plan_slot() {
 ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const MatmulReduceScatterPrefillParams& attrs,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output,
+    std::vector<Tensor>& outputs,
     const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "matmul_reduce_scatter_prefill: one program per mesh coordinate");
     const uint32_t num_dataflow_buffers =
@@ -615,8 +615,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     reader_ct[args::reader_ct::CHUNK_N] = plan.chunk_n;
     reader_ct[args::reader_ct::BLOCK_M] = block_m;
     reader_ct[args::reader_ct::BLOCK_N] = block_n;
-    TensorAccessorArgs(*a.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*w.buffer()).append_to(reader_ct);
+    TensorAccessorArgs(a.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(w.mesh_tensor()).append_to(reader_ct);
 
     std::vector<uint32_t> compute_ct(args::compute_ct::COUNT);
     compute_ct[args::compute_ct::CB_ACT_K_WINDOW] = args::cb::ACT_K_WINDOW;
@@ -654,7 +654,13 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     writer_ct[args::writer_ct::CHUNK_N] = plan.chunk_n;
     writer_ct[args::writer_ct::BLOCK_M] = block_m;
     writer_ct[args::writer_ct::BLOCK_N] = block_n;
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
+    // a split output: the first output's width, then the second output's accessor (one output: the full width, and the
+    // output's accessor again: the kernel declares both accessors but reads the second only when split)
+    const Tensor& out_lo = outputs.front();
+    const Tensor& out_hi = outputs.back();
+    writer_ct[args::writer_ct::SPLIT_N_TILES] = out_lo.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    TensorAccessorArgs(out_lo.mesh_tensor()).append_to(writer_ct);
+    TensorAccessorArgs(out_hi.mesh_tensor()).append_to(writer_ct);
 
     std::vector<uint32_t> port_ct(args::port_ct::COUNT);
     port_ct[args::port_ct::CB_PORT_CHUNKS] = args::cb::PORT_CHUNKS;
@@ -829,7 +835,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     compute.emplace_common_runtime_args(mrs_rt_list(compute_common));
 
     std::vector<SlotValue> writer_common(args::writer_common::COUNT, 0u);
-    writer_common[args::writer_common::OUT_ADDR] = output.buffer();
+    writer_common[args::writer_common::OUT_ADDR] = out_lo.buffer();
+    writer_common[args::writer_common::OUT_HI_ADDR] = out_hi.buffer();
     writer_common[args::writer_common::MAILBOX_ADDR] = res.mailbox.buffer();
     mrs_append(writer_common, wave_words);
     mrs_append(writer_common, kind_words[0]);
@@ -1014,7 +1021,7 @@ MatmulReduceScatterPrefillMeshWorkloadFactory::create_mesh_workload(
     const MatmulReduceScatterPrefillParams& attrs,
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output) {
+    std::vector<Tensor>& outputs) {
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     auto& mesh_device = *tensor_args.input_tensor.device();
@@ -1050,7 +1057,7 @@ MatmulReduceScatterPrefillMeshWorkloadFactory::create_mesh_workload(
         descriptors.reserve(range.shape().mesh_size());
         for (const auto& coord : range) {
             descriptors.push_back(
-                MatmulReduceScatterPrefillProgramFactory::create_descriptor(attrs, tensor_args, output, coord));
+                MatmulReduceScatterPrefillProgramFactory::create_descriptor(attrs, tensor_args, outputs, coord));
         }
         auto merged = descriptors.size() > 1 && tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(
                                                     *tensor_args.input_tensor.device(), range)
@@ -1073,20 +1080,22 @@ void MatmulReduceScatterPrefillMeshWorkloadFactory::override_runtime_arguments(
     cached_mesh_workload_t& cached,
     const MatmulReduceScatterPrefillParams& /*attrs*/,
     const MatmulReduceScatterPrefillInputs& tensor_args,
-    Tensor& output) {
+    std::vector<Tensor>& outputs) {
     // The key (attributes, plan inputs included, and the tensor specs) pins every compile-time arg and every per-core
     // slot, so a hit computes the call's values once and writes only what can move between calls into each program:
-    // - A, W and the output: every call;
+    // - A, W and the outputs: every call;
     // - the global semaphores and the mailbox: never. They are created once per mesh (ensure_mesh_resources) and live
     //   as long as the mesh and its program cache, so create_descriptor's values stay right.
     //   port_sender_rt::ARRIVAL_ADDR (per core) is the same kind of address.
     const auto a_addr = static_cast<uint32_t>(tensor_args.input_tensor.mesh_buffer().address());
     const auto w_addr = static_cast<uint32_t>(tensor_args.weight.mesh_buffer().address());
-    const auto out_addr = static_cast<uint32_t>(output.mesh_buffer().address());
+    const auto out_addr = static_cast<uint32_t>(outputs.front().mesh_buffer().address());
+    const auto out_hi_addr = static_cast<uint32_t>(outputs.back().mesh_buffer().address());
     for (const auto& [range, sv] : cached.shared_variables) {  // a walk, no lookup per program
         sv.reader.get()[args::reader_common::A_ADDR] = a_addr;
         sv.reader.get()[args::reader_common::W_ADDR] = w_addr;
         sv.writer.get()[args::writer_common::OUT_ADDR] = out_addr;
+        sv.writer.get()[args::writer_common::OUT_HI_ADDR] = out_hi_addr;
     }
 }
 
