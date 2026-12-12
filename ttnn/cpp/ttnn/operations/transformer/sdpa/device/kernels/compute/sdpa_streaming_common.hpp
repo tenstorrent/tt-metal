@@ -480,6 +480,13 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
+#ifdef SDPA_FIXED_MAX_SINK_OFFSET
+                // Fixed-offset softmax (compute_streaming.hpp): the max is 0 and the row sums hold
+                // exp(scale * s - c), so the sink term is exp(scale * sink - c): add c / scale before the exp.
+                binop_with_scalar_tile_init();
+                add_unary_tile(1, SDPA_FIXED_MAX_SINK_OFFSET, VectorMode::C);
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
+#endif
                 MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));
                 add_binary_tile_init();
                 add_binary_tile(0, 1, 0);

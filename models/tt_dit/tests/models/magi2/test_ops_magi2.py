@@ -1,0 +1,131 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""MAGI-2 mHC Sinkhorn and ring attention with sinks vs `reference_magi2.py`. Preview-size cases need MAGI2_FULL_SIZE=1.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+import ttnn
+from models.tt_dit.models.transformers.magi2 import ops_magi2 as ops
+from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
+from models.tt_dit.models.transformers.magi2.layers_magi2 import sdpa_setup
+from models.tt_dit.models.transformers.magi2.transformer_magi2 import SDPA_SCORE_BOUND_LIMIT, sdpa_rounded_bound
+from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.tests.models.magi2.common import (
+    FLOOR,
+    FP32,
+    FULL_SIZE,
+    GALAXY,
+    HEAD_DIM,
+    NUM_LINKS,
+    SP_AXIS,
+    TP_AXIS,
+    attention_inputs,
+)
+from models.tt_dit.utils import tensor
+from models.tt_dit.utils.check import assert_quality
+from models.tt_dit.utils.padding import get_padded_vision_seq_len
+
+# i.i.d. inputs and sinks that take most of the softmax mass: the output is close to zero, so bf16 rounding is a
+# larger share of it.
+LOOSE = dict(pcc=0.999, relative_rmse=0.04)
+
+PREVIEW_TOKENS = 57344 + 250 + 512  # video (32 x 32 x 56) + audio + text
+# sand-ai/MAGI-2-preview, block.layers.0.attention.sinks (24 heads)
+CHECKPOINT_SINKS = torch.tensor([
+    -0.06590030, 0.1253242, 0.3061591, 0.01749577, -0.04655045, 0.8606202, 0.3219478, -0.3950484,
+    -0.08864328, 0.4867969, 0.2643530, 0.1675264, 0.2405415, -0.01418168, 0.1901614, 0.8447623,
+    0.01598095, 0.9814782, 1.550647, 0.1444187, 0.04791060, 0.03102668, -0.02251153, -0.06439154,
+])  # fmt: skip
+ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+
+
+@ONE_CHIP
+@pytest.mark.parametrize(
+    ("tokens", "spread"),
+    [
+        pytest.param(4096, 1.0, id="4096-unit"),
+        pytest.param(4096, 6.0, id="4096-sharp"),
+        pytest.param(2 * PREVIEW_TOKENS, 1.0, id="preview-cfg2", marks=FULL_SIZE),
+    ],
+)
+def test_mhc_sinkhorn(mesh_device, tokens, spread):
+    gen = torch.Generator().manual_seed(1)
+    alpha, matmul_scale = 0.8, 12288**-0.5
+    x = torch.randn(tokens, 4, 4, generator=gen) * spread / (alpha * matmul_scale)
+    bias = 0.5 * torch.randn(4, 4, generator=gen)
+    expected = ref.sinkhorn_knopp_affine(x, alpha, bias, matmul_scale)
+
+    op = ops.MHCSinkhorn(mesh_device, alpha, bias, matmul_scale)
+    x_tt = tensor.from_torch(x.reshape(1, 1, tokens, 16), device=mesh_device, dtype=ttnn.float32)
+    out = tensor.to_torch(op(x_tt)).reshape(tokens, 4, 4)
+    assert_quality(expected, out, **FP32)
+
+
+def _reference_lse_attention(q, k, v, scale, chunk=256):
+    """q [1, H, R, D] (sampled rows), k / v [1, H, N, D] -> (out [1, H, R, D], lse [1, H, R]), fp32, no sink."""
+    outs, lses = [], []
+    for i in range(0, q.shape[2], chunk):
+        o, lse = ref.attention_with_sink(q[:, :, i : i + chunk], k, v, torch.full((q.shape[1],), -math.inf), scale)
+        outs.append(o)
+        lses.append(lse)
+    return torch.cat(outs, 2), torch.cat(lses, 2)
+
+
+@GALAXY
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("inputs", ["structured", "random"])
+@pytest.mark.parametrize(
+    "tokens", [pytest.param(8192, id="8k"), pytest.param(PREVIEW_TOKENS, id="preview", marks=FULL_SIZE)]
+)
+@pytest.mark.parametrize("softmax", ["online", "score_bound"])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "bf8"])
+@pytest.mark.parametrize("extra", [False, True], ids=["grid", "extra_cores"])
+def test_ring_attention_sink(mesh_device, tokens, inputs, softmax, kv_dtype, extra):
+    """Stress sinks hold 5 % to 95 % of the softmax mass, so a wrong sink correction cannot hide."""
+    heads = 24
+    sp = tuple(mesh_device.shape)[SP_AXIS]
+    scale = HEAD_DIM**-0.5
+    gen = torch.Generator().manual_seed(4)
+    q, k, v = (t.unsqueeze(0) for t in attention_inputs(inputs, heads, heads, tokens, gen))
+    rows = torch.randperm(tokens, generator=gen)[:2048].sort().values
+
+    padded = get_padded_vision_seq_len(tokens, sp)
+    pad = lambda t: torch.nn.functional.pad(t, (0, 0, 0, padded - tokens))  # noqa: E731
+    axes = [None, TP_AXIS, SP_AXIS, None]
+    tq, tk, tv = (tensor.from_torch(pad(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
+    if kv_dtype == "bf8":
+        tk, tv = ttnn.typecast(tk, ttnn.bfloat8_b), ttnn.typecast(tv, ttnn.bfloat8_b)
+        k, v = (tensor.to_torch(ttnn.typecast(t, ttnn.bfloat16), mesh_axes=axes)[:, :, :tokens] for t in (tk, tv))
+
+    out_nosink, lse = _reference_lse_attention(q[:, :, rows], k, v, scale)
+    with_sink = lambda s: out_nosink * torch.sigmoid(lse - s.view(1, -1, 1)).unsqueeze(-1)  # noqa: E731
+
+    program_config, compute, offset = sdpa_setup(mesh_device, q_chunk=256, k_chunk=512, reserve="row", extra=extra,
+                                                 ccl_cores=2 * NUM_LINKS)  # fmt: skip
+    if softmax == "score_bound":
+        norm = lambda t: t[0].float().norm(dim=-1).amax(-1)  # noqa: E731  (per head)
+        bound = sdpa_rounded_bound((norm(q) * norm(k)).max().item() * scale)
+        assert bound <= SDPA_SCORE_BOUND_LIMIT, bound
+        program_config.score_bound = bound
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
+
+    def run(sinks):
+        out = ops.ring_attention_with_sink(
+            tq, tk, tv, ops.sink_tensor(sinks, scale, mesh_device, TP_AXIS), ccl_manager=ccl_manager, sp_axis=SP_AXIS,
+            logical_n=tokens, scale=scale, program_config=program_config, compute_kernel_config=compute,
+            ccl_core_grid_offset=offset,
+        )  # fmt: skip
+        return tensor.to_torch(out, mesh_axes=axes).float()[:, :heads, rows]
+
+    bars = FLOOR if inputs == "structured" else LOOSE
+    assert_quality(with_sink(CHECKPOINT_SINKS), run(CHECKPOINT_SINKS), **bars)
+    stress = lse.mean(dim=(0, 2)) + torch.linspace(-3, 3, heads)
+    assert_quality(with_sink(stress), run(stress), **LOOSE)

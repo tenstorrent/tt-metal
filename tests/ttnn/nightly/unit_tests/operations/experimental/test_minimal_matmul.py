@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 import ttnn
@@ -773,6 +775,87 @@ def test_linear_swiglu_bf16_dest(device, output_dtype, max_relative_rmse):
     result = assert_quality(golden, ttnn.to_torch(tt_output).float())
     logger.info(f"{output_dtype}: PCC={result['pcc']:.7f}, relative RMSE={result['relative_rmse']:.5f}")
     assert result["relative_rmse"] < max_relative_rmse, f"relative RMSE {result['relative_rmse']:.5f}"
+
+
+def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
+    gate = gate.clamp(max=limit)
+    return gate * torch.sigmoid(alpha * gate) * (up.clamp(min=-limit, max=limit) + 1)
+
+
+# sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale puts about half the values past the clamps.
+# CI runs one case of each path.
+SWIGLU_OAI_CASES = [
+    pytest.param(*shape, use_bias, fp32_dest, id=f"{dest_id}-{bias_id}-{shape_id}")
+    for shape_id, shape in {"sbw2": (256, 8, 2, 2), "sbw3": (384, 6, 1, 3)}.items()
+    for bias_id, use_bias in {"no_bias": False, "bias": True}.items()
+    for dest_id, fp32_dest in {"fp32_dest": True, "bf16_dest": False}.items()
+    if os.environ.get("CI") != "true"
+    or (shape_id, use_bias, fp32_dest) in {("sbw2", False, True), ("sbw3", True, False)}
+]
+
+
+@pytest.mark.parametrize("out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest", SWIGLU_OAI_CASES)
+def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("swiglu_oai is not supported on Quasar")
+    torch.manual_seed(0)
+    M, K = 256, 256
+    torch_input = torch.randn((M, K), dtype=torch.float32).bfloat16().float()
+    weight_input = (torch.randn((K, 2 * out_N), dtype=torch.float32) * 0.6).bfloat16().float()
+    bias_input = torch.randn((1, 2 * out_N), dtype=torch.float32).bfloat16().float() if use_bias else None
+
+    with torch.no_grad():
+        full = torch_input @ weight_input
+        if bias_input is not None:
+            full = full + bias_input
+        up, gate = torch.chunk(full, 2, dim=-1)
+        golden = swiglu_oai_golden(gate, up)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    tt_weight = ttnn.from_torch(
+        prepare_for_fused_swiglu(weight_input, ndev=1), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT
+    )
+    tt_bias = None
+    if use_bias:
+        tt_bias = ttnn.from_torch(
+            prepare_for_fused_swiglu(bias_input, ndev=1), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT
+        )
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest,
+        packer_l1_acc=True,
+    )
+    matmul_config = ttnn.MinimalMatmulConfig(
+        M_block_size=8,
+        K_block_size=4,
+        N_block_size=N_block_size,
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
+        compute_with_storage_grid_size=ttnn.CoreCoord(4, 4),
+    )
+    tt_output = ttnn.experimental.minimal_matmul(
+        tt_input,
+        tt_weight,
+        bias_tensor=tt_bias,
+        compute_kernel_config=compute_config,
+        config=matmul_config,
+        fuse_swiglu=True,
+        swiglu_oai=True,
+    )
+
+    result = assert_quality(golden, ttnn.to_torch(tt_output).float())
+    logger.info(f"bias={use_bias} sbw={subblock_w} fp32_dest={fp32_dest}: {result}")
+    assert result["pcc"] > 0.9999, f"PCC {result['pcc']:.7f}"
+    assert result["relative_rmse"] < (0.01 if fp32_dest else 0.02), f"relative RMSE {result['relative_rmse']:.5f}"
+
+
+def test_linear_swiglu_oai_needs_fuse_swiglu(device, expect_error):
+    tt_input = ttnn.from_torch(torch.randn((32, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    tt_weight = ttnn.from_torch(torch.randn((64, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "swiglu_oai requires fuse_swiglu"):
+        ttnn.experimental.minimal_matmul(tt_input, tt_weight, swiglu_oai=True)
 
 
 def _cache_hit_config(device, block_size=1, subblock=1, core_grid=None):
