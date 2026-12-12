@@ -28,6 +28,31 @@ _SHAPE_DIMS = [(shape, dims) for shape in ([2, 3, 64, 96], [1, 2, 32, 64], [1, 2
 _SHAPE_DIMS += [([3, 64, 96], dims) for dims in _DIMS_3D]
 
 
+@pytest.mark.parametrize("height, width", [(32, 48), (30, 48), (32, 64)])
+@pytest.mark.parametrize("explicit_output", [False, True])
+@pytest.mark.parametrize("use_quasar", [False, True])
+def test_transpose_hc_row_major_height_sharded_padded_width(device, height, width, explicit_output, use_quasar):
+    shape = (2, 4, height, width)
+    torch_input = (torch.arange(2 * 4 * height * width) % 251).reshape(shape).to(torch.bfloat16)
+    origin = ttnn.CoreCoord(0, 0)
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(origin, origin)}),
+            [2 * 4 * height, 64],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+    transpose = ttnn.experimental.quasar.transpose if use_quasar else ttnn.transpose
+    options = {"memory_config": memory_config} if explicit_output else {}
+    output = ttnn.to_torch(transpose(input_tensor, 1, 2, **options))
+    assert torch.equal(output, torch_input.transpose(1, 2))
+
+
 @pytest.mark.parametrize(
     "shape, dims", _SHAPE_DIMS, ids=[f"{'x'.join(map(str, shape))}-{dims[0]}{dims[1]}" for shape, dims in _SHAPE_DIMS]
 )
