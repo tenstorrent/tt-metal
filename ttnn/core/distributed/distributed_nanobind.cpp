@@ -1230,7 +1230,7 @@ void py_module(nb::module_& mod) {
         "Mark this rank failed: its tt-run-rank wrapper gets ``reason`` and stops the job; this rank's exit code "
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
     mod.def("has_local_rank_failure", &job_stop::has_local_failure);
-    mod.def("teardown", [] { rank_process::teardown(); }, "Exit with the recorded failure code or 128 + SIGTERM.");
+    mod.def("teardown", &rank_process::exit_rank_immediately, "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
         "revoke_and_shrink",
         []() {
