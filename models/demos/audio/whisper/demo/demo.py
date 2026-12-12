@@ -14,7 +14,6 @@ import torch
 from datasets import load_dataset, load_from_disk
 from evaluate import load
 from loguru import logger
-from scipy.io import wavfile
 from tqdm import tqdm
 from transformers import (
     AutoFeatureExtractor,
@@ -25,6 +24,7 @@ from transformers import (
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
+from models.demos.audio.whisper.demo.audio_input import read_wav_as_float
 from models.demos.audio.whisper.tt.ttnn_optimized_functional_whisper import (
     WHISPER_BATCH_SIZE,
     WHISPER_L1_SMALL_SIZE,
@@ -262,7 +262,7 @@ def run_demo_whisper_for_audio_classification_inference(
             else:
                 input_file_path = input_data[i + j]
                 logger.info(f"Input path: {input_file_path}")
-                sampling_rate, audio_array = wavfile.read(input_file_path)
+                sampling_rate, audio_array = read_wav_as_float(input_file_path)
 
             # Feature extraction
             inputs = feature_extractor(
@@ -359,7 +359,7 @@ def run_demo_whisper_for_conditional_generation_inference(
             for j in range(current_batch_size):
                 input_file_path = input_data[i + j]
                 logger.info(f"Input path: {input_file_path}")
-                samplerate, data = wavfile.read(input_file_path)
+                samplerate, data = read_wav_as_float(input_file_path)
                 current_batch.append((samplerate, data))
 
             # Slice generation_params to match the current batch size (it may have been
