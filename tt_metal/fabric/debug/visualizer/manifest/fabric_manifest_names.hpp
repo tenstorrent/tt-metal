@@ -119,7 +119,7 @@ inline std::optional<uint64_t> parse_asic_id_text(std::string_view text) {
     uint64_t asic_id = 0;
     const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), asic_id, 16);
     if (!text.starts_with("0x") || digits.size() != 16 || error != std::errc{} ||
-        end != digits.data() + digits.size()) {
+        end != digits.data() + digits.size() || make_asic_id_text(asic_id) != text) {
         return std::nullopt;
     }
     return asic_id;

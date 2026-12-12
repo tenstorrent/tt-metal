@@ -128,12 +128,14 @@ TEST(ManifestSerialize, WritesARingBufferAsItsContent) {
         fmt::format(R"(Test: /0 has type "{}", which isn't a packet header type)", get_manifest_type_name<uint32_t>()));
 }
 
-// AsicID is written as 0x and 16 hex digits, and reads back only from that spelling.
+// AsicID is written as 0x and 16 lowercase hex digits, and reads back only from that spelling.
 TEST(ManifestSerialize, WritesAndReadsAsicID) {
     expect_json(visualizer::write_json(tt::tt_metal::AsicID{0x1234}), R"("0x0000000000001234")");
     expect_reads_back(tt::tt_metal::AsicID{0xfedcba9876543210});
     expect_read_fails_with<std::vector<tt::tt_metal::AsicID>>(
         R"(["0x1234"])", R"(Test: /0 is "0x1234", not 0x and 16 hex digits)");
+    expect_read_fails_with<std::vector<tt::tt_metal::AsicID>>(
+        R"(["0x00000000000000AB"])", R"(Test: /0 is "0x00000000000000AB", not 0x and 16 hex digits)");
     expect_read_fails_with<std::vector<tt::tt_metal::AsicID>>(R"([4660])", "Test: /0 is");
 }
 
