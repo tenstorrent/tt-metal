@@ -1,0 +1,60 @@
+{
+ "name": "matmul_x_runtime_n_transpose_d16",
+ "pattern": "matmul_block",
+ "pattern_args": {
+  "Mb": 2,
+  "Nb": 4,
+  "Kb": 4,
+  "sub_h": 1,
+  "sub_w": 4
+ },
+ "seed": 23,
+ "cores": 4,
+ "inputs": [
+  {
+   "shape": [
+    64,
+    128
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation"
+  },
+  {
+   "shape": [
+    128,
+    128
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation"
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi2",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/matmul_block.cpp",
+  "defines": {
+   "TRANSPOSE_IN1": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/matmul_block_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "in1_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "TRANSPOSE_IN1": "1",
+   "LLK2_DEST_FP32": "0",
+   "LLK2_MATH_FIDELITY": "2",
+   "RUNTIME_N": "1"
+  }
+ },
+ "golden": "x0 @ x1.reshape(x1.shape[0] // 32, 32, x1.shape[1] // 32, 32).transpose(1, 3).reshape(x1.shape)",
+ "tolerance_class": "matmul"
+}

@@ -61,6 +61,9 @@ using namespace ckernel;
 inline constexpr std::uint32_t tile_rows = 64; // a 32x32 tile in Dest rows
 inline constexpr std::uint32_t replay_at = 16; // math's half of the replay buffer (1.0's math::replay_buf_offset)
 
+// SrcA and Dest counters back to 0 (the 32-bit sequence's last move of a tile).
+inline constexpr platform::math_addr_mod clear_srca_dest = {.srca = {.clr = 1}, .dest = {.clr = 1}};
+
 constexpr std::uint32_t neg(const int v)
 {
     return static_cast<std::uint32_t>(v) & 0x3ff; // a 10-bit Dest offset
@@ -234,7 +237,7 @@ inline void transpose_dest_configure()
     if constexpr (P.dest_fp32)
     {
         platform::set_math_addr_mod(ADDR_MOD_2, 16, 0, 16);
-        platform::set_math_addr_mod_clear(ADDR_MOD_3);
+        platform::set_math_addr_mod<ADDR_MOD_3, transpose_dest_detail::clear_srca_dest>();
         transpose_dest_detail::record_32b();
         transpose_dest_detail::program_mop_32b();
     }
