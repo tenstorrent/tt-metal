@@ -497,7 +497,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceRMProgramFactory::create_pro
         });
         reader_defines.emplace("NON_ALIGNED", "1");
     }
-    // With runtime_shapes the slice may reach past the input, where the reader
+    // With runtime_shape the slice may reach past the input, where the reader
     // reads zeros.
     const bool shape_free = padded_slice_rm_is_shape_free(operation_attributes, tensor_args);
     Group<std::string> reader_arg_names = {
@@ -603,7 +603,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceRMProgramFactory::create_pro
         };
     }
 
-    // With runtime_shapes the input's shape varies between the calls this
+    // With runtime_shape the input's shape varies between the calls this
     // program serves; its page size, one row of channels, is in the key.
     TensorSpecRelaxations input_relaxations;
     input_relaxations.dynamic_tensor_shape = shape_free;
