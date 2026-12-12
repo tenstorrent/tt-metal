@@ -1041,6 +1041,22 @@ def test_large_layer_norm_row_major_input_affine(device, dtype, expect_error):
         ttnn.layer_norm(input_tensor, weight=weight_rm, bias=bias_rm)
 
 
+def test_layer_norm_golden_with_residual_preserves_inputs():
+    input_tensor = torch.tensor([[1.0, 3.0, -2.0, 0.0]])
+    residual = torch.tensor([[0.5, -1.0, 2.0, 3.0]])
+    original_input = input_tensor.clone()
+    original_residual = residual.clone()
+    epsilon = 1e-5
+    expected = torch.nn.functional.layer_norm(original_input + original_residual, (4,), eps=epsilon)
+    golden = ttnn.get_golden_function(ttnn.layer_norm)
+
+    for _ in range(2):
+        actual = golden(input_tensor, residual_input_tensor=residual, epsilon=epsilon)
+        torch.testing.assert_close(actual, expected)
+        assert torch.equal(input_tensor, original_input)
+        assert torch.equal(residual, original_residual)
+
+
 @run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "input_dtype, output_dtype",
