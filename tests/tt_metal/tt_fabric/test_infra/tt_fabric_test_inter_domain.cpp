@@ -200,6 +200,23 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
         cables.size(),
         peer_domain_);
     TT_FATAL(!cables.empty(), "no cable between domain {} and domain {}", domain_, peer_domain_);
+    // Every cable with both ends, domain-local chip ids and ASIC ids, for a job that names cables and senders from a
+    // bring-up (exp 14 G1, fabric_domains_perf tools/xd_rows.py).
+    if (domain_ == 0) {
+        for (const auto& c : cables) {
+            log_info(
+                tt::LogTest,
+                "XD cable: d0 chip {} asic {} chan {} plane {} | d1 chip {} asic {} chan {} plane {}",
+                c.mine.chip,
+                c.mine.asic,
+                c.mine.chan,
+                c.mine.plane,
+                c.peer.chip,
+                c.peer.asic,
+                c.peer.chan,
+                c.peer.plane);
+        }
+    }
 
     std::vector<Cable> chosen;
     if (selection == "all") {
