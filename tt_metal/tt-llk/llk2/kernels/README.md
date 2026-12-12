@@ -18,3 +18,9 @@ See the llk2 README.md for the API.
   templates as dependent template arguments inside a template.
 - `dit_rmsnorm_fused.cpp`: twin of dit_rmsnorm_fused_compute.cpp (RMSNorm, streamed block-major POST, ring-2 packed
   all-gather or TP 1, broadcast weight, optional broadcast RoPE).
+- `conv3d_compute.cpp`: twin of ttnn experimental conv3d compute.cpp (VAE): fast tilize of a tile row of patches,
+  matmul [1, K] x [K, N], FPU add of the workers' partials (bf16 or Float32), row-broadcast bias, untilize; bf16
+  data, fp32 Dest, out_subblock_h 1, K_t >= 2, full-block or streamed output (no fp32-exact tail, no operand split).
+- `dit_layernorm_fused.cpp`: twin of dit_layernorm_fused_compute.cpp (Welford LayerNorm with the reciprocal table,
+  streamed block-major POST, ring-2 (mean, var) all-gather merged by the equal-count Welford combine, or TP 1;
+  broadcast weight and bias). Uses dit_norm.h's transpose, inv_rms, scale_rows and apply_gamma as they are.

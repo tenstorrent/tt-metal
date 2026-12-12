@@ -13,6 +13,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/eltwise/ternary/common/ternary_op_types.hpp"
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::operations::ternary {
 
@@ -36,6 +37,10 @@ struct TernaryDeviceOperation {
 
         // LERP only: selects the weight-in-[0, 1] kernel (Blackhole).
         bool fast_interpolate = false;
+
+        // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key (to_hash). With it on,
+        // the factory selects the 2.0 compute kernel for the traced variants it supports (ternary_program_factory.cpp).
+        tt::tt_metal::experimental::llk2::Switch llk2{};
 
         ttsl::hash::hash_t to_hash() const;
 

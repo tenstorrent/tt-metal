@@ -1590,6 +1590,36 @@ ProgramDescriptor build_program_descriptor(
             compute_kernel.named_compile_time_args.emplace_back("rope_format", static_cast<uint32_t>(rope_format_llk2));
         }
     }
+    // The LayerNorm twin: tt_metal/tt-llk/llk2/kernels/dit_layernorm_fused.cpp replaces dit_layernorm_fused_compute.cpp
+    // for the traced form (streamed block-major POST, Welford with the reciprocal table, all-gather of ring 2 or a
+    // local TP=1 stat, broadcast weight and bias), the same way: source, defines and format args only.
+    if (args.llk2.on && is_layernorm) {
+        namespace llk2 = tt::tt_metal::experimental::llk2;
+        const std::string id =
+            llk2::kernel_id(ttsl::get_type_name<DitFusedDistributedRmsnormDeviceOperation>(), compute_kernel);
+        const bool stats_supported = (is_tp_1 && args.ring_size == 1) || (use_mux && args.ring_size == 2);
+        const bool form_supported = streaming_low_l1 && block_major_post && use_recip_lut && !args.per_head_norm &&
+                                    !fuse_rope && has_weight && has_bias && !per_token_weight && !per_token_bias &&
+                                    !per_batch_weight && !per_batch_bias && !use_tile_row_map && block_size == 4 &&
+                                    !dst_full_sync_en && !math_approx_mode && num_tile_cols % block_size == 0 &&
+                                    fp32_dest_acc_en;
+        const auto bf16_or_fp32 = [](tt::DataFormat f) {
+            return f == tt::DataFormat::Float16_b || f == tt::DataFormat::Float32;
+        };
+        const bool formats_supported = input_format == tt::DataFormat::Float16_b && bf16_or_fp32(output_format) &&
+                                       bf16_or_fp32(weight_format) && bf16_or_fp32(bias_format);
+        if (stats_supported && form_supported && formats_supported && args.llk2.use_llk2(id)) {
+            compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/dit_layernorm_fused.cpp";
+            compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "1");
+            compute_kernel.defines.emplace_back(
+                "LLK2_MATH_FIDELITY",
+                std::to_string(math_fidelity == MathFidelity::LoFi ? 0 : static_cast<uint32_t>(math_fidelity)));
+            compute_kernel.named_compile_time_args.emplace_back("input_format", static_cast<uint32_t>(input_format));
+            compute_kernel.named_compile_time_args.emplace_back("output_format", static_cast<uint32_t>(output_format));
+            compute_kernel.named_compile_time_args.emplace_back("weight_format", static_cast<uint32_t>(weight_format));
+            compute_kernel.named_compile_time_args.emplace_back("bias_format", static_cast<uint32_t>(bias_format));
+        }
+    }
 
     // Virtual (NoC) coords: workers write sticks / inc arrival on their forwarder;
     // forwarders inc the go-sem on their workers.
