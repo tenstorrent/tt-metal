@@ -24,7 +24,8 @@ ttnn::Tensor all_gather_async(
     bool reverse_order = false,
     const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    bool runtime_rows = false);
 
 // Overload with persistent buffer
 ttnn::Tensor all_gather_async(
@@ -44,7 +45,8 @@ ttnn::Tensor all_gather_async(
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
     bool reverse_order = false,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt);
+    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    bool runtime_rows = false);
 
 // Overload with mesh device
 ttnn::Tensor all_gather_async(
@@ -64,7 +66,8 @@ ttnn::Tensor all_gather_async(
     bool reverse_order = false,
     const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    bool runtime_rows = false);
 
 // Reversed: overload with sub-core grids
 ttnn::Tensor all_gather_async_reversed(
@@ -80,7 +83,8 @@ ttnn::Tensor all_gather_async_reversed(
     bool reverse_order = false,
     const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    bool runtime_rows = false);
 
 // Reversed: overload with persistent buffer
 ttnn::Tensor all_gather_async_reversed(
@@ -100,7 +104,8 @@ ttnn::Tensor all_gather_async_reversed(
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
     bool reverse_order = false,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt);
+    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    bool runtime_rows = false);
 
 // Reversed: overload with mesh device
 ttnn::Tensor all_gather_async_reversed(
@@ -120,6 +125,7 @@ ttnn::Tensor all_gather_async_reversed(
     bool reverse_order = false,
     const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    bool runtime_rows = false);
 
 }  // namespace ttnn::experimental
