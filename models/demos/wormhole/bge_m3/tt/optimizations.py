@@ -133,7 +133,7 @@ class Optimizations:
 
         # ── Norm ─────────────────────────────────────────────────────────
 
-        norm_prg, norm_sharded_mem = _layernorm_sharded_config(max_seq_len, max_batch)
+        norm_prg, norm_sharded_mem = _layernorm_sharded_config(max_seq_len, max_batch, mesh_device)
         norm_opts = NormOptimizations(
             compute_kernel_config=layernorm_compute_kernel_config(
                 mesh_device,
@@ -376,7 +376,7 @@ def _ln_input_sharded_memory_config(max_seq_len, max_batch_size, mesh_device):
     max_batch = 1 if max_batch_size is None else max(1, max_batch_size)
     if max_seq_len != 512 or max_batch != 1 or mesh_device is None or not ttnn_is_blackhole(mesh_device):
         return None
-    return _layernorm_sharded_config(max_seq_len, max_batch)[1]
+    return _layernorm_sharded_config(max_seq_len, max_batch, mesh_device)[1]
 
 
 def _layernorm_output_memory_config(max_seq_len, max_batch_size, mesh_device):
@@ -1012,8 +1012,25 @@ def _b16_tuned_attention_output_program_config(mesh_device, *, hidden_size):
     )
 
 
-def _layernorm_sharded_config(max_seq_len, max_batch_size):
+def _layernorm_sharded_grid(mesh_device):
+    """8x8 shard grid when the device compute grid contains it, else None.
+
+    The shard spec spans the full 8x8 CoreRange, so a device with fewer rows
+    (Wormhole N300, 8x7) or columns cannot allocate it.
+    """
+    if mesh_device is None:
+        return None
+    grid = mesh_device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        return None
+    return 8, 8
+
+
+def _layernorm_sharded_config(max_seq_len, max_batch_size, mesh_device):
     """Return (program_config, sharded_memcfg) for B1/S512, else (None, None).
+
+    The 8x8 sharded path needs an 8x8 device compute grid; smaller grids
+    (Wormhole N300, 8x7) use the interleaved LayerNorm path instead.
 
     NOTE: a B8 sharded LN (shard_height=512=16 tiles/core, 8x B1) overflows L1
     against the matmul L1-output buffers now in place (CB clash, program 19).
@@ -1022,9 +1039,12 @@ def _layernorm_sharded_config(max_seq_len, max_batch_size):
     max_batch = 1 if max_batch_size is None else max(1, max_batch_size)
     if max_seq_len != 512 or max_batch != 1:
         return None, None
+    shard_grid = _layernorm_sharded_grid(mesh_device)
+    if shard_grid is None:
+        return None, None
 
     TILE_SIZE = 32
-    core_grid = ttnn.CoreGrid(y=8, x=8)
+    core_grid = ttnn.CoreGrid(y=shard_grid[1], x=shard_grid[0])
     core_range = ttnn.CoreRangeSet(
         {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(core_grid.x - 1, core_grid.y - 1))}
     )

@@ -2187,6 +2187,7 @@
     export HF_MODEL=BAAI/bge-m3 TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/BAAI/bge-m3
     # Stop at the first failed command: the devices are not reset between commands (#57706).
     pytest --timeout 300 \
+      models/demos/wormhole/bge_m3/tests/test_layernorm_sharded_config_host.py \
       models/demos/wormhole/bge_m3/tests/pcc/test_layernorm.py \
       models/demos/wormhole/bge_m3/tests/pcc/test_embeddings.py \
       models/demos/wormhole/bge_m3/tests/pcc/test_mlp.py \
