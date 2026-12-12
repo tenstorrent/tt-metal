@@ -1927,15 +1927,9 @@ def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
     if wqkv_mem_config is None:
         # Use DRAM-sharded config for all 1D topologies (matches TTTv1 behavior)
         # Note: For multi-device, the per-device portion uses qkv_size/num_devices
-        dram_grid_size = mesh_device.dram_grid_size()
-        dram_grid = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1))}
-        )
         # For multi-device, each device has qkv_size/num_devices columns
         per_device_qkv_size = qkv_size // num_devices
-        wqkv_mem_config = _create_dram_sharded_mem_config(
-            k=dim, n=per_device_qkv_size, dram_grid=dram_grid, dram_cores=dram_grid_size.x
-        )
+        wqkv_mem_config = ttnn.dram_sharded_memory_config(mesh_device, (dim, per_device_qkv_size))
 
     to_set["wqkv"] = resolve_lazy_weight(
         config.wqkv,
@@ -1956,15 +1950,9 @@ def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
         if use_fused:
             wo_mem_config = ttnn.DRAM_MEMORY_CONFIG
         else:
-            dram_grid_size = mesh_device.dram_grid_size()
-            dram_grid = ttnn.CoreRangeSet(
-                {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1))}
-            )
             # For multi-device, each device has (n_heads * head_dim) / num_devices input dim
             per_device_hidden = (n_heads * head_dim) // num_devices
-            wo_mem_config = _create_dram_sharded_mem_config(
-                k=per_device_hidden, n=dim, dram_grid=dram_grid, dram_cores=dram_grid_size.x
-            )
+            wo_mem_config = ttnn.dram_sharded_memory_config(mesh_device, (per_device_hidden, dim))
 
     to_set["wo"] = resolve_lazy_weight(
         config.wo,
@@ -2227,15 +2215,6 @@ def _matmul_config(
         fused_activation=fused_activation,
         fuse_batch=fuse_batch,
     )
-
-
-def _create_dram_sharded_mem_config(
-    k: int, n: int, dram_grid: ttnn.CoreRangeSet, tile_size: int = TILE_SIZE, dram_cores: int = 12
-) -> ttnn.MemoryConfig:
-    """Create DRAM-sharded memory config for weight tensors."""
-    padded_size = math.ceil(n / (tile_size * dram_cores)) * (tile_size * dram_cores)
-    shard_spec = ttnn.ShardSpec(dram_grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR)
-    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
 
 def _num_to_corerange(num_cores: int, start_core: ttnn.CoreCoord = None) -> ttnn.CoreRange:

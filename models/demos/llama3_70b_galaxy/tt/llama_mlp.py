@@ -65,10 +65,10 @@ class TtLlamaMLP(LightweightModule):
 
         w1_w3_mem_config = self.model_config[
             "W1W3_RING_MEMCFG"
-        ]  # args.create_dram_sharded_mem_config(args.dim, args.hidden_dim // args.num_devices)
+        ]  # ttnn.dram_sharded_memory_config(args.mesh_device, (args.dim, args.hidden_dim // args.num_devices))
         w2_mem_config = self.model_config[
             "W2_RING_MEMCFG"
-        ]  # args.create_dram_sharded_mem_config(args.hidden_dim // args.num_devices, args.dim)
+        ]  # ttnn.dram_sharded_memory_config(args.mesh_device, (args.hidden_dim // args.num_devices, args.dim))
         as_sharded_tensor = lambda name, type, dim: ttnn.as_tensor(
             torch_weight(name[:2]).unsqueeze(0).unsqueeze(0),  # Grab only the wX part of the name
             dtype=type if not args.is_qwen else ttnn.bfloat16,

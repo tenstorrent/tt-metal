@@ -249,40 +249,56 @@ class Qwen36ModelArgs(ModelArgs):
         kv_dim_per_device = self.n_local_kv_heads * self.head_dim
 
         # DRAM-sharded weights: column-parallel [hidden, out_tp]
-        self.gdn_qkvz_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, self.gdn_qkvz_dim_tp)
-        self.gdn_qkvzab_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, self.gdn_qkvzab_dim_tp)
-        self.attn_qg_weight_memcfg = tpc.create_dram_sharded_mem_config(
-            self.dim, self.n_local_heads * self.head_dim * 2
+        self.gdn_qkvz_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, self.gdn_qkvz_dim_tp))
+        self.gdn_qkvzab_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, self.gdn_qkvzab_dim_tp))
+        self.attn_qg_weight_memcfg = ttnn.dram_sharded_memory_config(
+            mesh_device, (self.dim, self.n_local_heads * self.head_dim * 2)
         )
-        self.attn_k_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, kv_dim_per_device)
-        self.attn_v_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, kv_dim_per_device)
+        self.attn_k_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, kv_dim_per_device))
+        self.attn_v_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, kv_dim_per_device))
         # Fused [q+gate | k | v] in-projection (P4: QWEN36_FUSED_QKV) — one column-parallel matmul.
         self.attn_qkv_fused_dim_tp = self.n_local_heads * self.head_dim * 2 + 2 * kv_dim_per_device
-        self.attn_qkv_fused_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, self.attn_qkv_fused_dim_tp)
-        self.mlp_w1_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, self.hidden_dim // tp)
-        self.mlp_w3_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, self.hidden_dim // tp)
+        self.attn_qkv_fused_weight_memcfg = ttnn.dram_sharded_memory_config(
+            mesh_device, (self.dim, self.attn_qkv_fused_dim_tp)
+        )
+        self.mlp_w1_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, self.hidden_dim // tp))
+        self.mlp_w3_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.dim, self.hidden_dim // tp))
         # row-parallel out-projections: DRAM-INTERLEAVED (None -> plain ttnn.linear); DRAM-sharding narrow-K here loses to the interleaved 1D kernel and adds 2 reshards/layer.
         self.gdn_out_weight_memcfg = None
         self.attn_wo_weight_memcfg = None
-        self.mlp_w2_weight_memcfg = tpc.create_dram_sharded_mem_config(self.hidden_dim // tp, self.dim)
+        self.mlp_w2_weight_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (self.hidden_dim // tp, self.dim))
 
         # DRAM-sharded matmul progcfgs (decode, M=1)
         M = 1
-        self.gdn_qkvz_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, self.gdn_qkvz_dim_tp)
-        self.gdn_qkvzab_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, self.gdn_qkvzab_dim_tp)
-        self.gdn_out_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.gdn_value_dim_tp, self.dim)
+        self.gdn_qkvz_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.dim, self.gdn_qkvz_dim_tp
+        )
+        self.gdn_qkvzab_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.dim, self.gdn_qkvzab_dim_tp
+        )
+        self.gdn_out_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.gdn_value_dim_tp, self.dim
+        )
         self.attn_qg_progcfg = tpc.create_dram_sharded_matmul_program_config(
-            M, self.dim, self.n_local_heads * self.head_dim * 2
+            mesh_device, M, self.dim, self.n_local_heads * self.head_dim * 2
         )
-        self.attn_k_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, kv_dim_per_device)
-        self.attn_v_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, kv_dim_per_device)
+        self.attn_k_progcfg = tpc.create_dram_sharded_matmul_program_config(mesh_device, M, self.dim, kv_dim_per_device)
+        self.attn_v_progcfg = tpc.create_dram_sharded_matmul_program_config(mesh_device, M, self.dim, kv_dim_per_device)
         self.attn_qkv_fused_progcfg = tpc.create_dram_sharded_matmul_program_config(
-            M, self.dim, self.attn_qkv_fused_dim_tp
+            mesh_device, M, self.dim, self.attn_qkv_fused_dim_tp
         )
-        self.attn_wo_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.attn_out_dim_tp, self.dim)
-        self.mlp_w1_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, self.hidden_dim // tp)
-        self.mlp_w3_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.dim, self.hidden_dim // tp)
-        self.mlp_w2_progcfg = tpc.create_dram_sharded_matmul_program_config(M, self.hidden_dim // tp, self.dim)
+        self.attn_wo_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.attn_out_dim_tp, self.dim
+        )
+        self.mlp_w1_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.dim, self.hidden_dim // tp
+        )
+        self.mlp_w3_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.dim, self.hidden_dim // tp
+        )
+        self.mlp_w2_progcfg = tpc.create_dram_sharded_matmul_program_config(
+            mesh_device, M, self.hidden_dim // tp, self.dim
+        )
 
         # 1D decode MLP matmuls (DEFAULT): small grids beat the ~80-core DRAM-sharded grid on the
         # bandwidth-bound skinny (M<=1) decode matmuls. Interleaved weights.
