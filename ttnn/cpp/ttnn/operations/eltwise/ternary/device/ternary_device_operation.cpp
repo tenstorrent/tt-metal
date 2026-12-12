@@ -279,7 +279,8 @@ ttsl::hash::hash_t TernaryDeviceOperation::operation_attributes_t::to_hash() con
         compute_kernel_config,
         sub_core_grids,
         worker_grid,
-        fast_interpolate);
+        fast_interpolate,
+        llk2);
 }
 
 void TernaryDeviceOperation::validate_on_program_cache_miss(
@@ -703,6 +704,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
         .scalar_input_a = std::nullopt,
         .scalar_input_b = std::nullopt,
         .fast_interpolate = fast_interpolate,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
 
     OperationType::tensor_args_t args{
@@ -753,6 +755,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
         .sub_core_grids = sub_core_grids,
         .scalar_input_a = scalar,
         .scalar_input_b = std::nullopt,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
 
     OperationType::tensor_args_t args{
@@ -797,6 +800,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
         .sub_core_grids = sub_core_grids,
         .scalar_input_b = ttnn::operations::ternary::ScalarVariant(scalar_c),
         .fast_interpolate = fast_interpolate,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
 
     OperationType::tensor_args_t args{
@@ -839,6 +843,7 @@ ttnn::operations::ternary::TernaryDeviceOperation::tensor_return_value_t ternary
         .compute_kernel_config = std::nullopt,
         .sub_core_grids = sub_core_grids,
         .scalar_input_a = ttnn::operations::ternary::ScalarVariant(scalar_b),
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
 
     OperationType::tensor_args_t args{

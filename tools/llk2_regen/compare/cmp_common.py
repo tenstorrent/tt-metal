@@ -31,6 +31,7 @@ SIDE_KEYS = (
     "dst_full_sync_en",
     "bfp8_pack_precise",
     "unpack_to_dest_mode",
+    "compute_rt",
 )
 
 
