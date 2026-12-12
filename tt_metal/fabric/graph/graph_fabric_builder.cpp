@@ -151,6 +151,41 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
             in.serviced[i] = true;
         }
     }
+    // fabric_domains_perf exp 17 (measurement only, never ship): every sender slot with its origin and slots
+    if (std::getenv("TT_FDP_LOG_GRAPH") != nullptr) {
+        std::string text;
+        for (size_t vc = 0; vc < counts.size(); ++vc) {
+            std::vector<std::string> origin(counts[vc], "hole");
+            for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
+                if (g.channels[c].vc == vc) {
+                    origin.at(graph_.index_in_vc[c]) = channel_name(g.channels[c]);
+                }
+            }
+            for (const auto& slot : graph_.legacy_slots) {
+                if (slot.router == router && slot.vc == vc) {
+                    origin.at(slot.index) = "legacy";
+                }
+            }
+            text += " | vc" + std::to_string(vc) + " tx";
+            for (size_t i = 0; i < origin.size(); ++i) {
+                const auto& senders = in.layout.senders.at(vc);
+                text += " " + origin[i] + ":" + std::to_string(i < senders.size() ? senders[i].num_slots : 0);
+            }
+            text += " rx";
+            for (const auto& rx : in.layout.receivers.at(vc)) {
+                text += " " + std::to_string(rx.num_slots);
+            }
+        }
+        log_info(
+            tt::LogFabric,
+            "FDP graph: {} cap {} chan {} domain_edge {} inter_domain {}{}",
+            g.routers[router].id,
+            enchantum::to_string(g.routers[router].port.capability),
+            static_cast<uint32_t>(graph_.eth_chans[router]),
+            in.on_domain_edge,
+            in.inter_domain,
+            text);
+    }
     return in;
 }
 

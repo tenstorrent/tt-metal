@@ -1642,6 +1642,18 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["FORCE_ALL_PATHS_TO_USE_SAME_NOC"] = config.requires_forced_assignment_to_noc1();
     named_args["IS_INTERMESH_ROUTER_ON_EDGE"] = is_intermesh_router_on_edge;
     named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] = is_intramesh_router_on_edge || on_domain_edge_;
+    // fabric_domains_perf exp 17 (measurement only, never ship): the flags the device's turn mask reads
+    if (risc_id == 0 && std::getenv("TT_FDP_LOG_GRAPH") != nullptr) {
+        log_info(
+            tt::LogFabric,
+            "FDP edge: {} chan {} dir {} intermesh_router {} intramesh_on_edge {} domain_edge {}",
+            this->local_fabric_node_id,
+            static_cast<uint32_t>(my_eth_channel_),
+            static_cast<uint32_t>(this->direction_),
+            this->is_inter_mesh,
+            is_intramesh_router_on_edge,
+            on_domain_edge_);
+    }
 
     // --- 2D action-map args (every 2D router; the kernel reads them under FABRIC_2D) ---
     // No longer keyed on express_routing_enabled: every 2D mesh runs the action-map decode, so every 2D
