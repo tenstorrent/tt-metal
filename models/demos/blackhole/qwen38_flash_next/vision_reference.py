@@ -21,6 +21,7 @@ from typing import Any, Mapping
 
 import torch
 import torch.nn.functional as F
+from torchvision.transforms.v2 import functional as tvF
 
 VISION_TENSOR_PREFIX = "model.visual."
 VISION_TENSOR_COUNT = 333
@@ -260,7 +261,8 @@ def patchify(image: torch.Tensor, config: VisionTowerConfig) -> tuple[torch.Tens
 def preprocess_image(image_uint8: torch.Tensor, config: VisionTowerConfig) -> tuple[torch.Tensor, torch.Tensor]:
     """uint8 ``[3, H, W]`` -> (pixel patches ``[N, patch_dim]`` FP32, ``grid_thw`` ``[1, 3]`` int64).
 
-    Sizes the resize rule leaves unchanged are patchified as they are; others are resized bicubic, antialiased.
+    Sizes the resize rule leaves unchanged are patchified as they are; others are resized bicubic, antialiased on the
+    uint8 pixels, the checkpoint's image processor backend (torchvision).
     """
 
     height, width = int(image_uint8.shape[-2]), int(image_uint8.shape[-1])
@@ -269,10 +271,7 @@ def preprocess_image(image_uint8: torch.Tensor, config: VisionTowerConfig) -> tu
     )
     image = image_uint8
     if target != (height, width):
-        resized = F.interpolate(
-            image_uint8.unsqueeze(0).to(torch.float32), size=target, mode="bicubic", antialias=True, align_corners=False
-        )
-        image = resized.squeeze(0).round().clamp(0, 255).to(torch.uint8)
+        image = tvF.resize(image_uint8, list(target), interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
     patches, grid = patchify(normalize_image(image, config), config)
     return patches, torch.tensor([grid], dtype=torch.long)
 
