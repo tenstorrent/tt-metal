@@ -48,6 +48,20 @@ ALWI void rsqrt_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
     static_assert(ITERATIONS == 8, "rsqrt_tile: ITERATIONS is fixed at 8 on Quasar");
 #endif
     [[maybe_unused]] constexpr bool FAST_APPROX = mode == RsqrtMode::Fast;
+    MATH(if constexpr (
+        ckernel::sfpu::rsqrt_bf16_whole_tile && !is_fp32_dest_acc_en && mode == RsqrtMode::Default && !APPROX &&
+        !FAST_APPROX) {
+        if (vector_mode == VectorMode::RC) {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                is_fp32_dest_acc_en,
+                calculate_rsqrt,
+                (APPROX, 32 /*ITERATIONS*/, is_fp32_dest_acc_en, FAST_APPROX),
+                idst,
+                VectorMode::None);
+            return;
+        }
+    });
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
