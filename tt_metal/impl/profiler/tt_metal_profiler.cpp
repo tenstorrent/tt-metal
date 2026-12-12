@@ -1077,6 +1077,20 @@ std::vector<CoreCoord> getVirtualCoresForProfiling(
                 virtual_cores.push_back(curr_core);
             }
         }
+        const auto& hal = env.get_hal();
+        if (hal.get_arch() == tt::ARCH::QUASAR) {
+            if (hal.has_programmable_core_type(HalProgrammableCoreType::IDLE_ETH)) {
+                for (const CoreCoord& core : device->get_inactive_ethernet_cores()) {
+                    virtual_cores.push_back(device->virtual_core_from_logical_core(core, CoreType::ETH));
+                }
+            }
+            if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+                for (const CoreCoord& core :
+                     env.get_cluster().get_soc_desc(device_id).get_metal_dram_cores(CoordSystem::TRANSLATED)) {
+                    virtual_cores.push_back(core);
+                }
+            }
+        }
     }
 
     if (env.get_rtoptions().get_profiler_do_dispatch_cores()) {

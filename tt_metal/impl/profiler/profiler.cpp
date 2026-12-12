@@ -265,7 +265,7 @@ int get_processor_id(tracy::RiscType risc_type) {
 DeviceAddr getControlVectorAddress(MetalEnvImpl& env, ChipId device_id, const CoreCoord& virtual_core) {
     const auto& hal = env.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env, device_id, virtual_core);
-    DeviceAddr profiler_msg_addr = hal.get_dev_addr(core_type, HalL1MemAddrType::PROFILER);
+    DeviceAddr profiler_msg_addr = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::PROFILER);
     DeviceAddr control_vector_addr =
         profiler_msg_addr + hal.get_dev_msgs_factory(core_type).offset_of<dev_msgs::profiler_msg_t>(
                                 dev_msgs::profiler_msg_t::Field::control_vector);
@@ -1287,7 +1287,7 @@ void writeToCoreControlBuffer(
     auto& env = MetalEnvAccessor(ctx.get_env()).impl();
     const auto& hal = env.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env, device->id(), virtual_core);
-    DeviceAddr profiler_msg_addr = hal.get_dev_addr(core_type, HalL1MemAddrType::PROFILER);
+    DeviceAddr profiler_msg_addr = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::PROFILER);
     DeviceAddr control_vector_addr =
         profiler_msg_addr + hal.get_dev_msgs_factory(core_type).offset_of<dev_msgs::profiler_msg_t>(
                                 dev_msgs::profiler_msg_t::Field::control_vector);
@@ -1358,7 +1358,7 @@ void DeviceProfiler::issueFastDispatchReadFromL1DataBuffer(
     TT_ASSERT(ctx_.device_manager()->is_dispatch_firmware_active());
     const Hal& hal = env_.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env_, device_id, worker_core);
-    DeviceAddr profiler_msg_addr = hal.get_dev_addr(core_type, HalL1MemAddrType::PROFILER);
+    DeviceAddr profiler_msg_addr = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::PROFILER);
     DeviceAddr buffer_addr =
         profiler_msg_addr + hal.get_dev_msgs_factory(core_type).offset_of<dev_msgs::profiler_msg_t>(
                                 dev_msgs::profiler_msg_t::Field::buffer);
@@ -1384,7 +1384,7 @@ void DeviceProfiler::issueSlowDispatchReadFromL1DataBuffer(
 
     const Hal& hal = env_.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env_, device_id, worker_core);
-    DeviceAddr profiler_msg_addr = hal.get_dev_addr(core_type, HalL1MemAddrType::PROFILER);
+    DeviceAddr profiler_msg_addr = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::PROFILER);
     DeviceAddr buffer_addr =
         profiler_msg_addr + hal.get_dev_msgs_factory(core_type).offset_of<dev_msgs::profiler_msg_t>(
                                 dev_msgs::profiler_msg_t::Field::buffer);
@@ -1427,7 +1427,7 @@ void DeviceProfiler::readControlBufferForCore(
     ZoneScoped;
     const auto& hal = env_.get_hal();
     const HalProgrammableCoreType core_type = tt::llrt::get_core_type(env_, device_id, virtual_core);
-    DeviceAddr profiler_msg = hal.get_dev_addr(core_type, HalL1MemAddrType::PROFILER);
+    DeviceAddr profiler_msg = hal.get_dev_noc_addr(core_type, HalL1MemAddrType::PROFILER);
     DeviceAddr control_vector_addr =
         profiler_msg + hal.get_dev_msgs_factory(core_type).offset_of<dev_msgs::profiler_msg_t>(
                            dev_msgs::profiler_msg_t::Field::control_vector);
@@ -1579,10 +1579,12 @@ void DeviceProfiler::readRiscProfilerResults(
     };
 
     HalProgrammableCoreType CoreType = tt::llrt::get_core_type(env_, device_id, worker_core);
+    const bool is_quasar_cce = device_arch == tt::ARCH::QUASAR && (CoreType == HalProgrammableCoreType::DRAM ||
+                                                                   CoreType == HalProgrammableCoreType::IDLE_ETH);
     int riscCount = 1;
 
-    if (!rtoptions.get_profiler_trace_only() && CoreType == HalProgrammableCoreType::TENSIX) {
-        riscCount = env_.get_hal().get_num_risc_processors(HalProgrammableCoreType::TENSIX);
+    if (!rtoptions.get_profiler_trace_only() && (CoreType == HalProgrammableCoreType::TENSIX || is_quasar_cce)) {
+        riscCount = env_.get_hal().get_num_risc_processors(CoreType);
     }
 
     std::map<tracy::RiscType, std::set<tracy::TTDeviceMarker>>& device_markers_for_core =
@@ -1599,7 +1601,7 @@ void DeviceProfiler::readRiscProfilerResults(
         tracy::RiscType riscType;
         if (rtoptions.get_profiler_trace_only() && CoreType == HalProgrammableCoreType::TENSIX) {
             riscType = tracy::RiscType::TENSIX_RISC_AGG;
-        } else if (CoreType == HalProgrammableCoreType::TENSIX) {
+        } else if (CoreType == HalProgrammableCoreType::TENSIX || is_quasar_cce) {
             if (device_arch == tt::ARCH::QUASAR) {
                 // Map riscEndIndex to the corresponding QUASAR_* RiscType (contiguous from QUASAR_DM0), matching
                 // the device get_hw_thread_idx() ordering.

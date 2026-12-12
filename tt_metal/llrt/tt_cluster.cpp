@@ -82,6 +82,23 @@ bool is_in_core_memory(
     return (addr < memory_size) && (size <= (memory_size - addr));
 }
 
+std::pair<std::string, uint32_t> parse_host_port(const std::string& endpoint, const char* env_var) {
+    const size_t colon = endpoint.rfind(':');
+    TT_FATAL(
+        colon != std::string::npos && colon != 0 && colon + 1 < endpoint.size(),
+        "{} must be host:port, got '{}'",
+        env_var,
+        endpoint);
+    unsigned long port = 0;
+    try {
+        port = std::stoul(endpoint.substr(colon + 1));
+    } catch (const std::exception& e) {
+        TT_THROW("Invalid {} '{}': {}", env_var, endpoint, e.what());
+    }
+    TT_FATAL(port > 0 && port <= 65535, "Invalid port in {} '{}'", env_var, endpoint);
+    return {endpoint.substr(0, colon), static_cast<uint32_t>(port)};
+}
+
 }  // namespace
 namespace tt {
 
@@ -277,10 +294,17 @@ void Cluster::detect_arch_and_target() {
     if (this->target_type_ == tt::TargetDevice::Emule) {
         log_warning(tt::LogDevice, "Using emulated device mode with memory-backed I/O");
     }
+    if (this->target_type_ == tt::TargetDevice::EmuAxi) {
+        log_warning(tt::LogDevice, "Using chippy emu_axi device mode");
+    }
+    if (this->target_type_ == tt::TargetDevice::GrendelJtag) {
+        log_warning(tt::LogDevice, "Using Grendel JTAG attach mode");
+    }
 
     TT_FATAL(
         this->target_type_ == tt::TargetDevice::Silicon || this->target_type_ == tt::TargetDevice::Simulator ||
-            this->target_type_ == tt::TargetDevice::Mock || this->target_type_ == tt::TargetDevice::Emule,
+            this->target_type_ == tt::TargetDevice::Mock || this->target_type_ == tt::TargetDevice::Emule ||
+            this->target_type_ == tt::TargetDevice::EmuAxi || this->target_type_ == tt::TargetDevice::GrendelJtag,
         "Target type={} is not supported",
         this->target_type_);
 }
@@ -559,6 +583,32 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
 #else
         TT_FATAL(false, "TargetDevice::Emule requires building with TT_METAL_USE_EMULE=ON");
 #endif
+    } else if (this->target_type_ == TargetDevice::EmuAxi) {
+        const auto [host, port] = parse_host_port(rtoptions_.get_emu_server(), "TT_METAL_EMU_SERVER");
+        device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
+            .chip_type = tt::umd::ChipType::EMU_AXI,
+            .num_host_mem_ch_per_mmio_device = 0,
+            .target_devices = {0},
+            .emu_host = host,
+            .emu_port = port,
+            // Chippy owns clock, cold reset, CCE remap, GDDR, and (on mmk) the D2D
+            // links before Metal attaches. INIT on the SiVal server re-asserts reset
+            // and drops that bring-up.
+            .emu_skip_init = true,
+            .topology_discovery_options = {.soc_descriptor_path = rtoptions_.get_emu_soc_desc_path()},
+        });
+    } else if (this->target_type_ == TargetDevice::GrendelJtag) {
+        const auto [host, port] = parse_host_port(rtoptions_.get_grendel_jtag_server(), "TT_METAL_GRENDEL_JTAG_SERVER");
+        device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
+            .chip_type = tt::umd::ChipType::GRENDEL_JTAG,
+            .num_host_mem_ch_per_mmio_device = 0,
+            .target_devices = {0},
+            .grendel_jtag_host = host,
+            .grendel_jtag_port = port,
+            .grendel_jtag_chiplet = rtoptions_.get_grendel_jtag_chiplet(),
+            .grendel_jtag_use_v1 = rtoptions_.get_grendel_jtag_transport() == "jtag2axi_v1",
+            .topology_discovery_options = {.soc_descriptor_path = rtoptions_.get_grendel_jtag_soc_desc_path()},
+        });
     }
 
     this->driver_ = std::move(device_driver);
@@ -676,15 +726,17 @@ void Cluster::generate_virtual_to_umd_coord_mapping() {
         this->virtual_pcie_cores_[chip_id] = {};
         this->virtual_dram_cores_[chip_id] = {};
         this->virtual_dram_hw_cores_[chip_id] = {};
+        if (this->arch_ == ARCH::BLACKHOLE ||
+            this->hal_->has_programmable_core_type(tt_metal::HalProgrammableCoreType::DRAM)) {
+            for (const tt::umd::CoreCoord& core :
+                 get_soc_desc(chip_id).get_cores(CoreType::DRAM, CoordSystem::TRANSLATED)) {
+                this->virtual_dram_hw_cores_[chip_id].insert({core.x, core.y});
+            }
+        }
         if (this->arch_ == ARCH::BLACKHOLE) {
             for (const tt::umd::CoreCoord& core :
                  get_soc_desc(chip_id).get_cores(CoreType::PCIE, CoordSystem::TRANSLATED)) {
                 this->virtual_pcie_cores_[chip_id].insert({core.x, core.y});
-            }
-
-            for (const tt::umd::CoreCoord& core :
-                 get_soc_desc(chip_id).get_cores(CoreType::DRAM, CoordSystem::TRANSLATED)) {
-                this->virtual_dram_hw_cores_[chip_id].insert({core.x, core.y});
             }
 
             for (uint32_t noc = 0; noc < this->num_nocs_; noc++) {
@@ -805,6 +857,25 @@ tt::tt_metal::CoreCoord Cluster::get_physical_coordinate_from_logical_coordinate
     return soc_desc.get_physical_core_from_logical_core(logical_coord, core_type);
 }
 
+uint32_t Cluster::get_eth_cce(ChipId chip, tt::tt_metal::CoreCoord virtual_core) const {
+    if (this->arch() != tt::ARCH::QUASAR) {
+        return 0;
+    }
+    const auto& soc = this->get_soc_desc(chip);
+    const auto& ether_chiplet = soc.get_arch_descriptor().get_ether_chiplet();
+    if (ether_chiplet.cores.empty()) {
+        return 0;
+    }
+    const tt_xy_pair noc0 =
+        soc.translate_coord_to(tt_xy_pair(virtual_core.x, virtual_core.y), CoordSystem::TRANSLATED, CoordSystem::NOC0);
+    for (const auto& core : ether_chiplet.cores) {
+        if (core.coord == noc0) {
+            return core.eth_cce;
+        }
+    }
+    return 0;
+}
+
 tt::tt_metal::CoreCoord Cluster::get_logical_ethernet_core_from_virtual(ChipId chip, tt::tt_metal::CoreCoord core) const {
     tt::umd::CoreCoord logical_core =
         get_soc_desc(chip).translate_coord_to(core, CoordSystem::TRANSLATED, CoordSystem::LOGICAL);
@@ -882,6 +953,12 @@ void Cluster::assert_risc_reset_at_core(const tt_cxy_pair& core, const tt::umd::
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(core.chip);
     tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
     this->driver_->assert_risc_reset(core.chip, core_coord, soft_resets);
+}
+
+void Cluster::release_cce_uncore_for_firmware_load(const tt_cxy_pair& core) const {
+    const metal_SocDescriptor& soc_desc = this->get_soc_desc(core.chip);
+    tt::umd::CoreCoord core_coord = soc_desc.get_coord_at(core, CoordSystem::TRANSLATED);
+    this->driver_->get_chip(core.chip)->release_cce_uncore_for_firmware_load(core_coord);
 }
 
 void Cluster::write_dram_vec(

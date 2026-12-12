@@ -84,7 +84,7 @@ inline void Noc::async_write_zeros(const Dst& dst, uint32_t size_bytes, const ds
 #else
     // The iDMA zeroing machine bypasses the cache and writes directly to TL1. Use the uncached address
     // range to match that behavior.
-    uintptr_t addr = static_cast<uintptr_t>(local_addr) + MEM_L1_UNCACHED_BASE;
+    uintptr_t addr = static_cast<uintptr_t>(local_addr) + MEM_L1_UNCACHED_OFFSET;
 
     // Byte head to reach 8B alignment, 8B body, byte tail. Quasar L1 takes byte-granular stores, so
     // the caller needs no alignment -- same contract as the v2 iDMA path.

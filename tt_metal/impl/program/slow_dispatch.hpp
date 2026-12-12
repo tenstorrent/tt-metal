@@ -11,6 +11,10 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "llrt/hal.hpp"
 
+namespace tt {
+class Cluster;
+}  // namespace tt
+
 namespace tt::tt_metal {
 class Hal;
 class IDevice;
@@ -50,6 +54,17 @@ void SetKernelTextOffsets(
     ChipId device_id,
     const CoreCoord& logical_core,
     const experimental::KernelConfigBufferImpl* kernel_config_buffer);
+
+// Moves the kernel text offsets of `launch_msg`, a per-core copy, to the CCE that `virtual_core` is on. A program's
+// offsets are CCE0's; a kernel on another CCE of a Peripheral I/O chiplet tile is built for that CCE's SRAM, one SRAM
+// size up per CCE. Does nothing for a core other than IDLE_ETH or for CCE0.
+void ShiftKernelTextOffsetsToEthCce(
+    dev_msgs::launch_msg_t& launch_msg,
+    const Hal& hal,
+    const tt::Cluster& cluster,
+    uint32_t programmable_core_type_index,
+    ChipId device_id,
+    const CoreCoord& virtual_core);
 
 // Compiles `program` for `device` and lays out its kernel-config blocks, once. Checks no size limit: launch checks the
 // blocks against the KERNEL_CONFIG window, and the kernel binaries against a kernel config buffer when one is given.

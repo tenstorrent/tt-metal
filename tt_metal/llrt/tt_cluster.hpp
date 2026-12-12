@@ -146,6 +146,9 @@ public:
     void deassert_risc_reset_at_core(
         const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets, bool staggered_start = true) const;
     void assert_risc_reset_at_core(const tt_cxy_pair& core, const tt::umd::RiscType& soft_resets) const;
+    // Quasar CCE only. Releases the uncore with the harts still held and programs the DMRISC remap.
+    // No-op on any other core. Call after a full CCE reset assert and before loading firmware.
+    void release_cce_uncore_for_firmware_load(const tt_cxy_pair& core) const;
 
     void write_dram_vec(
         const void* mem_ptr,
@@ -399,6 +402,8 @@ public:
     bool is_dram_core(const tt::tt_metal::CoreCoord& core, ChipId chip_id) const;
     bool is_dispatch_core(const tt::tt_metal::CoreCoord& core, ChipId chip_id) const;
     tt::tt_metal::CoreCoord get_logical_ethernet_core_from_virtual(ChipId chip, tt::tt_metal::CoreCoord core) const;
+    // Which CCE of its HSIO tile a Peripheral I/O chiplet ethernet core is (0 or 1). 0 for every other core.
+    uint32_t get_eth_cce(ChipId chip, tt::tt_metal::CoreCoord virtual_core) const;
 
     // These two functions should be removed in favor of direct translation.
     std::unordered_map<int, int> get_worker_logical_to_virtual_x(ChipId chip_id) const;

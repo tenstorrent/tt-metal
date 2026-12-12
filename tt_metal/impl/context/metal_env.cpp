@@ -25,6 +25,8 @@
 #include "impl/profiler/profiler_state_manager.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include <tt-umd/coordinates/grendel_noc_address_resolver.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/common/tt_backend_api_types.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -226,6 +228,54 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
         rtoptions.get_simulator_name());
 }
 
+// Quasar CCE / DRAM-core firmware is opt-in per dram_views[].programmable in the SoC YAML, so
+// Tensix Quasar descriptors without the key stay GDDR-only.
+bool should_enable_quasar_dram_programmable_cores(const Cluster& cluster) {
+    if (cluster.arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    for (ChipId chip_id : cluster.all_chip_ids()) {
+        if (cluster.get_soc_desc(chip_id).has_programmable_dram_views()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Package ATT uses the real CCE SRAM window as the DRAM-core l1_noc_offset. A chiplet-local package
+// keeps the 0x2000000000 tag, which create_dram_mem_map applies when this returns 0.
+uint64_t quasar_drisc_l1_noc_offset_for_hal(const Cluster& cluster) {
+    bool saw_package = false;
+    bool saw_chiplet_local = false;
+    for (ChipId chip_id : cluster.all_chip_ids()) {
+        const metal_SocDescriptor& desc = cluster.get_soc_desc(chip_id);
+        if (!desc.has_programmable_dram_views()) {
+            continue;
+        }
+        if (desc.get_arch_descriptor().get_grendel_address_space() == tt::umd::GrendelAddressSpace::FullPackage) {
+            saw_package = true;
+        } else {
+            saw_chiplet_local = true;
+        }
+    }
+    TT_FATAL(
+        !(saw_package && saw_chiplet_local), "A cluster cannot mix chiplet-local and FullPackage programmable DRAM.");
+    if (!saw_package) {
+        return 0;
+    }
+    return tt::umd::GrendelAddressWindows{}.dram_l1_noc_offset;
+}
+
+// True when any chip's soc descriptor lists ethernet cores. Quasar uses this to replace the
+// on-package ethernet image; an empty eth list keeps that image, which loads nothing.
+bool should_enable_ethernet_cores(const Cluster& cluster) {
+    for (ChipId chip_id : cluster.all_chip_ids()) {
+        if (!cluster.get_soc_desc(chip_id).logical_eth_core_to_chan_map.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 void MetalEnvImpl::initialize_base_objects() {
@@ -277,7 +327,11 @@ void MetalEnvImpl::initialize_base_objects() {
             "19.12.0.0, or TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0");
         reserve_dram_kernel_seats(*this->cluster_, this->rtoptions_->get_dram_kernel_seats());
     }
-    if (!enable_dram_cores) {
+    if (platform_arch == tt::ARCH::QUASAR) {
+        if (!should_enable_quasar_dram_programmable_cores(*this->cluster_)) {
+            dram_cores_off_reason_ = "the SoC descriptor marks no DRAM view programmable";
+        }
+    } else if (!enable_dram_cores) {
         dram_cores_off_reason_ = dram_cores_override.has_value()
                                      ? "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
                                      : "they auto-enable on Blackhole with firmware >= 19.12.0.0";
@@ -308,7 +362,10 @@ void MetalEnvImpl::initialize_base_objects() {
         enable_dram_cores,
         this->rtoptions_->get_eth_ptp_trace(),
         // just take the descriptor of the first device
-        this->cluster_->get_quasar_ip_variant());
+        this->cluster_->get_quasar_ip_variant(),
+        should_enable_quasar_dram_programmable_cores(*this->cluster_),
+        quasar_drisc_l1_noc_offset_for_hal(*this->cluster_),
+        should_enable_ethernet_cores(*this->cluster_));
     if (!this->hal_->has_programmable_core_type(HalProgrammableCoreType::DRAM) && dram_cores_off_reason_.empty()) {
         dram_cores_off_reason_ =
             platform_arch == tt::ARCH::BLACKHOLE ? "the simulator does not support them" : "only Blackhole has them";
