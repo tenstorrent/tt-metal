@@ -40,9 +40,9 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, StoreUnavailable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
 from models.demos.common.prefill.media.stub_keys import stub_media_key
@@ -105,27 +105,6 @@ class TtPrefillRuntimeConfig:
     @property
     def tp_factor(self) -> int:
         return self.mesh_shape[self.tp_axis]
-
-
-def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
-    try:
-        kind = media_format.Header.read(buf).kind
-        if kind != "image":
-            raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
-        return media_format.embeddings(buf, hidden)
-    except ValueError as e:
-        return e.with_traceback(None)  # kept past this call: drop the frames
-
-
-def _fetch_media(reader, hidden: int, keys: list[bytes], failures: Counter) -> dict[bytes, np.ndarray | Exception]:
-    """Each key's image rows, or the error that keeps it from being spliced, from one fetch_batch. An error that fails
-    the whole fetch is every key's, and counts once in failures["batch_failed"]."""
-    try:
-        got = reader.fetch_batch([FetchRequest(k) for k in keys])
-    except StoreUnavailable as e:
-        failures["batch_failed"] += 1
-        return dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
-    return {k: v if isinstance(v, Exception) else _image_rows(k, v, hidden) for k, v in zip(keys, got, strict=True)}
 
 
 class TtPrefillRuntime:
@@ -405,34 +384,17 @@ class TtPrefillRuntime:
         fetched values."""
         if not media_refs:
             return None
-        sink = self._chunk_failure_sink
-        failed = {}  # chunk index -> the first error among its refs
+        sink, failed = self._chunk_failure_sink, {}
         if rows_of is None:
-            keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-            got = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, keys, self.media_failures)
-            for ref in media_refs:
-                rows = got[ref.media_key]
-                if isinstance(rows, Exception):
-                    failed.setdefault(ref.chunk_index, rows)
-                elif len(rows) != ref.num_tokens:
-                    failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
-            if failed and sink is None:
-                raise next(iter(failed.values()))
-            rows_of = lambda ref: got[ref.media_key]
-
-        def report_failed():
-            for k, e in failed.items():
-                c = chunks[k]
-                self.media_failures[type(e).__name__] += 1
-                logger.error(
-                    f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}; "
-                    f"media failures so far: {dict(self.media_failures)}"
-                )
-                sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
-
-        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                image_rows(media_format, self.hf_config.hidden_size),
+                sink,
+                self.media_failures,
+            )
         if not media_refs:
-            report_failed()
+            report_failed(chunks, failed, sink, self.media_failures)
             return None
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
@@ -457,7 +419,7 @@ class TtPrefillRuntime:
                 by_position=by_position,
             )
         buffers.refill(plan)
-        report_failed()
+        report_failed(chunks, failed, sink, self.media_failures)
         return buffers
 
     def compile(self, kv_cache) -> None:

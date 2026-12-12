@@ -24,6 +24,7 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
@@ -33,10 +34,9 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     chip_major_positions,
 )
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
-from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 MESH = (4, 4)
 VOCAB, HIDDEN, CHUNK_LOCAL = 64, 128, 32
@@ -104,7 +104,7 @@ def host_setup() -> SimpleNamespace:
 def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device):
     s = host_setup()
     sp, tp, chip, chunks, refs, positions = s.sp, s.tp, s.chip, s.chunks, s.refs, s.positions
-    reader = StubEmbeddingReader(HIDDEN)
+    reader = StubEmbeddingReader(media_format, HIDDEN)
 
     embed = TtParallelEmbedding(
         mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=SP_AXIS, tp_axis=TP_AXIS
@@ -130,7 +130,7 @@ def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device):
         mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=MESH, dims=composer_dims()),
     )
     got = got.reshape(sp * CHUNK_LOCAL * 2, HIDDEN).to(torch.bfloat16)
-    bits = np.copy(embeddings(reader.fetch(s.key), HIDDEN))
+    bits = np.copy(media_format.embeddings(reader.fetch(s.key), HIDDEN))
     image = torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16)
     natural = s.table[s.seq.long()].clone()
     natural[s.lo : s.hi] = image
