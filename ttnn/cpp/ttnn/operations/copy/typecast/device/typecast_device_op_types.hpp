@@ -23,7 +23,7 @@ struct TypecastParams {
     const std::optional<tt::tt_metal::Layout> output_layout = std::nullopt;
     // A row-major program serves every row count of the same row width and
     // rank, and a hit rewrites its per-core args (see typecast_rm_chunked_is_shape_free).
-    bool runtime_shapes = false;
+    bool runtime_rows = false;
 };
 
 struct TypecastInputs {
