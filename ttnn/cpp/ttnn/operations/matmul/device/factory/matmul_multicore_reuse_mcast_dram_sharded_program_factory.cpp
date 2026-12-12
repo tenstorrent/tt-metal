@@ -316,10 +316,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     get_max_page_size_and_num_pages(
         device, in1_block_tiles, in1_aligned_tile_size, in1_buffer_page_size, in1_buffer_num_pages);
 
-    uint32_t bias_buffer_page_size, bias_buffer_num_pages;
-    get_max_page_size_and_num_pages(
-        device, per_core_N_in1_sender, bias_aligned_tile_size, bias_buffer_page_size, bias_buffer_num_pages);
-
     uint32_t num_worker_cores = num_workers;
 
     // move conflict coord from mcast receiver to mcast sender
@@ -721,7 +717,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
                  {"vc", 0u},
                  {"dram_reader_index", 0u},
                  {"num_shard_to_write_back", 0u},
-                 {"reshard_tensor_start_offset", 0u}});
+                 {"reshard_tensor_start_offset", 0u},
+                 {"bias_tile_start", 0u}});
             in1_writer_varargs[core] = {};
 
             AddRuntimeArgsForNode(
@@ -882,7 +879,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
              {"vc", mm_in1_sender_writer_args[4]},
              {"dram_reader_index", mm_in1_sender_writer_args[5]},
              {"num_shard_to_write_back", mm_in1_sender_writer_args[6]},
-             {"reshard_tensor_start_offset", mm_in1_sender_writer_args[7]}});
+             {"reshard_tensor_start_offset", mm_in1_sender_writer_args[7]},
+             // This worker's global N-tile offset: bias (independent of in1's DRAM sharding) is
+             // read starting from this tile through its own TensorAccessor.
+             {"bias_tile_start", i * per_core_N_in1_sender}});
 
         AdvancedKernelRunArgs::Varargs write_back_varargs(
             mm_in1_sender_writer_args.begin() + writer_varargs_begin, mm_in1_sender_writer_args.end());
@@ -1054,7 +1054,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
                      "vc",
                      "dram_reader_index",
                      "num_shard_to_write_back",
-                     "reshard_tensor_start_offset"},
+                     "reshard_tensor_start_offset",
+                     "bias_tile_start"},
             },
         .hw_config =
             DataMovementHardwareConfig{
@@ -1080,8 +1081,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
             .tensor_parameter_name = BIAS,
             .accessor_name = "bias",
         });
-        in1_sender_writer.compile_time_args.insert({"in3_page_size", bias_buffer_page_size});
-        in1_sender_writer.compile_time_args.insert({"in3_num_pages", bias_buffer_num_pages});
     }
 
     // Compute kernel

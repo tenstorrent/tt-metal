@@ -67,11 +67,6 @@ void kernel_main() {
     constexpr auto bank_row_stride_tiles = get_arg(args::bank_row_stride_tiles);
     constexpr auto reader_width_tiles = get_arg(args::reader_width_tiles);
 
-#ifdef FUSE_BIAS
-    constexpr auto in3_page_size = get_arg(args::in3_page_size);
-    constexpr auto in3_num_pages = get_arg(args::in3_num_pages);
-#endif
-
     // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM and the
     // in1 buffer's entries are sized to match, so the block size in L1 must use the padded page
     // stride (in1_num_pages * in1_page_size) rather than get_tile_size() (the unpadded tile size).
@@ -195,28 +190,21 @@ void kernel_main() {
 #endif
 
 #ifdef FUSE_BIAS
-    // Operand 1
+    // Bias is not necessarily sharded like in1 (the default is DRAM-interleaved [1, N]), so it
+    // cannot be read by this worker's in1 dram_bank_id/offset. Read it by page id through its own
+    // TensorAccessor instead, starting at this worker's global N-tile offset.
+    const uint32_t bias_tile_start = get_arg(args::bias_tile_start);
+    const uint32_t bias_tile_bytes = dfb_in3.get_tile_size();
     dfb_in3.reserve_back(in1_block_w);
-    uint32_t l1_write_addr_in3 = dfb_in3.get_write_ptr();
-    uint32_t l1_read_addr_in3 = 0;
-#ifdef SPLIT_DRAM_BANK
-    constexpr uint32_t in3_tile_size_bytes = (in3_num_pages * in3_page_size) / reader_width_tiles;
-    l1_read_addr_in3 = dram_reader_index * reader_width_tiles * in3_tile_size_bytes;
-#endif
-    const BankView bias_bank(bias_accessor);
-    noc.set_async_read_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-        bias_bank, in3_page_size, {.bank_id = dram_bank_id, .offset_bytes = 0}, NocOptVals{.vc = vc});
-
-    for (uint32_t h = 0; h < in3_num_pages; ++h) {
-        noc.async_read_with_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-            bias_bank,
-            CoreLocalMem<uint32_t>(l1_write_addr_in3),
-            in3_page_size,
-            {.bank_id = dram_bank_id, .offset_bytes = l1_read_addr_in3},
-            {},
-            NocOptVals{.vc = vc});
-        l1_read_addr_in3 += in3_page_size;
-        l1_write_addr_in3 += in3_page_size;
+    uint32_t in3_write_offset = 0;
+    for (uint32_t t = 0; t < reader_width_tiles; ++t) {
+        noc.async_read(
+            bias_accessor,
+            dfb_in3,
+            bias_tile_bytes,
+            {.page_id = bias_tile_start + t},
+            {.offset_bytes = in3_write_offset});
+        in3_write_offset += bias_tile_bytes;
     }
     // Barrier! make sure the reads are done
     noc.async_read_barrier();
