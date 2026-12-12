@@ -100,6 +100,7 @@ def test_get_topology_matches_the_ops(
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     manager = CCLManager(submesh, num_links=1, topology=Ring)
     n = submesh_shape[axis]
+    torch.manual_seed(0)
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
     assert manager.get_topology(axis) == topology
