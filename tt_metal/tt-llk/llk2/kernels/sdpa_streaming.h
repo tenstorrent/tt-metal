@@ -23,13 +23,12 @@
 // and, on the step that ends the Q chunk's last K range, per Q tile row: 1 / rowsum(L) (a matmul with the column
 // identity, then a reciprocal) times U -> the output.
 //
-// What differs from 1.0 by construction (the 2.0 spec has no pack -> unpack hand-off but a buffer push): qk_im is
-// a FIFO of row groups. S_g is pushed, read by the row max and the subtraction, and replaced by P_g (pushed behind
-// it, S_g popped); P_g V runs right after, so at most two row groups (2 RG Sk tiles <= Sq Sk) sit in qk_im. 1.0
-// holds the whole S / P block and overwrites it in place under its PACK_DONE semaphore. The roundings follow 1.0's
-// order (the frozen tolerance is close to 1.0's own rounding): S, P and L as 1.0; U of the first row group summed
-// over column blocks of the QK subblock width in L1, of the others in Dest; alpha U_prev and alpha L_prev added in
-// L1 after them.
+// qk_im holds the chunk's G row groups, one slot each (as 1.0's whole S / P block), and P_g is packed in place over
+// S_g, as 1.0 does; the order of the work follows 1.0 so the packer's exponentials run beside the FPU's matmuls
+// (see "The step's pipeline" below). The pack -> unpack hand-offs that 1.0 makes with its PACK_DONE semaphore are
+// buffer pushes here: of the next group's S, or of the alpha page. The roundings follow 1.0's order (the frozen
+// tolerance is close to 1.0's own rounding): S, P and L as 1.0; U of the first row group summed over column blocks of
+// the QK subblock width in L1, of the others in Dest; alpha U_prev and alpha L_prev added in L1 after them.
 
 #include <cstdint>
 
@@ -111,6 +110,9 @@ inline constexpr const llk::Spec& out_g_spec    = llk::l1_spec<32 * RG, 32 * vDH
 inline constexpr const llk::Spec& out_row_spec  = llk::l1_spec<32, 32 * vDHt, im_f>;      // U of a Q tile row
 inline constexpr const llk::Spec& norm_row_spec = llk::l1_spec<32, 32 * vDHt, out_f>;     // an output tile row
 inline constexpr const llk::Spec& tile_spec     = llk::l1_spec<32, 32, im_f>;
+inline constexpr std::uint32_t s_pages          = llk::pages_of<s_spec>; // a qk slot (S_g / P_g)
+inline constexpr std::uint32_t s_slot_bytes     = s_pages * llk::tile_bytes(s_spec);
+inline constexpr std::uint32_t l_g_bytes        = RG * llk::tile_bytes(stat_g_spec);
 
 // Dest
 using BlockRing = llk::DestRing<llk::dst_spec<32 * RG, 32 * CBW, dest_f>>;
@@ -122,7 +124,7 @@ static_assert(RG * vDHt <= 2 * dest_tiles && vDHt <= dest_tiles, "an output row 
 
 // Modifiers
 inline constexpr llk::matmul_modifiers qk_mm {.transpose_in1 = true};
-inline constexpr llk::reduce_modifiers row_max {.kind = llk::ReduceKind::Max};
+inline constexpr llk::reduce_modifiers row_max_mods {.kind = llk::ReduceKind::Max};
 inline constexpr llk::sub_modifiers sub_col {.bcast = llk::Broadcast::Col};
 inline constexpr llk::mul_modifiers mul_col {.bcast = llk::Broadcast::Col};
 // P = exp(scale x): 1.0's exp_packthread_tile<true, false, InputClamping::None> (init with the FP32 scale).
@@ -202,17 +204,26 @@ struct StepArgs
     std::uint32_t mask_tile_addr; // its L1 address (read on unpack only)
 };
 
-// S_g = Q_g K^T, packed into the qk FIFO, with the partial-key mask tile added onto the last live column.
-template <class Kt, class Qt>
-inline void scores(const Buffers& b, const Kt& kt, const Qt& q, const std::uint32_t g, const StepArgs& a)
+// An S tensor at an L1 address the caller reserved (written by pack in place; nothing pushed with it).
+template <const auto& S>
+inline auto back_at_address(const std::uint32_t address)
 {
-    auto s_slot = llk::reserve_back<s_spec>(*b.qk);
-    for (std::uint32_t c = 0; c < NCB; ++c)
-    {
-        const auto s = llk::matmul<qk_mm>(llk::rows<RG>(q, g * RG), llk::cols<CBW>(kt, c * CBW), llk::reserve_back<BlockRing>());
-        llk::pack<plain>(s, llk::cols<CBW>(s_slot, c * CBW));
-        llk::release(s);
-    }
+    return llk::Tensor<S>(address);
+}
+
+// Column block c of S_g = Q_g K^T into s_slot.
+template <class Kt, class Qt, class Ss>
+inline void scores_block(const Kt& kt, const Qt& q, const std::uint32_t g, const std::uint32_t c, const Ss& s_slot)
+{
+    const auto s = llk::matmul<qk_mm>(llk::rows<RG>(q, g * RG), llk::cols<CBW>(kt, c * CBW), llk::reserve_back<BlockRing>());
+    llk::pack<plain>(s, llk::cols<CBW>(s_slot, c * CBW));
+    llk::release(s);
+}
+
+// The partial-key mask tile added onto the last live column of every row of s_slot.
+template <class Ss>
+inline void stamp(const Ss& s_slot, const StepArgs& a)
+{
     if (a.stamp)
     {
         const auto mask_tile = front_at_address<tile_spec>(a.mask_tile_addr);
@@ -223,7 +234,6 @@ inline void scores(const Buffers& b, const Kt& kt, const Qt& q, const std::uint3
         }
         llk::release(m);
     }
-    llk::release(s_slot); // push: the row max reads it
 }
 
 // P_g's tiles summed into L_g's slot, block c of the row: its live columns (all of them but in the chunk that
@@ -280,132 +290,139 @@ inline void normalize_rows(const Buffers& b, const StepArgs& a, const Ci& col_id
     }
 }
 
-// One row group of a K step (see the top of the file). between() runs once P_g is pushed and S_g popped, before
-// P_g V: the step may issue the next group's scores there, so its matmul overlaps P_g's exponentials on the packer
-// (qk then holds P_g and S_g+1, P_g at the front).
-template <class Vt, class Sc, class Ci, class Pm, class Ps, class F>
-inline void row_group(
+// The step's pipeline (1.0's sdpa_inner_loop_step order; every value is computed as before, so the result is the
+// same bit for bit). qk holds the G row groups of the chunk, one slot each (G slots fill it); P_g is packed in place
+// over S_g, column block by column block, after that block was read (the sub that reads it precedes the pack
+// that overwrites it on every thread), as 1.0 does:
+//   S_0, m_0
+//   for g = 1 .. G-1:  P_g-1 block c, S_g block c (c = 0 ..): the exps on pack || the scores on the FPU; m_g
+//   P_G-1 block c, U_0 column block c of the split first P V (c = 0 ..): the exps on pack || the FPU again
+//   for g = 0 .. G-1:  alpha_g, U_g (the split first P V done above for g = 0), alpha U_prev_g, alpha L_prev_g,
+//                      then the group's normalization on the last step
+// Pack -> unpack: P_g (g < G-1) is complete when S_g+1 is pushed (the same thread packs it later), which m_g+1
+// waits for; P_G-1 when alpha_G-1 is pushed (packed after it; on a first step an empty page pushed as the token),
+// which U_G-1 waits for. L of the Q chunk is reserved at once (the groups' sums are written out of order) and
+// pushed a group at a time.
+
+// The running max of group g: m_g = rowmax(S_g [, m_prev_g]) -> cur.max (and the staging max when saving).
+template <class Sc, class Pm>
+inline void row_max(const Buffers& b, const Half& cur, const StepArgs& a, const std::uint32_t g, const Sc& scaler, const Pm& prev_max)
+{
+    const auto s = front_at<s_spec>(*b.qk, g * s_pages);
+    const auto m = [&]
+    {
+        const auto in = llk::cols_up_to<Sk>(s, 0, a.active);
+        if (a.first)
+        {
+            return llk::reduce<row_max_mods>(in, scaler, llk::reserve_back<StatRing>());
+        }
+        return llk::reduce<row_max_mods>(in, scaler, llk::rows<RG>(prev_max, g * RG), llk::reserve_back<StatRing>());
+    }();
+    auto m_slot = llk::reserve_back<stat_g_spec>(*cur.max);
+    llk::pack<plain>(m, m_slot);
+    if (a.max_mirror != nullptr)
+    {
+        auto mirror = llk::reserve_back<stat_g_spec>(*a.max_mirror);
+        llk::pack<plain>(m, mirror);
+        llk::release(mirror);
+    }
+    llk::release(m);
+    llk::release(m_slot);
+}
+
+// Column block c of P_g = exp(scale (S_g - m_g)), ReLU, packed over S_g's block (p_address: S_g's slot as pack
+// writes it), and its tiles summed into L_g. Nothing for a block past the key range.
+template <class Ss, class Mg, class Lg>
+inline void p_block(const Ss& s, const Mg& m_g, const std::uint32_t p_address, const Lg& l_g, const std::uint32_t c, const std::uint32_t active)
+{
+    if (c * CBW >= active)
+    {
+        return;
+    }
+    const auto d = llk::sub<sub_col>(llk::cols<CBW>(s, c * CBW), m_g, llk::reserve_back<BlockRing>());
+    const auto e = llk::vec_exp<p_exp>(d);
+    llk::pack<relu>(e, llk::cols<CBW>(back_at_address<s_spec>(p_address), c * CBW));
+    sum_block(e, l_g, c, active);
+    llk::release(e);
+}
+
+// alpha_g = exp(scale (m_prev_g - m_g)) on the first column -> the alpha buffer; on a first step an empty page.
+template <class Pm>
+inline void alpha_of(const Buffers& b, const Half& cur, const StepArgs& a, const std::uint32_t g, const Pm& prev_max)
+{
+    auto alpha_slot = llk::reserve_back<stat_g_spec>(*b.alpha);
+    if (!a.first)
+    {
+        const auto m_g  = front_at<stat_g_spec>(*cur.max, g * RG);
+        const auto diff = llk::sub(llk::rows<RG>(prev_max, g * RG), m_g, llk::reserve_back<StatRing>());
+        const auto x    = llk::vec_exp<alpha_exp>(diff);
+        llk::pack<plain>(x, alpha_slot);
+        llk::release(x);
+    }
+    llk::release(alpha_slot);
+}
+
+// Column block kb of the first row group's P V (1.0's split drain: the QK subblock width, accumulated in L1).
+template <class P, class Vt, class Us>
+inline void pv_first_block(const P& p, const Vt& v, const Us& u_slot, const std::uint32_t kb, const std::uint32_t sbw)
+{
+    for (std::uint32_t c = 0; c < NVB; ++c)
+    {
+        const auto u =
+            llk::matmul(llk::cols_up_to<QSBW>(p, kb * sbw, sbw), llk::rows_up_to<QSBW>(llk::cols<VW>(v, c * VW), kb * sbw, sbw), llk::reserve_back<OutRing>());
+        llk::pack<acc_rt>(u, llk::cols<VW>(u_slot, c * VW), kb > 0);
+        llk::release(u);
+    }
+}
+
+// Group g's end: U_g (+ alpha U_prev_g) into u_slot (U_0's P V already there), alpha L_prev_g added onto L_g,
+// both pushed, S_g / P_g's slot popped, the group normalized on the last step.
+template <class Vt, class Ci, class Ps, class Us, class Lg>
+inline void finish_group(
     const Buffers& b,
     const Half& prev,
-    const Half& cur,
     const StepArgs& a,
     const std::uint32_t g,
+    const std::uint32_t p_read_address,
     const Vt& v,
-    const Sc& scaler,
     const Ci& col_identity,
-    const Pm& prev_max,
     const Ps& prev_sum,
-    F&& between)
+    const Us& u_slot,
+    const Lg& l_g)
 {
-    // m_g
+    const auto alpha  = llk::wait_front<stat_g_spec>(*b.alpha); // also P_G-1's token (see above)
+    const auto u_prev = llk::wait_front<out_g_spec>(*prev.out, !a.first);
+    if (g > 0)
     {
-        const auto s = llk::wait_front<s_spec>(*b.qk);
-        const auto m = [&]
+        const auto p = front_at_address<s_spec>(p_read_address);
+        for (std::uint32_t c = 0; c < NVB; ++c)
         {
-            const auto in = llk::cols_up_to<Sk>(s, 0, a.active);
-            if (a.first)
-            {
-                return llk::reduce<row_max>(in, scaler, llk::reserve_back<StatRing>());
-            }
-            return llk::reduce<row_max>(in, scaler, llk::rows<RG>(prev_max, g * RG), llk::reserve_back<StatRing>());
-        }();
-        auto m_slot = llk::reserve_back<stat_g_spec>(*cur.max);
-        llk::pack<plain>(m, m_slot);
-        if (a.max_mirror != nullptr)
-        {
-            auto mirror = llk::reserve_back<stat_g_spec>(*a.max_mirror);
-            llk::pack<plain>(m, mirror);
-            llk::release(mirror);
+            const auto u =
+                llk::matmul(llk::cols_up_to<Sk>(p, 0, a.active), llk::rows_up_to<Sk>(llk::cols<VW>(v, c * VW), 0, a.active), llk::reserve_back<OutRing>());
+            llk::pack<plain>(u, llk::cols<VW>(u_slot, c * VW));
+            llk::release(u);
         }
-        llk::release(m);
-        llk::release(m_slot);
-
-        // P_g and L_g's tile sums
-        const auto m_g = front_at<stat_g_spec>(*cur.max, g * RG);
-        auto p_slot    = llk::reserve_back<s_spec>(*b.qk);
-        auto l_slot    = llk::reserve_back<stat_g_spec>(*a.sum_dst);
-        for (std::uint32_t c = 0; c < NCB; ++c)
-        {
-            if (c * CBW >= a.active)
-            {
-                break;
-            }
-            const auto d = llk::sub<sub_col>(llk::cols<CBW>(s, c * CBW), m_g, llk::reserve_back<BlockRing>());
-            const auto e = llk::vec_exp<p_exp>(d);
-            llk::pack<relu>(e, llk::cols<CBW>(p_slot, c * CBW));
-            sum_block(e, l_slot, c, a.active);
-            llk::release(e);
-        }
-        llk::release(p_slot); // push P_g
-        llk::release(s);      // pop S_g
-
-        // alpha_g
-        if (!a.first)
-        {
-            const auto diff = llk::sub(llk::rows<RG>(prev_max, g * RG), m_g, llk::reserve_back<StatRing>());
-            const auto x    = llk::vec_exp<alpha_exp>(diff);
-            auto alpha_slot = llk::reserve_back<stat_g_spec>(*b.alpha);
-            llk::pack<plain>(x, alpha_slot);
-            llk::release(x);
-            llk::release(alpha_slot);
-        }
-
-        between();
-
-        // U_g = P_g V (+ alpha U_prev_g), rounded as 1.0: the first row group's P V in column blocks of the QK
-        // subblock width accumulated in L1 (1.0's split drain), the others over the whole key range in Dest; then
-        // alpha U_prev added in L1 (1.0's SALAD correction).
-        const auto p      = llk::wait_front<s_spec>(*b.qk);
-        const auto alpha  = llk::wait_front<stat_g_spec>(*b.alpha, !a.first);
-        const auto u_prev = llk::wait_front<out_g_spec>(*prev.out, !a.first);
-        auto u_slot       = llk::reserve_back<out_g_spec>(*a.out_dst);
-        if (g == 0)
-        {
-            const std::uint32_t sbw = a.active == Sk ? QSBW : largest_factor_le(a.active, QSBW);
-            const std::uint32_t nb  = a.active / sbw;
-            for (std::uint32_t kb = 0; kb < nb; ++kb)
-            {
-                for (std::uint32_t c = 0; c < NVB; ++c)
-                {
-                    const auto u = llk::matmul(
-                        llk::cols_up_to<QSBW>(p, kb * sbw, sbw), llk::rows_up_to<QSBW>(llk::cols<VW>(v, c * VW), kb * sbw, sbw), llk::reserve_back<OutRing>());
-                    llk::pack<acc_rt>(u, llk::cols<VW>(u_slot, c * VW), kb > 0);
-                    llk::release(u);
-                }
-            }
-        }
-        else
-        {
-            for (std::uint32_t c = 0; c < NVB; ++c)
-            {
-                const auto u =
-                    llk::matmul(llk::cols_up_to<Sk>(p, 0, a.active), llk::rows_up_to<Sk>(llk::cols<VW>(v, c * VW), 0, a.active), llk::reserve_back<OutRing>());
-                llk::pack<plain>(u, llk::cols<VW>(u_slot, c * VW));
-                llk::release(u);
-            }
-        }
-        if (!a.first)
-        {
-            for (std::uint32_t c = 0; c < NVB; ++c)
-            {
-                const auto d = llk::mul<mul_col>(llk::cols<VW>(u_prev, c * VW), alpha, llk::reserve_back<OutRing>());
-                llk::pack<added>(d, llk::cols<VW>(u_slot, c * VW));
-                llk::release(d);
-            }
-        }
-        llk::release(u_slot);
-        llk::release(p); // pop P_g
-        if (!a.first)
-        {
-            const auto l = llk::mul<mul_col>(llk::rows<RG>(prev_sum, g * RG), alpha, llk::reserve_back<StatRing>());
-            llk::pack<added>(l, l_slot);
-            llk::release(l);
-        }
-        llk::release(u_prev);
-        llk::release(alpha);
-        llk::release(l_slot); // push L_g
     }
-
+    if (!a.first)
+    {
+        for (std::uint32_t c = 0; c < NVB; ++c)
+        {
+            const auto d = llk::mul<mul_col>(llk::cols<VW>(u_prev, c * VW), alpha, llk::reserve_back<OutRing>());
+            llk::pack<added>(d, llk::cols<VW>(u_slot, c * VW));
+            llk::release(d);
+        }
+    }
+    llk::release(u_slot);
+    llk::pop_front<s_spec>(*b.qk); // P_g
+    if (!a.first)
+    {
+        const auto l = llk::mul<mul_col>(llk::rows<RG>(prev_sum, g * RG), alpha, llk::reserve_back<StatRing>());
+        llk::pack<added>(l, l_g);
+        llk::release(l);
+    }
+    llk::release(u_prev);
+    llk::release(alpha);
+    a.sum_dst->push_back(RG); // L_g
     if (a.normalize)
     {
         normalize_rows(b, a, col_identity);
@@ -423,61 +440,83 @@ inline void step(const Buffers& b, const Half& prev, const Half& cur, const Step
     const auto kt       = llk::wait_front<kt_spec>(*b.kt);
     const auto prev_max = front_if<stat_spec>(*prev.max, !a.first);
     const auto prev_sum = front_if<stat_spec>(*prev.sum, !a.first);
-    const auto v        = front_if<v_spec>(*b.v, false); // waited for before the first P V (the read pointer is fixed)
-    // More than two row groups: the next group's scores between P_g and P_g V (overlap; cross-attention went from
-    // +7% to +2% vs 1.0). Two (the ring's Sq 4): in order, about 1% faster there on the board.
-    constexpr bool overlap = G > 2;
-    scores(b, kt, q, 0, a);
-    if (G == 1)
+    // qk's slots: read addresses (unpack) and write addresses (pack) of S_g / P_g.
+    std::uint32_t s_read[G];
+    std::uint32_t s_write[G];
+    a.sum_dst->reserve_back(Sq);
+    const std::uint32_t l_write = llk::write_address(*a.sum_dst);
+
+    // S_0, m_0
     {
-        llk::release(kt); // pop K
-    }
-    for (std::uint32_t g = 0; g < G; ++g)
-    {
-        if constexpr (!overlap)
+        auto s_slot = llk::reserve_back<s_spec>(*b.qk);
+        s_write[0]  = s_slot.address;
+        for (std::uint32_t c = 0; c < NCB; ++c)
         {
-            if (g > 0)
+            scores_block(kt, q, 0, c, s_slot);
+        }
+        stamp(s_slot, a);
+        llk::release(s_slot);
+    }
+    s_read[0] = llk::read_address(*b.qk);
+    row_max(b, cur, a, 0, scaler, prev_max);
+
+    // P_g-1 || S_g, m_g
+    for (std::uint32_t g = 1; g < G; ++g)
+    {
+        const auto s   = front_at_address<s_spec>(s_read[g - 1]);
+        const auto m_g = front_at<stat_g_spec>(*cur.max, (g - 1) * RG);
+        const auto l_g = back_at_address<stat_g_spec>(l_write + (g - 1) * l_g_bytes);
+        auto s_slot    = llk::reserve_back<s_spec>(*b.qk);
+        s_write[g]     = s_slot.address;
+        for (std::uint32_t c = 0; c < NCB; ++c)
+        {
+            p_block(s, m_g, s_write[g - 1], l_g, c, a.active);
+            scores_block(kt, q, g, c, s_slot);
+        }
+        stamp(s_slot, a);
+        llk::release(s_slot);
+        s_read[g] = s_read[0] + g * s_slot_bytes;
+        row_max(b, cur, a, g, scaler, prev_max);
+    }
+    llk::release(kt); // pop K
+
+    // P_G-1 || the split first P V
+    const auto v = front_if<v_spec>(*b.v, true);
+    auto u_0     = llk::reserve_back<out_g_spec>(*a.out_dst);
+    {
+        const auto s            = front_at_address<s_spec>(s_read[G - 1]);
+        const auto m_g          = front_at<stat_g_spec>(*cur.max, (G - 1) * RG);
+        const auto l_g          = back_at_address<stat_g_spec>(l_write + (G - 1) * l_g_bytes);
+        const auto p_0          = front_at_address<s_spec>(s_read[0]);
+        const std::uint32_t sbw = a.active == Sk ? QSBW : largest_factor_le(a.active, QSBW);
+        const std::uint32_t nb  = a.active / sbw;
+        const std::uint32_t n   = nb > NCB ? nb : NCB;
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            if (i < NCB)
             {
-                scores(b, kt, q, g, a);
-                if (g == G - 1)
-                {
-                    llk::release(kt); // pop K
-                }
+                p_block(s, m_g, s_write[G - 1], l_g, i, a.active);
             }
-            if (g == 0)
+            if (i < nb)
             {
-                (void)front_if<v_spec>(*b.v, true); // V
+                pv_first_block(p_0, v, u_0, i, sbw);
             }
         }
-        row_group(
-            b,
-            prev,
-            cur,
-            a,
-            g,
-            v,
-            scaler,
-            col_identity,
-            prev_max,
-            prev_sum,
-            [&]
-            {
-                if constexpr (overlap)
-                {
-                    if (g + 1 < G)
-                    {
-                        scores(b, kt, q, g + 1, a);
-                        if (g + 2 == G)
-                        {
-                            llk::release(kt); // pop K
-                        }
-                    }
-                    if (g == 0)
-                    {
-                        (void)front_if<v_spec>(*b.v, true); // V
-                    }
-                }
-            });
+    }
+
+    // alpha, U, the corrections and L, group by group
+    for (std::uint32_t g = 0; g < G; ++g)
+    {
+        alpha_of(b, cur, a, g, prev_max);
+        const auto l_g = back_at_address<stat_g_spec>(l_write + g * l_g_bytes);
+        if (g == 0)
+        {
+            finish_group(b, prev, a, g, s_read[g], v, col_identity, prev_sum, u_0, l_g);
+        }
+        else
+        {
+            finish_group(b, prev, a, g, s_read[g], v, col_identity, prev_sum, llk::reserve_back<out_g_spec>(*a.out_dst), l_g);
+        }
     }
     llk::pop_front<v_spec>(*b.v);
 }
