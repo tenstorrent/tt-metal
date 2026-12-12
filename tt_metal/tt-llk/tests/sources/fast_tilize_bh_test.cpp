@@ -156,9 +156,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 if constexpr (per_row_init)
                 {
-                    // The init programs unit_dims[0], so a fresh row starts without a reinit_xdim.
+                    // Like metal's fast_tilize_block, every row starts at prev_chunk 0, so its first chunk always reinits.
                     _llk_unpack_fast_tilize_init_(unpack_dst, BLOCK_CT_DIM, unit_dims[0]);
-                    prev_chunk = unit_dims[0];
+                    prev_chunk = 0;
                 }
                 std::uint32_t col_offset = 0;
                 for (std::uint32_t u = 0; u < units_per_row; u++)
@@ -413,10 +413,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if constexpr (per_row_init)
                     {
-                        // The init programs unit_dims[0], so a fresh row starts without a reinit_unit_dim.
+                        // Like metal's fast_tilize_block, every row starts at prev_udim 0, so its first chunk always reinits.
                         _llk_pack_fast_tilize_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>(
                             0 /* use_32bit_dest */, formats.pack_dst, unit_dims[0], 4 /* num_faces */, formats.pack_src);
-                        prev_udim = unit_dims[0];
+                        prev_udim = 0;
                     }
                     _llk_pack_fast_tilize_row_begin_(L1_ADDRESS(buffer_Res[0]));
 

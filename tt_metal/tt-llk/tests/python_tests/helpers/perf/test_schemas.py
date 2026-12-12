@@ -640,6 +640,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_fast_tilize": "perf_fast_tilize"},
+        # A baseline without the column measured once-per-run init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False},
     },
     "perf_fast_tilize_full": {
         "version": 6,
@@ -669,6 +671,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_fast_tilize_full": "perf_fast_tilize_full"},
+        # A baseline without the columns measured once-per-run init with the remap init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False, "configure_remap": True},
     },
     "perf_fast_tilize_metal_api": {
         "version": 1,
@@ -726,6 +730,8 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_fast_tilize_tiny_tiles": "perf_fast_tilize_tiny_tiles"
         },
+        # A baseline without the column measured once-per-run init, so the perf gate matches it there.
+        "column_defaults": {"reinit_per_row": False},
     },
     "perf_fast_untilize": {
         "version": 6,
