@@ -3037,6 +3037,20 @@ inline std::vector<float> decode_int8_twos_complement(const std::vector<uint32_t
     return out;
 }
 
+// Every value must equal its golden. The Int8 typecast goldens are whole numbers in [-128, 127] that Float16_b and
+// Float32 hold exactly, so no tolerance is needed for any output format.
+inline bool typecast_compare_exact(const std::vector<float>& got, const std::vector<float>& want) {
+    if (got.size() != want.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != want[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace unit_tests::sfpu_util
 
 namespace unit_tests::compute::sfpu {
@@ -4502,9 +4516,8 @@ bool run_sfpu_typecast_int8_twos_complement(
     const auto dest = run_sfpu_pipeline(mesh_device, cfg, defines, packed_in);
     const auto got =
         int8_is_input ? sfpu_util::typecast_decode(out_fmt, dest) : sfpu_util::decode_int8_twos_complement(dest);
-    // The Int8 side compares exactly; so does every other endpoint here except Float16_b / Float32 outputs,
-    // whose values are whole numbers in [-128, 127] and compare through the float tolerance.
-    return sfpu_util::typecast_compare(out_fmt, got, golden);
+    // Every output is a whole number in [-128, 127], exactly representable in each format, so all compare exactly.
+    return sfpu_util::typecast_compare_exact(got, golden);
 }
 
 }  // namespace unit_tests::compute::sfpu
