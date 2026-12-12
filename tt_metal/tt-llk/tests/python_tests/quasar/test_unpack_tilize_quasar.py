@@ -5,8 +5,9 @@ from typing import List
 
 import pytest
 import torch
+from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat, FormatConfig
+from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
     DataCopyGolden,
     TilizeGolden,
@@ -112,6 +113,8 @@ def generate_unpack_tilize_combinations(
         )
 
         for dest_acc in dest_acc_modes:
+            if not is_valid_quasar_dest_mode_conversion(in_fmt, out_fmt, dest_acc):
+                continue
             for dest_sync in dest_sync_modes:
                 for unpacker_sel in unpacker_engines:
                     # Strided tilize supports dest accumulation only on UNP_A,
@@ -198,8 +201,13 @@ UNPACK_TILIZE_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ],
-    same=True,  # Input format and output format are the same
-)
+    same=True,
+) + [
+    # Tilize with a pack-side conversion: Float16_b widened to Float32 from a 32-bit Dest,
+    # and Float32 (unpacked to Dest) narrowed to Float16_b.
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
 # Column names of the tuples ``generate_unpack_tilize_combinations`` returns.
 UNPACK_TILIZE_FLAT_NAMES = (
     "formats",
