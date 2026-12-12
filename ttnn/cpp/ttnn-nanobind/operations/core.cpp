@@ -444,7 +444,7 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
             pad_value (float, optional): the optional pad value. Defaults to `0.0f`.
-            runtime_shapes (bool, optional): one program serves every shape with the same last dim and rank, at
+            runtime_rows (bool, optional): one program serves every shape with the same last dim and rank, at
                 more host time per call. It applies to a device tensor that is
 
                 - interleaved, bfloat16 or float32, of rank 2 to 4, with 32x32 tiles,
@@ -470,7 +470,7 @@ void py_module(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("pad_value") = 0.0f,
-        nb::arg("runtime_shapes") = false);
+        nb::arg("runtime_rows") = false);
 
     mod.def(
         "num_cores_to_corerangeset",
