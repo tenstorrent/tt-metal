@@ -54,3 +54,27 @@
 - Pass: rows file + ROWS note, serve line to 2e1ce1686eb7 (new .bak first, keep earlier text), note to sulphur with
   the seconds, `ttp obligation receipt o671`. Miss: one revert commit on the -land branch, ttp checks, ttp push,
   note to sulphur.
+
+## State 15:16 PST (device pair launched on f201; hand-off `waiting`)
+- Chain: `ttp detach t1716-f201 --idle-ok "waits on the f201 broker" -- bash /home/smarton/fasth3/data/t1716/chain1716f.sh`
+  (pid 3691375, run 6689; log and rc in that run folder as `t1716-f201.log` / `.rc`). Copies of the scripts: `tt-project/t1716/`.
+  `ttp detach` has no `--step` option (refused once); the chain checks occupancy, gate and lock before each job itself.
+- What it does: stages `job1716.sh`, `job1716f.sh`, `drive1707.py`, the inputs and the two arm trees
+  (`tree-2714361fe8e8` before, `tree-2e1ce1686eb7` after) to `f201:/home/smarton/fasth3-f201/t1716` (ledger #9719),
+  waits for task 1707's copy of the ref2v adapter (copies it itself only if that staging ended or after 60 min),
+  then broker jobs (preemptable, 600 s) `p1..p5` with both arms in one job (280 s an arm, plan `a5-s42,a5-s42,a8-s42`);
+  the last DONE job is the pair. Fallback: an arm a job (`q<i>b`, `q<i>a`, 570 s), back to back.
+- State file (adopts jobs after a relaunch): `/home/smarton/fasth3/data/t1716/f201/chain1716f.state`.
+- End line: `/home/smarton/fasth3/data/t1716/f201/CHAIN-END` (`DONE: pair <before label> <after label> ...`, `HELD at ...`, `FAILED ...`).
+  Rows: `/home/smarton/fasth3/data/t1716/out/<label>/results.jsonl`; per-job log `f201/<tag>.log`; staging log `f201/stage.log`.
+- Judge (next wake): pass = for `a5-s42`, `a5-s42-r2`, `a8-s42` the `latent_sha256`, `frames_sha256`, `audio_sha256` are equal
+  between the arms, no failure, no request slower in the after arm (conditioning = sections `prepare_references` +
+  `encode_references`; before-arm encoder forwards = `ref_encode:picture` / `ref_encode:audio`; clip = `total_s`).
+  Rows name f201, its 160 W limit and the 1-minute load from the `ARM1716` / `RESULT1716` lines.
+- Pass: device rows into `/home/smarton/fasth3/data/t1716/ROWS-1716.tsv`, `ttp note "ROWS ..."`, serve line
+  (`/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, now 2714361fe8e8, set back by the coordinator) to 2e1ce1686eb7 with a new
+  backup and the earlier text kept behind it, `ttp note --to sulphur` with the seconds, `ttp obligation receipt o671`, final `done` with `no_push`.
+- Miss: one revert commit of 2e1ce1686eb7 on the `-land` branch, `ttp checks`, `ttp push`, `ttp note "landed: <sha> revert"`, note to sulphur.
+- Boxes at 15:16 PST: f201 gate BUSY at 14:58 and 15:14 PST (serving job inside its limit); om-f3-gbh02 free but has no ref2va lane
+  (no `transformer_ref`, no ref2v adapter); f202 lock probe busy. So f201 stays the box; the chain holds at the gate and writes WAIT lines.
+- First-job note to sulphur queued (to be filed as 3df115bba5ae6841): serve line stays at 2714361fe8e8 until the pair passes.
