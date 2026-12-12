@@ -40,6 +40,18 @@
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
 #endif
 
+// Quasar SFPU tile ops address Dest in 32x32-tile slots, while copy_tile, the FPU ops and pack_tile step
+// Dest by the operand's tile shape. A 16x32 tile (VectorMode::R) that an SFPU op reads at index i must
+// therefore sit at FPU/pack index 2 * i.
+template <VectorMode vector_mode>
+constexpr uint32_t fpu_dst_index(uint32_t sfpu_dst_index) {
+#ifdef ARCH_QUASAR
+    return vector_mode == VectorMode::R ? 2 * sfpu_dst_index : sfpu_dst_index;
+#else
+    return sfpu_dst_index;
+#endif
+}
+
 #ifdef ARCH_QUASAR
 // Tracks the packer's currently-selected output operand (the DFB whose descriptor/ring the packer HW is
 // pointed at). Reset once at compute-main entry via sdpa_pack_operand_tracker_reset().
@@ -162,7 +174,7 @@ void max_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t num_t
         copy_tile(in0, i, dst_reg_0);
         reconfig_data_format_srca(in1);
         copy_init(in1);
-        copy_tile(in1, i, dst_reg_1);
+        copy_tile(in1, i, fpu_dst_index<vector_mode>(dst_reg_1));
         binary_max_tile(dst_reg_0, dst_reg_1, dst_reg_0, vector_mode);
         tile_regs_commit();
         tile_regs_wait();
@@ -319,7 +331,7 @@ void reduce_c(
         if (do_eltwise_max) {
             reconfig_data_format_srca(prev_dfb);
             copy_init(prev_dfb);
-            copy_tile(prev_dfb, i, prev_max_dst_idx);
+            copy_tile(prev_dfb, i, fpu_dst_index<vector_mode>(prev_max_dst_idx));
             binary_max_tile(reduce_dst_idx, prev_max_dst_idx, reduce_dst_idx, vector_mode);
         }
 
@@ -750,7 +762,7 @@ void add_block_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, uint32_t num_tiles) {
  *
  * Postcondition: `dfb_sum` holds num_tiles produced (the running sum) at the front; prev+cur consumed.
  */
-template <typename DSumDFB, typename DEmdDFB>
+template <VectorMode vector_mode = VectorMode::RC, typename DSumDFB, typename DEmdDFB>
 void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, uint32_t num_tiles) {
     const uint32_t dfb_sum = d_sum.get_id();
     const uint32_t dfb_emd = d_emd.get_id();
@@ -763,10 +775,10 @@ void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, u
     for (uint32_t i = 0; i < num_tiles; i++) {
         // dst[i] = prev[i] * emd[i]   (prev at front idx i, emd at front idx i)
         mul_init(dfb_sum, dfb_emd);
-        mul_tiles(dfb_sum, dfb_emd, i, i, i);
+        mul_tiles(dfb_sum, dfb_emd, i, i, fpu_dst_index<vector_mode>(i));
         // dst[cur_scratch] = cur[i]   (cur at ring offset cur_offset + i)
         copy_init(dfb_sum);
-        copy_tile(dfb_sum, cur_offset + i, cur_scratch);
+        copy_tile(dfb_sum, cur_offset + i, fpu_dst_index<vector_mode>(cur_scratch));
         // dst[i] = prev[i]*emd[i] + cur[i]
         add_binary_tile_init();
         add_binary_tile(i, cur_scratch, i);
@@ -776,7 +788,7 @@ void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, u
     d_sum.pop_front(cur_offset + num_tiles);  // drop the consumed prev AND cur blocks
     d_sum.reserve_back(num_tiles);
     for (uint32_t i = 0; i < num_tiles; i++) {
-        pack_tile(i, dfb_sum, i);
+        pack_tile(fpu_dst_index<vector_mode>(i), dfb_sum, i);
     }
     tile_regs_release();
     d_sum.push_back(num_tiles);  // running sum is now the single contiguous front block
@@ -986,19 +998,19 @@ void correction_block(
 #ifdef ARCH_QUASAR
         copy_init(dfb_prev_max);
 #endif
-        copy_tile(dfb_prev_max, i, dst_reg_0);
+        copy_tile(dfb_prev_max, i, fpu_dst_index<vector_mode>(dst_reg_0));
 #ifdef ARCH_QUASAR
         copy_init(dfb_worker_max);
 #endif
-        copy_tile(dfb_worker_max, i, dst_reg_1);
+        copy_tile(dfb_worker_max, i, fpu_dst_index<vector_mode>(dst_reg_1));
 #ifdef ARCH_QUASAR
         copy_init(dfb_prev_sum);
 #endif
-        copy_tile(dfb_prev_sum, i, dst_reg_3);
+        copy_tile(dfb_prev_sum, i, fpu_dst_index<vector_mode>(dst_reg_3));
 #ifdef ARCH_QUASAR
         copy_init(dfb_worker_sum);
 #endif
-        copy_tile(dfb_worker_sum, i, worker_sum_dst);
+        copy_tile(dfb_worker_sum, i, fpu_dst_index<vector_mode>(worker_sum_dst));
 #ifdef ARCH_QUASAR
         // No fused max/sub/exp/add primitive on Quasar. Decompose into generic dst-to-dst SFPU
         // ops: cur_max = max(prev_max, worker_max); exp_prev/exp_worker = exp((prev/worker_max -
@@ -1033,19 +1045,19 @@ void correction_block(
 #ifdef ARCH_QUASAR
         pack_reconfig_out(dfb_exp_max_diff);
 #endif
-        pack_tile(dst_reg_0, dfb_exp_max_diff);
+        pack_tile(fpu_dst_index<vector_mode>(dst_reg_0), dfb_exp_max_diff);
 #ifdef ARCH_QUASAR
         pack_reconfig_out(dfb_exp_max_diff_2);
 #endif
-        pack_tile(dst_reg_1, dfb_exp_max_diff_2);
+        pack_tile(fpu_dst_index<vector_mode>(dst_reg_1), dfb_exp_max_diff_2);
 #ifdef ARCH_QUASAR
         pack_reconfig_out(dfb_cur_max);
 #endif
-        pack_tile(dst_reg_2, dfb_cur_max);
+        pack_tile(fpu_dst_index<vector_mode>(dst_reg_2), dfb_cur_max);
 #ifdef ARCH_QUASAR
         pack_reconfig_out(dfb_cur_sum);
 #endif
-        pack_tile(dst_reg_3, dfb_cur_sum);
+        pack_tile(fpu_dst_index<vector_mode>(dst_reg_3), dfb_cur_sum);
         tile_regs_release();
         dfb_cur_max_obj.push_back(1);
         dfb_cur_sum_obj.push_back(1);
