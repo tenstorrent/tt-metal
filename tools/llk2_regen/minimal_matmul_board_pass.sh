@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Usage (inside `regen board run ... --`): tools/llk2_regen/minimal_matmul_board_pass.sh OUT_ROOT [STEP ...]
+#
+# One board session of the minimal_matmul 2.0 port's correctness pass, so the board lock is taken once:
+#   ivan   every case, Ivan 0b10 rebuild with CI flags and the rvtt_config dump (the judge), then fold_check.sh
+#          over that cache                                                        -> OUT_ROOT/ivan, ivan_fold.txt
+#   neg    the negative-control twin (last K block dropped) on Ivan, expected to fail -> OUT_ROOT/neg
+#   stock  every case with SFPI 8.5.0                                              -> OUT_ROOT/stock
+# STEP defaults to: ivan neg stock. Each step's log is OUT_ROOT/<step>.log; the script's exit is the number
+# of steps that did not end as expected.
+set -uo pipefail
+[[ $# -ge 1 ]] || { sed -n '6,15p' "$0" >&2; exit 2; }
+out=$1; shift
+steps=("$@")
+[[ ${#steps[@]} -gt 0 ]] || steps=(ivan neg stock)
+WT=$(cd "$(dirname "$0")/../.." && pwd)
+run=$WT/tools/llk2_regen/minimal_matmul_run.sh
+tests=$WT/tools/llk2_regen/minimal_matmul_kernel_tests.py
+neg_cases=(v_b86cac23 v_42c8f4a7 v_2cdd58d6 v_6c7c5eb4 v_d9aea57f_s1)
+mkdir -p "$out"
+bad=0
+for s in "${steps[@]}"; do
+    echo "== $s $(date -u +%FT%TZ)"
+    case $s in
+        ivan)
+            "$run" ivan-fold -- python3 "$tests" "$out/ivan" > "$out/ivan.log" 2>&1 || bad=$((bad + 1))
+            # the cache dir the run used: the first line of its log
+            cache=$(sed -n 's/.*TT_METAL_CACHE=\([^ ]*\).*/\1/p' "$out/ivan.log" | head -1)
+            "$WT/tools/llk2_regen/fold_check.sh" "$cache" > "$out/ivan_fold.txt" 2>&1 || bad=$((bad + 1))
+            ;;
+        neg)
+            "$run" ivan --neg -- python3 "$tests" "$out/neg" "${neg_cases[@]}" --expect-fail > "$out/neg.log" 2>&1 \
+                || bad=$((bad + 1))
+            ;;
+        stock)
+            "$run" stock -- python3 "$tests" "$out/stock" > "$out/stock.log" 2>&1 || bad=$((bad + 1))
+            ;;
+        *) echo "unknown step $s" >&2; bad=$((bad + 1)) ;;
+    esac
+    grep -hE "^(OK|BAD)|as expected" "$out/$s.log" 2>/dev/null | cut -c1-160
+    [[ $s == ivan ]] && tail -2 "$out/ivan_fold.txt"
+done
+echo "== done bad_steps=$bad $(date -u +%FT%TZ)"
+exit "$bad"

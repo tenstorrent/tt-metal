@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -156,6 +158,119 @@ const KernelSpecName K_COMPUTE{"compute"};
 
 std::string output_param_name(uint32_t chunk) { return "out" + std::to_string(chunk); }
 
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): compute_metal2.cpp's traced variants have one 2.0 twin,
+// tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp, driven by the same defines and named compile-time args. Metal 2.0
+// lowering adds compile-time args, so the factory cannot recompute the kernels.json id: it keys the traced variants
+// by what makes them (defines, named CT args, compute config) and passes their ids as literals. Anything else keeps
+// the 1.0 kernel (the detection hook then prints LLK2_SWITCH_MISS for it).
+namespace minimal_matmul_llk2 {
+
+constexpr const char* kKernel = "tt_metal/tt-llk/llk2/kernels/minimal_matmul.cpp";
+
+// "d:<defines>|n:<named CT args>|mf:<fidelity>|fp32:<0|1>|apx:<0|1>|dfs:<0|1>" -> kernels.json id.
+const std::map<std::string, std::string>& traced_variants() {
+    static const std::map<std::string, std::string> table{
+#define MM_N(kb, knb, mb, mc, nb, nbpc, sh, sw)                                                               \
+    "|n:K_block_tiles=" #kb ";K_num_blocks=" #knb ";M_block_tiles=" #mb ";M_cores=" #mc ";N_block_tiles=" #nb \
+    ";N_blocks_per_core=" #nbpc ";subblock_h=" #sh ";subblock_w=" #sw                                         \
+    ";swiglu_block_float_output=0;swiglu_in_k_loop=0;"
+#define MM_GELU                                                                         \
+    "SFPU_OP_FUNC_ACTIVATION=gelu_tanh_tile(fused_act_dst_id);;SFPU_OP_GELU_INCLUDE=1;" \
+    "SFPU_OP_INIT_ACTIVATION=gelu_tanh_tile_init();;"
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+         "minimal_matmul_compute_metal2_b86cac23"},
+        {"d:FUSE_BIAS=1;" MM_N(8, 27, 8, 11, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_526b638a"},
+        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_01a28afb"},
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 8, 3, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+         "minimal_matmul_compute_metal2_89c3cec5"},
+        {"d:FUSE_BIAS=1;FUSE_TERNARY=1;" MM_N(8, 20, 8, 11, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+         "minimal_matmul_compute_metal2_42c8f4a7"},
+        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:1|dfs:0",
+         "minimal_matmul_compute_metal2_426b59aa"},
+        {"d:FUSE_BIAS=1;" MM_N(8, 20, 8, 11, 2, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_50300040"},
+        {"d:FUSE_BIAS=1;" MM_N(8, 1, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_4738aab5"},
+        {"d:FUSE_BIAS=1;" MM_N(8, 2, 8, 11, 8, 1, 2, 2) "|mf:HiFi4|fp32:0|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_3911d089"},
+        {"d:FUSE_BIAS=1;" MM_N(3, 2, 1, 11, 2, 1, 1, 2) "|mf:HiFi4|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_d9aea57f"},
+        {"d:FUSE_BIAS=1;" MM_N(5, 32, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_4bc6fe9d"},
+        {"d:FUSE_BIAS=1;" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_f737bddb"},
+        {"d:FUSE_BIAS=1;" MM_N(1, 1, 4, 11, 1, 1, 4, 1) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_6c7c5eb4"},
+        {"d:" MM_N(8, 16, 8, 10, 8, 1, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_2cdd58d6"},
+        {"d:" MM_GELU MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0",
+         "minimal_matmul_compute_metal2_4e0bdbad"},
+        {"d:" MM_N(8, 16, 2, 10, 8, 2, 1, 4) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_c60bfcdc"},
+        {"d:" MM_N(8, 20, 8, 10, 8, 2, 2, 2) "|mf:HiFi2|fp32:1|apx:0|dfs:0", "minimal_matmul_compute_metal2_f7fe7004"},
+#undef MM_GELU
+#undef MM_N
+    };
+    return table;
+}
+
+// The traced variant this compute kernel is, or nullopt. Only the forms the 2.0 kernel implements reach the table
+// lookup: bias / addcmul (bf16 gate) / gelu_tanh epilogues, no SwiGLU, no throttle, the formats tested.
+std::optional<std::string> variant_id(
+    tt::ARCH arch,
+    const std::map<std::string, std::string>& compute_defines,
+    const std::vector<std::pair<std::string, uint32_t>>& named_args,
+    tt::tt_metal::MathFidelity math_fidelity,
+    bool fp32_dest_acc_en,
+    bool math_approx_mode,
+    bool dst_full_sync_en,
+    const std::vector<tt::DataFormat>& in_formats,
+    tt::DataFormat out_format) {
+    if (arch != tt::ARCH::BLACKHOLE || dst_full_sync_en) {
+        return std::nullopt;
+    }
+    for (const auto& [k, v] : compute_defines) {
+        const bool known = k == "FUSE_BIAS" || k == "FUSE_TERNARY" || k == "SFPU_OP_GELU_INCLUDE" ||
+                           (k == "SFPU_OP_INIT_ACTIVATION" && v == "gelu_tanh_tile_init();") ||
+                           (k == "SFPU_OP_FUNC_ACTIVATION" && v == "gelu_tanh_tile(fused_act_dst_id);");
+        if (!known) {
+            return std::nullopt;
+        }
+    }
+    for (const auto f : in_formats) {
+        if (f != tt::DataFormat::Float16_b && f != tt::DataFormat::Float32) {
+            return std::nullopt;
+        }
+    }
+    if (out_format != tt::DataFormat::Float16_b && out_format != tt::DataFormat::Float32) {
+        return std::nullopt;
+    }
+    std::string key = "d:";
+    for (const auto& [k, v] : compute_defines) {  // std::map: sorted
+        key += k + "=" + v + ";";
+    }
+    key += "|n:";
+    auto sorted = named_args;
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& [k, v] : sorted) {
+        key += k + "=" + std::to_string(v) + ";";
+    }
+    const char* fidelity = math_fidelity == tt::tt_metal::MathFidelity::LoFi    ? "LoFi"
+                           : math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ? "HiFi2"
+                           : math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ? "HiFi3"
+                           : math_fidelity == tt::tt_metal::MathFidelity::HiFi4 ? "HiFi4"
+                                                                                : "Invalid";
+    key += std::string("|mf:") + fidelity + "|fp32:" + (fp32_dest_acc_en ? "1" : "0") +
+           "|apx:" + (math_approx_mode ? "1" : "0") + "|dfs:" + (dst_full_sync_en ? "1" : "0");
+    const auto it = traced_variants().find(key);
+    if (it == traced_variants().end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+}  // namespace minimal_matmul_llk2
+
 DFBBinding producer_of(const DFBSpecName& dfb) {
     return DFBBinding{
         .dfb_spec_name = dfb,
@@ -200,7 +315,8 @@ struct MatmulGrid {
     bool has_in1_receivers;
 };
 
-MatmulGrid resolve_matmul_grid(const MinimalMatmulParams& operation_attributes, const MinimalMatmulInputs& tensor_args) {
+MatmulGrid resolve_matmul_grid(
+    const MinimalMatmulParams& operation_attributes, const MinimalMatmulInputs& tensor_args) {
     const Tensor& input_tensor = tensor_args.input_tensor;
     const auto grid_size = operation_attributes.config.has_value()
                                ? operation_attributes.config->compute_with_storage_grid_size
@@ -897,6 +1013,49 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         compute_dfb_bindings.push_back(consumer_of(DFB_TERNARY_B));
     }
 
+    const std::vector<std::pair<std::string, uint32_t>> compute_named_args{
+        {"K_num_blocks", K_blocks},
+        {"M_block_tiles", M_block_tiles},
+        {"K_block_tiles", K_block_tiles},
+        {"N_block_tiles", N_block_tiles},
+        {"M_cores", in0_parallel_axis_cores},
+        {"N_blocks_per_core", N_blocks_per_core},
+        {"subblock_h", subblock_h},
+        {"subblock_w", subblock_w},
+        {"swiglu_in_k_loop", swiglu_in_k_loop ? 1u : 0u},
+        {"swiglu_block_float_output", swiglu_block_float_output ? 1u : 0u},
+    };
+
+    // LLK 2.0: with the switch on, a traced variant compiles the 2.0 twin instead (same DFBs, args and data movement;
+    // the 2.0 kernel also reads its Dest mode and fidelity from two defines).
+    std::filesystem::path compute_source(
+        "ttnn/cpp/ttnn/operations/experimental/minimal_matmul/device/kernels/compute_metal2.cpp");
+    if (operation_attributes.llk2.on) {
+        std::vector<tt::DataFormat> llk2_in_formats{in0_data_format, in1_data_format};
+        if (use_bias) {
+            llk2_in_formats.push_back(in2_data_format);
+        }
+        if (use_fused_ternary) {
+            llk2_in_formats.push_back(ternary_a_data_format);
+            llk2_in_formats.push_back(ternary_c_data_format);
+        }
+        const auto llk2_id = minimal_matmul_llk2::variant_id(
+            device->arch(),
+            compute_defines,
+            compute_named_args,
+            math_fidelity,
+            fp32_dest_acc_en,
+            math_approx_mode,
+            dst_full_sync_en,
+            llk2_in_formats,
+            output_data_format);
+        if (llk2_id.has_value() && !fuse_swiglu && operation_attributes.llk2.use_llk2(*llk2_id)) {
+            compute_source = minimal_matmul_llk2::kKernel;
+            compute_defines["LLK2_DEST_FP32"] = fp32_dest_acc_en ? "1" : "0";
+            compute_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(math_fidelity));
+        }
+    }
+
     KernelSpec::RuntimeArgSchema compute_schema;
     compute_schema.runtime_arg_names = {"in0_idx", "N_start_tile", "N_end_tile"};
     if (use_fused_ternary) {
@@ -907,8 +1066,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
 
     spec.kernels.push_back(KernelSpec{
         .unique_id = K_COMPUTE,
-        .source = std::filesystem::path(
-            "ttnn/cpp/ttnn/operations/experimental/minimal_matmul/device/kernels/compute_metal2.cpp"),
+        .source = compute_source,
         // Legacy ComputeConfigDescriptor resolves opt_level to O3; Metal 2.0 defaults to O2.
         .compiler_options =
             {.defines = to_defines(compute_defines), .opt_level = tt::tt_metal::KernelBuildOptLevel::O3},

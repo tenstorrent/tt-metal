@@ -9,6 +9,7 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -38,6 +39,10 @@ struct MinimalMatmulParams {
     // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N.
     // The op emits silu(gate) * up of width N (half the weight width) in a single matmul.
     bool fuse_swiglu = false;
+
+    // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key. With it on, the
+    // factory selects the 2.0 compute kernel for the variants it supports (minimal_matmul_program_descriptor.cpp).
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct MinimalMatmulInputs {
