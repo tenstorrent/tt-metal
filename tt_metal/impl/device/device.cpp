@@ -360,8 +360,17 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
 void Device::init_command_queue_host() {
     create_host_cqs();
 
-    // For mock/emulated devices, skip HWCommandQueue creation (they don't need real command queues)
-    if (MetalEnvAccessor(*env_).impl().get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware get no HWCommandQueues
+    auto& env_impl = MetalEnvAccessor(*env_).impl();
+    if (!env_impl.get_cluster().runs_dispatch_firmware()) {
+        // The fast-dispatch paths read the live option; with no dispatch firmware behind them they would accept
+        // workloads and never run them, so a dispatch mode changed after the cluster opened is an error.
+        TT_FATAL(
+            env_impl.get_cluster().get_target_device_type() == tt::TargetDevice::Mock ||
+                !env_impl.get_rtoptions().get_fast_dispatch(),
+            "Device {}: fast dispatch was enabled after the emulated cluster opened in slow dispatch. Unset "
+            "TT_METAL_SLOW_DISPATCH_MODE before startup for fast dispatch.",
+            this->id_);
         return;
     }
 
