@@ -281,7 +281,7 @@ inline void normalize_rows(const Buffers& b, const StepArgs& a, const Ci& col_id
 }
 
 // One row group of a K step (see the top of the file). between() runs once P_g is pushed and S_g popped, before
-// P_g V: the step issues the next group's scores there, so its matmul overlaps P_g's exponentials on the packer
+// P_g V: the step may issue the next group's scores there, so its matmul overlaps P_g's exponentials on the packer
 // (qk then holds P_g and S_g+1, P_g at the front).
 template <class Vt, class Sc, class Ci, class Pm, class Ps, class F>
 inline void row_group(
@@ -424,6 +424,9 @@ inline void step(const Buffers& b, const Half& prev, const Half& cur, const Step
     const auto prev_max = front_if<stat_spec>(*prev.max, !a.first);
     const auto prev_sum = front_if<stat_spec>(*prev.sum, !a.first);
     const auto v        = front_if<v_spec>(*b.v, false); // waited for before the first P V (the read pointer is fixed)
+    // More than two row groups: the next group's scores between P_g and P_g V (overlap; cross-attention went from
+    // +7% to +2% vs 1.0). Two (the ring's Sq 4): in order, about 1% faster there on the board.
+    constexpr bool overlap = G > 2;
     scores(b, kt, q, 0, a);
     if (G == 1)
     {
@@ -431,6 +434,21 @@ inline void step(const Buffers& b, const Half& prev, const Half& cur, const Step
     }
     for (std::uint32_t g = 0; g < G; ++g)
     {
+        if constexpr (!overlap)
+        {
+            if (g > 0)
+            {
+                scores(b, kt, q, g, a);
+                if (g == G - 1)
+                {
+                    llk::release(kt); // pop K
+                }
+            }
+            if (g == 0)
+            {
+                (void)front_if<v_spec>(*b.v, true); // V
+            }
+        }
         row_group(
             b,
             prev,
@@ -444,17 +462,20 @@ inline void step(const Buffers& b, const Half& prev, const Half& cur, const Step
             prev_sum,
             [&]
             {
-                if (g + 1 < G)
+                if constexpr (overlap)
                 {
-                    scores(b, kt, q, g + 1, a);
-                    if (g + 2 == G)
+                    if (g + 1 < G)
                     {
-                        llk::release(kt); // pop K
+                        scores(b, kt, q, g + 1, a);
+                        if (g + 2 == G)
+                        {
+                            llk::release(kt); // pop K
+                        }
                     }
-                }
-                if (g == 0)
-                {
-                    (void)front_if<v_spec>(*b.v, true); // V
+                    if (g == 0)
+                    {
+                        (void)front_if<v_spec>(*b.v, true); // V
+                    }
                 }
             });
     }
