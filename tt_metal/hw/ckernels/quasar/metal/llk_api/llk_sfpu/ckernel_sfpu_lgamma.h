@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
@@ -11,21 +12,26 @@
 #include "cmath_common.h"
 
 #include "sfpi.h"
-#include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel::sfpu {
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_lgamma_stirling() {
-    constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
+/** @brief Lgamma (Stirling) math policy, shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct LgammaStirlingMath {
+    using value_type = sfpi::vFloat;
 
-    // Minimal coefficients for 0-3 ULP
-    constexpr float r0 = 0.0833333333f;   // 1/12
-    constexpr float r1 = -0.0027777777f;  // -1/360
+    static void init_op() {
+        // Newton-Raphson constant of the inline reciprocal.
+        _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
+    }
 
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) {
+        constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
+        constexpr float r0 = 0.0833333333f;   // 1/12
+        constexpr float r1 = -0.0027777777f;  // -1/360
+
         sfpi::vFloat z = in;
 
         // 1. Reflection for x < 0.5
@@ -46,23 +52,57 @@ inline void calculate_lgamma_stirling() {
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+// Math of op::LgammaStirling on Dest and SrcS: the result is rounded to bfloat16 unless the layout is F32.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LgammaStirling, LAYOUT> {
+    using type = LgammaStirlingMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Lgamma (Stirling) of a Dest span in place; call lgamma_stirling_init first. Own loop: it is not unrolled.
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_lgamma_stirling() {
+    using Math = LgammaStirlingMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest lgamma (Stirling) op type: the loop of @ref calculate_lgamma_stirling, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<LgammaStirlingMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<LgammaStirlingMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { LgammaStirlingMath<IS_FP32>::init_op(); }
+    static void calculate() { calculate_lgamma_stirling<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(); }
+};
+
+// lgamma from the Stirling result: for x < 0.5 the reflection ln(pi) - log|sin(pi * frac(x))| - lgamma(1 - x).
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_lgamma_adjusted(
-    const uint dst_index_in0,  // lgamma_stirling result
-    const uint dst_index_in1,  // log|sin(pi * frac(x))| with integer adjustments
-    const uint dst_index_in2,  // input x
-    const uint dst_index_out) {
+    const std::uint32_t dst_index_in0,  // lgamma_stirling result
+    const std::uint32_t dst_index_in1,  // log|sin(pi * frac(x))| with integer adjustments
+    const std::uint32_t dst_index_in2,  // input x
+    const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
     constexpr float ln_pi = 1.1447298858f;
 
     for (int d = 0; d < ITERATIONS; d++) {
@@ -95,22 +135,22 @@ inline void calculate_lgamma_adjusted(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_lgamma_stirling_fp32(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
-    constexpr float LOG_SQRT_PI = 0.57236494f;  // lgamma(0.5) = ln(sqrt(pi))
-    constexpr uint dst_tile_size_sfpi = 32;
+// Lgamma (Stirling, fp32) math policy (inputs: x, log z), shared by Dest and SrcS; the result is never rounded to bf16.
+struct LgammaStirlingFp32Math {
+    using value_type = sfpi::vFloat;
 
-    // Minimal coefficients for 0-3 ULP
-    constexpr float r0 = 0.0833333333f;   // 1/12
-    constexpr float r1 = -0.0027777777f;  // -1/360
-    constexpr float r2 = 0.0007936507f;   // 1/1260
-    constexpr float r3 = -0.0005952380f;  // -1/1680
+    static void init_op() { LgammaStirlingMath<true /*IS_FP32*/>::init_op(); }
 
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat log_z = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in, sfpi::vFloat log_z) {
+        constexpr float LOG_SQRT_2PI = 0.9189385332046727f;
+        constexpr float LOG_SQRT_PI = 0.57236494f;  // lgamma(0.5) = ln(sqrt(pi))
+
+        // Minimal coefficients for 0-3 ULP
+        constexpr float r0 = 0.0833333333f;   // 1/12
+        constexpr float r1 = -0.0027777777f;  // -1/360
+        constexpr float r2 = 0.0007936507f;   // 1/1260
+        constexpr float r3 = -0.0005952380f;  // -1/1680
+
         sfpi::vFloat z = in;
 
         // 1. Reflection for x < 0.5
@@ -161,16 +201,58 @@ inline void calculate_lgamma_stirling_fp32(
         v_endif;
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = res;
+        return res;
+    }
+};
+
+/** @brief Math of op::LgammaStirlingFp32 on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LgammaStirlingFp32, LAYOUT> {
+    using type = LgammaStirlingFp32Math;
+};
+
+// Lgamma (Stirling, fp32) of Dest tile in0 = x, in1 = log(z), z = x < 0.5 ? 1 - x : x; call lgamma_stirling_init first.
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_lgamma_stirling_fp32(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Math = LgammaStirlingFp32Math;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), out, in0, in1);
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest fp32 lgamma (Stirling) op type: the loop of @ref calculate_lgamma_stirling_fp32, which is not unrolled;
+ * Tile32x32 only. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<LgammaStirlingFp32Math, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<LgammaStirlingFp32Math, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+
+    static void init_op() { LgammaStirlingFp32Math::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_lgamma_stirling_fp32<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
+// Programs the Newton-Raphson constant both Stirling maths read.
 template <bool APPROXIMATION_MODE>
 void lgamma_stirling_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // init for _sfpu_reciprocal_<2> for Blackhole
-    sfpi::vConstFloatPrgm0 = 2.0f;
+    LgammaStirlingFp32Math::init_op();
 }
 
 }  // namespace ckernel::sfpu

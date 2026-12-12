@@ -8,11 +8,14 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_sigmoid_appx.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -53,6 +56,92 @@ inline void _calculate_sigmoid_group_() {
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 }
 
+/** @brief Sigmoid math policy, 1 / (1 + exp(-x)) on SFPNONLINEAR's EXP and RECIP modes; shared by Dest and SrcS. */
+struct SigmoidMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_recip(sfpi::approx_exp(-in) + 1.0f); }
+};
+
+/** @brief Math of op::Sigmoid on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sigmoid, LAYOUT> {
+    using type = SigmoidMath;
+};
+
+/** @brief Advances the Dest row counter by ROWS SFPU rows (1 to 4). */
+template <int ROWS>
+sfpi_inline void _advance_dest_rows_() {
+    static_assert(ROWS >= 1 && ROWS <= 4, "one or two dst_reg steps");
+    // sfpi's dst_reg += n takes at most 3 rows in one step.
+    if constexpr (ROWS == 4) {
+        sfpi::dst_reg += 2;
+        sfpi::dst_reg += 2;
+    } else {
+        sfpi::dst_reg += ROWS;
+    }
+}
+
+/**
+ * @brief Sigmoid of ROWS Dest rows in place, issued stage by stage, then one Dest advance.
+ *
+ * Same per-row sequence as @ref SigmoidMath::apply. Rows are independent, so each stage runs for every row before
+ * the next stage starts: a row's SFPNONLINEAR / SFPADD result is not read by the instruction that follows it.
+ */
+template <int ROWS, sfpi::DataLayout LAYOUT>
+sfpi_inline void _sigmoid_rows_() {
+    static_assert(ROWS >= 1 && ROWS <= 4, "one LREG per row plus its exp input");
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand io{};
+    sfpi::vFloat v[ROWS];
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        v[r] = io.load(r);
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        v[r] = -v[r];
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        v[r] = sfpi::approx_exp(v[r]);
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        v[r] = v[r] + 1.0f;
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        v[r] = sfpi::approx_recip(v[r]);
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < ROWS; r++) {
+        io.store_noinc(r, v[r]);
+    }
+    _advance_dest_rows_<ROWS>();
+}
+
+/** @brief Dest sigmoid op type: @ref SigmoidMath four rows at a time (@ref _sigmoid_rows_), then the leftover rows. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        constexpr int GROUP = 4;
+#pragma GCC unroll 2
+        for (int d = 0; d < ITERATIONS / GROUP; d++) {
+            _sigmoid_rows_<GROUP, LAYOUT>();
+        }
+        if constexpr (ITERATIONS % GROUP != 0) {
+            _sigmoid_rows_<ITERATIONS % GROUP, LAYOUT>();
+        }
+    }
+};
+
+// Sigmoid of a Dest span in place.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
     constexpr int GROUP = 4;
@@ -103,6 +192,7 @@ inline void sigmoid_init() {
     }
 }
 
+// The compute-API entry of _calculate_sigmoid_.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_sigmoid() {
     _calculate_sigmoid_<ITERATIONS>();

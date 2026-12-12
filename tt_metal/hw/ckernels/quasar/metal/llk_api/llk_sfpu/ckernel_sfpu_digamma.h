@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
@@ -12,6 +15,8 @@
 
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel::sfpu {
 
@@ -24,8 +29,8 @@ namespace ckernel::sfpu {
 // ======================================================================
 
 #ifdef INP_FLOAT32
-constexpr uint32_t DIGAMMA_NUM_DEGREE = 10;
-constexpr uint32_t DIGAMMA_DEN_DEGREE = 9;
+constexpr std::uint32_t DIGAMMA_NUM_DEGREE = 10;
+constexpr std::uint32_t DIGAMMA_DEN_DEGREE = 9;
 // Layout: num coeffs a0..a10 (ascending degree), then den coeffs b0..b9.
 constexpr std::array<float, 21> DIGAMMA_LUT = {
     {-4.2596286535e-01f, -1.2459139824e+00f, -7.0374596119e-01f, 3.5418295860e-01f, 3.9686101675e-01f,
@@ -34,8 +39,8 @@ constexpr std::array<float, 21> DIGAMMA_LUT = {
      3.0081826448e-01f,  4.9985647202e-02f,  3.7117889151e-03f,  1.1463041301e-04f, 1.2610012732e-06f,
      3.3732798776e-09f}};
 // Tail segment: num a0..a3, then den b0..b2.
-constexpr uint32_t DIGAMMA_TAIL_NUM_DEGREE = 3;
-constexpr uint32_t DIGAMMA_TAIL_DEN_DEGREE = 2;
+constexpr std::uint32_t DIGAMMA_TAIL_NUM_DEGREE = 3;
+constexpr std::uint32_t DIGAMMA_TAIL_DEN_DEGREE = 2;
 constexpr float DIGAMMA_TAIL_LO = 5.1005000000e+01f;
 constexpr float DIGAMMA_TAIL_SCALE = 3.921953216e-02f;  // 1 / 25.4975
 constexpr float DIGAMMA_TAIL_SHIFT = 3.000392199e+00f;  // 76.5025 / 25.4975
@@ -51,8 +56,8 @@ static_assert(DIGAMMA_TAIL_LUT.size() == DIGAMMA_TAIL_NUM_DEGREE + DIGAMMA_TAIL_
 
 #else
 
-constexpr uint32_t DIGAMMA_NUM_DEGREE = 6;
-constexpr uint32_t DIGAMMA_DEN_DEGREE = 5;
+constexpr std::uint32_t DIGAMMA_NUM_DEGREE = 6;
+constexpr std::uint32_t DIGAMMA_DEN_DEGREE = 5;
 // Layout: num coeffs a0..a6 (ascending degree), then den coeffs b0..b5.
 constexpr std::array<float, 13> DIGAMMA_LUT = {
     {-3.3767190625e+05f,
@@ -71,10 +76,16 @@ constexpr std::array<float, 13> DIGAMMA_LUT = {
 
 #endif
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_digamma() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+/** @brief Digamma math policy, shared by Dest and SrcS. */
+struct DigammaMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        // Programs vConstFloatPrgm0 = 2.0f, the Newton-Raphson constant of the reciprocal.
+        _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
         // Rational fit on [0.01, 102]. One Newton step suffices for the bf16-grade n6/d5 fit (on a 32-bit Dest its max
         // relative error on [0.5, 50] matches two steps); the INP_FLOAT32 table needs two.
         sfpi::vFloat numer, denom;
@@ -123,17 +134,44 @@ inline void calculate_digamma() {
         }
         v_endif;
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/** @brief Math of op::Digamma on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Digamma, LAYOUT> {
+    using type = DigammaMath;
+};
+
+// Digamma of a Dest span in place; call digamma_init first. Own loop: it is not unrolled, the shared Dest loop is.
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_digamma() {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<DigammaMath, 1 /*ITERATIONS*/>(math_setup<DigammaMath>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest digamma op type: the loop of @ref calculate_digamma, which is not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<DigammaMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<DigammaMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { DigammaMath::init_op(); }
+    static void calculate() { calculate_digamma<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(); }
+};
+
+// Reset the counters and program the reciprocal constant.
 template <bool APPROXIMATION_MODE>
 void digamma_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // sfpu_reciprocal_init programs vConstFloatPrgm0/1/2 with the reciprocal's Newton seed;
-    // all three stay reserved for it, so digamma must not repurpose Prgm1/Prgm2.
-    _init_reciprocal_<false>();
+    DigammaMath::init_op();
 }
 
 }  // namespace ckernel::sfpu

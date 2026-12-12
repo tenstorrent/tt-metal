@@ -4,9 +4,13 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -131,10 +135,11 @@ constexpr float SECH2_POLY_C10 = 6.33840343077387569082e-02f;
 constexpr float CORE_REGION_LIMIT = 3.0f;   // Polynomial ↔ exp boundary
 constexpr float TAIL_REGION_LIMIT = 45.0f;  // Exp ↔ zero saturation boundary
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_tanh_derivative_sech2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];
+/** @brief Tanh derivative (sech^2) math policy, shared by Dest and SrcS; IS_FP32 false rounds the result to bf16. */
+template <bool IS_FP32>
+struct TanhDerivativeMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
         sfpi::vFloat result = 0.0f;
 
         // sech²(x) is an even function: sech²(-x) = sech²(x)
@@ -168,14 +173,49 @@ inline void calculate_tanh_derivative_sech2() {
         v_endif;
 
         // Explicit RNE rounding for BF16 output — SFPSTORE truncates toward zero by default.
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
+        return result;
+    }
+};
+
+/** @brief Math of op::TanhDerivative on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::TanhDerivative, LAYOUT> {
+    using type = TanhDerivativeMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Tanh derivative of a Dest span in place. Own loop: the row is long and the shared Dest loop would unroll it.
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_tanh_derivative_sech2() {
+    using Math = TanhDerivativeMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>();
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest tanh derivative op type: the loop of @ref calculate_tanh_derivative_sech2, not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        calculate_tanh_derivative_sech2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>();
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 inline void tanh_derivative_sech2_init() {

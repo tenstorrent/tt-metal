@@ -4,11 +4,16 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 
 #include "sfpi.h"
+#include "ckernel_sfpu_add.h"
+#include "ckernel_sfpu_operand.h"
 
 using namespace sfpi;
 
@@ -61,17 +66,17 @@ inline void sum_int_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Quasar builds with -Werror=unused-parameter; dst_offset is unused (the next tile is always read).
+// Int32 add of the Dest tile and the tile after it, in place; dst_offset is unused: the next tile is always read.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void add_int([[maybe_unused]] const uint dst_offset) {
+inline void add_int([[maybe_unused]] const std::uint32_t dst_offset) {
+    using Math = AddIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    // In place on the first tile; the next tile is 32 SFPI steps further in Dest.
+    const Operand in0{0};
+    const Operand in1{32};
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vInt a = dst_reg[0];
-        vInt b = dst_reg[32];
-
-        vInt r = a + b;
-
-        dst_reg[0] = r;
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), in0, in0, in1);
         dst_reg++;
     }
 }

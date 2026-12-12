@@ -7,9 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -18,16 +16,11 @@
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Float ADD math policy, shared by Dest and SrcS.
- *
- * @tparam ROUND_TO_BF16: Round the sum to bf16 (nearest even) with SFPSTOCHRND; SFPSTORE to a 16-bit register
- * truncates.
- */
+/** @brief Float ADD math policy; ROUND_TO_BF16 rounds to nearest even with SFPSTOCHRND, a 16-bit SFPSTORE truncates. */
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;
-    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD
+    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD; the bf16 rounding adds an SFPSTOCHRND
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
         if constexpr (ROUND_TO_BF16) {
             return sfpi::convert<sfpi::vFloat16b>(a + b, sfpi::RoundMode::Nearest);
@@ -83,6 +76,7 @@ inline void calculate_add_int(
     using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     calculate_operands<AddIntMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+        math_setup<AddIntMath<SIGN_MAGNITUDE_FORMAT>>(),
         Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
         Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});

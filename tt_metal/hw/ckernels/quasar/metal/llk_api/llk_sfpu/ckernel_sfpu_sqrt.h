@@ -7,41 +7,39 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
-#include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// Calculates SQRT for number of rows of output SFPU ops (Quasar = 2 rows)
-template <bool APPROXIMATION_MODE>
-inline void _calculate_sqrt_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+/** @brief Square root math policy, through SFPNONLINEAR's SQRT mode; shared by Dest and SrcS. */
+struct SqrtMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_sqrt(in); }
+};
 
-    TTI_SFPNONLINEAR(
-        p_sfpu::LREG0,
-        p_sfpu::LREG1,
-        p_sfpnonlinear::SQRT_MODE);  // Read value from lreg[0], approximate sqrt, load back into lreg[1]
+/** @brief Math of op::Sqrt on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sqrt, LAYOUT> {
+    using type = SqrtMath;
+};
 
-    // Store from lreg[1] into dest register
-    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);
-}
-
+// Square root of a Dest span in place; APPROXIMATION_MODE is ignored: SFPNONLINEAR has one SQRT mode.
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sqrt_() {
+    // Own loop, not SfpuDestOp: ckernel_sfpu_dest.h reaches this header before it declares SfpuDestOp.
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    const auto setup = math_setup<SqrtMath>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_sqrt_sfp_rows_<APPROXIMATION_MODE>();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+        calculate_operands<SqrtMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        sfpi::dst_reg++;
     }
 }
 
+// The compute-API entry of _calculate_sqrt_.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,

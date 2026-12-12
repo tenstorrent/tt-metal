@@ -4,10 +4,15 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_div_int32_floor.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_rounding_ops.h"
 
@@ -144,27 +149,49 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
     return compute_unsigned_remainder_int32<numerator_can_be_int_min>(a, a_f, b, inv_b_f);
 }
 
-// Remainder = a - floor(a / b) * b
+/** @brief Int32 remainder math policy, out = a - floor(a / b) * b with the sign of b; sign-magnitude is cast. */
+template <bool SIGN_MAGNITUDE_FORMAT>
+struct RemainderIntMath {
+    using value_type = sfpi::vInt;
+
+    // The mantissa alignment factor compute_unsigned_remainder_int32 reads from vConstFloatPrgm0.
+    static void init_op() { div_floor_init<false /*APPROXIMATION_MODE*/>(); }
+
+    sfpi_inline static sfpi::vInt apply(sfpi::vInt a_signed, sfpi::vInt b_signed) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            a_signed = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(a_signed));
+            b_signed = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(b_signed));
+        }
+
+        // Compute unsigned remainder
+        sfpi::vInt r = compute_unsigned_remainder_int32(a_signed, b_signed);
+
+        // First form the truncating remainder, then adjust to the divisor's sign.
+        sfpi::vInt sign = a_signed ^ b_signed;
+        v_if(a_signed < 0) { r = -r; }
+        v_endif;
+        v_if(r != 0 && sign < 0) { r += b_signed; }
+        v_endif;
+
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            r = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(r));
+        }
+        return r;
+    }
+};
+
+// One row of calculate_remainder_int32.
 sfpi_inline void calculate_remainder_int32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
-
-    // Read inputs
-    sfpi::vInt a_signed = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vInt b_signed = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-    // Compute unsigned remainder
-    sfpi::vInt r = compute_unsigned_remainder_int32(a_signed, b_signed);
-
-    // First form the truncating remainder, then adjust to the divisor's sign.
-    sfpi::vInt sign = a_signed ^ b_signed;
-    v_if(a_signed < 0) { r = -r; }
-    v_endif;
-    v_if(r != 0 && sign < 0) { r += b_signed; }
-    v_endif;
-
-    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+    using Math = RemainderIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>;
+    calculate_operands<Math, 1 /*ITERATIONS*/>(
+        math_setup<Math>(),
+        Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
+        Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
+        Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
 }
 
 // Unsigned (uint32) remainder. compute_unsigned_remainder_int32() is exact only when both
@@ -178,9 +205,9 @@ sfpi_inline void calculate_remainder_int32_body(
 // unsigned x >=u b except when b >= 2^31 and x < 2^31; a second predicate corrects those lanes
 // (there x < b, so the remainder is x).
 sfpi_inline void calculate_remainder_uint32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
 
     // Load raw 32-bit patterns (interpreted as unsigned)
     sfpi::vInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -258,11 +285,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     return result;
 }
 
-// Force inlining so the scheduled reciprocal callbacks do not make SFPI outline
-// this loop and lose constant tile indices at the caller.
+// Int32 remainder over two Dest tiles into a third, two's complement; call remainder_int32_init first. Forced inline
+// so the scheduled reciprocal callbacks do not make SFPI outline this loop and lose constant tile indices.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_remainder_int32(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_remainder_int32_body(dst_index_in0, dst_index_in1, dst_index_out);
@@ -274,7 +301,7 @@ sfpi_inline void calculate_remainder_int32(
 // this loop and lose constant tile indices at the caller.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_remainder_uint32(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_remainder_uint32_body(dst_index_in0, dst_index_in1, dst_index_out);
@@ -282,25 +309,94 @@ sfpi_inline void calculate_remainder_uint32(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+/** @brief Float remainder math policy for two tiles, out = a - floor(a / b) * b; a 16-bit register rounds to bf16. */
+template <bool IS_FP32>
+struct BinaryRemainderMath {
+    using value_type = sfpi::vFloat;
+
+    // The Newton-Raphson constant of the reciprocal.
+    static void init_op() { sfpi::vConstFloatPrgm0 = 2.0f; }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
+        return _sfpu_binary_remainder_<IS_FP32>(in0, in1);
+    }
+};
+
+/** @brief Math of op::BinaryRemainder on Dest and SrcS: float layouts, I32 (two's complement), SM32. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryRemainder, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        RemainderIntMath<LAYOUT == sfpi::DataLayout::SM32>,
+        BinaryRemainderMath<LAYOUT == sfpi::DataLayout::F32>>;
+};
+
+// Float remainder over two Dest tiles into a third, with the sign of the divisor; call remainder_binary_init first.
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_sfpu_binary_remainder(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Math = BinaryRemainderMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+    const auto setup = math_setup<Math>();
+    // Not unrolled, unlike the shared Dest loop.
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-        sfpi::vFloat result = _sfpu_binary_remainder_<is_fp32_dest_acc_en>(in0, in1);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest float remainder op type: the loop of calculate_sfpu_binary_remainder, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<BinaryRemainderMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<BinaryRemainderMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { BinaryRemainderMath<IS_FP32>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_sfpu_binary_remainder<false /*APPROXIMATION_MODE*/, ITERATIONS, IS_FP32, LAYOUT>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
+/** @brief Dest two's-complement Int32 remainder op type: the forced-inline loop of calculate_remainder_int32. */
+template <int ITERATIONS>
+struct SfpuDestOp<
+    RemainderIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>,
+    sfpi::DataLayout::I32,
+    ITERATIONS,
+    trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<
+              RemainderIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>,
+              sfpi::DataLayout::I32,
+              ITERATIONS,
+              trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { RemainderIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_remainder_int32<false /*APPROXIMATION_MODE*/, ITERATIONS>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
 template <bool APPROXIMATION_MODE>
 inline void remainder_int32_init() {
-    div_floor_init<APPROXIMATION_MODE>();
+    RemainderIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>::init_op();
 }
 
 template <bool APPROXIMATION_MODE>
@@ -311,6 +407,7 @@ inline void remainder_uint32_init() {
 
 template <bool APPROXIMATION_MODE>
 inline void remainder_binary_init() {
-    sfpi::vConstFloatPrgm0 = 2.0f;
+    // The constant does not depend on the register width.
+    BinaryRemainderMath<false /*IS_FP32*/>::init_op();
 }
 }  // namespace ckernel::sfpu

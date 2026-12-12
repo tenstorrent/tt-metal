@@ -249,9 +249,11 @@ def test_perf_eltwise_binary_sfpu_quant_quasar(
     loop_factor,
     is_perf,
 ):
+    # The kernels the quantization.h tile calls use, not the op types.
     _func.test_eltwise_binary_sfpu_quant_quasar(
         mathop,
         sign_magnitude,
+        True,  # compute_api_kernels
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

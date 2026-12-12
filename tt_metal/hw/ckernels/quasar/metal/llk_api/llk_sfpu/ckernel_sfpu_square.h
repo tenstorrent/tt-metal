@@ -8,7 +8,6 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_sfpu_dest.h"
-#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -58,7 +57,7 @@ inline void calculate_square() {
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<SquareMath, 1 /*ITERATIONS*/>(Output{}, Input{});
+        calculate_operands<SquareMath, 1 /*ITERATIONS*/>(math_setup<SquareMath>(), Output{}, Input{});
     }
 }
 

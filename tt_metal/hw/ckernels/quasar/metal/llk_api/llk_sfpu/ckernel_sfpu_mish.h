@@ -8,7 +8,9 @@
 #include "ckernel_defs.h"
 
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 
@@ -61,33 +63,39 @@ sfpi_inline sfpi::vFloat _mish_exp_fp32_(const sfpi::vFloat a) {
     return y;
 }
 
-/**
- * Mish activation function:  mish(x) = x * tanh(softplus(x)) = x * tanh(log(1+exp(x)))
- *
- * With u = exp(x), n = u (u + 2) and d = (1 + u)^2 + 1 = n + 2:
- *
- *     tanh(softplus(x)) = n / d = 1 - 2 / d
- *
- *     x >= 0:  mish(x) = x * (1 - 2 / d)
- *     x <  0:  mish(x) = x * (n / d)
- * The x >= 0 form avoids cancellation for large x, where the reciprocal's error would be scaled by x.
- * Both forms are computed and selected by sign, and x >= 8 returns x.
- */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_mish() {
-    constexpr float SAT_HI = 8.0f;
-    constexpr bool exp_fp32_accurate = is_fp32_dest_acc_en && !APPROXIMATION_MODE;
+// Mish math policy: x * tanh(softplus(x)) = x * n / d = x * (1 - 2 / d), with u = exp(x), n = u (u + 2), d = n + 2.
+// x >= 0 takes x * (1 - 2 / d) to avoid cancellation for large x, x < 0 takes x * (n / d); x >= 8 returns x.
+template <bool APPROXIMATION_MODE, bool IS_FP32>
+struct MishMath {
+    using value_type = sfpi::vFloat;
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+    static constexpr bool exp_fp32_accurate = IS_FP32 && !APPROXIMATION_MODE;
+
+    static void init_op() {
+        // 2.0 for u + 2, 1 - 2 / d and the Newton steps.
+        sfpi::vConstFloatPrgm0 = 2.0f;
+        if constexpr (exp_fp32_accurate) {
+            // _mish_exp_fp32_ coefficients.
+            sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
+            sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
+            sfpi::vConstFloatPrgm3 = 4.99999851e-1f;
+        } else {
+            // _mish_exp_21f_ coefficients.
+            sfpi::vConstFloatPrgm1 = EXP_21F_BF16_C0;
+            sfpi::vConstFloatPrgm2 = EXP_21F_BF16_C1;
+            sfpi::vConstFloatPrgm3 = EXP_21F_BF16_C2;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        constexpr float SAT_HI = 8.0f;
 
         sfpi::vFloat u;
         if constexpr (exp_fp32_accurate) {
             // Below about -8.7e6 the exp's rounding trick breaks and gives NaN; exp(-88) is already 0.
             u = _mish_exp_fp32_(sfpi::max(x, -88.0f));
         } else {
-            u = _mish_exp_21f_<is_fp32_dest_acc_en>(x);
+            u = _mish_exp_21f_<IS_FP32>(x);
         }
         sfpi::vFloat denom = u + 1.0f;
         denom = denom * denom + 1.0f;
@@ -107,30 +115,31 @@ inline void calculate_mish() {
         v_if(x >= SAT_HI) { result = x; }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        return result;
     }
+};
+
+// Math of op::Mish on Dest and SrcS: without APPROXIMATION_MODE, the F32 layout takes the fp32 exponential and a
+// second Newton step.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Mish<APPROXIMATION_MODE>, LAYOUT> {
+    using type = MishMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Mish of a Dest span in place; call mish_init with the same template arguments first.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_mish() {
+    SfpuDestOp<MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
+// Programs the constants of MishMath: the exp coefficients depend on both template arguments.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void mish_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // 2.0 for u + 2, 1 - 2 / d and the Newton steps.
-    sfpi::vConstFloatPrgm0 = 2.0f;
-    if constexpr (is_fp32_dest_acc_en && !APPROXIMATION_MODE) {
-        // _mish_exp_fp32_ coefficients.
-        sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
-        sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
-        sfpi::vConstFloatPrgm3 = 4.99999851e-1f;
-    } else {
-        // _mish_exp_21f_ coefficients.
-        sfpi::vConstFloatPrgm1 = EXP_21F_BF16_C0;
-        sfpi::vConstFloatPrgm2 = EXP_21F_BF16_C1;
-        sfpi::vConstFloatPrgm3 = EXP_21F_BF16_C2;
-    }
+    MishMath<APPROXIMATION_MODE, is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

@@ -61,16 +61,7 @@ struct SrcsLayout {
                                                                                : p_sfpu::sfpmem::FP16B;
 };
 
-/**
- * @brief CRTP base of a SrcS op: the SFPU-thread pipeline that unpacks L1_INPUTS inputs from L1 into SrcS, runs the
- *        op and packs the result to L1. Op supplies Layout, calculate() and optionally init_op() and
- *        hw_clears_valids.
- *
- * @tparam Op: The op type deriving from this base.
- * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
- * @note The functions are defined in llk_sfpu_srcs_api.h; include it to use them. Call init() once, then unpack()
- *       and pack() to set the L1 buffers and run() for the tiles in them.
- */
+/** @brief CRTP base of a SrcS op: unpack L1_INPUTS (1/2) inputs from L1 into SrcS, run the op, pack to L1. */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
     static_assert(L1_INPUTS == 1 || L1_INPUTS == 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
@@ -103,8 +94,9 @@ struct SfpuSrcsOpBase<Op, 1> : SfpuSrcsOpCommon<Op> {
     // Set the L1 buffer unpacker 2 unpacks the input from.
     static void unpack(const std::uint32_t l1_addr_16B, const DataFormat l1_format);
 
-    // Unpack, run the op and pack num_tiles consecutive tiles of the buffers unpack() and pack() set.
-    static void run(const std::uint32_t num_tiles = 1);
+    // Unpack, run the op and pack num_tiles consecutive tiles; params are the op's run-time values.
+    template <typename... Params>
+    static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
 
 // Both inputs share the L1 format.
@@ -122,38 +114,44 @@ struct SfpuSrcsOpBase<Op, 2> : SfpuSrcsOpCommon<Op> {
     static void unpack(
         const std::uint32_t l1_in0_addr_16B, const std::uint32_t l1_in1_addr_16B, const DataFormat l1_format);
 
-    static void run(const std::uint32_t num_tiles = 1);
+    template <typename... Params>
+    static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
 
-/**
- * @brief SrcS op type: out = MATH(inputs...) over one slice, for any math policy. An op specializes this type next
- *        to its math for a LoadMacro version and declares it with @ref srcs_has_loadmacro.
- *
- * @tparam MATH: Math policy; MATH::value_type is the vector type its inputs load into.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
- * @note Call init() once before the first tile.
- */
-template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+/** @brief SrcS op type: out = MATH(inputs...) over one slice; specialize it next to the math for LoadMacro. */
+template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SfpuSrcsOp {
     static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
 };
 
-template <typename MATH, sfpi::DataLayout LAYOUT>
-struct SfpuSrcsOp<MATH, LAYOUT, SfpuImpl::Sfpi>
-    : SfpuSrcsOpBase<SfpuSrcsOp<MATH, LAYOUT, SfpuImpl::Sfpi>, math_arity<MATH>> {
+template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout OUT_LAYOUT>
+struct SfpuSrcsOp<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>
+    : SfpuSrcsOpBase<SfpuSrcsOp<MATH, LAYOUT, SfpuImpl::Sfpi, OUT_LAYOUT>, math_arity<MATH>> {
     using Layout = SrcsLayout<LAYOUT>;
+    using OutLayout = SrcsLayout<OUT_LAYOUT>;
+    static_assert(Layout::is_32bit == OutLayout::is_32bit, "SrcS has one width per kernel");
     static_assert(
         std::is_same_v<typename MATH::value_type, layout_value_t<LAYOUT>>,
         "this SFPU op does not take tiles of this SrcS layout");
 
-    sfpi_inline static void calculate() { calculate(std::make_index_sequence<math_arity<MATH>>{}); }
+    static void init_op() {
+        if constexpr (detail::has_init_op<MATH>) {
+            MATH::init_op();
+        }
+    }
+
+    template <typename... Params>
+    sfpi_inline static void calculate(const Params... params) {
+        calculate(std::make_index_sequence<math_arity<MATH>>{}, params...);
+    }
 
 private:
-    template <std::size_t... INPUT>
-    sfpi_inline static void calculate(std::index_sequence<INPUT...>) {
-        using Operand = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
-        calculate_operands<MATH, Layout::ops>(Operand{Layout::out}, Operand{Layout::input(static_cast<int>(INPUT))}...);
+    template <std::size_t... INPUT, typename... Params>
+    sfpi_inline static void calculate(std::index_sequence<INPUT...>, const Params... params) {
+        using Input = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, layout_value_t<LAYOUT>>>;
+        using Output = SfpuOperand<SfpuReg::SrcS, SfpiFormat<OUT_LAYOUT, layout_value_t<OUT_LAYOUT>>>;
+        calculate_operands<MATH, Layout::ops>(
+            math_setup<MATH>(params...), Output{OutLayout::out}, Input{Layout::input(static_cast<int>(INPUT))}...);
     }
 };
 
@@ -166,51 +164,71 @@ template <sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
 
 /**
- * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
- *
- * @tparam OP: Op tag (ckernel::op).
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the slices, see @ref srcs_layout.
- * @tparam IMPL: Sfpi or LoadMacro, see @ref resolve_sfpu_impl.
+ * @brief SrcS layout the result of @p OP on @p MATH_LAYOUT is stored with. An Int32 result is sign-magnitude in SrcS:
+ *        the op must state it as SM32 (an I32 math would store two's-complement words the packer misreads).
  */
-template <typename OP, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi>
+template <typename OP, sfpi::DataLayout MATH_LAYOUT>
+struct srcs_out_layout_of {
+    static constexpr sfpi::DataLayout stated = op_out_layout<OP, MATH_LAYOUT>;
+    static_assert(
+        stated != sfpi::DataLayout::I32 || detail::out_is_word_of<math_for<OP, MATH_LAYOUT>>,
+        "an Int32 result in SrcS is sign-magnitude: state it as SM32");
+    static constexpr sfpi::DataLayout value = register_layout<stated>;
+};
+template <typename OP, sfpi::DataLayout MATH_LAYOUT>
+inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, MATH_LAYOUT>::value;
+
+/** @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout. */
+template <
+    typename OP,
+    sfpi::DataLayout LAYOUT,
+    SfpuImpl IMPL = SfpuImpl::Sfpi,
+    sfpi::DataLayout OUT_LAYOUT = srcs_out_layout<OP, srcs_math_layout<LAYOUT>>>
 using srcs_op_t = SfpuSrcsOp<
     math_for_t<OP, srcs_math_layout<LAYOUT>>,
     LAYOUT,
-    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>()>;
+    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>(),
+    OUT_LAYOUT>;
 
 /**
  * @brief SrcS op type whose first input is a Dest tile: out = MATH(dest, in), in from L1, out to L1.
  *
- * @tparam MATH: Two-input float math policy.
- * @tparam LAYOUT: SFPLOAD/SFPSTORE format of the SrcS slices.
- * @tparam DEST_LAYOUT: SFPLOAD format of the Dest tile.
  * @note The SFPU thread must hold the Dest loan (_llk_tile_regs_borrow_) around run().
  */
-template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
-struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT>, 1 /*L1_INPUTS*/> {
+template <typename MATH, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT, sfpi::DataLayout OUT_LAYOUT>
+struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT, OUT_LAYOUT>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
-    static_assert(math_arity<MATH> == 2, "this SrcS op takes one Dest tile and one input from L1");
+    using OutLayout = SrcsLayout<OUT_LAYOUT>;
+    static_assert(Layout::is_32bit == OutLayout::is_32bit, "SrcS has one width per kernel");
     static_assert(
         std::is_same_v<typename MATH::value_type, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<DEST_LAYOUT>, sfpi::vFloat>,
         "a Dest input is supported for float ops: Int32 is encoded differently in Dest and SrcS");
 
-    // One slice; dest_step is the SFPI step of its first row in the lent Dest section.
-    sfpi_inline static void calculate(const int dest_step) {
-        using Srcs = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-        using Dest = SfpuOperand<SfpuReg::Dest, SfpiFormat<DEST_LAYOUT, sfpi::vFloat>>;
-        calculate_operands<MATH, Layout::ops>(Srcs{Layout::out}, Dest{dest_step}, Srcs{Layout::input(0)});
+    static void init_op() {
+        if constexpr (detail::has_init_op<MATH>) {
+            MATH::init_op();
+        }
     }
 
-    // Run the op on Dest tile dst_index and one tile of the buffers unpack() and pack() set. DST_SYNC and DST_ACCUM
-    // (true for a 32-bit Dest) bound the Dest index.
-    template <DstSync DST_SYNC, bool DST_ACCUM>
-    static void run(const std::uint32_t dst_index);
+    // One slice; dest_step is the SFPI step of its first row in the lent Dest section.
+    template <typename... Params>
+    sfpi_inline static void calculate(const int dest_step, const Params... params) {
+        using Srcs = SfpuOperand<SfpuReg::SrcS, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Dest = SfpuOperand<SfpuReg::Dest, SfpiFormat<DEST_LAYOUT, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::SrcS, SfpiFormat<OUT_LAYOUT, layout_value_t<OUT_LAYOUT>>>;
+        calculate_operands<MATH, Layout::ops>(
+            math_setup<MATH>(params...), Output{OutLayout::out}, Dest{dest_step}, Srcs{Layout::input(0)});
+    }
+
+    // Run the op on Dest tile dst_index and one tile of the L1 buffers; DST_ACCUM is true for a 32-bit Dest.
+    template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
+    static void run(const std::uint32_t dst_index, const Params... params);
 };
 
-/** @brief The @ref SfpuSrcsDestOp of an op tag. */
+/** @brief The @ref SfpuSrcsDestOp of an op tag; the result is stored with @ref op_out_layout of the op. */
 template <typename OP, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
-using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT>;
+using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT, srcs_out_layout<OP, LAYOUT>>;
 
 }  // namespace ckernel::sfpu

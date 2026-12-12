@@ -36,6 +36,8 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_log.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -128,49 +130,48 @@ sfpi_inline sfpi::vFloat calculate_log1p_fp32(sfpi::vFloat a) {
     return r;
 }
 
+// Log1p math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds the result to bfloat16.
+template <bool IS_FP32>
+struct Log1pMath {
+    using value_type = sfpi::vFloat;
+
+    // The constants of log, which log1p reads too.
+    static void init_op() { LogMath<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, IS_FP32>::init_op(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat result = calculate_log1p_fp32<IS_FP32>(x);
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+// Math of op::Log1p on Dest and SrcS: the fp32 polynomial on the F32 layout, else the bfloat16 one.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Log1p, LAYOUT> {
+    using type = Log1pMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
 /**
+ * @brief Log1p of a Dest span in place; call @ref log1p_init first.
  * @tparam APPROXIMATION_MODE Ignored
  * @tparam FAST_APPROX Ignored
- * @tparam is_fp32_dest_acc_en If true, DEST registers are fp32, and output does not need to be rounded to bfloat16
- * @tparam ITERATIONS Number of iterations for given face
  */
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_log1p() {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat result = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<Log1pMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 /**
+ * @brief Resets the counters and programs the constants of Log1pMath<is_fp32_dest_acc_en>.
  * @tparam APPROXIMATION_MODE Ignored
  * @tparam FAST_APPROX Ignored
- * @tparam is_fp32_dest_acc_en If true, DEST registers are fp32, and output does not need to be rounded to bfloat16
  */
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log1p_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
-    const float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
-    // e represents k << 23 rather than k, so pre-fold the 2^(-23) factor into
-    // the constant used for the final exponent contribution.
-    sfpi::vConstFloatPrgm0 = LOG_TWO * TWO_TO_M23;
-
-    if constexpr (is_fp32_dest_acc_en) {
-        // Stored separately because the tuned fp32 m^3 and m^4 coefficients are
-        // no longer the shared exact 1/3 and -1/4 values used in the bf16 path.
-        sfpi::vConstFloatPrgm1 = -0x1.00001ap-2f;
-        sfpi::vConstFloatPrgm2 = 0x1.555572p-2f;
-    } else {
-        // Horner coefficients used by bf16 polynomial
-        sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
-        sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
-    }
+    Log1pMath<is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace sfpu

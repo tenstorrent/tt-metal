@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel::sfpu {
 
@@ -101,47 +104,51 @@ sfpi_inline sfpi::vFloat _sfpu_neg_exp_f32_(sfpi::vFloat val) {
     return result;
 }
 
-// mul_a * mul_b + addend (MAD)
-template <bool is_fp32_dest_acc_en>
-sfpi_inline void _xielu_mad_(sfpi::vFloat mul_a, sfpi::vFloat mul_b, sfpi::vFloat addend) {
-    sfpi::vFloat result = mul_a * mul_b + addend;
-    if constexpr (!is_fp32_dest_acc_en) {
-        result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-    }
-    sfpi::dst_reg[0] = result;
-}
+// xIELU math policy (https://arxiv.org/abs/2411.13010), beta = 0.5: x > 0: alpha_p * x * x + beta * x;
+// x < 0: alpha_n * (expm1(minimum(x, eps)) - x) + beta * x. IS_FP32 false rounds the result to bfloat16.
+template <bool IS_FP32>
+struct XieluMath {
+    using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
 
-/*
- * This function implements the xIELU (Expanded Integral of ELU) activation function,
- * a trainable piecewise function with learnable alpha_p and alpha_n parameters.
- * based on "Deriving Activation Functions Using Integration"
- *
- * @see "Deriving Activation Functions Using Integration" (https://arxiv.org/abs/2411.13010)
- *
- * @param x : The input tensor
- * @param alpha_p : The positive alpha parameter
- * @param alpha_n : The negative alpha parameter
- *
- * Positive input
- * if x > 0 :  alpha_p * x * x + beta * x
- * Negative input
- * if x < 0 : alpha_n * expm1(minimum(x, eps)) - alpha_n * x + beta * x
- *        --> alpha_n * (expm1(minimum(x, eps)) - x) + beta * x
- */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
     // Quasar deviation: alpha_p, alpha_n and beta * x are materialised in each branch rather than held
     // across the loop. Held live beside the _sfpu_neg_exp_f32_ temporaries they exceed the LReg file at
     // -O2 (the metal JIT's level; -O3 happened to fit), a hard "too few lregs" compile error.
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+    struct Setup {
+        std::uint32_t param0;
+        std::uint32_t param1;
+    };
+
+    // The constants _sfpu_neg_exp_f32_ and the branch tests read.
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.4426950408889634f;   // 1/ln(2)
+        sfpi::vConstFloatPrgm1 = -1e-6f;                // eps value
+        sfpi::vConstFloatPrgm2 = -0.0000009999995427f;  // expm1(eps)
+    }
+
+    // param0 / param1: alpha_p and alpha_n as fp32 bit patterns.
+    sfpi_inline static Setup setup(const std::uint32_t param0, const std::uint32_t param1) { return {param0, param1}; }
+
+    // mul_a * mul_b + addend in one SFPMAD, rounded to bfloat16 unless IS_FP32.
+    sfpi_inline static sfpi::vFloat mad(sfpi::vFloat mul_a, sfpi::vFloat mul_b, sfpi::vFloat addend) {
+        sfpi::vFloat result = mul_a * mul_b + addend;
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+
+    // Operand form: each of the four branches stores its own result.
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
+        sfpi::vFloat x = input.load(index);
         v_if(x > 0.0f) {  // positive
-            sfpi::vFloat alpha_p = Converter::as_float(param0);
-            _xielu_mad_<is_fp32_dest_acc_en>(alpha_p * x, x, 0.5f * x);
+            sfpi::vFloat alpha_p = Converter::as_float(setup.param0);
+            output.store_noinc(index, mad(alpha_p * x, x, 0.5f * x));
         }
         v_elseif(x >= sfpi::vConstFloatPrgm1) {  // very small negative
             sfpi::vFloat exp_term = sfpi::vConstFloatPrgm2 - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            output.store_noinc(index, mad(Converter::as_float(setup.param1), exp_term, 0.5f * x));
         }
         v_elseif(x > -0.5f) {  // moderate negative region
             // For small x >- 0.5: use Taylor series to avoid cancellation
@@ -159,23 +166,59 @@ inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
                                         8.333188481628894805908203125e-3f,
                                         1.400390756316483020782470703125e-3f,
                                         1.99588379473425447940826416015625e-4f);
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            output.store_noinc(index, mad(Converter::as_float(setup.param1), exp_term, 0.5f * x));
         }
         v_else {  // large negative
             sfpi::vFloat exp_term = _sfpu_neg_exp_f32_(x) - 1.0f - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(Converter::as_float(param1), exp_term, 0.5f * x);
+            output.store(index, mad(Converter::as_float(setup.param1), exp_term, 0.5f * x));
         }
         v_endif;
+    }
+};
+
+/** @brief Math of op::Xielu on Dest and SrcS; values: alpha_p, alpha_n as fp32 bit patterns. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Xielu, LAYOUT> {
+    using type = XieluMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// xIELU of a Dest span in place; param0 / param1 are alpha_p / alpha_n as fp32 bit patterns. Call xielu_init first.
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_xielu(const std::uint32_t param0, const std::uint32_t param1) {
+    using Math = XieluMath<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<Math>(param0, param1);
+    // Own loop: the row is long and the shared Dest loop would unroll it.
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest xIELU op type: the loop of @ref calculate_xielu, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<XieluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<XieluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { XieluMath<IS_FP32>::init_op(); }
+    static void calculate(const std::uint32_t param0, const std::uint32_t param1) {
+        calculate_xielu<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(param0, param1);
+    }
+};
+
 template <bool APPROXIMATION_MODE>
 void xielu_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.4426950408889634f;   // 1/ln(2)
-    sfpi::vConstFloatPrgm1 = -1e-6f;                // eps value
-    sfpi::vConstFloatPrgm2 = -0.0000009999995427f;  // expm1(eps)
+    // The constants do not depend on the register width.
+    XieluMath<false /*IS_FP32*/>::init_op();
 }
 
 }  // namespace ckernel::sfpu

@@ -14,21 +14,13 @@
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// Full-precision reciprocal square root of a positive floating point value x, ported from the
-// Blackhole SQRT_23-bits algorithm (Kokosiński, Z., Gepner, P., Moroz, L. et al. "Fast and accurate
-// approximation algorithms for computing floating point square root", Numerical Algorithms (2024),
-// https://doi.org/10.1007/s11075-024-01932-7).
-//
-// Relies on the program constants set by _init_rsqrt_:
-//   vConstIntPrgm0   -> initial magic seed (0x5f1110a0)
-//   vConstFloatPrgm1 -> 2.2825186f
-//   vConstFloatPrgm2 -> 2.2533049f
-// Uses only portable sfpi ops (int subtract, fp mul/add, addexp, reinterpret), so no sign-magnitude
-// idioms that would misbehave on Quasar.
+// Full-precision 1 / sqrt(x) by SQRT_23-bits (https://doi.org/10.1007/s11075-024-01932-7), constants from _init_rsqrt_.
 sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i);
@@ -59,8 +51,7 @@ sfpi_inline sfpi::vFloat _sfpu_rsqrt_body_(const sfpi::vFloat x) {
     return y;
 }
 
-// Programs vConstIntPrgm0/vConstFloatPrgm1/vConstFloatPrgm2, the seed and refinement constants read
-// only by the full-precision path.
+// Programs the seed (vConstIntPrgm0) and refinement constants (vConstFloatPrgm1/2) of the full-precision path.
 template <bool APPROXIMATION_MODE>
 inline void _init_rsqrt_() {
     if constexpr (!APPROXIMATION_MODE) {
@@ -70,26 +61,29 @@ inline void _init_rsqrt_() {
     }
 }
 
-/**
- * @brief Compute the reciprocal square root (1/sqrt(x)) in-place over a Dest tile.
- *
- * Quasar exposes exactly two implementations: an approximate rsqrt from the HW nonlinear lookup
- * table (approx_recip(approx_sqrt(x))), and a full-precision fp32 result via the SQRT_23-bits
- * algorithm (@ref _sfpu_rsqrt_body_, ported from Blackhole). The LUT is already ~1 ULP once the
- * result lands in a bf16 Dest, so the accurate path only runs for a 32-bit Dest in non-approximate
- * mode; every bf16 case (and any explicit approx request) uses the LUT alone.
- *
- * Template-argument order mirrors the Blackhole/Wormhole calculate_rsqrt so the shared
- * hw/inc/api compute layer can call it without an arch fork.
- *
- * @tparam APPROXIMATION_MODE: Force the LUT-only path (skip the SQRT_23-bits refinement), values = <true/false>
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
- * @tparam EN_32BIT_DEST: is_fp32_dest_acc_en; when true and not APPROXIMATION_MODE, run the
- *         full-precision SQRT_23-bits path for a 32-bit Dest result.
- * @tparam FAST_APPROX: ABI-parity shim; must be false (enforced by static_assert).
- * @note Call @ref rsqrt_init with matching template args first — it programs the SQRT_23-bits seed /
- *       refinement constants that @ref _sfpu_rsqrt_body_ reads.
- */
+/** @brief 1 / sqrt(x) math: _sfpu_rsqrt_body_ on a 32-bit register without APPROXIMATION_MODE, else SFPNONLINEAR. */
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
+struct RsqrtMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_rsqrt_<APPROXIMATION_MODE>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
+        if constexpr (!EN_32BIT_DEST || APPROXIMATION_MODE) {
+            return sfpi::approx_recip(sfpi::approx_sqrt(val));
+        } else {
+            return _sfpu_rsqrt_body_(val);
+        }
+    }
+};
+
+/** @brief Math of op::Rsqrt on Dest and SrcS. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Rsqrt<APPROXIMATION_MODE>, LAYOUT> {
+    using type = RsqrtMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// 1 / sqrt(x) of a Dest span in place; template order as on Blackhole. Call rsqrt_init<APPROXIMATION_MODE> first.
 template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -97,28 +91,13 @@ template <
     bool FAST_APPROX /*maybe_unused*/ = false>
 inline void calculate_rsqrt() {
     static_assert(!FAST_APPROX, "Non-default FAST_APPROX (true) not supported in Quasar rsqrt");
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];  // load x from dest (SFPLOAD)
-
-        sfpi::vFloat result;
-        if constexpr (!EN_32BIT_DEST || APPROXIMATION_MODE) {
-            result = sfpi::approx_recip(sfpi::approx_sqrt(val));
-        } else {
-            result = _sfpu_rsqrt_body_(val);
-        }
-
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<RsqrtMath<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
-// Signature mirrors Blackhole/Wormhole rsqrt_init (<APPROXIMATION_MODE>); the init
-// itself does not depend on the Dest width, so no fp32 template arg is threaded here.
+// The init does not depend on the Dest width.
 template <bool APPROXIMATION_MODE>
 void rsqrt_init() {
     llk_math_eltwise_unary_sfpu_init<SfpuType::rsqrt>();
-    // Program the SQRT_23-bits seed / refinement constants the full-precision rsqrt reads.
     _init_rsqrt_<APPROXIMATION_MODE>();
 }
 

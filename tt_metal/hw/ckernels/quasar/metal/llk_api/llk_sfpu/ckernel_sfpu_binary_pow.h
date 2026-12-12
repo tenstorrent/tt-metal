@@ -4,12 +4,17 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 
 using namespace sfpi;
@@ -17,38 +22,15 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
-/**
- * @brief Computes base raised to the power of pow (base**pow)
- *
- * This function implements binary exponentiation using a polynomial approximation algorithm
- * based on "Simple Multiple Precision Algorithms for Exponential Functions [Tips & Tricks]"
- * by Moroz et al. 2022 (https://doi.org/10.1109/MSP.2022.3157460).
- * More specifically, it is the implementation of the `exp_21f` algorithm described in Section 5
- *
- * @param base The base value (sfpi::vFloat vector), can be any floating point number
- * @param pow The exponent/power value (sfpi::vFloat vector), can be any floating point number
- *
- * @return sfpi::vFloat Result of base**pow
- *
- * Special Cases:
- * - base = 0, pow > 0: Returns 0
- * - base = 0, pow < 0: Returns NaN (undefined)
- * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
- * - base < 0, pow = non-integer: Returns NaN (complex result)
- * - Overflow/underflow: Clamped to appropriate limits
- *
- * Parity limit: the odd/even test below converts pow through vSMag16, which saturates at
- * +/-32767, so any larger |pow| reads as non-integer and a negative base returns NaN
- * where the true result is finite: (-1)**40000 gives NaN rather than 1. The inline claim
- * that "large powers will approach 0/Inf" does not hold when |base| == 1.
- *
- * @note This function assumes that the programmable constants are set to the following values:
- * - vConstFloatPrgm0 = 1.4426950408889634f;
- * - vConstFloatPrgm1 = -127.0f;
- *
- * @see Moroz et al. 2022 - "Simple Multiple Precision Algorithms for Exponential Functions"
- *      ( https://doi.org/10.1109/MSP.2022.3157460 )
- */
+// base ** pow by exp_21f (https://doi.org/10.1109/MSP.2022.3157460); reads vConstFloatPrgm0 = 1 / ln(2), Prgm1 = -127.
+// Special cases:
+//   base = 0, pow > 0: 0
+//   base = 0, pow < 0: NaN
+//   base < 0, integer pow: signed result (negative for an odd pow)
+//   base < 0, non-integer pow: NaN
+//   overflow / underflow: clamped
+// Parity limit: the parity test converts pow through vSMag16, which saturates at +-32767, so a larger |pow| reads as
+// non-integer and a negative base gives NaN where the true result is finite: (-1) ** 40000 gives NaN, not 1.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
@@ -172,40 +154,20 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     return y;
 }
 
-/**
- * @brief base**pow on an fp32 DST.
- *
- * Same two-step log2/exp2 shape as _sfpu_binary_power_21f_, but with a wider log. The
- * zero-base block below is fp32-only: _sfpu_binary_power_21f_ still carries the original
- * one verbatim, so on a bf16 DST pow(0, NaN) returns +0 and pow(0, pow < 0) writes NaN.
- * See #53922, deferred there on tt-llk#675.
- *
- * @param base The base value (sfpi::vFloat vector), can be any floating point number
- * @param pow The exponent/power value (sfpi::vFloat vector), can be any floating point number
- *
- * @return sfpi::vFloat Result of base**pow
- *
- * @note Two consumers, both via _sfpu_binary_power_: calculate_sfpu_binary_pow, and
- * calculate_rpow, which passes its scalar as `base`. So ttnn.rpow(y, 0.0) is pow(0, y)
- * and the zero-base semantics below apply to it too.
- *
- * Special Cases:
- * - base = +/-0, pow > 0: Returns +/-0 for finite pow, preserving the base sign only for odd integer pow; +inf returns
- * +0
- * - base = +/-0, pow < 0: Returns +/-inf for finite pow, preserving the base sign only for odd integer pow; -inf
- * returns +inf
- * - base = +/-0, pow = +/-0: Returns 1
- * - base = +/-0, pow = +/-NaN: Returns NaN
- * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
- * - base < 0, pow = non-integer: Returns NaN (complex result)
- * - Overflow/underflow: Clamped to appropriate limits
- *
- * Parity limit: the same vSMag16 saturation described on _sfpu_binary_power_21f_ above.
- * In this body it also costs the zero-base sign: a -0 base loses it for odd pow in
- * 32767 < |pow| < 2**24, because the saturated pow reads as non-integer and the
- * negative-base branch overwrites y with a positive NaN before the fills below copy its
- * sign. A +0 base is unaffected, and the magnitude stays correct throughout.
- */
+// base ** pow on a 32-bit register. Also the body of calculate_rpow, which passes its scalar as base: ttnn.rpow(y, 0.0)
+// is pow(0, y) and takes the zero-base cases below. The zero-base block is fp32-only: the bf16 body still returns +0
+// for pow(0, NaN) and NaN for pow(0, pow < 0) (#53922, deferred there on tt-llk#675).
+// Special cases:
+//   base = +-0, pow > 0: +-0 for a finite pow, with the base sign only for an odd integer pow; pow = +inf gives +0
+//   base = +-0, pow < 0: +-inf for a finite pow, with the base sign only for an odd integer pow; pow = -inf gives +inf
+//   base = +-0, pow = +-0: 1
+//   base = +-0, pow = NaN: NaN
+//   base < 0, integer pow: signed result (negative for an odd pow)
+//   base < 0, non-integer pow: NaN
+//   overflow / underflow: clamped
+// Parity limit as in the bf16 body. Here it also costs the zero-base sign: a -0 base loses it for an odd pow in
+// 32767 < |pow| < 2**24, because the saturated pow reads as non-integer and the negative-base branch overwrites y with
+// a positive NaN before the zero-base fills copy its sign. A +0 base is unaffected; the magnitude stays correct.
 sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat pow) {
     // The algorithm works in two steps:
     // 1) Compute log2(base)
@@ -392,31 +354,73 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_<true>(sfpi::vFloat base, sfpi::vFlo
     return _sfpu_binary_power_f32_(base, pow);
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
-inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+/** @brief Two-tile power math policy (inputs: base, exponent), shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct BinaryPowMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;
+        sfpi::vConstFloatPrgm1 = -127.0f;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat base, sfpi::vFloat pow) {
+        return _sfpu_binary_power_<IS_FP32>(base, pow);
+    }
+};
+
+/** @brief Math of op::BinaryPow on Dest and SrcS; a 32-bit layout takes the fp32 body. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryPow, LAYOUT> {
+    using type = BinaryPowMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// base ** exponent over two Dest tiles into a third; call sfpu_binary_pow_init first.
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sfpu_binary_pow(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr uint dst_tile_size_sfpi = 32;
-    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
-    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
-    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+    using Math = BinaryPowMath<is_fp32_dest_acc_en>;
+    const auto setup = math_setup<Math>();
 
-    // Unroll is perf-neutral on BH. Only unrolled in WH_B0.
+    // Not unrolled, unlike the shared Dest loop (unroll is perf-neutral on BH, only WH_B0 unrolls).
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[in0_offset];
-        sfpi::vFloat in1 = sfpi::dst_reg[in1_offset];
-
-        sfpi::vFloat result = _sfpu_binary_power_<is_fp32_dest_acc_en>(in0, in1);
-
-        sfpi::dst_reg[out_offset] = result;
+        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest power op type: the loop of calculate_sfpu_binary_pow, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { BinaryPowMath<IS_FP32>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        calculate_sfpu_binary_pow<false /*APPROXIMATION_MODE*/, ITERATIONS, IS_FP32, LAYOUT>(
+            dst_index_in0, dst_index_in1, dst_index_out);
+    }
+};
+
 template <bool APPROXIMATION_MODE>
 inline void sfpu_binary_pow_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;
-    sfpi::vConstFloatPrgm1 = -127.0f;
+    // The constants do not depend on the register width.
+    BinaryPowMath<true /*IS_FP32*/>::init_op();
 }
 
 }  // namespace sfpu

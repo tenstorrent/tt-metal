@@ -5,11 +5,14 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_dest.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
 
 using namespace sfpi;
 
@@ -18,12 +21,10 @@ namespace sfpu {
 
 inline void sign_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_sign(const uint /*exponent_size_8*/) {
-// All params are in FP16 format
-#pragma GCC unroll 0
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief Sign math policy (-1, 0 or +1), shared by Dest and SrcS. */
+struct SignMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
         // copysgn stamps v's sign bit onto 1.0, which is exactly the v < 0 arm. Only the
         // zero case is left for a branch, so the v_elseif and its predicate-complement
         // disappear.
@@ -31,10 +32,41 @@ inline void calculate_sign(const uint /*exponent_size_8*/) {
         // SFPSETCC is unspecified for -0.0 (VectorUnit.md), so a bare compare can miss it.
         v_if(sfpi::abs(v) == 0.0F) { res = 0.0f; }
         v_endif;
-        sfpi::dst_reg[0] = res;
+        return res;
+    }
+};
+
+/** @brief Math of op::Sign on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sign, LAYOUT> {
+    using type = SignMath;
+};
+
+// Sign of a Dest span in place; the argument is unused. Not unrolled.
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_sign(const std::uint32_t /*exponent_size_8*/) {
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    const auto setup = math_setup<SignMath>();
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<SignMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest sign op type: the loop of @ref calculate_sign, not unrolled. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate() {
+        calculate_sign<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(0 /*exponent_size_8, unused*/);
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

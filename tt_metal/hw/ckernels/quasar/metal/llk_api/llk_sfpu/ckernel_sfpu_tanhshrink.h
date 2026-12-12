@@ -5,6 +5,8 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_tanh.h"
 #include "cmath_common.h"
 
@@ -23,15 +25,45 @@ inline constexpr bool tanhshrink_bf16_whole_tile = false;
 // tanh(|x|) = 2 / (1 + 2^(-2 log2(e) |x|)) - 1 with an accurate 2^g and Newton reciprocal.
 //
 // Instruction count: a float literal that is not exactly bf16 costs two SFPLOADI, so
-//  - tanhshrink_init() parks three coefficients per dtype in vConstFloatPrgm0..2 (free operands),
+//  - init_op() parks three coefficients per dtype in vConstFloatPrgm0..2 (free operands),
 //  - the other bf16 coefficients and the fp32 c5, c6 are bf16-exact (one SFPLOADI each),
-//  - bf16 declares Q2, Q3 and P0 before the loop, so they load once per call, not per row.
-template <bool is_fp32_dest_acc_en, int ITERATIONS>
-inline void calculate_tanhshrink() {
-    const sfpi::vFloat bq2 = 4.78515625e-02f, bq3 = -1.055908203125e-02f, bp0 = 6.2255859375e-02f;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+//  - bf16 keeps Q2, Q3 and P0 in its Setup, so they load once per call, not per row.
+
+/** @brief Tanhshrink math policy, shared by Dest and SrcS; IS_FP32 false rounds the result to bfloat16. */
+template <bool IS_FP32>
+struct TanhshrinkMath {
+    using value_type = sfpi::vFloat;
+
+    // Q2, Q3 and P0 of the bf16 polynomials, kept in registers across the rows; unset for fp32.
+    struct Setup {
+        sfpi::vFloat bq2;
+        sfpi::vFloat bq3;
+        sfpi::vFloat bp0;
+    };
+
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // Q0..Q2 of the fp32 small-|x| polynomial.
+            sfpi::vConstFloatPrgm0 = 3.333333134651184e-01f;
+            sfpi::vConstFloatPrgm1 = -1.3333125412464142e-01f;
+            sfpi::vConstFloatPrgm2 = 5.393417924642563e-02f;
+        } else {
+            // Q0, Q1 of the bf16 small-|x| polynomial and a1 of the large-|x| tanh polynomial.
+            sfpi::vConstFloatPrgm0 = 3.333e-01f;
+            sfpi::vConstFloatPrgm1 = -1.322e-01f;
+            sfpi::vConstFloatPrgm2 = 1.058f;
+        }
+    }
+
+    sfpi_inline static Setup setup() {
+        if constexpr (IS_FP32) {
+            return {};
+        } else {
+            return {4.78515625e-02f, -1.055908203125e-02f, 6.2255859375e-02f};
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply([[maybe_unused]] const Setup& setup, sfpi::vFloat x) {
         sfpi::vFloat ax = sfpi::setsgn(x, 0);  // |x|
 
         // --- small |x| path: tanhshrink(x) = x^3 * Q(x^2) ---
@@ -39,7 +71,7 @@ inline void calculate_tanhshrink() {
         // fp32: Q0..Q2 in vConstFloatPrgm0..2; bf16: Q0, Q1 in vConstFloatPrgm0..1.
         sfpi::vFloat u = x * x;
         sfpi::vFloat Q;
-        if constexpr (is_fp32_dest_acc_en) {
+        if constexpr (IS_FP32) {
             Q = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
                 u,
                 sfpi::vConstFloatPrgm0,
@@ -50,13 +82,13 @@ inline void calculate_tanhshrink() {
                 -2.50244140625e-03f,
                 4.177093505859375e-04f);
         } else {
-            Q = PolynomialEvaluator::eval(u, sfpi::vConstFloatPrgm0, sfpi::vConstFloatPrgm1, bq2, bq3);
+            Q = PolynomialEvaluator::eval(u, sfpi::vConstFloatPrgm0, sfpi::vConstFloatPrgm1, setup.bq2, setup.bq3);
         }
         sfpi::vFloat result = x * u * Q;  // default = small path
 
         // --- large |x| path: x - tanh(x) ---
         v_if(ax > sfpi::vFloat(1.0f)) {
-            if constexpr (is_fp32_dest_acc_en) {
+            if constexpr (IS_FP32) {
                 // Evaluate on |x| (tanhshrink is odd). Clamp |x| to 9 (tanh(9) rounds to 1.0 in fp32)
                 // so the saturation tail and +/-inf stay exact and t is bounded to [-26, -2.88].
                 sfpi::vFloat axc = sfpi::min(ax, 9.0f);
@@ -92,8 +124,8 @@ inline void calculate_tanhshrink() {
                 // tanh(|x|) via a degree-3 minimax fit on [1,3.3] (a1 in vConstFloatPrgm2).
                 // The poly crosses 1.0 monotonically near x~3.05 and stays >1 beyond, so the
                 // clamp to 1.0 holds the saturation tail exactly (including +/-inf).
-                sfpi::vFloat p =
-                    PolynomialEvaluator::eval(ax, bp0, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
+                sfpi::vFloat p = PolynomialEvaluator::eval(
+                    ax, setup.bp0, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
                 p = sfpi::min(p, 1.0f);
                 sfpi::vFloat tanhx = sfpi::copysgn(p, x);  // tanh(-x) = -tanh(x)
                 result = x - tanhx;
@@ -101,29 +133,30 @@ inline void calculate_tanhshrink() {
         }
         v_endif;
 
-        if constexpr (!is_fp32_dest_acc_en) {
+        if constexpr (!IS_FP32) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        return result;
     }
+};
+
+/** @brief Math of op::Tanhshrink on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tanhshrink, LAYOUT> {
+    using type = TanhshrinkMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Tanhshrink of a Dest span in place; call tanhshrink_init first.
+template <bool is_fp32_dest_acc_en, int ITERATIONS>
+inline void calculate_tanhshrink() {
+    SfpuDestOp<TanhshrinkMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void tanhshrink_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    if constexpr (is_fp32_dest_acc_en) {
-        // Q0..Q2 of the fp32 small-|x| polynomial.
-        sfpi::vConstFloatPrgm0 = 3.333333134651184e-01f;
-        sfpi::vConstFloatPrgm1 = -1.3333125412464142e-01f;
-        sfpi::vConstFloatPrgm2 = 5.393417924642563e-02f;
-    } else {
-        // Q0, Q1 of the bf16 small-|x| polynomial and a1 of the large-|x| tanh polynomial.
-        sfpi::vConstFloatPrgm0 = 3.333e-01f;
-        sfpi::vConstFloatPrgm1 = -1.322e-01f;
-        sfpi::vConstFloatPrgm2 = 1.058f;
-    }
+    TanhshrinkMath<is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

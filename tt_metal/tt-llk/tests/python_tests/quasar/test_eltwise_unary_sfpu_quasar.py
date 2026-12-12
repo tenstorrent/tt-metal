@@ -2611,8 +2611,8 @@ def test_eltwise_unary_sfpu_quasar(
     )
 
 
-# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+# Not multiples of four: the Dest sigmoid and silu op types take four rows per group, so these run their one-, two-
+# and three-row tail groups, alone (1, 2, 3) and after a full group (5, 6, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 

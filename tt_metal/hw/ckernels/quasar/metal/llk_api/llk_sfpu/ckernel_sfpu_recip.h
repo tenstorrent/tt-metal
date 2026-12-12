@@ -11,6 +11,8 @@
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -60,31 +62,33 @@ inline void _init_reciprocal_() {
     }
 }
 
+// Reciprocal math policy; the LUT is ~1 ULP in bf16, so Newton-Raphson refines only fp32 without APPROXIMATION_MODE.
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
+struct RecipMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
+        constexpr int max_iter = (!EN_32BIT_DEST || APPROXIMATION_MODE) ? 0 : 2;
+        return _sfpu_reciprocal_<max_iter>(val);
+    }
+};
+
+// Math of op::Recip on Dest and SrcS: Newton-Raphson on the F32 layout only.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Recip<APPROXIMATION_MODE>, LAYOUT> {
+    using type = RecipMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
+
 /**
- * @brief Compute the reciprocal (1/x) in-place over a Dest tile.
+ * @brief Reciprocal (1/x) of a Dest span in place.
  *
- * Quasar exposes exactly two implementations: an approximate reciprocal from the HW nonlinear
- * lookup table (sfpi::approx_recip), and a full-precision result that refines the LUT seed with
- * Newton-Raphson. The LUT is already ~1 ULP once the result lands in a bf16 Dest, so the Newton
- * path only runs for a 32-bit Dest in non-approximate mode; every bf16 case (and any explicit
- * approx request) uses the LUT alone.
- *
- * @tparam APPROXIMATION_MODE: Force the LUT-only path (skip Newton refinement), values = <true/false>
- * @tparam EN_32BIT_DEST: is_fp32_dest_acc_en; when true and not APPROXIMATION_MODE, run the
- *         Newton-Raphson refinement for a full-precision 32-bit Dest result.
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
- * @note Call @ref recip_init with matching template args first — it programs the Newton-Raphson
- *       constant (vConstFloatPrgm0) that @ref _sfpu_reciprocal_ refines with.
+ * @note Call @ref recip_init with the same template arguments first.
  */
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_reciprocal() {
-    constexpr int max_iter = (!EN_32BIT_DEST || APPROXIMATION_MODE) ? 0 : 2;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat val = sfpi::dst_reg[0];  // load x from dest (SFPLOAD)
-        sfpi::dst_reg[0] = _sfpu_reciprocal_<max_iter>(val);
-        sfpi::dst_reg++;
-    }
+    SfpuDestOp<RecipMath<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST /*maybe_unused*/>

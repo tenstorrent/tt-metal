@@ -3,9 +3,13 @@
 
 #pragma once
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
@@ -400,6 +404,198 @@ inline void quant_family(
         TT_SFPSTORE(p_sfpu::LREG0, OUT_FORMAT, ADDR_MOD_7, 0, out_offset + (d << 1));  // store result
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Op types
+//
+// op::Quant / op::Requant / op::Dequant on Int32, as compiled sfpi code. The kernels above keep their values in
+// LREGs between init and kernel, which compiled code cannot, so the op types program the three constants instead
+// and have their own init, QuantMath::init. The 8-bit formats are on the kernels above only.
+// ------------------------------------------------------------------------------------------------
+
+// Quant-family math policy (operand A, fp32 scale B). SIGN_MAGNITUDE_FORMAT: sign-magnitude Int32, else 2's complement.
+template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT>
+struct QuantMath {
+    // Operand A: fp32 for Quant, int32 for Requant / Dequant. The result is fp32 for Dequant only.
+    using value_type = std::conditional_t<OP == QuantVariant::Quant, sfpi::vFloat, sfpi::vInt>;
+    using result_type = std::conditional_t<OP == QuantVariant::Dequant, sfpi::vFloat, sfpi::vInt>;
+
+    // The init leaves: vConstFloatPrgm0 = RNE_MAGIC + zp_hi, vConstIntPrgm1 = bits(t) + QUANT_CLAMP_HI,
+    // vConstFloatPrgm2 = requant's input zero point or dequant's negated zero point (quant leaves it free).
+    static constexpr bool init_takes_values = true;
+
+    // Programs one constant; nothing may issue the cycle after SFPCONFIG.
+    template <typename Const, typename Value>
+    sfpi_inline static void program(const Const& constant, const Value value) {
+        constant = value;
+        __builtin_rvtt_sfpnop();
+    }
+
+    // Splits the fp32 zero point zp_bits and programs the bias and the upper clamp bound from it.
+    sfpi_inline static void rne_clamp_init(const std::uint32_t zp_bits) {
+        sfpi::vFloat zp = Converter::as_float(zp_bits);
+        // zp_hi = fl(zp + ZP_SPLIT) - ZP_SPLIT. The ulp at ZP_SPLIT is 4, so zp_hi is a multiple of 4.
+        sfpi::vFloat zp_hi = (zp + Converter::as_float(ZP_SPLIT_FP32)) - Converter::as_float(ZP_SPLIT_FP32);
+        // zp_lo = zp - zp_hi, then t = RNE_MAGIC - zp_lo.
+        sfpi::vFloat zp_lo = zp - zp_hi;
+        sfpi::vFloat t = Converter::as_float(RNE_MAGIC_FP32) - zp_lo;
+        // RNE_MAGIC + zp_hi, the addend of the rounding add.
+        program(sfpi::vConstFloatPrgm0, zp_hi + Converter::as_float(RNE_MAGIC_FP32));
+        // bits(t) + HI.
+        program(sfpi::vConstIntPrgm1, sfpi::as<sfpi::vInt>(t) + QUANT_CLAMP_HI);
+    }
+
+    /**
+     * @brief Programs the constants of the op type; SfpuDestOp::init() takes no values, so it cannot.
+     *
+     * @param zero_point: fp32 bit pattern of the zero point (Dequant expects the bits of -zero_point).
+     * @param out_zero_point: fp32 bit pattern of Requant's output zero point; ignored by Quant / Dequant.
+     * @note Redo after any op that writes vConstFloatPrgm0..2.
+     */
+    static void init(const std::uint32_t zero_point, [[maybe_unused]] const std::uint32_t out_zero_point = 0) {
+        if constexpr (OP == QuantVariant::Quant) {
+            // The zero point is split into the bias, which puts it after the round: q = RNE(A*B) + zp.
+            rne_clamp_init(zero_point);
+        } else if constexpr (OP == QuantVariant::Requant) {
+            // The input zero point is added before the round; the output zero point is split into the bias.
+            program(sfpi::vConstFloatPrgm2, sfpi::vFloat(Converter::as_float(zero_point)));
+            rne_clamp_init(out_zero_point);
+        } else if constexpr (OP == QuantVariant::Dequant) {
+            program(sfpi::vConstFloatPrgm2, sfpi::vFloat(Converter::as_float(zero_point)));
+        } else {
+            static_assert(quant_unhandled_variant<OP>, "QuantMath::init: unhandled QuantVariant");
+        }
+    }
+
+    // -bits(t), kept in a register across the rows. Dequant never rounds and leaves it unset.
+    struct Setup {
+        sfpi::vInt bias_neg;
+    };
+
+    sfpi_inline static Setup setup() {
+        if constexpr (OP == QuantVariant::Dequant) {
+            return {};
+        } else {
+            // The upper bound is bits(t) + HI.
+            sfpi::vInt t_bits = sfpi::vConstIntPrgm1 + (-QUANT_CLAMP_HI);
+            return {0 - t_bits};
+        }
+    }
+
+    // Operand A as fp32, rounded to nearest even.
+    sfpi_inline static sfpi::vFloat to_fp32(sfpi::vInt a) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(a), sfpi::RoundMode::NearestEven);
+        } else {
+            return sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(a), sfpi::RoundMode::NearestEven);
+        }
+    }
+
+    // Clamp of the biased fp32 value m down to a two's-complement int8.
+    sfpi_inline static sfpi::vInt clamp(const Setup& setup, sfpi::vFloat m) {
+        // Lower bound, bits(t) + LO, rebuilt every row: the second swap overwrites it. It does not read the add's
+        // result, so it fills the slot a 2-cycle op needs before SFPSWAP (TEN-4581).
+        sfpi::vFloat lo = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm1 + (QUANT_CLAMP_LO - QUANT_CLAMP_HI));
+        // min(m, hi), then max(m, lo), both compared as fp32.
+        m = sfpi::min(m, sfpi::vFloat(sfpi::vConstFloatPrgm1));
+        m = sfpi::max(m, lo);
+        return sfpi::as<sfpi::vInt>(m) + setup.bias_neg;  // bits(m) - bits(t)
+    }
+
+    sfpi_inline static result_type apply([[maybe_unused]] const Setup& setup, value_type a, sfpi::vFloat b) {
+        if constexpr (OP == QuantVariant::Dequant) {
+            sfpi::vFloat value = to_fp32(a);
+            // A + (-zp), then (A - zp) * B.
+            value = value + sfpi::vConstFloatPrgm2;
+            return value * b;
+        } else if constexpr (OP == QuantVariant::Quant) {
+            // One MAD, as on Blackhole: the product is added to the bias unrounded, so the single
+            // rounding the result sees is the magic-constant one. q = RNE(A*B) + zp.
+            sfpi::vInt result = clamp(setup, a * b + sfpi::vConstFloatPrgm0);
+            if constexpr (SIGN_MAGNITUDE_FORMAT) {
+                result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));  // 2's-comp -> sign-mag
+            }
+            return result;
+        } else if constexpr (OP == QuantVariant::Requant) {
+            sfpi::vFloat value = to_fp32(a);
+            value = value * b + sfpi::vConstFloatPrgm2;  // A*B + zp
+            sfpi::vInt result = clamp(setup, value + sfpi::vConstFloatPrgm0);
+            if constexpr (SIGN_MAGNITUDE_FORMAT) {
+                result = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(result));  // 2's-comp -> sign-mag
+            }
+            return result;
+        } else {
+            static_assert(quant_unhandled_variant<OP>, "QuantMath: unhandled QuantVariant");
+        }
+    }
+};
+
+// Math of op::Quant<TO>: F32 operand and scale, Int32 result in TO; a SrcS use must state SM32.
+// Call QuantMath::init first: init() takes no values, so it cannot program the zero point.
+template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
+struct math_for<op::Quant<TO>, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::F32 && (TO == sfpi::DataLayout::I32 || TO == sfpi::DataLayout::SM32),
+        QuantMath<QuantVariant::Quant, TO == sfpi::DataLayout::SM32>,
+        NoMath>;
+    static constexpr sfpi::DataLayout out_layout = TO;
+};
+
+// Math of op::Requant / op::Dequant, Dest only: Int32 operand (I32 or SM32), fp32 scale tile.
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Requant, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        QuantMath<QuantVariant::Requant, LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+};
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Dequant, LAYOUT> {
+    using type = std::conditional_t<
+        LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+        QuantMath<QuantVariant::Dequant, LAYOUT == sfpi::DataLayout::SM32>,
+        NoMath>;
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
+};
+
+/** @brief Dest quant-family op type: index-walked rows, operand A and scale B in their own layouts. No init_op. */
+template <
+    QuantVariant OP,
+    bool SIGN_MAGNITUDE_FORMAT,
+    sfpi::DataLayout LAYOUT,
+    int ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE,
+    sfpi::DataLayout OUT_LAYOUT>
+struct SfpuDestOp<QuantMath<OP, SIGN_MAGNITUDE_FORMAT>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
+    : SfpuDestOpBase<
+          SfpuDestOp<QuantMath<OP, SIGN_MAGNITUDE_FORMAT>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
+          2 /*ARITY*/> {
+    static_assert(
+        LAYOUT == (OP == QuantVariant::Quant ? sfpi::DataLayout::F32 : sfpi::DataLayout::I32) &&
+            OUT_LAYOUT == (OP == QuantVariant::Dequant ? sfpi::DataLayout::F32 : sfpi::DataLayout::I32),
+        "a Dest quant-family op loads operand A as F32 (Quant) or I32, and stores F32 (Dequant) or I32");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        using Math = QuantMath<OP, SIGN_MAGNITUDE_FORMAT>;
+        using InputA = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, typename Math::value_type>>;
+        using InputB = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<OUT_LAYOUT, typename Math::result_type>>;
+        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+        calculate_operands<Math, ITERATIONS>(
+            math_setup<Math>(),
+            Output{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
+            InputA{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
+            InputB{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
+        if constexpr (ITERATIONS == 1) {
+            // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this
+            // INCRWC (no increment) it reuses the row stored here as the next call's load of the same address.
+            sfpi::dst_reg += 0;
+        }
+    }
+};
 
 // ------------------------------------------------------------------------------------------------
 // Compute API surface

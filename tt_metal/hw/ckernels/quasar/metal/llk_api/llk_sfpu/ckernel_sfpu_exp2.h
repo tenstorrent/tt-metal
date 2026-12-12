@@ -7,10 +7,13 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel::sfpu {
 
@@ -128,30 +131,68 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
 // Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
 inline constexpr bool exp2_bf16_whole_tile = false;
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
-inline void calculate_exp2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+/** @brief Exp2 (2^x) math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds to bfloat16. */
+template <bool IS_FP32>
+struct Exp2Math {
+    using value_type = sfpi::vFloat;
 
-        if constexpr (is_fp32_dest_acc_en) {
-            sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
-        } else {
-            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // Coefficients for minimax polynomial.
+            sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
+            sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
+            sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
         }
+    }
 
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
+        if constexpr (IS_FP32) {
+            return _sfpu_exp2_fp32_accurate_(v);
+        } else {
+            return _sfpu_exp2_bf16_(v);
+        }
+    }
+};
+
+/** @brief Math of op::Exp2 on Dest and SrcS: fp32-accurate on F32, the bf16 kernel on a 16-bit layout. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Exp2, LAYOUT> {
+    using type = Exp2Math<LAYOUT == sfpi::DataLayout::F32>;
+};
+
+// Exp2 of a Dest span in place; call exp2_init with the same is_fp32_dest_acc_en first. Own loop: it is not unrolled.
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en,
+    int ITERATIONS = 8,
+    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+inline void calculate_exp2() {
+    using Math = Exp2Math<is_fp32_dest_acc_en>;
+    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
         sfpi::dst_reg++;
     }
 }
 
+/** @brief Dest exp2 op type: the loop of @ref calculate_exp2, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { Exp2Math<IS_FP32>::init_op(); }
+    static void calculate() { calculate_exp2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(); }
+};
+
+// Reset the counters and program the constants of the selected variant.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    if constexpr (is_fp32_dest_acc_en) {
-        // Coefficients for minimax polynomial.
-        sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
-        sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
-        sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
-    }
+    Exp2Math<is_fp32_dest_acc_en>::init_op();
 }
 
 }  // namespace ckernel::sfpu

@@ -21,11 +21,102 @@
 #include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every thread
 #include "sfpu_reg.h"
 
-// The ops, on the two threads that run them. Each op header brings both op types.
+// Every op with a tag, on the two threads that run them. Each op header brings the math of its tags (math_for).
 #if defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU)
+#include "ckernel_sfpu_abs.h"
+#include "ckernel_sfpu_activations.h"
 #include "ckernel_sfpu_add.h"
+#include "ckernel_sfpu_add1.h"
+#include "ckernel_sfpu_atan2.h"
+#include "ckernel_sfpu_binary.h"
+#include "ckernel_sfpu_binary_bitwise.h"
+#include "ckernel_sfpu_binary_comp.h"
+#include "ckernel_sfpu_binary_fmod.h"
+#include "ckernel_sfpu_binary_max_min.h"
+#include "ckernel_sfpu_binary_pow.h"
+#include "ckernel_sfpu_binary_remainder.h"
+#include "ckernel_sfpu_binop_with_unary.h"
+#include "ckernel_sfpu_bitwise.h"
+#include "ckernel_sfpu_bitwise_not.h"
+#include "ckernel_sfpu_cast_fp32_to_fp16a.h"
+#include "ckernel_sfpu_cbrt.h"
+#include "ckernel_sfpu_celu.h"
+#include "ckernel_sfpu_clamp.h"
+#include "ckernel_sfpu_clamped_silu_glu.h"
+#include "ckernel_sfpu_comp.h"
+#include "ckernel_sfpu_copy_dest_values.h"
+#include "ckernel_sfpu_digamma.h"
+#include "ckernel_sfpu_div_int32.h"
+#include "ckernel_sfpu_div_int32_floor.h"
+#include "ckernel_sfpu_elu.h"
+#include "ckernel_sfpu_erf.h"
+#include "ckernel_sfpu_erfc.h"
+#include "ckernel_sfpu_erfinv.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_exp2.h"
+#include "ckernel_sfpu_expm1.h"
+#include "ckernel_sfpu_fill.h"
+#include "ckernel_sfpu_fmod.h"
+#include "ckernel_sfpu_gcd.h"
+#include "ckernel_sfpu_gelu.h"
+#include "ckernel_sfpu_hardmish.h"
+#include "ckernel_sfpu_hardshrink.h"
+#include "ckernel_sfpu_hardtanh.h"
+#include "ckernel_sfpu_heaviside.h"
+#include "ckernel_sfpu_i0.h"
+#include "ckernel_sfpu_i1.h"
+#include "ckernel_sfpu_identity.h"
+#include "ckernel_sfpu_isclose.h"
+#include "ckernel_sfpu_isinf_isnan.h"
+#include "ckernel_sfpu_lcm.h"
+#include "ckernel_sfpu_lgamma.h"
+#include "ckernel_sfpu_log.h"
+#include "ckernel_sfpu_log1p.h"
+#include "ckernel_sfpu_logaddexp.h"
+#include "ckernel_sfpu_logaddexp2.h"
+#include "ckernel_sfpu_logical_not.h"
+#include "ckernel_sfpu_logsigmoid.h"
+#include "ckernel_sfpu_mask.h"
+#include "ckernel_sfpu_mish.h"
+#include "ckernel_sfpu_mul_int32.h"
+#include "ckernel_sfpu_negative.h"
+#include "ckernel_sfpu_polygamma.h"
+#include "ckernel_sfpu_prelu.h"
+#include "ckernel_sfpu_quant.h"
+#include "ckernel_sfpu_rdiv.h"
+#include "ckernel_sfpu_recip.h"
+#include "ckernel_sfpu_relu.h"
+#include "ckernel_sfpu_remainder.h"
+#include "ckernel_sfpu_rounding_ops.h"
+#include "ckernel_sfpu_rpow.h"
+#include "ckernel_sfpu_rsqrt.h"
+#include "ckernel_sfpu_rsub_int32.h"
+#include "ckernel_sfpu_selu.h"
+#include "ckernel_sfpu_shift.h"
+#include "ckernel_sfpu_sigmoid.h"
+#include "ckernel_sfpu_sigmoid_appx.h"
+#include "ckernel_sfpu_sign.h"
+#include "ckernel_sfpu_signbit.h"
+#include "ckernel_sfpu_silu.h"
+#include "ckernel_sfpu_situ_glu.h"
+#include "ckernel_sfpu_softcap.h"
+#include "ckernel_sfpu_softplus.h"
+#include "ckernel_sfpu_softshrink.h"
+#include "ckernel_sfpu_softsign.h"
+#include "ckernel_sfpu_sqrt.h"
 #include "ckernel_sfpu_square.h"
+#include "ckernel_sfpu_tanh.h"
+#include "ckernel_sfpu_tanh_derivative.h"
+#include "ckernel_sfpu_tanhshrink.h"
+#include "ckernel_sfpu_threshold.h"
+#include "ckernel_sfpu_trigonometry.h"
+#include "ckernel_sfpu_typecast.h"
+#include "ckernel_sfpu_typecast_int32_fp32.h"
+#include "ckernel_sfpu_unary_comp.h"
+#include "ckernel_sfpu_unary_max_min.h"
+#include "ckernel_sfpu_unary_power.h"
+#include "ckernel_sfpu_unary_shift.h"
+#include "ckernel_sfpu_xielu.h"
 #endif
 #ifdef TRISC_ISOLATE_SFPU
 #include "cpack_common.h"
@@ -69,8 +160,8 @@ struct Pack {};
 namespace detail {
 
 #if defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU)
-// True when every one of these DFBs holds 32x32 tiles: the only Dest slot an op addresses, and what the SrcS pipeline
-// moves (a smaller DFB entry would be overrun).
+// True when every one of these DFBs holds 32x32 tiles: the only tile size an op addresses in Dest, and what the SrcS
+// pipeline moves (a smaller DFB entry would be overrun).
 template <auto... DFB_IDS>
 inline constexpr bool sfpu_tiles_32x32 =
     ((unpack_tile_r_dim[DFB_IDS] == TILE_R_DIM && unpack_tile_c_dim[DFB_IDS] == TILE_C_DIM) && ...);
@@ -123,7 +214,8 @@ template <auto DFB_ID>
 inline constexpr bool sfpu_l1_out_tiles_32x32 =
     pack_tile_r_dim[DFB_ID] == TILE_R_DIM && pack_tile_c_dim[DFB_ID] == TILE_C_DIM;
 
-// L1 format of the first input, and whether every input has it: unpacker 2 takes one L1 format per tile.
+// L1 format of the first input, and whether every input has it: unpack() of a SrcS op takes one L1 format for all
+// its inputs.
 template <auto DFB_ID, auto... MORE>
 inline constexpr DataFormat sfpu_l1_first_format = sfpu_l1_in_format<DFB_ID>;
 template <auto DFB_ID, auto... MORE>
@@ -152,7 +244,7 @@ ALWI void sfpu_srcs_check_dfb(const DFB& dfb, const std::uint32_t dfb_id) {
  * |--------------------|---------------------------------------------------------|---------------|------------------------------|----------|
  * | OP                 | The op tag (namespace op)                               | struct        | op::*                        | True     |
  * | REG                | Dest: MATH thread. SrcS: the SrcS pipeline, SFPU thread | SfpuReg       | SfpuReg::Dest, SfpuReg::SrcS | True     |
- * | TILES              | The tiles the op works on (see each REG)                | Dest, Unpack, Pack |                         | True     |
+ * | TILES              | Dest<>, Unpack<>, Pack<>: the tiles the op works on     | struct        | see each specialization      | True     |
  */
 // clang-format on
 template <typename OP, SfpuReg REG, typename... TILES>
@@ -179,43 +271,62 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 
     // clang-format off
     /**
-     * Run a one-input op on one Dest tile, in place. DST must be acquired via *acquire_dst*.
+     * Run a one-input op on one Dest tile, in place, or a fill into it. DST must be acquired via *acquire_dst*.
+     * An op that takes values needs vector_mode written before them: tile(idst, VectorMode::RC, value).
      *
      * Return value: None
      *
-     * | Argument    | Description                     | Type       | Valid Range                                    | Required |
-     * |-------------|---------------------------------|------------|------------------------------------------------|----------|
-     * | idst        | The index of the tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
-     * | vector_mode | The faces to compute            | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     * | Argument    | Description                                     | Type       | Valid Range                                    | Required |
+     * |-------------|-------------------------------------------------|------------|------------------------------------------------|----------|
+     * | idst        | The index of the tile in DST                    | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | vector_mode | The faces to compute                            | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     * | values      | The run-time values of the op, in the order the | per op tag | See the op tag (namespace op)                  | Per op   |
+     * |             | op tag lists them                               |            |                                                |          |
      */
     // clang-format on
-    ALWI static void tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+    template <typename... VALUES>
+    ALWI static void tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, [[maybe_unused]] VALUES... values) {
 #ifdef TRISC_MATH
-        static_assert(inputs == 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
+        static_assert(inputs <= 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
 #endif
-        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode)));
+        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode, values...)));
     }
 
     // clang-format off
     /**
      * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1). DST must be
-     * acquired via *acquire_dst*.
+     * acquired via *acquire_dst*. An op that takes values needs vector_mode written before them:
+     * tile(idst0, idst1, odst, VectorMode::RC, value).
      *
      * Return value: None
      *
-     * | Argument    | Description                            | Type       | Valid Range                                    | Required |
-     * |-------------|----------------------------------------|------------|------------------------------------------------|----------|
-     * | idst0       | The index of the first operand in DST  | uint32_t   | Must be less than the acquired size of DST REG | True     |
-     * | idst1       | The index of the second operand in DST | uint32_t   | Must be less than the acquired size of DST REG | True     |
-     * | odst        | The index of the output tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
-     * | vector_mode | The faces to compute                   | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     * | Argument    | Description                                     | Type       | Valid Range                                    | Required |
+     * |-------------|-------------------------------------------------|------------|------------------------------------------------|----------|
+     * | idst0       | The index of the first operand in DST           | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | idst1       | The index of the second operand in DST          | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | odst        | The index of the output tile in DST             | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | vector_mode | The faces to compute                            | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     * | values      | The run-time values of the op, in the order the | per op tag | See the op tag (namespace op)                  | Per op   |
+     * |             | op tag lists them                               |            |                                                |          |
      */
     // clang-format on
-    ALWI static void tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+    template <typename... VALUES>
+    ALWI static void tile(
+        uint32_t idst0,
+        uint32_t idst1,
+        uint32_t odst,
+        VectorMode vector_mode = VectorMode::RC,
+        [[maybe_unused]] VALUES... values) {
 #ifdef TRISC_MATH
         static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
 #endif
-        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode)));
+        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode, values...)));
     }
 
 #ifdef TRISC_MATH
@@ -223,6 +334,9 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 private:
     static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
+    static_assert(
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, layout>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
     static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
     using Op = sfpu::dest_op_t<OP, layout>;
 #endif
@@ -259,23 +373,47 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
         SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
-    // Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice.
-    ALWI static void tile() { SFPU((Op::run())); }
+    // clang-format off
+    /**
+     * Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice.
+     *
+     * Return value: None
+     *
+     * | Argument | Description                                               | Type       | Valid Range                   | Required |
+     * |----------|-----------------------------------------------------------|------------|-------------------------------|----------|
+     * | values   | The run-time values of the op, in the order the op tag    | per op tag | See the op tag (namespace op) | Per op   |
+     * |          | lists them                                                |            |                               |          |
+     */
+    // clang-format on
+    template <typename... VALUES>
+    ALWI static void tile([[maybe_unused]] VALUES... values) {
+#ifdef TRISC_ISOLATE_SFPU
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
+#endif
+        SFPU((Op::run(1 /*num_tiles*/, values...)));
+    }
 
 #ifdef TRISC_ISOLATE_SFPU
 
 private:
-    static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names the DFB of every L1 input");
+    static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names at least one DFB");
+    static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
     static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
     static_assert(
         sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
     static_assert(
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
+    static_assert(
         sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
         "Unpack<> names one DFB per input of the op");
-    static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
+    // SrcS layout of the result: the input layout unless the op changes it (a typecast).
+    static constexpr sfpi::DataLayout out_layout = sfpu::srcs_out_layout<OP, sfpu::srcs_math_layout<layout>>;
     static_assert(
-        detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
+        detail::sfpu_l1_out_packs_from<out_layout, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
     static_assert(
         detail::sfpu_tiles_32x32<IN_DFB_IDS...> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
@@ -315,9 +453,27 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
         SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
     }
 
-    // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
-    ALWI static void tile([[maybe_unused]] uint32_t idst) {
-        SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
+    // clang-format off
+    /**
+     * Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
+     *
+     * Return value: None
+     *
+     * | Argument | Description                                            | Type       | Valid Range                                    | Required |
+     * |----------|--------------------------------------------------------|------------|------------------------------------------------|----------|
+     * | idst     | The index of the input 0 tile in DST                   | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | values   | The run-time values of the op, in the order the op tag | per op tag | See the op tag (namespace op)                  | Per op   |
+     * |          | lists them                                             |            |                                                |          |
+     */
+    // clang-format on
+    template <typename... VALUES>
+    ALWI static void tile([[maybe_unused]] uint32_t idst, [[maybe_unused]] VALUES... values) {
+#ifdef TRISC_ISOLATE_SFPU
+        static_assert(
+            sfpu::detail::setup_takes<sfpu::math_for_t<OP, layout>, VALUES...>(),
+            "tile() takes the values the op tag lists, a float only where the op takes a float");
+#endif
+        SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, values...)));
     }
 
 #ifdef TRISC_ISOLATE_SFPU
@@ -326,10 +482,13 @@ private:
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<detail::sfpu_l1_in_format<IN_DFB_ID>>();
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
+        !sfpu::detail::init_takes_values<sfpu::math_for_t<OP, layout>>,
+        "SfpuOp::init() cannot pass the values the init of this op takes");
+    static_assert(
         sfpu::math_arity<sfpu::math_for_t<OP, layout>> == 2,
         "a Dest tile and an L1 tile are the two inputs of a two-input op");
     static_assert(
-        detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
+        detail::sfpu_l1_out_packs_from<sfpu::srcs_out_layout<OP, layout>, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
     static_assert(
         detail::sfpu_tiles_32x32<IN_DFB_ID> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,

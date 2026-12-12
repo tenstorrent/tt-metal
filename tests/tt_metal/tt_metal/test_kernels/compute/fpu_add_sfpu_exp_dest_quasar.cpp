@@ -36,10 +36,10 @@ void kernel_main() {
 
         tile_regs_acquire();
         add_tiles(in_id, in_id, /*itile0=*/0, /*itile1=*/0, /*idst=*/0);  // FPU: Dest[0] = in + in
-        ExpOp::tile(/*dst_index=*/0);                                     // SFPU: exp(Dest[0]) in place
+        ExpOp::tile(/*idst=*/0);                                          // SFPU: exp(Dest[0]) in place
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(/*dst_index=*/0, out_id);
+        pack_tile(/*ifrom_dst=*/0, out_id);
         tile_regs_release();
 
         dfb_out.push_back(1);
