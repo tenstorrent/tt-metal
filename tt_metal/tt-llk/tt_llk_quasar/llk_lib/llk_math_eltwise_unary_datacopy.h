@@ -132,6 +132,7 @@ inline void _llk_math_eltwise_unary_datacopy_init_(const std::uint32_t num_rows_
  */
 inline void _llk_math_eltwise_unary_datacopy_(const std::uint32_t tile_idx)
 {
+    LLK_LAYOUT_PAD(2);
     // For face_r_dim => 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
     // If num_rows_per_tile is less than that of face_r_dim = 8, replace it to ensure face_r_dim = 8 sparse layout.
     _set_dst_write_addr_by_rows_(tile_idx);
