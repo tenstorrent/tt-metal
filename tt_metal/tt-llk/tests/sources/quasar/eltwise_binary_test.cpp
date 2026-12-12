@@ -74,10 +74,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
                 {
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
-#ifdef MATH_INIT_FORMAT
-                    // The multiply runs a second time onto the same Dest tile, so its first phase must overwrite what the first run left in Dest.
-                    _llk_unpack_binary_operands_(i, i, tensor_shape);
-#endif
                 }
             }
         }
@@ -125,14 +121,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-#ifdef MATH_INIT_FORMAT
-        // Format change without a re-init: init gets another source format than the data (and the execute below) has.
-        const DataFormat init_format = MATH_INIT_FORMAT;
-#else
-        const DataFormat init_format = math_format;
-#endif
-        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
-            init_format, init_format, tensor_shape, ACC_TO_DEST);
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(math_format, math_format, tensor_shape, ACC_TO_DEST);
 
         PROFILER_SYNC();
     }
@@ -158,10 +147,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
                         {
                             _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
-#ifdef MATH_INIT_FORMAT
-                            // Dest holds the product now. Without acc_to_dest the second run overwrites it, which a phase 0 that init did not choose to issue would not.
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
-#endif
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)

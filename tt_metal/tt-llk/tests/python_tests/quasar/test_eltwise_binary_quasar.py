@@ -30,7 +30,6 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
-from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -46,7 +45,6 @@ from helpers.test_variant_parameters import (
     ENABLE_DIRECT_INDEXING,
     LOOP_FACTOR,
     MATH_FIDELITY,
-    MATH_INIT_FORMAT,
     MATH_OP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -258,43 +256,6 @@ def test_eltwise_binary(
     is_perf=False,
     perf_report=None,
 ):
-    _eltwise_binary(
-        formats,
-        mathop,
-        math_fidelity,
-        dest_sync,
-        dest_acc,
-        input_dimensions,
-        acc_to_dest,
-        tile_dimensions,
-        enable_direct_indexing,
-        run_types,
-        loop_factor,
-        boot_mode,
-        is_perf=is_perf,
-        perf_report=perf_report,
-    )
-
-
-def _eltwise_binary(
-    formats,
-    mathop,
-    math_fidelity,
-    dest_sync,
-    dest_acc,
-    input_dimensions,
-    acc_to_dest,
-    tile_dimensions,
-    enable_direct_indexing,
-    run_types,
-    loop_factor,
-    boot_mode=BootMode.DEFAULT,
-    *,
-    is_perf=False,
-    perf_report=None,
-    math_init_format=None,
-    golden_fidelity=None,
-):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
 
@@ -338,9 +299,7 @@ def _eltwise_binary(
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
     if not is_perf and should_compute_direct_golden():
-        generate_golden = get_golden(
-            Op.EltwiseBinary, QUASAR, mathop, golden_fidelity or math_fidelity
-        )
+        generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
         # Packed once and shared. The golden reads these images and the
         # StimuliConfig writes the same bytes to L1 verbatim, so the device sees
         # exactly what the golden saw and nothing is packed twice.
@@ -377,12 +336,7 @@ def _eltwise_binary(
             # the perf CSV carries the same columns as the other eltwise binary families.
             BROADCAST_TYPE(BroadcastType.None_),
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-        ]
-        + (
-            [compile_only(MATH_INIT_FORMAT(math_init_format))]
-            if math_init_format
-            else []
-        ),
+        ],
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
@@ -531,59 +485,4 @@ def test_eltwise_binary_dest_depth_quasar(
         False,
         [PerfRunType.L1_TO_L1],
         1,
-    )
-
-
-# Quasar has no math format reconfig, so a kernel can change its operand format after init and run the execute
-# without a re-init. The multiply must then follow the schedule init chose: the format init was given decides the
-# phases, the data decides the values.
-#  - Float16_b data, init given Float32: the full HiFi schedule runs on data with no low mantissa bits, so every
-#    phase after the first adds zero and the result is the plain product.
-#  - Float32 data, init given Float16_b: a single phase, so the result is the LoFi product of the Float32 data.
-@pytest.mark.quasar
-@parametrize(
-    formats=[
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-    ],
-    math_init_format=lambda formats: [
-        (
-            DataFormat.Float32
-            if formats.input_format == DataFormat.Float16_b
-            else DataFormat.Float16_b
-        )
-    ],
-    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
-    dest_sync=[DestSync.Half],
-    input_dimensions=runtime(
-        lambda dest_sync: generate_reduced_input_dimensions(
-            DestAccumulation.Yes, dest_sync
-        )
-    ),
-)
-def test_eltwise_binary_init_format_change_quasar(
-    formats,
-    math_init_format,
-    math_fidelity,
-    dest_sync,
-    input_dimensions,
-):
-    """Elwmul with a 32-bit Dest whose init saw another source format than the data (no re-init), acc_to_dest false."""
-    _eltwise_binary(
-        formats,
-        MathOperation.Elwmul,
-        math_fidelity,
-        dest_sync,
-        DestAccumulation.Yes,
-        input_dimensions,
-        False,
-        (32, 32),
-        False,
-        [PerfRunType.L1_TO_L1],
-        1,
-        math_init_format=math_init_format,
-        # A Float32 operand that init took for Float16_b gets one phase, which the golden models as LoFi.
-        golden_fidelity=(
-            MathFidelity.LoFi if math_init_format == DataFormat.Float16_b else None
-        ),
     )

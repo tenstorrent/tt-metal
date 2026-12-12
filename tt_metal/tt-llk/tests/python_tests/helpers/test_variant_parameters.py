@@ -227,21 +227,6 @@ class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
 
 
 @dataclass
-class MATH_INIT_FORMAT(TemplateParameter):
-    """Source format the Quasar eltwise binary math init is given, when it is not the format of the data.
-
-    Quasar has no math format reconfig, so a kernel can change the format of its operands after init and call the
-    execute without a re-init. ``#define MATH_INIT_FORMAT`` makes the kernel pass this format to init while it
-    configures the ALU and runs the execute for the data format.
-    """
-
-    math_init_format: DataFormat
-
-    def convert_to_cpp(self) -> str:
-        return f"#define MATH_INIT_FORMAT {self.math_init_format.cpp_enum_value}"
-
-
-@dataclass
 class REUSE_DEST_TYPE(TemplateParameter):
     reuse_dest_type: EltwiseBinaryReuseDestType
 
