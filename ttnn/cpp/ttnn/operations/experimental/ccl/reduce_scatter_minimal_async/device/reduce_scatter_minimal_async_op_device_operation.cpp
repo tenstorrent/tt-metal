@@ -584,6 +584,7 @@ std::vector<Tensor> reduce_scatter_minimal_async(
         compute_kernel_config,
         input_tensor.device()->shape(),
         input_tensor.device()->get_view().get_fabric_node_ids()};
+    operation_attributes.llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch();
     auto tensor_args = OperationType::tensor_args_t{
         input_tensor, optional_intermediate_tensor, optional_output_tensor, optional_penult_intermediate_tensor};
 
