@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from helpers.bfp_format_utils import bfp8b_to_float16b
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
-from helpers.format_config import DataFormat, is_dest_acc_needed
+from helpers.format_config import DataFormat, InputOutputFormat, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -12,6 +13,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
+    Transpose,
 )
 from helpers.matmul_sweep import (
     ODD_REUSE_KT_DIMS,
@@ -30,6 +32,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     THROTTLE_LEVEL,
     TILE_COUNT,
+    UNPACK_TRANS_FACES,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
@@ -66,7 +69,34 @@ ODD_REUSE_DIMS = [
     for kt_dim in ODD_REUSE_KT_DIMS
 ]
 ODD_REUSE_FORMATS = input_output_formats([DataFormat.Float16_b])
+
+# SDPA no-mop matmul subblocks (QK^T and PV in streaming SDPA, ct=1 in sparse SDPA): rt and ct up to
+# the 8-tile SyncHalf dest, kt = DHt for a 256-wide head (the main sweep stops at kt=4).
+SDPA_RT_CT = ((1, 1), (1, 4), (1, 8), (2, 1), (2, 4))
+SDPA_KT_DIMS = (8,)
+SDPA_DIMS = [
+    ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
+    for rt_dim, ct_dim in SDPA_RT_CT
+    for kt_dim in SDPA_KT_DIMS
+]
+# SDPA feeds bf16 or bfp8 Q/K/V and keeps bf16 scores.
+SDPA_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
+]
+# The SDPA_MATMUL_FIDELITY values SDPA runs with.
+SDPA_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
 TIGHT_FIDELITY_FORMATS = input_output_formats([DataFormat.Float16_b])
+# transpose=Yes unpacks each in1 tile transposed (SDPA Q@K^T). The full sweep keeps No;
+# the SDPA and throttle slices cross both.
+TRANSPOSE_MODES = [Transpose.No, Transpose.Yes]
+
+
+def _transpose_in1_tiles(src_B, input_B_dimensions):
+    """Transpose every 32x32 tile of row-major in1 in place, the operand the device multiplies."""
+    rows, cols = input_B_dimensions
+    tiles = src_B.reshape(rows // TILE_DIM, TILE_DIM, cols // TILE_DIM, TILE_DIM)
+    return tiles.permute(0, 3, 2, 1).reshape(src_B.shape)
 
 
 def _run_matmul_custom(
@@ -78,6 +108,7 @@ def _run_matmul_custom(
     throttle_level: int,
     boot_mode: BootMode,
     dest_sync: DestSync = DestSync.Half,
+    transpose: Transpose = Transpose.No,
     *,
     is_perf=False,
     perf_report=None,
@@ -98,10 +129,19 @@ def _run_matmul_custom(
     # Calculate all matmul dimensions using helper function
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    golden_B, golden_B_format = src_B, formats.input_format
+    if transpose == Transpose.Yes:
+        # Quantize in the device's (untransposed) block layout first, so the golden does not
+        # regroup the shared Bfp8_b exponents after the transpose.
+        if golden_B_format == DataFormat.Bfp8_b:
+            golden_B = bfp8b_to_float16b(golden_B, input_B_dimensions)
+            golden_B_format = DataFormat.Float16_b
+        golden_B = _transpose_in1_tiles(golden_B, input_B_dimensions)
+
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
         src_A,
-        src_B,
+        golden_B,
         formats.output_format,
         math_fidelity,
         input_A_dimensions=input_A_dimensions,
@@ -109,7 +149,7 @@ def _run_matmul_custom(
         # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
         tilize=True,
         input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
+        input_B_format=golden_B_format,
     )
 
     if formats.input_format != DataFormat.Bfp8_b:
@@ -137,6 +177,7 @@ def _run_matmul_custom(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle_level),
                 DEST_SYNC(dest_sync),
+                UNPACK_TRANS_FACES(transpose),
             ],
             runtimes=[
                 NUM_FACES(),
@@ -240,12 +281,14 @@ THROTTLE_DIMS = ([32, 32], [32, 32])
     math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi4],
     formats=THROTTLE_FORMATS,
     dest_acc=DEST_ACC_MODES,
+    transpose=TRANSPOSE_MODES,
 )
 def test_matmul_custom_throttle(
     throttle_level,
     math_fidelity,
     formats,
     dest_acc,
+    transpose,
     boot_mode=BootMode.DEFAULT,
 ):
     # Known limitation of the current LLK: throttle levels 4 and 5 only advance
@@ -270,6 +313,7 @@ def test_matmul_custom_throttle(
         input_B_dimensions,
         throttle_level=throttle_level,
         boot_mode=boot_mode,
+        transpose=transpose,
     )
 
 
@@ -294,4 +338,30 @@ def test_matmul_custom_odd_reuse(
         throttle_level=0,
         boot_mode=boot_mode,
         dest_sync=DestSync.Full,
+    )
+
+
+@parametrize(
+    math_fidelity=SDPA_FIDELITIES,
+    formats=SDPA_FORMATS,
+    dimensions=SDPA_DIMS,
+    transpose=TRANSPOSE_MODES,
+)
+def test_matmul_custom_sdpa(
+    math_fidelity,
+    formats,
+    dimensions,
+    transpose,
+    boot_mode=BootMode.DEFAULT,
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_custom(
+        math_fidelity,
+        formats,
+        DestAccumulation.No,
+        input_A_dimensions,
+        input_B_dimensions,
+        throttle_level=0,
+        boot_mode=boot_mode,
+        transpose=transpose,
     )
