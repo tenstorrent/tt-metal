@@ -137,13 +137,13 @@ CASES = [
         "kwargs": {
             "input_tensor": {
                 "k": "t",
-                "shape": [1, 1, 25, 8],
+                "shape": [1, 1, 209, 8],
                 "dtype": "BFLOAT16",
                 "layout": "ROW_MAJOR",
                 "mem": {
                     "layout": "HEIGHT_SHARDED",
                     "buffer": "L1",
-                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [13, 8], "orientation": "ROW_MAJOR"},
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [105, 8], "orientation": "ROW_MAJOR"},
                 },
             },
             "weight_tensor": {"k": "t", "shape": [8, 8, 4, 4], "dtype": "FLOAT32", "layout": "ROW_MAJOR", "mem": None},
@@ -151,8 +151,8 @@ CASES = [
             "in_channels": {"k": "lit", "v": 8},
             "out_channels": {"k": "lit", "v": 8},
             "batch_size": {"k": "lit", "v": 1},
-            "input_height": {"k": "lit", "v": 5},
-            "input_width": {"k": "lit", "v": 5},
+            "input_height": {"k": "lit", "v": 11},
+            "input_width": {"k": "lit", "v": 19},
             "kernel_size": {"k": "lit", "v": [4, 4]},
             "stride": {"k": "lit", "v": [1, 1]},
             "padding": {"k": "lit", "v": [0, 0]},
@@ -198,7 +198,7 @@ CASES = [
             "ice=mesh_device restored (dropped by extraction) | shrink: shrunk (key preserved"
             ")"
         ),
-        "id": "01_1x1x25x8_bf16_hs-l1_f963d4",
+        "id": "01_1x1x209x8_bf16_hs-l1_f963d4",
         "kernel_key": [
             "qsr::Conv2dShardedProgramFactory",
             ["halo[RM,HS,nopad]", "qsr::Conv2dShardedProgramFactory"],
@@ -835,13 +835,13 @@ CASES = [
         "kwargs": {
             "input_tensor": {
                 "k": "t",
-                "shape": [1, 1, 64, 32],
+                "shape": [1, 1, 112, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {
                     "layout": "HEIGHT_SHARDED",
                     "buffer": "L1",
-                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [64, 32], "orientation": "ROW_MAJOR"},
                 },
             },
             "weight_tensor": {"k": "t", "shape": [8, 32, 3, 3], "dtype": "FLOAT32", "layout": "ROW_MAJOR", "mem": None},
@@ -849,8 +849,8 @@ CASES = [
             "in_channels": {"k": "lit", "v": 32},
             "out_channels": {"k": "lit", "v": 8},
             "batch_size": {"k": "lit", "v": 1},
-            "input_height": {"k": "lit", "v": 2},
-            "input_width": {"k": "lit", "v": 32},
+            "input_height": {"k": "lit", "v": 56},
+            "input_width": {"k": "lit", "v": 2},
             "kernel_size": {"k": "lit", "v": [3, 3]},
             "stride": {"k": "lit", "v": [1, 1]},
             "padding": {"k": "lit", "v": [1, 1]},
@@ -897,7 +897,7 @@ CASES = [
             "evice=mesh_device restored (dropped by extraction) | shrink: shrunk (key preserv"
             "ed)"
         ),
-        "id": "08_1x1x64x32_bf16_hs-l1_6e25f5",
+        "id": "08_1x1x112x32_bf16_hs-l1_6e25f5",
         "kernel_key": [
             "qsr::Conv2dShardedProgramFactory",
             ["halo[TILE,HS,pad]", "qsr::Conv2dShardedProgramFactory"],

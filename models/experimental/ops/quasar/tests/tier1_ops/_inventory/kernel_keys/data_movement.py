@@ -925,13 +925,30 @@ def _shrink_to_layout(rec, op):
     if _arg(rec, 1, "layout") != "TILE":
         return cands
 
-    # A sharded input keeps its shard spec through to_layout(TILE); tensor_layout.cpp:88 then requires the
-    # physical shard to be tile sized, so drop candidates whose shard is not a multiple of 32x32.
-    def tile_ok(c):
-        sh = ((_arg(c, 0, "input_tensor") or {}).get("mem") or {}).get("shard")
-        return not sh or all(int(x) % T == 0 for x in sh["shape"])
+    # A sharded input keeps its shard spec through to_layout(TILE): tensor_layout.cpp:88 requires the physical
+    # shard to be tile sized and tensor_spec.cpp:201 requires the tile-padded tensor to fit the shard grid. The
+    # generic resize sizes a height shard from the row-major rows, so rebuild it as [32, W] tiles on as many
+    # cores as the tile-padded height needs (the model's shard is [32, W] too); drop candidates that cannot fit.
+    def tile_fit(c):
+        t_in = _arg(c, 0, "input_tensor") or {}
+        mem = t_in.get("mem") or {}
+        sh = mem.get("shard")
+        if not sh:
+            return True
+        if mem.get("layout") != "HEIGHT_SHARDED":
+            return not any(int(x) % T for x in sh["shape"])
+        shape = list(t_in["shape"])
+        rows = _rup(shape[-2]) if len(shape) >= 2 else T
+        for d in shape[:-2]:
+            rows *= d
+        n = -(-rows // T)
+        if n > 2:
+            return False
+        sh["shape"] = [T, _rup(shape[-1])]
+        sh["grid"] = [[0, 0, n - 1, 0]]
+        return True
 
-    return [c for c in cands if tile_ok(c)]
+    return [c for c in cands if tile_fit(c)]
 
 
 def _shrink_twvp(rec, op):

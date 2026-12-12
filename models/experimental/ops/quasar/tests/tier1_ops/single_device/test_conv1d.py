@@ -60,7 +60,7 @@ CASES = [
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
-                "fields": {"slice_type": "DRAM_HEIGHT", "num_slices": 1},
+                "fields": {"slice_type": "DRAM_WIDTH", "num_slices": 1},
             },
         },
         "outs": [],
@@ -137,7 +137,7 @@ CASES = [
             "slice_config": {
                 "k": "cfg",
                 "kind": "Conv2dSliceConfig",
-                "fields": {"slice_type": "DRAM_HEIGHT", "num_slices": 1},
+                "fields": {"slice_type": "DRAM_WIDTH", "num_slices": 1},
             },
         },
         "outs": [],

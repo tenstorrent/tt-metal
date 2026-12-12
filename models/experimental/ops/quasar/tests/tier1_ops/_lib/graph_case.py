@@ -840,7 +840,11 @@ def _enum_from_text(text, routed=False):
     owner, _, member = text.partition(".")
     mods = [ttnn, getattr(ttnn, "experimental", None), getattr(ttnn, "transformer", None)]
     if routed:
-        mods.insert(0, getattr(getattr(ttnn, "experimental", None), "quasar", None))
+        # The copy's enums are registered on the native submodule; ttnn.experimental.quasar may not re-export them.
+        native = getattr(
+            getattr(getattr(getattr(ttnn, "_ttnn", None), "operations", None), "experimental", None), "quasar", None
+        )
+        mods[:0] = [getattr(getattr(ttnn, "experimental", None), "quasar", None), native]
     for mod in mods:
         cls = getattr(mod, owner, None) if mod is not None else None
         if cls is not None and hasattr(cls, member):
@@ -3338,6 +3342,15 @@ def _adapt_case(op_name, case):
         case = copy.deepcopy(case)
         case["args"] = [case["args"][1], case["args"][0]]
         kwargs = case["kwargs"]
+    if op_name.endswith("slice_write") and len(args) == 2 and {"begins", "ends"} <= set(kwargs):
+        # slice_write(input, output, start, end, step) is positional (minimax_h3 calls it so); the record spells
+        # the bounds as begins/ends placeholders. Write the whole input at the origin of the output, step 1.
+        case = copy.deepcopy(case)
+        shape = list(case["args"][0]["shape"])
+        for name in ("begins", "ends"):
+            case["kwargs"].pop(name)
+        case["args"] += [{"k": "lit", "v": v} for v in ([0] * len(shape), shape, [1] * len(shape))]
+        kwargs = case["kwargs"]
     if "mmrs_params" in kwargs:
         # minimal_matmul_strided_reduce_scatter_async has no mmrs_params kwarg: the record carries the
         # model's FusedMMRSConfig; its real fields are kwargs of the op (blocking is a model-side table).
@@ -3655,7 +3668,17 @@ SPECIAL_RUNNERS = {"ttnn.dram_prefetcher": _run_dram_prefetcher}
 _DESTINATION_KWARGS = {"output_tensor"}
 
 
+# Ops whose factory hard-codes a minimum compute grid (x, y).
+_REQUIRED_GRID = {
+    # unified_routed_expert_ffn_types.hpp:28-29 kCoreGridX/Y, checked in the program factory (:233)
+    "ttnn.experimental.deepseek_prefill.unified_routed_expert_moe": (11, 8),
+}
+
+
 def _check_required_cores(op_name, case, mesh_device):
+    grid = _REQUIRED_GRID.get(op_name)
+    if grid is not None:
+        _check_grid_fits(grid, mesh_device, f"{op_name} fixed compute grid")
     fn = _REQUIRED_CORES.get(op_name)
     n = fn(case) if fn is not None else None
     if isinstance(n, int):

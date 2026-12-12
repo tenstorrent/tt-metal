@@ -1820,7 +1820,14 @@ def shrink(record):
                 out = trial
                 out["key_changed_by_dtype"] = True
                 _note(out, "shrink: block-float -> BFLOAT16 CHANGES kernel_key (Quasar has no BFP): %s" % diff)
+    if out is not rec and out.get("outs") and _kind(out)[0] in _INPLACE_CACHE_KINDS:
+        # The cache ops return the cache they update: the recorded outs keep the unshrunk shape and dtype.
+        out["outs"] = []
+        _note(out, "shrink: outs dropped (in-place cache op returns the shrunk cache)")
     return out
+
+
+_INPLACE_CACHE_KINDS = ("paged_update", "paged_fused_update", "paged_fill", "kv_fill", "kv_update")
 
 
 # --------------------------------------------------------------------------------------------

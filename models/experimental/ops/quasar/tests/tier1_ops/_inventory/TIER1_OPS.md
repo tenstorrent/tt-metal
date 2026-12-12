@@ -6,7 +6,7 @@
 - case status: ready 1001, unresolved-but-op-covered 124, needs hand-authored shapes 0
 - ops with no kernel-key family yet (exact-signature dedupe only): 0
 - key errors: 0
-- cases where the merge safety net replaced leftover block-float with BFLOAT16: 11
+- cases where the merge safety net replaced leftover block-float with BFLOAT16: 10
 - cases whose shrink could not fit the 8x4 Quasar grid (kept original): 2
 - ready cases naming cores outside the 8x4 Quasar grid (runtime capacity skip): 2
 - cases whose kernel path changed because bfp is unavailable on Quasar: 7

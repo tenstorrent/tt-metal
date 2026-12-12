@@ -136,37 +136,41 @@ CASES = [
     },
     {
         "op": "ttnn.experimental.paged_update_cache",
-        "models": ["glm53-flash"],
+        "models": ["gpt-oss-120b"],
         "phase": "decode",
-        "mesh": {"shape": [1, 1], "model_mesh": [8, 4]},
+        "mesh": {"shape": [1, 1], "model_mesh": [1, 8]},
         "multi_device": False,
         "args": [
             {
                 "k": "t",
-                "shape": [1, 4, 1, 512],
-                "dtype": "BFLOAT16",
+                "shape": [8, 1, 64, 64],
+                "dtype": "MXFP8_E4M3",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {
                 "k": "t",
-                "shape": [1, 1, 4, 512],
+                "shape": [1, 2, 1, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
+                "mem": {
+                    "layout": "HEIGHT_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 64], "orientation": "ROW_MAJOR"},
+                },
             },
         ],
         "kwargs": {
             "update_idxs_tensor": {
                 "k": "t",
-                "shape": [4],
+                "shape": [2],
                 "dtype": "INT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             "page_table": {
                 "k": "t",
-                "shape": [4, 32],
+                "shape": [2, 4],
                 "dtype": "INT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -174,13 +178,11 @@ CASES = [
         },
         "outs": [],
         "notes": (
-            "text_demo questions_8-4users: max_seq_len 1024, 4 users/row x 8 rows; prefill T_"
-            "pad=256 -> 32 rows per mesh row (sequence-parallel over DP axis 0), TP=4 over co"
-            "ls (axis 1); decode B=4 users per mesh row (padded to 32-row tile); latent cache"
-            " append per step (also indexer ring/pool caches indexer.py:377/390) | shrink: no"
-            " smaller config found that preserves the key; kept original (fits 8x4)"
+            "test_decoder kv cache: max_seq_len=max(seq,128)=128 unpaged; paged block 64, max"
+            "_num_blocks=local_batch*2; position idx from torch.squeeze (0-d tensor for batch"
+            " 1, recorded as [1])"
         ),
-        "id": "02_1x4x1x512_bf16_i-dram_9189be",
+        "id": "02_8x1x64x64_mxfp8_i-dram_9189be",
         "kernel_key": ["PagedUpdateCacheProgramFactory", "idxT", ["paged", "pt_i32"], "non_fp32_cache"],
         "covers": {
             "models": ["gemma-4-26b-a4b", "glm53-flash", "gpt-oss-120b", "llama3.1-8b", "tt-transformers-common"],

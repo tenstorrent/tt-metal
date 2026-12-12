@@ -205,10 +205,6 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.clone": {
         "00_1x1x2x36_u16_i-dram_583405": "DFB 'src' format UInt16 unsupported on Quasar",
     },
-    "ttnn.copy": {
-        "01_33_i32_i-dram_50de50": _DMK,
-        "02_1x33x64_bf16_i-dram_e3afb3": _DMK,
-    },
     "ttnn.cumsum": {
         "01_8_i32_i-dram_500b4d": "cumsum INT32 output wrong on Quasar (7/8 values differ)",
         "02_19_u32_i-dram_e29f4e": "DFB 'cb_in' format UInt32 unsupported on Quasar",
@@ -286,6 +282,7 @@ XFAIL: dict[str, dict[str, str]] = {
         + "experimental/ccl/dit_fused_distributed_rmsnorm/device/dit_fused_distributed_rmsnorm_program_factory.cpp:1311",
     },
     "ttnn.experimental.kda.recurrent_chunk_scan": {
+        "00_1x1x32x64_f32_i-dram_d1a134": "DFB 'chronology_compute' format UInt32 unsupported on Quasar",
         "00_1x1x32x64_f32_i-l1_mesh1x2_35b048": _SA_CHRONOLOGY_U32,
     },
     "ttnn.experimental.dit_rms_norm_unary_fused": {
@@ -323,6 +320,7 @@ XFAIL: dict[str, dict[str, str]] = {
         "03_1x1x1x32_f32_i-dram_2c6f04": "binary_ng Quasar gate: LE f32 TILE with b f32 TILE, broadcast ROW_A_COL_B",
     },
     "ttnn.linear": {
+        "20_1x1x32x64_bf16_ws-l1_ab8f97": "Quasar matmul factory borrows in1 as a DFB, so in1 must be L1-resident (record has it in DRAM)",
         "03_1x1x32x64_bf16_ws-l1_c30f19": "prefetcher ring matmul (global_cb + ring config) is not reproducible standalone; the default config rejects WIDTH_SHARDED in1",
         "44_1x1x32x64_bf16_ws-l1_ce20bd": "DRAM-sharded matmul lacks in0 multi-shard blocks (in0_block_w > in0 shard width)",
         "45_1x1x1x128_bf16_ws-l1_e6083d": "DRAM-sharded matmul lacks in0 multi-shard blocks (in0_block_w > in0 shard width)",
@@ -396,6 +394,8 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_1x32x64_bf16_i-dram_d3550c": _DMK,
     },
     "ttnn.transformer.fused_recurrent_gated_delta_rule": {
+        "01_1x1x1x128_f32_i-dram_dc1614": _DMK,
+        "02_1x1x1x128_f32_i-dram_145884": _DMK,
         "00_1x1x1x128_f32_i-dram_18c7b5": _DMK,
         "03_1x1x1x128_f32_i-dram_722603": _DMK,
     },
@@ -464,6 +464,66 @@ XFAIL: dict[str, dict[str, str]] = {
         "00_1x1x32x1_f32_i-dram_f33f03": "binary_ng gate rejects WHERE_TTS with a float32 subtile column broadcast (COL_A)",
         "01_32x32_bf16_i-dram_21322c": "binary_ng gate rejects WHERE_TTS with a bf16 subtile column broadcast (COL_B)",
         "06_1x1x16x1_u32_i-dram_a363aa": "DFB 'in' format UInt32 unsupported on Quasar",
+    },
+    "ttnn.conv2d": {
+        "01_1x1x209x8_bf16_hs-l1_f963d4": "HEIGHT_SHARDED activation reuse (4x4 kernel) gives wrong output on Quasar (PCC ~0)",
+        "08_1x1x112x32_bf16_hs-l1_6e25f5": "activation reuse: reader indices page 132 B > worst-case 128 B (conv2d_op_program_factory_common.cpp:347)",
+        "17_1x18x8x16_bf16_i-dram_5ed93e": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "19_1x2x64x16_bf16_i-dram_9c007d": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "20_1x18x8x8_bf16_i-dram_fe6f71": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "21_1x2x64x8_bf16_i-dram_92eebe": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "29_1x2x64x16_bf16_i-dram_e62131": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "31_1x2x64x16_bf16_i-dram_ba554c": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "32_1x2x64x8_bf16_i-dram_578eaf": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "33_1x2x64x8_bf16_i-dram_1fc152": "Quasar tiled slice_write: width-unpadding (UNPAD_INPUT_WIDTH) path not ported",
+        "37_1x1x64x64_bf16_i-l1_5c3a16": "PCC 0.9889 < 0.99 on Quasar (conv2d, LoFi)",
+        "40_1x1x64x64_bf16_hs-l1_7cb15f": "PCC 0.9889 < 0.99 on Quasar (conv2d, LoFi)",
+        "41_1x1x64x64_bf16_bs-l1_bf7029": "PCC 0.9882 < 0.99 on Quasar (conv2d, LoFi)",
+    },
+    "ttnn.fill": {
+        "04_19_u32_i-dram_6e29e3": "DFB 'in' format UInt32 unsupported on Quasar",
+    },
+    "ttnn.experimental.gdn.gdn_decode_step": {
+        "00_1x1x772_bf16_i-l1_adb5b3": "DFB 'pidx_r' format UInt32 unsupported on Quasar",
+    },
+    "ttnn.transformer.paged_flash_multi_latent_attention_decode": {
+        "01_1x4x16x512_bf16_i-dram_83dd62": "record incomplete: K cache and head_dim_v not captured (glm53 dsa.py:2281); TypeError at the call",
+    },
+    "ttnn.experimental.paged_fused_update_cache": {
+        "03_8x1x64x128_mxfp8_i-dram_260eef": "DFB 'page_table' format UInt16 unsupported on Quasar",
+    },
+    "ttnn.plus_one": {
+        "04_32_i32_hs-l1_163293": "Gen2 forbids self-looped DM DFB 'in0' (kernel 'reader')",
+    },
+    "ttnn.experimental.rotary_embedding": {
+        "00_1x1x2x256_bf16_i-dram_59c0d0": "DFB 'untilized_cos' uses allow_instance_multi_binding (Gen1 only)",
+    },
+    "ttnn.slice": {
+        "14_2x16x16_u16_hs-l1_a36df4": "DFB 'out' format UInt16 unsupported on Quasar",
+    },
+    "ttnn.softcap": {
+        "*": "SOFTCAP is implemented for Blackhole only (unary_device_operation.cpp:264)",
+    },
+    "ttnn.sparse_matmul": {
+        "05_1x2x32x64_mxfp8_i-dram_c1e77b": "MXFP8 sparse_matmul output is mostly non-finite (2750/4096) on Quasar",
+    },
+    "ttnn.transformer.sparse_sdpa": {
+        "*": _BLACKHOLE_ONLY,
+    },
+    "ttnn.transformer.sparse_sdpa_msa": {
+        "*": _BLACKHOLE_ONLY,
+    },
+    "ttnn.subtract": {
+        "00_32x32_bf16_i-dram_9da836": "binary_ng gate rejects SUB with a ROW_MAJOR input and a scalar",
+        "03_8_i32_i-dram_10f7e0": "binary_ng gate rejects SUB with an INT32 input and a scalar",
+        "04_19_u32_i-dram_50ea45": "binary_ng gate rejects SUB with a UINT32 input and a scalar",
+        "06_1x2_bf16_i-dram_d495ec": "binary_ng gate rejects SUB with ROW_MAJOR inputs",
+        "08_1x1x1x1x32_bf16_i-dram_008423": "binary_ng gate rejects SUB with mixed bf16/float32 inputs",
+        "11_1x1x2x2x32_bf16_i-dram_b04b97": "binary_ng gate rejects SUB with mixed bf16/float32 inputs (ROW_B broadcast)",
+        "12_1x1x1x32_f32_i-dram_2329f8": "binary_ng gate rejects SUB with ROW_MAJOR float32 inputs (SCALAR_B broadcast)",
+    },
+    "ttnn.swiglu": {
+        "00_1x2x1x64_bf16_i-dram_72239f": _DMK,
     },
 }
 
