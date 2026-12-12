@@ -45,6 +45,7 @@ set(SOURCES
     ops/frobenius_normalize_test.cpp
     ops/k_split_gram_matmul_op_test.cpp
     ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
+    ops/minimal_matmul_row_reduce_scatter_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
     ops/matmul_op_test.cpp
     ops/grad_skipping_test.cpp
@@ -60,6 +61,7 @@ set(SOURCES
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
+    ops/distributed/minimal_matmul_row_reduce_scatter_async_test.cpp
     ops/distributed/ring_shift_test.cpp
     ops/distributed/cp_sharding_test.cpp
     ops/distributed/ring_sdpa_test.cpp
