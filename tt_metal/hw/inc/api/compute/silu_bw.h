@@ -51,7 +51,11 @@ ALWI void silu_bw_tile([[maybe_unused]] uint32_t idst) {
  */
 template <bool on_board = false>
 ALWI void silu_bw_tile_init() {
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
+#if defined(ARCH_BLACKHOLE)
+    // The Blackhole kernel reads its exp's constants from vConstFloatPrgm0-2.
+    MATH(SFPU_UNARY_INIT(unused));
+    MATH(sfpu::calculate_silu_bw_bf16_init());
+#elif defined(ARCH_WORMHOLE)
     MATH(SFPU_UNARY_INIT(unused));
 #else
     static_assert(on_board, "silu_bw_tile: Blackhole and Wormhole only");
