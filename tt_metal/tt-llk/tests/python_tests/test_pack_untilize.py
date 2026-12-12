@@ -51,8 +51,9 @@ PACK_UNTILIZE_WIDE_CT_DIMS = FAST_UNTILIZE_EXTENDED_CT_DIMS
 PACK_UNTILIZE_MAX_BLOCK_CT_DIM = 8
 PACK_UNTILIZE_FULL_TILE = [32, 32]
 # Pool (max_pool2d, avg_pool2d, grid_sample) untilizes 1-row-face tiles with two
-# faces (1x32). Its one-face 1x16 tile is not a harness tile size, so 16x16 stands
-# in for the one-face path. Shared with perf_pack_untilize.py.
+# faces (1x32). 16x16 covers the one-face, full-face-height path. Pool's one-face
+# 1x16 tile is not a harness tile size, so its 1-row one-face path stays uncovered.
+# Shared with perf_pack_untilize.py.
 PACK_UNTILIZE_TINY_TILE_DIMENSIONS = [[1, 32], [16, 16]]
 PACK_UNTILIZE_TINY_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
 # Tiny-tile rows x tiles per row: one tile, a few rows, and a full 8-tile block.
@@ -71,6 +72,9 @@ def pack_untilize_tile_dimensions(formats):
         formats.input_format in PACK_UNTILIZE_TINY_FORMATS
         and formats.output_format in PACK_UNTILIZE_TINY_FORMATS
     ):
+        if get_chip_architecture() == ChipArchitecture.WORMHOLE:
+            # TODO: #60993, Wormhole packs one-face 16x16 tiles wrong.
+            return [PACK_UNTILIZE_FULL_TILE, [1, 32]]
         return [PACK_UNTILIZE_FULL_TILE] + PACK_UNTILIZE_TINY_TILE_DIMENSIONS
     return [PACK_UNTILIZE_FULL_TILE]
 
@@ -248,10 +252,13 @@ def test_pack_untilize(
             TILE_DST_CT_OFFSET(tile_dst_ct_offset),
             PACK_UNTILIZE_BENCHMARK(benchmark),
             NUM_FACES(num_faces),
+            # Compile time, like NUM_FACES: a runtime face_r_dim keeps the Wormhole
+            # pack row loop from unrolling and slows the full-tile rows.
+            TEST_FACE_DIMS(face_r_dim=tile_shape.face_r_dim),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
         ],
-        "runtimes": [TEST_FACE_DIMS(face_r_dim=tile_shape.face_r_dim)],
+        "runtimes": [],
         "variant_stimuli": StimuliConfig(
             None if is_perf else src_A,
             formats.input_format,

@@ -1652,6 +1652,7 @@ PERF_TEST_SCHEMAS = {
     },
     "perf_pack_untilize": {
         "version": 8,
+        "column_defaults": {"face_r_dim": 16, "face_c_dim": 16},
         "columns": [
             "block_ct_dim",
             "block_rt_dim",

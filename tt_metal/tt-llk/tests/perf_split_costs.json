@@ -20,7 +20,7 @@
   "perf_pack": 16.6,
   "perf_pack_l1_acc": 0.7,
   "perf_pack_rows_to_addr": 122.0,
-  "perf_pack_untilize": 52.2,
+  "perf_pack_untilize": 51.5,
   "perf_reduce": 9.4,
   "perf_sfpu_binop_scalar": 10.8,
   "perf_sfpu_ema": 0.1,
