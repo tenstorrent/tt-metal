@@ -31,10 +31,10 @@ from quasar.test_reduce_quasar import (
     reduce_is_reduce_to_one_modes,
     reduce_tile_dimensions,
 )
-from quasar.test_reduce_quasar import test_reduce_quasar as run_reduce_quasar
 from quasar.test_reduce_quasar import (
-    test_reduce_quasar_mxfp4_2x_gapool as run_reduce_quasar_mxfp4_2x_gapool,
+    test_reduce_mxfp4_2x_gapool_quasar as run_reduce_mxfp4_2x_gapool_quasar,
 )
+from quasar.test_reduce_quasar import test_reduce_quasar as run_reduce_quasar
 
 # Quasar has no Bfp8_b, so its extension is the shared pairs plus the MX smoke pair.
 REDUCE_PERF_FORMATS = (
@@ -136,7 +136,6 @@ def test_perf_reduce_quasar(
 @parametrize(
     **SCALAR_REPRESENTATIVE,
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
     **PERF_MEASUREMENT,
 )
 def test_perf_reduce_scalar_quasar(
@@ -242,7 +241,7 @@ def test_perf_reduce_block_length_quasar(
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
-def test_perf_reduce_quasar_mxfp4_2x_gapool(
+def test_perf_reduce_mxfp4_2x_gapool_quasar(
     perf_report,
     register_format_hint,
     formats,
@@ -255,7 +254,7 @@ def test_perf_reduce_quasar_mxfp4_2x_gapool(
     loop_factor,
     is_perf,
 ):
-    run_reduce_quasar_mxfp4_2x_gapool(
+    run_reduce_mxfp4_2x_gapool_quasar(
         register_format_hint,
         formats,
         dest_acc,
