@@ -1442,18 +1442,19 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         use_llk_bcast = false;
     }
 
-    // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources, so ROW broadcasts fall back.
-    // SCALAR takes ELWADD under an FP32 Dst, which loses NaN and -0.0, so it keeps the reader broadcast too.
+    // MOVB2D into an FP32 Dst can corrupt sub-32-bit ROW sources. On Wormhole this includes UINT16:
+    // its broadcast also uses MOVB2D when the output requires FP32 Dst mode. Wormhole SCALAR keeps LLK broadcast.
+    // On Blackhole preserve the reader path for ROW and SCALAR; SCALAR ELWADD can lose NaN and -0.0.
     if (use_llk_bcast && fp32_dest_acc_en) {
-        if (arch == tt::ARCH::BLACKHOLE) {
-            auto sbt = operation_attributes.subtile_broadcast_type;
-            bool falls_back =
-                (sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B ||
-                 sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
-                 sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A);
-            if (falls_back) {
-                use_llk_bcast = false;
-            }
+        const auto sbt = operation_attributes.subtile_broadcast_type;
+        const bool row_bcast = sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
+                               sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A;
+        const bool scalar_bcast = sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B;
+        const bool sub32_src =
+            a_dtype != DataType::FLOAT32 && a_dtype != DataType::INT32 && a_dtype != DataType::UINT32;
+        if ((arch == tt::ARCH::BLACKHOLE && (row_bcast || scalar_bcast)) ||
+            (arch == tt::ARCH::WORMHOLE_B0 && row_bcast && sub32_src)) {
+            use_llk_bcast = false;
         }
     }
 
