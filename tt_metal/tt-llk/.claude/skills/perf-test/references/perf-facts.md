@@ -145,6 +145,29 @@ Differences that matter when comparing architectures:
   `num_blocks * num_tiles_in_block` is half of `tile_cnt`. The per-block
   `input_num_tiles_in_block` column, `num_tiles_in_block * 2` there, is the one
   that matches: `num_blocks * input_num_tiles_in_block == tile_cnt`.
+- WH/BH and Quasar size the blocks on different bases, and the sweeps are
+  built for them. WH/BH takes `(num_blocks, num_tiles_in_block)` from the
+  accumulated output dimensions, so an accumulating block fills Dest with
+  output tiles. Quasar takes them from the input dimensions
+  (`generate_reduced_input_dimensions` sizes those to the Dest capacity) and
+  divides by the accumulation count, so an accumulating block fills half of
+  that capacity. The two agree when `acc_to_dest` is off. With it on, they
+  differ on 67 of 670 Quasar `test_eltwise_binary` ids and 732 of 7,320
+  `test_eltwise_binary_broadcast_quasar` ids (for example a [768, 32] input is
+  3 blocks of 8 input tiles; the output basis would need 12 output tiles per
+  Dest section, which does not divide into blocks of 8). Matching the basis
+  means re-deriving the Quasar input dimensions, which renames those ids and
+  needs the kernels run at 16 input tiles per unpack block; until that is
+  done on Quasar, compare `acc_to_dest` rows through `input_num_tiles_in_block`
+  and `output_num_tiles_in_block`, not `num_tiles_in_block`.
+- The per-tile divisor is `loop_factor * tile_cnt`, so `tile_cnt` has to be the
+  tiles one loop iteration processes, all blocks included. That is why
+  `perf_math_matmul` multiplies by `num_blocks` (its kernel runs `NUM_BLOCKS`
+  passes per loop) and why dropping the factor would inflate its per-tile
+  numbers by `num_blocks`. The matmul formulas above follow that rule except
+  `perf_matmul_custom`, which divides by output tiles only; moving it to
+  `rt * ct * kt` changes its per-tile values and needs its owner and a new
+  baseline.
 - `input_tile_cnt` is only a retired alias of `tile_cnt`; the columns that
   exist are `tile_cnt` and, on a few modules, `output_tile_cnt`.
 - `_llk_pack_` covers a different amount of work per call on each
