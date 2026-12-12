@@ -422,6 +422,17 @@ paired-plus-phases example.
   when a new reader of the catalog is added.
 - Prove the rename changed nothing else: collected pytest ids per architecture
   before and after are identical except for the renamed token.
+- Merging one module into another (`perf_math_matmul` into `perf_matmul`): keep the
+  function names, delete the merged module's catalog entry, map both old names to
+  the survivor in its `test_name_aliases`, and add the two split costs under the
+  survivor. `perf_compare_commits.sh` measures every old module that exists at a
+  commit. Prove it with the collected ids of each function, which must be
+  identical apart from the module prefix.
+- A column the merged or widened schema adds changes the key of every older row
+  that lacks it. Record the value those rows had in the entry's `column_defaults`
+  (column -> value) and a column that is a function of other key columns in
+  `derived_columns`, so an older baseline still matches. Prove it with a
+  comparison of an old report against a new one that has no new or missing points.
 
 ### Canonical axis names
 

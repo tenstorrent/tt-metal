@@ -6,8 +6,11 @@
 
 One entry per perf test: its reviewed set of CSV columns, a ``version`` bumped
 when those columns change, an ``aliases`` map (old -> new) for a column
-renamed in that test, and a ``test_name_aliases`` map that always includes the
-current test name mapped to itself. Previous names map to the current name;
+renamed in that test, optional ``column_defaults`` (column -> the value an older
+report measured every row at) and ``derived_columns`` (functions of other key
+columns) that let an older baseline match a widened schema, and a
+``test_name_aliases`` map that always includes the current test name mapped to
+itself. Previous names map to the current name;
 renaming a test in place requires updating this map. The gate in
 test_perf_header_gate.py re-derives each test's columns and fails on any drift
 from this catalog.
@@ -825,52 +828,6 @@ PERF_TEST_SCHEMAS = {
         "aliases": {},
         "test_name_aliases": {"perf_hadamard": "perf_hadamard"},
     },
-    "perf_math_matmul": {
-        "version": 6,
-        "columns": [
-            "c_dimm",
-            "dest_acc",
-            "dest_sync",
-            "dst_index",
-            "formats.input_A",
-            "formats.input_B",
-            "formats.output",
-            "formats.register_A",
-            "formats.register_B",
-            "formats.sfpu_src",
-            "formats.sfpu_dst",
-            "in0_c_dim",
-            "in0_r_dim",
-            "in1_c_dim",
-            "in1_r_dim",
-            "input_num_blocks",
-            "input_num_tiles_in_block",
-            "k_dimm",
-            "loop_factor",
-            "marker",
-            "math_fidelity",
-            "num_blocks",
-            "num_faces",
-            "num_faces_A",
-            "num_faces_B",
-            "num_tiles_in_block",
-            "output_num_blocks",
-            "output_num_tiles_in_block",
-            "partial_a",
-            "partial_b",
-            "partial_face_math",
-            "partial_face_pack",
-            "r_dimm",
-            "row_mop",
-            "throttle_level",
-            "tile_cnt",
-            "unpack_to_dest",
-            "unpack_transpose_faces",
-            "unpack_transpose_within_face",
-        ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_math_matmul": "perf_math_matmul"},
-    },
     "perf_mul_reduce_scalar": {
         "version": 1,
         "columns": [
@@ -1437,11 +1394,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_matmul": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "c_dimm",
             "dest_acc",
             "dest_sync",
+            "dst_index",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1449,21 +1407,63 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_src",
             "formats.sfpu_dst",
+            "in0_c_dim",
+            "in0_r_dim",
+            "in1_c_dim",
+            "in1_r_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
             "k_dimm",
             "loop_factor",
             "marker",
             "math_fidelity",
+            "num_blocks",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
+            "partial_a",
+            "partial_b",
+            "partial_face_math",
+            "partial_face_pack",
             "r_dimm",
+            "row_mop",
             "throttle_level",
             "tile_cnt",
             "unpack_to_dest",
             "unpack_transpose_faces",
+            "unpack_transpose_within_face",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_matmul": "perf_matmul"},
+        # The long-K rows of the old perf_matmul had none of these columns.
+        "column_defaults": {
+            "dst_index": 0,
+            "in0_c_dim": 32,
+            "in0_r_dim": 32,
+            "in1_c_dim": 32,
+            "in1_r_dim": 32,
+            "input_num_blocks": 1,
+            "num_blocks": 1,
+            "output_num_blocks": 1,
+            "partial_a": False,
+            "partial_b": False,
+            "partial_face_math": False,
+            "partial_face_pack": False,
+            "row_mop": False,
+            "unpack_transpose_within_face": "Transpose.No",
+        },
+        # Always rt_dim * ct_dim.
+        "derived_columns": [
+            "input_num_tiles_in_block",
+            "num_tiles_in_block",
+            "output_num_tiles_in_block",
+        ],
+        "test_name_aliases": {
+            "perf_matmul": "perf_matmul",
+            "perf_math_matmul": "perf_matmul",
+        },
     },
     "perf_pack_l1_acc": {
         "version": 7,
@@ -2937,7 +2937,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_matmul_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -2966,6 +2966,9 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_c_dim_B",
             "num_faces_r_dim_A",
             "num_faces_r_dim_B",
+            "num_blocks",
+            "input_num_blocks",
+            "output_num_blocks",
             "quasar_variant",
             "r_dimm",
             "tile_cnt",
@@ -2973,6 +2976,12 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        # Reports before the dest handoff cases ran every row once.
+        "column_defaults": {
+            "input_num_blocks": 1,
+            "num_blocks": 1,
+            "output_num_blocks": 1,
+        },
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {

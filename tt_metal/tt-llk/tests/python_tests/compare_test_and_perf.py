@@ -11,7 +11,8 @@ unless ``--arch`` is passed. Comparison is the union of values on each axis.
 
 Axes join by name; ``AXIS_ALIASES`` renames one side's axis when the sides disagree. A tuple axis whose name
 is the other side's axes (``dest_sync_dest_acc``) splits when slot types match.
-``CROSS_ARCH_FUNCTION_EXCEPTIONS`` pairs a function that lives in another module.
+``CROSS_ARCH_FUNCTION_EXCEPTIONS`` pairs a function that lives in another module, or
+under another name in the same module.
 After the per-axis verdicts, ``Strict overlap`` joins rows on the axes both sides share
 and counts the distinct configurations both launch; ``blockers`` ranks each shared axis
 by how many unmatched configurations would pair up if only that axis were ignored.
@@ -496,11 +497,8 @@ def normalize(name: str) -> str:
 
 
 # (left stem, left function) -> (right stem, right function), both normalized.
-CROSS_ARCH_FUNCTION_EXCEPTIONS: dict[tuple[str, str], tuple[str, str]] = {
-    # Quasar measures tiny-tile matmul next to the full-tile sweep; WH/BH measure it in
-    # perf_math_matmul (TINY_TILES_MATMUL_COMBINATIONS).
-    ("matmul", "matmul_tiny"): ("math_matmul", "math_matmul"),
-}
+# The same stem on both sides pairs two functions of one module under different names.
+CROSS_ARCH_FUNCTION_EXCEPTIONS: dict[tuple[str, str], tuple[str, str]] = {}
 
 
 def module_key(path: Path) -> str:
@@ -574,6 +572,34 @@ def pair_functions(
             used.add(pname)
     pairs += [(None, pname, None) for pname in perf_funcs if pname not in used]
     return pairs
+
+
+def pair_same_module_exceptions(
+    pairs: list[tuple[str | None, str | None, str | None]], stem: str
+) -> list[tuple[str | None, str | None, str | None]]:
+    """Join two unmatched functions of one module that a same-stem exception pairs."""
+    aliases = [
+        (home_function, extra_function)
+        for (home_stem, home_function), (
+            extra_stem,
+            extra_function,
+        ) in CROSS_ARCH_FUNCTION_EXCEPTIONS.items()
+        if home_stem == stem and extra_stem == stem
+    ]
+    left_only = {normalize(left): left for left, right, _ in pairs if right is None}
+    right_only = {normalize(right): right for left, right, _ in pairs if left is None}
+    joined: dict[str, str] = {}
+    for home, extra in aliases:
+        if home in left_only and extra in right_only:
+            joined[left_only[home]] = right_only[extra]
+        elif extra in left_only and home in right_only:
+            joined[left_only[extra]] = right_only[home]
+    taken = set(joined.values())
+    return [
+        (left, joined[left], "exception") if left in joined else (left, right, method)
+        for left, right, method in pairs
+        if not (left is None and right in taken)
+    ]
 
 
 MEASUREMENT_AXES = frozenset(
@@ -1118,7 +1144,10 @@ def compare_pair(
 
     compared = False
     used_exceptions: set[str] = set()
-    for left_name, right_name, match_method in pair_functions(left_funcs, right_funcs):
+    pairs = pair_functions(left_funcs, right_funcs)
+    if left_arch != right_arch and module_key(left_path) == module_key(right_path):
+        pairs = pair_same_module_exceptions(pairs, module_key(left_path))
+    for left_name, right_name, match_method in pairs:
         left_mod_for_fn = left_mod
         right_mod_for_fn = right_mod
         left_marks = left_funcs.get(left_name) if left_name else None

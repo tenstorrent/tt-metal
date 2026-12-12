@@ -29,3 +29,6 @@ Axis, argument and CSV column names: `perf-test`, "Canonical axis names".
 Related: `quasar-test-coverage` chooses the functional sweep that perf
 inherits; `perf-coverage` compares Quasar test versus perf, and Blackhole
 versus Quasar.
+
+For matmul, reuse the named case sets in `quasar/test_matmul_quasar.py`; see
+`perf-test/references/quasar.md`, "Matmul".
