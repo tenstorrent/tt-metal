@@ -38,7 +38,7 @@ class MmioRace(Check):
         "covers the consumer. On Quasar, writes are marked "
         "AUTOTTSYNC_ORDERED (TTSync HW-orders the write->consume direction); this "
         "does NOT cover an MMIO *read* that depends on a multi-cycle instruction "
-        "result (needs wait_*_idle), nor the EN_SUBDIVIDED cross-unpacker corner. "
+        "result (needs wait_*_idle). "
         "It also does NOT account for the TTSync RQ EXCEPTIONS: MOP_CFG / "
         "REPLAY(load=1) / RESOURCEDECL / post-load-replay instructions are not "
         "RQ-tracked (Confluence 1340276980), so a CFG/GPR write CONSUMED by one is "
@@ -116,8 +116,9 @@ class MmioRace(Check):
                         consumer_after = p.get("line", 0)
 
             hint = "LOCALLY_ORDERED" if local_ordering else "NO_LOCAL_ORDERING"
-            # Quasar ENABLES Auto TTSync (set_ttsync_enables<TRACK_ALL> in
-            # llk_math_common.h), so the per-RISC TTSync HW-orders a TRACKED CFG/GPR
+            # Quasar ENABLES Auto TTSync (on at HW reset; firmware sets
+            # set_ttsync_enables<TRACK_ALL> on each TRISC at boot; LLK never
+            # disables it), so the per-RISC TTSync HW-orders a TRACKED CFG/GPR
             # MMIO write against the consuming Tensix instruction at ISSUE (Confluence
             # "Every Conceivable TTSync Detail", page 1340276980) — the manual
             # STALLWAIT(TRISC_CFG)/REG2FLOP discipline WH/BH need is not required, so a
