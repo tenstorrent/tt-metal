@@ -1433,8 +1433,15 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     post.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.post.csv")
 
 
+_FORK_IDS: dict[int, str] = {}
+
+
 def _report_id(worker_id: str) -> str:
-    return worker_id if os.getpid() == _WORKER_PID else f"{worker_id}-{os.getpid()}"
+    """A forked child's reports get their own name; pid and start time, as a pid can come back."""
+    pid = os.getpid()
+    if pid == _WORKER_PID:
+        return worker_id
+    return f"{worker_id}-{_FORK_IDS.setdefault(pid, f'{pid}{time.time_ns()}')}"
 
 
 @pytest.fixture(scope="module", autouse=True)
