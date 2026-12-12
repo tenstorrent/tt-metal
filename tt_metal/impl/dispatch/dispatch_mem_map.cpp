@@ -151,8 +151,8 @@ DispatchMemMap::DispatchMemMap(
     uint32_t prefetch_dispatch_unreserved_base =
         device_cq_addrs_[ttsl::as_underlying_type<CommandQueueDeviceAddrType>(CommandQueueDeviceAddrType::UNRESERVED)];
     cmddat_q_base_ = align(prefetch_dispatch_unreserved_base + settings.prefetch_q_size_, pcie_alignment);
-    // The prefetcher drops fetch queue lines from its cache without writeback, so the queue must fill whole lines and
-    // no line may also hold cmddat_q or other data. Other CQs on the core sit a whole number of 4 KB dispatch pages
+    // The prefetcher invalidates fetch queue lines to pick up host writes, so the queue must fill whole lines and no
+    // line may also hold cmddat_q or other data. Other CQs on the core sit a whole number of 4 KB dispatch pages
     // further on, so checking CQ0 covers them.
     TT_FATAL(
         !prefetch_q_cached_ || (prefetch_dispatch_unreserved_base % PREFETCH_Q_CACHE_LINE_BYTES == 0 &&
