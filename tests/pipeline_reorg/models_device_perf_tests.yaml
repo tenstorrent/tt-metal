@@ -26,6 +26,13 @@
   # design: tracy runs without --check-exit-code, so the report is still written. Even so, run 48901319414 filled the
   # profiler buffers (432 of 38278 launches kept): WAN_PERF_READ_PROFILER=1 makes the test read the device profiler
   # after each model load, the text encoding, each denoising step and each VAE chunk (test-side, no model change).
+  # CI-ONLY: tools/llk2_regen/profile_run.sh replaces `tracy -r` so a drained 3-step run cannot exhaust host memory.
+  # Measured locally on 20k drained single-chip programs: with tracy -r the test process kept every device marker
+  # read mid-run in host memory until close (10.3 GB, growing linearly) and the report step peaked at 19.7 GB and
+  # took 10 min; profile_run.sh (mid-run dumps, no per-marker log or tracy zones, report from the per-program cpp
+  # report) peaked at 1.2 GB with 70 s of post-processing and an identical 20000-row ops report. It copies the raw
+  # per-program device report and the op messages to $OUT/raw before the report step; trace_phase_share.py joins
+  # those alone when the ops report is missing.
   cmd: |
     unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3 WAN_PERF_READ_PROFILER=1
@@ -40,17 +47,24 @@
     # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
     echo "REGEN_LEG" "llk1-stock"
     # tracy joins its arguments and runs them through a shell: pytest goes in one -m string with -k quoted inside.
-    python -m tracy -r -v --no-op-info-cache --no-web-server --op-support-count 40000 -o "$P" \
-      -m "pytest -p llk2_trace_parts --timeout 5400 $T -k \"$K\"" || exit $?
+    # Time caps (minutes, inside the 240-minute step): capture 140, op messages and op times export 15 each, ops
+    # report 40; the trace and summary steps below run whatever happened (the step runs under bash -eo pipefail, hence
+    # the && / || forms), and the step exits with the capture's status.
+    bash tools/llk2_regen/profile_run.sh "$P" "$OUT/raw" 40000 140 40 -- \
+      -m "pytest -p llk2_trace_parts --timeout 5400 $T -k \"$K\"" && rc=0 || rc=$?
     # The profiled 3-step timings are not model numbers: keep them out of the benchmark upload.
     rm -rf generated/benchmark_data
-    tar -czf "$OUT/llk2_trace_devperf.tar.gz" -C "$TT_LLK2_TRACE_DIR" . || exit $?
-    python3 tools/llk2_regen/trace_pack.py pack "$TT_LLK2_TRACE_DIR" || exit $?
-    python3 models/tt_dit/tests/models/wan2_2/ci_op_profile_summary.py "$P" llk1-stock --copy-to "$OUT" || exit $?
+    tar -czf "$OUT/llk2_trace_devperf.tar.gz" -C "$TT_LLK2_TRACE_DIR" . || rc=1
+    python3 tools/llk2_regen/trace_pack.py pack "$TT_LLK2_TRACE_DIR" || rc=1
+    python3 models/tt_dit/tests/models/wan2_2/ci_op_profile_summary.py "$P" llk1-stock --copy-to "$OUT" || rc=1
+    ls -lR "$OUT"
+    exit $rc
   model: wan-2.2-t2v
   skus:
     bh_quietbox_2:
-      timeout: 150
+      # CI-ONLY: .github/time_budget.yaml declares no ttnn/device_perf/bh_quietbox_2 budget (only the PR gate's
+      # verify_time_budget.py checks it; workflow_dispatch matrices are not capped), so this takes the 240 asked for.
+      timeout: 240
   owner_id: "" # CI experiment: no owner, and this branch's impl workflow has no Slack report
   team: ttnn
   budget_type: device_perf
