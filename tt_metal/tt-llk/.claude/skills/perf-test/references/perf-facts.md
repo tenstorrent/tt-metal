@@ -122,6 +122,28 @@ comparison.
 - A comparison with few or no matched points is inconclusive
   (`perf-regression-check`, "Interpreting results").
 
+### `loop_factor` per module
+
+`loop_factor` is a report column and part of the sweep key, and the `.post.csv`
+normalization divides by it, so it is the amortization of `INIT` and loop
+overhead as well as the denominator. Quasar modules all use 32
+(`PERF_LOOP_FACTOR_QUASAR`). WH/BH modules do not, and the difference is
+deliberate history rather than a convention:
+
+| `loop_factor` | WH/BH perf modules |
+|---|---|
+| 8, 32, 128 | `perf_fast_untilize` |
+| 16 | `perf_eltwise_binary_sfpu`, `perf_eltwise_unary_sfpu` (and its extra slices), `perf_sfpu_binop_scalar`, `perf_sfpu_ema`, `perf_sfpu_ternary`, `perf_vif_equiv_sweep` |
+| 32 | `perf_bcast`, `perf_eltwise_binary`, `perf_eltwise_binary_broadcast`, `perf_eltwise_binary_reuse_dest`, `perf_eltwise_unary_datacopy`, `perf_pack`, `perf_pack_l1_acc`, `perf_reduce_block_max`, `perf_transpose_dest`, `perf_unpack_reduce_col_tilizeA_strided`, `perf_unpack_transpose`, and others |
+| 64 | `perf_pack_untilize`, `perf_reduce` |
+| 256 | `perf_unpack_tilize` |
+| 1024 | `perf_fast_tilize` |
+
+Do not change a module's value to line it up with Quasar: every recorded
+baseline is keyed on it, so the perf gate would see every point as new and
+compare nothing. When comparing across architectures, compare `TILE_LOOP` per
+tile only where the two values match, or say that they differ.
+
 ### `tile_cnt` per module
 
 `tile_cnt` is the `TILE_COUNT` runtime value, the divisor of the `.post.csv`
