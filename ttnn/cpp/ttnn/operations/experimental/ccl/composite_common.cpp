@@ -406,7 +406,8 @@ ttnn::Tensor composite_all_gather(
         input_tensor.memory_config(),
         num_links,
         topology,
-        use_l1_small_for_semaphores);
+        use_l1_small_for_semaphores,
+        runtime_rows);
 
     // Do the gather itself. With runtime_rows, a tiled gather on dim -2 takes
     // concat's row-shift program instead of untilize, a row-major concat and

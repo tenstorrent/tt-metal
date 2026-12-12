@@ -632,12 +632,13 @@ def test_all_broadcast_output_mem_config(mesh_device, function_level_defaults, m
 @pytest.mark.parametrize(
     "cluster_axis, num_links, width", [(1, 1, 512), (0, 2, 480)], ids=["axis1_1link", "axis0_2links_odd_pages"]
 )
-def test_all_broadcast_tile_rows_one_program(mesh_device, cluster_axis, num_links, width):
-    """A tiled interleaved all_broadcast reads its row count at run time, so one
-    program serves every row count, whole tiles or not, as the composite
-    all-gather of rows that are not whole tiles uses it. With two links (on
-    axis 0, whose chips two links join) an odd page count splits unevenly
-    between them on a hit."""
+@pytest.mark.parametrize("runtime_rows", [True, False], ids=["runtime_rows", "per_row_count"])
+def test_all_broadcast_tile_rows_one_program(mesh_device, cluster_axis, num_links, width, runtime_rows):
+    """With runtime_rows, a tiled interleaved all_broadcast reads its row count
+    at run time, so one program serves every row count, whole tiles or not, as
+    the composite all-gather uses it when asked. With two links (on axis 0,
+    whose chips two links join) an odd page count splits unevenly between them
+    on a hit. Without it, each row count compiles its own program."""
     torch.manual_seed(0)
     ring_size = mesh_device.shape[cluster_axis]
     dims = (2, None) if cluster_axis == 0 else (None, 2)
@@ -659,6 +660,7 @@ def test_all_broadcast_tile_rows_one_program(mesh_device, cluster_axis, num_link
             num_links=num_links,
             topology=ttnn.Topology.Linear,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            runtime_rows=runtime_rows,
         )
         ttnn.synchronize_device(mesh_device)
         added = mesh_device.num_program_cache_entries() - before
@@ -666,7 +668,8 @@ def test_all_broadcast_tile_rows_one_program(mesh_device, cluster_axis, num_link
         for k, out in enumerate(outs):
             for t in ttnn.get_device_tensors(out):
                 assert torch.equal(ttnn.to_torch(t), chunks[k]), f"rows {rows}, source {k}"
-        assert added == (1 if first else 0), f"rows {rows}: all_broadcast added {added} programs"
+        expected = 1 if first or not runtime_rows else 0
+        assert added == expected, f"rows {rows}: all_broadcast added {added} programs"
         first = False
 
 
@@ -674,9 +677,9 @@ def test_all_broadcast_tile_rows_one_program(mesh_device, cluster_axis, num_link
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
 def test_all_broadcast_tile_rows_sharded_output(mesh_device):
     """A sharded output's accessor takes its shapes at compile time, so an
-    interleaved input with a sharded output keeps a program per row count. The
-    output memory config is the same at both row counts, so only the guard
-    keeps the rows in the key."""
+    interleaved input with a sharded output keeps a program per row count, also
+    with runtime_rows. The output memory config is the same at both row counts,
+    so only the guard keeps the rows in the key."""
     torch.manual_seed(0)
     cluster_axis, ring_size = 1, mesh_device.shape[1]
     output_mem_config = ttnn.create_sharded_memory_config(
@@ -697,7 +700,11 @@ def test_all_broadcast_tile_rows_sharded_output(mesh_device):
         )
         before = mesh_device.num_program_cache_entries()
         outs = ttnn.all_broadcast(
-            x, cluster_axis=cluster_axis, topology=ttnn.Topology.Linear, memory_config=output_mem_config
+            x,
+            cluster_axis=cluster_axis,
+            topology=ttnn.Topology.Linear,
+            memory_config=output_mem_config,
+            runtime_rows=True,
         )
         added = mesh_device.num_program_cache_entries() - before
         assert added == 1, f"rows {rows}: all_broadcast added {added} programs"
