@@ -1659,7 +1659,9 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 sampling_dp = getattr(self.model[model_id], "sampling_dp", 1)
                 total_batch = self.model[model_id].sampling.tt_sampling.max_batch_size * sampling_dp
                 per_request_params = format_sampling_params(
-                    broadcast_sampling_params(sampling_params, idx, slot_len=total_batch), total_batch
+                    broadcast_sampling_params(sampling_params, idx, slot_len=total_batch),
+                    total_batch,
+                    clamp_top_k=not getattr(self.model[model_id].sampling.tt_sampling, "full_vocab_enabled", False),
                 )
                 assert per_request_params is not None, "Sampling was executed but missing per-request sampling params"
                 # empty_slots uses max_batch_size_per_model (not total_batch) because
@@ -1739,7 +1741,11 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     # ``combined_prompt_tokens`` above and the extracted hidden states
                     # are both laid out by slot, so the params have to be as well.
                     combined_params = scatter_sampling_params_to_slots(
-                        format_sampling_params(sampling_params, sampling_batch),
+                        format_sampling_params(
+                            sampling_params,
+                            sampling_batch,
+                            clamp_top_k=not getattr(sampling_module.tt_sampling, "full_vocab_enabled", False),
+                        ),
                         empty_slots,
                         sampling_batch,
                     )
@@ -1763,7 +1769,8 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     sampling_trace_key = (
                         f"{sampling_input_key}_{sampling_module._penalties_active}_"
                         f"{sampling_module.tt_sampling.log_probs_calculator.enable_log_probs}_"
-                        f"{sampling_module.tt_sampling.force_argmax_sampling}"
+                        f"{sampling_module.tt_sampling.force_argmax_sampling}_"
+                        f"{getattr(sampling_module.tt_sampling, 'full_vocab_sampling', False)}"
                     )
 
                     if enable_trace_current_prompt and self._defer_prefill_recording:
