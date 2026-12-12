@@ -152,6 +152,10 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
     uint32_t sender_valid_sem_id = CreateSemaphore(program, mst_logical_core_set, 1);
     uint32_t receiver_sem_id = CreateSemaphore(program, sub_logical_core_set, 0);
 
+    // Metal 2.0 host path: Program constructor + WorkUnitSpec + ProgramRunArgs. The semaphore variant takes it on
+    // Quasar only; on Wormhole and Blackhole it keeps the legacy sender_multicast_sem and receiver_sem kernels.
+    const bool metal_2_0_active = !test_config.use_semaphore || mesh_device.arch() == tt::ARCH::QUASAR;
+
     // Initialize Kernels
 
     // Sender Kernel
@@ -192,7 +196,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
         sender_kernel_path += "sender_unicast";
     }
 
-    if (!test_config.use_semaphore) {
+    if (metal_2_0_active) {
         sender_kernel_path += "_2_0";
     }
     sender_kernel_path += ".cpp";
@@ -229,12 +233,8 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
         sender_named_args["num_vc"] = (uint32_t)test_config.num_virtual_channels;
     }
 
-    // Metal 2.0 host path (non-semaphore variants only): Program constructor + WorkUnitSpec
-    // + ProgramRunArgs. Sweep-varying params use named runtime args; unicast subordinate
-    // coords remain varargs (truly variadic count).
-    // Semaphore-based _2_0 tests are not currently enabled by any test entry point, so the
-    // semaphore + receiver_sem kernels are not migrated here.
-    const bool metal_2_0_active = !test_config.use_semaphore;
+    // Metal 2.0: sweep-varying params use named runtime args; unicast subordinate coords remain varargs (truly
+    // variadic count).
     KernelHandle sender_kernel = 0;  // legacy paths overwrite; Metal 2.0 path doesn't use this
     if (metal_2_0_active) {
         using namespace tt::tt_metal::experimental;
@@ -243,6 +243,10 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
         std::unordered_map<std::string, uint32_t> cta_named_args = sender_named_args;
         cta_named_args.erase("num_transactions");
         cta_named_args.erase("pages_per_tx");
+        // Bound semaphores replace the legacy semaphore ids.
+        cta_named_args.erase("sender_sem_id");
+        cta_named_args.erase("sender_valid_sem_id");
+        cta_named_args.erase("receiver_sem_id");
         KernelSpec::CompileTimeArgs cta_bindings(cta_named_args);
 
         const uint32_t num_coord_varargs = test_config.is_multicast ? 0u : (uint32_t)sub_worker_coordinates.size();
@@ -279,9 +283,57 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
             }},
         };
 
+        ProgramRunArgs run_params;
+        if (test_config.use_semaphore) {
+            // Receivers increment `sender` on the master; the master relays `sender_valid` (set to 1 by the
+            // sender kernel) into `receiver` on every subordinate. All three live on every participating core.
+            const CoreRangeSet sem_cores = sub_logical_core_set.merge(mst_logical_core_set);
+            for (const std::string semaphore : {"sender", "sender_valid", "receiver"}) {
+                spec.semaphores.push_back({.unique_id = SemaphoreSpecName{semaphore}, .target_nodes = sem_cores});
+                spec.kernels[0].semaphore_bindings.push_back(
+                    {.semaphore_spec_name = SemaphoreSpecName{semaphore}, .accessor_name = semaphore});
+            }
+
+            KernelSpec receiver_spec{
+                .unique_id = KernelSpecName{"receiver"},
+                .source = "tests/tt_metal/tt_metal/data_movement/one_to_all/kernels/receiver_sem_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"bytes_per_page", test_config.bytes_per_page},
+                     {"test_id", test_config.test_id},
+                     {"sender_x", (uint32_t)mst_core_physical.x},
+                     {"sender_y", (uint32_t)mst_core_physical.y}},
+                .runtime_arg_schema = {.common_runtime_arg_names = {"num_of_transactions", "pages_per_transaction"}},
+                .hw_config = DataMovementHardwareConfig{},  // Quasar only (see metal_2_0_active)
+            };
+            for (const std::string semaphore : {"sender", "receiver"}) {
+                receiver_spec.semaphore_bindings.push_back(
+                    {.semaphore_spec_name = SemaphoreSpecName{semaphore}, .accessor_name = semaphore});
+            }
+            spec.kernels.push_back(receiver_spec);
+
+            // With loopback the master is also a subordinate, so it runs both kernels.
+            if (sub_logical_core_set.contains(mst_logical_core_set)) {
+                spec.work_units[0].kernels.push_back(receiver_spec.unique_id);
+            }
+            const CoreRangeSet other_sub_cores = sub_logical_core_set.subtract(mst_logical_core_set);
+            if (!other_sub_cores.empty()) {
+                spec.work_units.push_back(WorkUnitSpec{
+                    .name = "subordinates",
+                    .kernels = {receiver_spec.unique_id},
+                    .target_nodes = other_sub_cores,
+                });
+            }
+
+            run_params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+                .kernel = receiver_spec.unique_id,
+                .common_runtime_arg_values = {
+                    {"num_of_transactions", test_config.num_of_transactions},
+                    {"pages_per_transaction", test_config.pages_per_transaction}}});
+        }
+
         program = Program(mesh_device, spec);
 
-        ProgramRunArgs run_params;
         ProgramRunArgs::KernelRunArgs sender_run_params{.kernel = sender_spec.unique_id};
         for (auto& mst_logical_core : corerange_to_cores(mst_logical_core_set)) {
             AddRuntimeArgsForNode(
@@ -309,7 +361,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
                 .named_compile_args = sender_named_args});
     }
 
-    if (test_config.use_semaphore) {
+    if (test_config.use_semaphore && !metal_2_0_active) {
         std::unordered_map<std::string, uint32_t> receiver_compile_args = {
             {"num_transactions", (uint32_t)test_config.num_of_transactions},
             {"pages_per_tx", (uint32_t)test_config.pages_per_transaction},
