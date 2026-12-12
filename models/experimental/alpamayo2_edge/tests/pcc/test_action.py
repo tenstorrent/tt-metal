@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""TT action projections and flow loop against the official model's capture on one Blackhole P100.
+
+The in-proj runs on its seeded single-block golden. In the velocity and 10-step tests, the expert attends over the
+official model's teacher-forced prefix cache, as in `test_expert`, so the velocity and the actions differ from the
+official ones only by the device action path; they read sample 0 of the official run.
+"""
+
+import pytest
+import torch
+from loguru import logger
+
+from models.experimental.alpamayo2_edge.common.action import action_to_traj
+from models.experimental.alpamayo2_edge.common.weights import load_weights
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc
+from models.experimental.alpamayo2_edge.validation.cases import PCC
+from models.experimental.alpamayo2_edge.tt.action import TtActionInProj
+from models.tt_dit.utils import tensor
+from models.tt_dit.utils.check import assert_quality
+
+
+def test_in_proj(device, cfg, model_dir, blocks):
+    features, golden = blocks["in_proj"]["features"], blocks["in_proj"]["out"]
+    in_proj = TtActionInProj(cfg.action, cfg.expert.hidden, device=device)
+    in_proj.load_torch_state_dict(TtActionInProj.convert_state(load_weights(model_dir, "expert.action_in_proj.")))
+    tt_features = tensor.from_torch(features, device=device)
+    out = tensor.to_torch(in_proj.forward(tt_features))
+
+    logger.info(
+        f"bf16 features PCC {pcc(features, tensor.to_torch(tt_features)) * 100:.4f} %, "
+        f"in-proj PCC {pcc(golden, out) * 100:.4f} %"
+    )
+    assert out.shape == golden.shape
+    assert_quality(golden, out, pcc=PCC, ccc=PCC)
+
+
+@pytest.mark.timeout(1500)
+def test_velocity_every_step(action_path, expert_setup, official):
+    """The TT velocity at each official Euler step's input, so a step's error cannot carry into the next."""
+    cache, frame, prefix_len = expert_setup
+    velocities = []
+    for step, (x, t) in enumerate(zip(official["flow_x"], official["flow_t"])):
+        golden = official["flow_v"][step][:1]
+        v = action_path.forward(x[:1], t[:1], cache=cache, frame=frame)
+        logger.info(f"{prefix_len}-row prefix, step {step}: velocity PCC {pcc(golden, v) * 100:.4f} %")
+        velocities.append(v)
+    # Every step is measured and logged before the first failing one stops the test.
+    for golden, v in zip(official["flow_v"], velocities):
+        assert v.shape == golden[:1].shape
+        assert_quality(golden[:1], v, pcc=PCC, ccc=PCC)
+
+
+# The flow of random weights is chaotic: a `cases.FLOW_NOISE` per-step velocity error moves the official model's own
+# 10-step actions below the PCC floor on them, at every captured depth (the capture checks it), so the closed loop
+# would measure the weights, not the port.
+@checkpoint_only
+@pytest.mark.timeout(1500)
+def test_actions_10_steps(cfg, sample_inputs, action_path, expert_setup, official):
+    inputs = sample_inputs
+    acfg = cfg.action
+    cache, frame, prefix_len = expert_setup
+    noise = official["flow_x"][0][:1]
+    golden = official["actions"][:1]
+
+    actions = action_path.sample(noise, cache=cache, frame=frame)
+
+    delta = (actions - golden).abs().amax(dim=(0, 1))
+    golden_xyz, _ = action_to_traj(golden, inputs.ego_history_xyz, inputs.ego_history_rot, acfg)
+    xyz, _ = action_to_traj(actions, inputs.ego_history_xyz, inputs.ego_history_rot, acfg)
+    position_error = torch.linalg.vector_norm(xyz - golden_xyz, dim=-1)
+    logger.info(
+        f"{cfg.expert.layers} layers, prefix {prefix_len}, {acfg.steps} steps: actions PCC "
+        f"{pcc(golden, actions) * 100:.4f} %, max |delta| accel {delta[0]:.4f}, curvature {delta[1]:.4f} "
+        f"(normalized); xyz max error {position_error.max():.4f} m at waypoint {int(position_error.argmax(-1)[0])}, "
+        f"final-waypoint error {position_error[..., -1].max():.4f} m"
+    )
+    assert actions.shape == golden.shape
+    assert_quality(golden, actions, pcc=PCC, ccc=PCC)
