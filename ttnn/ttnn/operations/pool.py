@@ -7,6 +7,77 @@ from typing import Tuple
 from ttnn.operations.golden_common import golden_to_output_dtype
 
 
+def prepare_torch_pool_input(input_tensor, batch_size, input_h, input_w, channels, padding, pad_fill_value):
+    """
+    Shared input preparation for pool2d golden functions.
+
+    Reshapes (1, 1, N*H*W, C) -> (N, C, H, W) and converts padding:
+    - 4D padding [pad_t, pad_b, pad_l, pad_r]: applies torch.nn.functional.pad manually, returns torch_padding=0
+    - 2D padding (pad_h, pad_w): passes through as-is
+
+    Returns:
+        (input_nchw, torch_padding)
+    """
+    import torch
+
+    input_nchw = input_tensor.reshape(batch_size, input_h, input_w, channels).permute(0, 3, 1, 2)
+
+    if isinstance(padding, (list, tuple)) and len(padding) == 4:
+        pad_t, pad_b, pad_l, pad_r = padding
+        input_nchw = torch.nn.functional.pad(
+            input_nchw, (pad_l, pad_r, pad_t, pad_b), mode="constant", value=pad_fill_value
+        )
+        torch_padding = 0
+    elif isinstance(padding, (list, tuple)) and len(padding) == 2:
+        torch_padding = padding
+    else:
+        torch_padding = padding
+
+    return input_nchw, torch_padding
+
+
+def pool_output_to_flat_nhwc(output_tensor):
+    """Convert pool output from (N, C, H, W) -> (1, 1, N*H*W, C)."""
+    N, C, H, W = output_tensor.shape
+    return output_tensor.permute(0, 2, 3, 1).reshape(1, 1, N * H * W, C)
+
+
+def prepare_grid_batching_expected_output(
+    torch_output_nhwc, batch_size, grid_h, grid_w, channels, grid_batching_factor, batch_output_channels
+):
+    """
+    Prepare expected PyTorch output for grid batching scenarios.
+
+    Args:
+        torch_output_nhwc: Original PyTorch output in NHWC format
+        batch_size: Batch size
+        grid_h: Grid height
+        grid_w: Grid width (will be divided by grid_batching_factor)
+        channels: Number of channels
+        grid_batching_factor: Factor by which grid is batched
+        batch_output_channels: Whether to batch channels or width dimension
+
+    Returns:
+        tuple: (expected_shape, torch_expected_nhwc)
+    """
+    new_grid_w = grid_w // grid_batching_factor
+
+    if batch_output_channels:
+        # batch_output_channels=True: output shape (N, H, W, C*K) - channels batched
+        expected_shape = (batch_size, grid_h, new_grid_w, channels * grid_batching_factor)
+        torch_expected_nhwc = (
+            torch_output_nhwc.view(batch_size, grid_h, new_grid_w, grid_batching_factor, channels)
+            .contiguous()
+            .view(batch_size, grid_h, new_grid_w, channels * grid_batching_factor)
+        )
+    else:
+        # batch_output_channels=False: output shape (N, H, W*K, C) - W dimension extended
+        expected_shape = (batch_size, grid_h, new_grid_w * grid_batching_factor, channels)
+        torch_expected_nhwc = torch_output_nhwc.view(batch_size, grid_h, new_grid_w * grid_batching_factor, channels)
+
+    return expected_shape, torch_expected_nhwc
+
+
 def golden_maxpool2d(
     input_tensor: ttnn.Tensor,
     batch_size: int,
@@ -23,7 +94,6 @@ def golden_maxpool2d(
     **_,
 ):
     import torch
-    from tests.sweep_framework.sweep_utils.pool2d_common import prepare_torch_pool_input, pool_output_to_flat_nhwc
 
     input_nchw, torch_padding = prepare_torch_pool_input(
         input_tensor, batch_size, input_h, input_w, channels, padding, pad_fill_value=float("-inf")
@@ -237,7 +307,6 @@ def golden_avg_pool2d(
         Output tensor in (1, 1, N*out_H*out_W, C) format
     """
     import torch
-    from tests.sweep_framework.sweep_utils.pool2d_common import prepare_torch_pool_input, pool_output_to_flat_nhwc
 
     input_nchw, torch_padding = prepare_torch_pool_input(
         input_tensor, batch_size, input_h, input_w, channels, padding, pad_fill_value=0
@@ -283,7 +352,6 @@ def golden_adaptive_avg_pool2d(
         Output tensor in (1, 1, N*out_H*out_W, C) format
     """
     import torch
-    from tests.sweep_framework.sweep_utils.pool2d_common import pool_output_to_flat_nhwc
 
     input_nchw = input_tensor.reshape(batch_size, input_h, input_w, channels).permute(0, 3, 1, 2)
     output_tensor = torch.nn.functional.adaptive_avg_pool2d(input_nchw, output_size=output_size)
@@ -318,7 +386,6 @@ def golden_adaptive_max_pool2d(
         Output tensor in (1, 1, N*out_H*out_W, C) format
     """
     import torch
-    from tests.sweep_framework.sweep_utils.pool2d_common import pool_output_to_flat_nhwc
 
     input_nchw = input_tensor.reshape(batch_size, input_h, input_w, channels).permute(0, 3, 1, 2)
     output_tensor, _ = torch.nn.functional.adaptive_max_pool2d(input_nchw, output_size=output_size, return_indices=True)
@@ -443,7 +510,6 @@ def golden_grid_sample(
         where total_W = W_out * K_grid (total sample points per row).
     """
     import torch
-    from tests.sweep_framework.sweep_utils.pool2d_common import prepare_grid_batching_expected_output
 
     N, H_grid, W_grid, last_dim = grid.shape
 

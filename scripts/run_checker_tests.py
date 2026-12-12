@@ -27,6 +27,7 @@ CHECKS = (
                 RUNNER,
                 "scripts/test_run_checker_tests.py",
                 "scripts/validate_no_global_torch_imports.py",
+                ".pre-commit-config.yaml",
             }
         ),
     ),
@@ -49,6 +50,17 @@ CHECKS = (
                 "scripts/precommit_common.py",
                 "scripts/check_redefined_helpers.py",
                 "scripts/test_check_redefined_helpers.py",
+            }
+        ),
+    ),
+    (
+        "scripts/test_check_import_layering.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/check_import_layering.py",
+                "scripts/test_check_import_layering.py",
+                ".pre-commit-config.yaml",
             }
         ),
     ),
@@ -76,6 +88,8 @@ CHECKS = (
 )
 
 PYTEST_ARGS = ("-q", "-p", "no:cacheprovider", "--noconftest")
+_LAYERING_TEST = "scripts/test_check_import_layering.py"
+_LAYERING_TREES = ("ttnn/", "models/")
 
 
 def _rel(path):
@@ -86,16 +100,29 @@ def _rel(path):
     return os.path.normpath(path).replace("\\", "/")
 
 
+def _in_scope_symlink(path):
+    """True for a ttnn/ or models/ symlink the import-layering hook can receive."""
+    if not path.startswith(_LAYERING_TREES) or not path.endswith((".py", ".ipynb")):
+        return False
+    candidate = path if os.path.isabs(path) else os.path.join(REPO_ROOT, path)
+    return os.path.islink(candidate)
+
+
 def tests_for(paths):
     """Test modules to run for these changed paths, in a stable order.
 
     No paths means every suite, which is a manual run of this script. pre-commit always passes
-    the paths that matched the hook.
+    the paths that matched the hook. A ttnn/ or models/ symlink also runs the import-layering suite.
     """
     rels = {_rel(path) for path in paths}
     if not rels:
         return [test for test, _triggers in CHECKS]
-    return [test for test, triggers in CHECKS if rels & triggers]
+    symlink = any(_in_scope_symlink(path) for path in rels)
+    selected = []
+    for test, triggers in CHECKS:
+        if rels & triggers or (symlink and test == _LAYERING_TEST):
+            selected.append(test)
+    return selected
 
 
 def main(argv=None):

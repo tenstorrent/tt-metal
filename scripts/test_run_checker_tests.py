@@ -38,6 +38,29 @@ def test_unrelated_path_runs_nothing():
     assert runner.tests_for(["tt_metal/tt-llk/tt_llk_blackhole/common/inc/ckernel.h"]) == []
 
 
+def test_pre_commit_config_runs_the_runner_and_layering_suites():
+    assert runner.tests_for([".pre-commit-config.yaml"]) == [
+        "scripts/test_run_checker_tests.py",
+        "scripts/test_check_import_layering.py",
+    ]
+
+
+def test_in_scope_symlink_runs_the_layering_suite():
+    link = "models/demos/deepseek_v3_d_p/tests/didt/test_deepseek_v3_128k_matmul.py"
+    assert os.path.islink(os.path.join(runner.REPO_ROOT, link))
+    assert runner.tests_for([link]) == ["scripts/test_check_import_layering.py"]
+    assert runner.tests_for(["models/demos/example.py"]) == []
+    assert runner.tests_for(["ttnn/ttnn/device.py"]) == []
+    pattern = _files_regex()
+    assert pattern.search(link)
+    assert pattern.search(".pre-commit-config.yaml")
+    assert pattern.search("ttnn/new_link.py")
+    assert pattern.search("models/new_link.ipynb")
+    body = _hook_body()
+    assert "types: []" in body
+    assert "types_or: [file, symlink]" in body
+
+
 def test_absolute_path_is_repo_relative():
     path = os.path.join(runner.REPO_ROOT, "scripts/check_redefined_helpers.py")
     assert runner.tests_for([path]) == [HELPERS_TEST]
