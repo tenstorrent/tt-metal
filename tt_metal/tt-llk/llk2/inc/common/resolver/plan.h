@@ -48,7 +48,8 @@ enum class BinaryOp : std::uint8_t
     None,
     Add,
     Sub,
-    Mul
+    Mul,
+    Max // vec_binary only (the SFPU's max); the FPU's eltwise has no max
 };
 
 enum class ReduceOp : std::uint8_t
@@ -133,6 +134,7 @@ struct MathPlan
     Broadcast broadcast         = Broadcast::None;
     bool straight_to_dest       = false; // the unpacker wrote Dest; math only hands off
     Layout dest_layout          = Layout::Tiled; // how the result's rows lie in Dest (tilize: DestRowPairs / DestStrided)
+    bool round_nearest_even     = false;         // vec_binary: round an SFPU result to bf16 nearest-even before a 16-bit Dest store
 };
 
 struct PackPlan

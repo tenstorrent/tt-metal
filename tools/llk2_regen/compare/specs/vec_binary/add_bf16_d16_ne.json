@@ -1,0 +1,84 @@
+{
+ "name": "vec_binary_add_bf16_d16_ne",
+ "pattern": "eltwise",
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_binary_op.cpp",
+  "named_compile_args": {
+   "chunk": 4
+  },
+  "defines": {
+   "VB_ADD": "1",
+   "VB_ROUND_NE": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_binary_op_llk2.cpp",
+  "named_compile_args": {
+   "chunk": 4,
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "VB_ROUND_NE": "1",
+   "VB_ADD": "1",
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0 + x1",
+ "tolerance_class": "sfpu"
+}
