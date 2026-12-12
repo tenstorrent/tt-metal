@@ -106,12 +106,74 @@ def _fix_request(request):
 
 
 # JSON-schema keywords this vLLM's XGrammar (0.2.8) compiles into a grammar that rejects valid values: patternProperties
-# (the regex becomes a literal key: {"x_": 340} instead of {"x_signups": -12}), propertyNames with a pattern (rejects
-# matching keys), contains / minContains / maxContains (behaves like items). Strict tool calling (--tool-strict-level
-# parameter, RC1.5) then forces a wrong answer (STRICT-TC 13:58Z: 8/2855 value_mismatch, all patternProperties). The
-# grammar gets a relaxed copy of such a parameter: its type only (unconstrained inside); keywords on the parameters
-# object itself are dropped. The prompt and the argument typing keep the client's schema (request.tools is untouched).
-UNSUPPORTED_KEYWORDS = ("patternProperties", "propertyNames", "contains", "minContains", "maxContains")
+# (the regex becomes a literal key: {"x_": 340} instead of {"x_signups": -12}) and propertyNames with a pattern (rejects
+# matching keys). Strict tool calling (--tool-strict-level parameter, RC1.5) then forces a wrong answer (STRICT-TC
+# 13:58Z: 8/2855 value_mismatch, all patternProperties). The grammar gets a relaxed copy of such a parameter: its type
+# only (unconstrained inside); keywords on the parameters object itself are dropped. contains / minContains /
+# maxContains are rewritten instead (rewrite_contains), and every array is given items (open_bare_arrays): in the
+# qwen_xml grammar an array schema without items accepts only [] (cand-1b: search_orders {"terms": []}). The prompt and
+# the argument typing keep the client's schema (request.tools is untouched).
+UNSUPPORTED_KEYWORDS = ("patternProperties", "propertyNames")
+_CONTAINS = ("contains", "minContains", "maxContains")
+_NAME_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SUBSCHEMA = ("items", "additionalProperties", "contains", "not", "if", "then", "else", "propertyNames",
+              "unevaluatedItems", "unevaluatedProperties", "additionalItems")  # fmt: skip
+_SUBSCHEMA_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
+
+
+def _map_schema(node, fn):
+    """fn applied bottom-up to every (sub)schema dict of node; copy-on-write, so node itself is returned when nothing
+    changes. Name maps (properties, $defs, ...) are walked by value: a property named "contains" is not a keyword."""
+    if not isinstance(node, dict):
+        return node
+    out = None
+    for k, v in node.items():
+        if k in _NAME_MAPS and isinstance(v, dict):
+            nv = {n: _map_schema(sub, fn) for n, sub in v.items()}
+            nv = v if all(nv[n] is v[n] for n in v) else nv
+        elif k in _SUBSCHEMA:
+            nv = _map_schema(v, fn)
+        elif k in _SUBSCHEMA_LISTS and isinstance(v, list):
+            nv = [_map_schema(sub, fn) for sub in v]
+            nv = v if all(a is b for a, b in zip(nv, v)) else nv
+        else:
+            continue
+        if nv is not v:
+            out = dict(out if out is not None else node)
+            out[k] = nv
+    node = out if out is not None else node
+    return fn(node)
+
+
+def _rewrite_contains_node(node):
+    if not any(k in node for k in _CONTAINS):
+        return node
+    out = {k: v for k, v in node.items() if k not in _CONTAINS}
+    m = node.get("minContains", 1)
+    if "contains" in node and isinstance(m, int) and m > 0:
+        out["minItems"] = max(m, node["minItems"]) if isinstance(node.get("minItems"), int) else m
+    return out
+
+
+def rewrite_contains(schema):
+    """contains / minContains / maxContains dropped, minItems raised to minContains (default 1). Sound: an array valid
+    under the original has at least minContains items. XGrammar 0.2.8 cannot be given contains: without items it
+    accepts only [], with minContains and no items it fails to compile."""
+    return _map_schema(schema, _rewrite_contains_node)
+
+
+def _open_array_node(node):
+    t = node.get("type")
+    is_array = t == "array" or (isinstance(t, list) and "array" in t)
+    if is_array and "items" not in node and "prefixItems" not in node:
+        return {**node, "items": {}}
+    return node
+
+
+def open_bare_arrays(schema):
+    """items: {} on every array schema that has none (same meaning in JSON schema). In XGrammar 0.2.8's qwen_xml
+    grammar an array without items accepts only []: a strict tool parameter {"type": "array"} forced an empty list."""
+    return _map_schema(schema, _open_array_node)
 
 
 def _uses_unsupported(node, root, seen=()):
@@ -172,14 +234,19 @@ def close_empty_parameters(params):
 
 
 def _relaxed_tools_request(request):
-    """request itself, or a copy whose tools carry relax_schema'd / close_empty_parameters'd parameters (for the
-    grammar only)"""
+    """request itself, or a copy whose tools carry close_empty_parameters'd / rewrite_contains'd / relax_schema'd /
+    open_bare_arrays'd parameters (for the grammar only)"""
     tools = getattr(request, "tools", None) or []
     new_tools, notes, changed_any = [], [], False
     for t in tools:
         f = getattr(t, "function", None)
         p = getattr(f, "parameters", None)
-        q, changed = relax_schema(close_empty_parameters(p))
+        c = close_empty_parameters(p)
+        r = rewrite_contains(c)
+        q, changed = relax_schema(r)
+        q = open_bare_arrays(q)
+        if r is not c:
+            changed = {"(contains -> minItems)": {"contains"}, **changed}
         if q is not p:
             t = t.model_copy(update={"function": f.model_copy(update={"parameters": q})})
             changed_any = True
@@ -190,7 +257,7 @@ def _relaxed_tools_request(request):
         return request
     if not notes:
         return request.model_copy(update={"tools": new_tools})
-    _log.info("strict tool grammar: unconstrained parameters with JSON-schema keywords XGrammar mis-compiles: %s",
+    _log.info("strict tool grammar: schema keywords XGrammar mis-compiles, rewritten or left unconstrained: %s",
               "; ".join(notes))  # fmt: skip
     return request.model_copy(update={"tools": new_tools})
 

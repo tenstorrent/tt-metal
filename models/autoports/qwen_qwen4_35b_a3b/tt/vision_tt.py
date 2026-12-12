@@ -69,6 +69,10 @@ class Qwen4VisionTT:
         self.ck = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True,
             math_approx_mode=False)  # fmt: skip
+        # explicit full compute grid on the attention matmuls (QWEN4_VENC_ATT_GRID, default on): 8 MP tower 54.7 -> 21.4 s
+        # (tests/probe_att.py: 1.97 -> 0.73 s per layer), same numerics (E1 rel identical), same activation peak
+        g_ = mesh.compute_with_storage_grid_size()
+        self.att_kw = {"core_grid": ttnn.CoreGrid(y=g_.y, x=g_.x)} if os.environ.get("QWEN4_VENC_ATT_GRID", "1") == "1" else {}
         self.wshard = WSHARD and self.nd > 1
         # K shards must be whole tiles per chip: pad the MLP width to 32 * nd (zero rows / columns: exact)
         q_ = 32 * self.nd if self.wshard else 32
@@ -359,7 +363,7 @@ class Qwen4VisionTT:
             ttnn.deallocate(vg)
         C = max(32, min(R, (ATT_BYTES // (H * Np * 4)) // 32 * 32))
         outs = []
-        mm = lambda a_, b_: ttnn.matmul(a_, b_, compute_kernel_config=self.ck, dtype=ttnn.float32)  # noqa: E731
+        mm = lambda a_, b_: ttnn.matmul(a_, b_, compute_kernel_config=self.ck, dtype=ttnn.float32, **self.att_kw)  # noqa: E731
         for s in range(0, R, C):
             e = min(R, s + C)
             qc = Qc if (s == 0 and e == R) else ttnn.slice(Qc, [0, 0, s, 0], [1, H, e, Qc.shape[-1]])
