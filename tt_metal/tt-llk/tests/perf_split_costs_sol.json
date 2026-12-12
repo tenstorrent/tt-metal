@@ -38,7 +38,7 @@
   "perf_bcast_dest_reuse": 196.9,
   "perf_block_max8": 292.6,
   "perf_block_max8_phases": 8.0,
-  "perf_compressed_custom_mm": 85.6,
+  "perf_compressed_custom_mm": 154.1,
   "perf_csa_index_remap": 22.4,
   "perf_custom_mm": 165.1,
   "perf_custom_mm_reuse_dest_srcb": 27.3,
