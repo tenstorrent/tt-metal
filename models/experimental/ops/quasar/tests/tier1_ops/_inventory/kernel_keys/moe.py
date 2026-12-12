@@ -997,6 +997,18 @@ def _shrink_moe_gpt(r):
         if _is_t(mp) and len(mp["shape"]) == 2 and mp["shape"][1] == mp["shape"][0] * e:
             mp["shape"][1] = mp["shape"][0]
         _note(r, f"shrink: experts_per_device {e} -> 1 (w0_w1/w2 dim 2, expert_mapping experts = num_devices)")
+    # The mesh only enters as numbers: num_devices = mapping experts / experts_per_device, the device's mapping page
+    # is its linearized coordinate, and mesh rows/cols are named CT args (program_factory.cpp:475-486, 820-824);
+    # moe_gpt itself moves no data between devices. So 2 devices along the cluster axis keep the kernels.
+    m = list((r.get("mesh") or {}).get("shape") or [1, 1])
+    if m[0] * m[1] > 2 and _is_t(mp) and len(mp["shape"]) == 2 and _is_t(w01) and w01["shape"][2] == 1:
+        r["mesh"]["shape"] = [1, 2]
+        mp["shape"] = [2, 2]
+        if "cluster_axis" in r["kwargs"]:
+            r["kwargs"]["cluster_axis"] = {"k": "lit", "v": 1}
+        if r.get("ccl") is not None:
+            r["ccl"].update(cluster_axis=1, ring_size=2)
+        _note(r, f"shrink: mesh {m} -> [1, 2] (expert_mapping [2, 2]: one expert per device)")
     _note(
         r,
         "shrink: cannot fit 8x4 device -- needs one DRAM bank per weight slab (12 on WH) | "

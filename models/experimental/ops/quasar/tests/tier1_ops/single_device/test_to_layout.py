@@ -82,7 +82,7 @@ CASES = [
                 "mem": {
                     "layout": "HEIGHT_SHARDED",
                     "buffer": "L1",
-                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [4, 32], "orientation": "ROW_MAJOR"},
+                    "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 32], "orientation": "ROW_MAJOR"},
                 },
             },
             {"k": "layout", "v": "TILE"},

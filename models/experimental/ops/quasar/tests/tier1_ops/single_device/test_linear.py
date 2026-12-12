@@ -275,14 +275,15 @@ CASES = [
                 "shape": [1, 1, 32, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "WIDTH_SHARDED", "buffer": "L1", "shard": None},
+                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
         "notes": (
             "prefetcher WO ring matmul | shrink: prefetcher ring matmul: global_cb + note-onl"
             "y config dropped by runtime -> K=2 N=2 tiles, in0 on 2 cores | shrink: shrunk by"
-            " kernel_keys/matmul.py | shrink: block-float -> MXFP8_E4M3 (bias, if block-float"
-            ", -> BFLOAT16)"
+            " kernel_keys/matmul.py | shrink: out placement -> DRAM interleaved (no memory_co"
+            "nfig: op default) | shrink: block-float -> MXFP8_E4M3 (bias, if block-float, -> "
+            "BFLOAT16)"
         ),
         "id": "02_1x1x32x64_bf16_ws-l1_edd310",
         "kernel_key": [
@@ -2263,7 +2264,11 @@ CASES = [
                 "shape": [1, 1, 48, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "BLOCK_SHARDED", "buffer": "L1", "shard": None},
+                "mem": {
+                    "layout": "BLOCK_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"grid": [[0, 0, 1, 1]], "shape": [32, 32], "orientation": "COL_MAJOR"},
+                },
             },
             {
                 "k": "t",
@@ -2320,7 +2325,8 @@ CASES = [
         ],
         "notes": (
             "program config = vision linear_program_config re-derived in pure python for a 12"
-            "x10 BH grid; vision fc2 | shrink: shrunk by kernel_keys/matmul.py"
+            "x10 BH grid; vision fc2 | fix: in0 shard spec = fc1 output's (COL_MAJOR, transpo"
+            "sed 2D config blocks) | shrink: shrunk by kernel_keys/matmul.py"
         ),
         "id": "27_1x1x48x64_bf16_bs-l1_24dcf6",
         "kernel_key": [
