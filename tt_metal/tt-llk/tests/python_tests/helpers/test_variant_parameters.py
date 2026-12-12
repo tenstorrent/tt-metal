@@ -29,7 +29,6 @@ from .llk_params import (
     FastMode,
     FusedSort,
     GatedReduceScale,
-    InitReissue,
     L1Accumulation,
     MathFidelity,
     MathOperation,
@@ -1290,11 +1289,13 @@ class DEST_SYNC(TemplateParameter):
 
 
 @dataclass
-class INIT_REISSUE(TemplateParameter):
-    init_reissue: InitReissue = InitReissue.Once
+class REINIT_PER_TILE(TemplateParameter):
+    """Reissue the op init before every tile, as production does when one loop interleaves the op with others."""
+
+    reinit_per_tile: bool = False
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr bool INIT_PER_TILE = {str(self.init_reissue.value).lower()};"
+        return f"constexpr bool REINIT_PER_TILE = {str(self.reinit_per_tile).lower()};"
 
 
 @dataclass

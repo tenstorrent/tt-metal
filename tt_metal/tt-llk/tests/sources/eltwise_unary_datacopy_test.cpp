@@ -18,6 +18,20 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// Pack does no datacopy init, so its DATACOPY_INIT end would only stamp thread skew. In profiled L1_TO_L1 runs every
+// thread rendezvouses before its zone ends, so pack's end follows the slower of the unpack and math inits. Isolates
+// skip it to keep each thread's own init time, and functional builds have no zone.
+template <PerfRunType RUN_TYPE>
+inline void datacopy_init_zone_join_()
+{
+#if defined(LLK_PROFILER)
+    if constexpr (RUN_TYPE == PerfRunType::L1_TO_L1)
+    {
+        llk_barrier::rendezvous(llk_barrier::is_action_thread());
+    }
+#endif
+}
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_lib_unpack_wrappers.h"
@@ -46,7 +60,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
         PROFILER_SYNC();
     }
-    static_assert(!(INIT_PER_TILE && tilize_en), "per-tile init reissue covers the unpack_A copy only");
+    static_assert(!(REINIT_PER_TILE && tilize_en), "per-tile init reissue covers the unpack_A copy only");
     const auto unpack_A_init = [&]()
     {
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
@@ -68,6 +82,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
         }
         PROFILER_SYNC();
+        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -93,7 +108,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < num_tiles; ++i)
                     {
-                        if constexpr (INIT_PER_TILE)
+                        if constexpr (REINIT_PER_TILE)
                         {
                             unpack_A_init();
                         }
@@ -177,11 +192,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
             BroadcastType::NONE,
             is_int_fpu_en,
             llk_test_pack_mode_v<false, tilize_en>>(tensor_shape, formats.math);
+        if constexpr (!tilize_en)
+        {
+            // copy_tile_init also sets the Src zero flag from the CB's unpack dst format; tilize_init does not.
+            math::_configure_copy_zero_flag_state_(formats.unpack_A_dst);
+        }
     };
     {
         START_PERF_MEASURE("DATACOPY_INIT")
         datacopy_init();
         PROFILER_SYNC();
+        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -198,7 +219,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         for (std::uint32_t tile_num = 0; tile_num < NUM_TILES_IN_BLOCK; ++tile_num)
                         {
-                            if constexpr (INIT_PER_TILE)
+                            if constexpr (REINIT_PER_TILE)
                             {
                                 datacopy_init();
                             }
@@ -216,8 +237,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             // Unpack-to-dest fills dest in unpack; math has no source consumer
-            // and must not wait on unpack dvalids.
-            if constexpr (!unpack_to_dest)
+            // and must not wait on unpack dvalids, so its per-tile reinit
+            // variant times the reissued init alone.
+            if constexpr (!unpack_to_dest || REINIT_PER_TILE)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                 {
@@ -228,12 +250,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             LLK_ASSERT(
                                 (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                                 "tile_num exceeds max dest tiles");
-                            if constexpr (INIT_PER_TILE)
+                            if constexpr (REINIT_PER_TILE)
                             {
                                 datacopy_init();
                             }
-                            _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-                                DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                            if constexpr (!unpack_to_dest)
+                            {
+                                _llk_math_eltwise_unary_datacopy_wrapper_<
+                                    DataCopyType::A2D,
+                                    dest_sync,
+                                    is_fp32_dest_acc_en,
+                                    BroadcastType::NONE,
+                                    unpack_to_dest>(DST_INDEX + tile_num, formats.math, formats.math, tensor_shape);
+                            }
                         }
                     }
                 }
@@ -251,7 +280,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         LLK_ASSERT(
                             (DST_INDEX + tile_num < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "tile_num exceeds max dest tiles");
-                        if constexpr (INIT_PER_TILE)
+                        if constexpr (REINIT_PER_TILE)
                         {
                             datacopy_init();
                         }
@@ -299,6 +328,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Pack has no datacopy init; it opens the zone so L1_TO_L1 can pair unpack's start with pack's end.
         START_PERF_MEASURE("DATACOPY_INIT")
         PROFILER_SYNC();
+        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")

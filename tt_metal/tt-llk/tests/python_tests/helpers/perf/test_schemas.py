@@ -471,7 +471,6 @@ PERF_TEST_SCHEMAS = {
             "formats.sfpu_dst",
             "full_ct_dim",
             "full_rt_dim",
-            "init_reissue",
             "input_num_blocks",
             "input_num_tiles_in_block",
             "loop_factor",
@@ -483,6 +482,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_tile",
             "tile_cnt",
             "tilize",
             "unpack_to_dest",
@@ -493,7 +493,7 @@ PERF_TEST_SCHEMAS = {
         },
         "column_defaults": {
             "dest_sync": "DestSync.Half",
-            "init_reissue": "InitReissue.Once",
+            "reinit_per_tile": False,
         },
     },
     "perf_eltwise_unary_datacopy_custom": {

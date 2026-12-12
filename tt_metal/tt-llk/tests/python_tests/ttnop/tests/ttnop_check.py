@@ -31,7 +31,6 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
-    InitReissue,
     PerfRunType,
     Tilize,
     format_dict,
@@ -42,12 +41,12 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
-    INIT_REISSUE,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     PERF_RUN_TYPE,
+    REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
@@ -90,7 +89,7 @@ def setup():
             generate_input_dim(TILE, TILE),
             TILIZE(Tilize.No),
             DEST_SYNC(DestSync.Half),
-            INIT_REISSUE(InitReissue.Once),
+            REINIT_PER_TILE(False),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
         ],
         runtimes=[
