@@ -253,6 +253,9 @@ class ColParallelLinear(Module):
         )
 
         self._mesh_axis_size = self.mesh_device.shape[self.mesh_axis] if self.mesh_axis is not None else 1
+        # The fused all-gather-matmul runs on Ring topologies; a model that has validated it on a
+        # Linear one (the op supports both) opts in here. Off by default so no other model changes.
+        self.fused_all_gather_on_linear = False
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         weight = state.pop("weight", None)
@@ -418,7 +421,12 @@ class ColParallelLinear(Module):
 
         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
+        fuse_gather = (
+            parallel_config_tp > 1
+            and (self.ccl_manager.topology == ttnn.Topology.Ring or self.fused_all_gather_on_linear)
+            and needs_gather
+        )
+        if fuse_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]

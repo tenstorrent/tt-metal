@@ -123,6 +123,14 @@ class WanTransformerBlock(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             lora_enabled=lora_enabled,
         )
+        # As in WanAttention: at TP=2 on a Linear topology ff1 gathers its input inside the fused
+        # all-gather-matmul. ff2 keeps its separate reduce-scatter (the fused MM+RS is Ring-only).
+        self.fuse_ff1_all_gather_on_linear = (
+            ccl_manager is not None
+            and ccl_manager.topology == ttnn.Topology.Linear
+            and parallel_config.tensor_parallel.factor == 2
+        )
+        self.ffn.ff1.fused_all_gather_on_linear = self.fuse_ff1_all_gather_on_linear
 
         self.norm3 = DistributedLayerNorm(
             dim,
@@ -227,12 +235,18 @@ class WanTransformerBlock(Module):
         )
 
         if self.ccl_manager.topology == ttnn.Topology.Linear:
-            if self.parallel_config.tensor_parallel.factor > 1:
-                spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                    spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+            if self.fuse_ff1_all_gather_on_linear:
+                spatial_ff_1BND = self.ffn(
+                    spatial_normed_1BND,
+                    compute_kernel_config=self.ff_compute_kernel_config,
+                    parallel_config=self.parallel_config,
                 )
-
-            spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
+            else:
+                if self.parallel_config.tensor_parallel.factor > 1:
+                    spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
+                        spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+                    )
+                spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
             # spatial_1BND = spatial_1BND + spatial_ff_1BND * c_gate_msa_1B1D
             # NOTE: higher precision compute config in addcmul may be needed for correctness
             spatial_1BND = ttnn.addcmul(spatial_1BND, spatial_ff_1BND, c_gate_msa_1B1D)
