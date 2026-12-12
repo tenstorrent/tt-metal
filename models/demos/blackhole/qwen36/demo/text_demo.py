@@ -738,6 +738,7 @@ def _run_tp_generation(model, tokenizer, token_ids, max_generated_tokens, num_bl
             # top_k then top_p (vLLM order); multinomial takes unnormalized weights.
             if _top_k > 0:
                 probs[probs < torch.topk(probs, min(_top_k, probs.numel())).values[-1]] = 0
+                probs = probs / probs.sum()  # renormalize survivors before the top-p cutoff
             if _top_p < 1.0:
                 srt, idx = torch.sort(probs, descending=True)
                 remove = torch.cumsum(srt, dim=-1) > _top_p
@@ -1196,6 +1197,12 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
     mesh = model.mesh_device
     T = token_ids.shape[1]
 
+    # Same QWEN35_* knobs as the B=1 path (_run_tp_generation). Defaults (no env) keep greedy argmax.
+    _temp, _rep_pen, _no_repeat, _top_k, _top_p, _presence, _seed = _sampling_knobs()
+    # Repetition / no-repeat penalties and host temperature sampling need a full logit row, so they
+    # force the "host" readback below (device shard/sample paths only return token ids).
+    _host_pick = _rep_pen != 1.0 or _no_repeat != 0 or (_presence > 0.0 and _temp <= 0)
+
     # Per-user block budget covering the prompt + decode (one contiguous range/user). Round up to a
     # multiple of 8: chunked SDPA reads each user's page-table row as a ROW_MAJOR int32 stick and
     # requires stick_size (= bpu * 4 bytes) % 32 == 0, i.e. bpu % 8 == 0 (as _blocks_for enforces for
@@ -1238,11 +1245,49 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
 
     comp0 = ttnn.ConcatMeshToTensor(mesh, dim=0)
 
-    def _pick(vec):
-        return int(torch.argmax(vec.float()).item())
+    # One generator per row, all seeded the same so the replicated prompt decodes identically when
+    # QWEN35_SEED is set; unseeded draws one base seed for the run (rows still stay in lockstep).
+    _rngs = None
+    if _temp > 0:
+        _seed_base = _seed if _seed is not None else int(torch.randint(0, 2**31 - 1, (1,)).item())
+        _rngs = [torch.Generator().manual_seed(_seed_base) for _ in range(B)]
 
-    nxt = [_pick(ttnn.to_torch(pf_logits[u], mesh_composer=comp0).reshape(-1, vocab)[0]) for u in range(B)]
-    generated = [[nxt[u]] for u in range(B)]
+    def _pick(vec, row):
+        v = vec.float()
+        gen = generated[row]
+        # Both penalties act on the tokens generated SO FAR (prompt excluded), before temperature.
+        if gen and (_rep_pen != 1.0 or _presence > 0.0):
+            idx = torch.tensor(sorted(set(gen)))
+            if _rep_pen != 1.0:
+                s = v[idx]
+                v[idx] = torch.where(s > 0, s / _rep_pen, s * _rep_pen)
+            if _presence > 0.0:
+                v[idx] -= _presence
+        if _no_repeat > 0 and len(gen) >= _no_repeat - 1:
+            prefix = tuple(gen[-(_no_repeat - 1) :]) if _no_repeat > 1 else ()
+            n = _no_repeat
+            for i in range(len(gen) - n + 1):
+                if tuple(gen[i : i + n - 1]) == prefix:
+                    v[gen[i + n - 1]] = float("-inf")
+        if _temp > 0:
+            probs = torch.softmax(v / _temp, dim=-1)
+            # top_k then top_p (vLLM order); multinomial takes unnormalized weights.
+            if _top_k > 0:
+                probs[probs < torch.topk(probs, min(_top_k, probs.numel())).values[-1]] = 0
+                probs = probs / probs.sum()  # renormalize survivors before the top-p cutoff
+            if _top_p < 1.0:
+                srt, idx = torch.sort(probs, descending=True)
+                remove = torch.cumsum(srt, dim=-1) > _top_p
+                remove[1:] = remove[:-1].clone()  # keep first token crossing p
+                remove[0] = False
+                probs = torch.zeros_like(probs).scatter(0, idx, srt.masked_fill(remove, 0))
+            return int(torch.multinomial(probs, 1, generator=_rngs[row]).item())
+        return int(torch.argmax(v).item())
+
+    generated = [[] for _ in range(B)]
+    nxt = [_pick(ttnn.to_torch(pf_logits[u], mesh_composer=comp0).reshape(-1, vocab)[0], u) for u in range(B)]
+    for u in range(B):
+        generated[u].append(nxt[u])
 
     # ---- traced batched decode (snapshot/restore GDN around the throwaway capture run) ----
     eager = os.environ.get("QWEN35_TP_DECODE_EAGER") == "1"
@@ -1305,6 +1350,14 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
     _mode = os.environ.get("QWEN36_BATCHED_DECODE_MODE", "shard")
     if _mode == "sample" and model.sampling is None:
         _mode = "host"
+    # Device sample mode is pinned to greedy (see the SamplingParams below). Any sampling knob
+    # needs the full logit row, so keep every non-greedy run on the host per-row _pick.
+    _sampling_knobs_set = (
+        _temp > 0 or _rep_pen != 1.0 or _no_repeat != 0 or _top_k != 0 or _top_p != 1.0 or _presence > 0.0
+    )
+    if _sampling_knobs_set:
+        _mode = "host"
+        _host_pick = True
     if _mode == "shard":
         _per_shard = vocab // model.num_devices
         _MAXVAL_C = 32
@@ -1420,9 +1473,13 @@ def _run_tp_generation_batched(model, tokenizer, token_ids, max_generated_tokens
             next_toks = model.process_output_decode(tt_tok, B, is_tokens=True).reshape(-1).tolist()
         else:
             logits_step = model.process_output_decode(tt_logits, B)  # [B, 1, vocab]
-            # Vectorized argmax over the whole batch in ONE call (matches tt_transformers'
-            # batched decode pattern) instead of B separate full-vocab argmax + .item() calls.
-            next_toks = torch.argmax(logits_step[:, 0, :vocab].float(), dim=-1).tolist()
+            if _host_pick:
+                # Sampling knobs active: per-row host pick with that row's generated history.
+                next_toks = [_pick(logits_step[u, 0, :vocab], u) for u in range(B)]
+            else:
+                # Vectorized argmax over the whole batch in ONE call (matches tt_transformers'
+                # batched decode pattern) instead of B separate full-vocab argmax + .item() calls.
+                next_toks = torch.argmax(logits_step[:, 0, :vocab].float(), dim=-1).tolist()
         t3 = time.time()
         for u in range(B):
             generated[u].append(next_toks[u])
