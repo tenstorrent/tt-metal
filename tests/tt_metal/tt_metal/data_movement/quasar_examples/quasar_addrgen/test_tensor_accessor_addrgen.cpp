@@ -48,6 +48,7 @@
 #include "tt_metal/llrt/hal/tt-2xx/quasar/qa_att_windows.hpp"
 #include "tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -1666,6 +1667,7 @@ enum class Mode : uint32_t {
     ShardPagesPartial = 1,
     TxnIdL1 = 2,
     InlineDwWrite = 3,
+    ExplicitPageSize = 4,
 };
 
 std::string mode_name(Mode m) {
@@ -1674,6 +1676,7 @@ std::string mode_name(Mode m) {
         case Mode::ShardPagesPartial: return "ShardPagesPartial";
         case Mode::TxnIdL1: return "TxnIdL1";
         case Mode::InlineDwWrite: return "InlineDwWrite";
+        case Mode::ExplicitPageSize: return "ExplicitPageSize";
     }
     return "?";
 }
@@ -1702,7 +1705,17 @@ std::vector<Param> params() {
     add(Mode::ShardPagesPartial, {"HeightL1", "WidthDram", "NdRoundRobinL1", "NdBlockRoundRobinL1"});
     add(Mode::TxnIdL1, {"InterleavedDram", "InterleavedL1", "HeightL1", "NdBlockRoundRobinL1"});
     add(Mode::InlineDwWrite, {"InterleavedL1", "HeightL1"});
+    add(Mode::ExplicitPageSize, {"InterleavedDramUnalignedRow", "InterleavedL1UnalignedRow"});
     return out;
+}
+
+// ExplicitPageSize layouts: ROW_MAJOR rows of 20 bytes, which isn't a multiple of any bank alignment, so a bank holds
+// them an aligned page apart. Only this mode uses them. The test sets rows from the bank count.
+std::vector<unit_tests::dm::ta_addrgen::LayoutCase> unaligned_row_cases() {
+    return {
+        {.name = "InterleavedDramUnalignedRow", .buffer_type = BufferType::DRAM, .cols = 5},
+        {.name = "InterleavedL1UnalignedRow", .buffer_type = BufferType::L1, .cols = 5},
+    };
 }
 
 }  // namespace api_cov
@@ -1715,10 +1728,16 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
     using api_cov::Mode;
     const auto& p = GetParam();
     auto& device = *devices_.at(0);
-    const auto cases = layout_cases();
+    auto cases = layout_cases();
+    const auto unaligned = api_cov::unaligned_row_cases();
+    cases.insert(cases.end(), unaligned.begin(), unaligned.end());
     const auto it = std::find_if(cases.begin(), cases.end(), [&](const LayoutCase& c) { return c.name == p.layout; });
     ASSERT_NE(it, cases.end()) << p.layout;
-    const LayoutCase lc = resolve_grid(device, *it);
+    LayoutCase lc = resolve_grid(device, *it);
+    if (p.mode == Mode::ExplicitPageSize) {
+        // Enough pages to wrap around the banks twice, whatever the device has (see ta_api_copy's mode 4).
+        lc.rows = (2 * device.allocator()->get_num_banks(lc.buffer_type)) + 1;
+    }
     if (const auto reason = skip_reason(device, lc); !reason.empty()) {
         GTEST_SKIP() << lc.name << ": " << reason;
     }
@@ -1726,6 +1745,8 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
     const uint32_t page_size = page_size_bytes(lc);
     const uint32_t pages = num_pages(lc);
     const uint32_t words_per_page = page_size / sizeof(uint32_t);
+    // A scratchpad slot per page, an aligned page apart like the pages in a bank.
+    const uint32_t slot_size = tt::align(page_size, device.allocator()->get_alignment(lc.buffer_type));
     const TensorSpec tensor_spec = make_tensor_spec(lc);
     MeshTensor src_tensor = MeshTensor::allocate_on_device(device, tensor_spec);
     MeshTensor dst_tensor = MeshTensor::allocate_on_device(device, tensor_spec);
@@ -1734,7 +1755,7 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         .unique_id = m2::KernelSpecName{"api"},
         .source = std::filesystem::path{api_cov::kKernel},
         .num_threads = 1,
-        .compile_time_args = {{"mode", static_cast<uint32_t>(p.mode)}, {"num_pages", pages}},
+        .compile_time_args = {{"mode", static_cast<uint32_t>(p.mode)}, {"num_pages", pages}, {"page_size", page_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"report_addr"}},
         .hw_config = m2::DataMovementHardwareConfig{},
     };
@@ -1747,7 +1768,7 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         .name = "ta_api_copy",
         .kernels = {kernel},
         .scratchpads = {m2::ScratchpadSpec{
-            .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = pages * page_size}},
+            .unique_id = m2::ScratchpadSpecName{"pad"}, .size_per_node = pages * slot_size}},
         .work_units = {test_helpers::MakeMinimalWorkUnit("wu", node, {"api"})},
     };
     spec.tensor_parameters.push_back({.unique_id = m2::TensorParamName{"src"}, .spec = tensor_spec});
@@ -1811,6 +1832,10 @@ TEST_P(TensorAccessorAddrgenApi, CopiesThroughWalker) {
         return;
     }
     EXPECT_GT(hw, 0u) << "a bound accessor's transfers should use the address generator";
+    if (p.mode == Mode::ExplicitPageSize) {
+        // Only the start of each of the four runs (two per direction) may take software.
+        EXPECT_GE(hw + 4, requests) << "the address generator should serve the pages across the bank wraps";
+    }
     if (api_cov::may_push(p.mode)) {
         EXPECT_GT(pushes, 0u) << "streaming transfers through Noc::async_read / async_write should push";
         EXPECT_LE(pushes, hw);
