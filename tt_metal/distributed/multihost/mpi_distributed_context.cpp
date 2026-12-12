@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mpi_distributed_context.hpp"
+#include "impl/context/metal_context.hpp"
+#include <internal/rank_process.hpp>
 #include "tt_run/mpi_rank_control.hpp"
 #include "dtype_size.hpp"
 #include <mpi.h>
@@ -178,25 +180,6 @@ bool was_mpi_finalized() noexcept {
 
 static int g_world_size = 0;
 static bool g_launched = false;  // started by a launcher (PRRTE/PMIx)
-
-static std::atomic<unsigned> interruptible_waits{0};
-static std::atomic<bool> owner_handles_stop{false};
-
-void MPIContext::install_stop_handler(bool owner_will_unwind) {
-    owner_handles_stop = owner_will_unwind;
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    rank_control::install_stop_handler(
-        [] {
-            while (interruptible_waits.load() && !owner_handles_stop.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if (!owner_handles_stop.load()) {
-                rank_process::teardown();
-            }
-        },
-        initialized != 0);
-}
 
 constexpr auto wrapper_report_timeout = std::chrono::seconds{2};
 constexpr auto buffer_release_timeout = std::chrono::seconds{2};
@@ -397,7 +380,7 @@ MpiWait::Interruption MpiWait::interruption() {
             rank_process::teardown();
         }
         if (::gettid() == ::getpid()) {
-            owner_handles_stop = true;
+            rank_process::owner_handles_stop = true;
         }
     }
     throw std::runtime_error(
@@ -474,11 +457,11 @@ void MpiWait::wait_for_request(MPI_Request& req, MPI_Status* status) {
     // Give the main thread time to unwind before the STOP dispatcher exits the process.
     const bool owns_stop = main_thread && kind != WaitRequest::Collective;
     if (owns_stop) {
-        ++interruptible_waits;
+        ++rank_process::interruptible_waits;
     }
     const auto release = ttsl::make_cleanup([owns_stop] {
         if (owns_stop) {
-            --interruptible_waits;
+            --rank_process::interruptible_waits;
         }
     });
     while (!test_once(req, status)) {
@@ -558,7 +541,7 @@ bool MPIRequest::active() const { return !done_; }
 // A failed rank may have peers blocked in collectives. Only the normal exit path can wait in MPI_Finalize.
 static void handle_mpi_process_exit(int status, void*) {
     if (!job_stop::is_terminating()) {
-        owner_handles_stop = false;  // A thread inside MPI_Finalize can no longer unwind.
+        rank_process::owner_handles_stop = false;  // A thread inside MPI_Finalize can no longer unwind.
     }
     if (g_launched && g_world_size > 1) {
         if (status != 0 && !job_stop::is_terminating()) {
@@ -581,44 +564,13 @@ static void handle_mpi_process_exit(int status, void*) {
 
 // Report uncaught exceptions before exiting so the wrapper can apply the job's peer-exit policy.
 [[noreturn]] static void handle_mpi_terminate() {
-    std::string what = "unknown exception";
-    bool peer_exited = false;
-    if (auto current = std::current_exception()) {
-        try {
-            std::rethrow_exception(current);
-        } catch (const PeerExitError& e) {
-            peer_exited = true;
-            what = e.what();
-        } catch (const std::exception& e) {
-            what = e.what();
-        } catch (...) {
-            what = "an exception that is not a std::exception";
-        }
-    }
-    std::fprintf(stderr, "[MPIContext] std::terminate: uncaught exception: %s\n", what.c_str());
     int inited = 0;
     int finalized = 0;
     MPI_Initialized(&inited);
     MPI_Finalized(&finalized);
-    if (inited != 0 && finalized == 0 && g_world_size > 1) {
-        if (g_launched) {
-            // A wait the stop abandoned throws too: that rank leaves as stopped, not as a failure. A rank
-            // that already failed (a timed-out wait) keeps its first reason.
-            if (peer_exited) {
-                // The wrapper can echo STOP immediately. Let std::exit finish closing the mesh.
-                owner_handles_stop = true;
-                rank_control::request_job_stop("uncaught C++ exception: " + what);
-            } else if (!job_stop::stop_signal_seen()) {
-                rank_control::fail(1, "uncaught C++ exception: " + what);
-            }
-            if (job_stop::in_rank_wrapper()) {
-                if (peer_exited) {
-                    // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
-                    std::exit(job_stop::teardown_outcome().code);
-                }
-                rank_process::teardown();
-            }
-        }
+    const bool active_multi_rank = inited != 0 && finalized == 0 && g_world_size > 1;
+    rank_process::report_uncaught_exception(active_multi_rank && g_launched);
+    if (active_multi_rank) {
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     std::_Exit(EXIT_FAILURE);
@@ -655,8 +607,7 @@ inline void init_env(int& argc, char**& argv) {
         provided_thread_level = provided;
 
         g_launched = launched;
-        ::on_exit(handle_mpi_process_exit, nullptr);
-        std::set_terminate(handle_mpi_terminate);
+        MetalContext::register_mpi_exit_handlers(handle_mpi_process_exit, handle_mpi_terminate);
 
         // Teardown plan P20: an error with no communicator (a peer's socket closing across hosts) is consulted on
         // MPI_COMM_SELF, which is MPI_ERRORS_ARE_FATAL by default. Make it return so the survivor sees the failure
@@ -686,7 +637,7 @@ void MPIContext::create(int argc, char** argv) {
     const char* launch_size = std::getenv("OMPI_COMM_WORLD_SIZE");
     const bool multi_rank_launch = launch_size && std::atoi(launch_size) > 1;
     if (multi_rank_launch) {
-        rank_process::install_termination_handler();
+        MetalContext::register_rank_handlers(rank_process::Signals::StopOnly);
     }
     init_env(argc, argv);
 
@@ -698,7 +649,7 @@ void MPIContext::create(int argc, char** argv) {
         MPI_CHECK(MPI_Comm_rank(MPI_COMM_WORLD, &job_rank));
         rank_process::set_world_rank(Rank{job_rank});
         // The workload can now receive peer exits during MPI operations. Before init it can only stop.
-        rank_process::install_termination_handler();
+        MetalContext::register_rank_handlers(rank_process::Signals::StopAndNotify);
     }
     ContextPtr parent = std::make_shared<MPIContext>(MPI_COMM_WORLD)->duplicate();
 

@@ -46,7 +46,7 @@ struct PeerExit {
     std::string describe() const;
 };
 
-/// For standalone ranks. MPIContext installs its own callback; the first callback installed is retained.
+/// Install the process-wide STOP receiver. Reinstalling preserves the first callback.
 void install_stop_handler(void (*on_stop)(), bool receive_peer_exits = true);
 
 /// Snapshot of all peer exits reported to this process, in arrival order.

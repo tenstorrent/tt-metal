@@ -72,7 +72,7 @@ A fresh cursor starts at the oldest record. Each successful `next()` advances on
 means it has caught up and can be polled again later. Give each independent reader its own cursor.
 MPI waits use this same class and filter events by communicator membership.
 
-MPIContext installs the process-wide stop callback automatically. A standalone workload that provides its own
+TT-Metal installs the process-wide stop callback when it starts a multi-rank MPI context. A standalone workload that provides its own
 teardown can call `rc::install_stop_handler(on_stop)` during startup. SIGTERM wakes a thread that invokes the
 first installed callback once. Reinstalling the handlers preserves that callback.
 

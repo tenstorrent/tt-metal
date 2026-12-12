@@ -20,6 +20,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_context.hpp"
 
 #include <cxxabi.h>
 #include <mpi.h>
@@ -447,6 +448,9 @@ int main(int argc, char** argv) {
     touch("import_done");
     maybe_fault("before_init");
     DistributedContext::create(argc, argv);
+    if (!options.open_mesh && tt::tt_metal::MetalContext::instance_exists()) {
+        throw std::runtime_error("MPI-only startup unexpectedly created a device context");
+    }
     const auto& ctx = *DistributedContext::get_current_world();
     g_rank = *ctx.rank();
     g_size = *ctx.size();

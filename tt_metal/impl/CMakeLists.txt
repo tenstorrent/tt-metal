@@ -95,6 +95,7 @@ add_library(Metalium::Metal::Impl ALIAS impl)
 # formatter in tt_stl/fmt.hpp ambiguous and fails the build.
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/reload_table.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/context/rank_process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/simulator_termination.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/drisc_service/drisc_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/drisc_service/seat_lock.cpp

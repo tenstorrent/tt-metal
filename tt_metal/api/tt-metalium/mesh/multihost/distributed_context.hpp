@@ -313,13 +313,4 @@ protected:
     virtual bool is_runtime_initialized() const { return true; }
 };
 
-// Internal hooks shared by the MPI context and the TTNN bindings. These act on the whole rank process.
-namespace rank_process {
-void install_termination_handler(bool python_handles_stop = false);
-void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
-enum class ExitMode { ExitImmediately, FinishExitHandlers };
-// FinishExitHandlers is for the process exit hook when the rank is already exiting with its interrupt status.
-void teardown(ExitMode mode = ExitMode::ExitImmediately);
-}  // namespace rank_process
-
 }  // namespace tt::tt_metal::distributed::multihost

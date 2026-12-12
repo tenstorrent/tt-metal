@@ -48,6 +48,7 @@
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "distribution_mode.hpp"
 #include "tt_run/mpi_rank_control.hpp"
+#include <internal/rank_process.hpp>
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -1247,7 +1248,7 @@ void py_module(nb::module_& mod) {
         )doc");
     mod.def(
         "install_termination_handler",
-        &rank_process::install_termination_handler,
+        &rank_process::reattach_python_handlers,
         nb::arg("python_handles_stop") = false,
         "Reattach existing native rank handlers after Python configures its peer-exit hook.");
 

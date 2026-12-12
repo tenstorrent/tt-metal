@@ -3,7 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/fmt.hpp>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <thread>
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -23,6 +27,7 @@
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include <internal/mesh_device.hpp>
+#include <internal/rank_process.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include "tools/scaleout/tt_run/mpi_rank_control.hpp"
 #include "metal_env_impl.hpp"
@@ -516,6 +521,35 @@ void MetalContext::track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevic
 std::vector<std::weak_ptr<distributed::MeshDevice>> MetalContext::take_meshes_for_rank_exit() {
     std::lock_guard lock(rank_exit_mutex_);
     return std::exchange(meshes_for_rank_exit_, {});
+}
+
+void MetalContext::register_rank_handlers(
+    distributed::multihost::rank_process::Signals signals, bool owner_handles_stop) {
+    using namespace distributed::multihost;
+    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
+        return;
+    }
+    rank_process::owner_handles_stop = owner_handles_stop;
+    rank_control::install_stop_handler(
+        [] {
+            while (rank_process::interruptible_waits.load() && !rank_process::owner_handles_stop.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!rank_process::owner_handles_stop.load()) {
+                rank_process::teardown();
+            }
+        },
+        signals == rank_process::Signals::StopAndNotify);
+}
+
+void distributed::multihost::rank_process::reattach_python_handlers(bool python_handles_stop) {
+    const auto signals = DistributedContext::is_initialized() ? Signals::StopAndNotify : Signals::StopOnly;
+    MetalContext::register_rank_handlers(signals, python_handles_stop);
+}
+
+void MetalContext::register_mpi_exit_handlers(void (*on_process_exit)(int, void*), void (*on_terminate)()) {
+    ::on_exit(on_process_exit, nullptr);
+    std::set_terminate(on_terminate);
 }
 
 void MetalContext::register_handlers_locked() {
