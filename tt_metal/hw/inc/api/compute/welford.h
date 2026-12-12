@@ -129,7 +129,6 @@ ALWI void two_pass_stats_finish_shifted_mean(std::uint32_t reciprocal_bits) {
     MATH((llk_math_two_pass_sfpu_finish_shifted_mean<dual_sum, retain_anchor>(reciprocal_bits)));
 }
 
-#ifndef ARCH_QUASAR
 /**
  * @brief Finish the shifted sum as a mean offset and retain its anchor for anchored M2 accumulation.
  * @note Use `dual_accumulator = true` for all shifted updates, including anchor initialisation.
@@ -179,7 +178,6 @@ ALWI void two_pass_stats_save_compact_state(std::uint32_t state_dst_idx) {
 ALWI void two_pass_stats_restore_compact_state(std::uint32_t state_dst_idx) {
     MATH((llk_math_two_pass_sfpu_load_compact_state(state_dst_idx)));
 }
-#endif
 
 /** @brief Clears the two-pass mean, sum, and M2 accumulator registers. */
 ALWI void two_pass_stats_clear() { MATH((llk_math_two_pass_sfpu_clear_stats())); }

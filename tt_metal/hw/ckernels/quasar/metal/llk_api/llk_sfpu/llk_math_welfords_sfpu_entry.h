@@ -258,6 +258,32 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(const std::uint32_t recip
     sfpu::_two_pass_finish_shifted_mean_<dual_sum, retain_anchor>(reciprocal_bits);
 }
 
+// Keep the Compute API available to shared kernels. The host must exclude Quasar from
+// width sharding because LLK assertions can be disabled.
+inline void llk_math_two_pass_sfpu_finish_mean_offset([[maybe_unused]] const std::uint32_t reciprocal_bits) {
+    LLK_ASSERT(false, "two_pass_stats_finish_mean_offset is not supported on Quasar");
+}
+
+inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile([[maybe_unused]] const std::uint32_t input_dst_idx) {
+    LLK_ASSERT(false, "two_pass_stats_accumulate_anchored_m2_tile is not supported on Quasar");
+}
+
+inline void llk_math_two_pass_sfpu_fold_accumulator_block(
+    [[maybe_unused]] const std::uint32_t scratch_dst_idx,
+    [[maybe_unused]] const bool first,
+    [[maybe_unused]] const bool last) {
+    LLK_ASSERT(false, "two_pass_stats_fold_accumulator_block is not supported on Quasar");
+}
+
+template <bool dual_m2>
+inline void llk_math_two_pass_sfpu_store_compact_state([[maybe_unused]] const std::uint32_t state_dst_idx) {
+    LLK_ASSERT(false, "two_pass_stats_save_compact_state is not supported on Quasar");
+}
+
+inline void llk_math_two_pass_sfpu_load_compact_state([[maybe_unused]] const std::uint32_t state_dst_idx) {
+    LLK_ASSERT(false, "two_pass_stats_restore_compact_state is not supported on Quasar");
+}
+
 /**
  * @brief Spill the current mean and M2 into two consecutive DST tiles.
  *
