@@ -34,6 +34,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/sram_arena/sram_arena_properties.hpp
     api/tt-metalium/experimental/allocation_context.hpp
     api/tt-metalium/experimental/allocator.hpp
+    api/tt-metalium/experimental/command_list.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
     api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
