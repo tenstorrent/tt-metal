@@ -57,3 +57,20 @@ No code change, no device job, no FIRST table yet.
   table of rungs by reference length and clip shape.
 - Next: read P:4973-5011, the step loop to P:5210, tracing.py:28-87; CPU script tt-project/t1717/tilerow1717.py;
   rows file in /home/smarton/fasth3/data/t1717/ before 16:10 PST; obligation progress o671.
+
+## 15:00 PST (after compaction 7)
+- Update 14:58 PST: before arm = ltx-rt tip 2e1ce1686eb7 (task 1716 cut 2: pipeline_minimax_h3.py, references.py,
+  test_policy_minimax_h3.py). Rebase onto it before the device pair. Land, serve line and sulphur note only after the
+  device before/after holds. Warm-up job first (task 1709's job 583 gave no rows: cold kernel compiles).
+- Code read done (no device data): StateTensor.update(traced=True) copies in place, so a table rebuild on a warm rung
+  does not recapture. The first step's time includes device work queued after the preamble's last synchronize
+  (AdaLN rows, tile map, tsi, assembly idx, logical_n, out idx, AdaLN segment, upload_levels(0)).
+- New suspect, unread: SolRouteConstants.set(geo, sink_tokens) runs at every new sink (the sink grows with the
+  audio reference length): transformer_minimax_h3.py:978-988, _set_sol_attention P:4229.
+- No clip rows in tasks 1707 / 1709 data. Only line (blx04 job 583, cold, untraced, 5.0 s ref): packed 78095 ->
+  rung 90368; preamble 16.7 s (rope 0.6 s); first step 29.6 s; steady 2730 ms/step.
+- Boxes 15:08 PST: om-f3-gbh02 free but no ref2va lane (no transformer_ref, no ref2v adapter); f201 free, READY,
+  transformer_ref there, task 1707 staging t1707/ (adapter upload pending), shared with task 1716; yyz2-c21u08
+  held by Quad 15765; om-f3-gbh01 held by task 1714; yyz2-d30u08 off; blx04 closed for new jobs.
+- Next: CPU table tt-project/t1717/tilerow1717.py (rung, mixed tiles, RoPE host s by reference length), rows file
+  /home/smarton/fasth3/data/t1717/, obligation progress o671, box-log WAIT lines, sulphur question, hand-off.
