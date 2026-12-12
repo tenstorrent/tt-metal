@@ -1,0 +1,89 @@
+{
+ "name": "reduce_op_max_seed_negative_bf16_d16",
+ "pattern": "reduce_row",
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    128,
+    512
+   ],
+   "dtype": "bfloat16",
+   "dist": "uniform",
+   "params": {
+    "lo": -8.0,
+    "hi": -0.5
+   }
+  },
+  {
+   "shape": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "dtype": "bfloat16",
+   "dist": "reduce_scaler",
+   "params": {
+    "value": 1.0
+   },
+   "role": "tile"
+  },
+  {
+   "shape": [
+    1,
+    2,
+    128,
+    32
+   ],
+   "dtype": "bfloat16",
+   "dist": "normal",
+   "params": {
+    "mean": 2.5,
+    "std": 1.0
+   },
+   "role": "row"
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi2",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/reduce_op.cpp",
+  "named_compile_args": {
+   "group": 2,
+   "n_skip": 0
+  },
+  "defines": {
+   "REDUCE_MAX": "1",
+   "SEED": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/reduce_op_llk2.cpp",
+  "named_compile_args": {
+   "group": 2,
+   "n_skip": 0,
+   "in0_format": 5,
+   "scaler_format": 5,
+   "prev_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "REDUCE_MAX": "1",
+   "SEED": "1",
+   "RUNTIME_N": "1",
+   "LLK2_DEST_FP32": "0",
+   "LLK2_MATH_FIDELITY": "2"
+  }
+ },
+ "golden": "torch.maximum(x0[..., :512].float().amax(-1, keepdim=True), x2[..., 0:1].float()).expand(*x0.shape[:-1], 32)",
+ "tolerance_class": "reduce"
+}
