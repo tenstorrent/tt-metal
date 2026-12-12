@@ -1640,26 +1640,52 @@
   budget_type: e2e
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
-  # CI EXPERIMENT BRANCH ONLY (not for the PR, pmilenkovic/llk2-wan22-ci-*): only the 480p performance test, with the
-  # longer limit the 0b10-ivan compiler needs (its kernel builds are slow); the same command on every variant so the
-  # numbers compare. The LLK 2.0 variant exports its switches in the line below the cache exports.
+  # CI-ONLY (LLK 2.0 regen checkpoint c, hand-port reference job, not for merge): the final measurement (LLK Study
+  # protocol) of the November hand port (4b1a3f6ccc: SDPA, ring SDPA and minimal_matmul on LLK 2.0) with the
+  # configuration of its November CI runs (45487793304 e2e, 45686305837 device perf): its CI-only commits on top
+  # (0b10-ivan-rebuild sfpi and kernel flags, the HAL visibility table, kernel-choice logging), and its three switches
+  # TT_SDPA_LLK2, TT_RING_SDPA_LLK2, TT_MINIMAL_MATMUL_LLK2. One leg, hand_port-<compiler>: 2 separate processes of the
+  # 480p T2V perf test (81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
+  # videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), printing one "REGEN_FINAL <leg> proc=<n> run=<i>
+  # encoder= denoising= vae= total=" line per timed video. No unit tests, no VBench, no pipeline test. The second
+  # process runs after a failed first one, with the devices reset (tt-smi -r) first; the job fails if either failed.
+  # The perf test's benchmark JSON is removed (experiment numbers stay off the dashboards); wh_galaxy_perf is dropped.
   cmd: |
-    unset HF_HUB_OFFLINE
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     export TT_SDPA_LLK2=1 TT_RING_SDPA_LLK2=1 TT_MINIMAL_MATMUL_LLK2=1
-    pytest --timeout 9000 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-      -k "resolution_480p and t2v" || exit $?
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    # The markers are quoted apart so only the echoed lines, not this script in the step header, match them.
+    echo "REGEN_BASE" "4b1a3f6ccc621090dcbb85dcd647834358389742 hand_port head=$(git rev-parse HEAD 2>/dev/null || echo unknown) sfpi=$(grep -o "sfpi_version=.*" tt_metal/sfpi-version)"
+    lab=hand_port-$C
+    echo "REGEN_LEG" "$lab"
+    fails=""
+    for P in 1 2; do
+      if [ -n "$fails" ] && command -v tt-smi >/dev/null; then
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before final_${lab}_p$P rc=0" || echo "REGEN_RESET before final_${lab}_p$P rc=$?"
+      fi
+      rc=0
+      env RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" WAN_FINAL_PROC=$P \
+        pytest --timeout 9000 models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || rc=$?
+      echo "REGEN_STEP final_${lab}_p$P rc=$rc"
+      if [ $rc != 0 ]; then fails="$fails final_${lab}_p$P"; fi
+    done
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
   model: wan-2.2-t2v
   model_family: Wan
   skus:
     bh_quietbox_2:
-      timeout: 170
+      # CI-ONLY: estimate from the November run 45487793304 (38 min for one video: weight cache build ~24, Ivan JIT and
+      # allocation run ~6, one video ~6.1): process 1 ~56 min (cache, JIT, 4 videos), process 2 ~28 = ~85 min; +20%.
+      timeout: 105
       tier: 1
       release_ready: true
-    wh_galaxy_perf:
-      timeout: 85
-      tier: 1
-      release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: e2e
