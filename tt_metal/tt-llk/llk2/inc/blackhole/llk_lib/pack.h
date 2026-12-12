@@ -80,7 +80,10 @@ constexpr std::uint32_t hw_in_format(const pack_params& p)
 
 constexpr std::uint32_t config_word0(const pack_params& p)
 {
-    const bool no_exp_section = p.writes == DataFormat::Lf8 || p.writes == DataFormat::Int8;
+    // On the 4-bit code, as 1.0 (masked_data_format): UInt8 is Int8's code, Fp8_e4m3 Lf8's. With an exponent
+    // section the packer starts a UInt8 tile 64 bytes into its L1 slot.
+    const std::uint32_t code  = platform::format_code(p.writes);
+    const bool no_exp_section = code == platform::format_code(DataFormat::Lf8) || code == platform::format_code(DataFormat::Int8);
     return (no_exp_section ? 0u : p.num_faces) << 16;
 }
 
