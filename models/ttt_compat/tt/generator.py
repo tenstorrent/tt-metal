@@ -631,6 +631,13 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             # pixel_values is a list (one per user), each element is (num_images, C, H, W)
             warmup_pixel_values = [torch.zeros((1, vision_channels, vision_chunk_size, vision_chunk_size))]
 
+            # A standalone vision encoder does not need synthetic text placeholders.
+            prepare_vision = getattr(self.model[model_id], "prepare_prefill_vision_embeddings", None)
+            if prepare_vision is not None:
+                prepare_vision(1, pixel_values=warmup_pixel_values)
+                logger.info("Vision encoder warmup completed")
+                return
+
             # Minimal text tokens for vision warmup pass, prefill expects non-empty tokens
             batch_size = 1  # VLMs support only batch=1 for now
             prefill_forward_args = self._mock_tokens(batch_size, 128, kv_cache, model_id)
@@ -2185,6 +2192,23 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             )
             CHUNK_USER_ID = 0
 
+            # Validate complete prompts before distributing their packed image rows across chunks.
+            model = self.model[model_id]
+            prepare_vision = getattr(model, "prepare_prefill_vision_embeddings", None)
+            vision_rows = None
+            vision_row = 0
+            if prepare_vision is not None and num_cached_tokens == 0:
+                vision_rows = prepare_vision(batch_size, **kwargs)
+                if vision_rows is not None:
+                    vision_rows = vision_rows.reshape(-1, vision_rows.shape[-1])
+                    image_token = self.model_args[model_id].image_token_index
+                    placeholders = int((tokens == image_token).sum())
+                    if placeholders != vision_rows.shape[0]:
+                        raise ValueError(
+                            f"Image features and image tokens do not match: tokens: {placeholders}, "
+                            f"features {vision_rows.shape[0]}"
+                        )
+
             for chunk_start in range(num_cached_tokens, num_cached_tokens + seq_len, chunk_size):
                 # These are absolute, i.e. including the cached tokens
                 chunk_end = chunk_start + chunk_size
@@ -2209,6 +2233,11 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 chunk_page_table = page_table_user_padded[:, chunk_start // block_size : chunk_end // block_size]
                 is_last_chunk = chunk_start_relative == last_chunk_start
 
+                chunk_kwargs = kwargs
+                if vision_rows is not None:
+                    count = int((chunk_tokens == image_token).sum())
+                    chunk_kwargs = {**kwargs, "vision_embeddings": vision_rows[vision_row : vision_row + count]}
+                    vision_row += count
                 chunk_inputs = self.model[model_id].prepare_inputs_prefill(
                     chunk_tokens,
                     start_pos=chunk_start,
@@ -2216,7 +2245,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     chunk_page_table=chunk_page_table,
                     batch_size=batch_size,
                     user_id=CHUNK_USER_ID,
-                    **kwargs,
+                    **chunk_kwargs,
                 )
                 (
                     chunk_prefill_input,
