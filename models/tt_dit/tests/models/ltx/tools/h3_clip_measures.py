@@ -4,7 +4,7 @@
 """Model-free picture measures for a finished H3 clip (ffmpeg + numpy; no device, no model).
 
 Each measure takes luma frames, an (n, h, w) float32 array, and its scene windows as arguments (x, y, w, h in
-1344x768 units, scaled to the clip's size). `LOADERS` says how the clip's frames are read for each measure: the
+1344x768 units, scaled to the clip's size). `load()` says how the clip's frames are read for each measure: the
 reading is part of the number, so it is kept per measure. Command line, one JSON line per clip:
 
     python -m models.tt_dit.tests.models.ltx.tools.h3_clip_measures cadence clip.mp4 ...
@@ -12,7 +12,7 @@ reading is part of the number, so it is kept per measure. Command line, one JSON
     python -m models.tt_dit.tests.models.ltx.tools.h3_clip_measures thin --pic start.jpg \\
         --window sign=1150,300,192,192 clip.mp4
 
-Measures (the group each belongs to, in `MEASURES`): cadence (held frames and cadence), first_frames and
+Measures (names in `MEASURES`): cadence (held frames and cadence), first_frames and
 picture_offsets (first-frames luma and detail against the start picture), still_flicker and window_flicker,
 bands, edge_steepness, thin_lines, tail_step. Background stability is h3_bg_stability.py (needs OpenCV).
 """
@@ -384,9 +384,9 @@ def run(name, clip, pic=None, margin=16, box=None, windows=None):
     if name == "window_flicker":
         return window_flicker(y, windows)
     if name == "bands":
-        return bands(y, pic_y, margin)
+        return {**bands(y, pic_y, margin), "frames": frames[: len(y)]}
     if name == "edge_steepness":
-        return edge_steepness(y, pic_y, margin, box)
+        return {**edge_steepness(y, pic_y, margin, box), "frames": frames[: len(y)]}
     return thin_lines(y, pic_y, windows)
 
 

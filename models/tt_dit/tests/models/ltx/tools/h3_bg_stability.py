@@ -118,7 +118,7 @@ def read_gray(path, yplane=False):
 
 def analyze(path, stride=STRIDES[0], fr=None, yplane=False):
     """Flow of every frame pair at half size (full-size px, float16), textured pixels, half-size frames."""
-    fr = fr or read_gray(path, yplane)
+    fr = read_gray(path, yplane) if fr is None else fr
     step = max(2, stride // 3)
     h, w = fr[0].shape
     half = (w // 2, h // 2)
@@ -135,7 +135,6 @@ def analyze(path, stride=STRIDES[0], fr=None, yplane=False):
         "flow": np.stack(flow),
         "tex": np.stack(tex),
         "frames": len(fr),
-        "mid": fr[len(fr) // 2],
         "frs": small,
         "full": fr,
         "stride": stride,
@@ -203,7 +202,6 @@ def stats(an, mask, n=None):
         mean.append(v.mean())
         p95.append(np.percentile(v, 95))
         werr.append(e[m].mean())
-    an["map"] = c["res"].astype(np.float32).mean(0)
     if len(mean) < 0.5 * len(c["res"]):
         return {"valid": False, "why": "no textured static background", "mask_frac": round(float(mask.mean()), 3)}
     return {
