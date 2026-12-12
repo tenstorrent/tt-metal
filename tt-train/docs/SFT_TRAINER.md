@@ -55,8 +55,17 @@ from ttml.trainers import SFTConfig
 | `learning_rate` | `float` | `2e-5` | Used only when `optimizer=None`: the `lr` of the default AdamW. With an explicit optimizer, its own `lr` (per param group) is the peak LR and this field is ignored, because the schedule multiplies the optimizer's initial LRs. |
 | `warmup_steps` | `int` | `0` | Linear warmup steps for the default schedule. |
 | `max_grad_norm` | `float` | `0.0` | Maximum gradient L2 norm for clipping (0 to disable). |
-| `log_interval` | `int` | `1` | Progress-bar update and `on_step_end` callback frequency. |
+| `log_interval` | `int` | `1` | Progress-bar update frequency. `on_step_end` fires every step. |
 | `gradient_checkpointing` | `bool` | `False` | Recompute activations during backward to save memory (~30% extra compute). |
+| `eval_on_start` | `bool` | `False` | Also validate before the first step, after `on_train_begin`, when the run starts at step 0 (a resumed run does not). |
+| `eval_on_end` | `bool` | `False` | Also validate after the last step, unless the run just did at its `eval_interval`. |
+| `save_on_end` | `bool` | `False` | Also save the last step, after its validation, unless the run just did at its `save_interval` or resumed from that step. |
+
+The last step's validation and save come before `on_train_end`. Without an `eval_dataloader` the run validates
+nothing, at its `eval_interval` or at its start and end.
+
+A validation's loss is the mean over every token the eval data scores: each batch counts as many tokens as its
+`loss_mask` scores (every position without a mask), so a short or padded last batch counts for what it holds.
 
 ---
 
@@ -108,6 +117,12 @@ SFTTrainer(
 | Method | Description |
 |--------|-------------|
 | `train()` | Run the full training loop for `config.max_steps` steps. Automatically cycles the dataloader. |
+| `load_checkpoint(path)` | Restore a checkpoint through `checkpoint_loader` (or the default) and continue from its step. |
+
+`trainer.step` is the number of optimizer steps taken, and `trainer.epoch` the 0-based epoch of the training data the
+last step trained on, as the train dataloader counts it (`InMemoryDataloader.epoch`, which a dcp checkpoint saves with
+the data position); a step whose micro-batches run past the end of an epoch is in the next one. `epoch` is `None` for
+a dataloader that counts no epochs.
 
 ---
 
@@ -218,11 +233,13 @@ trainer = SFTTrainer(..., callbacks=[WandbLogger()])
 | Hook | Signature | When |
 |------|-----------|------|
 | `on_train_begin` | `(trainer)` | After `model.train()`, before first step. |
+| `on_after_forward` | `(trainer, batch, loss)` | After each micro-batch's forward. |
+| `on_after_backward` | `(trainer, batch)` | After each micro-batch's backward. |
 | `on_before_optimizer_step` | `(trainer)` | After backward / gradient accumulation, before grad clipping and `optimizer.step()`. |
-| `on_step_end` | `(trainer, step, loss, lr)` | Every `log_interval` steps. |
+| `on_step_end` | `(trainer, step, loss, lr)` | Every step, after the optimizer step; `loss` is the step's mean micro-batch loss. |
 | `on_eval_end` | `(trainer, step, eval_loss)` | After each evaluation pass. |
-| `on_save` | `(trainer, step, path)` | After each checkpoint save. |
-| `on_train_end` | `(trainer)` | After the final step. |
+| `on_save` | `(trainer, step, path)` | After each checkpoint save; `path` is where the saver wrote it. |
+| `on_train_end` | `(trainer)` | After the final step, and its `eval_on_end` validation and `save_on_end` save. |
 
 ---
 
@@ -301,6 +318,13 @@ whose target is a prompt token, `t < prompt_len - 1`). Handles padding, truncati
 `labels[t]` is scored against the logits at position `t` with no shift, so it must already
 be the next-token target of `input_ids[t]` (not a copy of `input_ids`).
 
+Optional keyword arguments:
+
+- `mapper`: a mesh mapper (`ttml.mesh().axis_mapper("dp", tdim=0)`) that splits the batch over the data-parallel devices.
+- `batch_size`: pads a short batch (the last one of a validation set kept whole) with fully masked rows.
+- `pad_to`: pads every batch to this sequence length, at most `max_seq_len`. Device attention takes whole 32-token
+  tiles, and one shape compiles its programs once.
+
 ---
 
 ## Gradient Checkpointing
@@ -329,52 +353,51 @@ optimizer step. Set to `0.0` (default) to disable.
 
 ## DDP / Multi-device
 
-`SFTTrainer` supports distributed data-parallel (DDP) training without any
-DDP-specific configuration flags. Two extension points are combined:
-
-1. **Collate function** -- create batch tensors with a `shard_tensor_to_mesh_mapper`
-   so that each device receives a slice of the global batch.
-2. **`on_before_optimizer_step` callback** -- call
-   `ttml.core.distributed.synchronize_gradients` to all-reduce gradients before
-   the optimiser step.
-
-Loss aggregation across devices is handled automatically via a default
-`concat_mesh_to_tensor_composer(device, 0)`.  Pass a custom `loss_composer`
-to the `SFTTrainer` constructor to override.
+`SFTTrainer` trains data-parallel with no DDP-specific option: open a mesh with a `dp` axis and split each batch over
+it. The trainer syncs the gradients itself every step (`ttml.sync_gradients`, from the parameters' placements); no
+callback is needed.
 
 ```python
 import ttml
-from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
+from functools import partial
+from ttml.datasets import InMemoryDataloader, sft_collate_fn
 
-# -- device setup (caller responsibility) --
-autograd_ctx = ttml.autograd.AutoContext.get_instance()
-ttml.core.distributed.enable_fabric(num_devices)
-autograd_ctx.open_device([1, num_devices])
-autograd_ctx.initialize_parallelism_context(
-    ttml.autograd.DistributedConfig(enable_ddp=True)
-)
-
-device = autograd_ctx.get_device()
-shard_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 0)
-
-# -- gradient-sync callback --
-class DDPCallback(TrainerCallback):
-    def on_before_optimizer_step(self, trainer):
-        ttml.core.distributed.synchronize_gradients(trainer.model.parameters())
-
-# -- collate that shards along the batch dimension --
-def my_collate(examples, mapper=None):
-    ...  # pass mapper to Tensor.from_numpy(...)
-
-trainer = SFTTrainer(
-    ...,
-    callbacks=[DDPCallback()]
-)
-trainer.train()
+ttml.open_device_mesh(ttml.Mesh((num_devices, 1), ("dp", "tp")))
+mapper = ttml.mesh().axis_mapper("dp", tdim=0)
+collate = partial(sft_collate_fn, max_seq_len=1024, pad_token_id=pad_id, mapper=mapper, pad_to=1024)
+loader = InMemoryDataloader(examples, collate, batch_size=global_batch_size, shuffle=True)
+SFTTrainer(model, loader, None, config).train()
 ```
+
+`batch_size` is global: each device takes `batch_size / num_devices` examples. Loss aggregation across devices is
+handled by the default `concat_mesh_to_tensor_composer(device, 0)`; pass `loss_composer` to override it.
 
 See [`sources/examples/lora_llama/train_lora_llama_sft.py`](../sources/examples/lora_llama/train_lora_llama_sft.py)
 for a complete DDP + LoRA example.
+
+---
+
+## Checkpoints
+
+`ttml.trainers.DcpCheckpointing` saves and resumes a run with
+[distributed checkpointing](DISTRIBUTED_CHECKPOINTING.md): the model, the optimizer state, the data position and every
+generator, on any mesh. The default saver (a pickle of the parameters only) is deprecated. `io.saver` and `io.loader`
+use a step directory under `checkpoint_dir`; `io.save(trainer, directory)` and `io.load(trainer, directory)` use a
+directory of your own (`ttml.training` keeps the state in `ckpt-step-<N>/state`).
+
+```python
+from ttml.trainers import DcpCheckpointing
+
+io = DcpCheckpointing(header={"model": model_name}, trainable_only=True, keep_last=2)  # LoRA: adapters only
+trainer = SFTTrainer(..., config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
+                     checkpoint_saver=io.saver, checkpoint_loader=io.loader)
+if (latest := io.latest("runs/a")) is not None:
+    trainer.load_checkpoint(latest)
+trainer.train()
+```
+
+To run fine-tuning from one config, with HuggingFace models, PEFT adapters, plug-ins and a command line, see
+[Fine-tuning](TRAINING.md).
 
 ---
 
