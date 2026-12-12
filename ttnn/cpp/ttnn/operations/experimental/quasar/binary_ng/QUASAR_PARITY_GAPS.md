@@ -113,12 +113,12 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 |---|---|---|
 | Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in isolation (int32 add/mul compile, matrix `✓`) but the DFB *compute* path returns wrong results for int32 — see §7 | **bug** — the `is_scalar` branch deliberately excludes every int32 op, not a plain LLK/gate gap |
 | where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
-| Row-major (non-TILE) in/out | needs op dataflow work | op (gate + RM kernels), not a pure LLK gap |
+| Row-major (non-TILE) in/out | capable — the front end tilizes | **runs through the front end**: a `ttnn.experimental.quasar` binary op tilizes each row-major operand (the Quasar `to_layout`), runs the TILE op, and untilizes the result when both operands are row-major (a scalar counts as row-major). That is 4 programs for tensor-tensor and 3 for tensor-scalar. A preallocated output beside row-major inputs stays refused, as in production. The device op takes TILE operands only; native row-major kernels are a follow-up |
 | Non-32×32 tile | op work | op |
 | Mixed sharded/interleaved across a/b/out | op work | op (gate + factory) |
 | Sharding ≠ L1 height/block (width-, DRAM-sharded) | op work | op |
 | Mismatched a/b/out shard specs (grid/shape/orientation) | op work | op |
-| Mixed lhs/rhs dtype (e.g. bf16 + fp32) | **arch** — Quasar reconfig is a no-op (§4) | A/arch, not just gate |
+| Mixed lhs/rhs dtype (e.g. bf16 + fp32) | **capable** — the per-operand switch works (§4) | op, not arch — fp32 with bf16, either way round, runs native for add, subtract, multiply, divide, maximum and minimum on the SFPU kernel, where each operand takes the route its width allows (§4). A subtile broadcast (ROW, COL, SCALAR) of the bf16 operand, an activation, an output other than fp32 or bf16, and every other mix stay refused |
 | Quantization (quant/dequant/requant) | **unported** (matrix `kernel`) | A — gate rejects **and** LLK absent |
 | Zero-volume (degenerate) | — | moot; `skip_launch` no-ops volume==0 |
 
@@ -153,6 +153,10 @@ the factory sets `fp32_dest_acc_en=true` + `unpack_to_dest_mode=UnpackToDestFp32
 
 - fp32 **multiply / divide / add / sub** → **WORK** (PCC 1.0); the op test covers all four.
   (bf16 add/sub are unaffected — they use the FPU kernel.)
+- **fp32 with bf16**, either way round → **WORK** for add, subtract, multiply, divide, maximum and minimum, also in
+  fast and approximate mode: the SFPU kernel computes in fp32, exactly, and the output is fp32 or bf16. The output
+  dtype follows a, as in production (`dtype.value_or(a's dtype)`). The torch-style promotion rule is open upstream
+  (tt-metal#47177, #20432), and the Quasar copy takes it when it lands (dchen, 2026-12-08).
 
 ## 4. Arch / HW constraints  [ARCH]
 
@@ -160,7 +164,8 @@ the factory sets `fp32_dest_acc_en=true` + `unpack_to_dest_mode=UnpackToDestFp32
 |---|---|
 | Quasar worker grid **8×4 (32 cores)** vs WH **8×8 (64)** (`soc_descriptors/quasar_32_arch.yaml`) | caps shard/core configs needing >4 rows (tall height-shards, block grids taller than y=3) |
 | Format family: bf8_b/bf4_b/uint16/uint32 unsupported (`is_supported_quasar`) | see §2 |
-| `copy_tile_to_dst_init_short_with_dt` (since removed) was a **no-op** on Quasar; `pack_reconfig_data_format` is **gasket-only** | forced 2 of this session's 3 op fixes (operand switch via `reconfig_data_format_srca` + `copy_init`, pack retarget via `pack_init`); is the root of the mixed-dtype block (§1) |
+| `copy_tile_to_dst_init_short_with_dt` (since removed) was a **no-op** on Quasar; `pack_reconfig_data_format` is **gasket-only** | forced 2 of this session's 3 op fixes (operand switch via `reconfig_data_format_srca` + `copy_init`, pack retarget via `pack_init`). The per-operand switch works, so it does not block a mixed pair (§1). On a 32-bit Dest, `copy_init` sends an operand to Dest only when its width matches the Dest's (`operand_fits_unpack_to_dest`, tt-metal#63990): the fp32 operand unpacks to Dest, and the bf16 operand goes through SrcA and the datacopy. Two generic fixes let one kernel mix the two routes: `llk_unpack_A_init_route` sets unpacker 1 to the copied operand's format on the SrcA route, in a kernel that unpacks to Dest, because the 32-bit-Dest datacopy retags SrcB through unpacker 1; and `expand_dfb` puts SrcA back in the physical-LHS format after it expands a held operand |
+| **[OPEN]** The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, which turns a bf16 -0.0 into +0.0 | On the fp32/bf16 pair, x / (bf16 -0.0) gives the result of x / +0.0: a finite value or an inf gives the inf of the wrong sign, and NaN gives inf, not NaN. A strict xfail in the native tests asserts the differing elements. An LLK datacopy into a 32-bit Dest that keeps -0.0 would fix it. The pair is validated on ttsim only |
 | DM cores have a **write-back L1 D$ (+ shared L2) that is INCOHERENT with TL1** — the SRAM the Tensix consumer and the NOC engine read (`internal/tt-2xx/risc_common.h`) | any DM-side *software fill* of a DFB entry needs COHERENT delivery, else the consumer unpacks stale TL1 and the dirty line later evicts over a neighbor DFB. Two equivalent idioms: write through the non-cacheable L1 alias (`MEM_L1_UNCACHED_BASE`, what this op's fills use) or `flush_l2_cache_range` on the cacheable address (what `kernel_lib/reduce_helpers_dataflow.inl` uses). NOC-written tiles are exempt — the NOC engine writes TL1 directly. |
 | **[OPEN — TODO(#51291)]** Uncached-alias stores are **not ordered** without an explicit fence — "only plain loads/stores WITH FENCES work uncached" (`quasar/dev_mem_map.h`), and `DataflowBuffer::push_back` posts the credit via an overlay register write with no fence of its own | **Known and NOT mitigated.** The credit can overtake the in-flight fill stores → the consumer reads a stale/partial tile on silicon. Affects the mixed-broadcast COL fill (§6) and the tensor-scalar `in1` fill (§7). Not fixed at the call sites, deliberately: (a) **unreproducible on the only substrate we have** — craq-sim models cache *coherence* functionally (the `data_movement/quasar_cache` suite is `TT_METAL_SIMULATOR`-gated and asserts stale-vs-alias semantics, which is how the D$/TL1 incoherence above was found) but applies every store synchronously with **no store-buffer state at all**, so a fix here is untestable and unregressable — 13 repeat runs gave a bit-identical simulated clock; (b) **it is a platform-wide contract gap, not ours** — `Semaphore::up()` (`hw/inc/api/dataflow/noc_semaphore.h`) publishes through the same uncached alias with no fence, and DFB sites that publish *before* filling (DFB-as-L1-scratch) mean a fence inside `push_back` would order the wrong side. Tracked as a platform issue asking for a stated producer contract + a supported barrier; `quasar_dm_cache_management.md`'s ops table documents no ordering primitive at all (only `FENCE.I` for the I$). **Stopgap if this reaches HW before the platform fix:** one bare `fence` (= `iorw,iorw`; `__atomic_thread_fence(RELEASE)` emits only `fence rw,w`, which does **not** order I/O-region accesses such as the overlay write) before each `push_back` — but note that on craq-sim a bare `fence` maps to a full DM L1 D$ flush-all, so it is not the free +4 bytes it looks like. |
 
@@ -298,9 +303,14 @@ tensor and a scalar never subtile-broadcasts (`SubtileBroadcastType::NONE` alway
     Quasar", `tt_metal/impl/kernels/kernel.hpp`). The fix is to reroute those two scalar overloads to
     `invoke_binary_ng(BinaryOpType::MAXIMUM/MINIMUM)`, not to relax a gate — `is_binary_sfpu_op` already
     returns true for `MAXIMUM`/`MINIMUM` regardless of dtype, so bf16/fp32 tensor-scalar `maximum`/`minimum`
-    would be admitted by the existing gate logic unchanged once rerouted; no new LLK work is implied.
-  - **row-major-scalar, quantization-scalar** — same disposition as their tensor-tensor counterparts (§1): the
-    `is_scalar` branch's own row-major / `is_quant_op` checks make them throw. where with a scalar is not a
+    would be admitted by the existing gate logic unchanged once rerouted; no new LLK work is implied. These
+    scalar overloads also ignore `dtype`, where production retypes the result after the compare; the
+    tensor-tensor `maximum` and `minimum` pass `dtype` to the op. So a tensor-tensor call with a `dtype` that the
+    gate does not admit (for example `maximum(bf16, bf16, dtype=float32)`: MAXIMUM is not a widening op) is now
+    refused, where the base dropped `dtype` and returned a's dtype.
+  - **row-major-scalar** — runs through the front end, as row-major tensor-tensor does (§1): the front end tilizes
+    the row-major tensor and untilizes the result. **quantization-scalar** — same disposition as its tensor-tensor
+    counterpart (§1): the `is_scalar` branch's `is_quant_op` check makes it throw. where with a scalar is not a
     tensor-scalar op here: its tensor value is b, and the scalar is a third operand (§1).
 
 ## 8. Scalar as the left operand (`add(5.0, t)`) — not ported  [PORT]

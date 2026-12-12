@@ -63,6 +63,8 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandB_id);
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
+    // Before the MxFp4 override below, so an MxFp4 in0 still ends on MxFp4_2x_B.
+    llk_unpack_set_unp1_format(operandA_id);
 
     _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
 
@@ -91,9 +93,12 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
  *
  * Restores each MxFp4 operand's unpacker OUT_DATA_FORMAT to the op-agnostic unpack_dst_format[]
  * value (Float16_b), so a following NON-matmul op on the same MxFp4 buffer unpacks correctly. This
- * explicit restore is required because the non-matmul unpack inits never reprogram OUT_DATA_FORMAT,
- * and llk_unpack_reconfig_data_format is silently skipped for a same-format operand
+ * explicit restore is required because the non-matmul unpack inits do not reprogram OUT_DATA_FORMAT, and
+ * llk_unpack_reconfig_data_format is silently skipped for a same-format operand
  * (should_reconfig_src_reg_df keys on the generated table, which never saw the 2x override).
+ * There is one exception, in a kernel that unpacks to a 32-bit DEST. In such a kernel, each init that unpacks an
+ * operand into SrcB sets unpacker 1 to that operand's format, and so does llk_unpack_A_init of an operand that takes
+ * the SrcA route (@ref llk_unpack_set_unp1_format). Unpacker 0 still needs this restore.
  *
  * @note Call after all matmuls, before initializing the next op, whenever an MxFp4 matmul operand is
  * reused by a non-matmul op in the same kernel.
