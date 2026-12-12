@@ -30,6 +30,7 @@ enum class VecFunction : std::uint16_t
     AddScalar, // x + s
     MulScalar, // x * s
     Exp,       // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
+    Rsqrt,     // 1 / sqrt(x)
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.

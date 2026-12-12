@@ -102,6 +102,22 @@ static_assert(!accepted_parts<vec_op, acc, acc, exp_exact_unclamped>.modifiers);
 static_assert(!accepted_parts<vec_op, acc, acc, square_scaled>.modifiers);       // a scale only for exp
 static_assert(!accepted_parts<vec_op, acc, acc, square_unclamped>.modifiers);
 
+// rsqrt: Exact and Fast (1.0's APPROX), All and LeftFaces, math or pack; the form reaches the Plan.
+constexpr vec_call rsqrt {VecFunction::Rsqrt, {}};
+constexpr vec_call rsqrt_fast {VecFunction::Rsqrt, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call rsqrt_left_pack {VecFunction::Rsqrt, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call rsqrt_poly {VecFunction::Rsqrt, {VecForm::Polynomial, VecRegion::All, Thread::Math}};
+constexpr vec_call rsqrt_even {VecFunction::Rsqrt, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, rsqrt>);
+static_assert(accepted<vec_op, one_tile, one_tile, rsqrt_fast>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, rsqrt_left_pack>);
+static_assert(resolved<vec_op, acc, acc, rsqrt>.plan.math.vec == VecFunction::Rsqrt);
+static_assert(resolved<vec_op, acc, acc, rsqrt>.plan.math.vec_form == VecForm::Exact);
+static_assert(resolved<vec_op, one_tile, one_tile, rsqrt_fast>.plan.math.vec_form == VecForm::Fast);
+static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_poly>.modifiers);
+static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_even>.modifiers);
+static_assert(!accepted_parts<vec_op, other, other, rsqrt>.dest_mode);
+
 } // namespace
 
 int main()
