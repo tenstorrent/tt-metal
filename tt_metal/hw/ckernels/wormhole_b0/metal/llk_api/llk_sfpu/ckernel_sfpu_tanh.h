@@ -12,6 +12,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_sigmoid.h"
+#include "ckernel_sfpu_sigmoid_appx.h"  // lut_appx_store_row, lut_appx_init_addr_mod
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_expm1.h"
@@ -154,30 +155,27 @@ sfpi_inline void _sfpu_tanh_polynomial_x2_(
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanh() {
     if constexpr (APPROXIMATION_MODE) {
-        // Slopes in LReg0/1/2 packed hi/lo, intercepts in LReg4/5/6 -- where WH and BH keep a
-        // 6-entry SFPLUTFP32 table. gelu_appx uses the same six registers the same way.
-        sfpi::vLut16ss s01 = l_reg[sfpi::LRegs::LReg0];
-        sfpi::vLut16ss s23 = l_reg[sfpi::LRegs::LReg1];
-        sfpi::vLut16ss s45 = l_reg[sfpi::LRegs::LReg2];
-        sfpi::vLut16ii i01 = l_reg[sfpi::LRegs::LReg4];
-        sfpi::vLut16ii i23 = l_reg[sfpi::LRegs::LReg5];
-        sfpi::vLut16ii i45 = l_reg[sfpi::LRegs::LReg6];
+        // Table in LReg0-2/4-6 (tanh_init). Raw TTI so the LUT result can go to LReg7 instead of
+        // sfpi's LReg3 input register, letting rows pipeline at 3 slots each.
+        static_assert(ITERATIONS >= 1, "calculate_tanh<true> needs at least one row");
+        constexpr unsigned LUT_MODE = sfpi::SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 | sfpi::SFPLUTFP32_MOD0_SGN_RETAIN;
+        constexpr unsigned BODY_LEN = 2 + LUT_APPX_STORE_SLOTS;
 
+        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
+        TTI_SFPLUTFP32(p_sfpu::LREG7, LUT_MODE);
+        if constexpr (ITERATIONS >= 2) {
+            // Body for row r: load row r+1, store row r (dest += 2), lut row r+1.
+            TTI_REPLAY(0, BODY_LEN, 1, 1);
+            TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
+            lut_appx_store_row<p_sfpu::LREG7>();
+            TTI_SFPLUTFP32(p_sfpu::LREG7, LUT_MODE);
 #pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat val = sfpi::dst_reg[0];
-            val = sfpi::lut(val, s01, i01, s23, i23, s45, i45, sfpi::LutSign::Retain);
-            sfpi::dst_reg[0] = val;
-
-            sfpi::dst_reg++;
+            for (int d = 2; d < ITERATIONS; d++) {
+                TTI_REPLAY(0, BODY_LEN, 0, 0);
+            }
         }
-
-        l_reg[sfpi::LRegs::LReg0] = s01;
-        l_reg[sfpi::LRegs::LReg1] = s23;
-        l_reg[sfpi::LRegs::LReg2] = s45;
-        l_reg[sfpi::LRegs::LReg4] = i01;
-        l_reg[sfpi::LRegs::LReg5] = i23;
-        l_reg[sfpi::LRegs::LReg6] = i45;
+        TTI_SFPNOP;
+        lut_appx_store_row<p_sfpu::LREG7>();
     } else if constexpr (is_fp32_dest_acc_en) {  // APPROXIMATION_MODE is false
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vFloat val = sfpi::dst_reg[0];
@@ -240,6 +238,8 @@ inline void tanh_init() {
         //
         // test_tanh_lut_consistency.py checks all four against the header, and holds the two
         // arch copies of this table together.
+        lut_appx_init_addr_mod();
+
         sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut16ss(0.96191406f, 0.57617188f);
         sfpi::l_reg[sfpi::LRegs::LReg4] = sfpi::vLut16ii(0.0f, 0.192871094f);
 
