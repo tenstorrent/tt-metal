@@ -1135,6 +1135,16 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
 
 
 @dataclass
+class REDUCE_ROWS_PER_DEST(TemplateParameter):
+    """Block reduces per dest section for reduce_block_max_row: reduce r writes DEST[r]."""
+
+    reduce_rows_per_dest: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t REDUCE_ROWS_PER_DEST = {self.reduce_rows_per_dest};"
+
+
+@dataclass
 class USE_RUNTIME(TemplateParameter):
     """Selects the runtime (dynamic block_ct_dim) reduce_block_max_row LLK family."""
 
