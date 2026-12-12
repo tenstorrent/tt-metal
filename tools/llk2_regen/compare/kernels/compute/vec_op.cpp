@@ -6,7 +6,8 @@
 // SFPU function on it, then packed. Its 2.0 twin is vec_op_llk2.cpp.
 // Defines (one of): VEC_SQUARE (square_tile), VEC_FILL (fill_tile, the float of s0's bits), VEC_FILL_BITCAST
 // (fill_tile_bitcast), VEC_CLAMP (clamp_tile, s0 and s1), VEC_ADD (add_unary_tile), VEC_MUL (mul_unary_tile); each
-// after its *_init. VEC_LEFT_FACES: VectorMode::C (VEC_ADD and VEC_MUL only).
+// after its *_init; VEC_GELU_TANH (gelu_tanh_tile, fast = false). VEC_LEFT_FACES: VectorMode::C (VEC_ADD, VEC_MUL,
+// and VEC_GELU_TANH through the SFPU_UNARY_CALL that gelu_tanh_tile wraps, which fixes VectorMode::RC).
 // Named args: s0, s1 (FP32 bit patterns). Runtime args: [num_blocks, block]; CBs: in0 = c_0, out = c_16.
 
 #include <cstdint>
@@ -18,6 +19,9 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/clamp.h"
 #include "api/compute/eltwise_unary/fill.h"
+#ifdef VEC_GELU_TANH
+#include "api/compute/eltwise_unary/gelu.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
@@ -48,6 +52,8 @@ void kernel_main() {
     fill_tile_init();
 #elif defined(VEC_CLAMP)
     clamp_tile_init();
+#elif defined(VEC_GELU_TANH)
+    gelu_tanh_tile_init();
 #else
     binop_with_scalar_tile_init();
 #endif
@@ -70,6 +76,11 @@ void kernel_main() {
             add_unary_tile(i, s0, VEC_MODE);
 #elif defined(VEC_MUL)
             mul_unary_tile(i, s0, VEC_MODE);
+#elif defined(VEC_GELU_TANH) && defined(VEC_LEFT_FACES)
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh, (DST_ACCUM_MODE), i, VectorMode::C));
+#elif defined(VEC_GELU_TANH)
+            gelu_tanh_tile(i);
 #endif
         }
         tile_regs_commit();

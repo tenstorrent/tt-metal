@@ -58,6 +58,8 @@ constexpr VecTraits vec_traits(const VecFunction f)
         case VecFunction::AddScalar:
         case VecFunction::MulScalar:
             return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
+        case VecFunction::GeluTanh: // Exact only: 1.0's fast = true form is not ported (untraced)
+            return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
         default:
             return VecTraits {};
     }

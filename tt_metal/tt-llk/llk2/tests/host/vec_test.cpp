@@ -31,6 +31,10 @@ constexpr vec_call square_fast {VecFunction::Square, {VecForm::Fast, VecRegion::
 constexpr vec_call square_even {VecFunction::Square, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
 constexpr vec_call square_unpack {VecFunction::Square, {VecForm::Exact, VecRegion::All, Thread::Unpack}};
 constexpr vec_call none {VecFunction::None, {}};
+constexpr vec_call gelu_tanh {VecFunction::GeluTanh, {}};
+constexpr vec_call gelu_tanh_left_pack {VecFunction::GeluTanh, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call gelu_tanh_fast {VecFunction::GeluTanh, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call gelu_tanh_even {VecFunction::GeluTanh, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
 
 // Every function of the item, on a block, a 2x2 grid and one tile.
 static_assert(accepted<vec_op, acc, acc, square>);
@@ -56,6 +60,15 @@ static_assert(resolved<vec_op, runtime_rows<acc2x2>, runtime_rows<acc2x2>, squar
 static_assert(accepted<vec_op, runtime_cols<acc>, runtime_cols<acc>, square>);
 static_assert(resolved<vec_op, runtime_cols<acc>, runtime_cols<acc>, square>.work.cols_from == CountSource::In0TileX);
 static_assert(!accepted_parts<vec_op, runtime_cols<acc2x2>, runtime_cols<acc2x2>, square>.runtime);
+
+// vec_gelu_tanh: Exact on All and LeftFaces, either thread, either Dest mode; 1.0's fast form is not ported.
+static_assert(accepted<vec_op, acc, acc, gelu_tanh>);
+static_assert(accepted<vec_op, one_tile, one_tile, gelu_tanh_left_pack>);
+static_assert(resolved<vec_op, acc, acc, gelu_tanh>.plan.math.vec == VecFunction::GeluTanh);
+static_assert(resolved<vec_op, acc, acc, gelu_tanh>.plan.math.vec_form == VecForm::Exact);
+static_assert(!accepted_parts<vec_op, acc, acc, gelu_tanh_fast>.modifiers);
+static_assert(!accepted_parts<vec_op, acc, acc, gelu_tanh_even>.modifiers);
+static_assert(!accepted_parts<vec_op, other, other, gelu_tanh>.dest_mode);
 
 // Rejections name their part.
 static_assert(!accepted_parts<vec_op, l1, l1, square>.storage);

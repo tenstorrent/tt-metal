@@ -54,6 +54,7 @@
 // The functions (one file each).
 #include "llk_lib/vec/add_scalar.h"
 #include "llk_lib/vec/fill.h"
+#include "llk_lib/vec/gelu_tanh.h"
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/square.h"

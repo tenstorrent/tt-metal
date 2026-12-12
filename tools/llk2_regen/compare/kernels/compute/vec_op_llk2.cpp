@@ -6,7 +6,7 @@
 // tensor -> a vec_ call -> pack. Twin of vec_op.cpp (1.0).
 // Named args: num_blocks, block (harness), in0_format, out_format (tt-metal DataFormat values), s0, s1 (FP32 bits).
 // Defines: LLK2_DEST_FP32 (must match fp32_dest_acc_en); the function, one of VEC_SQUARE, VEC_FILL (and
-// VEC_FILL_BITCAST, the same 2.0 call), VEC_CLAMP, VEC_ADD, VEC_MUL;
+// VEC_FILL_BITCAST, the same 2.0 call), VEC_CLAMP, VEC_ADD, VEC_MUL, VEC_GELU_TANH;
 //   VEC_LEFT_FACES  .region = LeftFaces
 //   VEC_PACK        .thread = Pack (the SFPU on the pack thread)
 //   VEC_PER_TILE    one call per tile view (tile(y, i)), as 1.0 kernels call per Dest index
@@ -80,6 +80,10 @@ inline auto apply(const T& y, const std::uint32_t s0, const std::uint32_t s1) {
 #elif defined(VEC_MUL)
     (void)s1;
     return llk::vec_mul_scalar<vmods>(y, s0);
+#elif defined(VEC_GELU_TANH)
+    (void)s0;
+    (void)s1;
+    return llk::vec_gelu_tanh<vmods>(y);
 #endif
 }
 
