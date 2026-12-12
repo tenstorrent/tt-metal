@@ -905,7 +905,9 @@ class CCLManager:
         probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
         usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
         ttnn.deallocate(probe)
-        return usable
+        # Per-axis CCLs run Ring or Linear: a 2-D fabric's Torus is a ring on that axis, its Mesh a line.
+        to_axis = {ttnn.Topology.Torus: ttnn.Topology.Ring, ttnn.Topology.Mesh: ttnn.Topology.Linear}
+        return [to_axis.get(t, t) for t in usable]
 
     def set_topology(self, op, topology, mesh_axis):
         if self._usable(topology)[mesh_axis] != topology:

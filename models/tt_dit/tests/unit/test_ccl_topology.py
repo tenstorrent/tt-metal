@@ -76,31 +76,34 @@ def test_block_takes_the_unfused_path_on_a_linear_reduce_scatter(monkeypatch, re
     assert block._modulated_ffn(_FeedForward(), lambda x: x, "x", "shift", "scale", "gate") == path
 
 
-# A Galaxy and its submeshes, each axis longer than one chip. (4, 4) and (2, 4) axis 1 are 4 of the 8 Galaxy columns:
-# no wrap link, so both answer Linear; a 2-chip axis never rings (ccl_common.cpp is_genuine_torus_dim).
+# A Galaxy and its submeshes, each axis longer than one chip. An axis rings only where it spans the whole Galaxy axis:
+# (4, 4) and (2, 4) axis 1 are 4 of the 8 Galaxy columns, no wrap link, so both answer Linear; a 2-chip axis never
+# rings (ccl_common.cpp is_genuine_torus_dim).
+_GALAXY = (4, 8)
 _SUBMESHES = [(4, 8), (4, 4), (4, 2), (2, 8), (2, 4), (2, 2), (1, 8)]
 _CELLS = [
-    pytest.param(shape, axis, id=f"{shape[0]}x{shape[1]}-axis{axis}")
+    pytest.param(shape, axis, Ring if shape[axis] == _GALAXY[axis] else Linear, id=f"{shape[0]}x{shape[1]}-axis{axis}")
     for shape in _SUBMESHES
     for axis in (0, 1)
     if shape[axis] > 1
 ]
 
 
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_GALAXY], indirect=True)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
-@pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
-def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis, expect_error) -> None:
-    """The manager's topology on `axis` is the one the CCL ops resolve (`ttnn.get_usable_topology`), set_topology
-    takes Ring only where that is Ring, and a reduce-scatter through the persistent buffers it sizes sums correctly."""
+@pytest.mark.parametrize(("submesh_shape", "axis", "topology"), _CELLS)
+def test_get_topology_matches_the_ops(
+    mesh_device: ttnn.MeshDevice, submesh_shape, axis, topology, expect_error
+) -> None:
+    """The manager's topology on `axis` is `topology`, set_topology takes Ring only where that is Ring, and a
+    reduce-scatter through the persistent buffers it sizes sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     manager = CCLManager(submesh, num_links=1, topology=Ring)
     n = submesh_shape[axis]
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
-    ours, ops = manager.get_topology(axis), ttnn.get_usable_topology(tt_x, Ring, axis)
-    assert ours == ops, f"{submesh_shape} axis {axis}: get_topology {ours}, the ops {ops}"
-    if ops == Ring:
+    assert manager.get_topology(axis) == topology
+    if topology == Ring:
         manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     else:
         with expect_error(ValueError, "can't run"):
@@ -112,10 +115,16 @@ def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shap
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
 
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
-@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_GALAXY], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}, {"fabric_config": ttnn.FabricConfig.FABRIC_2D}],
+    ids=["fabric_1d", "fabric_2d"],
+    indirect=True,
+)
 def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice) -> None:
-    """With no topology the manager takes the fabric's: FABRIC_1D runs Linear, even on the ring-wired 8-chip axis."""
+    """With no topology the manager takes the fabric's: FABRIC_1D runs Linear, even on the ring-wired 8-chip axis, and
+    FABRIC_2D's Mesh is a line on each axis."""
     manager = CCLManager(mesh_device)
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
 

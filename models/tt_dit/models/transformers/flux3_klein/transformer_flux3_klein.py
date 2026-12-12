@@ -17,7 +17,7 @@ from ....layers.linear import ColParallelLinear, Linear, prepare_chunked_linear_
 from ....layers.module import Module, ModuleList
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils import tensor
 from ....utils.matmul import register_matmul_configs
 from ....utils.substate import rename_substate
@@ -290,7 +290,8 @@ class Flux3KleinEarlyStacks(Module):
         self, *, device: ttnn.MeshDevice, ccl_manager: CCLManager, parallel_config: DiTParallelConfig, is_fsdp: bool
     ) -> None:
         super().__init__()
-        self._ring = ccl_manager.topology == ttnn.Topology.Ring
+        tp_axis = parallel_config.tensor_parallel.mesh_axis
+        self._ring = ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
         for mode in MODES:
             setattr(
                 self,
