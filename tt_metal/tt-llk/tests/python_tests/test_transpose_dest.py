@@ -84,12 +84,40 @@ def transpose_dest_unpack_transpose_faces(dest_acc, math_transpose_faces):
     return [Transpose.No]
 
 
+def transpose_dest_input_dimensions(formats, dest_acc):
+    """Four Half-sync Dest blocks: four tiles per half with a 32-bit Dest, eight with 16-bit."""
+    if dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit():
+        return [128, 128]
+    return [256, 128]
+
+
+def transpose_dest_num_tiles_in_block(formats, dest_acc, dest_sync):
+    """Tiles transposed per transpose_dest init.
+
+    A full Dest section is the bulk case. Sort, topk and the MoE gate re-run
+    transpose_init before every one or two transpose_tile calls; 1 and 2 time that
+    per-init cost. The init does not depend on the sync mode, so only Half adds them.
+    """
+    _, dest_capacity = get_num_blocks_and_num_tiles_in_block(
+        dest_sync,
+        dest_acc,
+        formats,
+        transpose_dest_input_dimensions(formats, dest_acc),
+        TILE_DIMENSIONS,
+    )
+    if dest_sync == DestSync.Full:
+        return [dest_capacity]
+    return [1, 2, dest_capacity]
+
+
 TRANSPOSE_DEST_FLOAT_SWEEP = dict(
     formats=TRANSPOSE_DEST_FLOAT_FORMATS,
     dest_acc=transpose_dest_float_dest_acc,
     math_transpose_faces=transpose_dest_float_math_transpose_faces,
     unpack_to_dest=transpose_dest_float_unpack_to_dest,
     unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    num_tiles_in_block=transpose_dest_num_tiles_in_block,
 )
 
 TRANSPOSE_DEST_INT_SWEEP = dict(
@@ -98,6 +126,8 @@ TRANSPOSE_DEST_INT_SWEEP = dict(
     math_transpose_faces=[Transpose.Yes, Transpose.No],
     unpack_to_dest=[True],
     unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    num_tiles_in_block=transpose_dest_num_tiles_in_block,
 )
 
 
@@ -108,6 +138,8 @@ def test_transpose_dest_float(
     math_transpose_faces,
     unpack_to_dest,
     unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
 ):
     _run_transpose_dest(
         formats,
@@ -115,6 +147,8 @@ def test_transpose_dest_float(
         math_transpose_faces,
         unpack_to_dest,
         unpack_transpose_faces,
+        dest_sync,
+        num_tiles_in_block,
     )
 
 
@@ -125,6 +159,8 @@ def test_transpose_dest_int(
     math_transpose_faces,
     unpack_to_dest,
     unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
 ):
     _run_transpose_dest(
         formats,
@@ -132,6 +168,8 @@ def test_transpose_dest_int(
         math_transpose_faces,
         unpack_to_dest,
         unpack_transpose_faces,
+        dest_sync,
+        num_tiles_in_block,
     )
 
 
@@ -262,6 +300,8 @@ def _run_transpose_dest(
     math_transpose_faces,
     unpack_to_dest,
     unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
     *,
     is_perf=False,
     perf_report=None,
@@ -273,13 +313,7 @@ def _run_transpose_dest(
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
 
-    # Exercise four destination-register usages. FP32 destination modes hold four
-    # tiles per half, while 16-bit modes hold eight tiles per half.
-    input_dimensions = (
-        [128, 128]
-        if dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
-        else [256, 128]
-    )
+    input_dimensions = transpose_dest_input_dimensions(formats, dest_acc)
 
     src_A = src_B = None
     golden_tensor = None
@@ -332,16 +366,12 @@ def _run_transpose_dest(
         else:
             golden_tensor = []
 
-    # Partition the tiles into destination-register banks. transpose is applied
-    # per tile, so the block size only controls how many tiles share a DEST bank
-    # before it is packed out and reused.
-    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        dest_acc,
-        formats,
-        input_dimensions,
-        TILE_DIMENSIONS,
-    )
+    # transpose is applied per tile, so the block size only sets how many tiles
+    # share one transpose_dest init and one Dest section before it is packed out.
+    assert (
+        tile_cnt_A % num_tiles_in_block == 0
+    ), f"{tile_cnt_A} tiles do not split into blocks of {num_tiles_in_block}"
+    num_blocks = tile_cnt_A // num_tiles_in_block
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -350,8 +380,7 @@ def _run_transpose_dest(
             test_name="sources/transpose_dest_test.cpp",
             formats=formats,
             templates=[
-                # The kernel only syncs Dest in halves.
-                DEST_SYNC(DestSync.Half),
+                DEST_SYNC(dest_sync),
                 MATH_TRANSPOSE_FACES(math_transpose_faces),
             ],
             runtimes=[
