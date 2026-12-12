@@ -108,3 +108,18 @@ Next run, in order:
    rung or the tuned tables on the upper rung. Stay out of `_register_residency` (task 1709).
 4. Open question sent to sulphur 15:15 PST: shape of the 421/714 ms requests and their "packed sequence N ->
    bucket R" lines.
+
+## 15:45 PST (run 6707, after compaction 2): measure-first job on blx04
+
+- Update 15:25 PST: jobs go to blx04 through its broker (reason line in `tt-project/t1717/blx04-submit.sh`), 600 s, one FastH3 job at a time.
+- Correction to the CPU table: it assumed 997 text rows. Task 1707's prompt (2432 bytes) packs 78095 rows with a 5.0 s ref
+  (task 1709 job 583), so about 1296 more text rows: every reference length and the no-audio twin sit on rung 90368.
+  No rung crossing with this request. An edge-crossing run needs a prompt of 758 < text rows <= 998.
+- Job files in `tt-project/t1717/` (copies run from `/home/smarton/fasth3/data/t1717/job/`): `drive1717.py` (task 1707's
+  driver + arm a65 + timers on the denoise preamble and each transformer forward), `run1717.sh <budget> <plan> <label:tree12>...`,
+  `rows1717.py <out folder>` (writes rows.md), `job1.spec`, `chain1717.sh [spec] [step]` (done marker
+  `/home/smarton/fasth3/data/t1717/chain-<step>.done`, rows copy `rows-<step>.md`), `blx04-submit.sh`, `unset.inc`.
+- Before tree: `/home/smarton/fasth3/data/t1717/tree-2e1ce1686eb7` (git archive of ltx-rt 2e1ce1686eb7) over build a29b7b89691c.
+- Job 1 (chain step j1, launched 15:43 PST, `ttp detach chain1717`): plan wa5,wa5,a5,a8,a8,a5,a65,anc at seed 42, one process.
+  Out: `/home/smarton/fasth3/data/t1717/out/last/before/results.jsonl`, `rows.md`.
+- Next: read rows -> `ttp note "FIRST: ..."` + `ttp note "ROWS ..."` + ROWS-1717.md (by 16:30 PST); then the cut.
