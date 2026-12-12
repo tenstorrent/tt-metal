@@ -205,6 +205,28 @@ class SFPU_BCAST_DIM(TemplateParameter):
 
 
 @dataclass
+class SFPU_BCAST_KERNEL(TemplateParameter):
+    """Which entry point of ``ckernel_sfpu_binary_bcast.h`` the Quasar
+    ``sfpu_binary_bcast_quasar_test.cpp`` kernel calls, and the band indices the 4-row
+    column-broadcast form takes. ``kernel`` is an index into that source's ``BCAST_KERNEL_*``
+    list; the binop comes from :class:`MATH_OP` as ``SFPU_BINARY_OPERATION``.
+    """
+
+    kernel: int = 0
+    data_band: int = 0
+    bcast_band: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_KERNEL = {self.kernel};",
+                f"constexpr std::uint32_t SFPU_BCAST_DATA_BAND = {self.data_band};",
+                f"constexpr std::uint32_t SFPU_BCAST_BCAST_BAND = {self.bcast_band};",
+            ]
+        )
+
+
+@dataclass
 class ACC_TO_DEST(TemplateParameter):
     acc_to_dest: bool
 

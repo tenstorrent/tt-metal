@@ -11,7 +11,6 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
-#include "ckernel.h"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -117,9 +116,12 @@ void kernel_main() {
     constexpr uint32_t single_tile_size_bytes = get_tile_size(dfb::ex_partial);
     // This is the stride between two consecutive local means/variances in the dfb_ex_partial
     constexpr uint32_t local_stride = 2;
-    // Cross-core stats packed at NOC alignment; element stride = byte gap / element size.
+    // Each core's statistic goes in its own slot, one NoC read apart. A slot must also hold a whole value:
+    // Quasar's NoC read alignment is 1 byte, smaller than a bf16 / fp32 statistic.
     constexpr uint32_t stats_elem_size = stats_is_fp32 ? 4 : 2;
-    constexpr uint32_t global_stride = NOC_L1_READ_ALIGNMENT_BYTES / stats_elem_size;
+    constexpr uint32_t stats_slot_bytes =
+        NOC_L1_READ_ALIGNMENT_BYTES > stats_elem_size ? NOC_L1_READ_ALIGNMENT_BYTES : stats_elem_size;
+    constexpr uint32_t global_stride = stats_slot_bytes / stats_elem_size;
     // Combine overload picked by pointer type: const float* -> fp32 combine, volatile uint16_t* -> bf16.
     using stats_read_t = std::conditional_t<stats_is_fp32, const float, volatile uint16_t>;
     using stats_write_t = std::conditional_t<stats_is_fp32, float, uint16_t>;
@@ -185,16 +187,16 @@ void kernel_main() {
 
                 const UnicastEndpoint remote_ep;
                 for (uint32_t i = 1; i < num_mcast_cores; ++i) {
-                    noc.async_read<NocOptions::DEFAULT, NOC_L1_READ_ALIGNMENT_BYTES>(
+                    noc.async_read<NocOptions::DEFAULT, stats_slot_bytes>(
                         remote_ep,
-                        CoreLocalMem<uint32_t>(global_means_ptr + (i * NOC_L1_READ_ALIGNMENT_BYTES)),
-                        NOC_L1_READ_ALIGNMENT_BYTES,
+                        CoreLocalMem<uint32_t>(global_means_ptr + (i * stats_slot_bytes)),
+                        stats_slot_bytes,
                         {.noc_x = noc_coord_x[i], .noc_y = noc_coord_y[i], .addr = global_means_ptr},
                         {});
-                    noc.async_read<NocOptions::DEFAULT, NOC_L1_READ_ALIGNMENT_BYTES>(
+                    noc.async_read<NocOptions::DEFAULT, stats_slot_bytes>(
                         remote_ep,
-                        CoreLocalMem<uint32_t>(global_vars_ptr + (i * NOC_L1_READ_ALIGNMENT_BYTES)),
-                        NOC_L1_READ_ALIGNMENT_BYTES,
+                        CoreLocalMem<uint32_t>(global_vars_ptr + (i * stats_slot_bytes)),
+                        stats_slot_bytes,
                         {.noc_x = noc_coord_x[i], .noc_y = noc_coord_y[i], .addr = global_vars_ptr},
                         {});
                 }
@@ -213,10 +215,10 @@ void kernel_main() {
             p_global_means[0] = global_result.mean;
             p_global_vars[0] = global_result.variance;
 
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the NoC multicast reads this L1.
-            (void)ckernel::load_blocking(p_global_means);
-            (void)ckernel::load_blocking(p_global_vars);
+            // A RISC-V store can retire before it lands in L1. welford_store_drain makes the mean and
+            // variance stores land before the NoC multicast reads this L1.
+            welford_store_drain(p_global_means);
+            welford_store_drain(p_global_vars);
 
             // mcast to other cores
             if constexpr (num_mcast_cores > 1) {

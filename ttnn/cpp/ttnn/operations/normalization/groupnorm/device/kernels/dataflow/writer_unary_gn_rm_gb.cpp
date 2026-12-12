@@ -46,14 +46,10 @@ void copy_row_half_to_face1(const Noc& noc, uint32_t l1_dst_addr, uint32_t eleme
 
 // Writes the scalar at element 0 of the front tile into one element of an output tile. Moving it to the
 // same in-tile offset keeps source and destination aligned alike; other cores' elements stay untouched.
-template <typename AccessorType>
+// Dfb is a template parameter because DataflowBuffer is a class template on Quasar.
+template <typename Dfb, typename AccessorType>
 void write_stat_element(
-    const Noc& noc,
-    DataflowBuffer& dfb,
-    const AccessorType& accessor,
-    uint32_t page_id,
-    uint32_t idx_in_tile,
-    bool owner) {
+    const Noc& noc, Dfb& dfb, const AccessorType& accessor, uint32_t page_id, uint32_t idx_in_tile, bool owner) {
     dfb.wait_front(1);
     if (owner) {
         const uint32_t element_bytes = dfb.get_tile_size() / tt::constants::TILE_HW;
