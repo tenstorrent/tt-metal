@@ -1,0 +1,238 @@
+---
+# Merge Gate LLK perf, blackhole measure legs: the L1_TO_L1 perf sweep in four
+# groups on one p150b each (llk_perf_merge_gate_tests.yaml). Each leg publishes
+# the measurements it wrote under perf_data/runs. The comparison against the
+# merge baseline is a separate slice; it needs tenstorrent/torrentci#5057.
+jobs:
+  - id: llk-perf-merge-gate-p150b-g1
+    name: LLK perf merge gate p150b (1/4)
+    description: "Measure group 1 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-1
+          path: perf-data.tar
+          content-type: application/x-tar
+          when: always
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        shell:
+          run:
+            # The data is packed inside this step: a failed step stops the job before any later
+            # step runs, and a failed or timed-out sweep's data is still published. The 15 min
+            # limit is GitHub's, applied with timeout(1) so the tar still runs when it fires;
+            # use the step timeout once always-run steps exist. The marker only follows a
+            # complete sweep.
+            - |
+              work=$PWD
+              cd tt_metal/tt-llk
+              rc=0
+              timeout -k 30s 15m ./tests/run_llk_perf_blackhole.sh 1 4 || rc=$?
+              mkdir -p perf_data/runs
+              if [ "$rc" -eq 0 ]; then touch perf_data/runs/leg-complete; fi
+              tar -cf "$work/perf-data.tar" -C perf_data/runs .
+              exit "$rc"
+  - id: llk-perf-merge-gate-p150b-g2
+    name: LLK perf merge gate p150b (2/4)
+    description: "Measure group 2 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-2
+          path: perf-data.tar
+          content-type: application/x-tar
+          when: always
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        shell:
+          run:
+            # The data is packed inside this step: a failed step stops the job before any later
+            # step runs, and a failed or timed-out sweep's data is still published. The 15 min
+            # limit is GitHub's, applied with timeout(1) so the tar still runs when it fires;
+            # use the step timeout once always-run steps exist. The marker only follows a
+            # complete sweep.
+            - |
+              work=$PWD
+              cd tt_metal/tt-llk
+              rc=0
+              timeout -k 30s 15m ./tests/run_llk_perf_blackhole.sh 2 4 || rc=$?
+              mkdir -p perf_data/runs
+              if [ "$rc" -eq 0 ]; then touch perf_data/runs/leg-complete; fi
+              tar -cf "$work/perf-data.tar" -C perf_data/runs .
+              exit "$rc"
+  - id: llk-perf-merge-gate-p150b-g3
+    name: LLK perf merge gate p150b (3/4)
+    description: "Measure group 3 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-3
+          path: perf-data.tar
+          content-type: application/x-tar
+          when: always
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        shell:
+          run:
+            # The data is packed inside this step: a failed step stops the job before any later
+            # step runs, and a failed or timed-out sweep's data is still published. The 15 min
+            # limit is GitHub's, applied with timeout(1) so the tar still runs when it fires;
+            # use the step timeout once always-run steps exist. The marker only follows a
+            # complete sweep.
+            - |
+              work=$PWD
+              cd tt_metal/tt-llk
+              rc=0
+              timeout -k 30s 15m ./tests/run_llk_perf_blackhole.sh 3 4 || rc=$?
+              mkdir -p perf_data/runs
+              if [ "$rc" -eq 0 ]; then touch perf_data/runs/leg-complete; fi
+              tar -cf "$work/perf-data.tar" -C perf_data/runs .
+              exit "$rc"
+  - id: llk-perf-merge-gate-p150b-g4
+    name: LLK perf merge gate p150b (4/4)
+    description: "Measure group 4 of 4 of the Merge Gate LLK perf sweep (L1_TO_L1) on one p150b"
+    timeout: 25m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 32Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      SPEED_OF_LIGHT: 'false'
+      LLK_PERF_RUN_TYPES: L1_TO_L1
+      PIPELINE: merge_baseline
+      TT_LLK_DISABLE_ASSERTS: '1'
+    artifacts:
+      publish:
+        - name: llk-perf-data-blackhole-4
+          path: perf-data.tar
+          content-type: application/x-tar
+          when: always
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: measure
+        kind: shell
+        shell:
+          run:
+            # The data is packed inside this step: a failed step stops the job before any later
+            # step runs, and a failed or timed-out sweep's data is still published. The 15 min
+            # limit is GitHub's, applied with timeout(1) so the tar still runs when it fires;
+            # use the step timeout once always-run steps exist. The marker only follows a
+            # complete sweep.
+            - |
+              work=$PWD
+              cd tt_metal/tt-llk
+              rc=0
+              timeout -k 30s 15m ./tests/run_llk_perf_blackhole.sh 4 4 || rc=$?
+              mkdir -p perf_data/runs
+              if [ "$rc" -eq 0 ]; then touch perf_data/runs/leg-complete; fi
+              tar -cf "$work/perf-data.tar" -C perf_data/runs .
+              exit "$rc"
