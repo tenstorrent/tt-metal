@@ -45,6 +45,17 @@ static uint32_t get_dram_insert_errors_pattern_id_from_env_once() {
     return value;
 }
 
+// Debug only: delay between the two reads of each result poll, to widen the window for the
+// race where a job finishes between the reads. 0 (the default) disables the delay.
+static uint32_t get_dram_result_poll_gap_ms_from_env_once() {
+    const char* env = std::getenv("DRAM_TEST_DEBUG_RESULT_POLL_GAP_MS");
+    if (env == nullptr || env[0] == '\0') {
+        return 0u;
+    }
+
+    return static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+}
+
 namespace tt::tt_metal {
 
 extern std::atomic<bool> g_stop_requested;
@@ -1081,6 +1092,7 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
 
         r.wake_flag_l1_addr = l1_alloc(&alloc, sizeof(uint32_t), 4);
         r.sync_mailbox_l1_addr = l1_alloc(&alloc, kDramSyncMailboxWords * sizeof(uint32_t), 32);
+
         DramJobQueueCtrl ctrl{};
         dram_job_queue_ctrl_init(ctrl, queue_capacity);
 
@@ -1282,6 +1294,7 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
 
     constexpr auto kMonitorPrintInterval = std::chrono::seconds(2);
     constexpr auto kStallWatchdogTimeout = std::chrono::seconds(10);
+    const auto result_poll_gap = std::chrono::milliseconds(get_dram_result_poll_gap_ms_from_env_once());
 
     constexpr bool print_per_core_monitor = false;
     constexpr bool print_persistent_run_start_finish = true;
@@ -1562,6 +1575,8 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
                     uint32_t last_heartbeat = status->heartbeat_tick;
                     auto last_heartbeat_change_time = std::chrono::steady_clock::now();
                     auto result_wait_start_time = last_heartbeat_change_time;
+                    bool device_reported_done = false;
+                    auto device_reported_done_time = last_heartbeat_change_time;
 
                     while (!result_ready) {
                         if (g_stop_requested.load()) {
@@ -1606,6 +1621,19 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
                             global_last_monitor_print_time = monitor_now;
                         }
 
+                        // Read the status before the result. The kernel writes the final result before it
+                        // increments jobs_completed. So when this status shows the job done, the result read
+                        // that follows sees the final result.
+                        auto raw_status_poll = MetalContext::instance().get_cluster().read_core(
+                            device_id,
+                            mesh_device->worker_core_from_logical_core(r.core),
+                            r.status_l1_addr,
+                            sizeof(CoreProgressStatus));
+
+                        const CoreProgressStatus* status_poll = (const CoreProgressStatus*)raw_status_poll.data();
+
+                        std::this_thread::sleep_for(result_poll_gap);
+
                         auto raw_result = MetalContext::instance().get_cluster().read_core(
                             device_id,
                             mesh_device->worker_core_from_logical_core(r.core),
@@ -1623,14 +1651,6 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
                             break;
                         }
 
-                        auto raw_status_poll = MetalContext::instance().get_cluster().read_core(
-                            device_id,
-                            mesh_device->worker_core_from_logical_core(r.core),
-                            r.status_l1_addr,
-                            sizeof(CoreProgressStatus));
-
-                        const CoreProgressStatus* status_poll = (const CoreProgressStatus*)raw_status_poll.data();
-
                         if (status_poll->heartbeat_tick != last_heartbeat) {
                             last_heartbeat = status_poll->heartbeat_tick;
                             last_heartbeat_change_time = std::chrono::steady_clock::now();
@@ -1638,8 +1658,15 @@ DramMultiInstanceSummary run_dram_persistent_jobs_test_verbose(
 
                         const auto now_poll = std::chrono::steady_clock::now();
 
-                        const bool result_overdue = status_poll->jobs_completed > done_index &&
-                                                    ((now_poll - result_wait_start_time) >= kResultReadyTimeout);
+                        // The overdue timer starts when the device first reports this job done, not when the
+                        // wait starts. Otherwise any job longer than kResultReadyTimeout is overdue at once.
+                        if (!device_reported_done && status_poll->jobs_completed > done_index) {
+                            device_reported_done = true;
+                            device_reported_done_time = now_poll;
+                        }
+
+                        const bool result_overdue =
+                            device_reported_done && ((now_poll - device_reported_done_time) >= kResultReadyTimeout);
 
                         const bool heartbeat_stopped = (now_poll - last_heartbeat_change_time) >= kNoHeartbeatTimeout;
 
