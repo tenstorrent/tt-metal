@@ -388,7 +388,7 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T) MoE accuracy 5k"
+- name: "(DSv4.1-Flash, Mistral-Large-4, MiniMax-M4) MoE block accuracy + perf, MPFE A-B"
   fabric_profile: torus_xy
   cmd: |
     export LOGURU_LEVEL=INFO
@@ -399,9 +399,13 @@
       export TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
       T=models/demos/deepseek_v3_d_p/tests
       rc=0
-      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "(dsv41_flash-8x4 or mistral_large_4-8x4 or m4-8x4) and not real" -vvv --tb=short || rc=1
-      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or m4-8x4-5120) and not eager and not real" -vvv --tb=short || rc=1
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "dsv41_flash-xy4 or mistral_large_4-xy4" || rc=1
+      # MPFE A/B on the same Galaxy: every perf command runs with DRISC MPFE weights off, then on (mirrored 7:7:3, #69344)
+      off() { echo "=== MPFE_AB OFF: $*"; env MOE_DRISC_MPFE=0 "$@" || rc=1; }
+      on() { echo "=== MPFE_AB ON 7:7:3 mirrored: $*"; env MOE_DRISC_MPFE=1 MOE_DRISC_MPFE_OWN=7 MOE_DRISC_MPFE_ORD=3 MOE_DRISC_MPFE_MAP=mirrored "$@" || rc=1; }
+      ab() { off "$@"; on "$@"; }
+      on python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or m4-8x4-5120) and not eager and not real" -vvv --tb=short
+      ab python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "(dsv41_flash-8x4 or mistral_large_4-8x4 or m4-8x4) and not real" -vvv --tb=short
+      ab $T/run_subtorus_4x4_tests.sh --timeout-s 900 $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "dsv41_flash-xy4 or mistral_large_4-xy4"
       echo "OTHER_MODELS_MOE_DONE rc=$rc"
       exit $rc
     '
@@ -410,7 +414,7 @@
   test_group: module
   skus:
     bh_sc1_high_power:
-      timeout: 52
+      timeout: 120
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -419,7 +423,7 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T, Kimi-K3.1) MoE block perf 8x4 5k, 4x4 [RING, RING] carve 2.5k, 5k, 10k"
+- name: "(Kimi-K3-2.8T, Kimi-K3.1) MoE block accuracy 8x4 5k + perf 8x4 5k, 4x4 [RING, RING] carve 2.5k, 5k, 10k, MPFE A-B"
   # Host time (test_moe_block_host_perf) and per-op device time (test_moe_block_perf) of one MoE block layer: K3 on 8x4 at
   # 5,120 tokens; the 4x4 stage on the [RING, RING] carve: K3.1 at 2,560, K3 at 5,120 and 10,240 (two and four packed
   # 2,560-token chunks). Stops at the first failing step; a step that passes no test (skipped) fails too.
@@ -434,9 +438,14 @@
       export TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
       T=models/demos/deepseek_v3_d_p/tests
       rc=0
-      python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short || rc=1
-      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short || rc=1
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || rc=1
+      # MPFE A/B on the same Galaxy: every perf command runs with DRISC MPFE weights off, then on (mirrored 7:7:3, #69344)
+      off() { echo "=== MPFE_AB OFF: $*"; env MOE_DRISC_MPFE=0 "$@" || rc=1; }
+      on() { echo "=== MPFE_AB ON 7:7:3 mirrored: $*"; env MOE_DRISC_MPFE=1 MOE_DRISC_MPFE_OWN=7 MOE_DRISC_MPFE_ORD=3 MOE_DRISC_MPFE_MAP=mirrored "$@" || rc=1; }
+      ab() { off "$@"; on "$@"; }
+      on python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block -k "kimi_k3-8x4-5120 and not weka and not eager and not real" -vvv --tb=short
+      ab python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
+      ab python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
+      ab $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)"
       echo "K3_MOE_PERF_DONE rc=$rc"
       exit $rc
     '
@@ -445,8 +454,8 @@
   test_group: module
   skus:
     bh_sc1_high_power:
-      # The job takes ~15 min (three pytest runs, eight tests, plus fabric bring-up); 25 leaves 1.5x.
-      timeout: 25
+      # MPFE A-B doubles the perf runs, plus K3 accuracy.
+      timeout: 75
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -942,9 +951,14 @@
       export TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
       T=models/demos/deepseek_v3_d_p/tests
       rc=0
-      python3 -m pytest $T/moe_block/test_moe_block_models.py -k "glm53-8x4-5120 and not eager" -vvv --tb=short || rc=1
-      python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "glm53-8x4-5120" -vvv --tb=short || rc=1
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || rc=1
+      # MPFE A/B on the same Galaxy: every perf command runs with DRISC MPFE weights off, then on (mirrored 7:7:3, #69344)
+      off() { echo "=== MPFE_AB OFF: $*"; env MOE_DRISC_MPFE=0 "$@" || rc=1; }
+      on() { echo "=== MPFE_AB ON 7:7:3 mirrored: $*"; env MOE_DRISC_MPFE=1 MOE_DRISC_MPFE_OWN=7 MOE_DRISC_MPFE_ORD=3 MOE_DRISC_MPFE_MAP=mirrored "$@" || rc=1; }
+      ab() { off "$@"; on "$@"; }
+      on python3 -m pytest $T/moe_block/test_moe_block_models.py -k "glm53-8x4-5120 and not eager and not test_moe_block_perf" -vvv --tb=short
+      ab python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53-8x4-5120 and not real" -vvv --tb=short
+      ab python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "glm53-8x4-5120" -vvv --tb=short
+      ab $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53"
       echo "GLM_MOE_PERF_DONE rc=$rc"
       exit $rc
     '
