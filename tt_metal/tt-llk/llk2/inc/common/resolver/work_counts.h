@@ -66,4 +66,31 @@ constexpr WorkCounts<W> work_counts(const T0& in0, const T1& in1)
         read_count<W.rows_from, W.tile_rows>(in0, in1), read_count<W.cols_from, W.tile_cols>(in0, in1), read_count<W.k_from, W.k_tiles>(in0, in1)};
 }
 
+// The count a walk loop runs to (UnpackWalk's steps_of, runs_of, tiles_of): one of the call's counts, kept a ct
+// when it is compile time; Fixed is the walk's own number.
+template <WorkCount Of, std::uint32_t Fixed, class Counts>
+constexpr auto walk_count(const Counts& counts)
+{
+    if constexpr (Of == WorkCount::Rows)
+    {
+        return counts.rows;
+    }
+    else if constexpr (Of == WorkCount::Cols)
+    {
+        return counts.cols;
+    }
+    else if constexpr (Of == WorkCount::K)
+    {
+        return counts.k;
+    }
+    else if constexpr (Of == WorkCount::RowsTimesCols)
+    {
+        return value(counts.rows) * value(counts.cols);
+    }
+    else
+    {
+        return ct<Fixed> {};
+    }
+}
+
 } // namespace llk
