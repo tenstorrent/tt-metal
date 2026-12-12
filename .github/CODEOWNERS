@@ -293,6 +293,8 @@ tt_metal/tt-llk/.github/ @fvranicTT @nvelickovicTT
 tt_metal/tt-llk/common/ @amahmudTT @fvranicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01
 tt_metal/tt-llk/tests/ @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @markoradosavljevicTT @mvlahovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT @skrsmanovicTT @sstanisicTT @vkrsmanovicTT
 tt_metal/tt-llk/tests/python_tests/fuser/ @fvranicTT @markoradosavljevicTT @ndivnicTT
+tt_metal/tt-llk/tests/python_tests/helpers/golden_generator/heavyweight/ @uvelimirovicTT @fvranicTT @markoradosavljevicTT @sstanisicTT
+tt_metal/tt-llk/tests/python_tests/test_heavyweight_*.py @uvelimirovicTT @fvranicTT @markoradosavljevicTT @sstanisicTT
 tt_metal/tt-llk/docs/performance_counters/ @mvlahovicTT @skrsmanovicTT @nvelickovicTT
 tt_metal/tt-llk/tools/include/perf_counters/ @mvlahovicTT @skrsmanovicTT @nvelickovicTT
 tt_metal/tt-llk/tools/python/tt_llk_perf/ @mvlahovicTT @skrsmanovicTT @nvelickovicTT
