@@ -80,6 +80,15 @@ uint32_t get_erisc_l1_unreserved_size();
 uint32_t get_max_worker_l1_unreserved_size();
 
 /**
+ * @brief Uses the hardware abstraction layer to inform client of architecture specific address.
+ * This address is the lowest a Tensix worker's default layout leaves unreserved, past the firmware and the
+ * default kernel config ring; fabric connection semaphores must sit at or above it.
+ *
+ * @return address
+ */
+uint32_t get_tensix_default_unreserved_base();
+
+/**
  * @brief Uses the hardware abstraction layer to fetch the representable epsilon value.
  *
  * @return SFPU epsilon value

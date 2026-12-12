@@ -53,6 +53,11 @@ uint32_t get_max_worker_l1_unreserved_size() {
     return l1_end - hal_ref.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
 }
 
+uint32_t get_tensix_default_unreserved_base() {
+    const auto& hal_ref = tt::tt_metal::MetalContext::instance().hal();
+    return hal_ref.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+}
+
 float get_eps() { return tt::tt_metal::MetalContext::instance().hal().get_eps(); }
 
 float get_nan() { return tt::tt_metal::MetalContext::instance().hal().get_nan(); }

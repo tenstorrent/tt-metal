@@ -71,6 +71,7 @@ TEST(MetalEnv, EnvQueries) {
     EXPECT_NO_THROW(props.node_local_mem_alignment());
     EXPECT_NO_THROW(props.num_dataflow_buffers());
     EXPECT_NO_THROW(props.max_worker_node_local_mem_unreserved_size());
+    EXPECT_NO_THROW(props.worker_node_local_mem_default_unreserved_base());
     EXPECT_NO_THROW(props.sfpu_eps());
     EXPECT_NO_THROW(props.sfpu_nan());
     EXPECT_NO_THROW(props.sfpu_inf());
@@ -86,6 +87,7 @@ TEST(MetalEnv, EnvQueriesMock) {
     EXPECT_NO_THROW(props.node_local_mem_alignment());
     EXPECT_NO_THROW(props.num_dataflow_buffers());
     EXPECT_NO_THROW(props.max_worker_node_local_mem_unreserved_size());
+    EXPECT_NO_THROW(props.worker_node_local_mem_default_unreserved_base());
     EXPECT_NO_THROW(props.sfpu_eps());
     EXPECT_NO_THROW(props.sfpu_nan());
     EXPECT_NO_THROW(props.sfpu_inf());

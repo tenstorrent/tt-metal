@@ -807,6 +807,18 @@ void device_module(nb::module_& m_device) {
         "the process-default context is used.");
 
     m_device.def(
+        "get_tensix_default_unreserved_base",
+        [](std::optional<MeshDevice*> device) -> uint32_t {
+            return device.has_value() ? tt::tt_metal::experimental::get_device_properties(**device)
+                                            .worker_node_local_mem_default_unreserved_base()
+                                      : tt::tt_metal::hal::get_tensix_default_unreserved_base();  // hal-allow: no-device
+                                                                                                  // fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        "Return the lowest worker L1 address the default layout leaves unreserved: fabric connection semaphores must "
+        "sit at or above it. Pass `device` to query that device; otherwise the process-default context is used.");
+
+    m_device.def(
         "get_dram_alignment",
         [](std::optional<MeshDevice*> device) -> uint32_t {
             return device.has_value()

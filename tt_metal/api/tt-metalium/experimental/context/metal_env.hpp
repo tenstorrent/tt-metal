@@ -56,6 +56,10 @@ public:
     /// @return Maximum usable node local mem size in bytes when the ring-buffer size is 0.
     uint32_t max_worker_node_local_mem_unreserved_size() const;
 
+    /// @return Lowest node local mem address the default worker layout leaves unreserved (past the firmware and the
+    /// default kernel config ring). Fabric connection semaphores must sit at or above it.
+    uint32_t worker_node_local_mem_default_unreserved_base() const;
+
     /// @return Required address alignment in bytes for node local mem allocations.
     uint32_t node_local_mem_alignment() const;
 

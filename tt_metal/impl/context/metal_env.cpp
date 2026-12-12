@@ -906,6 +906,9 @@ uint32_t MetalDeviceProperties::max_worker_node_local_mem_unreserved_size() cons
                                 hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
     return node_local_mem_end - hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::KERNEL_CONFIG);
 }
+uint32_t MetalDeviceProperties::worker_node_local_mem_default_unreserved_base() const {
+    return impl_->get_hal().get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+}
 float MetalDeviceProperties::sfpu_eps() const { return impl_->get_hal().get_eps(); }
 float MetalDeviceProperties::sfpu_nan() const { return impl_->get_hal().get_nan(); }
 float MetalDeviceProperties::sfpu_inf() const { return impl_->get_hal().get_inf(); }

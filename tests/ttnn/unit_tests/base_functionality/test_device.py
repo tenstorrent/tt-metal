@@ -85,12 +85,19 @@ def test_l1_size():
     assert ttnn.get_max_worker_l1_unreserved_size() > 1024 * 1024
 
 
+def test_tensix_default_unreserved_base():
+    """The fabric's semaphore floor: a positive address, aligned for any buffer."""
+    base = ttnn.get_tensix_default_unreserved_base()
+    assert base > 0 and base % ttnn.get_dram_alignment() == 0
+
+
 def test_hardware_queries_accept_a_device(device):
     # With a device the queries read that device's MetalEnv; without one they read the process-default context.
     # The device here is opened from the default context, so both forms must agree.
     assert ttnn.get_l1_alignment(device) == ttnn.get_l1_alignment()
     assert ttnn.get_dram_alignment(device) == ttnn.get_dram_alignment()
     assert ttnn.get_max_worker_l1_unreserved_size(device) == ttnn.get_max_worker_l1_unreserved_size()
+    assert ttnn.get_tensix_default_unreserved_base(device) == ttnn.get_tensix_default_unreserved_base()
     assert ttnn.get_l1_alignment(device=device) > 0
 
 
