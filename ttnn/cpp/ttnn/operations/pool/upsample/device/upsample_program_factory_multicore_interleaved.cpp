@@ -98,7 +98,7 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
 bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor) {
     // The writer steps through logical rows, so the rows split over the cores
     // must not include padding.
-    return operation_attributes.runtime_shapes && input_tensor.layout() == Layout::ROW_MAJOR &&
+    return operation_attributes.runtime_shape && input_tensor.layout() == Layout::ROW_MAJOR &&
            !input_tensor.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            input_tensor.logical_volume() != 0 && input_tensor.padded_shape() == input_tensor.logical_shape();
 }
