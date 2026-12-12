@@ -221,6 +221,7 @@ tt_metal/impl/flatbuffer/ @cfjchu @kmabeeTT @nsmithtt
 tt_metal/impl/graph/ @tenstorrent/metalium-developers-ttnn-core
 tt_metal/impl/host_api/ @abhullar-tt @jbaumanTT @akerteszTT @kstevensTT
 tt_metal/impl/host_api/tt_metal.cpp @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho @aliuTT
+tt_metal/impl/internal/ @tenstorrent/metalium-runtime-features @tenstorrent/metalium-runtime-performance
 tt_metal/impl/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal impl (moved from experimental in #48638)
 tt_metal/impl/internal/service/ @tt-asaigal @tenstorrent/metalium-runtime-performance
 tt_metal/impl/jit_server/ @ruizhangTT @tenstorrent/metalium-runtime
@@ -260,7 +261,7 @@ tt_metal/tools/dispatch_telemetry_dump/**/CMakeLists.txt @tenstorrent/metalium-r
 tt_metal/tools/jit_compile_server @ruizhangTT @tenstorrent/metalium-runtime
 tt_metal/tools/jit_compile_server/**/CMakeLists.txt @abhullar-tt @ruizhangTT @tenstorrent/metalium-developers-infra
 tt_metal/tools/lightmetal_runner @kmabeeTT
-tt_metal/tools/mem_bench @abhullar-tt # should be moved to tests micro benchmark?
+tt_metal/tools/mem_bench @abhullar-tt @jbaumanTT # should be moved to tests micro benchmark?
 tt_metal/tools/precompile_fw @abhullar-tt @ruizhangTT
 tt_metal/tools/precompile_fw/**/CMakeLists.txt @abhullar-tt @ruizhangTT @tenstorrent/metalium-developers-infra
 tt_metal/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT
