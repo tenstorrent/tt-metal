@@ -27,7 +27,6 @@ import subprocess
 import numpy as np
 from PIL import Image
 from scipy import ndimage as nd
-from scipy.ndimage import gaussian_filter
 
 W0, H0 = 1344, 768
 
@@ -132,7 +131,8 @@ def box_mean_shifted(a, k=5):
 def cadence(y):
     """y: frames at half size. step[t] = mean |f[t+1]-f[t]| from step 8 on. pulse = median over t of
     max(step[t-1..t+2]) / (min + 0.05) (1 = even motion); held = share of steps under 25% of their neighbours'
-    mean; period = p in 2..8 whose groups of steps (t mod p) differ most, with that max/min group-mean ratio."""
+    mean; period = p in 2..8 whose groups of steps (t mod p) differ most, with that max/min group-mean ratio (a
+    multiple of the true period can win, as in the original script)."""
     st = np.abs(y[1:] - y[:-1]).mean((1, 2))[8:]
     pulse = np.median([st[t - 1 : t + 3].max() / (st[t - 1 : t + 3].min() + 0.05) for t in range(1, len(st) - 3)])
     nb = np.array([(st[t - 1] + st[t + 1]) / 2 for t in range(1, len(st) - 1)])
@@ -292,7 +292,7 @@ def edge_steepness(y, pic_y, margin=16, box=None):
 
 
 def band_g(f):
-    return gaussian_filter(f, 0.8) - gaussian_filter(f, 2.4)
+    return nd.gaussian_filter(f, 0.8) - nd.gaussian_filter(f, 2.4)
 
 
 def best_corr(b, c, win, shift):
@@ -403,6 +403,9 @@ MEASURES = (
 )
 
 
+PIC_MEASURES = ("first_frames", "picture_offsets", "bands", "edge_steepness", "thin_lines")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("measure", choices=MEASURES)
@@ -418,6 +421,8 @@ def main(argv=None):
         help="named window in 1344x768 units (window_flicker, thin_lines); repeatable",
     )
     a = ap.parse_args(argv)
+    if a.measure in PIC_MEASURES and not a.pic:
+        ap.error(f"{a.measure} needs --pic")
     box = tuple(int(v) for v in a.box.split(",")) if a.box else None
     windows = {n: tuple(int(v) for v in b.split(",")) for n, b in (s.split("=") for s in a.window)}
     for clip in a.clips:

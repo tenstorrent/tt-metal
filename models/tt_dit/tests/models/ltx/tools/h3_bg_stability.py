@@ -3,12 +3,11 @@
 
 """Background stability of a clip, alone or against a dense clip on the same seed (OpenCV; no device, no model).
 
-Ported from FastH3's bgstab.py (task 990), numbers unchanged. Library: dense_side(), analyze(), bg_mask(), stats(),
+Ported from FastH3's bgstab.py, numbers unchanged. Library: dense_side(), analyze(), bg_mask(), stats(),
 camera(). Command line, one JSON line per clip or pair:
 
     python -m models.tt_dit.tests.models.ltx.tools.h3_bg_stability --one clip.mp4 [--yplane]
-    python -m models.tt_dit.tests.models.ltx.tools.h3_bg_stability --pairs FILE    # lines: <label> <dense.mp4> <arm.mp4>
-    python -m models.tt_dit.tests.models.ltx.tools.h3_bg_stability DENSE_DIR ARM_DIR  # pair by the seed `s<N>` in names
+    python -m models.tt_dit.tests.models.ltx.tools.h3_bg_stability --pair dense.mp4 arm.mp4 [--yplane]
 
 The measure, per clip (all clips scaled to 1344 px wide; frame pairs t, t+12, every 4th t; a clip whose dense side
 leaves no background at 12 frames, a fast camera, is scored at t, t+4: the row's `stride` says which, and rows of
@@ -33,10 +32,8 @@ rows then carry reading=yplane. Heavy: run on a CPU host, not beside a serving w
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
-import re
 import subprocess
 
 import cv2
@@ -46,47 +43,30 @@ W = 1344
 STRIDES, GRID = (12, 4), 16  # frames apart; the shorter one only when the longer finds no background (fast camera)
 FG1, FRAC1, FG2, FRAC2, GROW, BORDER = 1.5, 0.6, 1.0, 0.7, 48, 16
 RANSAC_PX, MIN_INL = 3.0, 0.3
-SMOOTH = int(
-    os.environ.get("BGSTAB_SMOOTH", "32")
-)  # px: the residual is averaged over this window before its length is taken
+SMOOTH = 32  # px: the residual is averaged over this window before its length is taken
 TEX = 5.0  # local luma std (levels, 15 px window at half size) over which a pixel counts as textured
 
 
-YPLANE = (
-    None  # None: grey from the BGR of the decoded clip (the default, what earlier rows used); else (w, h) or (0, 0)
-)
-
-
 def y_frames(path):
-    """Luma (Y) plane of each frame, untouched by chroma: raw I420 (needs --size) or any clip, through ffmpeg."""
-    w, h = YPLANE
-    if path.endswith((".yuv", ".i420", ".raw")):
-        if not w:
-            raise SystemExit("--yplane on raw I420 needs --size WxH")
-        n = w * h * 3 // 2
-        with open(path, "rb") as f:
-            while len(buf := f.read(n)) == n:
-                yield np.frombuffer(buf, np.uint8, w * h).reshape(h, w).copy()
-        return
-    if not w:
-        pr = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=p=0",
-                path,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        w, h = map(int, pr.stdout.strip().split(",")[:2])
+    """Luma (Y) plane of each frame, untouched by chroma, through ffmpeg."""
+    pr = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    w, h = map(int, pr.stdout.strip().split(",")[:2])
     p = subprocess.Popen(
         [
             "nice",
@@ -125,9 +105,9 @@ def bgr_frames(path):
     cap.release()
 
 
-def read_gray(path):
+def read_gray(path, yplane=False):
     out = []
-    for g in y_frames(path) if YPLANE else bgr_frames(path):
+    for g in y_frames(path) if yplane else bgr_frames(path):
         if g.shape[1] != W:
             g = cv2.resize(g, (W, int(round(g.shape[0] * W / g.shape[1] / 2)) * 2), interpolation=cv2.INTER_AREA)
         out.append(g)
@@ -136,9 +116,9 @@ def read_gray(path):
     return out
 
 
-def analyze(path, stride=STRIDES[0], fr=None):
+def analyze(path, stride=STRIDES[0], fr=None, yplane=False):
     """Flow of every frame pair at half size (full-size px, float16), textured pixels, half-size frames."""
-    fr = fr or read_gray(path)
+    fr = fr or read_gray(path, yplane)
     step = max(2, stride // 3)
     h, w = fr[0].shape
     half = (w // 2, h // 2)
@@ -191,8 +171,7 @@ def camera(an, sel=None, n=None, err=False):
         mx = (H[0, 0] * gx + H[0, 1] * gy + H[0, 2]) / d
         my = (H[1, 0] * gx + H[1, 1] * gy + H[1, 2]) / d
         rx, ry = f[..., 0] - (mx - gx), f[..., 1] - (my - gy)
-        if SMOOTH:
-            rx, ry = cv2.blur(rx, (SMOOTH // 2 | 1, SMOOTH // 2 | 1)), cv2.blur(ry, (SMOOTH // 2 | 1, SMOOTH // 2 | 1))
+        rx, ry = cv2.blur(rx, (SMOOTH // 2 | 1, SMOOTH // 2 | 1)), cv2.blur(ry, (SMOOTH // 2 | 1, SMOOTH // 2 | 1))
         res.append((np.hypot(rx, ry) / stride).astype(np.float16))
         cam.append(float(np.hypot(mx - gx, my - gy).mean()) / stride)
         if err:
@@ -243,11 +222,11 @@ def stats(an, mask, n=None):
     }
 
 
-def dense_side(path):
+def dense_side(path, yplane=False):
     """The dense clip's flow and mask: at 12 frames apart, at 4 when that leaves no background to score."""
     fr = None
     for stride in STRIDES:
-        an = analyze(path, stride, fr)
+        an = analyze(path, stride, fr, yplane)
         fr = an["full"]
         mask = bg_mask(an)
         if stats(an, mask)["valid"] and mask.mean() >= 0.03:
@@ -255,108 +234,48 @@ def dense_side(path):
     return an, mask
 
 
-def seed_of(path):
-    m = re.findall(r"(?<![a-z0-9])s(\d+)(?![0-9])", os.path.basename(path))
-    return m[-1] if m else os.path.basename(path)
-
-
-def pairs_from_dirs(dense_dir, arm_dir, dense_glob, arm_glob):
-    d = {seed_of(f): f for f in sorted(glob.glob(os.path.join(dense_dir, dense_glob)))}
-    a = {seed_of(f): f for f in sorted(glob.glob(os.path.join(arm_dir, arm_glob)))}
-    both = [s for s in d if s in a and d[s] != a[s]]
-    if not both:
-        raise SystemExit(
-            f"no seed in both {dense_dir}/{dense_glob} ({sorted(d)}) and {arm_dir}/{arm_glob} ({sorted(a)})"
-        )
-    return [(f"s{s}", d[s], a[s]) for s in both]
+def pair(dense, arm, yplane=False):
+    """Arm against dense on the same seed: the arm is scored in the dense clip's mask and in its own."""
+    dn, mask = dense_side(dense, yplane)
+    ar = analyze(arm, dn["stride"], yplane=yplane)
+    if ar["tex"].shape[1:] != dn["tex"].shape[1:]:
+        return {"valid": False, "why": "frame sizes differ"}
+    n = min(len(dn["flow"]), len(ar["flow"]))  # same frames for both
+    own_mask = bg_mask(ar)
+    own = stats(ar, own_mask, n)  # the arm in its own mask: for arms that change the picture's layout
+    sd, sa = stats(dn, mask, n), stats(ar, mask, n)
+    sd["static_frac"], sa["static_frac"] = round(float(mask.mean()), 3), round(float(own_mask.mean()), 3)
+    sa["own"] = {k: own[k] for k in ("swim_mean", "swim_p95", "cam_px") if k in own}
+    sa["mask_iou"] = round(float((mask & own_mask).sum() / max((mask | own_mask).sum(), 1)), 3)
+    row = {"valid": sd["valid"] and sa["valid"], "dense": sd, "arm": sa}
+    if row["valid"]:
+        row["ratio_mean"] = round(sa["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
+        if own["valid"]:
+            row["ratio_own"] = round(own["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
+    return row
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("dense_dir", nargs="?")
-    ap.add_argument("arm_dir", nargs="?")
-    ap.add_argument("--dense-glob", default="*.mp4")
-    ap.add_argument("--arm-glob", default="*.mp4")
-    ap.add_argument("--pairs")
-    ap.add_argument("--one")
-    ap.add_argument("--out")
-    ap.add_argument("--cell", default="")
+    ap.add_argument("--one", help="CLIP: its own background stability")
+    ap.add_argument("--pair", nargs=2, metavar=("DENSE", "ARM"), help="the arm against the dense clip of the same seed")
     ap.add_argument(
         "--yplane",
         action="store_true",
-        help="read the luma (Y) plane of raw I420 (.yuv/.i420/.raw, with --size) or of a clip's frames (lossless wrap), not grey from BGR; rows then carry reading=yplane",
+        help="read the luma (Y) plane of the clip's frames (lossless wrap), not grey from BGR; rows then carry reading=yplane",
     )
-    ap.add_argument("--size", help="WxH of raw I420 input")
     a = ap.parse_args()
-    global YPLANE
-    if a.yplane:
-        YPLANE = tuple(map(int, a.size.lower().split("x"))) if a.size else (0, 0)
+    if not (a.one or a.pair):
+        ap.error("give --one CLIP or --pair DENSE ARM")
     cv2.setNumThreads(min(4, int(os.environ.get("OMP_NUM_THREADS", "4"))))
+    reading = {"reading": "yplane"} if a.yplane else {}
     if a.one:
-        an, mask = dense_side(a.one)
+        an, mask = dense_side(a.one, a.yplane)
         row = stats(an, mask)
         row["static_frac"] = row["mask_frac"]
-        line = json.dumps(
-            {
-                "label": a.cell or os.path.basename(a.one)[:-4],
-                "clip": a.one,
-                **({"reading": "yplane"} if YPLANE else {}),
-                **row,
-            }
-        )
-        print(line)
-        if a.out:
-            with open(a.out, "a") as f:
-                f.write(line + "\n")
-        return
-    if a.pairs:
-        todo = [ln.split() for ln in open(a.pairs) if ln.strip() and not ln.startswith("#")]
-    elif a.dense_dir and a.arm_dir:
-        todo = pairs_from_dirs(a.dense_dir, a.arm_dir, a.dense_glob, a.arm_glob)
+        print(json.dumps({"clip": a.one, **reading, **row}))
     else:
-        ap.error("give DENSE_DIR ARM_DIR, --pairs FILE or --one CLIP")
-    done = set()
-    if a.out and os.path.exists(a.out):
-        done = {json.loads(ln)["label"] for ln in open(a.out) if ln.strip()}
-    cache = {}
-    for label, dense, arm in todo:
-        if label in done:
-            continue
-        if cache.get("path") != dense:
-            an, mask = dense_side(dense)
-            cache = {"path": dense, "an": an, "mask": mask}
-        dn, mask = cache["an"], cache["mask"]
-        ar = analyze(arm, dn["stride"])
-        if ar["tex"].shape[1:] != dn["tex"].shape[1:]:
-            row = {"valid": False, "why": "frame sizes differ"}
-        else:
-            n = min(len(dn["flow"]), len(ar["flow"]))  # same frames for both
-            own_mask = bg_mask(ar)
-            own = stats(ar, own_mask, n)  # the arm in its own mask: for arms that change the picture's layout
-            sd, sa = stats(dn, mask, n), stats(ar, mask, n)
-            sd["static_frac"], sa["static_frac"] = round(float(mask.mean()), 3), round(float(own_mask.mean()), 3)
-            sa["own"] = {k: own[k] for k in ("swim_mean", "swim_p95", "cam_px") if k in own}
-            sa["mask_iou"] = round(float((mask & own_mask).sum() / max((mask | own_mask).sum(), 1)), 3)
-            row = {"valid": sd["valid"] and sa["valid"], "dense": sd, "arm": sa}
-            if row["valid"]:
-                row["ratio_mean"] = round(sa["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
-                if own["valid"]:
-                    row["ratio_own"] = round(own["swim_mean"] / max(sd["swim_mean"], 1e-6), 3)
-        row = {
-            "label": label,
-            "cell": a.cell,
-            **({"reading": "yplane"} if YPLANE else {}),
-            "dense_clip": dense,
-            "arm_clip": arm,
-            **row,
-        }
-        line = json.dumps(row)
-        print(line, flush=True)
-        if a.out:
-            with open(a.out, "a") as f:
-                f.write(line + "\n")
-                f.flush()
-                os.fsync(f.fileno())
+        print(json.dumps({"dense_clip": a.pair[0], "arm_clip": a.pair[1], **reading, **pair(*a.pair, a.yplane)}))
 
 
 if __name__ == "__main__":

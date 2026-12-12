@@ -43,7 +43,3 @@ def test_rigid_pan_has_no_swim():
 def test_own_motion_of_the_background_counts_as_swim():
     still, swim = measure(pan()), measure(pan(wobble=6))
     assert swim["swim_mean"] > 2 * still["swim_mean"]
-
-
-def test_seed_of_clip_name():
-    assert bg.seed_of("/x/hf-s44.mp4") == "44" and bg.seed_of("/x/clip.mp4") == "clip.mp4"

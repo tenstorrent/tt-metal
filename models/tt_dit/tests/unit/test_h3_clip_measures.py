@@ -67,7 +67,7 @@ def test_bands_by_scale():
     same = m.bands(np.stack([pic]), pic, margin=2)
     soft = m.bands(np.stack([gaussian_filter(pic, 1.5)]), pic, margin=2)
     assert all(abs(v[0] - 1) < 1e-4 for v in same.values())
-    assert soft["finest"][0] < 0.5 * soft["coarse"][0] or soft["finest"][0] < 0.3
+    assert soft["finest"][0] < 0.5 * soft["coarse"][0]
 
 
 def test_edge_steepness_crisp_over_soft():
