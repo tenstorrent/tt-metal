@@ -231,6 +231,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             PackMode::Default,
             false /*acc_to_dest*/,
             EXACT_COL_BCAST>(tensor_shape, formats.math);
+        if constexpr (!unpack_to_dest && (BROADCAST_TYPE == BroadcastType::ROW || BROADCAST_TYPE == BroadcastType::SCALAR || EXACT_COL_BCAST))
+        {
+            // unary_bcast_init's zero-flag step: MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            math::_configure_copy_zero_flag_state_(formats.math);
+        }
     };
 
     {
@@ -238,11 +243,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         math_init();
-        if constexpr (EXACT_COL_BCAST)
-        {
-            // MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
-            math::_configure_copy_zero_flag_state_(formats.math);
-        }
         PROFILER_SYNC();
     }
     {
@@ -301,6 +301,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         if constexpr (REINIT_PER_TILE)
                         {
                             // Paired with the unpacker's per-tile re-init; Python sets one tile per section.
+                            // The op production interleaves resets the zero flag, so drop the cached value and
+                            // make the re-init pay the flag write instead of skipping it.
+                            math::_invalidate_src_zero_flag_state_();
                             math_init();
                         }
                         _llk_math_eltwise_unary_datacopy_wrapper_<copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
