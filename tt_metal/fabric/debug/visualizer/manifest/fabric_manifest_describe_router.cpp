@@ -62,6 +62,8 @@ struct RouterDescribeContext {
     const manifest::FabricManifestContext& manifest_context;
     // What create_kernel built each RISC's kernel with, read by name.
     RouterArgs& args;
+    // Each ERISC's roles (read_erisc_router_roles), which decide which runtime args it receives.
+    const std::vector<RouterRoles>& roles_by_erisc;
 };
 
 // Whether the cable on `chan` of `node` leaves this host, judged by the physical system descriptor.
@@ -475,9 +477,11 @@ void check_assigned_stream_id(
         assigned);
 }
 
-// The value ERISC `erisc` is fed for `source`. nullopt where the builder doesn't feed it in this config.
+// The value ERISC `erisc` is fed for `source`. nullopt where the builder doesn't feed it in this config or for this
+// ERISC's role.
 std::optional<uint32_t> read_source(
-    RouterArgs& args, const manifest::Source& source, const FieldIndex& index, uint32_t erisc) {
+    const RouterDescribeContext& router_ctx, const manifest::Source& source, const FieldIndex& index, uint32_t erisc) {
+    RouterArgs& args = router_ctx.args;
     return std::visit(
         ttsl::overloaded{
             [&](const manifest::CompileTimeArg& arg) -> std::optional<uint32_t> {
@@ -502,6 +506,11 @@ std::optional<uint32_t> read_source(
                     arg.emission);
             },
             [&](const manifest::RuntimeArg& arg) -> std::optional<uint32_t> {
+                const RouterRoles roles = router_ctx.roles_by_erisc.at(erisc);
+                const bool has_role = arg.role == manifest::RuntimeArgRole::SENDER ? roles.sender : roles.receiver;
+                if (!has_role) {
+                    return std::nullopt;
+                }
                 return args.read_runtime_arg(erisc, manifest::format_arg_name(arg, index));
             },
         },
@@ -608,7 +617,7 @@ std::vector<Fields> describe_sourced_fields(const RouterDescribeContext& router_
         // Read the values for each source in the source table for this ERISC.
         std::array<std::optional<uint32_t>, num_sources> values;
         for (std::size_t position = 0; position < num_sources; ++position) {
-            values[position] = read_source(args, source_table[position].source, index, erisc);
+            values[position] = read_source(router_ctx, source_table[position].source, index, erisc);
         }
 
         // Create a new `Fields` struct for this ERISC. This is the conversion from raw arguments -> typed fields.
@@ -1027,8 +1036,11 @@ manifest::Router describe_router(
         "is on",
         router.get_eth_channel());
     RouterArgs args(router.get_kernel_inputs_by_erisc());
+    std::vector<RouterRoles> roles_by_erisc;
+    roles_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
         manifest::LabelledRuntimeArgs labelled = manifest::parse_runtime_args(args, erisc);
+        roles_by_erisc.push_back(labelled.roles);
         args.label_runtime_args(erisc, std::move(labelled.words), labelled.padding);
     }
     const RouterDescribeContext router_ctx{
@@ -1036,6 +1048,7 @@ manifest::Router describe_router(
         .chip_facts = chip_facts,
         .manifest_context = manifest_context,
         .args = args,
+        .roles_by_erisc = roles_by_erisc,
     };
     check_router_kernel_counts(router_ctx);
     const auto ctx = make_channel_context(router_ctx);

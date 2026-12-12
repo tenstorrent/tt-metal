@@ -99,15 +99,22 @@ struct CompileTimeArg {
     std::uint32_t fed_vcs;
 };
 
+// Which ERISC role receives a runtime argument (walk_router_runtime_args in fabric_router_runtime_args.h).
+enum class RuntimeArgRole : uint8_t {
+    SENDER,
+    RECEIVER,
+};
+
 // A runtime argument, by the label parse_runtime_args gives its value, e.g. "SENDER_CH_{}_CONNECTION_SEMAPHORE_ID"
 // for each channel, or "VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE" for each edge (fabric_manifest_runtime_args.hpp).
 // Explicit, so a bare name as a field's source is a CompileTimeArg.
 struct RuntimeArg {
     template <std::size_t N>
-    constexpr explicit RuntimeArg(const char (&name)[N], ArgIndex index = ArgIndex::NONE) :
-        name(name, N - 1), index(index) {}
+    constexpr explicit RuntimeArg(const char (&name)[N], ArgIndex index, RuntimeArgRole role) :
+        name(name, N - 1), index(index), role(role) {}
     std::string_view name;
     ArgIndex index;
+    RuntimeArgRole role;
 };
 
 // What the kernel is fed that holds a field: the address, the stream id or the value.
@@ -215,8 +222,12 @@ consteval MemberKind member_kind() {
 template <typename Fields, std::size_t Index>
 using fields_member_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::declval<Fields&>()))>;
 
-// Whether the builder feeds `source` only in some configs (value-gated, presence-gated, or only on a prefix of VCs).
+// Whether the builder feeds `source` only in some configs or on some ERISCs (value-gated, presence-gated, only on a
+// prefix of VCs, or a role-gated runtime arg).
 constexpr bool is_gated(const Source& source) {
+    if (std::holds_alternative<RuntimeArg>(source)) {
+        return true;
+    }
     const auto* arg = std::get_if<CompileTimeArg>(&source);
     return arg != nullptr &&
            (!std::holds_alternative<AlwaysEmitted>(arg->emission) ||
@@ -654,7 +665,7 @@ struct SourceTable<SenderChannelFields> {
             },
             {
                 .member = "connection",
-                .source = RuntimeArg{"SENDER_CH_{}_CONNECTION_SEMAPHORE_ID", ArgIndex::COMPACT},
+                .source = RuntimeArg{"SENDER_CH_{}_CONNECTION_SEMAPHORE_ID", ArgIndex::COMPACT, RuntimeArgRole::SENDER},
                 .category = CONTROL_INFO,
             },
             {
@@ -667,7 +678,8 @@ struct SourceTable<SenderChannelFields> {
                 // What the builder gives the router to reset at startup (get_runtime_args): set only on the channels
                 // it treats as worker channels. A sibling router's adapter never keeps a cursor, so the others are 0,
                 // which leaves the member null.
-                .source = RuntimeArg{"SENDER_CH_{}_BUFFER_INDEX_SEMAPHORE_ID", ArgIndex::COMPACT},
+                .source =
+                    RuntimeArg{"SENDER_CH_{}_BUFFER_INDEX_SEMAPHORE_ID", ArgIndex::COMPACT, RuntimeArgRole::SENDER},
                 .category = CONTROL_INFO,
             },
             {
@@ -767,34 +779,38 @@ struct SourceTable<DownstreamEdgeFields> {
             {
                 .member = "teardown_sem",
                 // get_runtime_args pushes -1 for a semaphore the builder has not set.
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{
+                    "VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             // The downstream wiring: where the landing channel is, which the router forwards into and opens its
             // connection to. Each word should be the landing channel's own (validate_manifest checks it).
             {
                 .member = "landing_ring_buffer_base",
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{
+                    "VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
                 .member = "landing_noc_x",
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_X", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_X", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
                 .member = "landing_noc_y",
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_Y", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_NOC_Y", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
                 .member = "landing_connection",
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{
+                    "VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
                 .member = "landing_conn_info",
-                .source = RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", ArgIndex::VC_AND_EDGE},
+                .source = RuntimeArg{
+                    "VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
         });
@@ -975,7 +991,6 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
      "records the peer's at its index as its peer_receiver_slots."},
 
     // The same on every router
-    {"MAX_NUM_RECEIVER_CHANNELS", "builder_config::num_max_receiver_channels."},
     {"MAX_NUM_VCS", "builder_config::MAX_NUM_VCS."},
 
     // Not read by the kernel, or carried by another input

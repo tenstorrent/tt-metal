@@ -17,6 +17,7 @@
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/router_runtime_args.hpp"
 
 namespace tt::tt_fabric::manifest {
@@ -249,13 +250,46 @@ RouterShape read_erisc_router_shape(RouterArgs& args, uint32_t erisc) {
         [&](std::string_view name) { return args.read_optional_erisc_arg(erisc, name).has_value(); });
 }
 
+RouterRoles read_erisc_router_roles(RouterArgs& args, uint32_t erisc, const RouterShape& shape) {
+    TT_FATAL(
+        shape.max_sender_channels <= builder_config::num_max_sender_channels,
+        "Fabric manifest: MAX_NUM_SENDER_CHANNELS is {} on ERISC{}, past the fabric's maximum of {}",
+        shape.max_sender_channels,
+        erisc,
+        builder_config::num_max_sender_channels);
+    const uint32_t max_receiver_channels = args.read_erisc_arg(erisc, "MAX_NUM_RECEIVER_CHANNELS");
+    TT_FATAL(
+        max_receiver_channels <= builder_config::num_max_receiver_channels,
+        "Fabric manifest: MAX_NUM_RECEIVER_CHANNELS is {} on ERISC{}, past the fabric's maximum of {}",
+        max_receiver_channels,
+        erisc,
+        builder_config::num_max_receiver_channels);
+
+    const auto read_flag = [&](const std::string& name) {
+        const uint32_t value = args.read_erisc_arg(erisc, name);
+        TT_FATAL(value <= 1, "Fabric manifest: {} is {} on ERISC{}, expected 0 or 1", name, value, erisc);
+        return value != 0;
+    };
+    RouterRoles roles{.sender = false, .receiver = false};
+    for (uint32_t i = 0; i < shape.max_sender_channels; ++i) {
+        roles.sender |= read_flag(fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i));
+    }
+    for (uint32_t i = 0; i < max_receiver_channels; ++i) {
+        roles.receiver |= read_flag(fmt::format("IS_RECEIVER_CHANNEL_{}_SERVICED", i));
+    }
+    return roles;
+}
+
 LabelledRuntimeArgs parse_runtime_args(RouterArgs& args, uint32_t erisc) {
     const RouterShape shape = read_erisc_router_shape(args, erisc);
+    const RouterRoles roles = read_erisc_router_roles(args, erisc, shape);
     // Storage sized to the fabric's maximums, as the builder's: the labeller fails on a shape past them.
     RouterRuntimeArgValues values{};
     RuntimeArgLabeller labeller(args.get_kernel_inputs_by_erisc()[erisc].runtime_args, erisc, shape);
-    walk_router_runtime_args(labeller, values, shape);
-    return std::move(labeller).expect_end();
+    walk_router_runtime_args(labeller, values, shape, roles);
+    LabelledRuntimeArgs labelled = std::move(labeller).expect_end();
+    labelled.roles = roles;
+    return labelled;
 }
 
 }  // namespace tt::tt_fabric::manifest

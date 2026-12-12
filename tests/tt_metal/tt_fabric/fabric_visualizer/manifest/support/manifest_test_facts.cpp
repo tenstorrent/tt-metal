@@ -311,6 +311,11 @@ ManifestFacts make_facts_with_every_part() {
         DownstreamEdgeFields{
             .free_slots = StreamReg<uint32_t>{stream_reg_at(22, 0xffb58000, StreamRole::DOWNSTREAM_FREE_SLOTS)},
             .teardown_sem = word_at(0x9200),
+            .landing_ring_buffer_base = 0x10000,
+            .landing_noc_x = 1,
+            .landing_noc_y = 2,
+            .landing_connection = 0x9000,
+            .landing_conn_info = 0x9040,
         };
     router.vcs.at(0).live_downstreams = std::vector<eth_chan_directions>{
         eth_chan_directions::WEST, eth_chan_directions::NORTH, eth_chan_directions::SOUTH, eth_chan_directions::Z};
