@@ -727,7 +727,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 static thread_local std::vector<RtaPatch> patches;
                 patches.clear();
                 if (write.resolved != nullptr) {
-                    per_device_runtime_args_patches(*write.resolved, write.coord_index, patches);
+                    // The committed values: the setters rewrite the others on every call, which would cost the caller
+                    // a cache miss per line the worker read.
+                    per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
                 }
                 if (write.program != nullptr) {
                     program_dispatch::update_program_dispatch_commands(
