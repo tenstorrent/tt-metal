@@ -886,7 +886,8 @@ Tensor softmax(
             is_scale_causal_mask_hw_dims_softmax,
             numeric_stable,
             has_explicit_compute_kernel_config,
-            fast_and_approximate_mode && input_tensor.dtype() == DataType::FLOAT32},
+            fast_and_approximate_mode && input_tensor.dtype() == DataType::FLOAT32,
+            tt::tt_metal::experimental::llk2::Switch::at_launch()},
         SoftmaxInputs{input_tensor, mask});
 }
 }  // namespace ttnn::prim

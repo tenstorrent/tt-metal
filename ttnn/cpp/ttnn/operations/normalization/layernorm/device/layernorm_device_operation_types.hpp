@@ -11,6 +11,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "layernorm_types.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::prim {
 
@@ -23,6 +24,10 @@ struct LayerNormParams {
     DeviceComputeKernelConfig compute_kernel_config;
     std::optional<DataType> dtype;
     std::optional<operations::unary::UnaryWithParam> fused_activation;
+    // LLK 2.0 switch, read at launch (Switch::at_launch), so it is in the program-cache key (hashed with the other
+    // attributes). With it on, the factory selects the 2.0 compute kernel for the traced variants it supports
+    // (layernorm_op_multi_core.cpp).
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct LayerNormInputs {

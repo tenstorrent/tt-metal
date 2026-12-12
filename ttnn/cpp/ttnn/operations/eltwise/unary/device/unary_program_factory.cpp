@@ -8,6 +8,9 @@
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <algorithm>
+#include <map>
+#include <string>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -109,6 +112,78 @@ uint32_t get_shards_per_width(const ShardSpec& shard_spec, TensorMemoryLayout me
     return (shard_spec.orientation == ShardOrientation::ROW_MAJOR ? end.x - start.x : end.y - start.y) + 1;
 }
 
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): the traced one-op chains of eltwise_sfpu_metal2.cpp (fill, clamp in
+// bf16; silu, sin, cos in Float32) have a 2.0 twin, tt_metal/tt-llk/llk2/kernels/eltwise_sfpu.cpp, driven by the same
+// DFBs, defines and args; 1.0 expands the op from the SFPU_OP_CHAIN_0 define, so the factory adds LLK2_UNARY_OP for
+// it. Metal 2.0 lowering adds compile-time args, so the factory cannot recompute the kernels.json id: it recognises
+// each traced variant by its exact defines and formats and passes its id as a literal. Anything else keeps the 1.0
+// kernel (the detection hook then prints LLK2_SWITCH_MISS for it).
+constexpr const char* kLlk2UnaryKernel = "tt_metal/tt-llk/llk2/kernels/eltwise_sfpu.cpp";
+
+struct Llk2UnaryVariant {
+    const char* id;
+    int op;     // LLK2_UNARY_OP
+    bool fp32;  // Float32 in and out, 32-bit Dest, input UnpackToDest; else bf16 in and out, 16-bit Dest
+    const char* include;
+    const char* func;
+    const char* init;
+};
+
+constexpr Llk2UnaryVariant kLlk2UnaryVariants[] = {
+    {"unary_eltwise_sfpu_metal2_2b28b85e",
+     1,
+     false,
+     "SFPU_OP_FILL_INCLUDE",
+     "fill_tile_bitcast(0, get_arg(args::sfpu_scalar0));",
+     "fill_tile_init();"},
+    {"unary_eltwise_sfpu_metal2_c41854d2",
+     2,
+     false,
+     "SFPU_OP_CLAMP_INCLUDE",
+     "clamp_tile(0, get_arg(args::sfpu_scalar0), get_arg(args::sfpu_scalar1));",
+     "clamp_tile_init();"},
+    {"unary_eltwise_sfpu_metal2_bafbef7c",
+     3,
+     true,
+     "SFPU_OP_COMPUTE_KERNEL_API_INCLUDE",
+     "silu_tile(0);",
+     "silu_tile_init();"},
+    {"unary_eltwise_sfpu_metal2_b5d241b3", 4, true, "SFPU_OP_TRIG_FAMILY_INCLUDE", "sin_tile(0);", "sin_tile_init();"},
+    {"unary_eltwise_sfpu_metal2_8f512b2b", 5, true, "SFPU_OP_TRIG_FAMILY_INCLUDE", "cos_tile(0);", "cos_tile_init();"},
+};
+
+// The traced variant these 1.0 settings make, or nullptr.
+const Llk2UnaryVariant* llk2_unary_variant(
+    tt::ARCH arch,
+    const std::string& compute_path,
+    const std::map<std::string, std::string>& defines,
+    bool fp32_dest_acc_en,
+    bool input_unpack_to_dest,
+    tt::DataFormat in_format,
+    tt::DataFormat out_format) {
+    const std::string suffix = "/eltwise_sfpu_metal2.cpp";
+    if (arch != tt::ARCH::BLACKHOLE || compute_path.size() < suffix.size() ||
+        compute_path.compare(compute_path.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return nullptr;
+    }
+    for (const auto& v : kLlk2UnaryVariants) {
+        const std::map<std::string, std::string> want{
+            {v.fp32 ? "INP_FLOAT32" : "INP_FLOAT", "1"},
+            {"SFPU_OP_CHAIN_0", "SFPU_OP_CHAIN_0_INIT_0 SFPU_OP_CHAIN_0_FUNC_0 "},
+            {"SFPU_OP_CHAIN_0_FUNC_0", v.func},
+            {"SFPU_OP_CHAIN_0_INIT_0", v.init},
+            {v.include, "1"}};
+        if (defines != want) {
+            continue;
+        }
+        const tt::DataFormat f = v.fp32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+        if (fp32_dest_acc_en != v.fp32 || input_unpack_to_dest != v.fp32 || in_format != f || out_format != f) {
+            return nullptr;
+        }
+        return &v;
+    }
+    return nullptr;
+}
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
@@ -826,6 +901,29 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         };
     }
 
+    // LLK 2.0: with the switch on, a traced variant compiles the 2.0 twin instead (same DFBs, args, defines and data
+    // movement; the 2.0 kernel also reads its op, Dest mode and fidelity from three defines). HiFi4, as set above.
+    std::string llk2_compute_path = compute_path;
+    if (operation_attributes.llk2.on && !needs_tmp0 && !work_queue && compute_compile_time_args.size() == 1) {
+        const auto unpack_it = compute_hw_config.unpack_modes.find(IN_DFB);
+        const bool in_unpack_to_dest =
+            unpack_it != compute_hw_config.unpack_modes.end() && unpack_it->second == UnpackMode::UnpackToDest;
+        const auto* v = CMAKE_UNIQUE_NAMESPACE::llk2_unary_variant(
+            arch,
+            compute_path,
+            unary_defines,
+            operation_attributes.fp32_dest_acc_en,
+            in_unpack_to_dest,
+            dfb_data_format_for_input,
+            dfb_data_format_output);
+        if (v != nullptr && operation_attributes.llk2.use_llk2(v->id)) {
+            llk2_compute_path = CMAKE_UNIQUE_NAMESPACE::kLlk2UnaryKernel;
+            unary_defines["LLK2_UNARY_OP"] = std::to_string(v->op);
+            unary_defines["LLK2_DEST_FP32"] = v->fp32 ? "1" : "0";
+            unary_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(MathFidelity::HiFi4));
+        }
+    }
+
     Group<std::string> compute_common_runtime_arg_names = {"packed_scalar1", "packed_scalar2"};
     for (uint32_t i = 0; i < chain_scalars.size(); ++i) {
         compute_common_runtime_arg_names.push_back(unary_runtime_scalar_name(i));
@@ -833,7 +931,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
 
     const KernelSpec compute{
         .unique_id = COMPUTE,
-        .source = compute_path,
+        .source = llk2_compute_path,
         .compiler_options =
             {
                 .defines = Table<std::string, std::string>(unary_defines),

@@ -11,6 +11,8 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
+#include "ttnn/operations/matmul/device/factory/matmul_llk2_bmm.hpp"
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -72,12 +74,19 @@ namespace reuse_mcast_1d_optimized_helpers {
 // A rectangular multicast also reaches the unused tail of the final core row.
 // Bind the multicast DFB there so its L1 storage is reserved for this program.
 // These kernels perform no work and do not join the receiver handshake.
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): the consumer's compute kernel has a 2.0 twin with the same (empty)
+// body and binding, tt_metal/tt-llk/llk2/kernels/mcast_tail_reservation.cpp, selected with the switch on for the traced
+// id (its config is the default ComputeHardwareConfig, the same for every call).
+constexpr const char* kLlk2McastTailKernel = "tt_metal/tt-llk/llk2/kernels/mcast_tail_reservation.cpp";
+constexpr const char* kLlk2McastTailId = "matmul_mcast_tail_reservation_eec1acaf";
+
 static void reserve_multicast_tail(
     Group<KernelSpec>& kernels,
     Group<WorkUnitSpec>& work_units,
     const CoreRangeSet& idle_cores,
     const DFBSpecName& dfb,
-    const DataMovementHardwareConfig& dm_config) {
+    const DataMovementHardwareConfig& dm_config,
+    const tt::tt_metal::experimental::llk2::Switch& llk2) {
     if (idle_cores.num_cores() == 0) {
         return;
     }
@@ -92,7 +101,9 @@ static void reserve_multicast_tail(
     });
     kernels.push_back(KernelSpec{
         .unique_id = consumer,
-        .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
+        .source = llk2.use_llk2(kLlk2McastTailId)
+                      ? kLlk2McastTailKernel
+                      : "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = dfb, .accessor_name = "reserved", .endpoint_type = DFBEndpointType::CONSUMER}},
         .hw_config = tt_metal::ComputeHardwareConfig{},
@@ -3253,7 +3264,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     CoreCoord sub_device_start_core = {0, 0},
     const ttnn::PrefetcherPipeList& prefetcher_pipes = {},
     ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt,
-    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt,
+    const tt::tt_metal::experimental::llk2::Switch& llk2 = {}) {
     using tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids;
 
     // currently only support transpose of the full tile
@@ -4367,10 +4379,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             compute_cta.insert({"activation_param2", params.param2});
         }
 
-        kernels.push_back(KernelSpec{
+        KernelSpec compute_spec{
             .unique_id = COMPUTE,
-            .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
-                      "bmm_large_block_zm_fused_bias_activation_metal2.cpp",
+            .source =
+                "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
+                "bmm_large_block_zm_fused_bias_activation_metal2.cpp",
             .compiler_options =
                 {
                     .defines = KernelSpec::CompilerOptions::Defines(mm_kernel_defines),
@@ -4381,7 +4394,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             .dfb_bindings = std::move(compute_dfb_bindings),
             .compile_time_args = std::move(compute_cta),
             .hw_config = compute_hw,
-        });
+        };
+        // LLK 2.0: a traced variant compiles the 2.0 twin behind the switch (matmul_llk2_bmm.hpp).
+        {
+            std::vector<tt::DataFormat> llk2_formats{
+                in0_data_format, in1_data_format, output_data_format, interm0_data_format};
+            if (bias_tensor.has_value()) {
+                llk2_formats.push_back(bias_data_format);
+            }
+            llk2_bmm::select(device.arch(), compute_spec, llk2, llk2_formats);
+        }
+        kernels.push_back(std::move(compute_spec));
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -4416,7 +4439,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     }
 
     reserve_multicast_tail(
-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN0_DFB, in0_sender_hw_config);
+        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN0_DFB, in0_sender_hw_config, llk2);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Tensor parameters
@@ -5385,7 +5408,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     bool untilize_out,
     bool row_broadcast_bias = true,
     CoreCoord sub_device_start_core = {0, 0},
-    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt,
+    const tt::tt_metal::experimental::llk2::Switch& llk2 = {}) {
     // currently only support transpose of the full tile
     bool in0_transpose_tile = in0_tile.get_transpose_of_faces() && in0_tile.get_transpose_within_face();
     bool in1_transpose_tile = in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face();
@@ -6233,10 +6257,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             compute_cta.insert({"activation_param2", params.param2});
         }
 
-        kernels.push_back(KernelSpec{
+        KernelSpec compute_spec{
             .unique_id = COMPUTE,
-            .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
-                      "bmm_large_block_zm_fused_bias_activation_metal2.cpp",
+            .source =
+                "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
+                "bmm_large_block_zm_fused_bias_activation_metal2.cpp",
             .compiler_options =
                 {
                     .defines = KernelSpec::CompilerOptions::Defines(mm_kernel_defines),
@@ -6247,7 +6272,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             .dfb_bindings = std::move(compute_dfb_bindings),
             .compile_time_args = std::move(compute_cta),
             .hw_config = compute_hw,
-        });
+        };
+        // LLK 2.0: a traced variant compiles the 2.0 twin behind the switch (matmul_llk2_bmm.hpp).
+        {
+            std::vector<tt::DataFormat> llk2_formats{
+                in0_data_format, in1_data_format, output_data_format, interm0_data_format};
+            if (bias_tensor.has_value()) {
+                llk2_formats.push_back(bias_data_format);
+            }
+            llk2_bmm::select(device.arch(), compute_spec, llk2, llk2_formats);
+        }
+        kernels.push_back(std::move(compute_spec));
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -6268,7 +6303,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     }
 
     reserve_multicast_tail(
-        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN1_DFB, in1_writer_hw_config);
+        kernels, work_units, mcast_storage_cores.subtract(all_cores), IN1_DFB, in1_writer_hw_config, llk2);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Tensor parameters
@@ -7060,7 +7095,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             sub_device_start_core,
             operation_attributes.prefetcher_pipes,
             std::nullopt,
-            batch_broadcast);
+            batch_broadcast,
+            operation_attributes.llk2);
     }
     return reuse_mcast_1d_optimized_helpers::create_program_mcast_in1_artifacts(
         a,
@@ -7103,7 +7139,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
         untilize_out,
         fused_matmul_bias_row_broadcastable(bias),
         sub_device_start_core,
-        batch_broadcast);
+        batch_broadcast,
+        operation_attributes.llk2);
 }
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_reuse_mcast_1d_optimized_helper(

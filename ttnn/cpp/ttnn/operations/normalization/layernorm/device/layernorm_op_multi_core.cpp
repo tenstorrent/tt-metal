@@ -3,7 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <filesystem>
+#include <map>
+#include <string_view>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation.hpp"
@@ -22,6 +26,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 #include <optional>
 #include <bit>
@@ -183,6 +188,193 @@ std::optional<tt::DataFormat> dfb_data_format(const m2::ProgramSpec& spec, const
         }
     }
     return std::nullopt;
+}
+
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): the traced variants of layernorm.cpp (Wan VAE RMSNorm with
+// gamma and fused silu, tile or row-major I/O) have a 2.0 twin, tt_metal/tt-llk/llk2/kernels/layernorm.cpp, driven by
+// the same DFBs, defines, named and runtime args. Metal 2.0 lowering adds compile-time args, so the factory cannot
+// recompute the kernels.json id: it recognises each traced variant by what makes it and passes its id as a literal.
+// Anything else keeps the 1.0 kernel (the detection hook then prints LLK2_SWITCH_MISS for it).
+constexpr const char* kLlk2LayernormKernel = "tt_metal/tt-llk/llk2/kernels/layernorm.cpp";
+
+struct Llk2LayernormVariant {
+    const char* id;
+    uint32_t W;
+    uint32_t Wt;
+    uint32_t block_size;
+    bool fp32_dest;
+    bool approx;
+    bool row_major;
+    bool silu;
+};
+
+constexpr Llk2LayernormVariant kLlk2LayernormVariants[] = {
+    {"layer_norm_layernorm_9ccc0c3e", 384, 12, 4, true, false, true, true},
+    {"layer_norm_layernorm_823e49aa", 384, 12, 4, true, false, false, true},
+    {"layer_norm_layernorm_a8ea7e8a", 192, 6, 4, true, false, false, true},
+    {"layer_norm_layernorm_b538192a", 96, 3, 4, true, false, true, true},
+    {"layer_norm_layernorm_e10b5c06", 96, 3, 4, true, false, false, true},
+    {"layer_norm_layernorm_c3b5e0e6", 192, 6, 4, true, false, true, true},
+    {"layer_norm_layernorm_f576afb0", 96, 3, 8, false, true, false, true},
+    {"layer_norm_layernorm_c23a3819", 384, 12, 4, true, false, false, false},
+};
+
+// The kernels.json id of the traced layernorm.cpp variant this compute kernel is, or nullptr.
+const char* llk2_layernorm_variant_id(
+    tt::ARCH arch, const m2::KernelSpec& compute, const m2::ProgramSpec& spec, bool row_major) {
+    const std::string_view source = "normalization/layernorm/device/kernels/compute/layernorm.cpp";
+    const auto* file = std::get_if<std::filesystem::path>(&compute.source);
+    if (file == nullptr) {
+        return nullptr;
+    }
+    const std::string path = file->generic_string();
+    if (arch != tt::ARCH::BLACKHOLE || path.size() < source.size() ||
+        path.compare(path.size() - source.size(), source.size(), source) != 0) {
+        return nullptr;
+    }
+    const auto& hw = std::get<m2::ComputeHardwareConfig>(compute.hw_config);
+    if (hw.fpu_math_fidelity != MathFidelity::HiFi4 || !hw.double_buffer_dest) {
+        return nullptr;
+    }
+    for (const auto& [dfb, mode] : hw.unpack_modes) {
+        if (mode == UnpackMode::UnpackToDest) {
+            return nullptr;
+        }
+    }
+    auto ct = [&](const std::string& name) -> std::optional<uint32_t> {
+        const auto it = compute.compile_time_args.find(name);
+        if (it == compute.compile_time_args.end()) {
+            return std::nullopt;
+        }
+        return it->second.to_uint32();
+    };
+    if (compute.compile_time_args.size() != 8 || ct("do_gamma") != 1u || ct("do_beta") != 0u ||
+        ct("tile_width") != 32u) {
+        return nullptr;
+    }
+    const bool approx = hw.sfpu_precision_mode == Precision::Approximate;
+    const auto bf16 = tt::DataFormat::Float16_b;
+    for (const auto& v : kLlk2LayernormVariants) {
+        if (v.row_major != row_major || v.fp32_dest != hw.enable_32_bit_dest || v.approx != approx || ct("W") != v.W ||
+            ct("Wt") != v.Wt || ct("block_size") != v.block_size ||
+            ct("fp32_dest_acc_en") != static_cast<uint32_t>(v.fp32_dest) ||
+            ct("float32_reduction") != static_cast<uint32_t>(v.fp32_dest)) {
+            continue;
+        }
+        std::map<std::string, std::string> want{{"FUSE_GAMMA", "1"}, {"RMSNORM", "1"}};
+        if (v.row_major) {
+            want.emplace("TILIZE_IN", "1");
+            want.emplace("UNTILIZE_OUT", "1");
+        }
+        if (v.silu) {
+            want.emplace("SFPU_OP_COMPUTE_KERNEL_API_INCLUDE", "1");
+            want.emplace("SFPU_OP_FUNC_ACTIVATION", "silu_tile(i);");
+            want.emplace("SFPU_OP_INIT_ACTIVATION", "silu_tile_init();");
+        }
+        std::map<std::string, std::string> have;
+        for (const auto& [k, val] : compute.compiler_options.defines) {
+            have.emplace(k, val);
+        }
+        if (have != want) {
+            continue;
+        }
+        const auto interm = v.fp32_dest ? tt::DataFormat::Float32 : bf16;
+        std::vector<std::pair<m2::DFBSpecName, tt::DataFormat>> formats{
+            {IN, bf16},
+            {OUT, bf16},
+            {SCALER, bf16},
+            {EPS, bf16},
+            {GAMMA, bf16},
+            {EX2, interm},
+            {XMM2, interm},
+            {EX2PE, interm},
+            {FUSION, interm}};
+        if (v.row_major) {
+            formats.emplace_back(IN_RM, bf16);
+            formats.emplace_back(OUT_RM, bf16);
+        }
+        for (const auto& [dfb, f] : formats) {
+            if (dfb_data_format(spec, dfb) != f) {
+                return nullptr;
+            }
+        }
+        return v.id;
+    }
+    return nullptr;
+}
+
+// The traced variant of layernorm_large_tensor.cpp (the text encoder's Float32 RMSNorm, W = 4096, bf16 gamma) has a
+// 2.0 twin too, tt_metal/tt-llk/llk2/kernels/layernorm_large_tensor.cpp; recognised the same way.
+constexpr const char* kLlk2LayernormLargeKernel = "tt_metal/tt-llk/llk2/kernels/layernorm_large_tensor.cpp";
+constexpr const char* kLlk2LayernormLargeId = "layer_norm_layernorm_large_tensor_148d2b7e";
+
+bool is_llk2_layernorm_large_variant(tt::ARCH arch, const m2::KernelSpec& compute, const m2::ProgramSpec& spec) {
+    const std::string_view source = "normalization/layernorm/device/kernels/compute/layernorm_large_tensor.cpp";
+    const auto* file = std::get_if<std::filesystem::path>(&compute.source);
+    if (file == nullptr || arch != tt::ARCH::BLACKHOLE) {
+        return false;
+    }
+    const std::string path = file->generic_string();
+    if (path.size() < source.size() || path.compare(path.size() - source.size(), source.size(), source) != 0) {
+        return false;
+    }
+    const auto& hw = std::get<m2::ComputeHardwareConfig>(compute.hw_config);
+    if (hw.fpu_math_fidelity != MathFidelity::HiFi4 || !hw.double_buffer_dest || !hw.enable_32_bit_dest ||
+        hw.sfpu_precision_mode != Precision::Precise) {
+        return false;
+    }
+    bool accumulate_to_dest = false;
+    for (const auto& [dfb, mode] : hw.unpack_modes) {
+        if (mode == UnpackMode::UnpackToDest) {
+            if (!(dfb == ACCUMULATE)) {
+                return false;
+            }
+            accumulate_to_dest = true;
+        }
+    }
+    if (!accumulate_to_dest) {
+        return false;
+    }
+    const std::map<std::string, uint32_t> want_args{
+        {"W", 4096},
+        {"Wt", 128},
+        {"block_size", 4},
+        {"do_beta", 0},
+        {"do_gamma", 1},
+        {"float32_reduction", 1},
+        {"fp32_dest_acc_en", 1},
+        {"tile_width", 32}};
+    std::map<std::string, uint32_t> args;
+    for (const auto& [k, v] : compute.compile_time_args) {
+        args.emplace(k, v.to_uint32());
+    }
+    std::map<std::string, std::string> defines;
+    for (const auto& [k, v] : compute.compiler_options.defines) {
+        defines.emplace(k, v);
+    }
+    if (args != want_args || defines != std::map<std::string, std::string>{{"FUSE_GAMMA", "1"}, {"RMSNORM", "1"}}) {
+        return false;
+    }
+    const auto f32 = tt::DataFormat::Float32;
+    const auto bf16 = tt::DataFormat::Float16_b;
+    const std::vector<std::pair<m2::DFBSpecName, tt::DataFormat>> formats{
+        {IN, f32},
+        {OUT, f32},
+        {SCALER, bf16},
+        {EPS, bf16},
+        {GAMMA, bf16},
+        {XMM, f32},
+        {EX2, f32},
+        {XMM2, f32},
+        {EX2PE, f32},
+        {FUSION, f32},
+        {ACCUMULATE, f32}};
+    for (const auto& [dfb, f] : formats) {
+        if (dfb_data_format(spec, dfb) != f) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -1240,6 +1432,32 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
                 }
                 modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
             }
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+    //                      LLK 2.0 compute kernel (behind the switch)
+    ////////////////////////////////////////////////////////////////////////////
+    // With the switch on, a traced layernorm.cpp variant compiles the 2.0 twin instead: same DFBs, args, defines and
+    // data movement; the 2.0 kernel also reads its Dest mode, fidelity and approximation mode from three defines.
+    if (operation_attributes.llk2.on) {
+        if (const char* id =
+                CMAKE_UNIQUE_NAMESPACE::llk2_layernorm_variant_id(device->arch(), compute, spec, input_is_row_major);
+            id != nullptr && operation_attributes.llk2.use_llk2(id)) {
+            const auto& hw = std::get<m2::ComputeHardwareConfig>(compute.hw_config);
+            compute.source = std::filesystem::path(CMAKE_UNIQUE_NAMESPACE::kLlk2LayernormKernel);
+            compute.compiler_options.defines.emplace("LLK2_DEST_FP32", hw.enable_32_bit_dest ? "1" : "0");
+            compute.compiler_options.defines.emplace(
+                "LLK2_MATH_FIDELITY", std::to_string(static_cast<int>(hw.fpu_math_fidelity)));
+            compute.compiler_options.defines.emplace(
+                "LLK2_MATH_APPROX", hw.sfpu_precision_mode == Precision::Approximate ? "1" : "0");
+        } else if (
+            CMAKE_UNIQUE_NAMESPACE::is_llk2_layernorm_large_variant(device->arch(), compute, spec) &&
+            operation_attributes.llk2.use_llk2(CMAKE_UNIQUE_NAMESPACE::kLlk2LayernormLargeId)) {
+            compute.source = std::filesystem::path(CMAKE_UNIQUE_NAMESPACE::kLlk2LayernormLargeKernel);
+            compute.compiler_options.defines.emplace("LLK2_DEST_FP32", "1");
+            compute.compiler_options.defines.emplace(
+                "LLK2_MATH_FIDELITY", std::to_string(static_cast<int>(MathFidelity::HiFi4)));
         }
     }
 

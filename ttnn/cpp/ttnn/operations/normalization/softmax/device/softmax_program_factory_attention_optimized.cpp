@@ -12,6 +12,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <ttnn/metal_v2_artifacts.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 #include <bit>
 #include <string>
@@ -556,10 +557,25 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         compute_cta.insert({"in0_t", in0_t});
     }
 
+    // LLK 2.0: the traced variant of softmax.cpp (numeric-stable Float32 softmax on the SFPU: no scale, mask or
+    // padding, exact exp, 32-bit Dest, rows of whole blocks of 4 with in0 holding exactly one row) has a 2.0 twin,
+    // tt_metal/tt-llk/llk2/kernels/softmax.cpp, driven by the same DFBs, defines, named and runtime args. Every other
+    // form keeps 1.0 (and prints LLK2_SWITCH_MISS when the switch is on).
+    std::string compute_source = std::string(SOFTMAX_KERNEL_PATH_ATTENTION) +
+                                 (use_large_kernel ? "/compute/softmax_large_tensor.cpp" : "/compute/softmax.cpp");
+    if (attributes.llk2.on && arch == tt::ARCH::BLACKHOLE && !use_large_kernel && attributes.numeric_stable &&
+        !has_mask && !mask_padded_data && fp32_sfpu_pre_exp && fp32_sfpu_post_exp && !math_approx_mode &&
+        math_fidelity == MathFidelity::HiFi4 && !dst_full_sync_en && block_size == 4 && Wt >= 2 && Wt % 4 == 0 &&
+        in0_t == Wt && out0_cb_data_format == tt::DataFormat::Float32 && im_cb_data_format == tt::DataFormat::Float32 &&
+        acc_cb_data_format == tt::DataFormat::Float32 && attributes.llk2.use_llk2("softmax_softmax_e91694fd")) {
+        compute_source = "tt_metal/tt-llk/llk2/kernels/softmax.cpp";
+        compute_defines["LLK2_DEST_FP32"] = "1";
+        compute_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(MathFidelity::HiFi4));
+    }
+
     KernelSpec compute{
         .unique_id = COMPUTE,
-        .source = std::string(SOFTMAX_KERNEL_PATH_ATTENTION) +
-                  (use_large_kernel ? "/compute/softmax_large_tensor.cpp" : "/compute/softmax.cpp"),
+        .source = compute_source,
         .compiler_options = {.defines = compute_defines, .opt_level = tt::tt_metal::KernelBuildOptLevel::O3},
         .dfb_bindings = compute_bindings,
         .compile_time_args = compute_cta,

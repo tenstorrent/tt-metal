@@ -7,6 +7,7 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "tt-metalium/vocabulary/core_coord.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -58,6 +59,8 @@ struct SoftmaxParams {
     const bool has_explicit_compute_kernel_config = false;
     // FLOAT32 only: keep the row sum and the final multiply on the FPU (see the softmax nanobind docs).
     const bool fast_and_approximate_mode = false;
+    // LLK 2.0 compute-kernel switch (TT_LLK2), read at launch; part of the program hash.
+    const tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct SoftmaxInputs {
