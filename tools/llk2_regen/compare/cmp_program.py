@@ -17,7 +17,8 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
                 in0 = A [.., M, K] streams one row of Kt tiles per step (Mt steps); in1 = B [.., K, N] is preloaded
                 as the whole Kt x Nt block (row-major, tile (k, n) at index k*Nt + n); out row-major Mt x Nt.
     reduce_row: rt [Ht, Wt]                     named {Ht, Wt}   in0 [.., H, W] streams one row of Wt tiles per
-                step; out [.., H, 32] (column 0 valid); in1 = scaler tile (role "tile").
+                step; out [.., H, 32] (column 0 valid); in1 = scaler tile (role "tile"); an input with role "row"
+                ([.., H, 32], e.g. a running max to start from) streams one tile per step.
     matmul_block: rt [Knb, Mb, Kb, Nb, sub_h, sub_w]   named the same   (pattern_args {Mb, Nb, Kb, sub_h, sub_w};
                 in0 = A [M, K], in1 = B [K, N], 2-D) minimal_matmul's blocking: a core owns one Mb x Nb output
                 block; per step (Knb = Kt / Kb steps) in0 gets its Mb x Kb block and in1 its Kb x Nb block, both
@@ -268,15 +269,21 @@ def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
     shape = list(in_specs[0]["shape"])
     b, ht, wt = _tiles(shape)
     extra = in_specs[1:]
-    if any(s.get("role") != "tile" for s in extra):
-        raise ValueError("reduce: inputs after the first must have role 'tile' (scaler)")
+    if any(s.get("role") not in ("tile", "row") or (s.get("role") == "row" and dim != "row") for s in extra):
+        raise ValueError("reduce: inputs after the first must have role 'tile' (scaler) or, for reduce_row, 'row'")
     wins, outs = [], []
     if dim == "row":
         units = b * ht
         n = _split(units, max_cores)
         per = units // n
         for c in range(n):
-            wins.append([Window(c * per * wt, per, wt, wt, per_step=wt)] + [Window(0, 1, 1, 1) for _ in extra])
+            wins.append(
+                [Window(c * per * wt, per, wt, wt, per_step=wt)]
+                + [
+                    Window(c * per, 1, per, per, per_step=1) if s.get("role") == "row" else Window(0, 1, 1, 1)
+                    for s in extra
+                ]
+            )
             outs.append(Window(c * per, 1, per, per))
         out_shape = shape[:-1] + [32]
         return Plan(
@@ -289,7 +296,7 @@ def plan_reduce(in_specs: list[dict], max_cores: int, dim: str) -> Plan:
             outs,
             [per, wt],
             {"Ht": per, "Wt": wt},
-            [2 * wt] + [1] * len(extra),
+            [2 * wt] + [4 if s.get("role") == "row" else 1 for s in extra],
             2,
             {"rows_per_core": per},
         )

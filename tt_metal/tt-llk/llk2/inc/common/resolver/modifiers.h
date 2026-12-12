@@ -67,6 +67,18 @@ struct copy_modifiers
     bool straight = true;
 };
 
+enum class ReduceKind : std::uint8_t
+{
+    Max,
+    Sum
+};
+
+// reduce(in, scaler, [seed,] acc): each row of in pooled (max) or summed, times the scaler, into column 0 of acc.
+struct reduce_modifiers
+{
+    ReduceKind kind = ReduceKind::Sum;
+};
+
 // The base's name for the plain copy (compute_api/datacopy.h): datacopy<M> is copy<{.straight = M.straight}>.
 struct datacopy_modifiers
 {
