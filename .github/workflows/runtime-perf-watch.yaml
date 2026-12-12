@@ -1,0 +1,252 @@
+name: "(Runtime) Performance watch"
+
+# Watches the scheduled (Runtime) Performance Tests runs on main; see .github/scripts/runtime_perf_watch.py.
+#
+#   * After each run: one issue per suite and environment that regressed in two runs in a row, a bisect on a
+#     perf runner for a new one, and the issue closed after two passing runs.
+#   * golden-pr: when the same cases were faster than their golden in both runs, a PR from
+#     auto/runtime-perf-goldens written by `python -m tests.perf update --ci-bot`, which cannot force.
+#   * Daily: a Slack alert when no scheduled run passed in 24 h. Weekly: a metrics summary.
+#
+# Until the repository variable RUNTIME_PERF_WATCH_LIVE is "true", everything runs as a dry run that only
+# writes what it would do to the job summary.
+
+on:
+  workflow_run:
+    workflows: ["(Runtime) Performance Tests"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "30 14 * * *" # health
+    - cron: "0 15 * * 1" # metrics
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: "Run of (Runtime) Performance Tests to classify (empty: health and metrics only)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: runtime-perf-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ALERT_SLACK_OWNERS: U099A7FMKL2
+  GOLDEN_PR_SKIP_ENVIRONMENTS: bh_p150_perf
+  GOLDEN_PR_REVIEWERS: msudumbrekar
+  DRY_RUN: ${{ vars.RUNTIME_PERF_WATCH_LIVE != 'true' && '--dry-run' || '' }}
+
+jobs:
+  watch:
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule'
+        && github.event.workflow_run.head_branch == 'main')
+      || (github.event_name == 'workflow_dispatch' && inputs.run-id != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write # download perf artifacts and start bisect-dispatch.yaml
+      issues: write
+    outputs:
+      run-id: ${{ steps.classify.outputs.run-id }}
+      previous-run-id: ${{ steps.classify.outputs.previous-run-id }}
+      golden-updates: ${{ steps.classify.outputs.golden-updates }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+            tests/tt_metal/tt_metal/perf_microbenchmark/dispatch/goldens
+            tests/tt_metal/tt_metal/jit_build/goldens
+            tt_metal/tools/mem_bench/goldens
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Classify the run
+        id: classify
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run-id must be a number"; exit 1; }
+          python3 .github/scripts/runtime_perf_watch.py classify --run-id "$RUN_ID" --out decision.json
+      - name: Open, update or close issues and start bisects
+        run: python3 .github/scripts/runtime_perf_watch.py act --decision decision.json ${DRY_RUN:+"$DRY_RUN"}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: runtime-perf-decision
+          path: decision.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  golden-pr:
+    needs: watch
+    if: >-
+      needs.watch.outputs.golden-updates != '' && needs.watch.outputs.golden-updates != '[]'
+      && vars.RUNTIME_PERF_WATCH_LIVE == 'true' && vars.RUNTIME_PERF_BOT_VAULT_ROLE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # download the runs' perf artifacts
+      id-token: write # OSPO Vault sign-in for the PR token
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: auto/runtime-perf-goldens
+      RUN_ID: ${{ needs.watch.outputs.run-id }}
+      PREVIOUS_RUN_ID: ${{ needs.watch.outputs.previous-run-id }}
+      UPDATES: ${{ needs.watch.outputs.golden-updates }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+            tests/tt_metal/tt_metal/perf_microbenchmark/dispatch/goldens
+            tests/tt_metal/tt_metal/jit_build/goldens
+            tt_metal/tools/mem_bench/goldens
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      # Only cases faster in both runs are written; a regression anywhere in a suite and
+      # environment refuses its update, exactly as for a person running it locally.
+      - name: Update the goldens with the CI bot
+        id: apply
+        run: |
+          set -euo pipefail
+          : > table.md
+          for pair in $(jq -r '.[] | @tsv' <<<"$UPDATES" | tr '\t' ':'); do
+            suite="${pair%%:*}" environment="${pair#*:}"
+            rm -f part.md
+            if python3 -m tests.perf update --from-run "$RUN_ID" --confirm-with-run "$PREVIOUS_RUN_ID" --ci-bot \
+                --suite "$suite" --environment "$environment" --summary-out part.md; then
+              if [ -s table.md ]; then tail -n +3 part.md >> table.md; else cat part.md >> table.md; fi
+            else
+              echo "::warning::$suite/$environment was not updated; see the log above"
+            fi
+          done
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          { echo "changed=true"; echo "count=$(($(wc -l < table.md) - 2))"; } >> "$GITHUB_OUTPUT"
+          { echo "## Golden updates"; echo; cat table.md; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Get the PR token from the OSPO Vault
+        id: vault
+        if: steps.apply.outputs.changed == 'true'
+        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        with:
+          role: ${{ vars.RUNTIME_PERF_BOT_VAULT_ROLE }}
+          github-token: ${{ vars.RUNTIME_PERF_BOT_GITHUB_TOKEN }}
+      - name: Push the branch and open or update the PR
+        if: steps.apply.outputs.changed == 'true'
+        env:
+          BOT_TOKEN: ${{ steps.vault.outputs.token }}
+          COUNT: ${{ steps.apply.outputs.count }}
+        run: |
+          set -euo pipefail
+          [ -n "${BOT_TOKEN:-}" ] || { echo "::error::no PR token from the Vault step; ask OSPO by ticket"; exit 1; }
+          git config user.name "tt-metal runtime perf bot"
+          git config user.email "runtime-perf-bot@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git commit -qam "perf: update ${COUNT} runtime perf golden value(s) from CI runs ${RUN_ID} and ${PREVIOUS_RUN_ID}"
+          # The token goes in a header for this one command, never into the checkout's config.
+          auth=$(printf 'x-access-token:%s' "$BOT_TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" push --force origin "HEAD:refs/heads/${BRANCH}"
+          {
+            echo "### Summary"
+            echo "Scheduled runs [${RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}) and"
+            echo "[${PREVIOUS_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${PREVIOUS_RUN_ID})"
+            echo "both measured these cases faster than their golden by more than the suite's improvement tolerance."
+            echo "Written by \`python -m tests.perf update --ci-bot\`, which cannot force, so only speedups are recorded."
+            echo
+            cat table.md
+            echo
+            echo "### Review"
+            echo "- [ ] The speedups have a known cause (a merged optimization, not a runner change)"
+            echo "- [ ] No value looks like an outlier against the previous run"
+            echo
+            echo "Opened by \`runtime-perf-watch.yaml\`. Each newer agreeing pair of runs replaces this branch."
+          } > body.md
+          export GH_TOKEN="$BOT_TOKEN"
+          number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          title="[Test Only] perf: update ${COUNT} runtime perf golden value(s) from nightly measurements"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$title" \
+              --body-file body.md --reviewer "$GOLDEN_PR_REVIEWERS"
+          fi
+      - name: Revoke the PR token
+        if: ${{ always() && steps.vault.outcome == 'success' }}
+        env:
+          BOT_TOKEN: ${{ steps.vault.outputs.token }}
+        run: |
+          [ -n "${BOT_TOKEN:-}" ] || exit 0
+          printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$BOT_TOKEN" |
+            curl -sS --max-time 10 -o /dev/null -K - -X DELETE https://api.github.com/installation/token || true
+
+  health:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 14 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+          sparse-checkout-cone-mode: false
+      - run: pip3 install PyYAML
+      - name: Alert when no scheduled perf run passed in 24 h
+        run: python3 .github/scripts/runtime_perf_watch.py health --hours 24 ${DRY_RUN:+"$DRY_RUN"}
+
+  metrics:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 15 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            tests/__init__.py
+            tests/perf
+          sparse-checkout-cone-mode: false
+      - run: pip3 install PyYAML
+      - name: Weekly auto-fix metrics
+        run: python3 .github/scripts/runtime_perf_watch.py metrics --days 7

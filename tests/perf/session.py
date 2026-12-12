@@ -235,6 +235,7 @@ def update_golden(
     force: bool,
     source: str,
     save: bool = True,
+    ci_bot: bool = False,
 ) -> update.UpdatePlan:
     """Applies an update to ``golden`` and writes it to disk unless the caller saves a batch itself."""
     plan = update.apply(
@@ -248,6 +249,7 @@ def update_golden(
         provenance={"commit": record.commit, "date": datetime.date.today().isoformat(), "source": source},
         filtered=record.filtered,
         force=force,
+        ci_bot=ci_bot,
     )
     if plan.empty():
         print(f"{suite.name}/{record.environment}: golden already matches; nothing to update")

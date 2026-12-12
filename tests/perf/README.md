@@ -69,7 +69,8 @@ STALE until their noise is understood.
 
 ## Updating goldens
 
-Updates never run in CI. From a CI run's artifacts, or from a local run on a matching machine:
+Updates never run in CI, except for the golden-update bot below. From a CI run's artifacts, or from a local run
+on a matching machine:
 
 ```bash
 python -m tests.perf update --from-run <github-run-id> [--suite NAME] [--force]
@@ -82,6 +83,21 @@ failed), the single run's value is written, so review those diffs for outliers. 
 so small regressions cannot accumulate. Without `--force` the update writes nothing if any case regressed,
 errored, is new, or (on an unfiltered run) is missing. With `--force` those are
 accepted: regressions and new cases are written, missing cases are removed. Filtered runs never remove cases.
+
+`.github/workflows/runtime-perf-watch.yaml` watches the scheduled runs. It opens one issue per suite and
+environment that regresses in two runs in a row, bisects it on a perf runner, and asks
+`runtime-perf-autofix-agent.yaml` to draft a fix PR for a person to review. When the same cases are STALE in two
+runs in a row, it opens a PR from `auto/runtime-perf-goldens` with:
+
+```bash
+python -m tests.perf update --from-run <run> --confirm-with-run <previous run> --ci-bot \
+    --suite NAME --environment ENV --summary-out table.md
+```
+
+`--ci-bot` is the only way to update in CI. It cannot be combined with `--force`, so it only ever writes
+speedups, and it skips `enforce: false` suites. `--confirm-with-run` keeps only the cases the other run also
+measured as STALE. Until the repository variable `RUNTIME_PERF_WATCH_LIVE` is `true`, the watch only reports
+what it would do.
 
 ## Comparing two runs
 

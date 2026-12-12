@@ -25,6 +25,9 @@ on:
           - BH-LoudBox
           - BH-Quietbox-2
           - topology-6u
+          # Bare-metal perf runners (sku_config.yaml wh_n300_perf, bh_p150_perf), for perf bisects.
+          - N300-perf
+          - P150-perf
         description: "Runner Type Label"
       commit-range:
         required: true
@@ -54,10 +57,16 @@ on:
         type: string
         default: ""
         description: "Comma-separated list of commits to automatically skip (e.g., abc123,def456)"
+      issue-number:
+        required: false
+        type: string
+        default: ""
+        description: "Issue to post the result on (set by runtime-perf-watch.yaml)"
 
 permissions:
   actions: write
   contents: write
+  issues: write
 
 run-name: "Bisect on ${{ inputs.runner-label }}"
 jobs:
@@ -77,7 +86,14 @@ jobs:
 
           # Determine runs-on labels based on runner type
 
-          if [[ "$RUNNER_LABEL" == "topology-6u" ]] || [[ "$RUNNER_LABEL" == "BH-LoudBox" ]] || [[ "$RUNNER_LABEL" == "BH-Quietbox-2" ]]; then
+          if [[ "$RUNNER_LABEL" == "N300-perf" ]]; then
+            # Same labels as the wh_n300_perf SKU in .github/sku_config.yaml, so a perf bisect
+            # measures on the machine class its golden was recorded on.
+            RUNS_ON='["N300", "in-service", "bare-metal", "pipeline-perf"]'
+          elif [[ "$RUNNER_LABEL" == "P150-perf" ]]; then
+            # Same labels as the bh_p150_perf SKU.
+            RUNS_ON='["in-service", "arch-blackhole", "P150", "pipeline-perf"]'
+          elif [[ "$RUNNER_LABEL" == "topology-6u" ]] || [[ "$RUNNER_LABEL" == "BH-LoudBox" ]] || [[ "$RUNNER_LABEL" == "BH-Quietbox-2" ]]; then
             # Galaxy/topology-6u runners, BH-LoudBox, and BH-Quietbox-2 require bare-metal (not cloud-virtual-machine)
             RUNS_ON='["'$RUNNER_LABEL'", "in-service", "bare-metal"]'
           elif [[ "$RUNNER_LABEL" =~ ^(N150|N300|P150|P100|config-t3000)$ ]]; then
@@ -91,7 +107,7 @@ jobs:
           fi
 
           # Determine architecture name based on runner type
-          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
+          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|N300-perf|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
             ARCH_NAME="wormhole_b0"
           else
             ARCH_NAME="blackhole"
@@ -107,6 +123,8 @@ jobs:
     if: ${{ !cancelled() && needs.determine-runner-config.result == 'success' }}
     timeout-minutes: 1440
     runs-on: ${{ fromJSON(needs.determine-runner-config.outputs.runs-on-labels) }}
+    outputs:
+      culprit: ${{ steps.bisect.outputs.culprit }}
     container:
       image: ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:latest
       env:
@@ -356,6 +374,7 @@ jobs:
           echo "bad-commit=$BAD_COMMIT" >> $GITHUB_OUTPUT
 
       - name: Run Git Bisect
+        id: bisect
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -420,20 +439,25 @@ jobs:
 
           # Run bisect with clean, properly quoted arguments
           set +e
-          ./build_bisect/tt_bisect.sh "${bisect_args[@]}"
-          BISECT_EXIT_CODE=$?
+          ./build_bisect/tt_bisect.sh "${bisect_args[@]}" 2>&1 | tee /work/bisect_output.log
+          BISECT_EXIT_CODE=${PIPESTATUS[0]}
           set -e
 
+          # For the issue report job: the first bad commit, if one was found.
+          CULPRIT=$(sed -n 's/^FOUND IT: \([0-9a-f]\{40\}\) is the first bad commit.*/\1/p' /work/bisect_output.log | tail -n 1)
+          echo "culprit=${CULPRIT}" >> "$GITHUB_OUTPUT"
+          echo "exit-code=${BISECT_EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
           # Handle exit codes
-          if [ $BISECT_EXIT_CODE -eq 2 ]; then
+          if [ "$BISECT_EXIT_CODE" -eq 2 ]; then
             echo "════════════════════════════════════════════════════════════════"
             echo "Bisect completed with exit code 2"
             echo "Likely outcome: No problematic commit found, only skipped commits remain"
             echo "════════════════════════════════════════════════════════════════"
             exit 0
-          elif [ $BISECT_EXIT_CODE -ne 0 ]; then
+          elif [ "$BISECT_EXIT_CODE" -ne 0 ]; then
             echo "Bisect failed with exit code $BISECT_EXIT_CODE"
-            exit $BISECT_EXIT_CODE
+            exit "$BISECT_EXIT_CODE"
           fi
 
       - name: Upload ND results CSV
@@ -443,3 +467,37 @@ jobs:
           name: bisect-nd-results
           path: docker-job/bisect_nd_results.csv
           if-no-files-found: ignore
+
+  # Only for bisects started by runtime-perf-watch.yaml: post the outcome on its issue and,
+  # when a culprit was found, ask the autofix agent for a fix PR a person will review.
+  report-to-issue:
+    needs: [test-dispatch]
+    if: ${{ always() && inputs.issue-number != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ inputs.issue-number }}
+      CULPRIT: ${{ needs.test-dispatch.outputs.culprit }}
+      RESULT: ${{ needs.test-dispatch.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_RANGE: ${{ inputs.commit-range }}
+      RUNNER_LABEL: ${{ inputs.runner-label }}
+    steps:
+      - name: Post the bisect result
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::issue-number must be a number"; exit 1; }
+          if [[ "$CULPRIT" =~ ^[0-9a-f]{40}$ ]]; then
+            title=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CULPRIT}" --jq '.commit.message | split("\n")[0]')
+            body="Bisect on \`${RUNNER_LABEL}\` found the first bad commit: ${CULPRIT} (${title}). [Bisect run](${RUN_URL})."
+            body+=$'\n\n'"<!-- runtime-perf-culprit:${CULPRIT} -->"
+          else
+            body="Bisect on \`${RUNNER_LABEL}\` for \`${COMMIT_RANGE}\` ended (${RESULT}) without a first bad commit. [Bisect run](${RUN_URL})."
+          fi
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$body"
+      - name: Ask the autofix agent for a fix PR
+        if: ${{ needs.test-dispatch.outputs.culprit != '' }}
+        run: |
+          gh workflow run runtime-perf-autofix-agent.yaml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f issue-number="$ISSUE" -f culprit="$CULPRIT"

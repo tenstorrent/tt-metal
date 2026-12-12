@@ -104,7 +104,7 @@ def test_measurement_config_mismatch_is_reported():
     assert len(result.config_errors) == 2
 
 
-def apply(golden, measurements, *, retry=None, filtered=False, force=False, errors=None, repetitions=2):
+def apply(golden, measurements, *, retry=None, filtered=False, force=False, errors=None, repetitions=2, ci_bot=False):
     comparison = cmp.compare(
         measurements,
         golden,
@@ -127,6 +127,7 @@ def apply(golden, measurements, *, retry=None, filtered=False, force=False, erro
         provenance={"commit": "abc"},
         filtered=filtered,
         force=force,
+        ci_bot=ci_bot,
     )
 
 
@@ -217,3 +218,30 @@ def test_update_is_refused_in_ci(expect_error, monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     with expect_error(update.UpdateRefused, "never run in CI"):
         apply(golden_of({"a": {"t": 1.0}}), {"a": {"t": 0.5}}, force=True)
+
+
+def test_ci_bot_writes_improvements_in_ci(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    golden = golden_of({"a": {"t": 1.0}, "b": {"t": 1.0}})
+    plan = apply(golden, {"a": {"t": 0.5}, "b": {"t": 1.0}}, ci_bot=True)
+    assert [r.case for r in plan.written] == ["a"]
+    assert golden.environments[ENV].cases == {"a": {"t": 0.5}, "b": {"t": 1.0}}
+
+
+def test_ci_bot_never_forces_and_still_refuses_regressions(expect_error, monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    golden = golden_of({"a": {"t": 1.0}, "b": {"t": 1.0}})
+    with expect_error(update.UpdateRefused, "never forces"):
+        apply(golden, {"a": {"t": 0.5}, "b": {"t": 2.0}}, force=True, ci_bot=True)
+    with expect_error(update.UpdateRefused, "regressed"):
+        apply(golden, {"a": {"t": 0.5}, "b": {"t": 2.0}}, ci_bot=True)
+    assert golden.environments[ENV].cases == {"a": {"t": 1.0}, "b": {"t": 1.0}}
+
+
+def test_keep_confirmed_stale_drops_improvements_the_other_run_does_not_share():
+    golden = golden_of({"a": {"t": 1.0}, "b": {"t": 1.0}})
+    current = cmp.compare({"a": {"t": 0.5}, "b": {"t": 0.5}}, golden, ENV, LOWER, POLICY)
+    previous = cmp.compare({"a": {"t": 0.6}, "b": {"t": 1.0}}, golden, ENV, LOWER, POLICY)
+    kept = update.keep_confirmed_stale(current, previous)
+    assert statuses(kept) == {"a": "STALE", "b": "PASS"}
+    assert statuses(current) == {"a": "STALE", "b": "STALE"}
