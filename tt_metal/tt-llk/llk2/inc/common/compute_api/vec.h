@@ -18,14 +18,17 @@
 //   vec_hardtanh(acc, lo, hi)       1.0 clamp_tile: min(max(x, lo), hi)
 //   vec_add_scalar(acc, s)          1.0 add_unary_tile
 //   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
-// Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init) have no 2.0 call:
+//   vec_recip(acc)                  1.0 recip_tile (All, LeftFaces = VectorMode::C), SDPA's recip_tile_first_column
+//                                   (LeftFacesEvenColumns); .form = Fast is 1.0's approximate form (llk_lib/vec/recip.h)
+// Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, recip_tile_init, and
+// the first-column reciprocal's llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init) have no 2.0 call:
 // every vec_ call configures the SFPU itself.
 //
 // Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
 // refused at compile time (resolver/vec.h, vec_traits):
-//   .form    Exact (default); Fast / Polynomial for the functions that have them (none of these five)
+//   .form    Exact (default); Fast / Polynomial for the functions that have them (vec_recip: Fast)
 //   .region  All (default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), where a reduce leaves
-//            column 0; LeftFacesEvenColumns: their even columns (for exp's first-column form)
+//            column 0; LeftFacesEvenColumns: their even columns (the first-column forms: exp, recip)
 //   .thread  Thread::Math (default) or Thread::Pack: the thread whose SFPU runs it. The call acquires acc for the
 //            SFPU on that thread (math: STALLWAIT for the FPU; pack: math posts, pack waits), so moving a function
 //            to pack needs no other change. Calls that may overlap in time should name the same thread.
@@ -107,6 +110,13 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_mul_scalar(const Tensor<D, RD>& acc, const std::uint32_t s)
 {
     return detail::vec<vec_call {VecFunction::MulScalar, M}>(acc, s);
+}
+
+// 1 / x.
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_recip(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Reciprocal, M}>(acc);
 }
 
 } // namespace llk

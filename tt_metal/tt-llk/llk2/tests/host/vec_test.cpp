@@ -67,6 +67,22 @@ static_assert(!accepted_parts<vec_op, acc, acc, square_even>.modifiers);   // no
 static_assert(!accepted_parts<vec_op, acc, acc, square_unpack>.modifiers); // the unpacker has no SFPU
 static_assert(!accepted_parts<vec_op, acc, acc, none>.modifiers);
 
+// vec_recip (llk2::vec_recip): Exact and Fast, on All, LeftFaces and LeftFacesEvenColumns, Math or Pack.
+constexpr vec_call recip {VecFunction::Reciprocal, {}};
+constexpr vec_call recip_left {VecFunction::Reciprocal, {VecForm::Exact, VecRegion::LeftFaces, Thread::Math}};
+constexpr vec_call recip_even {VecFunction::Reciprocal, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call recip_fast {VecFunction::Reciprocal, {VecForm::Fast, VecRegion::All, Thread::Pack}};
+constexpr vec_call recip_poly {VecFunction::Reciprocal, {VecForm::Polynomial, VecRegion::All, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, recip>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, recip_left>);
+static_assert(accepted<vec_op, one_tile, one_tile, recip_even>);
+static_assert(accepted<vec_op, acc, acc, recip_fast>);
+static_assert(!accepted_parts<vec_op, acc, acc, recip_poly>.modifiers); // no Polynomial form
+static_assert(!accepted_parts<vec_op, other, other, recip>.dest_mode);
+static_assert(resolved<vec_op, acc, acc, recip>.plan.math.vec == VecFunction::Reciprocal);
+static_assert(resolved<vec_op, one_tile, one_tile, recip_even>.plan.math.vec_region == VecRegion::LeftFacesEvenColumns);
+static_assert(resolved<vec_op, acc, acc, recip_fast>.plan.math.vec_form == VecForm::Fast);
+
 } // namespace
 
 int main()
