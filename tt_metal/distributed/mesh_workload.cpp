@@ -748,7 +748,18 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
         }
         mesh_device->wait_for_thread_pool();
     }
-    finalize_offsets(mesh_device);
+    if (uses_fd_program_configs(mesh_device->impl().metal_env())) {
+        finalize_offsets(mesh_device);
+    } else {
+        // Slow dispatch lays out and launches each program on its own and finds its kernels by their own handles, so
+        // the workload-wide layout, which tags each program's kernel groups with its device range, is fast dispatch's.
+        fits_kernel_config_window_ = true;
+        for (auto& [_, program] : programs_) {
+            program.impl().finalize_offsets(mesh_device);
+            fits_kernel_config_window_ &= tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(
+                mesh_device->impl().get_context_id(), mesh_device, program.impl());
+        }
+    }
     for (auto& [device_range, program] : programs_) {
         if (!device_specific_runtime_args_.contains(device_range)) {
             install_device_specific_runtime_args(device_range, program, *mesh_device);
@@ -1124,6 +1135,13 @@ void MeshWorkloadImpl::throw_kernel_config_window_overflow(MeshDevice* mesh_devi
     // finalize_offsets records an empty workload as fitting, so callers that checked the block does not fit have
     // programs.
     TT_ASSERT(!programs_.empty(), "An empty MeshWorkload fits the KERNEL_CONFIG window");
+    if (!is_finalized()) {
+        // Slow dispatch laid out each program on its own (see compile).
+        for (auto& [_, program] : programs_) {
+            program.impl().check_kernel_config_fits(mesh_device, /*kernel_config_buffer=*/nullptr);
+        }
+        TT_THROW("throw_kernel_config_window_overflow called for a MeshWorkload that fits the KERNEL_CONFIG window");
+    }
     tt::tt_metal::detail::KernelsGetter kernels_getter =
         [this](uint32_t index) -> std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& {
         return this->get_kernels(index);
