@@ -5,8 +5,11 @@
 """1.0 (A) vs 2.0 (B) device kernel cycles of one compare spec under the ttsim-perf timing model (ESTIMATED cycles).
 
 Usage: ttsim_op_cycles.py --spec SPEC.json --out OUT.json [--define K=V ...] [--repeats 5] [--shape N,C,H,W]
-       ttsim_op_cycles.py --case FILE.py:FUNC --out OUT.json [--repeats 5]   (kernel level: timing.py kernel, a real
-       ttnn op with the 2.0 switch flipped; the case must launch exactly one program per call)
+       ttsim_op_cycles.py --case FILE.py:FUNC --out OUT.json [--repeats 5] [--cwd DIR]   (kernel level: timing.py
+       kernel, a real ttnn op with the 2.0 switch flipped; the case must launch exactly one program per call)
+--cwd runs timing.py there instead of in TT_METAL_HOME: kernel paths resolve against the cwd first, so a directory
+holding only tt_metal/tt-llk/llk2/kernels/<kernel>.cpp times another version of that kernel (cycles are deterministic
+across processes, so two versions can be compared run by run).
 Run under the perf model with the worktree as TT_METAL_HOME:
   tools/llk2_regen/ttsim_env.sh bh_perf -- python tools/llk2_regen/ttsim_op_cycles.py --spec ... --out ...
 
@@ -40,6 +43,7 @@ def main() -> int:
     ap.add_argument("--define", action="append", default=[])
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--shape")
+    ap.add_argument("--cwd")
     a = ap.parse_args()
 
     if bool(a.spec) == bool(a.case):
@@ -66,7 +70,7 @@ def main() -> int:
         cmd += ["--out", str(Path(tmp) / "t.json")]
         cmd += ["--no-reset", "--iters", "1", "--warmup", "1", "--repeats", str(a.repeats)]
         with open(out.with_suffix(".log"), "w") as log:
-            rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=home)
+            rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=a.cwd or home)
         if rc != 0:
             print(f"timing.py failed (rc={rc}); see {out.with_suffix('.log')}")
             return rc
