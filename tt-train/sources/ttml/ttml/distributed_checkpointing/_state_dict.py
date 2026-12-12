@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import warnings
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 import numpy as np
@@ -520,6 +521,11 @@ def local_coords() -> list[tuple[int, ...]]:
 def mesh_id() -> int:
     """The id the control plane gave this process's mesh; a plain single-host mesh reports 0."""
     return int(mesh_device().get_system_mesh_id())
+
+
+def mesh_holding() -> tuple[int, int, int]:
+    """This process's mesh id, the mesh's device count and how many of its devices this process holds."""
+    return mesh_id(), prod(int(n) for n in mesh_device().shape), len(local_coords())
 
 
 def rank_record(rank: int, world_rank: int) -> dict:

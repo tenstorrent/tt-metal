@@ -32,7 +32,7 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "galaxy: mark test as requiring a full 32-device galaxy; the galaxy CI job selects these with -m galaxy",
+        "galaxy: mark test as run by the galaxy CI job (-m galaxy): it needs more devices than a QuietBox has",
     )
     config.addinivalue_line(
         "markers",

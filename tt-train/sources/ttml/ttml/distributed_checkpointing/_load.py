@@ -45,11 +45,13 @@ from ._state_dict import (
     live_group_members,
     local_coords,
     mesh_device,
+    mesh_holding,
     reshard_fsdp_modules,
     restore_scalars,
 )
 from ._topology import chunk_boxes, crc31
 from ._train_state import (
+    any_dataloader,
     check_schedulers_agree,
     check_train_state,
     missing_train_state,
@@ -57,6 +59,7 @@ from ._train_state import (
     passed_components,
     restore_train_state,
     train_state_of,
+    warn_other_group_size,
     warn_unread_train_state,
 )
 
@@ -424,6 +427,7 @@ def load(
     rng: bool | None = None,
     strict: bool = True,
     threads: int | None = None,
+    ranks: list[int] | None = None,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
 
@@ -431,20 +435,21 @@ def load(
     (default), a live tensor without an entry, or an entry of a requested role (model, and optimizer state when
     ``optimizer`` is passed) without a live tensor, is an error; otherwise they are listed in the result. Optimizer
     scalars (steps, learning rates) are restored through ``set_state_dict``. ``scheduler`` and ``dataloader`` are
-    restored through their ``set_state_dict`` from the state ``save`` stored (a dataloader from this world rank's own
-    when the saving ranks' states differed); a rank that passes none while another rank passes one leaves the state
-    stored for it unread, with a warning, except that a strict load refuses ranks that disagree on passing a
-    scheduler, whose one stored state every rank restores. With ``rng`` so is every random generator ``save``
-    captured for this world rank (ttml, ttml.init, python, numpy, torch when imported). By default (``None``)
-    the generators are restored whenever a scheduler or a dataloader is, on any rank, since a resume that restores
-    those but keeps the current generators takes a different step (a rank that passes neither, while another rank
-    resumes its dataloader, restores its generators too); ``rng=False`` keeps them (a deliberate reseed), ``rng=True``
-    restores them with only a model. A component asked for that the checkpoint lacks entirely is an error under
-    ``strict`` and listed in ``missing`` otherwise; within the RNG block, a generator or a world rank the checkpoint
-    holds no state for (torch imported only now, a world with more hosts than the save) keeps its current state with a
-    warning, and ``restored`` lists exactly what was restored. ``threads`` caps the reader threads (default 32; a read
-    is one contiguous byte range of one file). FSDP modules are resharded first. Returns the header passed to ``save``,
-    the train state stored and the names restored.
+    restored through their ``set_state_dict`` from the state ``save`` stored (a dataloader from the state of the saving
+    rank at this rank's position in the group when the saving ranks' states differed); a rank that passes none while
+    another rank passes one leaves the state stored for it unread, with a warning, except that a strict load refuses
+    ranks that disagree on passing a scheduler, whose one stored state every rank restores. With ``rng`` so is every
+    random generator ``save`` captured for the rank at this rank's position (ttml, ttml.init, python, numpy, torch when
+    imported). By default (``None``) the generators are restored whenever a scheduler or a dataloader is, on any rank,
+    since a resume that restores those but keeps the current generators takes a different step (a rank that passes
+    neither, while another rank resumes its dataloader, restores its generators too); ``rng=False`` keeps them (a
+    deliberate reseed), ``rng=True`` restores them with only a model. A component asked for that the checkpoint lacks
+    entirely is an error under ``strict`` and listed in ``missing`` otherwise; within the RNG block, a generator or a
+    rank the checkpoint holds no state for (torch imported only now, a group with more ranks than the save) keeps its
+    current state with a warning, and ``restored`` lists exactly what was restored; a group of another size than the
+    saving one is warned that per-rank state comes from ranks that ran another layout. ``threads`` caps the reader
+    threads (default 32; a read is one contiguous byte range of one file). FSDP modules are resharded first. Returns the
+    header passed to ``save``, the train state stored and the names restored.
 
     Everything that can be checked without reading tensor data is checked before the first tensor is placed: keys,
     shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. A failure after that (a
@@ -457,26 +462,30 @@ def load(
     raises a ``CheckpointError`` naming it, with the tensors, the optimizer scalars and the scheduler (when the
     dataloader refuses) already restored.
 
-    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules): every rank
-    restores the shards of the coordinates it holds, and ``strict`` judges unexpected entries over the union of the
-    ranks' live tensors.
+    Under ``tt-run`` with several ranks the call is collective (the package docstring has the rules) over the ranks
+    of the current context, or over the ranks listed in ``ranks``, as for ``save``; the listed ranks need not be the
+    ones that saved, nor as many. Every rank restores the shards of the coordinates it holds, and ``strict`` judges
+    unexpected entries over the union of the ranks' live tensors.
     """
     t0 = time.perf_counter()
     rng_by_default = rng is None
-    group = current_group()
-    world_rank = group.world_rank
+    group = current_group(ranks)
+    rank = group.rank  # the process's position in the group, which picks its per-rank state
 
-    def check_arguments() -> str:
+    def check_arguments() -> tuple[str, tuple[int, int, int] | None]:
         if model is None and optimizer is None:
             raise TypeError("load needs a model and/or an optimizer")
         if optimizer is not None and model is None:
             raise TypeError("optimizer state is keyed by the model's parameters; pass model= as well")
         check_threads(threads)
-        return os.path.abspath(ckpt_dir)
+        # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
+        holding = mesh_holding() if group.subset else None
+        return os.path.abspath(ckpt_dir), holding
 
     # In a phase of its own: a rank called with a bad argument (a None directory from a find_latest that saw no
     # checkpoint) then stops every rank instead of leaving them waiting in the first collective.
-    ckpt_dir = group.phase("checking the arguments", check_arguments)
+    ckpt_dir, holding = group.phase("checking the arguments", check_arguments)
+    group.require_whole_meshes(holding)
     # Ranks that resolved different directories (a stale NFS listing behind find_latest) or asked for different
     # things would restore different checkpoints, or wait for each other in different collectives.
     group.agree("the checkpoint directory", crc31(ckpt_dir), shown=ckpt_dir)
@@ -489,7 +498,8 @@ def load(
     # dataloader on rank 0 alone): the default is agreed, so the ranks of one training restore theirs together.
     passed = group.allgather(passed_components(scheduler=scheduler, dataloader=dataloader))
     if strict:
-        check_schedulers_agree(passed)  # from the gathered flags, so every rank raises alike, before anything is read
+        # From the gathered flags, so every rank raises alike, before anything is read.
+        check_schedulers_agree(passed, group.numbering)
     if rng_by_default:
         rng = any(passed)
 
@@ -501,14 +511,12 @@ def load(
         index: Index = read_index(ckpt_dir)
         header = read_checked_header(ckpt_dir)
         train_state = train_state_of(header, ckpt_dir)
-        missing_state = missing_train_state(
-            train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, world_rank=world_rank
-        )
+        missing_state = missing_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         if strict and missing_state:
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)
-        check_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, world_rank=world_rank)
+        check_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         warn_unread_train_state(
-            train_state, passed, scheduler=scheduler, dataloader=dataloader, rank=group.rank, world_rank=world_rank
+            train_state, passed, scheduler=scheduler, dataloader=dataloader, rank=rank, numbering=group.numbering
         )
         return index, header, train_state, missing_state
 
@@ -517,6 +525,9 @@ def load(
     # before the live tensors are collected: a check that fails on one rank alone (the train state it asks for, an
     # index a stale NFS view hides) must stop every rank before any rank reshards its FSDP modules.
     index, header, train_state, missing_state = group.phase("reading the index and the train state", open_and_check)
+    if group.is_coordinator:  # once every rank's checks have passed, so a refused load does not warn first
+        saved_size = int(index.world["group_size"])
+        warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
     # Hosts holding their own copies at one path (a relative path into per-host clones, say) agree on the directory
     # string but read different checkpoints: the ranks also agree on the index's id and creation time.
     group.agree(
@@ -627,9 +638,7 @@ def load(
                     _raise_partly_restored(err, "the optimizer scalars", placed, len(placed))
             # After the optimizer scalars: a scheduler writes its last LRs back into the optimizer, having the last
             # word.
-            restored = restore_train_state(
-                train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, world_rank=world_rank
-            )
+            restored = restore_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
             return applied, restored
 
         applied, restored = group.phase("restoring the scalars and the train state", restore_rest)

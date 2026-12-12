@@ -23,6 +23,7 @@ import zlib
 from itertools import product
 
 import numpy as np
+import ttnn
 
 import ttml.init
 from ttml.distributed_checkpointing._boxes import Box
@@ -225,6 +226,28 @@ def advance_generators() -> None:
         torch.randn(1)
 
 
+def perturb_generators() -> None:
+    """Reseed ttml's generator and draw from every host generator, so none holds the state a test has just captured:
+    a generator a restore leaves alone then differs from what it was."""
+    ttml.autograd.AutoContext.get_instance().set_seed(7)
+    advance_generators()
+
+
+def generator_states() -> tuple:
+    """Every generator's state, read through its own API rather than the checkpoint code under test, comparable with
+    ``==``: ttml's, python's, numpy's (its key array as bytes), ttml.init's, and torch's when torch is loaded (else
+    ``None``), the generators a checkpoint stores."""
+    numpy_state = np.random.get_state()
+    torch = sys.modules.get("torch")
+    return (
+        ttml.autograd.AutoContext.get_instance().get_generator_state(),
+        random.getstate(),
+        (numpy_state[0], numpy_state[1].tobytes(), *numpy_state[2:]),
+        ttml.init.get_rng_state(),
+        torch.get_rng_state().numpy().tobytes() if torch is not None else None,
+    )
+
+
 def host_draws() -> tuple:
     """The next draws from python's, numpy's and torch's generators, and ttml.init's state. The Gaussians come first:
     each returns its generator's cached Gaussian (python's gauss_next, numpy's cached Gaussian, torch's cached normal),
@@ -239,6 +262,18 @@ def host_draws() -> tuple:
         torch.rand(3).tolist() if torch is not None else None,
         ttml.init.get_rng_state(),  # what the next layer's initial weights are drawn from
     )
+
+
+def fake_context(monkeypatch, rank: int, size: int, world_rank: int | None = None) -> None:
+    """Make this process rank ``rank`` of a current distributed context of ``size`` ranks, at MPI world rank
+    ``world_rank`` (by default ``rank``), as ttnn's context functions report it."""
+    for name, value in (
+        ("distributed_context_is_initialized", True),
+        ("distributed_context_get_size", size),
+        ("distributed_context_get_rank", rank),
+        ("distributed_context_world_rank", rank if world_rank is None else world_rank),
+    ):
+        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
 
 
 class Loader:
@@ -300,11 +335,11 @@ MISREAD_RNG = {
 }
 
 
-def damage_stored_rng(ckpt_dir: str, damage, world_rank: int = 0) -> None:
-    """Apply ``damage`` to world rank ``world_rank``'s RNG entry in the header.json of the checkpoint ``ckpt_dir``."""
+def damage_stored_rng(ckpt_dir: str, damage, rank: int = 0) -> None:
+    """Apply ``damage`` to the RNG entry of the rank at position ``rank`` in the header.json of ``ckpt_dir``."""
     path = os.path.join(ckpt_dir, HEADER_NAME)
     with open(path) as f:
         header = json.load(f)
-    damage(header["train_state"]["rng"]["ranks"][str(world_rank)])
+    damage(header["train_state"]["rng"]["ranks"][str(rank)])
     with open(path, "w") as f:
         json.dump(header, f)

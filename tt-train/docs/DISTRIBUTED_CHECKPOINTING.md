@@ -72,6 +72,11 @@ if latest is not None:
 - **No device needed to inspect.** `dcp.read_header(dir)`, `dcp.read_index(dir)` and `dcp.read_train_state(dir)` read
   a checkpoint's metadata from any machine, and refuse a header or index that `save` would not write: another format, a
   newer version, a missing field.
+- **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout rank of an
+  asynchronous GRPO run, pass `ranks=` to `save` and `load`: the ranks that save or load, as ranks of the current
+  context, a single rank or every rank of it (GRPO's trainer, rank 0, passes `ranks=[0]`). Only the listed ranks call
+  them, each with the same list; the other ranks are left alone. A listed rank must not share its mesh with an
+  unlisted one. The ranks that load need not be the ones that saved, nor as many ([section 5](#rank-numbers)).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
@@ -81,8 +86,8 @@ if latest is not None:
 
 | Name | What it does |
 |---|---|
-| `save(ckpt_dir, *, model=None, optimizer=None, header=None, scheduler=None, dataloader=None, rng=True, threads=None, max_inflight_bytes=4 << 30, overwrite=False) -> SaveResult` | Write the model, optimizer state and train state to `ckpt_dir`. `threads` caps the writer threads, by default one per device file; with fewer, each thread writes several files. `max_inflight_bytes` caps the host memory waiting to be written. Collective under `tt-run`. |
-| `load(ckpt_dir, *, model=None, optimizer=None, scheduler=None, dataloader=None, rng=None, strict=True, threads=None) -> LoadResult` | Restore what is passed, in place, onto any mesh shape and parallelism. `rng=None` restores the generators whenever a scheduler or dataloader is restored on any rank. `threads` caps the reader threads (default 32). Collective under `tt-run`. |
+| `save(ckpt_dir, *, model=None, optimizer=None, header=None, scheduler=None, dataloader=None, rng=True, threads=None, max_inflight_bytes=4 << 30, overwrite=False, ranks=None) -> SaveResult` | Write the model, optimizer state and train state to `ckpt_dir`. `threads` caps the writer threads, by default one per device file; with fewer, each thread writes several files. `max_inflight_bytes` caps the host memory waiting to be written. Collective under `tt-run`, over every rank of the current context or the ranks listed in `ranks`. |
+| `load(ckpt_dir, *, model=None, optimizer=None, scheduler=None, dataloader=None, rng=None, strict=True, threads=None, ranks=None) -> LoadResult` | Restore what is passed, in place, onto any mesh shape and parallelism. `rng=None` restores the generators whenever a scheduler or dataloader is restored on any rank. `threads` caps the reader threads (default 32). Collective under `tt-run`, over every rank of the current context or the ranks listed in `ranks`. |
 | `SaveResult` | `path`, `bytes_written`, `files`, `keys` (tensors saved), `stats` (timings in seconds, `total_s` among them). |
 | `LoadResult` | `path`, `header` (the `header=` dict passed to `save`), `scalars` (optimizer steps, learning rates, ...), `missing` and `unexpected` (with `strict=False`), `fast_path_keys` (keys loaded with the same layout they were saved with), `train_state`, `restored` (the names restored: `scheduler`, `dataloader`, `rng.*`), `stats`. |
 | `step_dir_name(step, prefix="")` | The directory name for a step: `step_0001000`, or `<prefix>_step_0001000`. |
@@ -91,7 +96,7 @@ if latest is not None:
 | `read_header(ckpt_dir)` | The `header=` dict passed to `save`, without a device. |
 | `read_index(ckpt_dir)` | The checkpoint's index, without a device. |
 | `read_train_state(ckpt_dir)` | The stored scheduler, dataloader and RNG state, without a device. |
-| `capture_rng(world_rank=None)` / `restore_rng(state, world_rank=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load. |
+| `capture_rng(position=None)` / `restore_rng(state, position=None)` | Capture or restore this process's generators (ttml, `ttml.init`, Python, NumPy, torch when imported) outside a save or load, under the entry of `position`; by default the process's rank in its current context, its position when every rank saves. |
 | `CheckpointError` | Base class of every checkpoint failure. |
 | `CheckpointFatalError` | An exchange between the ranks failed; end the job (section 4). |
 | `IncompleteCheckpointError` | A staging directory, or a missing, truncated or malformed `index.json` or `header.json`. |
@@ -142,7 +147,7 @@ a checkpoint is complete exactly when its name has no `.partial-` suffix.
 | Component | Module | What it does |
 |---|---|---|
 | Collect | `_state_dict` | Walks the model and optimizer and gives every tensor a key (`model/<fqn>`, `optimizer/<state>/<fqn>`), its topology label and its layout declaration. Tied weights are recorded under every name that reaches them. Optimizer scalars travel separately. |
-| Train state | `_train_state` | Captures the scheduler and dataloader through their `get_state_dict` (JSON, checked to read back as written) and the RNG state of every generator training draws from, one entry per world rank. The dataloader state is stored once when the ranks' states agree, and per world rank when they differ. On load the stored states are checked whole before any generator is set. |
+| Train state | `_train_state` | Captures the scheduler and dataloader through their `get_state_dict` (JSON, checked to read back as written) and the RNG state of every generator training draws from, one entry per rank, keyed by its position in the group. The dataloader state is stored once when the ranks' states agree, and per rank when they differ. On load the stored states are checked whole before any generator is set. |
 | Plan | `_topology`, `_layouts`, `_planner` | Turns each label into the box each device holds, groups devices holding the same box, checks the boxes tile the tensor, and lays out one safetensors file per device with every offset fixed before a byte moves. Pure functions of labels and shapes. |
 | Coordinator | `_coordinator` | Runs each step as a phase that ends in a status exchange; gathers plan parts to rank 0, which merges them and elects one owner chip per box among the chips that hold a replica of it; gathers result parts for the index. One process is a group of one and takes the same code path. |
 | Read back and write | `_save` | Reads only the owned shards, one read per tensor returning a host tensor per shard, and queues each shard to its file's writer thread, which converts it to row-major on the host and writes it with `pwrite` at the planned offset, recording its CRC32. Host memory waiting to be written is capped by `max_inflight_bytes` (4 GiB). |
@@ -250,10 +255,21 @@ Under `tt-run` several processes share one checkpoint: one mesh spread over host
 only some mesh coordinates. The coordinator turns the ranks' pieces into one checkpoint with one index. Only metadata
 goes over MPI; tensor bytes go through the shared filesystem, each rank writing its own files.
 
-**Requirements.** `save` and `load` are collective: every rank of the world calls them at the same point, with the same
-directory and options. The directory must be on a filesystem every host sees. While a save or load runs, no other
-point-to-point MPI traffic may be outstanding between the ranks, and no other code may use the MPI tag `DCP_TAG`
-(`0x7DC0`) on the world communicator: the ranks' metadata travels under it.
+**Requirements.** `save` and `load` are collective: every rank of the current context calls them at the same point,
+with the same directory and options. With `ranks=`, a single rank or every rank of the context, the listed ranks do,
+every one of them with the same list, and no other rank calls them; ranks that pass different lists cannot form their communicator and wait for each other forever,
+as ranks that call different collectives do. A listed rank's mesh must be held by listed ranks only, which every rank
+checks before any device work: a rank outside the list that shares a mesh would never join the FSDP reshard or a
+load's device allocations. The directory must be on a filesystem every host sees.
+
+**Rank numbers in a group.** The coordinator numbers the ranks of a save or load by their position in the group: with
+`ranks=`, rank 0 is the first rank listed, and an error from such a group says so. Rank 0 is the one that merges and
+finalizes.
+
+**Its own communicator.** The ranks of a save or load exchange their metadata on an MPI communicator of their own,
+which they make together on their first save or load and keep: every rank of the context duplicates the context's
+communicator, and a single listed rank needs none. Other MPI traffic between the same ranks, on the world communicator
+or any other, never mixes with it.
 
 ```mermaid
 sequenceDiagram
@@ -283,8 +299,8 @@ sequenceDiagram
   saved and its scalars, and a staging nonce. Rank 0 creates the staging directory under that nonce, refusing one that
   already exists, and the other ranks join it, refusing before anything is written when they do not see it (a
   directory the hosts do not share). The ranks' scheduler states must be equal, since the checkpoint stores one copy;
-  their dataloader states are stored once when they agree and per world rank when they differ; RNG state is stored per
-  world rank. On load the ranks agree on the directory, `strict` and whether an optimizer is loaded, then on the
+  their dataloader states are stored once when they agree and per rank when they differ; RNG state is stored per rank.
+  On load the ranks agree on the directory, `strict` and whether an optimizer is loaded, then on the
   index's id and creation time, so neither a stale NFS listing nor per-host copies at one path can make ranks restore
   different checkpoints.
 - **Scheduler and dataloader across ranks.** Each rank restores the scheduler and dataloader it passes. A rank that
@@ -297,7 +313,8 @@ sequenceDiagram
 - **Load across rank counts.** Every rank reads the index and restores the shards of the coordinates it holds; `strict`
   is judged over the union of the ranks' live keys, since on a multi-mesh world no single rank holds every key, and so
   is each optimizer param group's membership. Each rank opens and checks every data file it will read while the load is
-  planned, so no rank places a tensor before every rank has checked its files.
+  planned, so no rank places a tensor before every rank has checked its files. Per-rank state goes by position in the
+  group ([rank numbers](#rank-numbers)).
 - **A load that fails partway.** Everything that can be checked without reading tensor data is checked before the
   first tensor is placed. A failure after that (a read error, the device out of memory) leaves the model and optimizer
   partly restored, and every rank's error says how many tensors each rank had placed. On a mesh of one rank's own, load
@@ -420,7 +437,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | Field | Contents |
 |---|---|
 | `format`, `version` | `ttml-dcp`, 1. Readers refuse a newer version and ignore unknown fields, and refuse an index that lacks a field every save writes. A field readers require, or one that changes how the rest is read, bumps the version. The file is compact JSON. |
-| `world` | The saving world: the group size and, per rank, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. A record only; load never requires the loading world to match it. |
+| `world` | The saving group: its size and, per rank in group order, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. Load reads the group size, to warn when the loading group's differs ([rank numbers](#rank-numbers)), and never requires the loading group to match the record. |
 | `files` | Every data file with its byte size and writer (world rank, mesh id, coordinate). Load checks each file's size before placing anything. |
 | `labels` | Every distinct topology label the writer trusted, once each: a model's keys share a handful, and each lists every device's mesh coordinate. |
 | `state.<key>` | One entry per canonical key: role, dtype, layout, global and canonical shape, the transform, its label's position in `labels`, every live name the tensor had on any rank (more than one for tied weights), the chunk table, and `tp_split`: per dim, how many shards the mesh axes other than the FSDP axis cut it into. |
@@ -451,33 +468,33 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 | Field | Contents |
 |---|---|
 | `user` | The `header=` dict, checked at save to be JSON that reads back as written. `dcp.read_header(dir)` returns it without touching a device. Every field `save` writes is required on read, `train_state` included. |
-| `train_state` | Scheduler state, one copy for the world; dataloader state, one copy when the ranks' agree and one per world rank (`dataloader_ranks`) when they differ; and an RNG block with one entry per world rank: the ttml generator, `ttml.init`'s weight-initialization generator, Python's, NumPy's, and torch's CPU generator when torch is imported. |
+| `train_state` | Scheduler state, one copy for the group; dataloader state, one copy when the ranks' states agree and one per rank (`dataloader_ranks`) when they differ; and an RNG block with one entry per rank, keyed by position in the group: the ttml generator, `ttml.init`'s weight-initialization generator, Python's, NumPy's, and torch's CPU generator when torch is imported. |
 | `checkpoint_id` | The directory's final name, so a copied or renamed checkpoint can be told apart from its source. |
 
-### Rank numbers in a split launch
+### Rank numbers
 
-Data file names and the RNG entries in `header.json` are keyed by world rank, the process's rank in the whole MPI job.
-In a normal launch that equals its rank in the save's group. When `tt-run` splits a job into sub-contexts, for example a
-GRPO trainer and a rollout server launched together, each sub-context saves to its own directory and its ranks keep
-their job-wide numbers: a trainer at world ranks 4 to 7 writes `w004_...` to `w007_...`. A process alone in its
-sub-context saves as a group of one but keeps its world rank too, the same number `dcp.capture_rng` and
-`dcp.restore_rng` use.
+Two numbers identify a rank. Its position in the group that saves or loads, 0 to n - 1 (its rank in the current
+context, or its place in `ranks=`), keys its state in `header.json`: its generators, and its dataloader state when the
+ranks' states differ. Its world rank, its rank in the whole MPI job, names its data files. In a plain launch of the
+whole world the two are equal.
 
-Loading is unaffected, since the index lists every file by exact name. The RNG entries restore only if the trainer runs
-at the same world ranks again. Resumed alone at ranks 0 to 3, each rank keeps its current generators with a warning, so
-the run continues correctly but not bit-exactly.
+When `tt-run` splits a job into sub-contexts, for example a trainer and an evaluation server launched together, each
+sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `w004_...` to `w007_...` and stores its
+state under positions 0 to 3. So does a rank listed alone with `ranks=`: rank 5 stores its state under position 0. A
+load restores to each rank the state stored at its position, and the index lists every file by exact name, so
+a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
+`dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's rank in its
+current context, its position when every rank saves; a rank listed alone in `ranks=` is position 0.
+
+A group of another size than the saving one still loads every tensor, but a rank's per-rank state then comes from the
+rank that held its position under another layout. A smaller group leaves the state stored for the positions past its
+size unread. In a larger one, the ranks past the saved size have none stored: they keep their own generators, and a
+strict load refuses a dataloader stored per rank, which they have none of. `load` warns, and `rng=False` keeps the
+current generators instead.
 
 ---
 
 ## 6. Current limitations and future work
-
-### Save and load on the training ranks only
-
-`save` and `load` are collectives over every rank of the current MPI context. A world where some ranks never call them,
-such as an asynchronous GRPO run whose trainer and rollout worker are ranks of one MPI world, waits forever in the first
-collective: the rollout rank, waiting for its next request, never joins. The planned fix lets `save` and `load` run on a
-chosen subset of ranks, the training processes, with the same behavior as today when the subset is left unset. Tracked
-in [#65436](https://github.com/tenstorrent/tt-metal/issues/65436).
 
 ### Declare layouts for the C++ models
 

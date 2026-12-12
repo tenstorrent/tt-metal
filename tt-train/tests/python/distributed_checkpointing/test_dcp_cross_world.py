@@ -10,9 +10,9 @@ through ``dcp_driver.py`` (this directory) in a child process. The save child tr
 layout plus the logits on a fixed batch; the load child builds the destination world, loads, and compares. This
 module holds no device fixture of its own: the children need the chips.
 
-The tt-run modules (``test_dcp_multirank``, ``test_dcp_multirank_uneven_failure``, ``test_dcp_multimesh``) skip under
-plain pytest; this module runs each of them whole, in a tt-run world of its own, on two ranks of this host, so CI runs
-every one of their tests.
+The tt-run modules (``test_dcp_multirank``, ``test_dcp_multirank_uneven_failure``, ``test_dcp_multimesh``,
+``test_dcp_training_ranks``) skip under plain pytest; this module runs each of them whole, in a tt-run world of its own,
+on two or three ranks of this host, so CI runs every one of their tests. The three-rank world runs in the galaxy job.
 """
 
 import json
@@ -211,15 +211,17 @@ def test_a_scrambled_fused_weight_fails_the_logits_check(tmp_path, release_metal
 
 DUAL_RANK_MGD = "tests/ttnn/distributed/config/bh_1x4_dual_rank_mesh_graph_descriptor.textproto"
 TWO_MESH_MGD = os.path.join(HERE, "bh_two_1x2_meshes_one_host.textproto")
+THREE_RANK_MGD = os.path.join(HERE, "bh_three_ranks_two_meshes.textproto")
 # A tt-run module runs its two-rank tests in one world; on a QuietBox 2 each takes under a minute. A world that hangs
 # fails within this budget, leaving the leg's time to the tests after it.
 MODULE_TIMEOUT_S = CHILD_TIMEOUT_S
 
 
-def _run_module_on_two_ranks(module: str, mgd: str, env: dict, results: str) -> None:
-    """Run the tt-run test module ``module`` whole on two ranks of this host, and require every one of its tests to
-    pass on both ranks: none may fail or skip. Each rank reports its outcome in a file in ``results`` (the
-    ``pytest_sessionfinish`` of this directory's conftest), since tt-run can interleave the ranks' output lines."""
+def _run_module_on_ranks(module: str, mgd: str, env: dict, results: str, ranks: int = 2) -> None:
+    """Run the tt-run test module ``module`` whole on the ``ranks`` ranks ``mgd`` describes on this host, and require
+    every one of its tests to pass on every rank: none may fail or skip. Each rank reports its outcome in a file in
+    ``results`` (the ``pytest_sessionfinish`` of this directory's conftest), since tt-run can interleave the ranks'
+    output lines."""
     if TT_RUN is None:
         pytest.skip("tt-run is not installed")
     if not os.path.isfile(mgd):
@@ -232,7 +234,7 @@ def _run_module_on_two_ranks(module: str, mgd: str, env: dict, results: str) -> 
     tail = "\n".join(output_lines(proc)[-60:])
     # A world that hangs after its ranks wrote their outcomes (in MPI_Finalize, say) is a failure too.
     assert proc.returncode != TIMED_OUT, f"{module}: the world was terminated after {MODULE_TIMEOUT_S} s:\n{tail}"
-    for rank in (0, 1):
+    for rank in range(ranks):
         path = os.path.join(results, f"rank-{rank}.json")
         assert os.path.isfile(path), f"{module}: rank {rank} reported no outcome (exit {proc.returncode}):\n{tail}"
         with open(path) as f:
@@ -252,7 +254,7 @@ def test_two_ranks_on_one_mesh_load_on_one_process(tmp_path, release_metal_env, 
     release_metal_env()
     mgd = os.path.join(os.environ.get("TT_METAL_HOME", os.getcwd()), DUAL_RANK_MGD)
     env = dict(os.environ, DCP_CROSS_WORLD_DIR=str(tmp_path))
-    _run_module_on_two_ranks("test_dcp_multirank.py", mgd, env, str(tmp_path / "results"))
+    _run_module_on_ranks("test_dcp_multirank.py", mgd, env, str(tmp_path / "results"))
     assert os.path.isfile(tmp_path / "shards_1.npz"), "the source test wrote no shards"
     out = _run(["load-tp-block", "--dir", str(tmp_path), "--mesh", "1x1", "--axes", "dp,tp"], "load")
     assert "RESULT: OK" in out, out.splitlines()[-5:]
@@ -263,7 +265,17 @@ def test_the_two_mesh_module_passes_on_two_ranks(tmp_path, release_metal_env, sk
     """The test_dcp_multimesh module, whole: two ranks with one [1, 2] mesh each, every test passing on both."""
     skip_if_host_too_small((4,), "the two-mesh module")
     release_metal_env()
-    _run_module_on_two_ranks("test_dcp_multimesh.py", TWO_MESH_MGD, dict(os.environ), str(tmp_path))
+    _run_module_on_ranks("test_dcp_multimesh.py", TWO_MESH_MGD, dict(os.environ), str(tmp_path))
+
+
+@pytest.mark.galaxy
+@pytest.mark.timeout(MODULE_TIMEOUT_S + 60)
+def test_the_training_ranks_module_passes_on_three_ranks(tmp_path, release_metal_env, skip_if_host_too_small):
+    """The test_dcp_training_ranks module, whole: three ranks, one alone on a [1, 2] mesh and two sharing a [1, 4]
+    mesh, saving and loading on the ranks each test lists while the others do something else."""
+    skip_if_host_too_small((6,), "the three-rank module")
+    release_metal_env()
+    _run_module_on_ranks("test_dcp_training_ranks.py", THREE_RANK_MGD, dict(os.environ), str(tmp_path), ranks=3)
 
 
 @pytest.mark.timeout(MODULE_TIMEOUT_S + 60)
@@ -273,7 +285,7 @@ def test_the_uneven_load_failure_module_passes_on_two_ranks(tmp_path, release_me
     skip_if_host_too_small((4,), "the uneven-failure module")
     release_metal_env()
     mgd = os.path.join(os.environ.get("TT_METAL_HOME", os.getcwd()), DUAL_RANK_MGD)
-    _run_module_on_two_ranks("test_dcp_multirank_uneven_failure.py", mgd, dict(os.environ), str(tmp_path))
+    _run_module_on_ranks("test_dcp_multirank_uneven_failure.py", mgd, dict(os.environ), str(tmp_path))
 
 
 def test_non_finite_values_fail_the_comparison_on_either_side():

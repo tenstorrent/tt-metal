@@ -163,7 +163,7 @@ class Index:
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),
-            world=dict(value["world"]),
+            world=_checked_world(value["world"]),
             files=files,
             entries=entries,
             scalars=scalars,
@@ -560,6 +560,14 @@ def _refuse_staging(directory: str) -> None:
         raise IncompleteCheckpointError(
             f"{directory} is a staging directory; it becomes a checkpoint only when its save is finalized"
         )
+
+
+def _checked_world(world) -> dict:
+    """The index's record of the saving group, which ``load`` reads the group size of."""
+    size = world["group_size"]
+    if type(size) is not int or size < 1:
+        raise ValueError(f"the saving group's size is {size!r}, not a positive int")
+    return dict(world)
 
 
 def read_index(directory: str) -> Index:
