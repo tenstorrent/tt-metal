@@ -164,7 +164,8 @@ def generate_eltwise_unary_datacopy_combinations(
     return combinations
 
 
-# Float32 reaches SrcA as Tf32 (32-bit Dest) or Float16_b (16-bit Dest). Quasar has no Bfp8_b.
+# Float32 reaches the copied source register (SrcA for A2D, SrcB for B2D) as Tf32 (32-bit Dest)
+# or Float16_b (16-bit Dest). Quasar has no Bfp8_b.
 DATACOPY_FORMATS = (
     input_output_formats(
         [
@@ -310,8 +311,8 @@ def test_eltwise_unary_datacopy_quasar(
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
-        # The kernel always unpacks into SrcA/SrcB and copies with the FPU, so even a
-        # 32-bit input at dest_acc=Yes (where unpacks_to_dest() says Dest) goes through SrcA.
+        # The kernel always unpacks into SrcA (A2D) or SrcB (B2D) and copies with the FPU, so even
+        # a 32-bit input at dest_acc=Yes (where unpacks_to_dest() says Dest) goes through SrcA/SrcB.
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
