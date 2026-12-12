@@ -1266,12 +1266,33 @@ Conv2dConfig determine_conv_config_for_auto_shard(
         padding,
         input_datatype,
         output_datatype);
+    const bool conv_is_1d_depthwise =
+        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
+
+    // 1d depthwise convs use kernels that only handle height sharding. Reject an explicit or pre-sharded
+    // non-height layout here, before the early return below, instead of letting those kernels hang.
+    if (conv_is_1d_depthwise) {
+        TT_FATAL(
+            !conv_config.shard_layout.has_value() ||
+                conv_config.shard_layout.value() == TensorMemoryLayout::HEIGHT_SHARDED,
+            "1D depthwise convs support only HEIGHT_SHARDED input; got conv_config.shard_layout {}",
+            conv_config.shard_layout.value());
+        const bool will_reshard_to_height =
+            conv_config.shard_layout == TensorMemoryLayout::HEIGHT_SHARDED &&
+            (conv_config.reshard_if_not_optimal ||
+             (conv_config.override_sharding_config && conv_config.core_grid.has_value()));
+        TT_FATAL(
+            !input_memory_config.has_value() || !input_memory_config.value().is_sharded() ||
+                input_memory_config.value().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
+                will_reshard_to_height,
+            "1D depthwise convs support only HEIGHT_SHARDED input; got an input sharded with layout {}",
+            input_memory_config.value().memory_layout());
+    }
+
     if ((input_memory_config.has_value() && input_memory_config.value().is_sharded()) ||
         conv_config.shard_layout.has_value()) {
         return conv_config;
     }
-    const bool conv_is_1d_depthwise =
-        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
 
     auto get_l1_usage_for_sharding = [&](TensorMemoryLayout shard_layout, const Conv2dConfig& conv_config) {
         return calculate_L1_usage_for_conv_op(
