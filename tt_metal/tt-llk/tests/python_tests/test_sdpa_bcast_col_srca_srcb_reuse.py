@@ -31,6 +31,12 @@
 # different function of the inputs (DEST-to-DEST scale-by-(1+P) vs a two-operand-tile SrcA stream), so there is no
 # common golden to factor out.
 #
+# The op template is swept: ELWSUB (the softmax max-subtract in compute_sdpa_chunk) carries acc_to_dest == 0 like the
+# production call, so it OVERWRITES rather than accumulates: out[d, c] = X[d, c] - P[d % 8, 0]. ELWMUL is the output
+# correction above. num_tiles is the number of MOP runs, each covering the next 16 contiguous DEST rows with the same
+# 8 scales: num_tiles 1 is one 16x16 face, 4 and 8 (production chunk widths) seed X as one or two 4-face tiles so the
+# 16 * num_tiles rows are contiguous. Both 16- and 32-bit DEST are covered.
+#
 # Blackhole-only (@blackhole_only): the primitive headers live under the Blackhole experimental/ tree.
 
 import torch
@@ -41,6 +47,7 @@ from helpers.golden_generators import EltwiseBinaryGolden
 from helpers.llk_params import (
     DestAccumulation,
     MathFidelity,
+    MathOperation,
     PerfRunType,
     format_dict,
 )
@@ -51,7 +58,9 @@ from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATH_OP,
     NUM_FACES,
+    SDPA_BCAST_NUM_TILES,
     TILE_COUNT,
 )
 from helpers.tile_constants import FACE_C_DIM, MAX_FACE_R_DIM
@@ -60,16 +69,40 @@ from helpers.utils import passed_test, result_tensor
 # BF16 operands with the fidelity modes accepted by the SDPA correction selector.
 SDPA_FORMATS = input_output_formats([DataFormat.Float16_b])
 
-# One 16x16 DEST face per tile (see the geometry note above).
-NUM_FACES_HOST = 1
-TILE_DIMS = [MAX_FACE_R_DIM, FACE_C_DIM]
 # The op's 8 logical rows; dest rows r and r + 8 share the scale from P dest row r.
 LOGICAL_ROWS = 8
+# MOP runs per call: 1 plus the chunk widths 4 and 8 compute_sdpa_chunk instantiates.
+SDPA_TILE_COUNTS = [1, 4, 8]
+# Host tile geometry per num_tiles: one 16x16 face per MOP run, packed into tiles of up to 4 faces so the seeded X
+# is contiguous in DEST.
+SDPA_TILE_DIMS = {1: [16, 16], 4: [32, 32], 8: [32, 32]}
+
+
+def _fidelities(mathop):
+    # Fidelity phases exist only for ELWMUL; ELWSUB takes the LoFi MOP.
+    return list(MathFidelity) if mathop == MathOperation.Elwmul else [MathFidelity.LoFi]
+
+
+def _cancellation_modes(mathop):
+    # The cancellation stimuli model the O + O * (corr - 1) correction, i.e. ELWMUL only.
+    return [False, True] if mathop == MathOperation.Elwmul else [False]
+
+
+SDPA_BCAST_COL_SRCA_SRCB_REUSE_SWEEP = dict(
+    formats=SDPA_FORMATS,
+    mathop=[MathOperation.Elwsub, MathOperation.Elwmul],
+    math_fidelity=_fidelities,
+    num_tiles=SDPA_TILE_COUNTS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
 
 
 def _run_sdpa_bcast_col_srca_srcb_reuse(
     formats,
+    mathop,
     math_fidelity,
+    num_tiles,
+    dest_acc,
     cancellation,
     boot_mode=BootMode.DEFAULT,
     *,
@@ -84,17 +117,20 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
         run_types = [PerfRunType.L1_TO_L1]
 
     torch_format = format_dict[formats.output_format]
-    tile_cnt = 1
+    tile_dims = SDPA_TILE_DIMS[num_tiles]
+    num_faces = tile_dims[0] * tile_dims[1] // (MAX_FACE_R_DIM * FACE_C_DIM)
+    tile_cnt = num_tiles // num_faces
+    dest_rows = num_tiles * MAX_FACE_R_DIM
 
-    # buffer_A = X, the tile the op scales in place. buffer_B = P, the column source; only column 0 of each of its
+    # buffer_A = X, the tiles the op updates in place. buffer_B = P, the column source; only column 0 of each of its
     # first 8 dest rows is read (that is what MOVD2B latches into SrcB and SRCB_BCAST_COL fans across the row).
-    # A single 16x16 face means no tilize step is needed: face-major and row-major coincide.
+    # The op is row-wise over DEST, so both buffers are handled as raw face-major data in DEST-row order: no tilize.
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
-        input_dimensions_A=TILE_DIMS,
+        input_dimensions_A=[tile_dims[0] * tile_cnt, tile_dims[1]],
         stimuli_format_B=formats.input_format,
-        input_dimensions_B=TILE_DIMS,
-        tile_dimensions=TILE_DIMS,
+        input_dimensions_B=tile_dims,
+        tile_dimensions=tile_dims,
     )
 
     if cancellation:
@@ -105,7 +141,7 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
         signs = torch.where(columns % 2 == 0, 1, -1)
         src_A = (
             ((8 + (columns + 1) / 16) * signs)
-            .expand(MAX_FACE_R_DIM, FACE_C_DIM)
+            .expand(dest_rows, FACE_C_DIM)
             .contiguous()
             .flatten()
             .to(torch_format)
@@ -114,37 +150,44 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
             [0, 1 / 256, 1 / 128, 1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4],
             dtype=torch_format,
         )
-        src_B = torch.zeros_like(src_A).reshape(MAX_FACE_R_DIM, FACE_C_DIM)
+        src_B = torch.zeros(tile_dims[0] * tile_dims[1], dtype=torch_format).reshape(
+            -1, FACE_C_DIM
+        )
         src_B[:LOGICAL_ROWS, 0] = correction - 1
         src_B = src_B.flatten()
 
-    # Golden, in the same flat DEST-row order the packer writes back. The op's ELWMUL carries CLR_NONE and
+    # Golden, in the same flat DEST-row order the packer writes back. ELWSUB (acc_to_dest == 0) overwrites:
+    #   out[d, c] = X[d, c] - P[d % 8, 0]
+    # The op's ELWMUL carries CLR_NONE and
     # accumulates into DEST while SrcA is a copy of DEST, so what the hardware computes is
     #   out[d, c] = X[d, c] + X[d, c] * P[d % 8, 0]
     # rather than the algebraically equal X * (1 + P): only the PRODUCT goes through the FPU, so only the
     # product carries fidelity masking (LoFi uses 5 SrcA mantissa bits and 7 SrcB bits). The column repeats
     # every 8 dest rows because srcb.incr == 0 across the MOP's two 8-row chunks.
-    x = src_A.reshape(MAX_FACE_R_DIM, FACE_C_DIM).to(torch_format)
-    p_col0 = src_B.reshape(MAX_FACE_R_DIM, FACE_C_DIM).to(torch_format)[
-        :LOGICAL_ROWS, 0
-    ]
+    x = src_A.reshape(dest_rows, FACE_C_DIM).to(torch_format)
+    p_col0 = src_B.reshape(-1, FACE_C_DIM).to(torch_format)[:LOGICAL_ROWS, 0]
     bcast_col = (
-        p_col0.repeat(MAX_FACE_R_DIM // LOGICAL_ROWS)
-        .reshape(MAX_FACE_R_DIM, 1)
-        .expand(MAX_FACE_R_DIM, FACE_C_DIM)
+        p_col0.repeat(dest_rows // LOGICAL_ROWS)
+        .reshape(dest_rows, 1)
+        .expand(dest_rows, FACE_C_DIM)
     )
     # Follow the dest-reuse golden in test_eltwise_binary: mask the original
     # operands for each fidelity phase. Accumulate into the seed before the
     # final output cast; rounding the product to BF16 first loses cancellation.
     # Instantiate directly because compile-producer replaces registered goldens
     # with a dummy that does not implement fidelity masking.
-    binary_golden = EltwiseBinaryGolden()
-    golden_tensor = x.flatten().to(torch.float32)
-    for phase in range(max(1, math_fidelity.value)):
-        a, b = binary_golden._apply_fidelity_masking(
-            formats.input_format, x.flatten(), bcast_col.flatten(), phase
+    if mathop == MathOperation.Elwsub:
+        golden_tensor = x.flatten().to(torch.float32) - bcast_col.flatten().to(
+            torch.float32
         )
-        golden_tensor += a.to(torch.float32) * b.to(torch.float32)
+    else:
+        binary_golden = EltwiseBinaryGolden()
+        golden_tensor = x.flatten().to(torch.float32)
+        for phase in range(max(1, math_fidelity.value)):
+            a, b = binary_golden._apply_fidelity_masking(
+                formats.input_format, x.flatten(), bcast_col.flatten(), phase
+            )
+            golden_tensor += a.to(torch.float32) * b.to(torch.float32)
     golden_tensor = golden_tensor.to(torch_format)
 
     configuration = create_test_or_perf_config(
@@ -156,9 +199,11 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
             "formats": formats,
             "templates": [
                 MATH_FIDELITY(math_fidelity),
+                MATH_OP(mathop=mathop),
+                SDPA_BCAST_NUM_TILES(sdpa_bcast_num_tiles=num_tiles),
                 # The addrmod SETC16 requires a compile-time face count. The MOP's
                 # separate fixed inner-loop count remains in the C++ driver.
-                NUM_FACES(NUM_FACES_HOST, NUM_FACES_HOST, NUM_FACES_HOST),
+                NUM_FACES(num_faces, num_faces, num_faces),
             ],
             "runtimes": [
                 TILE_COUNT(tile_cnt),
@@ -173,12 +218,12 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
                 tile_count_A=tile_cnt_A,
                 tile_count_B=tile_cnt_B,
                 tile_count_res=tile_cnt,
-                num_faces=NUM_FACES_HOST,
+                num_faces=num_faces,
                 face_r_dim=MAX_FACE_R_DIM,
-                tile_dimensions=TILE_DIMS,
+                tile_dimensions=tile_dims,
                 use_dense_tile_dimensions=True,
             ),
-            "dest_acc": DestAccumulation.No,
+            "dest_acc": dest_acc,
         },
     )
 
@@ -197,19 +242,24 @@ def _run_sdpa_bcast_col_srca_srcb_reuse(
 
 @blackhole_only
 @parametrize(
-    formats=SDPA_FORMATS,
-    math_fidelity=list(MathFidelity),
-    cancellation=runtime([False, True]),
+    **SDPA_BCAST_COL_SRCA_SRCB_REUSE_SWEEP,
+    cancellation=runtime(_cancellation_modes),
 )
 def test_sdpa_bcast_col_srca_srcb_reuse(
     formats,
+    mathop,
     math_fidelity,
+    num_tiles,
+    dest_acc,
     cancellation,
     boot_mode=BootMode.DEFAULT,
 ):
     _run_sdpa_bcast_col_srca_srcb_reuse(
         formats,
+        mathop,
         math_fidelity,
+        num_tiles,
+        dest_acc,
         cancellation,
         boot_mode,
     )

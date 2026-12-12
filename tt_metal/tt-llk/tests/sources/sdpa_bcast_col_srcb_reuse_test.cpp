@@ -70,6 +70,9 @@ static constexpr DstSync DST_SYNC = DstSync::SyncHalf;
 // NUM_TILES is the MOP's outer-loop count (SDPA_BCAST_NUM_TILES from the build header): one llk_unpack_A call walks
 // this many tiles and the math MOP writes them to DEST[DST_INDEX ..]; 2 is what reaches the MOP's last_inner_loop slot.
 static constexpr std::uint32_t NUM_TILES = SDPA_BCAST_NUM_TILES;
+// SDPA_BCAST_DENSE places the two-face output tiles 32 DEST rows apart instead of 64 (the SDPA tail's dense mode);
+// the packer's tile W-stride is halved to match.
+static constexpr bool DENSE              = SDPA_BCAST_DENSE;
 static constexpr std::uint32_t SRC_INDEX = 0;
 static constexpr std::uint32_t DST_INDEX = 0;
 
@@ -197,7 +200,7 @@ static inline void run_math_iteration(const FormatConfig& formats, const ckernel
     _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(tensor_shape, formats.math);
     _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en>(SRC_INDEX, formats.math, formats.math, tensor_shape);
     _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DST_SYNC, is_fp32_dest_acc_en>(SRC_INDEX + 1, formats.math, formats.math, tensor_shape);
-    _llk_math_sdpa_bcast_col_srcb_reuse_init_<SDPA_OP, NUM_TILES, SDPA_FIDELITY>(num_faces);
+    _llk_math_sdpa_bcast_col_srcb_reuse_init_<SDPA_OP, NUM_TILES, SDPA_FIDELITY, DENSE>(num_faces);
     _llk_math_sdpa_bcast_col_srcb_reuse_preamble_<DST_SYNC, is_fp32_dest_acc_en, CLEAR_DEST>();
     _llk_math_sdpa_bcast_col_srcb_reuse_<SDPA_OP, NUM_TILES, DST_SYNC, is_fp32_dest_acc_en, SDPA_FIDELITY, CLEAR_DEST>(DST_INDEX);
     _llk_math_sdpa_bcast_col_srcb_reuse_postamble_();
@@ -293,6 +296,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, TEST_FACE_R_DIM, TILE_C_DIM, num_faces, true /* partial_face */);
         _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_<DST_SYNC, is_fp32_dest_acc_en>();
+        if constexpr (DENSE)
+        {
+            // Same stride the SDPA tail sets for dense packing, in the pack_src datum size set_packer_strides uses.
+            cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>((TILE_NUM_FACES / 2) * FACE_C_DIM * FACE_R_DIM * datum_size_in_bytes(formats.pack_src));
+        }
         PROFILER_SYNC();
     }
     {
