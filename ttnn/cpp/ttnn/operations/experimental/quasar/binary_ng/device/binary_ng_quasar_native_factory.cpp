@@ -556,17 +556,13 @@ ProgramArtifacts create_native_artifacts(
     // borrows a's tile geometry. ---
     const DataType a_dtype = a.dtype();
     const DataType b_dtype =
-        is_scalar ? ((op.is_sfpu && !is_block_float(a_dtype)) ? a_dtype : DataType::BFLOAT16) : b_opt->dtype();
+        is_scalar ? native_scalar_dtype(op.is_sfpu, a_dtype) : b_opt->dtype();
     const DataType c_dtype = c.dtype();
     const tt::DataFormat a_df = datatype_to_dataformat_converter(a_dtype);
     const tt::DataFormat b_df = datatype_to_dataformat_converter(b_dtype);
     const tt::DataFormat c_df = datatype_to_dataformat_converter(c_dtype);
     // The DST mode, as in the descriptor factory. It sets the compute batch: a 32-bit DST section holds half the tiles.
-    const bool fp32_dest_acc_en = c_df == tt::DataFormat::UInt32 || c_df == tt::DataFormat::Int32 ||
-                                  c_df == tt::DataFormat::Float32 || a_df == tt::DataFormat::Float32 ||
-                                  b_df == tt::DataFormat::Float32 ||
-                                  (a_df == tt::DataFormat::Int32 && b_df == tt::DataFormat::Int32) ||
-                                  (a_df == tt::DataFormat::UInt32 && b_df == tt::DataFormat::UInt32);
+    const bool fp32_dest_acc_en = native_dst_32bit(a_df, b_df, c_df);
     const tt::tt_metal::Tile a_tile = a.tensor_spec().tile();
     const tt::tt_metal::Tile b_tile = is_scalar ? a_tile : b_opt->tensor_spec().tile();
     const tt::tt_metal::Tile c_tile = c.tensor_spec().tile();
@@ -853,8 +849,9 @@ ProgramArtifacts create_native_artifacts(
     // capacity = num_entries / max(producers, consumers) is what reaches the credit register, so the
     // knob is PER-THREAD and num_entries is derived. A global depth is meaningless: depth 2 is illegal
     // at R=4 (must divide by max(R,C)) and depth 4 at R=C=4 gives capacity 1, i.e. no double buffering.
-    const uint32_t in_entries = cfg.entries_per_thread * in_producers_consumers;
-    const uint32_t out_entries = cfg.entries_per_thread * out_producers_consumers;
+    const NativeRingEntries ring_entries = native_ring_entries(cfg);
+    const uint32_t in_entries = ring_entries.in;
+    const uint32_t out_entries = ring_entries.out;
     // threshold and num_entries_per_txn_id are uint8_t with NO guard, and the only TT_FATAL there checks
     // divisibility, which 0 % anything == 0 passes. num_txn_ids falls back to 1 when no n in [2,4]
     // divides, so the cliff is at 255 entries -- not 510 as a "num_txn_ids >= 2" assumption would suggest.
@@ -880,8 +877,8 @@ ProgramArtifacts create_native_artifacts(
     // A borrowed ring is the first tiles of the anchor's shard or slice, which divide by the ring's
     // max(producers, consumers) as the DFB host asserts, so the reader's publish fills each counter exactly.
     // Every borrowed operand holds the anchor's tile count.
-    const uint32_t a_entries = value_a ? compute_threads : (a_borrowed ? c_main_tiles : in_entries);
-    const uint32_t b_entries = value_b ? compute_threads : (b_borrowed ? c_main_tiles : in_entries);
+    const uint32_t a_entries = value_a ? ring_entries.value : (a_borrowed ? c_main_tiles : in_entries);
+    const uint32_t b_entries = value_b ? ring_entries.value : (b_borrowed ? c_main_tiles : in_entries);
     const uint32_t c_entries = c_borrowed ? c_main_tiles : out_entries;
 
     // The FPU kernel expands a ROW operand into its staging ring; the SFPU kernel expands it straight into DST.

@@ -938,8 +938,56 @@ NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves
     return config;
 }
 
+bool native_dst_32bit(tt::DataFormat a, tt::DataFormat b, tt::DataFormat c) {
+    using tt::DataFormat;
+    return c == DataFormat::UInt32 || c == DataFormat::Int32 || c == DataFormat::Float32 || a == DataFormat::Float32 ||
+           b == DataFormat::Float32 || (a == DataFormat::Int32 && b == DataFormat::Int32) ||
+           (a == DataFormat::UInt32 && b == DataFormat::UInt32);
+}
+
+DataType native_scalar_dtype(bool is_sfpu, DataType a) {
+    return (is_sfpu && !is_block_float(a)) ? a : DataType::BFLOAT16;
+}
+
+NativeRingEntries native_ring_entries(const NativeConfig& config) {
+    return {
+        .in = config.entries_per_thread * std::max(config.reader_threads, config.compute_threads),
+        .out = config.entries_per_thread * std::max(config.compute_threads, config.writer_threads),
+        .value = config.compute_threads};
+}
+
+uint64_t native_tensor_scalar_ring_bytes(
+    const NativeTuning& tuning, BinaryOpType op, DataType dtype, const tt::tt_metal::Tile& tile) {
+    const bool is_sfpu = utils::is_binary_sfpu_op(op, dtype, dtype);
+    const tt::DataFormat df = datatype_to_dataformat_converter(dtype);
+    const tt::DataFormat scalar_df = datatype_to_dataformat_converter(native_scalar_dtype(is_sfpu, dtype));
+    const NativeConfig config = resolve_native_config(
+        tuning,
+        {.inputs = true,
+         .output = true,
+         .dst_slots_per_tile = is_sfpu ? kNativeSfpuDstSlots : kNativeFpuDstSlots,
+         .dst_32bit = native_dst_32bit(df, scalar_df, df)});
+    const NativeRingEntries entries = native_ring_entries(config);
+    return static_cast<uint64_t>(tile.get_tile_size(df)) * (entries.in + entries.out) +
+           static_cast<uint64_t>(tile.get_tile_size(scalar_df)) * entries.value;
+}
+
 std::string describe_native_value(const NativeKnob& knob, uint32_t value) {
     return fmt::format("{} ({})", value, knob.env.has_value() ? knob.name : "rule");
+}
+
+bool native_env_at_default() {
+    const auto is_set = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0';
+    };
+    const char* native = std::getenv("TTNN_QSR_NATIVE");
+    if (is_set("TTNN_QSR_NATIVE") && std::string_view(native) != "1") {
+        return false;
+    }
+    const NativeTuning names;
+    return !is_set("TTNN_QSR_IMPLICIT_SYNC") &&
+           std::ranges::none_of(names.knobs(), [&](const NativeKnob* knob) { return is_set(knob->name); });
 }
 
 const NativeTuning& native_tuning() {
@@ -998,11 +1046,7 @@ const NativeTuning& native_tuning() {
         // Only when enabled: with the native path off nothing reads these, so an unconditional throw
         // would have no protective value and would kill the fallback reference arm.
         if (!t.enabled) {
-            const bool any_knob_set = t.implicit_sync || t.reader_threads.env.has_value() ||
-                                      t.compute_threads.env.has_value() || t.writer_threads.env.has_value() ||
-                                      t.entries_per_thread.env.has_value() || t.dm_batch.env.has_value() ||
-                                      t.tiles_per_cycle.env.has_value();
-            if (any_knob_set) {
+            if (t.any_knob_set()) {
                 log_warning(
                     tt::LogOp,
                     "TTNN_QSR_* tuning knobs are set but TTNN_QSR_NATIVE=0 turns the native factory off, so they "
