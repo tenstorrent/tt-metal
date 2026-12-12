@@ -421,10 +421,13 @@ PERF_TEST_SCHEMAS = {
             "sign_magnitude",
             "tile_cnt",
             "unpack_to_dest",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_eltwise_binary_sfpu": "perf_eltwise_binary_sfpu"},
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_mul_scalar_block": {
         "version": 1,

@@ -263,7 +263,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
                     }
                 }
             }
@@ -301,7 +301,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile);
+                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
                     }
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
