@@ -100,7 +100,7 @@ struct alignas(256) StreamState {
     uint8_t stream_mode;  // 1 = MoE scatter, 2 = PrefetcherPipe
     bool all_issued;
     uint8_t stream_noc;    // NIU index for CMD_STREAM posted writes & SENT atomics (0 on noc0; 0 or 1 on noc1)
-    uint8_t dma_read_cap;  // clamped to 1..4 in load_stream_desc() (0 in desc -> 4)
+    uint8_t dma_read_cap;  // 1..4 in load_stream_desc() (0 in desc -> auto for Pipe, 4 for MoE)
     union {
         struct {
             uint32_t loads_addr;
@@ -356,6 +356,7 @@ __attribute__((noinline)) void load_stream_desc(StreamState& st, uint32_t slot, 
         }
 
         uint32_t mc = 1u;
+        uint32_t eff_chunk = 0u;
         if (!is_krow && blk <= abi::CHUNK_SIZE) {
             mc = 0u;
             for (uint32_t rem = abi::CHUNK_SIZE; rem >= blk; rem -= blk) {
@@ -370,8 +371,30 @@ __attribute__((noinline)) void load_stream_desc(StreamState& st, uint32_t slot, 
             if (mc == 0u) {
                 mc = 1u;
             }
+            const uint32_t cap_blocks =
+                (st.desc.total_blocks > 0u && st.desc.total_blocks < mc) ? st.desc.total_blocks : mc;
+            eff_chunk = soft_mul(cap_blocks, blk);
+        } else {
+            const uint32_t unit = is_krow ? st.pipe.krow_row_bytes : blk;
+            if (unit <= abi::CHUNK_SIZE) {
+                eff_chunk = unit;
+            } else {
+                uint32_t rem = 0u;
+                const uint32_t q = soft_divmod(unit, abi::CHUNK_SIZE, rem);
+                const uint32_t n_sub = q + (rem != 0u ? 1u : 0u);
+                eff_chunk = soft_divmod(unit + n_sub - 1u, n_sub, rem);
+            }
         }
         st.desc.max_coalesce = static_cast<uint16_t>(mc);
+        // Reserve >= 2 BounceArena slots for in-flight NoC writes when caller leaves dma_read_cap == 0 (auto).
+        if (raw_cap == 0u && eff_chunk > 0u) {
+            const uint32_t aligned = align_power_of_2(eff_chunk, DRAM_ALIGNMENT);
+            uint32_t slots = 0u;
+            for (uint32_t rem = l1::BOUNCE_BUFFER_SIZE; rem >= aligned && slots < 6u; rem -= aligned) {
+                ++slots;
+            }
+            st.dma_read_cap = static_cast<uint8_t>((slots > 2u) ? (slots - 2u) : 1u);
+        }
         st.pipe.next_r = 0u;
         st.pipe.done_recv = 0u;
         st.pipe.sub_state = (applied_entry == blk) ? PIPE_SUB_RUN : PIPE_SUB_RESIZE;
