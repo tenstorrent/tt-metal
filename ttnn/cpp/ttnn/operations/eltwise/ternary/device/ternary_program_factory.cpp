@@ -635,8 +635,10 @@ bool uses_fp32_dest(
     const TernaryDeviceOperation::tensor_args_t& tensor_args,
     const TernaryDeviceOperation::tensor_return_value_t& output) {
     const auto& [predicate_tensor, value_true_tensor, value_false_tensor, optional_output_tensor] = tensor_args;
+    // UINT8 and INT8 operands also need a 32-bit Dest: a 16-bit Dest truncates the unpacked integers.
     const auto is_32bit = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
+        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+               dtype == DataType::UINT8 || dtype == DataType::INT8;
     };
     return is_32bit(output.dtype()) || is_32bit(predicate_tensor.dtype()) ||
            (value_true_tensor.has_value() && is_32bit(value_true_tensor->dtype())) ||
@@ -1510,15 +1512,23 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
     // ---- Compute Kernel ----
     // Any 32-bit operand needs a 32-bit Dest: a 32-bit input DFB is unpacked with UnpackToDest below,
     // and that lands corrupted in a Dest configured for 16-bit datums.
+    // 8-bit integer operands need the same treatment. An 8-bit CB is unpacked into a 16-bit Datum when
+    // Dest is 16-bit, but the where/lerp/addcmul/addcdiv SFPU variants that an 8-bit dtype selects read
+    // and write those Datums 32 bits at a time, so the operand lanes come back as zero (ttnn.where with
+    // UINT8 predicate/values returned all-zero results before this). The unary and typecast factories
+    // already force a 32-bit Dest for 8-bit int dtypes; uses_fp32_dest does the same here.
     auto is_32bit_format = [](tt::DataFormat format) {
         return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
     };
     bool fp32_dest_acc_en = CMAKE_UNIQUE_NAMESPACE::uses_fp32_dest(tensor_args, output);
 
-    // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  Every other DFB
-    // has no entry and takes the default path through SrcA / SrcB.
+    // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  So does an 8-bit
+    // integer DFB (Int8 or UInt8): fp32_dest_acc_en is always set for it above, and the SrcA path would
+    // load Int8 as sign-magnitude, which has no -128 (an int32 predicate with int8 values returned 0 for
+    // every -128).  Every other DFB has no entry and takes the default path through SrcA / SrcB.
     auto is_32bit_dtype = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
+        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
+               dtype == DataType::INT8 || dtype == DataType::UINT8;
     };
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
 
@@ -1548,8 +1558,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         }
     }
 
-    // Output DFB
-    if (is_32bit_dtype(output.dtype())) {
+    // Output DFB (an 8-bit output is packed from Dest, so only the 32-bit dtypes get an entry)
+    if (output.dtype() == DataType::FLOAT32 || output.dtype() == DataType::INT32 ||
+        output.dtype() == DataType::UINT32) {
         unpack_modes.emplace(OUT_DFB, UnpackMode::UnpackToDest);
     }
 
@@ -1593,9 +1604,8 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
             kernel_defines["BCAST_C"] = (broadcast_type == TernaryBroadcastType::SCALAR_B_BCAST) ? "1" : "0";
         }
     }
-    // The SFPU variant must match the Dest layout: Float16_b variants access only the low 16 bits of each Dest word,
-    // so once another operand has put Dest in 32-bit mode a 16-bit predicate selects the Float32 variant. That holds
-    // for every floating-point predicate, and for where with any 16-bit predicate.
+    // Float16_b variants access only the low 16 bits of each Dest word. Where uses the Float32 variant
+    // to move full 32-bit words when the predicate has no dedicated 32-bit variant, including INT8 and UINT8.
     auto sfpu_dtype = predicate_tensor.dtype();
     if (fp32_dest_acc_en && !is_32bit_format(predicate_data_format) &&
         (is_floating_point(predicate_tensor.dtype()) || operation_attributes.ternary_op_type == TernaryOpType::WHERE)) {

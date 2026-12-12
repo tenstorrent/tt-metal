@@ -109,7 +109,8 @@ inline bool is_integer_dtype(DataType dtype) {
 // so anything not listed here must be rejected before dispatch.
 std::span<const DataType> supported_dtypes(TernaryOpType op_type) {
     using enum DataType;
-    static constexpr std::array where_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8};
+    static constexpr std::array where_dtypes{
+        BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT32, UINT16, UINT8, INT8};
     // The LERP kernel has no UINT32 path: a UINT32 dispatch compiles but returns zeros.
     static constexpr std::array lerp_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B, INT32, UINT16, UINT8};
     static constexpr std::array addcmul_dtypes{BFLOAT16, FLOAT32, BFLOAT8_B, INT32, UINT32};
