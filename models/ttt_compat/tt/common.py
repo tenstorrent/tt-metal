@@ -855,7 +855,11 @@ def get_base_model_name(model_name: str) -> str:
         return "Phi-4"
     # Remove the suffix after B- (case insensitive), e.g. "Llama-3.1-70B-Instruct" -> "Llama-3.1-70B"
     match = re.search(r"(.*?\d+[bB])-", model_name)
-    return match.group(1) if match else model_name
+    name = match.group(1) if match else model_name
+    # Mistral Small 3.2 is a minor instruct refresh; reuse the 3.1 multimodal port.
+    if name == "Mistral-Small-3.2-24B":
+        name = "Mistral-Small-3.1-24B"
+    return name
 
 
 def get_hf_model_name(model_path: str) -> str:
