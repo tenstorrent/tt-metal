@@ -73,6 +73,13 @@ class InMemoryDataloader(TTMLDataloader):
         self._epoch += 1
         self._position = 0
 
+    @property
+    def epoch(self) -> int:
+        """The 0-based epoch of the last batch it yielded (before the first, of the next one). It moves on only when
+        an iteration runs out, so the last batch of an epoch still counts as that epoch's; ``get_state_dict`` saves
+        it with the position."""
+        return self._epoch
+
     def get_state_dict(self) -> dict:
         return {"seed": self.seed, "epoch": self._epoch, "position": self._position}
 
