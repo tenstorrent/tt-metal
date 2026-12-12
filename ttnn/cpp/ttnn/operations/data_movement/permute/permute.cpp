@@ -122,9 +122,8 @@ ttnn::Tensor permute_impl(
     bool bfloat8_supported = wh || cn || cnwh;
     // Only the WH and CN kernels handle block-float tiles, so bfloat8_b and bfloat4_b go through bfloat16 elsewhere.
     const DataType input_dtype = formatted_input_tensor.dtype();
-    bool typecast =
-        (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
-        !a.is_sharded();
+    bool typecast = (input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported &&
+                    !a.is_sharded();
     formatted_input_tensor =
         typecast ? ttnn::typecast(formatted_input_tensor, DataType::BFLOAT16) : formatted_input_tensor;
 
@@ -177,6 +176,14 @@ ttnn::Tensor permute_impl(
             output = transpose_hc(formatted_input_tensor, output_mem_config);
         } else if (N == 1 && C == 0 && H == 2 && W == 3) {
             output = transpose_cn(formatted_input_tensor);
+        } else if (
+            N == 0 && C == 2 && H == 3 && W == 1 && formatted_input_tensor.layout() == Layout::TILE &&
+            formatted_input_tensor.dtype() == DataType::FLOAT32 &&
+            formatted_input_tensor.logical_shape()[1] >= tt::constants::TILE_WIDTH &&
+            formatted_input_tensor.logical_shape()[-1] == formatted_input_tensor.padded_shape()[-1]) {
+            // NCHW -> NHWC as transpose(1, 2) then transpose(-2, -1): both move whole tiles, while the generic tiled
+            // permute kernel moves every tile as 32 B face lines.
+            output = transpose_wh(transpose_hc(formatted_input_tensor), output_mem_config);
         } else {
             output = prim_permute(formatted_input_tensor);
         }
