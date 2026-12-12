@@ -1150,13 +1150,38 @@ struct RouterStateManager {
 };
 
 // An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
-// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
+// (fabric_telemetry_msgs.h), from which the host takes the block's size and field offsets.
 using ::InterDomainCommand;
 using ::InterDomainRouterControl;
 using ::InterDomainState;
-static_assert(sizeof(InterDomainRouterControl) == 80);
+
+// A host request, as InterDomainRouterControl::command holds it: bits 7..0 the InterDomainCommand, bits 31..8 a request
+// number. The host makes a request by one 4-byte store of a word whose number is one above the number of the word it
+// replaces.
+constexpr InterDomainCommand inter_domain_command_of(std::uint32_t request) {
+    return static_cast<InterDomainCommand>(request & 0xFFu);
+}
+constexpr std::uint32_t inter_domain_request_number(std::uint32_t request) { return request >> 8; }
+// The request word for `command` that replaces the request word `replaced`.
+constexpr std::uint32_t next_inter_domain_request(std::uint32_t replaced, InterDomainCommand command) {
+    return ((inter_domain_request_number(replaced) + 1) << 8) | static_cast<std::uint32_t>(command);
+}
+// A request is pending while the router has not finished it: the request word differs from command_ack.
+constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t command_ack) {
+    return command != command_ack;
+}
+
+static_assert(sizeof(InterDomainRouterControl) == 144);
+static_assert(offsetof(InterDomainRouterControl, command) == 0);
+static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker_count) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker_payload) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) % 16 == 0);
+static_assert(
+    offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
+static_assert(offsetof(InterDomainRouterControl, split_enabled) % 16 == 0);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use

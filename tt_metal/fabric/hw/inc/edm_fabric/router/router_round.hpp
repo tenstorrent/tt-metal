@@ -56,10 +56,34 @@ FORCE_INLINE bool terminating() {
 FORCE_INLINE volatile tt_l1_ptr InterDomainRouterControl* inter_domain_control() {
     return reinterpret_cast<volatile tt_l1_ptr InterDomainRouterControl*>(inter_domain_ctrl_addr);
 }
+
+constexpr bool is_teardown_master = MY_ERISC_ID == 0 || NUM_ACTIVE_ERISCS == 1;  // a single ERISC may be ERISC 1
+
+// Inter-domain, in SERVICE_TRAFFIC: the request word this ERISC serves, set at the start of the service (the finished
+// CONNECT request) and by ends_service.
+uint32_t served_request;
+
+// A request word newer than served_request: true for DISCONNECT and FORCE_DISCONNECT. Any other request, an ABORT or
+// NONE whose connect is over, is finished by the teardown master (the one writer of command_ack) and served from then
+// on.
+__attribute__((noinline, cold)) bool ends_service(uint32_t request) {
+    const InterDomainCommand command = inter_domain_command_of(request);
+    if (command == InterDomainCommand::DISCONNECT || command == InterDomainCommand::FORCE_DISCONNECT) {
+        return true;
+    }
+    if constexpr (is_teardown_master) {
+        inter_domain_control()->command_ack = request;
+    }
+    served_request = request;
+    return false;
+}
+
+// The request word compared with served_request; ends_service runs once per newer request, and for a DISCONNECT or
+// FORCE_DISCONNECT at every check until the service loops have unwound.
 FORCE_INLINE bool disconnect_requested() {
     if constexpr (is_inter_domain_router) {
-        const auto command = inter_domain_control()->command;
-        return command == InterDomainCommand::DISCONNECT || command == InterDomainCommand::FORCE_DISCONNECT;
+        const uint32_t request = inter_domain_control()->command;
+        return request != served_request && ends_service(request);
     } else {
         return false;
     }
@@ -67,11 +91,21 @@ FORCE_INLINE bool disconnect_requested() {
 
 FORCE_INLINE bool keep_running() { return !terminating() && !disconnect_requested(); }
 
-FORCE_INLINE InterDomainCommand inter_domain_command() {
+FORCE_INLINE uint32_t inter_domain_request() {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     return inter_domain_control()->command;
 }
-FORCE_INLINE void set_inter_domain_state(InterDomainState s) { inter_domain_control()->state = s; }
+// Stores `value` to `word` and returns once a load of it reads `value`, so the store is in L1 before any later store
+// (a sync request another ERISC answers by reading it, a TX queue command that sends it). A load whose result is not
+// used, or a fence, does not order them.
+template <typename T>
+FORCE_INLINE void store_in_l1(volatile T& word, T value) {
+    word = value;
+    while (word != value) {
+    }
+}
+
+FORCE_INLINE void set_inter_domain_state(InterDomainState s) { store_in_l1(inter_domain_control()->state, s); }
 
 // Wait until the context-switch register reads `s`, or termination or disconnect.
 FORCE_INLINE void wait_for_context_switch_state(ContextSwitchState s) {

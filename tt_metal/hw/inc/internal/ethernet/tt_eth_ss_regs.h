@@ -48,6 +48,11 @@
 #define ETH_RXQ0_REGS_START ETH_RXQ0_REGS_START_WORMHOLE
 #endif
 #define ETH_RXQ_REGS_SIZE 0x1000
+#ifdef ARCH_BLACKHOLE
+// Read-only. An upper bound, in 96-byte units, on what this RX queue has received and not yet committed to L1. The
+// Wormhole documentation gives no offset for it.
+#define ETH_RXQ_OUTSTANDING_WR_CNT 0x50
+#endif
 
 // TXQ_CTRL[0]: set to enable packet resend mode (must be set on both sides)
 // TXQ_CTRL[1]: reserved, should be 0
