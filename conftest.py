@@ -144,9 +144,17 @@ class CIv2ModelDownloadUtils_:
             url_dirs = urlparse(endpoint).path.split("/")[1:-1]
             ci_data_path = Path(ci_data_dir).joinpath(*[d for d in url_dirs if d])
             if ci_data_path.is_dir():
-                ci_data_base = Path(ci_data_dir).joinpath(*[d for d in url_dirs[:5] if d])
                 logger.info(f"Reading {model_path} from CI data directory {ci_data_path}, not from {endpoint}")
-                return ci_data_base / Path(model_path)
+                url_path = urlparse(endpoint).path
+                for src in sorted(ci_data_path.rglob("*")):
+                    if not src.is_file():
+                        continue
+                    parts = (url_path + src.relative_to(ci_data_path).as_posix()).split("/")[1:]
+                    dst = download_dir.joinpath(*[d for d in parts[:-1][5:] if d], parts[-1])
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not dst.exists():
+                        dst.symlink_to(src)
+                return download_dir / Path(model_path)
             logger.info(f"{ci_data_path} not found, downloading from {endpoint}")
 
         try:
