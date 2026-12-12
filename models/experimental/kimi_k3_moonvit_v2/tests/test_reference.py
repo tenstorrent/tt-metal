@@ -92,14 +92,16 @@ def test_from_hf_config_rejects_null_qkv_hidden_size(expect_error):
 @pytest.mark.parametrize(
     "grid, message",
     [
-        ([(1, 8, 8), (1, 4, 4)], "one image"),
-        ([(2, 8, 8)], "video"),
+        ([(1, 8, 8), (1, 4, 4)], "one grid"),
+        ([(5, 8, 8)], "t=5 frames"),
+        ([(0, 8, 8)], "t=0 frames"),
         ([(1, 7, 8)], "merge kernel"),
         ([(1, 0, 8)], "merge kernel"),
         ([(1, 2, 514)], "exceeds"),
-        ([(1, 512, 134)], "exceeds"),
+        ([(1, 512, 146)], "exceeds"),
+        ([(4, 256, 74)], "grid 4x256x74 exceeds"),
     ],
-    ids=["two_images", "video", "odd", "zero_side", "too_wide", "too_many"],
+    ids=["two_grids", "too_many_frames", "no_frames", "odd", "zero_side", "too_wide", "too_many", "too_many_video"],
 )
 def test_rejects_unsupported_grids(config, expect_error, grid, message):
     with expect_error(ValueError, message):
@@ -111,7 +113,7 @@ def test_padding_layout_grids(config, size):
     """Each row-wise device grid is a valid image, and its shape and the quarter one P150 runs of it
     are what its name promises."""
     (grid,) = padding_layout_grid(size)
-    h, w = check_grid(torch.tensor([grid]), config)
+    _, h, w = check_grid(torch.tensor([grid]), config)
     chip = MeshRows(h * w, config.max_patches, None)
     real = chip.real_slice.stop - chip.real_slice.start
     last_chip = config.max_patches - chip.share
@@ -153,7 +155,7 @@ def test_real_rows_from_each_chip_sampled_rows(config, size):
     SAMPLED_ROWS_PER_CHIP distinct real rows of each chip, its first and last real rows among them (on
     `partial`, the last chip's end inside a tile)."""
     (grid,) = padding_layout_grid(size)
-    h, w = check_grid(torch.tensor([grid]), config)
+    _, h, w = check_grid(torch.tensor([grid]), config)
     n, share = h * w, config.max_patches // RING_SIZE
     chips = sampled_rows(n, config.max_patches)
     assert len(chips) == RING_SIZE

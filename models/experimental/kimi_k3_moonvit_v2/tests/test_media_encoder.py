@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device: the Kimi-K3 media module's load, encode and close on the ring, as the encoder service calls them, against
-the fp32 reference. Images of different sizes go through the one captured trace, and encode's read (untilized on the
-chips, each chip's rows copied into the slot) matches the untraced forward gathered on the host bit for bit."""
+the fp32 reference. Images of different sizes go through the one encoder trace and the merge-and-project trace of one
+frame; videos are chunked, and each chunk of 2 to 4 frames goes through the same encoder trace and the
+merge-and-project trace of its frame count into its rows of the video's slot. encode's read (untilized on the chips,
+each chip's rows copied into the slot) matches the untraced forward gathered on the host bit for bit."""
 
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import ttnn
 
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import checkpoint_path
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media
+from models.experimental.kimi_k3_moonvit_v2.service.media import KIND_OF, KimiK3Media
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_CONFIG,
     REAL,
@@ -29,6 +31,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     assert_quality,
     assert_same_as_untraced,
+    quality,
     random_array,
     write_synthetic_tokenizer,
 )
@@ -39,6 +42,28 @@ SHARD = "model-00001-of-00001.safetensors"
 # (height, width) in pixels: 4 x 6 and 10 x 4 patches after the padding, so the second image has a grid the trace
 # was not captured with; then the first again, which must not keep any of the second's rows.
 IMAGES = [(56, 84), (130, 50), (56, 84)]
+# Videos, (frames, height, width) in pixels at 8 fps, so every frame is sampled, after the image VIDEO_IMAGE: 7 frames
+# on that image's 12 x 14 grid, so only the frame count changes (chunks of 4 and 3), then 6 on a grid of their own (4
+# and 2), then a third video with three independent blocks (4, 4 and 1). All are over the smallest frames a video may
+# have (`MIN_CHUNK_TOKENS`).
+VIDEO_IMAGE = (168, 196)
+VIDEOS = [(7, 168, 196), (6, 196, 224), (9, 196, 224)]
+VIDEO_FPS = 8.0
+# Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger. On a few
+# small chunks of noise frames the fp32 reference is so sensitive that the bf16 reference is 27-40% off it (the device
+# 9-13%, and within 0.6% on the chunks around them); the device is then held to the bf16 reference's error.
+VIDEO_RELATIVE_RMSE = 0.07
+
+
+def check_chunk_rows(media, reference, golden_model, chunk: np.ndarray, rows: torch.Tensor, label: str) -> None:
+    """A chunk's rows of the slot against the fp32 reference on that chunk, within VIDEO_RELATIVE_RMSE or the bf16
+    reference's own relative RMSE there."""
+    pixel_values, grid_thws = pixels_to_patches(chunk, media.config)
+    with torch.no_grad():
+        (golden,) = golden_model(pixel_values, grid_thws)
+        (bf16,) = reference(pixel_values.bfloat16(), grid_thws)
+    bound = max(VIDEO_RELATIVE_RMSE, quality(golden, bf16)["relative_rmse"])
+    assert_quality(golden, rows, relative_rmse=bound, label=label)
 
 
 def write_checkpoint(reference, directory) -> str:
@@ -49,22 +74,23 @@ def write_checkpoint(reference, directory) -> str:
     return str(directory)
 
 
-def encode(media: KimiK3Media, array: np.ndarray):
-    item = media.prepare("image", array)
+def encode(media: KimiK3Media, media_or_item):
+    """Encode an image array (prepared here) or a prepared item; returns the item, its stored value and its rows."""
+    item = media.prepare("image", media_or_item) if isinstance(media_or_item, np.ndarray) else media_or_item
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
-    assert media_format.Header.read(buf).kind == "image"
+    assert media_format.Header.read(buf).kind == KIND_OF[type(item)]
     rows = torch.from_numpy(media_format.embeddings(buf, media.hidden).copy()).view(torch.bfloat16)
     return item, bytes(buf), rows
 
 
-def untraced_gather(media: KimiK3Media, item) -> torch.Tensor:
-    """The untraced forward, gathered on the host with `gather_output`: what encode's traced replay and
-    `read_output` must match."""
+def untraced_gather(media: KimiK3Media, pixels: np.ndarray, n_tokens: int) -> torch.Tensor:
+    """The untraced forward on one grid (an image, or a video chunk), gathered on the host with `gather_output`:
+    what encode's traced replay and `read_output` must match."""
     model = media._model
-    out = model(**model.prepare_inputs(*pixels_to_patches(item.pixels, model.config)))
+    out = model(**model.prepare_inputs(*pixels_to_patches(pixels, model.config)))
     try:
-        return model.gather_output(out, logical_n=item.n_tokens).to(torch.bfloat16)
+        return model.gather_output(out, logical_n=n_tokens).to(torch.bfloat16)
     finally:
         ttnn.deallocate(out)
 
@@ -85,7 +111,8 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
         values = []
         for hw in IMAGES:
             array = random_array(*hw)
-            old = untraced_gather(media, media.prepare("image", array))
+            prepared = media.prepare("image", array)
+            old = untraced_gather(media, prepared.pixels, prepared.n_tokens)
             item, value, rows = encode(media, array)
             values.append(value)
             assert rows.shape == (item.n_tokens, media.hidden)
@@ -108,6 +135,47 @@ def test_load_encode_close(mesh_device, sp_axis, num_links, weights, reference, 
     item = media.prepare("image", random_array(*IMAGES[0]))
     with expect_error(RuntimeError, "encode before load"):
         media.encode([item], [memoryview(bytearray(media.stored_nbytes(item)))])
+
+
+@RING_TRACE
+@SYNTHETIC
+@REAL
+def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_path):
+    """Videos between images, as the service sends them (prepare("video"), then encode): each chunk's rows of the slot
+    match the untraced forward on that chunk bit for bit and the fp32 reference, chunks of every frame count, and an
+    image after the videos gives the value it gave before them."""
+    if weights == REAL_MARK:
+        config, weights_path = MEDIA_CONFIG, str(checkpoint_path())
+    else:
+        config, weights_path = write_synthetic_tokenizer(tmp_path), write_checkpoint(reference, tmp_path)
+    golden_model = to_fp32(copy.deepcopy(reference))
+    media = KimiK3Media(config, weights_path=weights_path)
+
+    media.load(mesh_device, weights_path, "image", {})
+    try:
+        image = random_array(*VIDEO_IMAGE)
+        _, before, _ = encode(media, image)
+        frame_counts = []
+        for seed, (num_frames, height, width) in enumerate(VIDEOS):
+            frames = np.stack([random_array(height, width, seed=seed * 10 + f) for f in range(num_frames)])
+            item = media.prepare("video", frames, fps=VIDEO_FPS)
+            _, value, _ = encode(media, item)
+            header, row = media.stored_row_layout(item)
+            assert len(value) == header + item.n_tokens * row
+            n = item.chunk_tokens
+            for i, chunk in enumerate(item.chunks):
+                block = memoryview(value[:header] + value[header + i * n * row : header + (i + 1) * n * row])
+                assert media_format.Header.read(block).kind == "video"
+                rows = torch.from_numpy(media_format.embeddings(block, media.hidden).copy()).view(torch.bfloat16)
+                label = f"video {seed} chunk {i} ({chunk.shape[0]}x{height}x{width})"
+                frame_counts.append(chunk.shape[0])
+                assert_same_as_untraced(untraced_gather(media, chunk, n), rows, label)
+                check_chunk_rows(media, reference, golden_model, chunk, rows, label)
+        assert sorted(set(frame_counts)) == [1, 2, 3, 4]
+        _, after, _ = encode(media, image)
+        assert after == before, "an image after videos gave a different value"
+    finally:
+        media.close()
 
 
 @SIMULATOR

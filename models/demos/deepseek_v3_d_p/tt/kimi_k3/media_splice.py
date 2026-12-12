@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Splice stored image embeddings into Kimi-K3.1's token embeddings (Kimi-K3 shares the code).
+"""Splice stored media embeddings into Kimi-K3.1's token embeddings (Kimi-K3 shares the code).
 
 Kimi's first rank embeds with DeepSeek's 1D ``TtParallelEmbedding``: the full vocabulary is on every
 SP rank, each rank looks up only its own positions, and there is no vocab reduce-scatter. That is the
-``by_position=True`` layout of ``models/demos/common/prefill/media/splice.py``. The image rows are the
-MoonViT-V2 encoder service's stored value (``kimi_k3_moonvit_v2/service/format.py``: a 16-byte header,
-then ``n`` bf16 rows of width ``hidden``). Image is the only kind. The Mooncake reader, or the stub reader
-(``PREFILL_MEDIA_STUB_EMBEDDINGS=1``), supplies them. Nothing here runs the vision encoder.
+``by_position=True`` layout of ``models/demos/common/prefill/media/splice.py``. Each ref names one whole
+MoonViT-V2 value: an image or a video block, with a 16-byte kind header and ``n`` bf16 rows of width
+``hidden``. A video's timestamp-separated blocks have separate keys; timestamp tokens keep their text
+embeddings. Nothing here runs the vision encoder.
 
 The runtime trusts the refs' positions, as MiniMax-M3's does: the runner checks each ref against its chunk's
 bounds (``validate_media_refs``), and the engine that tokenized the prompt placed the placeholders. The token
@@ -30,12 +30,13 @@ from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_
 from models.experimental.kimi_k3_moonvit_v2.service.format import Header, embeddings
 
 
-def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
+def _media_rows(buf, hidden: int) -> np.ndarray | ValueError:
+    """A view of the rows of one stored value, an image or a video block (they share the row format), or the
+    error that refuses it: ``Header.read`` rejects any other kind. Nothing is copied here, so a value of the wrong
+    size costs no copy."""
     try:
-        kind = Header.read(buf).kind
-        if kind != "image":
-            raise ValueError(f"media key {key.hex()} holds {kind!r}; Kimi prefill splices image rows only")
-        return np.copy(embeddings(buf, hidden))
+        Header.read(buf)
+        return embeddings(buf, hidden)
     except ValueError as e:
         return e.with_traceback(None)  # kept past this call: drop the frames
 
@@ -44,12 +45,12 @@ def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None =
     """The refs to splice, ``rows_of(ref)`` for ``plan_media_splice`` and the failed chunks, decoding the encoder's
     stored values.
 
-    One ``fetch_batch`` for the forward's keys. Each value is copied out before the function returns: a reader's view
-    may point into a buffer the next fetch overwrites. Every ref's token count is checked against its value before
-    any device work.
+    One ``fetch_batch`` for the forward's keys. Every ref's token count is checked against its value's view, before
+    any copy and before any device work; then each value a kept ref names is copied out before the function returns:
+    a reader's view may point into a buffer the next fetch overwrites.
 
-    A chunk with a ref that can't be served (the reader's error for its key, a value that is not image rows, or a
-    token count other than the ref's) fails its request alone: its refs are left out, so its image positions keep
+    A chunk with a ref that can't be served (the reader's error for its key, a value of an unknown kind, or a
+    token count other than the ref's) fails its request alone: its refs are left out, so its media positions keep
     their token embeddings, and it comes back in the failed chunks, by chunk index with its first error, for
     report_failed. Without a sink the first such error is raised. ``failures`` counts fetches that failed as a whole
     as batch_failed.
@@ -62,7 +63,7 @@ def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None =
         failures["batch_failed"] += 1
         got = dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
     else:
-        got = {k: b if isinstance(b, Exception) else _image_rows(k, b, hidden) for k, b in zip(keys, bufs, strict=True)}
+        got = {k: b if isinstance(b, Exception) else _media_rows(b, hidden) for k, b in zip(keys, bufs, strict=True)}
     failed = {}
     for ref in refs:
         rows = got[ref.media_key]
@@ -75,7 +76,9 @@ def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None =
             )
     if failed and sink is None:
         raise next(iter(failed.values()))
-    return [ref for ref in refs if ref.chunk_index not in failed], lambda ref: got[ref.media_key], failed
+    kept = [ref for ref in refs if ref.chunk_index not in failed]
+    rows = {key: np.copy(got[key]) for key in dict.fromkeys(ref.media_key for ref in kept)}
+    return kept, lambda ref: rows[ref.media_key], failed
 
 
 def report_failed(chunks, failed: dict, sink, failures: Counter) -> None:
@@ -167,7 +170,7 @@ class KimiMediaSplice:
         self.buffers.refill(self.plan(chunks, refs, rows_of))
 
     def apply(self, emb: ttnn.Tensor, chunks, refs, rows_of=None) -> ttnn.Tensor:
-        """Eager: ``emb`` [1, 1, n * chunk_local, hidden/tp] with ``refs``' image rows written over the image
+        """Eager: ``emb`` [1, 1, n * chunk_local, hidden/tp] with ``refs``' media rows written over the pad
         positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``reader`` (the warm-up passes
         zeros)."""
         if not refs:

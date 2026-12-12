@@ -45,6 +45,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.rope import TT_Rope
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces as _ModelTraces
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace as _Trace
 
 # Weights. A test that builds `reference` carries one or both of these marks,
@@ -91,6 +92,15 @@ GRIDS = {
     "native_table": [(1, 64, 64)],
 }
 
+# Video chunks (t frames of one grid) for the CPU checks of the host prep and the merger: every t of a
+# chunk from 2 to 4, non-square, and the native table size.
+VIDEO_GRIDS = {
+    "2x8x8": [(2, 8, 8)],
+    "3x6x20": [(3, 6, 20)],
+    "4x20x6": [(4, 20, 6)],
+    "4x64x64": [(4, 64, 64)],
+}
+
 # Device grids for attention, the block and the full model. Their CPU golden builds L x L scores per
 # head, which rules out the full padded length here.
 ATTENTION_GRIDS = pytest.mark.parametrize("grid", [[(1, 64, 64)], [(1, 40, 100)]], ids=["64x64", "40x100"])
@@ -99,11 +109,11 @@ ATTENTION_GRIDS = pytest.mark.parametrize("grid", [[(1, 64, 64)], [(1, 40, 100)]
 # grows only with the row count, so it runs at the full padded length in seconds. One P150 runs one
 # ring chip's quarter of the image (`MeshRows`):
 #   full:     fills the padded length exactly; real rows on every ring chip, no padding
-#   max_side: also fills it, with the longest side the processor allows (512); 510x132 is the largest
-#             grid the processor makes, so this one is a little over any real image
-#   partial:  nearly full; the real rows end inside a tile (not a multiple of 32) on the last chip
+#   max_side: also fills it, with the longest side the processor allows (512); a little over the largest
+#             grid the processor makes (510x132) and the largest video chunk (71,424 patches)
+#   partial:  most of it; the real rows end inside a tile (not a multiple of 32) on the last chip
 #   small:    a small image, almost all padding; every real row is on the first chip
-PADDING_LAYOUT_SIZES = {"full": (256, 264), "max_side": (512, 132), "partial": (250, 250), "small": (40, 100)}
+PADDING_LAYOUT_SIZES = {"full": (256, 288), "max_side": (512, 144), "partial": (250, 250), "small": (40, 100)}
 PADDING_LAYOUT_GRIDS = pytest.mark.parametrize("size", list(PADDING_LAYOUT_SIZES))
 
 
@@ -210,7 +220,7 @@ TRACE_WARMUP = 2
 TRACE_ITERATIONS = 10
 
 # ttsim (TT_METAL_SIMULATOR) simulates one chip far slower than silicon, too slow for the
-# full padded length (16,896 rows per chip). Sim tests opt in with `@SIMULATOR`; on ttsim, conftest.py
+# full padded length (18,432 rows per chip). Sim tests opt in with `@SIMULATOR`; on ttsim, conftest.py
 # skips every other device test. Each row-wise part has one: one chip, random weights, SIMULATOR_GRID
 # in a config padded to SIMULATOR_ROWS (`simulator_config`), so the chip runs its quarter, 128 rows.
 # They also run on hardware.
@@ -461,24 +471,46 @@ class MeshRows:
         return out if out.ndim == 2 else out.transpose(0, 1)
 
 
+def time_executions(
+    mesh_device, execute, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP
+) -> float:
+    """Milliseconds per `execute()` (which enqueues trace replays without waiting) on the current inputs: `warmup`
+    untimed, then `iterations` back to back with one wait for the device at the end, so that wait is spread over all
+    of them (as the CCL perf tests time their traces). Nothing is written or read in between. Logged and returned;
+    `test_full_size_model_trace_perf` asserts on the returned time."""
+    for _ in range(warmup):
+        execute()
+    ttnn.synchronize_device(mesh_device)
+    start_ns = time.perf_counter_ns()
+    for _ in range(iterations):
+        execute()
+    ttnn.synchronize_device(mesh_device)
+    milliseconds = (time.perf_counter_ns() - start_ns) / iterations / 1e6
+    logger.info(f"{label}: {milliseconds:.3f} ms per traced replay ({iterations} replays)")
+    return milliseconds
+
+
 class Trace(_Trace):
-    """`tt/trace.py`'s `Trace`, plus timing."""
+    """`tt/trace.py`'s `Trace`, plus timing. For a part of the model (a layer); the model is traced with
+    `ModelTraces`, as production traces it."""
 
     def time_replays(self, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP) -> float:
-        """Milliseconds per replay on the current inputs: `warmup` untimed replays, then `iterations` back to
-        back with one wait for the device at the end, so that wait is spread over all of them (as the
-        CCL perf tests time their traces). Nothing is written or read in between. Logged and returned;
-        `test_full_size_model_trace_perf` asserts on the returned time."""
-        for _ in range(warmup):
-            self._execute()
-        ttnn.synchronize_device(self.mesh_device)
-        start_ns = time.perf_counter_ns()
-        for _ in range(iterations):
-            self._execute()
-        ttnn.synchronize_device(self.mesh_device)
-        milliseconds = (time.perf_counter_ns() - start_ns) / iterations / 1e6
-        logger.info(f"{label}: {milliseconds:.3f} ms per traced replay ({iterations} replays)")
-        return milliseconds
+        """Milliseconds per replay (`time_executions`)."""
+        return time_executions(self.mesh_device, self._execute, label, iterations, warmup)
+
+
+class ModelTraces(_ModelTraces):
+    """`tt/trace.py`'s `ModelTraces` (the model as the service traces it), plus timing."""
+
+    def time_replays(
+        self, label: str, frames: int = 1, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP
+    ) -> float:
+        """Milliseconds per `replay(frames)`, the encoder trace then the merge-and-project trace (`time_executions`)."""
+        return time_executions(self.mesh_device, lambda: self._execute(frames), label, iterations, warmup)
+
+    def time_encoder_replays(self, label: str, iterations: int = TRACE_ITERATIONS, warmup: int = TRACE_WARMUP) -> float:
+        """Milliseconds per replay of the encoder trace alone (`time_executions`)."""
+        return time_executions(self.mesh_device, self.encoder._execute, label, iterations, warmup)
 
 
 def check_ring_layer(
@@ -518,7 +550,7 @@ def check_ring_layer(
     tt.load_torch_state_dict(state)
 
     grid_thws = torch.tensor(grid)
-    h, w = check_grid(grid_thws, config)
+    _, h, w = check_grid(grid_thws, config)
     kernel = config.merge_kernel_size
     x = random_tensor(h * w, config.hidden_size)
     cu_seqlens, max_seqlen, rope_freqs_cis = reference_rope(reference, grid_thws)

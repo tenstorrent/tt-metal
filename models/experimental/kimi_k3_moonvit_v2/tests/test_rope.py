@@ -45,7 +45,7 @@ def write_tables(tt_rope: TT_Rope, config, rows: MeshRows, h: int, w: int):
 
 def check_rope_tables(mesh_device, sp_axis, num_links, config, grid) -> None:
     """`grid` padded to `config.max_patches`, the ring's length; one chip runs its quarter (`MeshRows`)."""
-    h, w = check_grid(torch.tensor(grid), config)
+    _, h, w = check_grid(torch.tensor(grid), config)
     rows = MeshRows(h * w, config.max_patches, sp_axis)
     tt_rope = build(mesh_device, sp_axis, num_links, config)
     previous = write_tables(tt_rope, config, rows, 8, 8)
@@ -60,7 +60,7 @@ def check_rope_tables(mesh_device, sp_axis, num_links, config, grid) -> None:
 def check_rope_apply(mesh_device, sp_axis, num_links, config, reference, grid) -> None:
     """`grid` padded to `config.max_patches`, the ring's length; one chip runs its quarter (`MeshRows`)."""
     grid_thws = torch.tensor(grid)
-    h, w = check_grid(grid_thws, config)
+    _, h, w = check_grid(grid_thws, config)
     rows = MeshRows(h * w, config.max_patches, sp_axis)
     q = random_tensor(h * w, config.num_attention_heads, config.head_dim)
     _, _, rope_freqs_cis = reference_rope(reference, grid_thws)
