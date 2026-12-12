@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from helpers.format_config import DataFormat
+from helpers.data_format_inference import unpacks_to_dest
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     DataCopyGolden,
@@ -35,19 +36,45 @@ from helpers.test_variant_parameters import (
 from helpers.utils import passed_test, result_tensor
 
 UNPACK_TRANSPOSE_SWEEP = {
+    # A 32-bit input needs dest_acc=Yes and unpacks straight to Dest, the path
+    # production's transpose_init takes for a Float32/Int32 CB.
     "formats": input_output_formats(
         [DataFormat.Bfp8_b, DataFormat.Float16_b],
+    )
+    + [
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
+    ],
+    "dest_acc": lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        else [DestAccumulation.No, DestAccumulation.Yes]
     ),
     "unpack_transpose_faces": [Transpose.No, Transpose.Yes],
-    "unpack_transpose_within_face": [Transpose.No, Transpose.Yes],
-    # 8 tiles fill one half-Dest section (the Quasar perf tile count); 16 tiles
-    # span two sections, so packing the second block is checked against the golden.
+    # Unpack to Dest has no within-face transpose; production transposes those
+    # faces in Dest (transpose_dest) instead.
+    "unpack_transpose_within_face": lambda formats: (
+        [Transpose.No]
+        if formats.input_format.is_32_bit()
+        else [Transpose.No, Transpose.Yes]
+    ),
+    # At dest_acc=No, 8 tiles fill one half-Dest section (the Quasar perf tile
+    # count) and 16 tiles span two, so packing the second block is checked
+    # against the golden. A 32-bit Dest halves the section, doubling the blocks.
     "input_dimensions": generate_perf_input_dimensions(
         DestAccumulation.No, DestSync.Half
     )[:1]
     + [[128, 128]],
-    # Tiles between unpack_A_init calls: 0 inits once, 1 before every tile, 2 before every other tile.
-    "unpack_reinit_period": [0, 1, 2],
+    # Tiles between unpack_A + math datacopy inits: 0 inits once, 1 before every
+    # tile, 2 before every other tile. Only the faces+within transpose that
+    # production's transpose_init re-runs per tile takes a nonzero period.
+    "unpack_reinit_period": lambda unpack_transpose_faces, unpack_transpose_within_face: (
+        [0, 1, 2]
+        if unpack_transpose_faces == Transpose.Yes
+        and unpack_transpose_within_face == Transpose.Yes
+        else [0]
+    ),
 }
 
 
@@ -91,6 +118,7 @@ def _transpose_golden(
 
 def _run_unpack_transpose(
     formats,
+    dest_acc,
     unpack_transpose_faces,
     unpack_transpose_within_face,
     input_dimensions,
@@ -131,7 +159,6 @@ def _run_unpack_transpose(
         )
         tile_count_B = tile_count
 
-    dest_acc = DestAccumulation.No
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half,
         dest_acc,
@@ -164,7 +191,7 @@ def _run_unpack_transpose(
             tile_count_res=tile_count,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": False,
+        "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
     }
 
     configuration = create_test_or_perf_config(
@@ -184,6 +211,7 @@ def _run_unpack_transpose(
 @parametrize(**UNPACK_TRANSPOSE_SWEEP)
 def test_unpack_transpose(
     formats,
+    dest_acc,
     unpack_transpose_faces,
     unpack_transpose_within_face,
     input_dimensions,
@@ -191,6 +219,7 @@ def test_unpack_transpose(
 ):
     _run_unpack_transpose(
         formats,
+        dest_acc,
         unpack_transpose_faces,
         unpack_transpose_within_face,
         input_dimensions,

@@ -32,7 +32,7 @@
   "perf_transpose_dest": 8.1,
   "perf_unpack_a_bcast_eltwise": 1.2,
   "perf_unpack_tilize": 10.3,
-  "perf_unpack_transpose": 2.8
+  "perf_unpack_transpose": 3.2
  },
  "blackhole": {
   "perf_bcast_dest_reuse": 199.1,
@@ -108,6 +108,6 @@
   "perf_unpack_a_bcast_eltwise": 0.0,
   "perf_unpack_A_sdpa": 13.0,
   "perf_unpack_tilize": 31.2,
-  "perf_unpack_transpose": 3.6
+  "perf_unpack_transpose": 4.1
  }
 }

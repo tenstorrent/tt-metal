@@ -45,7 +45,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
-        _llk_unpack_A_init_<>(
+        // A 32-bit input at dest_acc=Yes unpacks straight to Dest, as production's transpose_init selects for a 32-bit CB.
+        _llk_unpack_A_init_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES,
             UNPACK_TRANSPOSE_WITHIN_FACE,
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
@@ -62,7 +63,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(src_handshake_iters);
+            // Unpack to Dest posts no source dvalids, and math has no stage to measure.
+            if constexpr (!unpack_to_dest)
+            {
+                _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(src_handshake_iters);
+            }
         }
         else if (UNPACK_REINIT_PERIOD != 0)
         {
@@ -71,7 +76,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // zero.
             const auto reinit = [&]
             {
-                _llk_unpack_A_init_<>(
+                _llk_unpack_A_init_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                     UNPACK_TRANSPOSE_FACES,
                     UNPACK_TRANSPOSE_WITHIN_FACE,
                     ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
@@ -89,7 +94,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         until_reinit = UNPACK_REINIT_PERIOD;
                     }
                     --until_reinit;
-                    _llk_unpack_A_<>(L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+                    _llk_unpack_A_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
                 }
             }
         }
@@ -99,7 +105,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                 {
-                    _llk_unpack_A_<>(L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+                    _llk_unpack_A_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
                 }
             }
         }
@@ -124,7 +131,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
-    const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
+    const std::uint32_t NUM_TILES_IN_BLOCK   = params.NUM_TILES_IN_BLOCK;
+    const std::uint32_t UNPACK_REINIT_PERIOD = params.UNPACK_REINIT_PERIOD;
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /*tilize_en*/, num_tiles, TILE_NUM_FACES);
@@ -140,17 +148,45 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole (perf.h)
+        {
+            _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, num_tiles /*tiles*/, NUM_TILES_IN_BLOCK /*dst_count*/);
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest)
+        {
+            // Blackhole: the unpack-to-Dest datacopy only acknowledges Dest; it copies no data.
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            {
+                for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+                {
+                    _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                        tile % NUM_TILES_IN_BLOCK, formats.math, formats.math);
+                }
+            }
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(src_handshake_iters);
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE || (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest))
         {
+            // A plain unpack-to-Dest copy has no math stage to measure.
         }
         else
         {
+            // Production's transpose_init re-inits the math datacopy together with unpack_A, on the same tiles as the unpack thread.
+            const auto reinit = [&]
+            {
+                _llk_math_eltwise_unary_datacopy_init_wrapper_<
+                    DataCopyType::A2D,
+                    is_fp32_dest_acc_en,
+                    BroadcastType::NONE,
+                    false /*is_int_fpu_en*/,
+                    PackMode::Default>(ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
+            };
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
+                std::uint32_t until_reinit = 0;
                 for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
                 {
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -159,6 +195,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
+                        if (UNPACK_REINIT_PERIOD != 0)
+                        {
+                            if (until_reinit == 0)
+                            {
+                                reinit();
+                                until_reinit = UNPACK_REINIT_PERIOD;
+                            }
+                            --until_reinit;
+                        }
                         LLK_ASSERT(
                             (tile < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Tile index exceeds maximum destination tiles");
