@@ -154,7 +154,8 @@ class LongContextCase:
     """One Block of one model against one golden, at its context lengths.
 
     * ``id``: the case's name in results and test ids, ``<model>-l<layer>-<kind>`` (``k31-l1-moe``);
-    * ``golden_id`` and ``golden_reader``: the registered golden and the ``Fp64Golden`` reader of its layout;
+    * ``golden_id`` and ``golden_reader``: the golden and the ``Fp64Golden`` reader of its layout, which opens it
+      (``Fp64Golden.open``: a registered golden; ``vllm_trace.VllmTrace``: a vLLM trace read in place);
     * ``placement``: the ``pytest.param`` of ``(mesh_shape, device_params)`` (with marks) the device test opens;
     * ``chunk``: rows per device call; a context length that is not a multiple ends in a partial chunk;
     * ``bars``: the ``ContextBars`` of every context length the case runs (its keys are the context lengths);

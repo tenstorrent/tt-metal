@@ -40,7 +40,6 @@ from loguru import logger
 
 from models.demos.common.prefill.long_context_accuracy.acceptance_bars import check
 from models.demos.common.prefill.long_context_accuracy.block import METRIC_TIERS, LongContextCase, MetricTiers
-from models.demos.common.prefill.long_context_accuracy.fp64_golden import open_golden
 
 
 @dataclass
@@ -139,7 +138,7 @@ def run_case(case: LongContextCase, context_len: int, mesh: Any, checkpoint: Pat
         logger.info(f"LC_STAGE {tag}: {name} done in {_format_seconds(seconds[name])}")
 
     with stage("golden open"):
-        golden = open_golden(case.golden_id, reader=case.golden_reader)
+        golden = case.golden_reader.open(case.golden_id)
         if context_len > golden.rows:
             raise ValueError(f"golden {golden.golden_id} has {golden.rows} rows, fewer than {context_len}")
     with stage("weight load"):
