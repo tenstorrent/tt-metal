@@ -41,6 +41,7 @@ from helpers.llk_params import (
     PerfRunType,
     StableSort,
     Transpose,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
@@ -97,9 +98,15 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+    VECTOR_MODE,
     DestSync,
 )
-from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
+from helpers.tile_constants import (
+    MAX_FACE_ELEMENTS,
+    MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
+    MAX_TILE_ELEMENTS,
+)
 from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance
 from helpers.utils import passed_test, result_tensor
 
@@ -2178,6 +2185,90 @@ def test_eltwise_unary_sfpu_threshold(
     )
 
 
+# Production dispatches a unary SFPU op one face at a time: exp_tile, sigmoid_tile and the
+# other SFPU_OP_CHAIN unary ops run VectorMode::RC at 8 iterations per face, and
+# ttnn.sigmoid also asks for C (the left face column) or R (the top face row). The other
+# unary sweeps make one 32-iteration call over the tile (VectorMode::None), so they never
+# reach the per-face walk or the 8-iteration functor bodies. Each op lists the modes its
+# production callers pass.
+_UNARY_VECTOR_MODES = {
+    MathOperation.Exp: [VectorMode.RC, VectorMode.C, VectorMode.R],
+    MathOperation.Gelu: [VectorMode.RC],
+    MathOperation.GeluTanh: [VectorMode.RC],
+    MathOperation.Log: [VectorMode.RC],
+    MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
+    MathOperation.Rsqrt: [VectorMode.RC],
+    MathOperation.Sigmoid: [VectorMode.RC, VectorMode.C, VectorMode.R],
+    MathOperation.Silu: [VectorMode.RC],
+    MathOperation.Sqrt: [VectorMode.RC],
+    MathOperation.Tanh: [VectorMode.RC],
+}
+
+# The faces each partial vector mode processes; the others keep the datacopied input.
+_UNARY_PARTIAL_FACES = {
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+}
+
+
+def _processed_face_mask(vector_mode, num_elements):
+    """Bool mask over the flat, tile- and face-ordered result: True where *vector_mode* runs the op."""
+    face = (torch.arange(num_elements) % MAX_TILE_ELEMENTS) // MAX_FACE_ELEMENTS
+    return torch.isin(face, torch.tensor(_UNARY_PARTIAL_FACES[vector_mode]))
+
+
+def unary_sfpu_iterations(vector_mode):
+    """One call over the whole tile walks its 32 rows; a per-face call walks one face's 8."""
+    return [32] if vector_mode == VectorMode.None_ else [8]
+
+
+# Shared with perf_eltwise_unary_sfpu.py. Float16_b only and approximation off: the vector
+# mode changes the dispatch around the op, not its format handling. Approximate Exp in
+# particular is left out: its clamped path (production's default) always runs RC, and the
+# unclamped one is wrong below -88 (test_exponential_clamp_negative).
+UNARY_VECTOR_MODE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    approx_mode=[ApproximationMode.No],
+    mathop=sorted(_UNARY_VECTOR_MODES, key=lambda op: op.name),
+    fast_mode=lambda mathop: (
+        [FastMode.No, FastMode.Yes]
+        if mathop in SUPPORTED_FAST_MODE_OPS
+        else [FastMode.No]
+    ),
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    vector_mode=lambda mathop: _UNARY_VECTOR_MODES[mathop],
+    iterations=lambda vector_mode: unary_sfpu_iterations(vector_mode),
+    input_dimensions=[[64, 64]],
+)
+
+
+@parametrize(**UNARY_VECTOR_MODE_SWEEP)
+def test_eltwise_unary_sfpu_vector_mode(
+    formats: InputOutputFormat,
+    approx_mode: ApproximationMode,
+    mathop: MathOperation,
+    fast_mode: FastMode,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+):
+    if mathop not in BROAD_SWEEP_OPS:
+        _skip_bh_unless_fp32(formats, dest_acc)
+
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        approx_mode,
+        mathop,
+        fast_mode,
+        input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+    )
+
+
 def eltwise_unary_sfpu(
     test_name="sources/eltwise_unary_sfpu_test.cpp",
     formats: list[InputOutputFormat] | None = None,
@@ -2199,6 +2290,7 @@ def eltwise_unary_sfpu(
     *,
     clamp_negative=True,
     iterations=32,
+    vector_mode=VectorMode.None_,
     stable_sort=StableSort.No,
     fused_sort=FusedSort.No,
     loop_factor=1,
@@ -2320,6 +2412,10 @@ def eltwise_unary_sfpu(
                 }
             ),
         )
+        if vector_mode in _UNARY_PARTIAL_FACES:
+            # The faces the vector mode skips keep the datacopied input (exact at Float16_b).
+            skipped = ~_processed_face_mask(vector_mode, golden_tensor.numel())
+            golden_tensor[skipped] = src_A.flatten().to(golden_tensor.dtype)[skipped]
 
     configuration = build_eltwise_unary_sfpu_config(
         formats,
@@ -2343,6 +2439,7 @@ def eltwise_unary_sfpu(
         twos_complement=twos_complement,
         clamp_negative=clamp_negative,
         iterations=iterations,
+        vector_mode=vector_mode,
         stable_sort=stable_sort,
         fused_sort=fused_sort,
         loop_factor=loop_factor,
@@ -2426,6 +2523,7 @@ def build_eltwise_unary_sfpu_config(
     twos_complement=False,
     clamp_negative=True,
     iterations=32,
+    vector_mode=VectorMode.None_,
     stable_sort=StableSort.No,
     fused_sort=FusedSort.No,
     loop_factor=1,
@@ -2458,6 +2556,7 @@ def build_eltwise_unary_sfpu_config(
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
+            VECTOR_MODE(vector_mode),
             FAST_MODE(fast_mode),
             STABLE_SORT(stable_sort),
             FUSED_SORT(fused_sort),
