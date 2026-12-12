@@ -680,6 +680,7 @@ inline void _llk_math_matmul_init_(
 inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
 {
     LLK_LAYOUT_PAD(0);
+    asm volatile("j 1f\n\t.space 16\n1:");  // trial: zero-work move of 16 B
     _set_dst_write_addr_by_rows_(dst_index);
     ckernel_template::run_bank0_sw_cntl(instrn_buffer);
     TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
@@ -705,6 +706,7 @@ inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
 inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
 {
     LLK_LAYOUT_PAD(0);
+    asm volatile("j 1f\n\t.space 16\n1:");  // trial: zero-work move of 16 B
     // Tile index zero has the same address for every destination shape.
     _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
 

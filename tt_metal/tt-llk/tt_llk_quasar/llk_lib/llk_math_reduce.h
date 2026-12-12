@@ -487,6 +487,7 @@ template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
 inline void _llk_math_reduce_(const std::uint32_t tile_idx, [[maybe_unused]] const TensorShape& tensor_shape)
 {
     LLK_LAYOUT_PAD(1);
+    asm volatile("j 1f\n\t.space 16\n1:");  // trial: zero-work move of 16 B
     _set_dst_write_addr_by_rows_(tile_idx);
 
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
