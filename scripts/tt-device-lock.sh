@@ -333,6 +333,7 @@ _tt_device_reset_deferred() {
         [[ "$p" != "$$" ]] && kill -0 "$p" 2>/dev/null && return 0
     done
     rm -f "$TT_DEVICE_RESET_DEFERRED"
+    grep -q "machine reset deferred" "$TT_DEVICE_RESET_FAILED" 2>/dev/null && rm -f "$TT_DEVICE_RESET_FAILED"
     return 1
 }
 
@@ -394,6 +395,9 @@ tt_device_machine_reset() {
         # row for 4 hours), and holding new leases off for them stops the healthy regions too. Defer to their exit.
         if hung=$(_tt_device_only_hung_holders); then
             (umask 000 && echo "$hung" > "$TT_DEVICE_RESET_DEFERRED") 2>/dev/null
+            # Also as a failed reset: a run started before this code knows only that marker, and without it would start
+            # its own drain at once (12-12 04:13). Cleared with the deferral (_tt_device_reset_deferred).
+            _tt_device_reset_failed "machine reset deferred to hung run(s) ${hung}" "$reason" 2>/dev/null
             echo "tt-device-lock: machine reset deferred after $((SECONDS - t0)) s: only hung run(s) hold regions ($(_tt_device_lock_holders)); it runs when they end" >&2
             _tt_device_reset_event false "$((SECONDS - t0))" 0 0 "deferred to hung run(s) ${hung}: ${reason}"
             exec {fd}<&-
