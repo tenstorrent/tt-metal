@@ -60,19 +60,31 @@ def test_m4_idx_headmax(device, G):
         n //= 2
         t = ttnn.maximum(ttnn.slice(t, [0, 0, 0, 0], [1, n, CL, G]), ttnn.slice(t, [0, n, 0, 0], [1, 2 * n, CL, G]))
     tree = ttnn.to_torch(t)[0, 0]
+    # fused (P5): indexer_score_msa with reduce_max -- per-head scores stay in L1, max in DEST; no causal mask.
+    pc = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128, head_group_size=0)
+    fz = ttnn.experimental.indexer_score_msa(
+        qd, kd, num_groups=1, chunk_start_idx=0, program_config=pc, reduce_max=True, causal=False
+    )
+    fused = ttnn.to_torch(fz).reshape(CL, G)
 
     qb, kb = q.bfloat16().float(), k.bfloat16().float()  # the device inputs, in fp32 math
     ref = torch.einsum("hcd,gd->hcg", qb[0], kb[0, 0]).amax(dim=0)
     r_ref = _topk_blocks(ref)
     rec_red, rec_loop = _recall(_topk_blocks(red), r_ref), _recall(_topk_blocks(loop), r_ref)
     rec_tree = _recall(_topk_blocks(tree), r_ref)
+    rec_fused = _recall(_topk_blocks(fused), r_ref)
     agree = _recall(_topk_blocks(loop), _topk_blocks(red))
     print(
-        f"G={G}: top-{TOPK} recall vs fp32: reduce {rec_red:.4f}, loop {rec_loop:.4f}, tree {rec_tree:.4f}; loop vs reduce {agree:.4f}; "
+        f"G={G}: top-{TOPK} recall vs fp32: reduce {rec_red:.4f}, loop {rec_loop:.4f}, tree {rec_tree:.4f}, fused {rec_fused:.4f}; loop vs reduce {agree:.4f}; "
         f"max|loop-reduce| {(loop.float() - red.float()).abs().max().item():.4g}; "
-        f"max|tree-loop| {(tree.float() - loop.float()).abs().max().item():.4g}"
+        f"max|tree-loop| {(tree.float() - loop.float()).abs().max().item():.4g}; "
+        f"max|fused-loop| {(fused.float() - loop.float()).abs().max().item():.4g}, "
+        f"fused-vs-fp32 max err {(fused.float() - ref).abs().max().item():.4g}"
     )
     assert rec_loop >= 0.97, f"loop recall {rec_loop:.4f} < 0.97"
     assert rec_loop >= rec_red - 0.005, f"loop recall {rec_loop:.4f} below reduce {rec_red:.4f} - 0.005"
     assert rec_tree >= 0.97, f"tree recall {rec_tree:.4f} < 0.97"
     assert rec_tree >= rec_red - 0.005, f"tree recall {rec_tree:.4f} below reduce {rec_red:.4f} - 0.005"
+
+    assert rec_fused >= 0.97, f"fused recall {rec_fused:.4f} < 0.97"
+    assert rec_fused >= rec_red - 0.005, f"fused recall {rec_fused:.4f} below reduce {rec_red:.4f} - 0.005"

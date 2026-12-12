@@ -137,7 +137,11 @@ ttnn::Tensor indexer_score_msa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes = std::nullopt,
     std::optional<uint32_t> block_cyclic_sp_axis = std::nullopt,
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
-    bool block_cyclic_cache_tp_sharded = false);
+    bool block_cyclic_cache_tp_sharded = false,
+    // MiniMax-M4: reduce_max -> score = max_h(q[h].k) (scale ignored by the reduce; num_groups 1, no pooling);
+    // causal=false -> every key < kv_len scored (chunk_start ignored).
+    bool reduce_max = false,
+    bool causal = true);
 
 // FUSED DSA (ttnn.experimental.ring_indexer_score_dsa): subsumes the SP all-gather. Instead of pre-gathering
 // K, the caller hands this chip's LOCAL K shard `k_local` [B,1,sll,D] (the all-gather input) plus a

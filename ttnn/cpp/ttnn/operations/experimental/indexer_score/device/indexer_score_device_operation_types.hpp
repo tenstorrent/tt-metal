@@ -91,6 +91,14 @@ struct operation_attributes_t {
     // ReLU on each per-head q.kT before the gate-mul. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
     // Compile-time, so the true path is byte-identical to before.
     bool apply_relu{true};
+    // MAX over the group's heads instead of the gated sum: score = max_h (q[h].k) (M4 lightning indexer). Needs
+    // apply_relu=false + synthesize_gate (MSA; the gate is ignored, apply any positive scale to q) + the full-strip
+    // path. Compile-time + hashed; false is byte-identical to before.
+    bool reduce_max{false};
+    // false: no causal mask -- every key < kv_len is visible to every query row (the caller masks later, e.g. M4's
+    // block mask over block-cyclic keys). Implemented host-side as chunk_start = T (all keys before the diagonal),
+    // so the kernels are unchanged. Hashed (it bypasses the chunk_start checks).
+    bool causal{true};
     // Output groups. 1 = sum ALL Hi heads -> [B,1,Sq,T] (DSA/GLM). G>1 = partition into G groups of Hi/G,
     // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time (G==1 byte-identical). G>1 needs all
     // heads resident (head_group_size 0 or Hi) and the full-strip path (k_chunk_size>=64).
