@@ -11,6 +11,7 @@
 #include "ckernel_common_ops.h"
 #include "ckernel_fence.h"
 #include "ckernel_instr_params.h"
+#include "ckernel_mmio.h"
 #include "ckernel_ops.h"
 #include "internal/risc_attribs.h"
 #include "llk_assert.h"
@@ -220,14 +221,25 @@ inline void store_blocking(volatile T *ptr, U &&val)
         : "memory");
 }
 
+// The blocking store to the PC buffer's done check waits until the coprocessor (tensix_sync) or the MOP expander
+// (mop_sync) is idle. A compiler with the Tensix state model takes __builtin_rvtt_wait_idle as that wait; the asm of
+// store_blocking is an opaque barrier to it.
 inline void tensix_sync()
 {
+#ifdef CKERNEL_RVTT_MMIO_BUILTINS
+    __builtin_rvtt_wait_idle(0 /*unit: coprocessor*/);
+#else
     store_blocking(&pc_buf_base[1], 0);
+#endif
 }
 
 inline void mop_sync()
 {
+#ifdef CKERNEL_RVTT_MMIO_BUILTINS
+    __builtin_rvtt_wait_idle(1 /*unit: MOP expander*/);
+#else
     store_blocking(&pc_buf_base[2], 0);
+#endif
 }
 
 inline void sync_regfile_write(const std::uint32_t index);
@@ -261,7 +273,7 @@ inline void mmio_register_write(register_space_e space, std::uint32_t addr, std:
 inline std::uint8_t semaphore_read(const std::uint8_t index)
 {
     LLK_ASSERT(index < semaphore::NUM_SEMAPHORES, "Semaphore index out of bounds.");
-    return pc_buf_base[PC_BUF_SEMAPHORE_BASE + index];
+    return ckernel::mmio::sync_load(&pc_buf_base[PC_BUF_SEMAPHORE_BASE + index]);
 }
 
 // Releases one token on the semaphore (SEMPOST).
@@ -354,14 +366,14 @@ inline void cfg_write(std::uint32_t cfg_addr32, std::uint32_t data)
 {
     // Declared here instead of globally to prevent direct access, which might ignore current state ID
     volatile std::uint32_t tt_reg_ptr *cfg_regs = reinterpret_cast<volatile std::uint32_t tt_reg_ptr *>(TENSIX_CFG_BASE);
-    cfg_regs[cfg_addr(cfg_addr32)]              = data;
+    ckernel::mmio::cfg_store(cfg_regs, cfg_addr(cfg_addr32), data);
 }
 
 inline std::uint32_t cfg_read(std::uint32_t cfg_addr32)
 {
     // Declared here instead of globally to prevent direct access, which might ignore current state ID
     volatile std::uint32_t *cfg_regs = reinterpret_cast<volatile std::uint32_t *>(TENSIX_CFG_BASE);
-    return cfg_regs[cfg_addr(cfg_addr32)];
+    return ckernel::mmio::cfg_load(cfg_regs, cfg_addr(cfg_addr32));
 }
 
 // Return pointer to CFG with the right base address for the current state
@@ -470,7 +482,7 @@ inline void sync_regfile_write(const std::uint32_t index)
 {
     volatile std::uint32_t foo     = 0x0;
     volatile std::uint32_t *fooptr = &foo;
-    *fooptr                        = regfile[index];
+    *fooptr                        = ckernel::mmio::gpr_load(regfile, index);
 }
 
 inline void cfg_rmw(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint32_t cfg_mask, std::uint32_t val)
@@ -483,7 +495,7 @@ inline void cfg_rmw(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint
 
     // Declared here instead of globally to prevent direct access, which might ignore current state ID
     volatile std::uint32_t tt_reg_ptr *cfg_regs = reinterpret_cast<volatile std::uint32_t tt_reg_ptr *>(TENSIX_CFG_BASE);
-    std::uint32_t cfg_data                      = cfg_regs[addr];
+    std::uint32_t cfg_data                      = ckernel::mmio::cfg_load(cfg_regs, addr);
 
     // Shift and mask wrdata to properly align within 32-bit DWORD
     wrdata <<= cfg_shamt;
@@ -496,12 +508,12 @@ inline void cfg_rmw(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint
     cfg_data |= wrdata;
 
     // Update cfg regs
-    cfg_regs[addr] = cfg_data;
+    ckernel::mmio::cfg_store(cfg_regs, addr, cfg_data);
 }
 
 inline void cfg_rmw_gpr(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint32_t cfg_mask, std::uint32_t gpr_index)
 {
-    const std::uint32_t wrdata = regfile[gpr_index];
+    const std::uint32_t wrdata = ckernel::mmio::gpr_load(regfile, gpr_index);
     cfg_rmw(cfg_addr32, cfg_shamt, cfg_mask, wrdata);
 }
 
@@ -811,7 +823,7 @@ inline void init_prng_seed(const std::uint32_t seed)
 {
     // The seed for PRNG should at least be initialized during chip boot-up time.
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
-    cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
+    ckernel::mmio::cfg_store(cfg, PRNG_SEED_Seed_Val_ADDR32, seed);
 
     // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
     for (int i = 0; i < 600; i++)

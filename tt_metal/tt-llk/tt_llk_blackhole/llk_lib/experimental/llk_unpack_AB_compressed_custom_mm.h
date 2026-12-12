@@ -114,12 +114,12 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
     // tilize whose CFGSHIFTMASK reads SCRATCH_SEC0); wait for its contexts to retire first.
     wait_for_next_context(1);
 
-    cfg[SCRATCH_SEC0_val_ADDR32]                   = 68;
-    cfg[SCRATCH_SEC1_val_ADDR32]                   = 36;
-    cfg[SCRATCH_SEC2_val_ADDR32]                   = 20;
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_3] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b);
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_2] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b);
-    regfile[p_gpr_unpack::PERF_UNPACK_NUM_TILES_1] = 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b);
+    ckernel::mmio::cfg_store(cfg, SCRATCH_SEC0_val_ADDR32, 68);
+    ckernel::mmio::cfg_store(cfg, SCRATCH_SEC1_val_ADDR32, 36);
+    ckernel::mmio::cfg_store(cfg, SCRATCH_SEC2_val_ADDR32, 20);
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::PERF_UNPACK_NUM_TILES_3, 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b));
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::PERF_UNPACK_NUM_TILES_2, 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b));
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::PERF_UNPACK_NUM_TILES_1, 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b));
 }
 
 constexpr std::uint32_t get_replay_insn_for_combo(const std::uint8_t combo)
@@ -245,8 +245,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     wait_for_next_context(1);
     reset_config_context();
 
-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
-    cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
+    ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG3_Base_address_ADDR32, address_b);
 
     semaphore_post(semaphore::UNPACK_SYNC);
 

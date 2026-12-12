@@ -357,15 +357,15 @@ inline void ckernel_template::program()
 
     mop_sync(); // wait until previous mops have completed
 
-    mop_cfg[0] = m_outer_loop_len;
-    mop_cfg[1] = m_inner_loop_len;
-    mop_cfg[2] = m_start_op0;
-    mop_cfg[3] = m_end_op0;
-    mop_cfg[4] = m_end_op1;
-    mop_cfg[5] = m_loop_op0;
-    mop_cfg[6] = m_loop_op1;
-    mop_cfg[7] = m_loop0_last_instr;
-    mop_cfg[8] = m_loop1_last_instr;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 0, m_outer_loop_len);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 1, m_inner_loop_len);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 2, m_start_op0);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 3, m_end_op0);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 4, m_end_op1);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 5, m_loop_op0);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 6, m_loop_op1);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 7, m_loop0_last_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 8, m_loop1_last_instr);
 }
 
 inline void ckernel_unpack_template::program_and_run(const std::uint8_t count, const std::uint32_t zmask)
@@ -392,14 +392,14 @@ inline void ckernel_unpack_template::program() const
 
     mop_sync(); // wait until previous mops have completed
 
-    mop_cfg[1] = m_unpackB | (m_unpack_halo << 1);
-    mop_cfg[2] = m_B_instr;
-    mop_cfg[3] = m_A0_instr;
-    mop_cfg[4] = m_A1_instr;
-    mop_cfg[5] = m_A2_instr;
-    mop_cfg[6] = m_A3_instr;
-    mop_cfg[7] = m_skipA_instr;
-    mop_cfg[8] = m_skipB_instr;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 1, m_unpackB | (m_unpack_halo << 1));
+    ckernel::mmio::mop_cfg_store(mop_cfg, 2, m_B_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 3, m_A0_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 4, m_A1_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 5, m_A2_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 6, m_A3_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 7, m_skipA_instr);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 8, m_skipB_instr);
 }
 
 inline ckernel_unpack_template ckernel_unpack_template::lA(std::uint32_t A_instr, std::uint32_t skipA_instr)

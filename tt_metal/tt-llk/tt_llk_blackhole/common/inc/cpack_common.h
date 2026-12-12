@@ -465,8 +465,8 @@ inline void set_packer_config(
     // THCON_SEC0_REG1_Unused1 = cfg_reg_array[1][117 +: 3];
     // THCON_SEC0_REG1_Exp_threshold = cfg_reg_array[1][120 +: 8];
     // for (uint i=0; i<4; i++) cfg[THCON_SEC0_REG1_Row_start_section_size_ADDR32+i]=config.val[i];
-    cfg[THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 0] = config.val[0];
-    cfg[THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2] = config.val[2];
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 0, config.val[0]);
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 2, config.val[2]);
     // cfg[THCON_SEC0_REG1_Row_start_section_size_ADDR32+3]=config.val[3];
 
     // Reset L1 accumulation flag
@@ -493,10 +493,10 @@ inline void set_packer_config(
     {
         dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
     }
-    cfg[PCK_DEST_RD_CTRL_Read_32b_data_ADDR32] = dest_rd_ctrl.val;
+    ckernel::mmio::cfg_store(cfg, PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, dest_rd_ctrl.val);
 
     // Save to GPR for quick data format reconfig
-    regfile[p_gpr_pack::EXP0_SEC_SIZE_BFP] = (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+    ckernel::mmio::gpr_store(regfile, p_gpr_pack::EXP0_SEC_SIZE_BFP, (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
     sync_regfile_write(p_gpr_pack::EXP0_SEC_SIZE_BFP);
 }
 
@@ -668,21 +668,21 @@ inline void configure_pack(
     pack_counters.f.pack_reads_per_xy_plane = 1;
     for (std::uint32_t i = 0; i < NUM_PACKERS; i++)
     {
-        cfg[PACK_COUNTERS_SEC0_pack_per_xy_plane_ADDR32 + i] = pack_counters.val; // disable auto last generation
+        ckernel::mmio::cfg_store(cfg, PACK_COUNTERS_SEC0_pack_per_xy_plane_ADDR32 + i, pack_counters.val); // disable auto last generation
     }
 
     pck_edge_offset_u pck_edge_offset;
     pck_edge_offset.val    = 0;
     pck_edge_offset.f.mask = 0xffff;
 
-    cfg[PCK_EDGE_OFFSET_SEC0_mask_ADDR32]                = pck_edge_offset.val;
-    cfg[TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32] = 0x0; // All packers use row set mapping 0, edge offset 0 mask
-    cfg[PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32]     = 0x0;
+    ckernel::mmio::cfg_store(cfg, PCK_EDGE_OFFSET_SEC0_mask_ADDR32, pck_edge_offset.val);
+    ckernel::mmio::cfg_store(cfg, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32, 0x0); // All packers use row set mapping 0, edge offset 0 mask
+    ckernel::mmio::cfg_store(cfg, PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32, 0x0);
 
-    regfile[p_gpr_pack::TILE_HEADER]     = tile_size;
-    regfile[p_gpr_pack::TILE_HEADER + 1] = 0;
-    regfile[p_gpr_pack::TILE_HEADER + 2] = 0;
-    regfile[p_gpr_pack::TILE_HEADER + 3] = 0;
+    ckernel::mmio::gpr_store(regfile, p_gpr_pack::TILE_HEADER, tile_size);
+    ckernel::mmio::gpr_store(regfile, p_gpr_pack::TILE_HEADER + 1, 0);
+    ckernel::mmio::gpr_store(regfile, p_gpr_pack::TILE_HEADER + 2, 0);
+    ckernel::mmio::gpr_store(regfile, p_gpr_pack::TILE_HEADER + 3, 0);
     sync_regfile_write(p_gpr_pack::TILE_HEADER + 3);
 }
 
@@ -782,9 +782,9 @@ inline pack_config_t read_pack_config_helper(std::uint32_t reg_addr, const volat
 {
     pack_config_u config = {.val = 0};
 
-    config.val[0] = cfg[reg_addr];
-    config.val[1] = cfg[reg_addr + 1];
-    config.val[2] = cfg[reg_addr + 2];
+    config.val[0] = ckernel::mmio::cfg_load(cfg, reg_addr);
+    config.val[1] = ckernel::mmio::cfg_load(cfg, reg_addr + 1);
+    config.val[2] = ckernel::mmio::cfg_load(cfg, reg_addr + 2);
 
     return config.f;
 }
@@ -807,7 +807,7 @@ inline relu_config_t read_relu_config()
 
     // Get pointer to registers for current state ID
     volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
-    config.val[0]                          = cfg[ALU_ACC_CTRL_Zero_Flag_disabled_src_ADDR32];
+    config.val[0]                          = ckernel::mmio::cfg_load(cfg, ALU_ACC_CTRL_Zero_Flag_disabled_src_ADDR32);
 
     return config.r;
 }
@@ -819,7 +819,7 @@ inline dest_rd_ctrl_t read_dest_rd_ctrl()
     // Get pointer to registers for current state ID
     volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
 
-    dest.val = cfg[PCK_DEST_RD_CTRL_Read_32b_data_ADDR32];
+    dest.val = ckernel::mmio::cfg_load(cfg, PCK_DEST_RD_CTRL_Read_32b_data_ADDR32);
 
     return dest.f;
 }
@@ -828,7 +828,7 @@ inline pck_edge_offset_t read_pack_edge_offset_helper(std::uint32_t reg_addr, co
 {
     pck_edge_offset_u edge = {.val = 0};
 
-    edge.val = cfg[reg_addr];
+    edge.val = ckernel::mmio::cfg_load(cfg, reg_addr);
 
     return edge.f;
 }
@@ -848,7 +848,7 @@ inline std::array<pck_edge_offset_t, NUM_PACKERS> read_pack_edge_offset()
 inline pack_counters_t read_pack_counters_helper(std::uint32_t reg_addr, const volatile std::uint32_t tt_reg_ptr* cfg)
 {
     pack_counters_u counters = {.val = 0};
-    counters.val             = cfg[reg_addr];
+    counters.val             = ckernel::mmio::cfg_load(cfg, reg_addr);
 
     return counters.f;
 }

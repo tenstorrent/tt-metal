@@ -211,7 +211,7 @@ constexpr std::uint32_t semaphore_mask()
 inline __attribute__((always_inline)) std::uint8_t semaphore_read_mmio(const std::uint8_t index)
 {
     LLK_ASSERT(index < ckernel::semaphore::NUM_SEMAPHORES, "Semaphore index out of bounds.");
-    return ckernel::pc_buf_base[ckernel::PC_BUF_SEMAPHORE_BASE + index];
+    return ckernel::mmio::sync_load(&ckernel::pc_buf_base[ckernel::PC_BUF_SEMAPHORE_BASE + index]);
 }
 
 /** @brief Release one token with an atomic MMIO increment, capped at 15. */

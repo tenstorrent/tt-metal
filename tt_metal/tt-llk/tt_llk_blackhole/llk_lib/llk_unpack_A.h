@@ -446,12 +446,12 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
     {
         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
-        cfg[upk0_reg]                = address;
+        ckernel::mmio::cfg_store(cfg, upk0_reg, address);
     }
     else
     {
         const std::uint32_t upk1_reg = (unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32;
-        cfg[upk1_reg]                = address;
+        ckernel::mmio::cfg_store(cfg, upk1_reg, address);
     }
 
     // Trisc::SEMPOST for context acquire

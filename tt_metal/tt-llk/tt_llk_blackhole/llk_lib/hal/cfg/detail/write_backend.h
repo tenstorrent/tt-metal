@@ -12,6 +12,7 @@
 #include "../access_types.h"
 // TODO: #58443 Move instruction-buffer ownership to HAL and remove this dependency.
 #include "ckernel.h" // TT_* emission uses ckernel::instrn_buffer.
+#include "ckernel_mmio.h"
 #include "llk_assert.h"
 #include "state_bank.h"
 #include "write_operands.h"
@@ -176,13 +177,13 @@ inline __attribute__((always_inline)) void write_word(const std::uint32_t value,
         const std::uint32_t data = (value << Shamt) & Mask;
         if constexpr (Mask == 0xffffffffu)
         {
-            cfg[Addr] = data;
+            ckernel::mmio::cfg_store(cfg, Addr, data);
         }
         else
         {
             // Not atomic against the other RISCs sharing the word.
-            const std::uint32_t old_value = cfg[Addr];
-            cfg[Addr]                     = (old_value & ~Mask) | data;
+            const std::uint32_t old_value = ckernel::mmio::cfg_load(cfg, Addr);
+            ckernel::mmio::cfg_store(cfg, Addr, (old_value & ~Mask) | data);
         }
     }
     else if constexpr (Scope == RegisterScope::Thread)
@@ -248,7 +249,7 @@ inline __attribute__((always_inline)) void write_array_mmio(volatile std::uint32
 
     for (std::uint32_t i = 0; i < Count; ++i)
     {
-        cfg[addr + i] = values[i];
+        ckernel::mmio::cfg_store(cfg, addr + i, values[i]);
     }
 }
 

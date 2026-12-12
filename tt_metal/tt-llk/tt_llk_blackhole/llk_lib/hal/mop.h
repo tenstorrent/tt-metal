@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "ckernel.h"
+#include "ckernel_mmio.h"
 #include "llk_assert.h"
 #include "utils/validate.h"
 
@@ -431,22 +432,22 @@ inline __attribute__((always_inline)) void program(const cfg<detail::Template0Pl
 
     ckernel::mop_sync();
 
-    mop_cfg[1] = flags;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 1, flags);
     if constexpr (HasB)
     {
-        mop_cfg[2] = b;
+        ckernel::mmio::mop_cfg_store(mop_cfg, 2, b);
     }
-    mop_cfg[3] = a0;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 3, a0);
     if constexpr (HasA123)
     {
-        mop_cfg[4] = a1;
-        mop_cfg[5] = a2;
-        mop_cfg[6] = a3;
+        ckernel::mmio::mop_cfg_store(mop_cfg, 4, a1);
+        ckernel::mmio::mop_cfg_store(mop_cfg, 5, a2);
+        ckernel::mmio::mop_cfg_store(mop_cfg, 6, a3);
     }
-    mop_cfg[7] = skip_a0;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 7, skip_a0);
     if constexpr (HasB)
     {
-        mop_cfg[8] = skip_b;
+        ckernel::mmio::mop_cfg_store(mop_cfg, 8, skip_b);
     }
 }
 
@@ -469,18 +470,18 @@ inline void program(const cfg<detail::Template1Plan<HasEndOp>> &config)
 
     ckernel::mop_sync();
 
-    mop_cfg[0] = config.outer_count;
-    mop_cfg[1] = config.inner_count;
-    mop_cfg[2] = config.start_op;
-    mop_cfg[3] = config.end_op;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 0, config.outer_count);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 1, config.inner_count);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 2, config.start_op);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 3, config.end_op);
     if constexpr (HasEndOp)
     {
-        mop_cfg[4] = config.second_end_op;
+        ckernel::mmio::mop_cfg_store(mop_cfg, 4, config.second_end_op);
     }
-    mop_cfg[5] = config.op;
-    mop_cfg[6] = config.alternate_op;
-    mop_cfg[7] = config.last_outer_op;
-    mop_cfg[8] = config.last_inner_op;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 5, config.op);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 6, config.alternate_op);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 7, config.last_outer_op);
+    ckernel::mmio::mop_cfg_store(mop_cfg, 8, config.last_inner_op);
 }
 
 // ---------------- Updates ----------------
@@ -513,7 +514,7 @@ inline __attribute__((always_inline)) void update(const Update<Words>... updates
 
     ckernel::mop_sync();
 
-    ((mop_cfg[Words] = updates.value), ...);
+    (ckernel::mmio::mop_cfg_store(mop_cfg, Words, updates.value), ...);
 }
 
 /**

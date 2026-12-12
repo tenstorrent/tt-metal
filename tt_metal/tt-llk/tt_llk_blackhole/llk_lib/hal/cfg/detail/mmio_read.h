@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "../access_types.h"
+#include "ckernel_mmio.h"
 #include "register_layout.h"
 #include "state_bank.h"
 
@@ -100,7 +101,8 @@ inline __attribute__((always_inline)) std::uint32_t read_thread_word_mmio()
 
     reg_write(RISCV_DEBUG_REG_TENSIX_CREG_READ, creg_addr);
     wait(1 /*cycles*/);
-    return reg_read(RISCV_DEBUG_REG_TENSIX_CREG_RDDATA);
+    // A CONFIG-file load: the Tensix state model takes it as a read of every CONFIG and thread-CFG word.
+    return ckernel::mmio::cfg_load(reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_TENSIX_CREG_RDDATA), 0 /*index*/);
 }
 
 /**
@@ -112,7 +114,7 @@ inline __attribute__((always_inline)) std::uint32_t read_thread_word_mmio()
 template <std::uint32_t Addr>
 inline std::uint32_t read_state_word_mmio()
 {
-    return state_cfg_bank()[Addr];
+    return ckernel::mmio::cfg_load(state_cfg_bank(), Addr);
 }
 
 } // namespace hal::cfg::detail

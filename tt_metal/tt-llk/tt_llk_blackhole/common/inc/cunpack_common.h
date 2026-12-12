@@ -803,13 +803,17 @@ inline void configure_unpack_AB(
     std::uint32_t exp_width         = (static_cast<std::uint32_t>(unpA_dst_format_masked) >> 2) & 0x1; // 0=5-bit, 1=8-bit
 
     // Strides for incrementing ch1 address to srcA and srcB
-    cfg[UNP0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32] =
+    ckernel::mmio::cfg_store(
+        cfg,
+        UNP0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32,
         (0 << UNP0_ADDR_CTRL_ZW_REG_1_Wstride_SHAMT) |
-        (unpA_ch1_z_stride << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT); // Z and W(not used) stride for dest address (ch1)
+            (unpA_ch1_z_stride << UNP0_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT)); // Z and W(not used) stride for dest address (ch1)
 
-    cfg[UNP1_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32] =
+    ckernel::mmio::cfg_store(
+        cfg,
+        UNP1_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32,
         (0 << UNP1_ADDR_CTRL_ZW_REG_1_Wstride_SHAMT) |
-        (unpB_ch1_z_stride << UNP1_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT); // Z and W(not used) stride for dest address (ch1)
+            (unpB_ch1_z_stride << UNP1_ADDR_CTRL_ZW_REG_1_Zstride_SHAMT)); // Z and W(not used) stride for dest address (ch1)
 
     // Establish the canonical Y-stride baseline for srcA (ch1) here, so per-op inits and
     // uninits that touch the Y stride (e.g. tilizeA_B) set and re-assert this baseline
@@ -867,14 +871,14 @@ inline void configure_unpack_AB(
     // tile_descriptor.f.blobs_y_start = 0;
     for (std::uint32_t i = 0; i < TILE_DESC_SIZE; i++)
     {
-        cfg[THCON_SEC0_REG0_TileDescriptor_ADDR32 + i] = tile_descriptor.val[i];
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG0_TileDescriptor_ADDR32 + i, tile_descriptor.val[i]);
     }
     tile_descriptor.f.in_data_format = row_pool ? to_underlying(DataFormat::Float32) : unpB_src_format_masked;
     tile_descriptor.f.x_dim          = unpB_face_r_dim * FACE_C_DIM;
     tile_descriptor.f.z_dim          = unpB_num_faces;
     for (std::uint32_t i = 0; i < TILE_DESC_SIZE; i++)
     {
-        cfg[THCON_SEC1_REG0_TileDescriptor_ADDR32 + i] = tile_descriptor.val[i];
+        ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG0_TileDescriptor_ADDR32 + i, tile_descriptor.val[i]);
     }
 
     // Set unpacker config
@@ -896,7 +900,7 @@ inline void configure_unpack_AB(
     // config.f.fifo_size = 0; // Set dynamically
     for (std::uint32_t i = 0; i < CONFIG_SIZE; i++)
     {
-        cfg[THCON_SEC0_REG2_Out_data_format_ADDR32 + i] = config.val[i];
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG2_Out_data_format_ADDR32 + i, config.val[i]);
     }
 
     config.f.out_data_format = row_pool ? (to_underlying(DataFormat::Float16) | (exp_width << 2)) : unpB_dst_format_masked;
@@ -904,25 +908,25 @@ inline void configure_unpack_AB(
 
     for (std::uint32_t i = 0; i < CONFIG_SIZE; i++)
     {
-        cfg[THCON_SEC1_REG2_Out_data_format_ADDR32 + i] = config.val[i];
+        ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG2_Out_data_format_ADDR32 + i, config.val[i]);
     }
 
     // Program base address for all 2 sections (each section address is loaded to corresponding context)
     // Load dummy data to unused location if face height is 0
     const std::uint32_t Dest_cntx0_address         = unpA_face_r_dim == 0 ? 22 * 16 : 4 * 16;
     const std::uint32_t Dest_cntx1_address         = unpA_face_r_dim == 0 ? 22 * 16 : 4 * 16;
-    cfg[THCON_SEC0_REG5_Dest_cntx0_address_ADDR32] = Dest_cntx0_address | (Dest_cntx1_address << 16);
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG5_Dest_cntx0_address_ADDR32, Dest_cntx0_address | (Dest_cntx1_address << 16));
 
     // Program unpacker0 per context x_dim (face size in l1)
     // Overrides value set by tile descriptor when thread override bit is set in unpack instruction
     const std::uint32_t face_dim                 = unpA_face_r_dim * FACE_C_DIM;
-    cfg[THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32] = face_dim | (face_dim << 16);
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, face_dim | (face_dim << 16));
 
     constexpr std::uint32_t face_dim_16x16 = FACE_R_DIM * FACE_C_DIM;
-    regfile[p_gpr_unpack::FACE_DIM_8x16]   = (face_dim_16x16 / 2) | ((face_dim_16x16 / 2) << 16);
-    regfile[p_gpr_unpack::FACE_DIM_4x16]   = (face_dim_16x16 / 4) | ((face_dim_16x16 / 4) << 16);
-    regfile[p_gpr_unpack::FACE_DIM_2x16]   = (face_dim_16x16 / 8) | ((face_dim_16x16 / 8) << 16);
-    regfile[p_gpr_unpack::FACE_DIM_1x16]   = (face_dim_16x16 / 16) | ((face_dim_16x16 / 16) << 16);
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::FACE_DIM_8x16, (face_dim_16x16 / 2) | ((face_dim_16x16 / 2) << 16));
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::FACE_DIM_4x16, (face_dim_16x16 / 4) | ((face_dim_16x16 / 4) << 16));
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::FACE_DIM_2x16, (face_dim_16x16 / 8) | ((face_dim_16x16 / 8) << 16));
+    ckernel::mmio::gpr_store(regfile, p_gpr_unpack::FACE_DIM_1x16, (face_dim_16x16 / 16) | ((face_dim_16x16 / 16) << 16));
     sync_regfile_write(p_gpr_unpack::FACE_DIM_1x16);
 
     TTI_SETC16(SRCA_SET_Base_ADDR32, 0x4);
@@ -930,7 +934,7 @@ inline void configure_unpack_AB(
     // Enable address counter for unpacker ch1/dst address
     // final address is calculated as: Dest_cntx0/1_address + address_counter_ch1
     // used for face by face unpacking of entire tile into srcA
-    cfg[UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr_ADDR32] = 0x1 << UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr_SHAMT;
+    ckernel::mmio::cfg_store(cfg, UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr_ADDR32, 0x1 << UNP0_ADD_DEST_ADDR_CNTR_add_dest_addr_cntr_SHAMT);
 
     // Clear context ID
     reset_config_context();
@@ -1021,10 +1025,10 @@ inline unpack_tile_descriptor_t read_unpack_tile_descriptor_helper(std::uint32_t
 {
     unpack_tile_descriptor_u tile_descriptor = {.val = 0};
 
-    tile_descriptor.val[0] = cfg[reg_addr];
-    tile_descriptor.val[1] = cfg[reg_addr + 1];
-    tile_descriptor.val[2] = cfg[reg_addr + 2];
-    tile_descriptor.val[3] = cfg[reg_addr + 3];
+    tile_descriptor.val[0] = ckernel::mmio::cfg_load(cfg, reg_addr);
+    tile_descriptor.val[1] = ckernel::mmio::cfg_load(cfg, reg_addr + 1);
+    tile_descriptor.val[2] = ckernel::mmio::cfg_load(cfg, reg_addr + 2);
+    tile_descriptor.val[3] = ckernel::mmio::cfg_load(cfg, reg_addr + 3);
 
     return tile_descriptor.f;
 }
@@ -1045,10 +1049,10 @@ inline unpack_config_t read_unpack_config_helper(std::uint32_t reg_addr, const v
 {
     unpack_config_u config;
 
-    config.val[0] = cfg[reg_addr];
-    config.val[1] = cfg[reg_addr + 1];
-    config.val[2] = cfg[reg_addr + 2];
-    config.val[3] = cfg[reg_addr + 3];
+    config.val[0] = ckernel::mmio::cfg_load(cfg, reg_addr);
+    config.val[1] = ckernel::mmio::cfg_load(cfg, reg_addr + 1);
+    config.val[2] = ckernel::mmio::cfg_load(cfg, reg_addr + 2);
+    config.val[3] = ckernel::mmio::cfg_load(cfg, reg_addr + 3);
 
     return config.f;
 }
@@ -1070,7 +1074,7 @@ inline alu_config_t read_alu_config()
     alu_config_u config;
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
 
-    config.val = cfg[ALU_ROUNDING_MODE_Fpu_srnd_en_ADDR32];
+    config.val = ckernel::mmio::cfg_load(cfg, ALU_ROUNDING_MODE_Fpu_srnd_en_ADDR32);
 
     return config.f;
 }
@@ -1113,9 +1117,9 @@ __attribute__((noinline)) void is_unpacker_A_configured_correctly(
     constexpr std::uint32_t unpack_config_addr   = check_unpacker_b ? THCON_SEC1_REG2_Out_data_format_ADDR32 : THCON_SEC0_REG2_Out_data_format_ADDR32;
 
     // tile_descriptor word 0: in_data_format at bits [3:0]
-    const std::uint32_t td_word0 = cfg[tile_descriptor_addr];
+    const std::uint32_t td_word0 = ckernel::mmio::cfg_load(cfg, tile_descriptor_addr);
     // unpack_config word 0: out_data_format at bits [3:0]
-    const std::uint32_t cfg_word0 = cfg[unpack_config_addr];
+    const std::uint32_t cfg_word0 = ckernel::mmio::cfg_load(cfg, unpack_config_addr);
 
     const std::uint32_t expected_unpack_src_format = masked_data_format(expected_src_format);
     const std::uint32_t actual_unpack_src_format   = masked_data_format(td_word0);
@@ -1166,7 +1170,7 @@ __attribute__((noinline)) void is_unpacker_A_configured_correctly(
         }
         else
         {
-            const std::uint32_t tile_x_dim_cntx0_value = cfg[THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32];
+            const std::uint32_t tile_x_dim_cntx0_value = ckernel::mmio::cfg_load(cfg, THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32);
             if (tile_x_dim_cntx0_value != (face_dim | (face_dim << 16)))
             {
                 // DEVICE_PRINT("#1003 unp_A_face_r_dim mismatch. expected: {}, actual: {}\n", face_dim, tile_x_dim_cntx0_value);
@@ -1179,7 +1183,7 @@ __attribute__((noinline)) void is_unpacker_A_configured_correctly(
     else
     {
         // tile_descriptor word 1: z_dim at bits [31:16]
-        const std::uint32_t td_word1 = (cfg[tile_descriptor_addr + 1]) >> 16;
+        const std::uint32_t td_word1 = (ckernel::mmio::cfg_load(cfg, tile_descriptor_addr + 1)) >> 16;
         if (td_word1 != expected_num_faces)
         {
             if constexpr (check_unpacker_b)
@@ -1233,11 +1237,11 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
 
     // tile_descriptor word 0: in_data_format at bits [3:0], x_dim at bits [31:16]
-    const std::uint32_t td0_word0 = cfg[THCON_SEC0_REG0_TileDescriptor_ADDR32];
-    const std::uint32_t td1_word0 = cfg[THCON_SEC1_REG0_TileDescriptor_ADDR32];
+    const std::uint32_t td0_word0 = ckernel::mmio::cfg_load(cfg, THCON_SEC0_REG0_TileDescriptor_ADDR32);
+    const std::uint32_t td1_word0 = ckernel::mmio::cfg_load(cfg, THCON_SEC1_REG0_TileDescriptor_ADDR32);
     // unpack_config word 0: out_data_format at bits [3:0]
-    const std::uint32_t cfg0_word0 = cfg[THCON_SEC0_REG2_Out_data_format_ADDR32];
-    const std::uint32_t cfg1_word0 = cfg[THCON_SEC1_REG2_Out_data_format_ADDR32];
+    const std::uint32_t cfg0_word0 = ckernel::mmio::cfg_load(cfg, THCON_SEC0_REG2_Out_data_format_ADDR32);
+    const std::uint32_t cfg1_word0 = ckernel::mmio::cfg_load(cfg, THCON_SEC1_REG2_Out_data_format_ADDR32);
 
     const std::uint32_t expected_unpA_src_format = masked_data_format(unpA_src_format);
     const std::uint32_t actual_unpA_src_format   = masked_data_format(td0_word0);
@@ -1274,7 +1278,7 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     if constexpr (program_type == UnpackerProgramType::ProgramByTile)
     {
         const std::uint32_t face_dim_a             = unpA_face_r_dim * FACE_C_DIM;
-        const std::uint32_t tile_x_dim_cntx0_value = cfg[THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32];
+        const std::uint32_t tile_x_dim_cntx0_value = ckernel::mmio::cfg_load(cfg, THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32);
         if (tile_x_dim_cntx0_value != (face_dim_a | (face_dim_a << 16)))
         {
             // DEVICE_PRINT("#1009 unp_A_face_r_dim mismatch. expected: {}, actual: {}\n", face_dim_a, tile_x_dim_cntx0_value);
@@ -1292,8 +1296,8 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     else
     {
         // tile_descriptor word 1: z_dim at bits [31:16]
-        const std::uint32_t td0_word1 = cfg[THCON_SEC0_REG0_TileDescriptor_ADDR32 + 1];
-        const std::uint32_t td1_word1 = cfg[THCON_SEC1_REG0_TileDescriptor_ADDR32 + 1];
+        const std::uint32_t td0_word1 = ckernel::mmio::cfg_load(cfg, THCON_SEC0_REG0_TileDescriptor_ADDR32 + 1);
+        const std::uint32_t td1_word1 = ckernel::mmio::cfg_load(cfg, THCON_SEC1_REG0_TileDescriptor_ADDR32 + 1);
         if ((td0_word1 >> 16) != unpA_num_faces)
         {
             // DEVICE_PRINT("#1011 unp_A_num_faces mismatch. expected: {}, actual: {}\n", unpA_num_faces, (td0_word1 >> 16));

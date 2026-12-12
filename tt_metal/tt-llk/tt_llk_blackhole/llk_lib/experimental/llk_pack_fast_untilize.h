@@ -162,7 +162,7 @@ inline void _llk_pack_fast_untilize_mop_patch_last_(const std::uint32_t unit_dim
     // Last bit instead of rebuilding the whole template.
     volatile std::uint32_t* mop_cfg = reinterpret_cast<volatile std::uint32_t*>(TENSIX_MOP_CFG_BASE);
     ckernel::mop_sync();
-    mop_cfg[FAST_UNTILIZE_MOP_LAST_OUTER_CFG_INDEX] = last_outer_pacr;
+    ckernel::mmio::mop_cfg_store(mop_cfg, FAST_UNTILIZE_MOP_LAST_OUTER_CFG_INDEX, last_outer_pacr);
 }
 
 inline void _llk_pack_fast_untilize_reset_src_counters_()

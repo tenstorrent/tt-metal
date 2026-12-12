@@ -247,12 +247,12 @@ inline void _llk_unpack_AB_custom_mm_run_(
 {
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
     // Program the SrcA base once; CFGSHIFTMASK advances it across all walks
-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
+    ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
     // Setup CFGSHIFTMASK increments
     // block_increment moves to next tile in tile_row
-    cfg[SCRATCH_SEC0_val_ADDR32] = block_increment;
+    ckernel::mmio::cfg_store(cfg, SCRATCH_SEC0_val_ADDR32, block_increment);
     // inner_increment moves to next tile_row (next inner_dim)
-    cfg[SCRATCH_SEC1_val_ADDR32] = inner_increment;
+    ckernel::mmio::cfg_store(cfg, SCRATCH_SEC1_val_ADDR32, inner_increment);
 
     constexpr std::uint32_t mop_template_0 = 0;
     constexpr std::uint32_t no_skip_zmask  = 0;
@@ -268,7 +268,7 @@ inline void _llk_unpack_AB_custom_mm_run_(
         walk_kt = base_kt + (walk < long_walks ? 1 : 0);
 
         // Program the SrcB base for this walk; the counters advance it within the walk
-        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b + walk_start * tile_size_b;
+        ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG3_Base_address_ADDR32, address_b + walk_start * tile_size_b);
 
         semaphore_post(semaphore::UNPACK_SYNC);
 

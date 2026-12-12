@@ -114,7 +114,7 @@ int main(int argc, char* argv[]) {
     // Initialize GPRs to all 0s
 #pragma GCC unroll 0
     for (int i = 0; i < 64; i++) {
-        regfile[i] = 0;
+        ckernel::mmio::gpr_store(regfile, i, 0);
     }
 
     reset_cfg_state_id();
@@ -122,7 +122,7 @@ int main(int argc, char* argv[]) {
     {
         // #31901: initialize PRNG seed to 0 to avoid nondeterministic behavior
         volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
-        cfg[PRNG_SEED_Seed_Val_ADDR32] = 0;
+        ckernel::mmio::cfg_store(cfg, PRNG_SEED_Seed_Val_ADDR32, 0);
         riscv_wait(600);
     }
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;

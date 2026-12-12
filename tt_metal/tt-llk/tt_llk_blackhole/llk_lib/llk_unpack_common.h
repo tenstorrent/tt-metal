@@ -365,13 +365,13 @@ inline void _llk_unpack_configure_addresses_(const std::uint32_t address_a, cons
 
     if (0 == unp_cfg_context)
     {
-        cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
-        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address_a);
+        ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG3_Base_address_ADDR32, address_b);
     }
     else
     {
-        cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address_a;
-        cfg[THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = address_b;
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_cntx1_address_ADDR32, address_a);
+        ckernel::mmio::cfg_store(cfg, THCON_SEC1_REG3_Base_cntx1_address_ADDR32, address_b);
     }
 }
 
@@ -390,10 +390,10 @@ inline void _llk_unpack_configure_single_address_(const std::uint32_t address, v
 
     if (0 == unp_cfg_context)
     {
-        cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_address_ADDR32, address);
     }
     else
     {
-        cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        ckernel::mmio::cfg_store(cfg, THCON_SEC0_REG3_Base_cntx1_address_ADDR32, address);
     }
 }

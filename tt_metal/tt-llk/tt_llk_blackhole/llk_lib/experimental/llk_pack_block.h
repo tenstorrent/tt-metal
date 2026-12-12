@@ -197,7 +197,7 @@ inline void _llk_pack_block_contiguous_(const std::uint32_t tile_index, const st
     // Patch outer loop count to num_tiles before running the MOP.
     volatile std::uint32_t* mop_cfg = reinterpret_cast<volatile std::uint32_t*>(TENSIX_MOP_CFG_BASE);
     ckernel::mop_sync();
-    mop_cfg[0] = num_tiles;
+    ckernel::mmio::mop_cfg_store(mop_cfg, 0, num_tiles);
     TTI_MOP(1, 0, 0);
 
     TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101); // reset Z/W

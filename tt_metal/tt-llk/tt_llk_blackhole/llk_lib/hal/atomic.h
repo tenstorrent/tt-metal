@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "ckernel_mmio.h"
 #include "llk_assert.h"
 #include "llk_memory_checks.h"
 #include "scalar.h"
@@ -717,7 +718,7 @@ inline __attribute__((always_inline)) bool is_valid_fifo_batch(const FifoAcquire
     // Complete earlier scalar work before reading the address through the RISC GPR window.
     sync::wait::stall<sync::StallTarget::Scalar, sync::StallCondition::ScalarIdle>();
     ckernel::tensix_sync();
-    const std::uint32_t line_address = ckernel::regfile[operation.address.index];
+    const std::uint32_t line_address = ckernel::mmio::gpr_load(ckernel::regfile, operation.address.index);
 
     // Blackhole's noncoherent L0 must be flushed before observing externally updated L1.
     asm volatile("fence" ::: "memory");
