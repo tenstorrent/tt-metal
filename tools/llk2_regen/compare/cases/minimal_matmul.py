@@ -486,6 +486,18 @@ m_3911d089_fp32_in0 = _make("3911d089_s1", in0_dtype="fp32")
 x_ternary_rowwise = _make("42c8f4a7", rowwise_gate=True)
 x_ternary_rowwise.__name__ = "x_ternary_rowwise"
 
+# 3911d089's key (16-bit Dest, N_blocks_per_core 1) at 80 N tiles: 8 per core = N_block, the only shapes that reach the
+# 2.0 kernel's 1x8 K-loop subblock (the traced N 1152 / 384 give current_N 4 / 2 and keep 1.0's 2x2). M 81: full 8x8
+# blocks; M 110: blocks of 8 and 2 rows (1x8 on current_M 2); M 90: blocks of 8 and 1 (clamped: 1.0's subblock path).
+VARIANTS["3911d089_n80"] = tuple([VARIANTS["3911d089"][0], [384, 2560]] + list(VARIANTS["3911d089"][2:]))
+x_3911d089_n80 = _make("3911d089_n80", in0_shape=[1, 32 * 81, 384])
+x_3911d089_n80_m110 = _make("3911d089_n80", in0_shape=[1, 32 * 110, 384])
+x_3911d089_n80_m90 = _make("3911d089_n80", in0_shape=[1, 32 * 90, 384])
+n_3911d089_n80 = _make("3911d089_n80", in0_shape=[1, 32 * 81, 384], special_values=True)
+for _c in (x_3911d089_n80, x_3911d089_n80_m110, x_3911d089_n80_m90, n_3911d089_n80):
+    _c.__name__ = [k for k, v in globals().items() if v is _c][0]
+del _c
+
 CASES = [n for n in list(globals()) if n.startswith(("v_", "x_", "n_", "m_"))]  # the s_ cases are for ttsim only
 
 if __name__ == "__main__":

@@ -25,7 +25,8 @@ tests=$WT/tools/llk2_regen/minimal_matmul_kernel_tests.py
 neg_cases=(v_b86cac23 v_42c8f4a7 v_2cdd58d6 v_6c7c5eb4 v_d9aea57f_s1)
 # K order is observable only where a K block's sum rounds: HiFi4 or a 16-bit Dest (HiFi2 products are short enough
 # that the fp32 sum of a K block is exact, so a swapped order gives identical bits and is harmless). K_block_tiles >= 2.
-negk_cases=(v_d9aea57f_s1 v_d9aea57f v_3911d089_s1 v_3911d089 v_50300040)
+# x_3911d089_n80: the 1x8 K-loop subblock of the 2.0 kernel (16-bit Dest), full blocks.
+negk_cases=(v_d9aea57f_s1 v_d9aea57f v_3911d089_s1 v_3911d089 v_50300040 x_3911d089_n80)
 cases_file=$WT/tools/llk2_regen/compare/cases/minimal_matmul.py
 # one case per variant, its traced shape, by device-time share
 time_cases=(v_b86cac23 v_526b638a v_01a28afb v_89c3cec5 v_42c8f4a7 v_426b59aa v_50300040 v_4738aab5 v_3911d089
