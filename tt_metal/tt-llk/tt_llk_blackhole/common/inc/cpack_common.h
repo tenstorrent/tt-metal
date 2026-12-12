@@ -327,6 +327,21 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
     return is_packer_to_L1_early_conversion_supported(in_reg, out_l1) || is_packer_to_L1_late_conversion_supported(in_reg, out_l1);
 }
 
+// The packs' state in one word: bytes 2-3 are the channel-1 W stride last written (_llk_pack_block_closed_ records it
+// and writes the stride on every call; nothing reads it in this PR); bytes 0 and 1 are unused. Unread, its stores drop.
+[[maybe_unused]] alignas(4) static std::uint8_t pack_state[4] = {0, 0, 0, 0};
+inline std::uint32_t pack_ch1_w_stride()
+{
+    std::uint16_t stride;
+    __builtin_memcpy(&stride, pack_state + 2, sizeof(stride));
+    return stride;
+}
+inline void pack_ch1_w_stride_set(const std::uint32_t tile_stride)
+{
+    const std::uint16_t stride = tile_stride;
+    __builtin_memcpy(pack_state + 2, &stride, sizeof(stride));
+}
+
 // The mask context in a halfword of its own, so a kernel that stores none folds the select: byte 0 matmul (1) or
 // other, byte 1 a pack-thread SFPU init ran (sticky).
 // One per translation unit (one per TRISC kernel binary): it is not shared across kernels or with firmware code.
@@ -865,7 +880,10 @@ inline void select_packer_dest_registers()
 }
 
 // Program packer destination addresses from GPRs
-inline void program_packer_destination(std::uint32_t addr)
+// keep_output_addr: leave OUTPUT_ADDR holding the plain address, which fast tilize advances from.
+// w_invalidate: passed through by the packs; this function does not read it.
+template <bool keep_output_addr = true, bool w_invalidate = true>
+inline void program_packer_destination_t(std::uint32_t addr)
 {
     LLK_ASSERT(is_valid_L1_address(addr), "L1 address must be in valid L1 memory region");
     // No packer-drain STALLWAIT is needed before reprogramming the destination: the pack thread issues its
@@ -873,6 +891,17 @@ inline void program_packer_destination(std::uint32_t addr)
     // sampled at PACR start -- before the next call's WRCFG reprograms it, and the Last=1 PACR that ends each
     // pack MOP drains the packer and forces the next pack to re-sample L1_Dest_addr. The STALLWAIT below is
     // only the GPR-producer fence: it ensures the SETDMAREG write to OUTPUT_ADDR retires before WRCFG reads it.
+    // Packs issue the byte-wise write before set_dst_write_addr, so its RMWCIBs finish during the pack's SEMWAIT; the WRCFG
+    // write stays after it, as its STALLWAIT would hold SETADC.
+    if constexpr (!keep_output_addr)
+    {
+        // Byte 3 stays as it is: the Blackhole packer reads only L1_Dest_addr[16:0] (bit 31 is Wormhole's packer-0 offset).
+        TT_RMWCIB0(0xff, addr & 0xff, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+        TT_RMWCIB1(0xff, (addr >> 8) & 0xff, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+        // Same word as Data = (addr >> 16) & 0xff, reusing byte 1's 0xff00 mask.
+        TT_INSN(TT_OP_RMWCIB2(0xff, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32) + ((addr >> 8) & 0xff00));
+        return;
+    }
     std::uint32_t new_l1_addr = (1 << 31) | addr;
     TT_SETDMAREG(0, LOWER_HALFWORD(addr), 0, LO_16(p_gpr_pack::OUTPUT_ADDR));
     TT_SETDMAREG(0, UPPER_HALFWORD(new_l1_addr), 0, HI_16(p_gpr_pack::OUTPUT_ADDR));
@@ -882,6 +911,12 @@ inline void program_packer_destination(std::uint32_t addr)
 
     TT_SETDMAREG(0, UPPER_HALFWORD(addr), 0, HI_16(p_gpr_pack::OUTPUT_ADDR));
     TTI_DMANOP; // One NOP should be enough for WRCFG due to SETDMAREG above.
+}
+
+// main's name and signature, so a kernel can still wrap it (the forms above take another name).
+inline void program_packer_destination(std::uint32_t addr)
+{
+    program_packer_destination_t(addr);
 }
 
 // RT: If multiple contexts are used, for issue #https://github.com/tenstorrent/tt-llk-bh/issues/20

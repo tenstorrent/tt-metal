@@ -615,3 +615,125 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101); // reset z counters
     }
 }
+
+/**
+ * @brief Pack num_tiles consecutive 32x32 tiles from DEST to consecutive L1 tiles with one run of the default pack program.
+ *
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: True if DEST accumulates in FP32.
+ * @tparam pack_mode: Packing layout, only PackMode::Default.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address, so the config writes
+ *         finish during the pack SEMWAIT; false programs it from GPRs.
+ * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
+ *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ * @param start_tile_index: First source tile in DEST.
+ * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
+ * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
+ * @note Needs _llk_pack_init_ with the default 4 face MOP and 32x32 tiles, and a non block float output: the single MOP run
+ *       closes only its last tile, so block float exponent sections and padded pages need _llk_pack_block_closed_.
+ * @note Leaves the packer Z counters at 0 (SETADCZW after the run, or the last PACR's ADDR_MOD for rmw_dest).
+ */
+template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool rmw_dest = false, bool w_invalidate = true>
+inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::uint32_t address, const std::uint32_t num_tiles)
+{
+    static_assert(pack_mode == PackMode::Default, "Blackhole: _llk_pack_block_ supports PackMode::Default only");
+
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+
+    if constexpr (rmw_dest)
+    {
+        program_packer_destination_t<false, w_invalidate>(address);
+    }
+
+    set_dst_write_addr(start_tile_index);
+
+    if constexpr (!rmw_dest)
+    {
+        if constexpr (w_invalidate)
+        {
+            program_packer_destination(address); // main's call, which a kernel may wrap
+        }
+        else
+        {
+            program_packer_destination_t<true, false>(address);
+        }
+    }
+
+    // Template 1 MOP: non-zero bits 19:10 override the programmed outer loop count for this run only.
+    const std::uint32_t outer_loop_len = TILE_NUM_FACES * num_tiles;
+    ckernel::ckernel_template::run_outer(TT_OP_MOP(1, outer_loop_len >> 6, (outer_loop_len & 0x3F) << 10));
+
+    // The byte-wise destination write leaves the Z counters to the last PACR's ADDR_MOD, which ends every pack at Z 0.
+    if constexpr (!rmw_dest)
+    {
+        TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+    }
+}
+
+/**
+ * @brief Pack num_tiles tiles from DEST to L1 tiles tile_stride bytes apart, closing every tile.
+ *
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: True if DEST accumulates in FP32.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
+ * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
+ *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ * @param start_tile_index: First source tile in DEST.
+ * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
+ * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
+ * @param tile_stride: Distance between consecutive output tiles in bytes, a multiple of 16 below 64 KB, written to the
+ *        channel-1 W stride (the packer adds W x stride to the L1 address); (num_tiles - 1) x stride must stay below 256 KB.
+ * @param num_faces: Faces per tile, 1, 2 or 4.
+ * @note Closes every tile, so block float exponent sections and padded pages stay intact. The channel-1 W stride register
+ *       keeps tile_stride on exit.
+ */
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool rmw_dest = false, bool w_invalidate = true>
+inline void _llk_pack_block_closed_(
+    const std::uint32_t start_tile_index,
+    const std::uint32_t address,
+    const std::uint32_t num_tiles,
+    const std::uint32_t tile_stride,
+    const std::uint32_t num_faces = TILE_NUM_FACES)
+{
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+    LLK_ASSERT((tile_stride & 0xF) == 0 && tile_stride < 0x10000, "tile_stride must be a multiple of 16 below 64 KB");
+
+    if constexpr (!rmw_dest)
+    {
+        set_dst_write_addr(start_tile_index);
+    }
+
+    if constexpr (!rmw_dest && w_invalidate)
+    {
+        program_packer_destination(address); // main's call, which a kernel may wrap
+    }
+    else
+    {
+        program_packer_destination_t<!rmw_dest, w_invalidate>(address);
+    }
+
+    // The output address adds the packer W counter of channel 1 times this stride; no other pack program moves it.
+    // set_packer_strides clears the register but not the cached stride (the state store of a later PR does), so write it on every call.
+    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Wstride_RMW>(tile_stride);
+    pack_ch1_w_stride_set(tile_stride);
+
+    if constexpr (rmw_dest)
+    {
+        set_dst_write_addr(start_tile_index);
+    }
+
+    for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+    {
+        ckernel::ckernel_template::run_outer(TT_OP_MOP(1, 0, num_faces << 10));
+        TTI_INCADCZW(p_setadc::PAC, 1, 0, 1, 0);
+    }
+
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b1101);
+}
