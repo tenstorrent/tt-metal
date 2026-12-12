@@ -1,0 +1,21 @@
+name: Discord CI Notification
+
+on:
+  workflow_run:
+    workflows: 
+      - "Sanity tests"
+      - "`/test` — CI pipeline selector for tt-metal"
+      - "All Model Tests"
+    types: [completed]
+
+jobs:
+  notify-discord:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch != 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord notification
+        uses: Ilshidur/action-discord@master
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        with:
+          args: '✅ **CI Passed** - Ready for review!\nRepo: ${{ github.repository }}\nBranch: ${{ github.event.workflow_run.head_branch }}\nWorkflow: ${{ github.event.workflow_run.name }}\nCommit: ${{ github.event.workflow_run.head_sha }}\nRun: ${{ github.event.workflow_run.html_url }}'
