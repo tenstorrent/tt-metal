@@ -62,6 +62,35 @@ VBENCH_GATE = {
 }
 
 
+# CI-ONLY (LLK 2.0 regen trace branch, not for merge): WAN_PERF_READ_PROFILER=1 drains the device profiler during the
+# run. Wan never reads it mid-run, so a profiled run fills the profiler's DRAM buffers and drops markers (device-perf run
+# 48901319414 kept 432 of 38278 launches). This reads it (ttnn.ReadDeviceProfiler: finish the command queues, copy the
+# markers to the host, reset the device buffers) after each model load, the text encoding, each denoising step and each
+# VAE decoder chunk, by wrapping those calls from the test. It changes no op, tensor or result, only adds the reads
+# (each one a device sync). Off by default, so every other run is unchanged.
+def _drain_device_profiler_during_run(monkeypatch, mesh_device) -> None:
+    from models.tt_dit.models.vae.vae_wan2_1 import WanDecoder3d
+    from models.tt_dit.pipelines.residency import Residency
+    from models.tt_dit.pipelines.wan.text_encoder import TextEncoder
+    from models.tt_dit.solvers.unipc import UniPCSolver
+
+    def read_after(cls, name):
+        original = getattr(cls, name)
+
+        def wrapper(*args, **kwargs):
+            out = original(*args, **kwargs)
+            ttnn.ReadDeviceProfiler(mesh_device)
+            return out
+
+        monkeypatch.setattr(cls, name, wrapper)
+
+    read_after(Residency, "load")  # each model load (both experts, text encoder, VAE decoder); a no-op load later
+    read_after(TextEncoder, "encode_cfg")  # the text encoding of a call
+    read_after(UniPCSolver, "step")  # each denoising step (both CFG passes and the solver update)
+    read_after(WanDecoder3d, "forward")  # each VAE decoder time chunk
+    read_after(WanPipeline, "_decode_latents")  # the rest of the decode
+
+
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
     [
@@ -140,6 +169,7 @@ def test_pipeline_performance(
     is_fsdp: bool,
     quant_config_name: str | None,
     tmp_path,
+    monkeypatch,
 ) -> None:
     """Performance test for Wan pipeline with detailed timing analysis."""
 
@@ -176,6 +206,8 @@ def test_pipeline_performance(
 
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    if os.environ.get("WAN_PERF_READ_PROFILER") == "1":  # CI-ONLY (LLK 2.0 regen trace branch), see above
+        _drain_device_profiler_during_run(monkeypatch, mesh_device)
 
     sp_factor = tuple(mesh_device.shape)[sp_axis]
     tp_factor = tuple(mesh_device.shape)[tp_axis]
@@ -191,7 +223,8 @@ def test_pipeline_performance(
     ]
 
     num_frames = 81
-    num_inference_steps = 40
+    # CI-ONLY (LLK 2.0 regen trace branch): WAN_PERF_STEPS lets the device-perf job profile fewer steps; default 40.
+    num_inference_steps = int(os.environ.get("WAN_PERF_STEPS", "40"))
 
     print(f"Parameters: {height}x{width}, {num_frames} frames, {num_inference_steps} steps")
 
