@@ -298,6 +298,7 @@ def generate_stimuli(
     spec_A: Optional[StimuliSpec] = None,
     spec_B: Optional[StimuliSpec] = None,
     tile_dimensions: Optional[list] = None,
+    tile_dimensions_B: Optional[list] = None,
     face_r_dim: int = MAX_FACE_R_DIM,
     num_faces: int = MAX_NUM_FACES,
     output_format: Optional[DataFormat] = None,
@@ -315,6 +316,8 @@ def generate_stimuli(
         spec_A: Generation spec for operand A (default: format-aware built-in spec).
         spec_B: Generation spec for operand B (default: format-aware built-in spec).
         tile_dimensions: [rows, cols] tile size for dense mode (default None = standard path).
+        tile_dimensions_B: [rows, cols] tile size for operand B in dense mode
+        (default None = same as tile_dimensions). Needs tile_dimensions.
         face_r_dim: Rows per face, 1-16 (ignored in dense mode, default 16).
         num_faces: Faces per tile for partial-face case (ignored in dense mode, default 4).
         output_format: Clamp outputs for mixed MX-format pairs when set.
@@ -371,17 +374,32 @@ def generate_stimuli(
                 f"automatically.  Got tile_dimensions={tile_dimensions}, "
                 f"num_faces={num_faces}."
             )
-        # Dense mode: derive face layout from tile_dimensions
+        # Dense mode: derive each operand's face layout from its own tile shape.
+        if tile_dimensions_B is None:
+            tile_dimensions_B = tile_dimensions
         face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
         num_faces = num_faces_r_dim * num_faces_c_dim
-        tile_cnt_A, tile_cnt_B, _ = calculate_tile_and_face_counts_w_tile_dimensions(
+        face_r_dim_B, num_faces_r_dim_B, num_faces_c_dim_B = get_tile_params(
+            tile_dimensions_B
+        )
+        tile_cnt_A, _, _ = calculate_tile_and_face_counts_w_tile_dimensions(
             input_dimensions_A,
-            input_dimensions_B,
+            input_dimensions_A,
             face_r_dim,
             num_faces,
             tile_dimensions,
         )
+        _, tile_cnt_B, _ = calculate_tile_and_face_counts_w_tile_dimensions(
+            input_dimensions_B,
+            input_dimensions_B,
+            face_r_dim_B,
+            num_faces_r_dim_B * num_faces_c_dim_B,
+            tile_dimensions_B,
+        )
     else:
+        if tile_dimensions_B is not None:
+            raise ValueError("tile_dimensions_B needs tile_dimensions (dense mode).")
+        face_r_dim_B = face_r_dim
         # Standard 32×32 tile path
         tile_cnt_A, tile_cnt_B, _ = calculate_tile_and_face_counts(
             input_dimensions_A, input_dimensions_B, face_r_dim, num_faces
@@ -400,7 +418,7 @@ def generate_stimuli(
     srcB_tensor = _generate_source_tensor(
         stimuli_format=stimuli_format_B,
         num_elements=num_elements_B,
-        face_r_dim=face_r_dim,
+        face_r_dim=face_r_dim_B,
         spec=spec_B,
         input_dimensions=input_dimensions_B,
     )

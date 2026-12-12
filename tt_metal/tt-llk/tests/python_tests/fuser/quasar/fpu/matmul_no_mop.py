@@ -26,11 +26,13 @@ class MatmulNoMopFpu(MatmulFpu):
     ) -> str:
         math_fidelity = compute_unit.math_fidelity.cpp_enum_value
         src_a_format, src_b_format = fidelity_source_formats(compute_unit)
+        src_b_shape = compute_unit.src_a.tile_shape.cpp_value
+        src_a_shape = compute_unit.src_b.tile_shape.cpp_value
         return configure_alu_cfg(
             config, compute_unit, cfg_type="AluCfgType::DEFAULT"
         ) + (
             f"_llk_math_matmul_init_no_mop_<{math_fidelity}>"
-            f"({src_a_format}, {src_b_format}, {block.block_cols}, {block.block_rows});\n"
+            f"({src_a_format}, {src_b_format}, {block.block_cols}, {block.block_rows}, {src_b_shape}, {src_a_shape});\n"
         )
 
     def calculate(
@@ -42,6 +44,8 @@ class MatmulNoMopFpu(MatmulFpu):
     ) -> str:
         math_fidelity = compute_unit.math_fidelity.cpp_enum_value
         src_a_format, src_b_format = fidelity_source_formats(compute_unit)
+        src_b_shape = compute_unit.src_a.tile_shape.cpp_value
+        src_a_shape = compute_unit.src_b.tile_shape.cpp_value
         kt_dim = (
             compute_unit.src_a.dimensions[1]
             // compute_unit.src_a.tile_shape.total_col_dim()
@@ -50,6 +54,6 @@ class MatmulNoMopFpu(MatmulFpu):
             f"for (std::uint32_t kt = 0; kt < {kt_dim}; kt++)\n"
             f"{{\n"
             f"    _llk_math_matmul_block_no_mop_<{math_fidelity}>"
-            f"({src_a_format}, {src_b_format}, {block.block_cols}, {block.block_rows});\n"
+            f"({src_a_format}, {src_b_format}, {block.block_cols}, {block.block_rows}, {src_b_shape}, {src_a_shape});\n"
             f"}}\n"
         )

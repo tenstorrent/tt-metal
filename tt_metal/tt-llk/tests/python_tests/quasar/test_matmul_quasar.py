@@ -309,7 +309,46 @@ def heavyweight_golden_applies(
     )
 
 
-TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16))] + [
+def matmul_golden_tile_layout(
+    golden_tensor, golden_dimensions, output_tile_dimensions, golden_format
+):
+    """Lay a logical matmul golden out in the order the packer writes output tiles."""
+    if output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16:
+        # A single sub-16-row face per tile: tiles are stored row-major, one after another.
+        tile_rows, tile_cols = output_tile_dimensions
+        return (
+            golden_tensor.reshape(
+                golden_dimensions[0] // tile_rows,
+                tile_rows,
+                golden_dimensions[1] // tile_cols,
+                tile_cols,
+            )
+            .permute(0, 2, 1, 3)
+            .flatten()
+            .to(format_dict[golden_format])
+        )
+    return tilize_block(
+        golden_tensor,
+        dimensions=golden_dimensions,
+        stimuli_format=golden_format,
+        tile_dimensions=output_tile_dimensions,
+    ).flatten()
+
+
+def matmul_tile_shapes(input_A_tile_dimensions, input_B_tile_dimensions):
+    """Operand tile shapes and the output tile shape: A's rows by B's columns."""
+    input_A_shape = construct_tile_shape(input_A_tile_dimensions)
+    input_B_shape = construct_tile_shape(input_B_tile_dimensions)
+    output_shape = TileShape(
+        face_r_dim=input_A_shape.face_r_dim,
+        face_c_dim=input_B_shape.face_c_dim,
+        num_faces_r_dim=input_A_shape.num_faces_r_dim,
+        num_faces_c_dim=input_B_shape.num_faces_c_dim,
+    )
+    return input_A_shape, input_B_shape, output_shape
+
+
+TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16)), ((32, 16), (16, 32))] + [
     ((height, 32), (32, width))
     for height in (1, 2, 4, 8, 16, 32)
     for width in (16, 32)
@@ -389,24 +428,15 @@ def test_matmul(
 
     stimuli_spec_A = matmul_stimuli_spec(formats.input_format)
     stimuli_spec_B = matmul_stimuli_spec(formats.input_format_B)
-    src_A, tile_cnt_A, _, _ = generate_stimuli(
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_A_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_A_dimensions,
-        spec_A=stimuli_spec_A,
-        spec_B=stimuli_spec_A,
-        tile_dimensions=input_A_tile_dimensions,
-        output_format=formats.output_format,
-    )
-    src_B, tile_cnt_B, _, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format_B,
-        input_dimensions_A=input_B_dimensions,
         stimuli_format_B=formats.input_format_B,
         input_dimensions_B=input_B_dimensions,
-        spec_A=stimuli_spec_B,
+        spec_A=stimuli_spec_A,
         spec_B=stimuli_spec_B,
-        tile_dimensions=input_B_tile_dimensions,
+        tile_dimensions=input_A_tile_dimensions,
+        tile_dimensions_B=input_B_tile_dimensions,
         output_format=formats.output_format,
     )
     tilized_A = tilize_block(
@@ -526,36 +556,13 @@ def test_matmul(
             )
 
         # The existing golden returns a logical matrix, so lay it out in tile order.
-        if not use_heavyweight and (
-            output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16
-        ):
-            tile_rows, tile_cols = output_tile_dimensions
-            golden_tensor = (
-                golden_tensor.reshape(
-                    golden_dimensions[0] // tile_rows,
-                    tile_rows,
-                    golden_dimensions[1] // tile_cols,
-                    tile_cols,
-                )
-                .permute(0, 2, 1, 3)
-                .flatten()
-                .to(format_dict[golden_format])
+        if not use_heavyweight:
+            golden_tensor = matmul_golden_tile_layout(
+                golden_tensor, golden_dimensions, output_tile_dimensions, golden_format
             )
-        elif not use_heavyweight:
-            golden_tensor = tilize_block(
-                golden_tensor,
-                dimensions=golden_dimensions,
-                stimuli_format=golden_format,
-                tile_dimensions=output_tile_dimensions,
-            ).flatten()
 
-    input_A_shape = construct_tile_shape(input_A_tile_dimensions)
-    input_B_shape = construct_tile_shape(input_B_tile_dimensions)
-    output_shape = TileShape(
-        face_r_dim=input_A_shape.face_r_dim,
-        face_c_dim=input_B_shape.face_c_dim,
-        num_faces_r_dim=input_A_shape.num_faces_r_dim,
-        num_faces_c_dim=input_B_shape.num_faces_c_dim,
+    input_A_shape, input_B_shape, output_shape = matmul_tile_shapes(
+        input_A_tile_dimensions, input_B_tile_dimensions
     )
     enable_2x_format = formats.register_format_hint is not None
 
@@ -697,6 +704,43 @@ def test_matmul_tiny(
         unpack_transpose_faces,
         run_types,
         loop_factor,
+    )
+
+
+# PR-gate slice of test_matmul_tiny (nightly): the 1-row face, a narrow in1, and the single-face pair.
+TINY_MATMUL_GATE_SHAPE_CASES = [
+    ((1, 32), (32, 32)),
+    ((8, 32), (32, 16)),
+    ((16, 16), (16, 16)),
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    input_tile_dimensions=runtime(TINY_MATMUL_GATE_SHAPE_CASES),
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+    dest_acc=[DestAccumulation.No],
+    ct_dim=runtime([2]),
+    rt_dim=runtime([2]),
+    kt_dim=runtime([2]),
+)
+def test_matmul_tiny_gate(
+    input_tile_dimensions, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    test_matmul(
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        MathFidelity.LoFi,
+        DestSync.Half,
+        dest_acc,
+        formats,
+        register_format_hint=None,
+        enable_direct_indexing=False,
+        unpack_transpose_faces=Transpose.No,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
     )
 
 

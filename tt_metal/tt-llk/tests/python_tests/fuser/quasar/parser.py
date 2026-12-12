@@ -48,7 +48,6 @@ from fuser.validator import (
     reject,
     require_dest_tiles,
     require_src_a_tiles,
-    require_src_b_tiles,
 )
 from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat
@@ -247,11 +246,7 @@ FPU_MAP = {
     ),
     "MatmulNoMop": (
         lambda s: MatmulNoMopFpu(),
-        [
-            *_matmul_checks,
-            require_src_a_tiles((32, 32)),
-            require_src_b_tiles((32, 32)),
-        ],
+        _matmul_checks,
     ),
     "ReduceBlockMaxRuntime": (
         lambda s: ReduceBlockMaxRuntimeFpu(),
