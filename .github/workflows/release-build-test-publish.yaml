@@ -207,7 +207,7 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
       - id: ai-run-summary
         continue-on-error: true
-        uses: tenstorrent/tt-github-actions/.github/actions/ai_summary/run@main
+        uses: tenstorrent/tt-github-actions/.github/actions/ai_summary/run@5f18fe6f86d825c87924d5559ac442ac7eca534f
         with:
           config: |
             {

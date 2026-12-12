@@ -92,7 +92,7 @@ jobs:
       - name: Resolve this job's id
         if: steps.notify.outputs.go == 'true'
         id: jobid
-        uses: tenstorrent/tt-github-actions/.github/actions/job_id@main
+        uses: tenstorrent/tt-github-actions/.github/actions/job_id@5f18fe6f86d825c87924d5559ac442ac7eca534f
         with:
           job_name: "digest · ${{ matrix.name }}"
 
