@@ -24,6 +24,7 @@ from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, Li
 
 from .. import RunnerType, memory_efficient_runner
 from ..llama.autograd_ops import SliceLastDim
+from .safetensors_loader import hf_layout, load_from_safetensors
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 
@@ -76,6 +77,10 @@ class DeepSeekConfig:
     # directly; ``moe_axis_name`` is only for MoE-only EP experiments
     # when this flag is False.
     use_tp: bool = False
+
+    def hf_layout(self, parameter_names=None):
+        """Not available yet; raises ``NotImplementedError``."""
+        return hf_layout(self, parameter_names)
 
 
 class DeepSeek(AbstractModuleBase):
@@ -197,6 +202,10 @@ class DeepSeek(AbstractModuleBase):
 
         return [b.ffn for b in self.blocks if isinstance(b.ffn, MoE)]
 
+    def hf_layout(self, parameter_names=None):
+        """Not available yet; raises ``NotImplementedError``."""
+        return hf_layout(self.config, parameter_names)
+
 
 from .flops import calculate_flops_per_token
 
@@ -204,4 +213,6 @@ __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "calculate_flops_per_token",
+    "hf_layout",
+    "load_from_safetensors",
 ]

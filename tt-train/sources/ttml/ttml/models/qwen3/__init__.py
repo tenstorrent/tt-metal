@@ -24,7 +24,7 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .safetensors_loader import load_from_safetensors
+from .safetensors_loader import hf_layout, load_from_safetensors
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,10 @@ class Qwen3Config:
     runner_type: RunnerType = RunnerType.Default
     weight_tying: WeightTyingType = WeightTyingType.Disabled
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
+
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of a Qwen3 built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
 
 
 def create_qwen3_config_from_hf(
@@ -133,6 +137,9 @@ class Qwen3(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         rope_params = build_rope_params_from_config(config, config.head_dim)
 
@@ -209,6 +216,10 @@ class Qwen3(AbstractModuleBase):
         logits = self._snapshot(logits, "AFTER_LM_HEAD_FWD", "AFTER_LM_HEAD_BWD")
         return logits
 
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of this Qwen3 to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
+
 
 from .flops import calculate_flops_per_token
 
@@ -220,5 +231,6 @@ __all__ = [
     "Qwen3RopeScalingConfig",
     "calculate_flops_per_token",
     "create_qwen3_config_from_hf",
+    "hf_layout",
     "load_from_safetensors",
 ]

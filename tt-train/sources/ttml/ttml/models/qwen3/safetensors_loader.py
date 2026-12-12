@@ -2,34 +2,29 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Safetensors I/O for Python Qwen3.
+"""Safetensors I/O for Python Qwen3, through one HF <-> ttml table (``hf_layout``).
 
-Two entry points:
-  - :func:`load_from_hf` loads HuggingFace ``Qwen3ForCausalLM`` safetensors into
-    a :class:`Qwen3` instance, applying RoPE-pair unpermutation to Q/K
-    weights/biases, QK-norm unpermutation, and vocab tile-padding.
-  - :func:`export_hf_model` re-permutes and crops back to HF layout and writes a
-    safetensors directory that ``AutoModelForCausalLM.from_pretrained`` can load.
+- :func:`load_from_safetensors` loads HuggingFace ``Qwen3ForCausalLM`` safetensors into a :class:`Qwen3`,
+  un-permuting Q/K rows and QK-norm weights for TTML's RoPE, fusing k_proj and v_proj into ``kv_proj``, and
+  padding the vocab to a tile.
+- Exporting back to HuggingFace goes through ``ttml.export.export_hf`` (live) and
+  ``ttml.export.export_hf_from_checkpoint`` (offline) using ``Qwen3.hf_layout`` / ``Qwen3Config.hf_layout``.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import re
-import shutil
-from pathlib import Path
-from typing import Dict, Optional
+from typing import TYPE_CHECKING, Iterable
 
-import ml_dtypes
 import numpy as np
 
-import ttnn
-import ttml
-
-from ttml.common.utils import resolve_padded_load_shape, unpermute_proj_rows
+from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
 
 from .. import WeightTyingType
+from ..hf_layout import HfCheckpoint, HfTensor, HfTensors, LoadResult, load_hf
+
+if TYPE_CHECKING:
+    from . import Qwen3, Qwen3Config
 
 # ---------------------------------------------------------------------------
 # Weight-permutation helpers (module-private)
@@ -45,24 +40,6 @@ def _unpermute_norm_weights(w: np.ndarray) -> np.ndarray:
     return w.reshape(2, half).T.reshape(-1)
 
 
-def _repermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
-    if w.ndim == 1:
-        total = w.shape[0]
-        D = total // n_heads
-        wv = w.reshape(n_heads, D)
-        reals = wv[:, 0::2]
-        imags = wv[:, 1::2]
-        return np.concatenate([reals, imags], axis=1).reshape(total)
-    if w.ndim == 2:
-        rows, cols = w.shape
-        D = rows // n_heads
-        wv = w.reshape(n_heads, D, cols)
-        reals = wv[:, 0::2, :]
-        imags = wv[:, 1::2, :]
-        return np.concatenate([reals, imags], axis=1).reshape(rows, cols)
-    raise ValueError(f"Expected 1D or 2D tensor, got {w.ndim}D")
-
-
 def _repermute_norm_weights(w: np.ndarray) -> np.ndarray:
     head_dim = w.shape[0]
     if head_dim % 2 != 0:
@@ -72,483 +49,191 @@ def _repermute_norm_weights(w: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Shape helpers
+# The HF <-> ttml table, used by load and export
 # ---------------------------------------------------------------------------
 
 
-def _pad_to_target(arr: np.ndarray, tgt_rows: int, tgt_cols: int) -> np.ndarray:
-    src_rows, src_cols = arr.shape
-    if src_rows == tgt_rows and src_cols == tgt_cols:
-        return arr
-    out = np.zeros((tgt_rows, tgt_cols), dtype=arr.dtype)
-    cr = min(src_rows, tgt_rows)
-    cc = min(src_cols, tgt_cols)
-    out[:cr, :cc] = arr[:cr, :cc]
-    return out
+def _hf_shapes(config: Qwen3Config) -> dict[str, tuple[int, ...]]:
+    """Every tensor of an HF ``Qwen3ForCausalLM`` checkpoint built from *config*, as HF names and shapes it."""
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    hidden, vocab = config.hidden_size, config.vocab_size
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (vocab, hidden),
+        "lm_head.weight": (vocab, hidden),
+        "model.norm.weight": (hidden,),
+    }
+    for i in range(config.num_hidden_layers):
+        p = f"model.layers.{i}"
+        shapes[f"{p}.self_attn.q_proj.weight"] = (q_dim, hidden)
+        shapes[f"{p}.self_attn.k_proj.weight"] = (kv_dim, hidden)
+        shapes[f"{p}.self_attn.v_proj.weight"] = (kv_dim, hidden)
+        shapes[f"{p}.self_attn.o_proj.weight"] = (hidden, q_dim)
+        shapes[f"{p}.self_attn.q_proj.bias"] = (q_dim,)
+        shapes[f"{p}.self_attn.k_proj.bias"] = (kv_dim,)
+        shapes[f"{p}.self_attn.v_proj.bias"] = (kv_dim,)
+        shapes[f"{p}.self_attn.o_proj.bias"] = (hidden,)
+        shapes[f"{p}.self_attn.q_norm.weight"] = (config.head_dim,)
+        shapes[f"{p}.self_attn.k_norm.weight"] = (config.head_dim,)
+        shapes[f"{p}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.mlp.gate_proj.weight"] = (config.intermediate_size, hidden)
+        shapes[f"{p}.mlp.up_proj.weight"] = (config.intermediate_size, hidden)
+        shapes[f"{p}.mlp.down_proj.weight"] = (hidden, config.intermediate_size)
+    return shapes
 
 
-def _crop_to_hf_2d(arr: np.ndarray, rows: int, cols: int) -> np.ndarray:
-    return arr[:rows, :cols]
+# The model walks fc before tok_emb, so a tied model's one embedding parameter goes by fc's name.
+_TIED_NAMES = ("fc/weight", "tok_emb/weight")
 
 
-def _crop_to_hf_1d(arr: np.ndarray, dim: int) -> np.ndarray:
-    return arr[:dim]
+def hf_layout(
+    config: Qwen3Config,
+    parameter_names: Iterable[str] | None = None,
+    root: str = "Qwen3",
+) -> dict[str, HfTensors]:
+    """Map each parameter of a ``Qwen3`` built from *config* to the HF tensors it holds.
 
-
-def _fit_to_param_shape(arr: np.ndarray, param, hf_name: str, expected_shape: Optional[tuple] = None) -> np.ndarray:
-    """Verify ``arr`` matches the model config, then zero-pad it up to the param's shape.
-
-    The shape policy (raise on config divergence / transpose / crop, tile-pad
-    only, warn on unverified tile-pad) lives in
-    :func:`ttml.common.utils.resolve_padded_load_shape`; this wrapper just applies
-    the numpy padding to the returned target shape.
+    The one table load and export both read: q (and k) rows in TTML's RoPE order, QK-norm weights likewise, k and v
+    fused into ``kv_proj`` as ``[K; V]``, and a tied embedding written once as ``model.embed_tokens.weight``. Shapes
+    are HF's, which a canonical parameter matches (``tok_emb`` declares its vocab padding). *parameter_names* gives
+    the root name and which name a tied embedding goes by; by default ``root`` and ``fc``.
     """
-    shape = param.shape()
-    if arr.ndim == 2:
-        tgt = resolve_padded_load_shape(arr.shape, (shape[-2], shape[-1]), expected_shape, name=hf_name)
-        return _pad_to_target(arr, tgt[0], tgt[1])
-    if arr.ndim == 1:
-        (tgt_dim,) = resolve_padded_load_shape(arr.shape, (shape[-1],), expected_shape, name=hf_name)
-        if arr.shape[0] == tgt_dim:
-            return arr
-        padded = np.zeros((tgt_dim,), dtype=arr.dtype)
-        padded[: arr.shape[0]] = arr
-        return padded
-    return arr
+    if isinstance(parameter_names, (str, bytes)):
+        raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
+    names = set(parameter_names) if parameter_names is not None else None
+    if names:
+        root = min(names).split("/", 1)[0]
+    shapes = _hf_shapes(config)
+    heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
 
+    def held(*hf_names: str, from_hf=None, to_hf=None) -> HfTensors:
+        return HfTensors(tuple(HfTensor(n, shapes[n]) for n in hf_names), from_hf=from_hf, to_hf=to_hf)
 
-def _fuse_kv(k: np.ndarray, v: np.ndarray, num_kv_heads: int) -> np.ndarray:
-    """Build the fused ``kv_proj`` array from HF k_proj (K) and v_proj (V).
+    def rope_q(q):
+        return [unpermute_proj_rows(q, heads)]
 
-    The ttml Qwen3 attention uses a single ``kv_proj`` of width ``2*kv_out`` whose
-    rows are ``[all-K ; all-V]`` (single-device; grouped_heads_creation splits the
-    last dim at its midpoint into K then V). K carries the RoPE row-permute (like
-    q_proj), so it is un-permuted here; V is left as-is. Weights are 2-D
-    ``[kv_out, hidden]`` and biases are 1-D ``[kv_out]``.
-    """
-    k = unpermute_proj_rows(k, num_kv_heads)
-    return np.concatenate([k, v], axis=0)
+    def unrope_q(q):
+        return [permute_proj_rows(q, heads)]
 
+    def rope_kv(k, v):
+        return [unpermute_proj_rows(k, kv_heads), v]
 
-def _split_kv(fused: np.ndarray, kv_out: int, num_kv_heads: int):
-    """Inverse of :func:`_fuse_kv`: fused ``kv_proj`` -> (HF k_proj, HF v_proj).
+    def unrope_kv(k, v):
+        return [permute_proj_rows(k, kv_heads), v]
 
-    Takes the first ``kv_out`` rows as K and the next ``kv_out`` as V (tolerating
-    any TILE tail padding by using the config-derived ``kv_out`` rather than the
-    padded row count), then re-permutes K back to HF RoPE layout; V is untouched.
-    Returns ``(k_hf, v_hf)``.
-    """
-    k = fused[:kv_out]
-    v = fused[kv_out : 2 * kv_out]
-    k = _repermute_proj_rows(k, num_kv_heads)
-    return k, v
+    def rope_norm(w):
+        return [_unpermute_norm_weights(w)]
 
+    def unrope_norm(w):
+        return [_repermute_norm_weights(w)]
 
-# ---------------------------------------------------------------------------
-# HF ↔ ttml name mapping
-# ---------------------------------------------------------------------------
-#
-# HF ``Qwen3ForCausalLM`` exposes parameters under names like
-# ``model.embed_tokens.weight``, ``model.layers.{i}.self_attn.q_proj.weight``,
-# ``model.norm.weight``, ``lm_head.weight``. The canonical ttml ``Qwen3`` model
-# (see ``ttml/models/qwen3/__init__.py``) uses a different sub-tree:
-# ``tok_emb/weight``, ``blocks/{i}/...``, ``ln_fc/weight``, ``fc/weight``.
-# These helpers translate between the two; both return ``None`` for names that
-# do not correspond to a known parameter so callers can skip cleanly.
-
-_LAYER_RE = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
-
-
-def _hf_to_ttml_name(hf_name: str, *, root: str) -> Optional[str]:
-    """HF ``Qwen3ForCausalLM`` tensor name → canonical ttml ``Qwen3`` parameter name."""
-    if hf_name == "model.embed_tokens.weight":
-        return f"{root}/tok_emb/weight"
-    if hf_name == "lm_head.weight":
-        return f"{root}/fc/weight"
-    if hf_name == "model.norm.weight":
-        return f"{root}/ln_fc/weight"
-    m = _LAYER_RE.match(hf_name)
-    if m:
-        return f"{root}/blocks/{m.group(1)}/{m.group(2).replace('.', '/')}"
-    return None
-
-
-def _ttml_to_hf_name(ttml_name: str, *, root: str) -> Optional[str]:
-    """Inverse of :func:`_hf_to_ttml_name`."""
-    prefix = f"{root}/"
-    if not ttml_name.startswith(prefix):
-        return None
-    rest = ttml_name[len(prefix) :]
-    if rest == "tok_emb/weight":
-        return "model.embed_tokens.weight"
-    if rest == "fc/weight":
-        return "lm_head.weight"
-    if rest == "ln_fc/weight":
-        return "model.norm.weight"
-    if rest.startswith("blocks/"):
-        parts = rest.split("/")
-        if len(parts) >= 3:
-            i, *tail = parts[1:]
-            return f"model.layers.{i}." + ".".join(tail)
-    return None
-
-
-def _proj_transform_heads(hf_name: str, num_attention_heads: int, num_key_value_heads: int) -> int | None:
-    """Return the head count to use when un/repermuting, or None if not a Q projection.
-
-    Only q_proj is handled here. k_proj/v_proj are fused into a single ``kv_proj``
-    parameter (see :func:`_stage_or_none` / :func:`_fuse_kv`), so they are staged
-    and transformed separately rather than through the generic per-tensor path.
-    """
-    if ".self_attn.q_proj." in hf_name:
-        return num_attention_heads
-    return None
-
-
-def _is_norm_proj(hf_name: str) -> bool:
-    return hf_name.endswith(".self_attn.q_norm.weight") or hf_name.endswith(".self_attn.k_norm.weight")
-
-
-# k_proj / v_proj weight & bias, capturing (layer, "k"|"v", "weight"|"bias").
-_KV_RE = re.compile(r"^model\.layers\.(\d+)\.self_attn\.(k|v)_proj\.(weight|bias)$")
-
-
-def _kv_match(hf_name: str):
-    """Return (layer_idx, which, kind) for a k_proj/v_proj tensor, else None.
-
-    ``which`` is "k" or "v"; ``kind`` is "weight" or "bias".
-    """
-    m = _KV_RE.match(hf_name)
-    if m is None:
-        return None
-    return int(m.group(1)), m.group(2), m.group(3)
-
-
-def _validate_attention_dims(hf_tensors: Dict[str, np.ndarray], config) -> None:
-    """Verify ``Qwen3Config`` matches the HF checkpoint's attention dimensions.
-
-    Q/K/V projections are arranged as ``[head_0_rows..., head_1_rows..., ...]``
-    with RoPE-pair interleaving applied per head. Loading them under a config
-    whose ``num_attention_heads * head_dim`` doesn't match the HF tensor would
-    silently misinterpret the layout (and any cropping in
-    :func:`load_from_hf` would discard whole heads or split them mid-rotation),
-    producing structurally nonsense weights. Catch this up front with a clear,
-    actionable error before any data is written.
-    """
-
-    def _peek(suffix: str):
-        for name, arr in hf_tensors.items():
-            if name.endswith(suffix) and arr.ndim == 2:
-                return name, arr
-        return None, None
-
-    q_name, q_arr = _peek(".self_attn.q_proj.weight")
-    if q_arr is not None:
-        expected_q = config.num_attention_heads * config.head_dim
-        if q_arr.shape[0] != expected_q:
-            implied_head_dim = q_arr.shape[0] // config.num_attention_heads
-            raise RuntimeError(
-                f"Qwen3Config does not match the HF checkpoint: {q_name} has "
-                f"{q_arr.shape[0]} output rows, but config implies "
-                f"num_attention_heads * head_dim = {config.num_attention_heads} "
-                f"* {config.head_dim} = {expected_q}. "
-                f"Likely fix: set head_dim={implied_head_dim} (or adjust "
-                f"num_attention_heads) so they multiply to {q_arr.shape[0]}."
-            )
-
-    k_name, k_arr = _peek(".self_attn.k_proj.weight")
-    if k_arr is not None:
-        expected_kv = config.num_key_value_heads * config.head_dim
-        if k_arr.shape[0] != expected_kv:
-            implied_head_dim = k_arr.shape[0] // config.num_key_value_heads
-            raise RuntimeError(
-                f"Qwen3Config does not match the HF checkpoint: {k_name} has "
-                f"{k_arr.shape[0]} output rows, but config implies "
-                f"num_key_value_heads * head_dim = {config.num_key_value_heads} "
-                f"* {config.head_dim} = {expected_kv}. "
-                f"Likely fix: set head_dim={implied_head_dim} (or adjust "
-                f"num_key_value_heads) so they multiply to {k_arr.shape[0]}."
-            )
-
-    qn_name, qn_arr = _peek(".self_attn.q_norm.weight")
-    if qn_arr is None:
-        # 1-D q_norm; loop manually since _peek only matches 2-D tensors.
-        for name, arr in hf_tensors.items():
-            if name.endswith(".self_attn.q_norm.weight"):
-                qn_name, qn_arr = name, arr
-                break
-    if qn_arr is not None and qn_arr.shape[0] != config.head_dim:
-        raise RuntimeError(
-            f"Qwen3Config does not match the HF checkpoint: {qn_name} has "
-            f"shape {tuple(qn_arr.shape)}, but config.head_dim = "
-            f"{config.head_dim}. Set head_dim={qn_arr.shape[0]}."
+    layout: dict[str, HfTensors] = {}
+    if config.weight_tying == WeightTyingType.Enabled:
+        tied = next(
+            (f"{root}/{n}" for n in _TIED_NAMES if names and f"{root}/{n}" in names), f"{root}/{_TIED_NAMES[0]}"
         )
+        layout[tied] = held("model.embed_tokens.weight")
+    else:
+        layout[f"{root}/fc/weight"] = held("lm_head.weight")
+        layout[f"{root}/tok_emb/weight"] = held("model.embed_tokens.weight")
+    layout[f"{root}/ln_fc/weight"] = held("model.norm.weight")
+    kinds = ("weight", "bias") if config.attention_bias else ("weight",)
+    for i in range(config.num_hidden_layers):
+        p, hf = f"{root}/blocks/{i}", f"model.layers.{i}"
+        for kind in kinds:
+            layout[f"{p}/self_attn/q_proj/{kind}"] = held(
+                f"{hf}.self_attn.q_proj.{kind}", from_hf=rope_q, to_hf=unrope_q
+            )
+            layout[f"{p}/self_attn/kv_proj/{kind}"] = held(
+                f"{hf}.self_attn.k_proj.{kind}", f"{hf}.self_attn.v_proj.{kind}", from_hf=rope_kv, to_hf=unrope_kv
+            )
+            layout[f"{p}/self_attn/o_proj/{kind}"] = held(f"{hf}.self_attn.o_proj.{kind}")
+        for norm in ("q_norm", "k_norm"):
+            layout[f"{p}/self_attn/{norm}/weight"] = held(
+                f"{hf}.self_attn.{norm}.weight", from_hf=rope_norm, to_hf=unrope_norm
+            )
+        for norm in ("input_layernorm", "post_attention_layernorm"):
+            layout[f"{p}/{norm}/weight"] = held(f"{hf}.{norm}.weight")
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            layout[f"{p}/mlp/{proj}/weight"] = held(f"{hf}.mlp.{proj}.weight")
+    return layout
+
+
+def _check_checkpoint(checkpoint: HfCheckpoint, config: Qwen3Config) -> None:
+    """Fail with actionable diagnostics when the checkpoint disagrees with *config* on attention dims or weight tying,
+    before the generic shape check reports only the mismatch."""
+    for suffix, heads, what in (
+        (".self_attn.q_proj.weight", config.num_attention_heads, "num_attention_heads"),
+        (".self_attn.k_proj.weight", config.num_key_value_heads, "num_key_value_heads"),
+    ):
+        name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
+        if name is None:
+            continue
+        shape = checkpoint.shape(name)
+        if len(shape) != 2:
+            continue
+        rows = shape[0]
+        if rows != heads * config.head_dim:
+            hint = (
+                f"Likely fix: set head_dim={rows // heads} (or adjust {what}) so they multiply to {rows}."
+                if heads > 0 and rows % heads == 0
+                else f"Adjust {what} and head_dim so they multiply to {rows}."
+            )
+            raise RuntimeError(
+                f"Qwen3Config does not match the HF checkpoint: {name} has {rows} output rows, but config implies "
+                f"{what} * head_dim = {heads} * {config.head_dim} = {heads * config.head_dim}. {hint}"
+            )
+    for suffix in (".self_attn.q_norm.weight", ".self_attn.k_norm.weight"):
+        name = next((n for n in sorted(checkpoint.names) if n.endswith(suffix)), None)
+        if name is None:
+            continue
+        shape = checkpoint.shape(name)
+        if len(shape) == 1 and shape[0] != config.head_dim:
+            raise RuntimeError(
+                f"Qwen3Config does not match the HF checkpoint: {name} has shape {shape}, but "
+                f"config.head_dim = {config.head_dim}. Set head_dim={shape[0]}."
+            )
+    if (
+        config.weight_tying == WeightTyingType.Enabled
+        and "lm_head.weight" in checkpoint.names
+        and "model.embed_tokens.weight" in checkpoint.names
+    ):
+        if checkpoint.shape("lm_head.weight") != checkpoint.shape("model.embed_tokens.weight") or not np.array_equal(
+            checkpoint["lm_head.weight"], checkpoint["model.embed_tokens.weight"]
+        ):
+            raise RuntimeError(
+                "the checkpoint ships an lm_head.weight that differs from model.embed_tokens.weight, which a "
+                "weight-tied model has no parameter for; load it with weight_tying=Disabled."
+            )
 
 
 # ---------------------------------------------------------------------------
-# Public API: load HF → ttml
+# Public API
 # ---------------------------------------------------------------------------
 
 
-def load_from_safetensors(model, safetensors_path, config) -> None:
-    """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model.
+def load_from_safetensors(
+    model: Qwen3,
+    safetensors_path: str | os.PathLike,
+    config: Qwen3Config,
+) -> LoadResult:
+    """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model, through ``hf_layout``.
+
+    Every check runs before any parameter is written: a missing tensor, or one whose shape is not what *config*
+    implies, raises. Parameters the table does not map (LoRA adapters, say) keep their values and are reported.
 
     Args:
         model: A :class:`~ttml.models.qwen3.Qwen3` instance.
         safetensors_path: Directory containing one or more ``.safetensors`` shards.
         config: The :class:`~ttml.models.qwen3.Qwen3Config` used to build the model.
     """
-    from safetensors.numpy import load_file
-
-    directory = Path(safetensors_path)
-    shards = sorted(directory.glob("*.safetensors"))
-    if not shards:
-        raise FileNotFoundError(f"No .safetensors files found in {directory}")
-
-    hf_tensors: Dict[str, np.ndarray] = {}
-    for shard in shards:
-        hf_tensors.update(load_file(str(shard)))
-
     parameters = model.parameters()
     if not parameters:
         raise RuntimeError("model has no parameters; cannot infer root prefix")
-    root = next(iter(parameters)).split("/", 1)[0]
-
-    tied = config.weight_tying == WeightTyingType.Enabled
-    loaded: set[str] = set()
-    unmapped_hf: list[str] = []
-    # Config-implied LOGICAL (un-tile-padded) HF shapes, used to verify each
-    # checkpoint tensor matches the model config before tile-padding it (catches
-    # e.g. a vocab_size that diverges from the config by less than a tile).
-    hf_shapes = _build_hf_shapes(config)
-    # HF ships separate k_proj/v_proj; the ttml model has a single fused kv_proj.
-    # Stage each layer's K and V arrays keyed by (layer, "weight"|"bias") and fuse
-    # them into kv_proj after the main loop (both must be present to fuse).
-    kv_staged: Dict[tuple, dict] = {}
-
-    _validate_attention_dims(hf_tensors, config)
-
-    for hf_name, hf_arr in hf_tensors.items():
-        # ── Fused KV: stage k_proj / v_proj, fuse after the loop ──
-        kv = _kv_match(hf_name)
-        if kv is not None:
-            layer_idx, which, kind = kv
-            kv_staged.setdefault((layer_idx, kind), {})[which] = hf_arr.astype(np.float32)
-            continue
-
-        ttml_name = _hf_to_ttml_name(hf_name, root=root)
-        if ttml_name is None:
-            unmapped_hf.append(hf_name)
-            continue
-        # Tied: tok_emb.weight and fc.weight share a Parameter object; the
-        # deduped parameters() may expose only one name. Fall back to whichever
-        # actually exists so the underlying tensor gets loaded either way.
-        if ttml_name not in parameters and tied:
-            alt = None
-            if ttml_name == f"{root}/tok_emb/weight":
-                alt = f"{root}/fc/weight"
-            elif ttml_name == f"{root}/fc/weight":
-                alt = f"{root}/tok_emb/weight"
-            if alt is not None and alt in parameters:
-                ttml_name = alt
-        if ttml_name not in parameters:
-            unmapped_hf.append(hf_name)
-            continue
-
-        arr = hf_arr.astype(np.float32)
-
-        heads = _proj_transform_heads(hf_name, config.num_attention_heads, config.num_key_value_heads)
-        if heads is not None:
-            arr = unpermute_proj_rows(arr, heads)
-        elif _is_norm_proj(hf_name):
-            arr = _unpermute_norm_weights(arr)
-
-        param = parameters[ttml_name]
-        # expected_shape uses the ORIGINAL hf_name (before any tie remap) so the
-        # config lookup is correct even when embed_tokens/lm_head share a param.
-        arr = _fit_to_param_shape(arr, param, hf_name, expected_shape=hf_shapes.get(hf_name))
-        ttml.autograd.assign_numpy(param, arr)
-        loaded.add(ttml_name)
-
-    # ── Fuse staged K/V into kv_proj ──
-    for (layer_idx, kind), kv in sorted(kv_staged.items()):
-        ttml_name = f"{root}/blocks/{layer_idx}/self_attn/kv_proj/{kind}"
-        if ttml_name not in parameters:
-            # Model has no fused kv_proj (or a different layout); surface the
-            # skipped HF tensors rather than silently dropping K/V.
-            unmapped_hf.extend(f"model.layers.{layer_idx}.self_attn.{w}_proj.{kind}" for w in kv)
-            continue
-        if "k" not in kv or "v" not in kv:
-            missing = "v" if "k" in kv else "k"
-            print(
-                f"  Warning: layer {layer_idx} {kind}: missing {missing}_proj; "
-                f"cannot fuse kv_proj, leaving it at init."
-            )
-            unmapped_hf.extend(f"model.layers.{layer_idx}.self_attn.{w}_proj.{kind}" for w in kv)
-            continue
-        fused = _fuse_kv(kv["k"], kv["v"], config.num_key_value_heads)
-        param = parameters[ttml_name]
-        # Fused kv_proj logical shape: K and V stacked -> 2*kv_dim rows (2*kv_dim
-        # for a 1-D bias), hidden cols. Verifies k_proj/v_proj match the config.
-        kv_dim = config.num_key_value_heads * config.head_dim
-        kv_expected = (2 * kv_dim, config.hidden_size) if kind == "weight" else (2 * kv_dim,)
-        fused = _fit_to_param_shape(
-            fused, param, f"model.layers.{layer_idx}.self_attn.kv_proj.{kind}", expected_shape=kv_expected
-        )
-        ttml.autograd.assign_numpy(param, fused)
-        loaded.add(ttml_name)
-
-    unused = sorted(p for p in parameters if p not in loaded)
-    if tied:
-        # When tying is enabled, ``self.tok_emb.weight`` and ``self.fc.weight`` are
-        # the same Parameter object: writing to either name fills both. So if at
-        # least one of them was loaded, neither should be reported as unused.
-        emb_name = f"{root}/tok_emb/weight"
-        fc_name = f"{root}/fc/weight"
-        if emb_name in loaded or fc_name in loaded:
-            unused = [p for p in unused if p not in (emb_name, fc_name)]
-    if unused:
-        print(f"Warning: {len(unused)} model parameters were NOT loaded from safetensors:")
-        for name in unused:
-            print(f"  - {name}")
-    if unmapped_hf:
-        print(f"Note: {len(unmapped_hf)} HF tensors were ignored (no mapping):")
-        for name in sorted(unmapped_hf):
-            print(f"  - {name}")
-
-
-# ---------------------------------------------------------------------------
-# Public API: export ttml → HF
-# ---------------------------------------------------------------------------
-
-
-def _build_hf_shapes(config) -> Dict[str, tuple]:
-    shapes: Dict[str, tuple] = {}
-    q_dim = config.num_attention_heads * config.head_dim
-    kv_dim = config.num_key_value_heads * config.head_dim
-
-    shapes["model.embed_tokens.weight"] = (config.vocab_size, config.hidden_size)
-    if config.weight_tying == WeightTyingType.Disabled:
-        shapes["lm_head.weight"] = (config.vocab_size, config.hidden_size)
-
-    for i in range(config.num_hidden_layers):
-        p = f"model.layers.{i}"
-        shapes[f"{p}.self_attn.q_proj.weight"] = (q_dim, config.hidden_size)
-        shapes[f"{p}.self_attn.k_proj.weight"] = (kv_dim, config.hidden_size)
-        shapes[f"{p}.self_attn.v_proj.weight"] = (kv_dim, config.hidden_size)
-        shapes[f"{p}.self_attn.o_proj.weight"] = (config.hidden_size, q_dim)
-        if config.attention_bias:
-            shapes[f"{p}.self_attn.q_proj.bias"] = (q_dim,)
-            shapes[f"{p}.self_attn.k_proj.bias"] = (kv_dim,)
-            shapes[f"{p}.self_attn.v_proj.bias"] = (kv_dim,)
-            shapes[f"{p}.self_attn.o_proj.bias"] = (config.hidden_size,)
-        shapes[f"{p}.self_attn.q_norm.weight"] = (config.head_dim,)
-        shapes[f"{p}.self_attn.k_norm.weight"] = (config.head_dim,)
-        shapes[f"{p}.input_layernorm.weight"] = (config.hidden_size,)
-        shapes[f"{p}.post_attention_layernorm.weight"] = (config.hidden_size,)
-        shapes[f"{p}.mlp.gate_proj.weight"] = (config.intermediate_size, config.hidden_size)
-        shapes[f"{p}.mlp.up_proj.weight"] = (config.intermediate_size, config.hidden_size)
-        shapes[f"{p}.mlp.down_proj.weight"] = (config.hidden_size, config.intermediate_size)
-
-    shapes["model.norm.weight"] = (config.hidden_size,)
-    return shapes
-
-
-_HF_CONFIG_FILES = (
-    "config.json",
-    "generation_config.json",
-    "merges.txt",
-    "special_tokens_map.json",
-    "tokenizer.json",
-    "tokenizer.model",
-    "tokenizer_config.json",
-    "vocab.json",
-)
-
-
-def export_hf_model(model, config, out_dir, hf_source_dir=None) -> str:
-    """Export the model in HF-compatible format.
-
-    Applies inverse transforms (re-permute Q/K rows, re-permute QK-Norm weights,
-    crop vocab/intermediate back to their HF shape) and writes
-    ``model.safetensors`` to ``out_dir``. When ``hf_source_dir`` is provided,
-    tokenizer + config files are copied alongside so the directory loads with
-    ``AutoModelForCausalLM.from_pretrained``.
-    """
-    from safetensors.numpy import save_file
-
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    hf_shapes = _build_hf_shapes(config)
-    parameters = model.parameters()
-    if not parameters:
-        raise RuntimeError("model has no parameters; cannot infer root prefix")
-    root = next(iter(parameters)).split("/", 1)[0]
-
-    kv_out = config.num_key_value_heads * config.head_dim
-
-    def _emit_hf(hf_name: str, arr: np.ndarray) -> None:
-        """Repermute (Q/K) or norm-repermute, crop to HF shape, and record ``arr``."""
-        heads = _proj_transform_heads(hf_name, config.num_attention_heads, config.num_key_value_heads)
-        if heads is not None:
-            arr = _repermute_proj_rows(arr, heads)
-        elif _is_norm_proj(hf_name):
-            arr = _repermute_norm_weights(arr)
-        hf_shape = hf_shapes[hf_name]
-        if arr.ndim == 2:
-            arr = _crop_to_hf_2d(arr, hf_shape[0], hf_shape[1])
-        elif arr.ndim == 1:
-            arr = _crop_to_hf_1d(arr, hf_shape[0])
-        hf_state[hf_name] = arr.astype(ml_dtypes.bfloat16)
-
-    hf_state: Dict[str, np.ndarray] = {}
-    for ttml_name, param in parameters.items():
-        hf_name = _ttml_to_hf_name(ttml_name, root=root)
-        if hf_name is None:
-            continue
-        arr = param.to_numpy(ttnn.DataType.FLOAT32).squeeze()
-
-        # ── Fused KV: split kv_proj back into HF k_proj + v_proj ──
-        # (``_ttml_to_hf_name`` renders kv_proj as ``...self_attn.kv_proj.{kind}``,
-        # which is not a real HF name and not in hf_shapes, so it must be handled
-        # here rather than through the generic path below.)
-        if ".self_attn.kv_proj." in hf_name:
-            kind = "bias" if hf_name.endswith(".bias") else "weight"
-            base = hf_name[: -len(f".kv_proj.{kind}")]
-            k_name = f"{base}.k_proj.{kind}"
-            v_name = f"{base}.v_proj.{kind}"
-            if k_name not in hf_shapes or v_name not in hf_shapes:
-                continue
-            k_arr, v_arr = _split_kv(arr, kv_out, config.num_key_value_heads)
-            # _emit_hf re-permutes k_proj (via _proj_transform_heads) and leaves
-            # v_proj as-is; both are cropped to their HF shape.
-            if k_name not in hf_state:
-                _emit_hf(k_name, k_arr)
-            if v_name not in hf_state:
-                _emit_hf(v_name, v_arr)
-            continue
-
-        # Skip params that don't map to an HF name we know how to write.
-        # When tying is enabled, ``hf_shapes`` omits ``lm_head.weight`` (HF
-        # ships only ``model.embed_tokens.weight``), so ``fc/weight`` is
-        # naturally skipped here; the embedding itself is written from
-        # ``tok_emb/weight`` which shares the same underlying tensor.
-        if hf_name not in hf_shapes or hf_name in hf_state:
-            continue
-        _emit_hf(hf_name, arr)
-
-    save_file(hf_state, str(out_path / "model.safetensors"))
-
-    # Minimal single-shard index so HF treats this as a valid model dir.
-    index = {"metadata": {"total_size": 0}, "weight_map": {}}
-    with open(out_path / "model.safetensors.index.json", "w") as f:
-        json.dump(index, f, indent=2)
-
-    if hf_source_dir is not None and os.path.isdir(hf_source_dir):
-        for fname in _HF_CONFIG_FILES:
-            src = os.path.join(hf_source_dir, fname)
-            if os.path.exists(src):
-                shutil.copy2(src, out_path / fname)
-
-    return str(out_path)
+    with HfCheckpoint(safetensors_path) as checkpoint:
+        _check_checkpoint(checkpoint, config)
+        result = load_hf(model, hf_layout(config, parameters), checkpoint)
+    if result.left_at_init or result.unused:
+        print(result)
+    return result
