@@ -4,7 +4,7 @@
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
-from helpers.format_config import DataFormat, is_dest_acc_needed
+from helpers.format_config import DataFormat, InputOutputFormat, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
@@ -66,6 +66,23 @@ ODD_REUSE_DIMS = [
     for kt_dim in ODD_REUSE_KT_DIMS
 ]
 ODD_REUSE_FORMATS = input_output_formats([DataFormat.Float16_b])
+
+# SDPA no-mop matmul subblocks (QK^T and PV in streaming SDPA, ct=1 in sparse SDPA): rt and ct up to
+# the 8-tile SyncHalf dest, kt = DHt for a 256-wide head (the main sweep stops at kt=4).
+SDPA_RT_CT = ((1, 1), (1, 4), (1, 8), (2, 1), (2, 4))
+SDPA_KT_DIMS = (8,)
+SDPA_DIMS = [
+    ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
+    for rt_dim, ct_dim in SDPA_RT_CT
+    for kt_dim in SDPA_KT_DIMS
+]
+# SDPA feeds bf16 or bfp8 Q/K/V and keeps bf16 scores.
+SDPA_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float16_b),
+]
+# The SDPA_MATMUL_FIDELITY values SDPA runs with.
+SDPA_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
 TIGHT_FIDELITY_FORMATS = input_output_formats([DataFormat.Float16_b])
 
 
@@ -294,4 +311,27 @@ def test_matmul_custom_odd_reuse(
         throttle_level=0,
         boot_mode=boot_mode,
         dest_sync=DestSync.Full,
+    )
+
+
+@parametrize(
+    math_fidelity=SDPA_FIDELITIES,
+    formats=SDPA_FORMATS,
+    dimensions=SDPA_DIMS,
+)
+def test_matmul_custom_sdpa(
+    math_fidelity,
+    formats,
+    dimensions,
+    boot_mode=BootMode.DEFAULT,
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_custom(
+        math_fidelity,
+        formats,
+        DestAccumulation.No,
+        input_A_dimensions,
+        input_B_dimensions,
+        throttle_level=0,
+        boot_mode=boot_mode,
     )

@@ -18,6 +18,9 @@ from test_matmul_custom import (
     MATMUL_FORMATS,
     ODD_REUSE_DIMS,
     ODD_REUSE_FORMATS,
+    SDPA_DIMS,
+    SDPA_FIDELITIES,
+    SDPA_FORMATS,
     THROTTLE_DIMS,
     THROTTLE_FORMATS,
     THROTTLE_LEVELS,
@@ -124,5 +127,28 @@ def test_perf_matmul_custom_odd_reuse(
         throttle_level=0,
         boot_mode=BootMode.DEFAULT,
         dest_sync=DestSync.Full,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    math_fidelity=SDPA_FIDELITIES,
+    formats=SDPA_FORMATS,
+    dimensions=SDPA_DIMS,
+    **PERF_MEASUREMENT_AXES,
+)
+def test_perf_matmul_custom_sdpa(
+    perf_report, math_fidelity, formats, dimensions, run_types, loop_factor, is_perf
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_custom(
+        math_fidelity,
+        formats,
+        DestAccumulation.No,
+        input_A_dimensions,
+        input_B_dimensions,
+        throttle_level=0,
+        boot_mode=BootMode.DEFAULT,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
