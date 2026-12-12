@@ -95,6 +95,15 @@ set(FABRIC_CAPTURE_UNIT_TESTS_SRC
     fabric_visualizer/capture/unit/test_fabric_capture_targets.cpp
 )
 
+# Fabric decode's device-free tests, in their own binary.
+set(FABRIC_DECODE_UNIT_TESTS_SRC
+    fabric_visualizer/manifest/support/manifest_test_facts.cpp
+    fabric_visualizer/decode/unit/test_decode_interpret.cpp
+    fabric_visualizer/decode/unit/test_decode_mesh_geometry.cpp
+    fabric_visualizer/decode/unit/test_decode_read.cpp
+    fabric_visualizer/decode/unit/test_decode_stream_registers.cpp
+)
+
 # The fabric visualizer's device fixtures: each brings up fabric once per config and runs every component's checks.
 set(FABRIC_VISUALIZER_DEVICE_TESTS_SRC
     fabric_visualizer/fixture/visualizer_fixture.cpp
