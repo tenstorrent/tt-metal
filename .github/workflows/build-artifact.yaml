@@ -443,7 +443,7 @@ jobs:
     #   queue: max
     timeout-minutes: 100
     runs-on: ${{ inputs['runs-on'] }}
-    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || startsWith(github.ref, 'refs/heads/ci-only/') && 'CI-testing' || '' }}
     outputs:
       packages-artifact-name: ${{ steps.set-artifact-name.outputs.name }}
       build_artifact_name: ${{ steps.set_build_artifact_name.outputs.build_artifact_name }}

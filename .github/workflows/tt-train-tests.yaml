@@ -160,7 +160,7 @@ jobs:
         test-group: ${{ fromJson(needs.load-test-matrix.outputs.matrix) }}
     name: ${{ matrix.test-group.name }}
     runs-on: ${{ matrix.test-group.runs_on }}
-    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || '' }}
+    environment: ${{ github.ref == 'refs/heads/main' && 'mainline' || startsWith(github.ref, 'refs/heads/ci-only/') && 'CI-testing' || '' }}
     container:
       # A prebuilt image is a canonical ghcr ref, so it takes no Harbor prefix.
       image: ${{ inputs.prebuilt-image || format('{0}{1}', inputs.harbor-prefix, inputs.docker-image || 'docker-image-unresolved!') }}
