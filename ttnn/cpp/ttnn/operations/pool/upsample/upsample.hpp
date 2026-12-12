@@ -18,7 +18,7 @@ ttnn::Tensor upsample(
     const std::string& mode = std::string("nearest"),
     const std::optional<MemoryConfig>& output_mem_config = std::nullopt,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
-    bool runtime_shapes = false);
+    bool runtime_shape = false);
 
 }  // namespace operations::upsample
 
