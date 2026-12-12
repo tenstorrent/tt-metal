@@ -61,7 +61,7 @@
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
   skus:
     bh_p150b_civ2_viommu:
-      timeout: 15
+      timeout: 20
   owner_id: U07K00A281X # Kevin Wu
   team: train
   budget_type: merge_gate
