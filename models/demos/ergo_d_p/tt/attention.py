@@ -37,7 +37,7 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 SDPA_CHUNK = 128
 # Sliding attention takes only 128-token key chunks.
-GLOBAL_SDPA_K_CHUNK = 512
+GLOBAL_SDPA_K_CHUNK = 1024
 # 54 packed units fill two 5-row key bands.
 GLOBAL_SDPA_Q_CHUNK = 192
 # ring_joint::kKSplitMaxCount.
