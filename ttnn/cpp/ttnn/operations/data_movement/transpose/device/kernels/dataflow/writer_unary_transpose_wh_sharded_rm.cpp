@@ -39,12 +39,21 @@ void kernel_main() {
     // defines OUT_STAGING) only when Ht > 8 or on Quasar; otherwise the compute kernel packs straight
     // into the output shard and there is nothing for this kernel to move.
 #if defined(OUT_STAGING) && defined(ARCH_QUASAR)
+    // The output shard keeps each row at its buffer's aligned page size, which is wider than stick_size_bytes when
+    // a row isn't a multiple of the buffer alignment.
+    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
             dfb_src.wait_front(Ht);
             uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
-            experimental::idma_copy_rows(dfb_src.get_read_ptr(), l1_read_offset_bytes, dst_addr, stick_size_bytes, W_curr);
-            dst_addr += W_curr * stick_size_bytes;
+            experimental::idma_copy_rows_strided(
+                dfb_src.get_read_ptr(),
+                l1_read_offset_bytes,
+                dst_addr,
+                output_row_pitch_bytes,
+                stick_size_bytes,
+                W_curr);
+            dst_addr += W_curr * output_row_pitch_bytes;
             dfb_src.pop_front(Ht);
         }
     }

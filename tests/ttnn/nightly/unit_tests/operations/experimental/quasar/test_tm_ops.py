@@ -1879,3 +1879,29 @@ def test_quasar_reshape_interleaved(device, layout, input_shape, output_shape):
     tt_input = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     tt_output = ttnn.experimental.quasar.reshape(tt_input, output_shape)
     assert torch.equal(ttnn.to_torch(tt_output), torch_input.reshape(output_shape))
+
+
+# On Quasar the row-major height-sharded WH transpose always stages its output, and the writer copies each output
+# row into the shard with iDMA. A row that isn't a multiple of the 16 B L1 alignment goes at the shard's aligned row
+# pitch: 8 B rows at 16 B, 24 B rows at 32 B with W % 32 != 0, and 34 B rows at 48 B with H above one face. Each
+# shard holds whole HxW planes, and each of the two cores holds several, so the writer crosses W tiles and planes.
+@pytest.mark.skipif(not is_quasar(), reason="Quasar's iDMA staging writer")
+@pytest.mark.parametrize(
+    "op", [ttnn.transpose, ttnn.experimental.quasar.transpose], ids=["transpose", "quasar_transpose"]
+)
+@pytest.mark.parametrize("h, w, planes_per_shard", [(4, 32, 8), (12, 40, 32), (17, 32, 32)])
+def test_quasar_transpose_wh_sharded_rm_unaligned_output_rows(op, h, w, planes_per_shard, device):
+    torch.manual_seed(0)
+    x = torch.randn((1, 2 * planes_per_shard, h, w), dtype=torch.float32).to(torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    in_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (planes_per_shard * h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
+
+    out = op(tt_in, 2, 3)
+
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
