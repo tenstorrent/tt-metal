@@ -19,7 +19,7 @@ from ...layers.linear import MAX_1D_MATMUL_ROWS, ColParallelLinear, RowParallelL
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import RMSNorm
 from ...parallel.config import EncoderParallelConfig
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
 from ...utils.padding import torch_pad
@@ -72,8 +72,14 @@ class Qwen3VlContext:
             raise ValueError("decoder SP needs a ccl_manager for the ring all-gather")
         # Workaround: the ring reduce-scatter program is keyed on the row count, the line one is not (#65051).
         # TODO: give the ring program the same runtime rows and drop this requirement.
-        if self.dynamic_length and self.ccl_manager.reduce_scatter_topology != ttnn.Topology.Linear:
-            raise ValueError("dynamic_length needs a ccl_manager with reduce_scatter_topology=ttnn.Topology.Linear")
+        if (
+            self.dynamic_length
+            and self.tp_axis is not None
+            and self.ccl_manager.get_topology(self.tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Linear
+        ):
+            raise ValueError(
+                "dynamic_length needs ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)"
+            )
 
     @property
     def row_capacity(self) -> int | None:

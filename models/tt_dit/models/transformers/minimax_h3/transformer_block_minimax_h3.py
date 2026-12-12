@@ -16,7 +16,7 @@ from ....layers.linear import ColParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
 from ....utils.tensor import bf16_tensor
@@ -177,7 +177,10 @@ class MiniMaxH3TransformerBlock(Module):
                     compute_kernel_config=self.mm_compute_kernel_config,
                     mode=agmm_mode,
                 )
-            if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
+            if (
+                self.tp_factor > 1
+                and ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+            ):
                 self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
         ff1_compute_kernel_config = self.mm_compute_kernel_config
@@ -487,8 +490,9 @@ class MiniMaxH3TransformerBlock(Module):
         # step of the first request -- long after warmup reports the model loaded.
         #
         # The dynamic-length path resolved its one blocking at construction and skips the M-keyed gate.
-        fused = self._mmrs_pin is not None
-        if not fused and self.tp_factor > 1 and self.ccl_manager.topology == ttnn.Topology.Ring:
+        ring = self.ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+        fused = ring and self._mmrs_pin is not None
+        if not fused and ring and self.tp_factor > 1:
             ff2_shape = (normed.shape[2], self.ffn_dim // self.tp_factor, self.hidden_size)
             # The grid is what decides whether a swept blocking or a rule pick can be resolved at all,
             # so it has to reach the gate: without it every tile-aligned M looked servable, and Wormhole
