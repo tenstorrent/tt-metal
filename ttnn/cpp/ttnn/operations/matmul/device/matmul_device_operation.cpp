@@ -11,6 +11,7 @@
 #include "ttnn/mesh_device_operation_utils.hpp"
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "tt-metalium/vocabulary/hal_types.hpp"
@@ -2797,6 +2798,8 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor_b = args.input_tensors.at(1);
     const auto& optional_input_tensors = args.optional_input_tensors;
 
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor_a, "matmul");
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor_b, "matmul");
     if (attributes.output_dtype.has_value()) {
         ttnn::operations::matmul::validate_matmul_output_dtype(attributes.output_dtype.value());
     }

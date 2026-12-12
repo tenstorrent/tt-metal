@@ -7,6 +7,7 @@
 
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
 
@@ -18,6 +19,15 @@ bool runtime_rows_selected(
     const NlpCreateHeadsDeviceOperation::operation_attributes_t& operation_attributes,
     const NlpCreateHeadsDeviceOperation::tensor_args_t& tensor_args) {
     return operation_attributes.runtime_rows && !tensor_args.input_tensor_q.is_sharded();
+}
+
+void validate_tile_padding(const NlpCreateHeadsDeviceOperation::tensor_args_t& tensor_args) {
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(
+        tensor_args.input_tensor_q, "nlp_create_qkv_heads");
+    if (tensor_args.input_tensor_kv.has_value()) {
+        ttnn::device_operation::detail::validate_no_overpadded_tile_input(
+            *tensor_args.input_tensor_kv, "nlp_create_qkv_heads KV");
+    }
 }
 
 void validate_q_head_split(
@@ -49,6 +59,7 @@ void NlpCreateHeadsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     using namespace tt::constants;
     const auto& input_tensor = tensor_args.input_tensor_q;
+    CMAKE_UNIQUE_NAMESPACE::validate_tile_padding(tensor_args);
     const auto input_shape = input_tensor.padded_shape();
 
     // NOTE: Checks for head_dim and shape[3] is done in nlp_create_qkv_heads because it's needed to infer head_dim
@@ -233,6 +244,7 @@ void NlpCreateHeadsDeviceOperation::validate_on_program_cache_hit(
     if (!CMAKE_UNIQUE_NAMESPACE::runtime_rows_selected(operation_attributes, tensor_args)) {
         return;
     }
+    CMAKE_UNIQUE_NAMESPACE::validate_tile_padding(tensor_args);
     using namespace tt::constants;
     const auto& input_shape = tensor_args.input_tensor_q.padded_shape();
     TT_FATAL(input_shape[2] % TILE_HEIGHT == 0, "Unsupported input height {} is not tile aligned", input_shape[2]);
