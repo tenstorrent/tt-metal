@@ -39,13 +39,20 @@ struct copy_params
     Broadcast bcast         = Broadcast::None;     // from SrcB with this broadcast; None: from SrcA
     std::uint32_t num_faces = 4;
     bool srcb_stream        = false; // the unpacker streams SrcB next to SrcA: SrcB steps with SrcA (the base's AB test)
+    bool exact_col          = false; // Col by MOVB2D (4 rows per op, keeps -0.0 / NaN) instead of ELWADD; 16-bit Dest
 };
 
 constexpr copy_params copy_params_from(const Plan& p)
 {
     const bool from_b = p.in0.to == Where::SrcB;
     return copy_params {
-        p.math.straight_to_dest, p.math.dest_fp32, p.in0.writes, from_b ? p.in0.broadcast : Broadcast::None, p.in0.num_faces, p.in1.to == Where::SrcB};
+        p.math.straight_to_dest,
+        p.math.dest_fp32,
+        p.in0.writes,
+        from_b ? p.in0.broadcast : Broadcast::None,
+        p.in0.num_faces,
+        p.in1.to == Where::SrcB,
+        p.math.exact_col_bcast};
 }
 
 inline constexpr std::uint32_t dest_tile_rows = 64; // a 32x32 tile in Dest rows
@@ -70,7 +77,8 @@ template <copy_params P>
 inline __attribute__((always_inline)) void program_mop()
 {
     constexpr std::uint32_t row_bcast    = TT_OP_MOVB2D(0, 0, ADDR_MOD_2, p_movb2d::MOV_8_ROW_BRCST, 0);
-    constexpr std::uint32_t col_bcast    = TT_OP_ELWADD(p_elwise::CLR_NONE, p_elwise::DEST_ACCUM_DIS, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0);
+    constexpr std::uint32_t col_bcast    = P.exact_col ? TT_OP_MOVB2D(0, 0, ADDR_MOD_2, p_movb2d::MOV_4_ROWS_D0_BRCST, 0)
+                                                       : TT_OP_ELWADD(p_elwise::CLR_NONE, p_elwise::DEST_ACCUM_DIS, p_elwise::SRCB_BCAST_COL, ADDR_MOD_2, 0);
     constexpr std::uint32_t scalar_bcast = P.dest_fp32 ? TT_OP_ELWADD(p_elwise::CLR_NONE, p_elwise::DEST_ACCUM_DIS, p_elwise::SRCB_BCAST_ALL, ADDR_MOD_2, 0)
                                                        : TT_OP_MOVB2D(0, 0, ADDR_MOD_2, p_movb2d::MOV_8_ROW_BRCST_D0_BRCST, 0);
     if constexpr (P.bcast == Broadcast::Row)
@@ -81,7 +89,8 @@ inline __attribute__((always_inline)) void program_mop()
     else if constexpr (P.bcast == Broadcast::Col)
     {
         // One SrcB face's column 0 over two Dest faces (left, right); run once per SrcB face (faces 0 and 2).
-        hal::mop::program(hal::mop::loop(2, hal::mop::loop(2, col_bcast), TT_OP_SETRWC(0, p_setrwc::CR_B, 0, 0, 0, p_setrwc::SET_B)));
+        // ELWADD writes 8 rows per op, the exact form's MOVB2D 4.
+        hal::mop::program(hal::mop::loop(2, hal::mop::loop(P.exact_col ? 4 : 2, col_bcast), TT_OP_SETRWC(0, p_setrwc::CR_B, 0, 0, 0, p_setrwc::SET_B)));
     }
     else if constexpr (P.bcast == Broadcast::Scalar)
     {
@@ -110,7 +119,7 @@ inline void copy_configure()
     else if constexpr (P.bcast == Broadcast::Col)
     {
         platform::set_math_addr_mod(ckernel::ADDR_MOD_0, 0, 1, 1);
-        platform::set_math_addr_mod(ckernel::ADDR_MOD_2, 0, 8, 8);
+        platform::set_math_addr_mod(ckernel::ADDR_MOD_2, 0, P.exact_col ? 4 : 8, P.exact_col ? 4 : 8);
     }
     else
     {

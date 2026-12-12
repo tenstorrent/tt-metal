@@ -17,6 +17,11 @@
 #include <tt-metalium/data_formats/bfloat16.hpp>
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <numeric>
 #include <variant>
 #include <vector>
@@ -390,6 +395,183 @@ bool is_llk_bcast(
     }
 
     return false;
+}
+
+// LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): seven 1.0 compute sources (five under kernels/, two under
+// kernels_ng/) have 2.0 twins under tt_metal/tt-llk/llk2/kernels/binary_ng/ (same file names), driven by the same CBs
+// (c_0 a, c_1 b or the scalar tile, c_2 out, c_5 / c_6 the row-broadcast staging), compile-time and runtime args. With
+// the switch stored in operation_attributes.llk2 on, the factory swaps only the compute source for the forms the twins
+// were tested with: Blackhole, half-sync Dest, one tile per cycle, no activations, no ReLU / isclose / quant /
+// scalar-first; FPU add / sub / mul with every CB Float16_b and a 16-bit Dest; SFPU add / sub (NearestEven) / mul with
+// every CB Float32 and a 32-bit Dest (UnpackToDestFp32 on the inputs) or every CB Float16_b and a 16-bit Dest; the LLK
+// column broadcast only the latter, without BCAST_FLUSH_ZEROS; eltwise_binary_sfpu.cpp only the former. It adds the
+// Dest mode, fidelity and op as defines and the CB formats as named compile-time args. Anything else keeps the 1.0
+// kernel, which the detection hook reports as LLK2_SWITCH_MISS.
+enum class Llk2BcastDefines {
+    None,       // BCAST_INPUT ""
+    Input,      // BCAST_INPUT "0" or "1" (eltwise_binary_sfpu.cpp)
+    LlkSource,  // kernels_ng LLK broadcast: SRC_BCAST / SRC_BCAST_B one-hot, BCAST_FLUSH_ZEROS "0", any BCAST_INPUT
+};
+
+struct Llk2BinaryNgTwin {
+    std::string_view dir;   // kernels/compute/ or kernels_ng/compute/ under binary_ng/device
+    std::string_view name;  // file name of the 1.0 source and of its twin
+    bool sfpu;
+    Llk2BcastDefines bcast;
+};
+
+constexpr std::array<Llk2BinaryNgTwin, 7> kLlk2BinaryNgTwins{{
+    {"kernels/compute/", "eltwise_binary_no_bcast.cpp", false, Llk2BcastDefines::None},
+    {"kernels/compute/", "eltwise_binary_scalar.cpp", false, Llk2BcastDefines::None},
+    {"kernels/compute/", "eltwise_binary_sfpu_no_bcast.cpp", true, Llk2BcastDefines::None},
+    {"kernels/compute/", "eltwise_binary_sfpu_scalar.cpp", true, Llk2BcastDefines::None},
+    {"kernels/compute/", "eltwise_binary_sfpu.cpp", true, Llk2BcastDefines::Input},
+    {"kernels_ng/compute/", "eltwise_binary_row_bcast.cpp", false, Llk2BcastDefines::LlkSource},
+    {"kernels_ng/compute/", "eltwise_binary_sfpu_col_bcast.cpp", true, Llk2BcastDefines::LlkSource},
+}};
+
+// The op of a supported define set: 0 add, 1 sub, 2 mul (the twins' LLK2_BINARY_OP); -1 when not supported.
+int llk2_binary_ng_op(const std::map<std::string, std::string>& defines, bool sfpu) {
+    static const std::array<std::pair<std::string_view, std::string_view>, 3> fpu_ops{{
+        {"add_tiles", "EltwiseBinaryType::ELWADD"},
+        {"sub_tiles", "EltwiseBinaryType::ELWSUB"},
+        {"mul_tiles", "EltwiseBinaryType::ELWMUL"},
+    }};
+    static const std::array<std::pair<std::string_view, std::string_view>, 3> sfpu_ops{{
+        {"add_binary_tile_init();", "add_binary_tile<ckernel::DstRoundingMode::NearestEven>"},
+        {"sub_binary_tile_init();", "sub_binary_tile<ckernel::DstRoundingMode::NearestEven>"},
+        {"mul_binary_tile_init();", "mul_binary_tile"},
+    }};
+    const char* first_key = sfpu ? "BINARY_SFPU_INIT" : "BINARY_OP";
+    const char* second_key = sfpu ? "BINARY_SFPU_OP" : "BINARY_OP_TYPE";
+    const auto first = defines.find(first_key);
+    const auto second = defines.find(second_key);
+    if (first == defines.end() || second == defines.end()) {
+        return -1;
+    }
+    const auto& ops = sfpu ? sfpu_ops : fpu_ops;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (first->second == ops[i].first && second->second == ops[i].second) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::optional<tt::DataFormat> llk2_cb_format(const ProgramDescriptor& desc, tt::CBIndex index) {
+    for (const auto& cb : desc.cbs) {
+        for (const auto& f : cb.format_descriptors) {
+            if (f.buffer_index == static_cast<uint8_t>(index)) {
+                return f.data_format;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void select_llk2_compute(
+    KernelDescriptor& compute,
+    const ProgramDescriptor& desc,
+    const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
+    tt::ARCH arch) {
+    namespace llk2 = tt::tt_metal::experimental::llk2;
+    if (!operation_attributes.llk2.on || arch != tt::ARCH::BLACKHOLE) {
+        return;
+    }
+    constexpr std::string_view root = "ttnn/cpp/ttnn/operations/eltwise/binary_ng/device/";
+    const std::string_view source = compute.kernel_source;
+    if (!source.starts_with(root)) {
+        return;
+    }
+    const auto twin = std::find_if(kLlk2BinaryNgTwins.begin(), kLlk2BinaryNgTwins.end(), [&](const auto& t) {
+        const std::string_view rest = source.substr(root.size());
+        return rest.size() == t.dir.size() + t.name.size() && rest.starts_with(t.dir) && rest.ends_with(t.name);
+    });
+    if (twin == kLlk2BinaryNgTwins.end()) {
+        return;
+    }
+    const auto* config = std::get_if<ComputeConfigDescriptor>(&compute.config);
+    if (config == nullptr || config->dst_full_sync_en || compute.compile_time_args.size() != 2 ||
+        compute.compile_time_args[0] != 1 || !compute.named_compile_time_args.empty()) {
+        return;
+    }
+
+    const std::map<std::string, std::string> defines(compute.defines.begin(), compute.defines.end());
+    const int op = llk2_binary_ng_op(defines, twin->sfpu);
+    const bool llk_source = twin->bcast == Llk2BcastDefines::LlkSource;
+    if (op < 0 || defines.size() != (llk_source ? 12u : 9u)) {
+        return;
+    }
+    const std::array<std::pair<std::string_view, std::string_view>, 6> plain{{
+        {"PROCESS_LHS_ACTIVATIONS(i)", ""},
+        {"PROCESS_POST_ACTIVATIONS(i)", ""},
+        {"PROCESS_RHS_ACTIVATIONS(i)", ""},
+        {"SCALAR_IS_LHS", "0"},
+        {"WHERE_TST", "0"},
+        {"WHERE_TTS", "0"},
+    }};
+    for (const auto& [key, value] : plain) {
+        const auto it = defines.find(std::string(key));
+        if (it == defines.end() || it->second != value) {
+            return;
+        }
+    }
+    const auto bcast_input = defines.find("BCAST_INPUT");
+    if (bcast_input == defines.end() ||
+        (twin->bcast == Llk2BcastDefines::Input && bcast_input->second != "0" && bcast_input->second != "1") ||
+        (twin->bcast == Llk2BcastDefines::None && !bcast_input->second.empty())) {
+        return;
+    }
+    if (llk_source) {
+        const auto flush = defines.find("BCAST_FLUSH_ZEROS");
+        const auto src_a = defines.find("SRC_BCAST");
+        const auto src_b = defines.find("SRC_BCAST_B");
+        if (flush == defines.end() || src_a == defines.end() || src_b == defines.end() || flush->second != "0" ||
+            !((src_a->second == "1" && src_b->second == "0") || (src_a->second == "0" && src_b->second == "1"))) {
+            return;
+        }
+    }
+
+    const auto a_format = llk2_cb_format(desc, tt::CBIndex::c_0);
+    const auto b_format = llk2_cb_format(desc, tt::CBIndex::c_1);
+    const auto c_format = llk2_cb_format(desc, tt::CBIndex::c_2);
+    if (!a_format || !b_format || !c_format || *a_format != *b_format || *a_format != *c_format) {
+        return;
+    }
+    const bool fp32_dest = config->fp32_dest_acc_en;
+    if (twin->sfpu) {
+        const bool fp32 = *a_format == tt::DataFormat::Float32 && fp32_dest;
+        const bool bf16 = *a_format == tt::DataFormat::Float16_b && !fp32_dest;
+        // The LLK column broadcast twin is tested with bf16 only. eltwise_binary_sfpu.cpp is tested with Float32
+        // only: on Blackhole a bf16 (16-bit Dest) scalar or column broadcast takes the kernels_ng LLK path, so its
+        // bf16 form is not reached by add / sub / mul and stays 1.0.
+        if ((!fp32 && !bf16) || (llk_source && !bf16) || (twin->bcast == Llk2BcastDefines::Input && !fp32)) {
+            return;
+        }
+        // Float32 goes straight to Dest in the twins (2.0 copy's default), as 1.0's UnpackToDestFp32.
+        const auto& modes = config->unpack_to_dest_mode;
+        if (fp32 && (modes.size() <= tt::CBIndex::c_1 ||
+                     modes[tt::CBIndex::c_0] != tt::tt_metal::UnpackToDestMode::UnpackToDestFp32 ||
+                     modes[tt::CBIndex::c_1] != tt::tt_metal::UnpackToDestMode::UnpackToDestFp32)) {
+            return;
+        }
+    } else if (*a_format != tt::DataFormat::Float16_b || fp32_dest) {
+        return;
+    }
+
+    const std::string id = llk2::kernel_id(ttsl::get_type_name<BinaryNgDeviceOperation>(), compute);
+    if (!operation_attributes.llk2.use_llk2(id)) {
+        return;
+    }
+    const auto fidelity = config->math_fidelity;
+    compute.kernel_source = fmt::format("tt_metal/tt-llk/llk2/kernels/binary_ng/{}", twin->name);
+    compute.defines.emplace_back("LLK2_DEST_FP32", fp32_dest ? "1" : "0");
+    compute.defines.emplace_back(
+        "LLK2_MATH_FIDELITY", std::to_string(fidelity == MathFidelity::LoFi ? 0u : static_cast<uint32_t>(fidelity)));
+    compute.defines.emplace_back("LLK2_BINARY_OP", std::to_string(op));
+    compute.named_compile_time_args.emplace_back("a_format", static_cast<uint32_t>(*a_format));
+    compute.named_compile_time_args.emplace_back("b_format", static_cast<uint32_t>(*b_format));
+    compute.named_compile_time_args.emplace_back("c_format", static_cast<uint32_t>(*c_format));
 }
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
@@ -1754,6 +1936,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
             writer_desc.emplace_runtime_args(core, writer_args);
             compute_desc.emplace_runtime_args(core, compute_args);
         });
+
+    // LLK 2.0: with the switch on, a supported variant compiles its 2.0 twin (compute source only).
+    CMAKE_UNIQUE_NAMESPACE::select_llk2_compute(compute_desc, desc, operation_attributes, arch);
 
     // Push kernel descriptors: reader (index 0), writer (index 1), compute (index 2)
     desc.kernels.push_back(std::move(reader_desc));
