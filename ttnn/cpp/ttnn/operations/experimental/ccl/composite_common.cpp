@@ -421,7 +421,7 @@ ttnn::Tensor composite_all_gather(
         /*optional_output_tensor=*/std::nullopt,
         /*groups=*/1,
         /*sub_core_grids=*/std::nullopt,
-        /*runtime_shapes=*/rows_not_whole_tiles);
+        /*runtime_rows=*/rows_not_whole_tiles);
 
     if (convert_to_bfloat16_for_composite) {
         all_gather_output_tensor = ttnn::typecast(all_gather_output_tensor, input_dtype);
