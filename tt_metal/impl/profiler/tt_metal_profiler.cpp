@@ -815,7 +815,10 @@ void InitDeviceProfiler(MetalContext& ctx, IDevice* device) {
         control_buffer[kernel_profiler::DRAM_PROFILER_ADDRESS_NC_0] = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
         control_buffer[kernel_profiler::DRAM_PROFILER_ADDRESS_T0_0] = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
         control_buffer[kernel_profiler::DRAM_PROFILER_ADDRESS_T1_0] = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
-        control_buffer[kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0] = hal.get_dev_addr(HalDramMemAddrType::PROFILER);
+        if constexpr (kernel_profiler::control_buffer_slot_in_l1(kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0)) {
+            control_buffer[kernel_profiler::DRAM_PROFILER_ADDRESS_T2_0] =
+                hal.get_dev_addr(HalDramMemAddrType::PROFILER);
+        }
     }
 
     setControlBuffer(ctx, nullptr, device, control_buffer);
