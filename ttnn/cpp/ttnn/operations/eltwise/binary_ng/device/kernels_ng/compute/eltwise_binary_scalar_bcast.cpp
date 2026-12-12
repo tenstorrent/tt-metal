@@ -13,12 +13,25 @@
 // still used for the shared preprocess_*_impl helper call sites (see PREPROCESS below).
 #include "api/dataflow/dataflow_buffer.h"
 
+template <
+    typename ExpDfbBcastDFB,
+    typename ExpDfbLlkPostDFB,
+    typename ExpDfbPreLhsDFB,
+    typename ExpDfbPostLhsDFB,
+    typename ExpDfbPreRhsDFB,
+    typename ExpDfbPostRhsDFB,
+    typename ExpDfbOutDFB>
 ALWI void process_tile(
+    ExpDfbBcastDFB& exp_dfb_bcast,
+    ExpDfbLlkPostDFB& exp_dfb_llk_post,
+    ExpDfbPreLhsDFB& exp_dfb_pre_lhs,
+    ExpDfbPostLhsDFB& exp_dfb_post_lhs,
+    ExpDfbPreRhsDFB& exp_dfb_pre_rhs,
+    ExpDfbPostRhsDFB& exp_dfb_post_rhs,
+    ExpDfbOutDFB& exp_dfb_out,
     tt::CBIndex cb_bcast,
     tt::CBIndex cb_llk_post,
-    tt::CBIndex cb_pre_lhs,
     tt::CBIndex cb_post_lhs,
-    tt::CBIndex cb_pre_rhs,
     tt::CBIndex cb_post_rhs,
     tt::CBIndex cb_out,
     uint32_t freq,
@@ -27,25 +40,16 @@ ALWI void process_tile(
     using namespace ckernel;
 
 #if BCAST_INPUT
-#define CB_PRE_BCAST cb_pre_rhs
-#define CB_POST_BCAST cb_post_rhs
-#define CB_PRE_OTHER cb_pre_lhs
-#define CB_POST_OTHER cb_post_lhs
+#define EXP_CB_PRE_BCAST exp_dfb_pre_rhs
 #define EXP_CB_POST_BCAST exp_dfb_post_rhs
+#define EXP_CB_PRE_OTHER exp_dfb_pre_lhs
 #define EXP_CB_POST_OTHER exp_dfb_post_lhs
 #else
-#define CB_PRE_BCAST cb_pre_lhs
-#define CB_POST_BCAST cb_post_lhs
-#define CB_PRE_OTHER cb_pre_rhs
-#define CB_POST_OTHER cb_post_rhs
+#define EXP_CB_PRE_BCAST exp_dfb_pre_lhs
 #define EXP_CB_POST_BCAST exp_dfb_post_lhs
+#define EXP_CB_PRE_OTHER exp_dfb_pre_rhs
 #define EXP_CB_POST_OTHER exp_dfb_post_rhs
 #endif
-    DataflowBuffer exp_dfb_bcast(cb_bcast);
-    DataflowBuffer exp_dfb_llk_post(cb_llk_post);
-    DataflowBuffer exp_dfb_post_lhs(cb_post_lhs);
-    DataflowBuffer exp_dfb_post_rhs(cb_post_rhs);
-    DataflowBuffer exp_dfb_out(cb_out);
 
     exp_dfb_bcast.wait_front(num_tiles_per_cycle);
     pack_reconfig_data_format(cb_out, cb_llk_post);
@@ -62,12 +66,7 @@ ALWI void process_tile(
 
     pack_reconfig_data_format(cb_llk_post, cb_out);
 
-    PREPROCESS(
-        BCAST_OP,
-        CircularBuffer(CB_PRE_BCAST),
-        CircularBuffer(CB_POST_BCAST),
-        CircularBuffer(cb_out),
-        num_tiles_per_cycle);
+    PREPROCESS(BCAST_OP, EXP_CB_PRE_BCAST, EXP_CB_POST_BCAST, exp_dfb_out, num_tiles_per_cycle);
     EXP_CB_POST_BCAST.wait_front(num_tiles_per_cycle);
 
 #if not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST))
@@ -75,12 +74,7 @@ ALWI void process_tile(
 #endif
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        PREPROCESS(
-            OTHER_OP,
-            CircularBuffer(CB_PRE_OTHER),
-            CircularBuffer(CB_POST_OTHER),
-            CircularBuffer(cb_out),
-            num_tiles_per_cycle);
+        PREPROCESS(OTHER_OP, EXP_CB_PRE_OTHER, EXP_CB_POST_OTHER, exp_dfb_out, num_tiles_per_cycle);
         EXP_CB_POST_OTHER.wait_front(num_tiles_per_cycle);
 
         exp_dfb_out.reserve_back(num_tiles_per_cycle);
@@ -133,6 +127,27 @@ void kernel_main() {
     constexpr auto cb_post_rhs = HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : cb_llk_post;
 #endif
 
+    DataflowBuffer exp_dfb_bcast(cb_bcast);
+    DataflowBuffer exp_dfb_llk_post(cb_llk_post);
+#if SRC_BCAST
+    auto& exp_dfb_pre_lhs = exp_dfb_llk_post;
+    DataflowBuffer exp_dfb_pre_rhs(cb_pre_rhs);
+#else
+    DataflowBuffer exp_dfb_pre_lhs(cb_pre_lhs);
+    auto& exp_dfb_pre_rhs = exp_dfb_llk_post;
+#endif
+#if HAS_ACTIVATIONS(LHS)
+    DataflowBuffer exp_dfb_post_lhs(cb_post_lhs);
+#else
+    auto& exp_dfb_post_lhs = exp_dfb_pre_lhs;
+#endif
+#if HAS_ACTIVATIONS(RHS)
+    DataflowBuffer exp_dfb_post_rhs(cb_post_rhs);
+#else
+    auto& exp_dfb_post_rhs = exp_dfb_pre_rhs;
+#endif
+    DataflowBuffer exp_dfb_out(cb_out);
+
     compute_kernel_hw_startup(cb_post_lhs, cb_post_rhs, cb_out);
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::zero());
@@ -147,11 +162,16 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
+            exp_dfb_bcast,
+            exp_dfb_llk_post,
+            exp_dfb_pre_lhs,
+            exp_dfb_post_lhs,
+            exp_dfb_pre_rhs,
+            exp_dfb_post_rhs,
+            exp_dfb_out,
             cb_bcast,
             cb_llk_post,
-            cb_pre_lhs,
             cb_post_lhs,
-            cb_pre_rhs,
             cb_post_rhs,
             cb_out,
             tile_freq,
@@ -161,11 +181,16 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
+            exp_dfb_bcast,
+            exp_dfb_llk_post,
+            exp_dfb_pre_lhs,
+            exp_dfb_post_lhs,
+            exp_dfb_pre_rhs,
+            exp_dfb_post_rhs,
+            exp_dfb_out,
             cb_bcast,
             cb_llk_post,
-            cb_pre_lhs,
             cb_post_lhs,
-            cb_pre_rhs,
             cb_post_rhs,
             cb_out,
             remaining_iterations,

@@ -53,7 +53,19 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   (`perf_sfpu_where_quasar.py` became `perf_sfpu_ternary_quasar.py`); keep the
   catalog entry in `helpers/perf/test_schemas.py` and its `test_name_aliases`
   in step, and the sibling `test_<op>_quasar.py` must have the same stem,
-  because the schema gate derives columns through it.
+  because the schema gate derives columns through it. A functional-only
+  Quasar module follows the same rule, and its functions take the name of the
+  WH/BH family they drive (`test_reduce_block_max_row_quasar.py` became
+  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`).
+- Name a new Quasar-only function (no WH/BH ISA path) with a trailing
+  `_quasar`, not an infix: `test_perf_reduce_mxfp4_2x_gapool_quasar`
+  normalizes to `reduce_mxfp4_2x_gapool`, and the cross-arch comparer reports
+  it under "unmatched - no counterpart found", which is expected for it.
+  Some older functions still use the infix (`test_reduce_quasar_dest_depth`,
+  `test_matmul_custom_no_mop_quasar_float32`); they are left as they are.
+  A function rename keeps the module's catalog entry, `test_name_aliases` and
+  split costs (all keyed by module); prove the collected ids differ only in
+  the renamed token (`perf-test`, "Renames").
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
   module on the other side. Use it only for that. Two modules of one op whose
   stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename
@@ -104,7 +116,7 @@ and reloads already-imported modules. Pass Quasar paths as
    | Functional-only axis that changes the MOP | `num_faces` swept only in functional | share it; perf must measure each MOP functional checks |
    | Perf-only packaging | a shared sweep multiplied by the run types is too big | narrow in the perf module, as below |
    | Same axis, different spelling | `math_op` against `mathop`, `reduce_pool` against `pool_type` | rename in the test (`perf-test`, "Canonical axis names"); never alias in the comparer |
-   | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half` | keep; it is the architecture's documented narrowing |
+   | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half`; Blackhole fast untilize `DestSync.Half` | keep; it is the architecture's documented narrowing |
    | Functional-only axis | `runtime(...)` axes such as `tile_indices`, edge stimuli | keep; not a separate MOP. `runtime()` drops the axis from the compile key, so never wrap a value that reaches a template (a scalar or alpha emitted as a compile-time constant): its variants would share one ELF |
 
 3. Fix the tests, not the comparer, and rerun until only expected

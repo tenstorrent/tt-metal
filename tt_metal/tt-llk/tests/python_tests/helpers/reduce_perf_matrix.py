@@ -39,19 +39,30 @@ WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
 PERF_POOL_TYPES = CORE_POOL_TYPES + EXTENSION_POOL_TYPES
-PERF_MATH_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi4]
+# Models run reduce SUM/AVG at HiFi2 and HiFi3 as well as LoFi and HiFi4, so every
+# fidelity phase count is measured.
+PERF_MATH_FIDELITIES = [
+    MathFidelity.LoFi,
+    MathFidelity.HiFi2,
+    MathFidelity.HiFi3,
+    MathFidelity.HiFi4,
+]
 
-# Scalar reduce runs the column and row passes back to back, so one config is
-# enough to track it; it is a separate test so it is not crossed with the matrix.
-# Both fidelities run on every arch so the scalar rows pair. On Quasar, HiFi4 goes
-# past the functional Float16_b LoFi cap on purpose: init drops the phases Float16_b
+# Scalar reduce runs the column and row passes back to back, so one format and tile
+# shape is enough to track it; it is a separate test so it is not crossed with the
+# matrix. Every pool runs: Max takes the GMPOOL path, Sum and Average GAPOOL. Sum and
+# Average run every fidelity on every arch so the scalar rows pair. On Quasar, HiFi2-4
+# go past the functional Float16_b LoFi cap on purpose: init drops the phases Float16_b
 # cannot use, so the pair shows what HiFi4 costs on WH/BH and not on Quasar.
+# Production REDUCE_SCALAR folds every tile into one DEST tile, so reduce-to-one runs
+# beside the per-tile pack.
 SCALAR_REPRESENTATIVE = dict(
     formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
     dest_acc=[DestAccumulation.No],
     reduce_dim=[ReduceDimension.Scalar],
-    pool_type=[ReducePool.Sum],
-    math_fidelity=PERF_MATH_FIDELITIES,
+    pool_type=[ReducePool.Sum, ReducePool.Max, ReducePool.Average],
+    math_fidelity=lambda pool_type: perf_math_fidelities(pool_type),
+    is_reduce_to_one=[False, True],
 )
 
 
@@ -67,8 +78,8 @@ BLOCK_LENGTH_REPRESENTATIVE = dict(
 
 
 def reduce_to_one_modes(reduce_dim, pool_type):
-    """Production REDUCE_ROW Max/Sum folds a whole row of tiles into one DEST tile."""
-    if reduce_dim == ReduceDimension.Row and pool_type in (
+    """Production REDUCE_ROW and REDUCE_COL Max/Sum fold a run of tiles into one DEST tile."""
+    if reduce_dim in (ReduceDimension.Row, ReduceDimension.Column) and pool_type in (
         ReducePool.Max,
         ReducePool.Sum,
     ):
@@ -77,7 +88,7 @@ def reduce_to_one_modes(reduce_dim, pool_type):
 
 
 def perf_math_fidelities(pool_type, valid_fidelities=None):
-    """GMPOOL (Max) ignores fidelity; LoFi and HiFi4 bracket the fidelity phase count.
+    """GMPOOL (Max) ignores fidelity; SUM/AVG run every fidelity phase count.
 
     ``valid_fidelities`` caps the result to what the format supports (Quasar passes
     ``get_valid_math_fidelities(formats)``). Wrap calls in a lambda inside ``parametrize``:

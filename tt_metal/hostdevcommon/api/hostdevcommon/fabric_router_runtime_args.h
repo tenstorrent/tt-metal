@@ -192,41 +192,55 @@ inline __attribute__((always_inline)) void walk_router_inter_domain_receive_rela
     visit.word({RouterRuntimeArg::INTER_DOMAIN_RX_RELAY_FIRST_SLOT, 0}, r.first_slot_addr);
 }
 
-// Visits all of the router's runtime args, in the order they're packed. The router's shape sizes every block.
+// The roles of the ERISC the args go to (router_common.hpp is_sender_role / is_receiver_role). Each block goes only to
+// an ERISC whose role reads it, so the router fits the ACTIVE_ETH kernel config buffer. A single-ERISC router has both
+// roles; channel trimming may leave an ERISC neither, and it then gets no args.
+struct RouterRoles {
+    bool sender = true;
+    bool receiver = true;
+};
+
+// Visits the router's runtime args for an ERISC with `roles`, in the order they're packed. The router's shape sizes
+// every block.
 //
 // `Args` is a RouterRuntimeArgStorage sized at least as large as the shape.
 template <typename Visitor, typename Args>
-inline __attribute__((always_inline)) void walk_router_runtime_args(Visitor& visit, Args& a, RouterShape shape) {
-    // The per-sender-channel connection semaphores and buffer-index semaphores.
-    visit.array(
-        {RouterRuntimeArg::SENDER_CONNECTION_SEMAPHORE, 0}, a.connection_semaphores, shape.max_sender_channels);
-    visit.array(
-        {RouterRuntimeArg::SENDER_BUFFER_INDEX_SEMAPHORE, 0}, a.producer_cursors, shape.max_sender_channels);
-
-    // VC downstream blocks. Always visit VC0's downstream block, and VC1's and VC2's when the shape has them.
-    walk_router_downstream_block(visit, a.vc0_args, 0, shape.downstreams_vc0);
-    if (shape.has_vc1) {
-        walk_router_downstream_block(visit, a.vc1_args, 1, shape.downstreams_vc1);
-    }
-    if (shape.vc2_forwards) {
-        walk_router_downstream_block(visit, a.vc2_args, 2, shape.downstreams_vc2);
+inline __attribute__((always_inline)) void walk_router_runtime_args(
+    Visitor& visit, Args& a, RouterShape shape, RouterRoles roles = {}) {
+    // Sender role: the per-sender-channel connection semaphores and buffer-index semaphores.
+    if (roles.sender) {
+        visit.array(
+            {RouterRuntimeArg::SENDER_CONNECTION_SEMAPHORE, 0}, a.connection_semaphores, shape.max_sender_channels);
+        visit.array(
+            {RouterRuntimeArg::SENDER_BUFFER_INDEX_SEMAPHORE, 0}, a.producer_cursors, shape.max_sender_channels);
     }
 
-    // The per-sender-channel teardown semaphores.
-    visit.array({RouterRuntimeArg::TEARDOWN_SEMAPHORE, 0}, a.teardown_sems, shape.max_sender_channels);
+    if (roles.receiver) {
+        // VC downstream blocks. Always visit VC0's downstream block, and VC1's and VC2's when the shape has them.
+        walk_router_downstream_block(visit, a.vc0_args, 0, shape.downstreams_vc0);
+        if (shape.has_vc1) {
+            walk_router_downstream_block(visit, a.vc1_args, 1, shape.downstreams_vc1);
+        }
+        if (shape.vc2_forwards) {
+            walk_router_downstream_block(visit, a.vc2_args, 2, shape.downstreams_vc2);
+        }
 
-    // The relay block (UDM only).
-    if (shape.udm_mode) {
-        walk_router_relay_block(visit, a.relay);
+        // The per-sender-channel teardown semaphores.
+        visit.array({RouterRuntimeArg::TEARDOWN_SEMAPHORE, 0}, a.teardown_sems, shape.max_sender_channels);
+
+        // The relay block (UDM only).
+        if (shape.udm_mode) {
+            walk_router_relay_block(visit, a.relay);
+        }
     }
 
-    // The inter-domain relay block (a relaying or splitting inter-domain router only).
-    if (shape.inter_domain_relay) {
+    // Sender role: the inter-domain relay block (a relaying or splitting inter-domain router only).
+    if (roles.sender && shape.inter_domain_relay) {
         walk_router_inter_domain_relay_block(visit, a.inter_domain_relay);
     }
 
-    // The inter-domain receive relay block (an aux router or its owner only).
-    if (shape.inter_domain_receive_relay) {
+    // Receiver role: the inter-domain receive relay block (an aux router or its owner only).
+    if (roles.receiver && shape.inter_domain_receive_relay) {
         walk_router_inter_domain_receive_relay_block(visit, a.inter_domain_receive_relay);
     }
 }

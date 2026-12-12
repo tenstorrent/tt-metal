@@ -33,7 +33,8 @@ Edits that cannot change how a test executes do not need hardware:
   * owner_id / team    Ownership metadata.
 
 Anything else -- cmd, timeout, adding or removing a SKU, arch, dispatch_mode,
-tier, shard layout, model fields -- is treated as behaviour-affecting.
+tier, shard layout, model fields -- is treated as behaviour-affecting. A leg whose
+tier is `deprecated` is never run here: prepare_test_matrix.py drops it.
 
 `timeout` counts: verify_time_budget.py only proves it fits the team's budget, not
 that the test still finishes inside it. Lowering one is how a leg starts timing out.
@@ -120,6 +121,11 @@ class GateError(Exception):
 # ---------------------------------------------------------------------------
 # shared helpers
 # ---------------------------------------------------------------------------
+
+
+def is_deprecated(sku_cfg):
+    """A deprecated SKU leg is dropped by prepare_test_matrix.py and never runs."""
+    return isinstance(sku_cfg, dict) and sku_cfg.get("tier") == "deprecated"
 
 
 def canonical(value):
@@ -769,6 +775,9 @@ def scope_file(
         skus = entry.get("skus")
         if not isinstance(skus, dict) or not skus:
             raise GateError(f"{path}: entry '{key_str(key)}' has no skus mapping; cannot resolve any leg to run")
+
+        # Deprecated legs never run in CI, so there is nothing to prove for them.
+        skus = {sku: cfg for sku, cfg in skus.items() if not is_deprecated(cfg)}
 
         # Counted, never gated on, so a touched galaxy entry does not read as
         # "nothing to prove". Who may merge it stays CODEOWNERS' business.
