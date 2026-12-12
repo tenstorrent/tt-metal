@@ -23,7 +23,7 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
 # Why blx04 (device-lint.sh, bin/fasth3-blx04-last-resort; coordinator update 15:25 PST 12-12):
-export FASTH3_BLX04_REASON="ref2va weights are on this box; the copy of them to f201 is still running and f201 carries three FastH3 chains"
+export FASTH3_BLX04_REASON="ref2va weights and a warm kernel cache are on this box; the copy route to f201 has six copies waiting"
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }

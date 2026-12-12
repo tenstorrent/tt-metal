@@ -18,9 +18,9 @@ WHAT = {
     "anc-s42": "no audio ref (twin)",
 }
 COND_TOL, CLIP_TOL = (
-    0.05,
+    0.15,
     0.5,
-)  # s: what counts as slower (conditioning per request; whole clip on the two warm requests)
+)  # s: what counts as slower (conditioning per request: over before + max(0.15 s, 10% of before), the spread of a loaded host; whole clip on the two warm requests). Set 15:38 PST 12-12, before any device row existed (was 0.05 s flat).
 
 
 def load(label):
@@ -112,7 +112,7 @@ def main():
             if b.get(k) is None or b.get(k) != a.get(k):
                 differ.append(f"{n}:{k}")
         c0, c1 = cond(b), cond(a)
-        if c0 is not None and c1 is not None and c1 > c0 + COND_TOL:
+        if c0 is not None and c1 is not None and c1 > c0 + max(COND_TOL, 0.10 * c0):
             slower.append(f"{n} cond {c0}->{c1}")
         if n != "a5-s42" and a["total_s"] > b["total_s"] + CLIP_TOL:
             slower.append(f"{n} clip {b['total_s']}->{a['total_s']}")
@@ -127,12 +127,15 @@ def main():
     verdict = "PASS" if ok else "MISS" if (fails or differ or slower) else "NOT COMPLETE"
     out.append(
         f"# verdict {verdict}: hashes (latent, frames, audio) {'equal on all three requests' if not differ and not missing else 'differ: ' + ', '.join(differ) if differ else 'not all read'}; "
-        f"failures {fails or 'none'}; missing {missing or 'none'}; slower (cond over {COND_TOL} s, warm clip over {CLIP_TOL} s) {slower or 'none'}"
+        f"failures {fails or 'none'}; missing {missing or 'none'}; slower (cond over before + max({COND_TOL} s, 10%), warm clip over before + {CLIP_TOL} s) {slower or 'none'}"
     )
-    tmp = D + "/DEVICE-ROWS-1716.tsv.tmp"
+    dst = (
+        os.environ.get("T1716_ROWS_OUT") or D + "/DEVICE-ROWS-1716.tsv"
+    )  # the override is for a dry run of this script
+    tmp = dst + ".tmp"
     with open(tmp, "w") as f:
         f.write("\n".join(out) + "\n")
-    os.replace(tmp, D + "/DEVICE-ROWS-1716.tsv")
+    os.replace(tmp, dst)
     print(
         f"{verdict} box {box}, before {TREE['before']} ({lb}) -> after {TREE['after']} ({la}): "
         + "; ".join(short)

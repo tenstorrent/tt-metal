@@ -101,3 +101,46 @@
 - Next step when CHAIN-END exists: read DEVICE-ROWS-1716.tsv. judge=0: serve line to 2e1ce1686eb7 (.bak first), note to
   sulphur, obligation receipt, fasth3-gap-row. judge=1: one revert commit of 2e1ce1686eb7 from origin/ltx-rt, checks, push,
   note to sulphur. judge=2: say what is missing; a job C or a rerun.
+
+## Run 6706, 15:46 PST 12-12: job 591 done (before arm, the warm-up); job B waits its turn on blx04
+
+- f201: no job was sent there. My staging folder on f201 is removed and machine change #9719 is closed.
+- Chain: `ttp detach` name `t1716-blx04b` (pid 4016554), driver `/home/smarton/fasth3/data/t1716/job/chain1716b.sh`
+  (copy: `tt-project/t1716/chain1716b.sh`), submit retry every 120 s, up to 45 tries. State:
+  `/home/smarton/fasth3/data/t1716/blx04/chain1716b.state`, log `.../blx04/chain.log`. It ends by writing
+  `/home/smarton/fasth3/data/t1716/blx04/CHAIN-END` (`judge=<rc> before=<label> after=<label> how=...`) and posts the
+  `ROWS` note itself. `t1716-rows2` (pid 3922301) posts a partial ROWS note at 16:24 PST if the chain still runs.
+- Job 591 (blx04, before arm alone, tree 2714361fe8e8, tag `w1`): 15:37:11 to 15:41:47 PST, completed, exit 0, 244 s on
+  the device, host load1 62-65. Box log line added by hand (the relaunched chain adopted the job, so it had no start time).
+  Rows (`/home/smarton/fasth3/data/t1716/out/w1-before/results.jsonl`); cond = prepare + encode:
+
+  | request | cond s | pictures s | audio s | whole clip s | latent sha256 |
+  |---|---|---|---|---|---|
+  | a5-s42 (first request of the process) | 27.979 | 10.298 | 17.666 | 110.155 | b73a270656dbcd02 |
+  | a5-s42-r2 (same request again) | 0.859 | 0.168 | 0.683 | 16.077 | b73a270656dbcd02 |
+  | a8-s42 (new soundtrack, 8 s) | 0.867 | 0.178 | 0.682 | 16.153 | 5f4bf5b10f0ffefd |
+  | anc-s42 (twin, no audio ref) | 0.249 | 0.244 | 0 | 13.473 | 08cbdd1be6a4b4cd |
+
+- Reconcile of the before arm (a5-r2 / a8 / twin): prompt encode 0.373 / 0.370 / 0.364; reference conditioning
+  0.856 / 0.865 / 0.248; denoise (4 forwards) 11.182 / 11.314 / 11.325; audio 0.057 / 0.061 / 0.057; video decode
+  1.431 / 1.419 / 1.438; sum 13.899 / 14.029 / 13.432 against whole clip 16.077 / 16.153 / 13.473. Residue of the
+  audio-ref clips 2.18 / 2.12 s = the audio encoder reload (`load_model:audio_encoder_split-weight_wp3`: 2.13 / 2.07 s)
+  + 0.05 s; twin residue 0.04 s.
+- Read: before the cut a warm audio-ref clip is 2.60 s over its twin on blx04: 0.61 s reference conditioning (this
+  task) + 2.13 s audio encoder reload (task 1709's cut 1; this cut also skips it when the rows are kept). With a new
+  soundtrack the audio encoder forward (0.68 s) stays after this cut: follow-up candidate.
+- Judge rule (changed 15:37 PST, before any device row existed): after-arm conditioning not over before +
+  max(0.15 s, 10 % of before) on any request (was 0.05 s flat: host noise at load 60+ would read as slower); whole
+  clip of the two warm requests not over before + 0.5 s; all three hashes equal per request; no `clip_failed`.
+- Job B (both arms in one job, tag `p1`): not accepted yet at 15:44 PST (task 1717's job 593 ahead; one FastH3 job at
+  a time on blx04).
+
+Exact next step: when CHAIN-END exists, read `/home/smarton/fasth3/data/t1716/DEVICE-ROWS-1716.tsv`.
+- `judge=0`: `cp /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt{,.bak-1212c}`, set line 1 to the full hash
+  2e1ce1686eb7740911f61719f9914b2e8bbc73e0 with the time and one clause, earlier text kept behind it;
+  `ttp note --to sulphur "... [Authored by AI]"`; `ttp obligation receipt o671 "..."`;
+  `tt-project/harness/bin/fasth3-gap-row ref2va-setup <s> 2e1ce1686eb7 1716`; update the header of ROWS-1716.tsv.
+- `judge=1`: one revert commit of 2e1ce1686eb7 on a land branch from origin/ltx-rt, `ttp checks --target
+  origin/ltx-rt`, `ttp push --detach`, `ttp note "landed: ..."`, note to sulphur.
+- `judge=2` or `none`: say what is missing; job C (after arm alone) or a rerun through the same chain.
+- Box log: lines for job B (and C) come from chainlib; a `WAIT` line if the wait for B's turn passed 5 min.
