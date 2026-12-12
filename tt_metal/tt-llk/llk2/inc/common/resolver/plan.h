@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// What the Resolver returns: plain aggregates. The Plan describes hardware work, not the op: no field names the op.
+
+#include <cstdint>
+
+#include "resolver/modifiers.h"
+#include "resolver/vec_function.h"
+#include "tensor/tensor.h"
+
+namespace llk
+{
+
+enum class Where : std::uint8_t
+{
+    None,
+    SrcA,
+    SrcB,
+    Dest
+};
+
+// Fixed, or the tensor dim that holds a Work count at run time.
+enum class CountSource : std::uint8_t
+{
+    Fixed,
+    In0TileY,
+    In0TileX,
+    In1TileY,
+    In1TileX
+};
+
+// The Work count a walk loop runs to.
+enum class WorkCount : std::uint8_t
+{
+    Fixed,
+    Rows,
+    Cols,
+    K,
+    RowsTimesCols
+};
+
+enum class BinaryOp : std::uint8_t
+{
+    None,
+    Add,
+    Sub,
+    Mul
+};
+
+enum class ReduceOp : std::uint8_t
+{
+    None,
+    Max,
+    Sum
+};
+
+struct OperandRep
+{
+    Where where       = Where::None;
+    DataFormat format = DataFormat::Invalid;
+};
+
+struct OpConfig
+{
+    OperandRep in0;
+    OperandRep in1;
+    std::uint32_t math_fidelity;
+    Spec result;
+};
+
+struct Work
+{
+    std::uint32_t tile_rows; // 1.0's rt_dim
+    std::uint32_t tile_cols; // 1.0's ct_dim
+    std::uint32_t k_tiles;   // 1.0's kt_dim
+    std::uint32_t face_r_dim;
+    std::uint32_t num_faces;
+    CountSource rows_from = CountSource::Fixed;
+    CountSource cols_from = CountSource::Fixed;
+    CountSource k_from    = CountSource::Fixed;
+};
+
+// One unpack stream. Steps are in tiles of this operand; llk-lib converts them to L1 bytes.
+struct UnpackPlan
+{
+    Where to                 = Where::None;
+    DataFormat reads         = DataFormat::Invalid; // the L1 format
+    DataFormat writes        = DataFormat::Invalid; // the register format
+    std::uint32_t face_r_dim = 16;
+    std::uint32_t num_faces  = 4;
+    std::uint32_t tile_bytes = 0;
+    Layout layout            = Layout::Tiled;
+    Broadcast broadcast      = Broadcast::None;
+    bool transpose_faces     = false;
+    std::uint32_t per_tile   = 0;
+    std::uint32_t per_run    = 0;
+    std::uint32_t per_step   = 0;
+};
+
+// The loop nest over the streams: steps { runs { [held once] tiles_per_run { every streamed operand } } }.
+struct UnpackWalk
+{
+    std::uint32_t steps         = 0;
+    std::uint32_t runs          = 0;
+    std::uint32_t tiles_per_run = 0;
+    Where held                  = Where::None;
+    WorkCount steps_of          = WorkCount::Fixed;
+    WorkCount runs_of           = WorkCount::Fixed;
+    WorkCount tiles_of          = WorkCount::Fixed;
+};
+
+struct MathPlan
+{
+    std::uint32_t math_fidelity = 0;
+    bool dest_fp32              = false;
+    DataFormat format           = DataFormat::Invalid; // what Dest holds after the op
+    bool transpose_faces        = false;
+    BinaryOp binary             = BinaryOp::None;
+    VecFunction vec             = VecFunction::None;
+    VecForm vec_form            = VecForm::Exact;
+    VecRegion vec_region        = VecRegion::All;
+    std::uint32_t scale         = 0;
+    ReduceOp reduce             = ReduceOp::None;
+    bool by_product             = false;
+    bool accumulate             = false;
+    Broadcast broadcast         = Broadcast::None;
+    bool straight_to_dest       = false; // the unpacker wrote Dest; math only hands off
+};
+
+struct PackPlan
+{
+    DataFormat writes            = DataFormat::Invalid; // the L1 format
+    std::uint32_t face_r_dim     = 16;
+    std::uint32_t num_faces      = 4;
+    std::uint32_t tile_bytes     = 0;
+    Relu relu                    = Relu::None;
+    std::uint32_t relu_threshold = 0;
+    Toggle l1_acc                = Toggle::Off;
+    bool untilize                = false;
+    DataFormat in_format         = DataFormat::Invalid; // what the packer reads Dest as
+    bool dest_fp32               = false;
+    bool sum_tiles               = false;
+    std::uint32_t dst_row_step   = 0;  // tiles from one dst tile row to the next (a window keeps its parent's)
+    std::uint32_t src_tile_rows  = 64; // Dest rows from one source tile to the next
+};
+
+struct Plan
+{
+    UnpackPlan in0;
+    UnpackPlan in1;
+    UnpackWalk walk;
+    MathPlan math;
+    PackPlan pack;
+    Work work;
+};
+
+} // namespace llk
