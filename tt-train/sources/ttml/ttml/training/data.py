@@ -7,7 +7,8 @@
 A dataset provider turns the data settings into tokenized examples: dicts with ``input_ids`` and ``labels``
 (``-100`` where the loss is not taken), the format ``ttml.datasets.sft_collate_fn`` batches.
 ``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``Training`` can
-also be handed a provider object (a test, or a service with its own data).
+also be handed a provider object (a test, or a service with its own data). A provider that declares the options it
+takes has ``sft_config.data.options`` checked before anything is downloaded: an unknown key is refused.
 """
 
 from __future__ import annotations
@@ -15,9 +16,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
+from ._block import read_block
 from .registry import Registry
 
 Example = dict  # {"input_ids": [...], "labels": [...]}
+DATA_OPTIONS = "training_config.sft_config.data.options"
 
 
 @dataclass(frozen=True)
@@ -49,12 +52,22 @@ _DATASET_PROVIDERS: Registry = Registry("dataset provider", "training_config.sft
 
 def register_dataset_provider(name: str, factory: Callable[..., DatasetProvider]) -> None:
     """Make ``sft_config.data.provider: <name>`` take its examples from ``factory(options, tokenizer,
-    max_sequence_length)``."""
+    max_sequence_length)``. A factory whose ``Options`` is a pydantic model of the options it takes (refusing unknown
+    keys, as ttml's own do) has ``sft_config.data.options`` checked against it before anything is downloaded; a
+    factory without one gets them unchecked."""
     _DATASET_PROVIDERS.register(name, factory)
 
 
 def dataset_provider_names() -> list[str]:
     return _DATASET_PROVIDERS.names()
+
+
+def check_dataset_options(settings: DataSettings) -> None:
+    """Before anything is downloaded: the provider ``settings.provider`` names is registered, and takes
+    ``settings.options``, checked against its ``Options`` when it declares them."""
+    options = getattr(_DATASET_PROVIDERS.get(settings.provider), "Options", None)
+    if options is not None:
+        read_block(options, settings.options, DATA_OPTIONS)
 
 
 def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:

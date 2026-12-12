@@ -8,7 +8,8 @@ Checkpoints go to ``<training_config.checkpoint_dir>/ckpt-step-<N>``, every ``tr
 steps, in the format ``training_config.sft_config.checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a
 HuggingFace model directory (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a
 ``trainer_state.json``: the step, its epoch, its train loss and validation loss (None when the step wasn't
-validated), and the base model.
+validated), and the base model; and a ``dataset_metadata.json`` with what the data provider records (the prompt
+template the data was rendered with, which a server applies at inference), when it records anything.
 
 A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or ``hf`` one with ``resume_state``) is
 one a run resumes from. Its header records what the run that saved it must share with a run that resumes it
@@ -30,6 +31,7 @@ import ttml.distributed_checkpointing as dcp
 from ttml.trainers import DcpCheckpointing, TrainerCallback
 
 if TYPE_CHECKING:
+    from .data import DatasetProvider
     from .model import BuiltModel, ModelProvider
     from .sft import SFTSettings
 
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 STATE_DIR = "state"
 TRAINER_STATE = "trainer_state.json"
+DATASET_METADATA = "dataset_metadata.json"
 STEP_PREFIX = "ckpt-step-"
 IDENTITY = "training"  # the state header's record of resume_identity
 
@@ -124,7 +127,7 @@ class _RunLosses(TrainerCallback):
 class Checkpoints:
     """A run's checkpoints: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader`` (``load``), and
     the state to resume from (``find_resume``). Made with no device open: it refuses a format the model can't be
-    saved in. ``built`` is set once the model is."""
+    saved in. ``built`` is set once the model is, and ``dataset`` to the data provider."""
 
     def __init__(self, config: "SFTSettings", model: "ModelProvider") -> None:
         self.config = config
@@ -134,6 +137,7 @@ class Checkpoints:
         self.identity = json.loads(json.dumps(resume_identity(config), default=str))
         self.base_model = self.settings.base_model_name_or_path or model.base_model
         self.built: Optional["BuiltModel"] = None
+        self.dataset: Optional["DatasetProvider"] = None
         self.losses = _RunLosses()
         fmt = self.settings.format
         if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
@@ -223,6 +227,9 @@ class Checkpoints:
             "tt_metal_version": tt_metal_version(),
         }
         (directory / TRAINER_STATE).write_text(json.dumps(state, indent=2) + "\n")
+        metadata = getattr(self.dataset, "metadata", None)
+        if callable(metadata) and (metadata := metadata()):
+            (directory / DATASET_METADATA).write_text(json.dumps(metadata, indent=2) + "\n")
         if settings.keep_last is not None:
             for _, old in self.checkpoints()[: -settings.keep_last]:
                 shutil.rmtree(old, ignore_errors=True)
