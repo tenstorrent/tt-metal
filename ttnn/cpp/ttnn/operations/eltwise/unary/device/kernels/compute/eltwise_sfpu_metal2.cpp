@@ -9,7 +9,8 @@
 // The binding names below (dfb::in, dfb::out) and the named argument set (num_tiles) are this fork's
 // interface: every later consumer inherits them, so they are taken from the kernel's own vocabulary
 // rather than any one op's locals, and are not renamed once a consumer exists. SFPU_OP_CHAIN_0, when
-// defined, is expanded once per tile between the copy into Dest and the pack.
+// defined, is expanded once per tile between the copy into Dest and the pack. num_tiles is the core's tile count at
+// any thread count: with C compute threads, thread c takes tiles c, c + C, ..., the share a STRIDED binding gives it.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -22,11 +23,14 @@
 #include "api/compute/eltwise_unary/rdiv.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
 #include "dram_read.hpp"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t num_threads = get_num_threads();
+    const uint32_t total_tiles = get_arg(args::num_tiles);
+    const uint32_t num_tiles = total_tiles / num_threads + (get_my_thread_id() < total_tiles % num_threads ? 1u : 0u);
 
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);

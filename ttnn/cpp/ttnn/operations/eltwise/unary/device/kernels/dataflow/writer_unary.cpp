@@ -5,6 +5,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 #if DRAM_FLOW
@@ -78,7 +79,11 @@ void kernel_main() {
     };
     work.for_each_chunk(write_pages);
 #else
-    for (uint32_t i = start_id; i < end_id; ++i) {
+    // Thread t of N writes tiles t, t + N, ... of the core's range: the STRIDED share the DFB gives consumer thread t.
+    // One thread (every other arch) writes them all. Only this walk is split; the factory runs every other branch on
+    // one thread.
+    const uint32_t num_threads = get_num_threads();
+    for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_dst.wait_front(onepage);
         noc.async_write(dfb_dst, dst, page_bytes, {}, {.page_id = i});
         noc.async_writes_flushed();

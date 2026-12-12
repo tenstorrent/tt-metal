@@ -581,13 +581,38 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
+    // The generic chain kernel splits its tiles by thread id, so it alone may run on several compute threads.
+    const bool generic_chain_kernel =
+        bf16_kernel_defines || !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
     const std::string compute_path = fmt::format(
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
-        bf16_kernel_defines ? std::string_view{"eltwise_sfpu_metal2.cpp"}
-                            : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+        generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
+                             : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
+
+    const auto arch = input.device()->arch();
+
+    // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings. Thread t of N on a
+    // STRIDED ring takes entries t, t + N, ... in ring order, and every ring carries the core's tiles in order, so
+    // reader, compute and writer thread t each handle tiles start + t, start + t + N, ... The kernels rely only on
+    // that, which holds whenever R and W divide C (static_assert below). Only the generic chain kernel and the plain
+    // interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every page on
+    // each thread, so those programs (and temporary-buffer ones) keep one thread each.
+    constexpr uint32_t kReaderThreads = 4;
+    constexpr uint32_t kComputeThreads = 4;
+    constexpr uint32_t kWriterThreads = 2;
+    static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
+                          !dram_flow && !needs_tmp0;
+    const uint32_t reader_threads = threaded ? kReaderThreads : 1;
+    const uint32_t compute_threads = threaded ? kComputeThreads : 1;
+    const uint32_t writer_threads = threaded ? kWriterThreads : 1;
+    // A ring's depth is per thread: num_entries = entries per thread * max(producers, consumers). Two entries per
+    // thread keep the next tile in flight while the last is worked on.
+    const uint32_t in_ring_threads = std::max(reader_threads, compute_threads);
+    const uint32_t out_ring_threads = std::max(compute_threads, writer_threads);
 
     // --- Dataflow Buffers ---
     // On the native-sharded path the input / output DFBs are built on the tensors' own L1 shards.
@@ -596,7 +621,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .unique_id = IN_DFB,
         .entry_size = input_dfb_page_size,
         // Two bursts, so the next burst moves while compute works on the last one.
-        .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow)),
+        .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow) * in_ring_threads),
         .data_format_metadata = dfb_data_format_for_input,
         .tile_format_metadata = input_dfb_tile,
         .borrowed_from = src_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
@@ -615,7 +640,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUT_DFB,
         .entry_size = output_dfb_page_size,
-        .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow)),
+        .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow) * out_ring_threads),
         .data_format_metadata = dfb_data_format_output,
         .tile_format_metadata = output_dfb_tile,
         .borrowed_from = dst_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,
@@ -667,11 +692,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         dm_common_runtime_arg_names.push_back(name);
     }
 
-    const auto arch = input.device()->arch();
-
     KernelSpec reader{
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary.cpp",
+        .num_threads = reader_threads,
         .compiler_options =
             {.defines =
                  {
@@ -699,6 +723,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     KernelSpec writer{
         .unique_id = WRITER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary.cpp",
+        .num_threads = writer_threads,
         .compiler_options =
             {.defines =
                  {
@@ -834,6 +859,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = compute_path,
+        .num_threads = compute_threads,
         .compiler_options =
             {
                 .defines = Table<std::string, std::string>(unary_defines),
