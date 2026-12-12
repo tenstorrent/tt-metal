@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moreh_mean_device_operation.hpp"
+
+#include <limits>
+
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -110,7 +114,8 @@ ttnn::operations::moreh::moreh_mean::MorehMeanOperation::tensor_return_value_t m
     const std::optional<uint32_t>& divisor,
     const std::optional<Tensor>& output,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool empty_reduction) {
     using OperationType = ttnn::operations::moreh::moreh_mean::MorehMeanOperation;
     auto operation_attributes = OperationType::operation_attributes_t{
         dim,
@@ -119,6 +124,23 @@ ttnn::operations::moreh::moreh_mean::MorehMeanOperation::tensor_return_value_t m
         memory_config.value_or(input.memory_config()),
         init_device_compute_kernel_config(input.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4)};
     auto tensor_args = OperationType::tensor_args_t{input, output};
+    // An empty reduction yields an empty tensor or NaNs. Once a chained reduction
+    // produces NaNs, fill any further results directly to preserve them across kernel stages.
+    if (input.logical_volume() == 0 || empty_reduction) {
+        OperationType::validate_on_program_cache_miss(operation_attributes, tensor_args);
+        auto result = OperationType::create_output_tensors(operation_attributes, tensor_args);
+        if (result.logical_volume() == 0) {
+            return result;
+        }
+        return ttnn::full(
+            result.logical_shape(),
+            std::numeric_limits<float>::quiet_NaN(),
+            result.dtype(),
+            result.layout(),
+            *result.device(),
+            result.memory_config(),
+            result);
+    }
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 }  // namespace ttnn::prim

@@ -4,6 +4,9 @@
 
 #include "moreh_sum.hpp"
 
+#include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 #include "ttnn/operations/moreh/moreh_sum/device/moreh_sum_device_operation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
@@ -17,7 +20,19 @@ Tensor moreh_sum(
     const std::optional<Tensor>& output,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
-    ttsl::SmallVector<int64_t> dims = operations::get_dim(dim, input.logical_shape().rank());
+    const auto rank = input.logical_shape().rank();
+    auto dims = operations::get_dim(dim, rank);
+    if (rank == 0) {
+        TT_FATAL(
+            dims.empty() || (dims.size() == 1 && (dims.front() == 0 || dims.front() == -1)),
+            "moreh_sum: a rank 0 tensor accepts only dim 0 or -1.");
+        if (output.has_value()) {
+            TT_FATAL(output->logical_shape().rank() == 0, "moreh_sum: output must be rank 0 for a scalar input.");
+            ttnn::copy(ttnn::unsqueeze_to_4D(input), ttnn::unsqueeze_to_4D(*output));
+            return *output;
+        }
+        return ttnn::clone(input, std::nullopt, memory_config.value_or(input.memory_config()), compute_kernel_config);
+    }
     std::sort(dims.begin(), dims.end());
 
     if (input.logical_shape().rank() == 1 && dims.size() == 1 && dims.front() == 0) {
