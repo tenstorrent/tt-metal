@@ -14,6 +14,7 @@
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 #include "ttnn/distributed/types.hpp"
 namespace ttnn::operations::binary_ng {
 
@@ -75,6 +76,9 @@ struct BinaryNgDeviceOperation {
         std::optional<tt::tt_metal::Shape> c_tensor_shape_in_pages;
         // Parameters of the op being run, for ops that take any; empty for ops that do not.
         std::optional<binary::BinaryOpParams> op_params;
+        // LLK 2.0 switch, read at launch (Switch::at_launch in ttnn::prim::binary_ng), so it is in the program-cache
+        // key. With it on, the factory selects the 2.0 compute kernel for the variants it supports.
+        tt::tt_metal::experimental::llk2::Switch llk2{};
 
         DataType get_dtype() const;
 
@@ -105,7 +109,9 @@ struct BinaryNgDeviceOperation {
             "b_shard_volume",
             "c_shard_volume",
             "c_tensor_shape_in_pages",
-            "op_params");
+            "op_params",
+            "llk2_on",
+            "llk2_keep_1_0");
 
         auto attribute_values() const {
             return std::make_tuple(
@@ -132,7 +138,9 @@ struct BinaryNgDeviceOperation {
                 b_shard_volume,
                 c_shard_volume,
                 c_tensor_shape_in_pages,
-                binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{});
+                binary_op_type == BinaryOpType::BIAS_GELU ? op_params : std::optional<binary::BinaryOpParams>{},
+                llk2.on,
+                llk2.keep_1_0);
         }
     };
 
