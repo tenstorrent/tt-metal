@@ -33,6 +33,8 @@ namespace ckernel {
  * _init_sfpu_config_reg() directly; the topk ops themselves leave index tracking on at
  * exit. rand_tile_init also clears it, but reseeds the PRNG stream, so it is not the
  * tool for the seedless case above.
+ * On Blackhole with a 16-bit Dest the draws are stored as BF16, so a Float16
+ * tile needs fp32_dest_acc_en.
  *
  * Return value: None
  *
