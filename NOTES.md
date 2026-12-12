@@ -39,3 +39,18 @@
   (2) rows file in /home/smarton/fasth3/data/t1716/ (before 16:30 PST); (3) serve line in
   /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (.bak-1212<letter> first); (4) note to sulphur;
   (5) `ttp obligation progress o671`; (6) WAIT line in data/box-hours/2026-12-12.tsv; (7) result.json (done, no_push).
+
+## State 15:03 PST (after the coordinator's 14:59 PST update)
+
+- 2e1ce1686eb7 is on ltx-rt (landed 14:52 PST with CPU tests only: the spec ordered the device pair first; my error).
+- Serve line: the coordinator set line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt back to 2714361fe8e8
+  at 14:57 PST (backup .bak-1212coord2). Do NOT move it until the device pair passes.
+- Ordered now: one f201 job with both arms (before 2714361fe8e8, after 2e1ce1686eb7), base H3 + LightX2V ref2v
+  4 forwards, 10 s 1344x768, first+last + 5 s audio ref, seed 42; per arm: first request (a5-s42), the same again
+  (a5-s42), a new soundtrack (a8-s42). Warm-up job first. Rows: conditioning s and clip s per request and arm,
+  final latents after vs before by bytes, picture and sound unchanged. f201 not free in 15 min: om-f3-gbh02 or f202.
+- Plan: reuse task 1707's f201 staging (/home/smarton/fasth3-f201/t1707: driver, inputs; adapter in the lane's
+  models folder), own folder /home/smarton/fasth3-f201/t1716 with two trees, chain in /home/smarton/fasth3/data/t1716/f201/.
+- Pass: rows file + ROWS note, serve line to 2e1ce1686eb7 (new .bak first, keep earlier text), note to sulphur with
+  the seconds, `ttp obligation receipt o671`. Miss: one revert commit on the -land branch, ttp checks, ttp push,
+  note to sulphur.
