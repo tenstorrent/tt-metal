@@ -761,6 +761,22 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
 
 
 @dataclass
+class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack tilize: run init, one block row and uninit inside TILE_LOOP for every block row.
+
+    Mirrors kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm on
+    row-major input). The column has the same meaning as other modules' ``reinit_per_block``.
+    """
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
+        )
+
+
+@dataclass
 class DISABLE_SRC_ZERO_FLAG(TemplateParameter):
     disable_src_zero_flag: bool
 

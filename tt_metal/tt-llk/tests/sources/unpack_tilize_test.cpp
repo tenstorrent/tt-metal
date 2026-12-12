@@ -33,7 +33,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
+    const std::uint32_t face_r_dim   = params.TEST_FACE_R_DIM;
     const Operand& buffer_A          = params.buffer_A;
+#else
+    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
 #endif
     static constexpr bool is_perf = LOOP_FACTOR > 1;
     LLK_ASSERT(BLOCK_RT_DIM * BLOCK_CT_DIM == TILE_CNT, "BLOCK_RT_DIM * BLOCK_CT_DIM must be equal to TILE_CNT");
@@ -41,8 +44,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
-        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, face_r_dim, face_r_dim, num_faces, num_faces);
+        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, face_r_dim, false /* narrow_tile */, num_faces);
         PROFILER_SYNC();
     }
 
@@ -58,11 +61,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 std::uint32_t read_offset = 0;
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; ++i)
                 {
+                    // REINIT_PER_BLOCK brackets every block row with init and uninit, as kernels that
+                    // call tilize_init / tilize_block / tilize_uninit per block do.
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_tilize_init_wrapper_(
+                            formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, face_r_dim, false /* narrow_tile */, num_faces);
+                    }
                     const std::uint32_t tile_row_addr = is_perf ? L1_ADDRESS(PERF_INPUT_A + (i % 8) * 0x1000) : L1_ADDRESS(buffer_A[read_offset]);
                     for (std::uint32_t j = 0; j < BLOCK_CT_DIM; ++j)
                     {
                         _llk_unpack_tilize_wrapper_(
-                            tile_row_addr, j, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, FACE_R_DIM, num_faces, false /*narrow_tile*/);
+                            tile_row_addr, j, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, face_r_dim, num_faces, false /*narrow_tile*/);
+                    }
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
                     }
                     read_offset += BLOCK_CT_DIM;
                 }
@@ -70,7 +84,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-    _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+    // With REINIT_PER_BLOCK the loop already ran the uninit; PACK_ISOLATE skips the loop.
+    if constexpr (!REINIT_PER_BLOCK || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+    {
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);
+    }
 }
 
 #endif
@@ -87,8 +105,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t face_r_dim = params.TEST_FACE_R_DIM;
+#else
+    constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
+#endif
     const bool is_int_fpu_en                = false;
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
     LLK_ASSERT(
         NUM_BLOCKS > 0 && NUM_BLOCKS * NUM_TILES_IN_BLOCK >= TILE_CNT && (NUM_BLOCKS - 1) * NUM_TILES_IN_BLOCK < TILE_CNT,
         "Block configuration must cover TILE_CNT with one partial-or-full final block");
@@ -190,8 +213,10 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_Res                          = params.buffer_Res;
     [[maybe_unused]] const std::uint32_t perf_tile_cnt = params.BLOCK_RT_DIM * params.BLOCK_CT_DIM;
+    const std::uint32_t face_r_dim                     = params.TEST_FACE_R_DIM;
 #else
     [[maybe_unused]] static constexpr std::uint32_t perf_tile_cnt = TILE_CNT;
+    constexpr std::uint32_t face_r_dim                            = TEST_FACE_R_DIM;
 #endif
     static constexpr bool UNTILIZE = false;
     static constexpr bool is_perf  = LOOP_FACTOR > 1;
@@ -204,11 +229,11 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
         static constexpr bool TILIZE = true;
         const bool is_8bit_format    = _llk_pack_skip_bh_tilize_workaround_wrapper_(formats.unpack_A_src);
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, face_r_dim, TILE_C_DIM, num_faces);
         _llk_pack_init_with_src_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
             formats.pack_src,
             formats.pack_dst,
-            FACE_R_DIM,
+            face_r_dim,
             TILE_C_DIM,
             num_faces,
             false /* partial_face */,
