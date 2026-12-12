@@ -16,12 +16,22 @@ from test_sdpa_bcast_col_srcb_reuse import (
 @parametrize(**SDPA_BCAST_COL_SRCB_REUSE_SWEEP)
 @parametrize(**PERF_MEASUREMENT_AXES)
 def test_perf_sdpa_bcast_col_srcb_reuse(
-    perf_report, formats, mathop, num_tiles, run_types, loop_factor, is_perf
+    perf_report,
+    formats,
+    mathop,
+    num_tiles,
+    dense,
+    dest_acc,
+    run_types,
+    loop_factor,
+    is_perf,
 ):
     _run_sdpa_bcast_col_srcb_reuse(
         formats,
         mathop,
         num_tiles,
+        dense,
+        dest_acc,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,

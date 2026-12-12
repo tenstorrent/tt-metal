@@ -1044,11 +1044,14 @@ class PACK_NUM_TILES(TemplateParameter):
 
 @dataclass
 class SDPA_BCAST_NUM_TILES(TemplateParameter):
-    """Outer-loop tile count of the SDPA bcast-col SrcB-reuse MOP (``sdpa_bcast_col_srcb_reuse_test.cpp``).
+    """Tile count of the SDPA bcast-col reuse ops (``sdpa_bcast_col_srcb_reuse_test.cpp``,
+    ``sdpa_bcast_col_srca_srcb_reuse_test.cpp``).
 
-    A template argument on both the math and the unpack LLK (``num_tiles``), so it cannot be a
-    runtime parameter: one ``_llk_unpack_A_`` call walks this many tiles and the math MOP writes
-    them to consecutive DEST tiles. Emits ``constexpr std::uint32_t SDPA_BCAST_NUM_TILES``.
+    A template argument of the LLK (``num_tiles``), so it cannot be a runtime parameter. In
+    srcb_reuse it is the MOP outer-loop count on both math and unpack: one ``_llk_unpack_A_`` call
+    walks this many tiles and the math MOP writes them to consecutive DEST tiles. In
+    srca_srcb_reuse it is the number of MOP runs, one 16-row DEST chunk each.
+    Emits ``constexpr std::uint32_t SDPA_BCAST_NUM_TILES``.
 
     The field carries the ``sdpa_bcast_`` prefix so it stays globally unique
     (``test_perf_header_gate.py``); bare ``num_tiles`` belongs to ``PACK_NUM_TILES``.
@@ -1058,6 +1061,22 @@ class SDPA_BCAST_NUM_TILES(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr std::uint32_t SDPA_BCAST_NUM_TILES = {self.sdpa_bcast_num_tiles}u;"
+
+
+@dataclass
+class SDPA_BCAST_DENSE(TemplateParameter):
+    """``dense`` argument of ``_llk_math_sdpa_bcast_col_srcb_reuse_init_``.
+
+    When true, consecutive two-face output tiles sit 32 DEST rows apart instead of 64, and the
+    test's packer halves its tile W-stride to match. Emits ``constexpr bool SDPA_BCAST_DENSE``.
+    """
+
+    sdpa_bcast_dense: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool SDPA_BCAST_DENSE = {str(self.sdpa_bcast_dense).lower()};"
+        )
 
 
 @dataclass
