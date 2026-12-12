@@ -137,17 +137,17 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint16_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Int32 && out_format == DataFormat::Float16_b) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_int32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Float16_b && out_format == DataFormat::Int32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -211,9 +211,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint16_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Bfp8_b && out_format == DataFormat::Int32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -227,9 +227,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_int32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Float16_b && out_format == DataFormat::UInt32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -243,9 +243,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Float32 && out_format == DataFormat::UInt32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -275,9 +275,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::UInt16 && out_format == DataFormat::UInt32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -332,9 +332,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint16_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::Int32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -348,9 +348,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_int32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::UInt32) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -364,9 +364,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::Float16_b) {
         // no SFPU kernel needed, handled by unpacker
     } else if constexpr (in_format == DataFormat::Float16_b && out_format == DataFormat::Bfp4_b) {
@@ -415,9 +415,9 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast_uint32_to_fp16b,
-            (APPROX, 8 /* ITERATIONS */),
+            (APPROX, 32 /* ITERATIONS */),
             idst,
-            VectorMode::RC));
+            VectorMode::None));
     } else if constexpr (
         in_format == DataFormat::UInt8 && (out_format == DataFormat::Int32 || out_format == DataFormat::UInt32)) {
         // No SFPU kernel needed.
