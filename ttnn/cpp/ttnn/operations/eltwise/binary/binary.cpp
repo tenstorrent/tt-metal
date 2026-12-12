@@ -16,6 +16,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
+#include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
@@ -1252,6 +1253,35 @@ Tensor relational_binary(
     return detail::binary_impl(binary_op_type, lhs, rhs, memory_config, output);
 }
 
+namespace {
+
+std::optional<CoreRangeSet> resolve_inplace_comparison_cores(
+    const Tensor& lhs,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (sub_device_id.has_value()) {
+        TT_FATAL(!sub_core_grids.has_value(), "Specify either sub_core_grids or sub_device_id");
+        return lhs.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+    }
+    return sub_core_grids;
+}
+
+Tensor widen_uint8_comparison_input(const Tensor& input, const std::optional<CoreRangeSet>& cores) {
+    // Sharded typecast executes on the input's shard grid.
+    return ttnn::typecast(
+        input, DataType::UINT16, input.memory_config(), std::nullopt, input.is_sharded() ? std::nullopt : cores);
+}
+
+Tensor write_uint8_comparison_result(Tensor result, const Tensor& lhs, const std::optional<CoreRangeSet>& cores) {
+    while (result.logical_shape().rank() > lhs.logical_shape().rank() && result.logical_shape()[0] == 1) {
+        result = ttnn::squeeze(result, 0);
+    }
+    result = detail::to_layout(result, lhs.layout(), cores);
+    return ttnn::typecast(result, DataType::UINT8, std::nullopt, lhs, lhs.is_sharded() ? std::nullopt : cores);
+}
+
+}  // namespace
+
 template <BinaryOpType binary_op_type>
 Tensor inplace_relational_binary(
     const Tensor& lhs,
@@ -1261,6 +1291,24 @@ Tensor inplace_relational_binary(
     ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (lhs.dtype() == DataType::UINT8 || rhs.dtype() == DataType::UINT8) {
+        TT_FATAL(lhs.dtype() == rhs.dtype(), "In-place UINT8 comparison requires matching operand dtypes");
+        const auto cores = resolve_inplace_comparison_cores(lhs, sub_core_grids, sub_device_id);
+        const Tensor result = ttnn::detail::invoke_binary_ng(
+            widen_uint8_comparison_input(lhs, cores),
+            widen_uint8_comparison_input(rhs, cores),
+            binary_op_type,
+            std::nullopt,
+            lhs.memory_config(),
+            std::nullopt,
+            post_activations,
+            lhs_activations,
+            rhs_activations,
+            /*fast_and_approximate_mode*/ false,
+            sub_core_grids,
+            sub_device_id);
+        return write_uint8_comparison_result(result, lhs, cores);
+    }
     return ttnn::detail::invoke_binary_ng(
         lhs,
         rhs,
@@ -1285,6 +1333,26 @@ Tensor inplace_relational_binary(
     ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (lhs.dtype() == DataType::UINT8) {
+        const auto value = std::visit([](auto v) { return static_cast<double>(v); }, rhs);
+        TT_FATAL(
+            std::isfinite(value) && value >= 0.0 && value <= std::numeric_limits<uint16_t>::max() &&
+                std::trunc(value) == value,
+            "In-place UINT8 comparison requires a scalar exactly representable as UINT16");
+        const auto cores = resolve_inplace_comparison_cores(lhs, sub_core_grids, sub_device_id);
+        const Tensor result = relational_binary<binary_op_type>(
+            widen_uint8_comparison_input(lhs, cores),
+            rhs,
+            std::nullopt,
+            lhs.memory_config(),
+            std::nullopt,
+            post_activations,
+            lhs_activations,
+            rhs_activations,
+            sub_core_grids,
+            sub_device_id);
+        return write_uint8_comparison_result(result, lhs, cores);
+    }
     return relational_binary<binary_op_type>(
         lhs,
         rhs,
