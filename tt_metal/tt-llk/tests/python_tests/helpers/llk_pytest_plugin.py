@@ -364,6 +364,11 @@ def pytest_addoption(parser):
         help="File of test node ids, one per line; only those tests run.",
     )
     parser.addoption(
+        "--merge-gate-subset",
+        action="store_true",
+        help="Skip the parameter values helpers/perf_merge_gate_skip.py lists for this architecture.",
+    )
+    parser.addoption(
         "--perf-splits",
         type=int,
         default=None,
@@ -929,6 +934,30 @@ def _select_node_list(config, items):
     items[:] = selected
 
 
+def _select_merge_gate_subset(config, items):
+    if not config.getoption("--merge-gate-subset"):
+        return
+    from helpers.perf_merge_gate_skip import KEEP, SKIP, id_params
+
+    skip_rules = SKIP.get(TestConfig.CHIP_ARCH.value, {})
+    keep_rules = KEEP.get(TestConfig.CHIP_ARCH.value, {})
+    dropped = []
+    for item in items:
+        function, _, test_id = item.nodeid.partition("::")[2].partition("[")
+        # Key by file name, not node id: the node id prefix depends on the rootdir pytest picks.
+        key = f"{item.path.name}::{function}"
+        skip, keep = skip_rules.get(key, {}), keep_rules.get(key, {})
+        if skip or keep:
+            params = id_params(function, test_id[:-1])
+            if any(params.get(axis) in values for axis, values in skip.items()) or any(
+                params.get(axis) not in values for axis, values in keep.items()
+            ):
+                dropped.append(item)
+    config.hook.pytest_deselected(items=dropped)
+    dropped = set(dropped)
+    items[:] = [item for item in items if item not in dropped]
+
+
 def _split_by_cost(config, items):
     """Cut the tests, in collection order, into --perf-splits chunks of equal estimated time.
 
@@ -1090,6 +1119,7 @@ def pytest_collection_modifyitems(config, items):
     result = yield
     _select_tests_by_op(config, items)
     _select_node_list(config, items)
+    _select_merge_gate_subset(config, items)
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
