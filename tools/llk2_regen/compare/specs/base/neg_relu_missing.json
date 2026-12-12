@@ -1,0 +1,53 @@
+{
+ "name": "base_identity_neg_relu_missing",
+ "pattern": "eltwise",
+ "seed": 11,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false,
+  "defines": {}
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/identity_copy.cpp",
+  "defines": {
+   "PACK_RELU_ZERO": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/identity_copy_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0",
+ "tolerance_class": "data_movement"
+}
