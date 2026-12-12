@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// KEEP IN SYNC WITH reader_unary_pad_dims_split_rows_multicore_zero_pad.cpp (this directory), the fork Quasar binds.
+
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"

@@ -116,14 +116,20 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         size_of_valid_data_in_last_page_in_row = unpadded_row_size_bytes - (num_pages_in_row - 1) * page_size;
     }
 
+    // Quasar runs its own reader for every pad value: it clears zero padding with the iDMA zero device
+    // (noc.async_write_zeros) instead of storing it word by word, and stores any other pad value as WH/BH do.
+    const bool quasar_reader = device->arch() == tt::ARCH::QUASAR;
+
     // NOTE: `aligned_page_size` is carried over from the legacy CTA list even though the reader kernel
     // does not read it (it held positional slot 5 there, ahead of the accessor args). Dropping it is a
     // cleanup for the op owner, not port work.
     KernelSpec reader{
         .unique_id = READER,
-        .source =
-            "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/"
-            "reader_unary_pad_dims_split_rows_multicore.cpp",
+        .source = quasar_reader
+                      ? "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/"
+                        "reader_unary_pad_dims_split_rows_multicore_zero_pad.cpp"
+                      : "ttnn/cpp/ttnn/operations/data_movement/tilize_with_val_padding/device/kernels/dataflow/"
+                        "reader_unary_pad_dims_split_rows_multicore.cpp",
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN,
             .accessor_name = "in0",
