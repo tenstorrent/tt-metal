@@ -24,3 +24,12 @@ See the llk2 README.md for the API.
 - `dit_layernorm_fused.cpp`: twin of dit_layernorm_fused_compute.cpp (Welford LayerNorm with the reciprocal table,
   streamed block-major POST, ring-2 (mean, var) all-gather merged by the equal-count Welford combine, or TP 1;
   broadcast weight and bias). Uses dit_norm.h's transpose, inv_rms, scale_rows and apply_gamma as they are.
+- `sdpa_streaming.h` (namespace `sdpa2`): the streaming SDPA K step shared by the SDPA kernels (one Q chunk against
+  one K chunk of the online softmax on 1.0's CBs: S = QK^T with the partial-key mask stamp, seeded row max, P = exp
+  on the packer, L as per-tile L1 sums, alpha, U = PV, SALAD corrections, per-row normalization). Rounds in 1.0's
+  order (first P V row group split over QK-subblock-wide K blocks in L1, corrections added in L1): the kernel
+  tolerance needs it. The key range is run-time (one instantiation; the ring kernel's text must fit beside its
+  reader and writer). Use it for any streaming SDPA twin.
+- `ring_joint_sdpa.cpp`: twin of ring_joint_sdpa.cpp's streaming path (sdpa_ring_v2): ring iterations, skipped and
+  narrowed K chunks, m/L/U staging through the writer for more than one Q chunk per core.
+- `sdpa.cpp`: twin of sdpa.cpp's streaming path (sdpa_standard_v2), padded last K chunk included.
