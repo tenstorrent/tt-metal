@@ -86,3 +86,18 @@
   (4) ponytail notes: trim the kept rows in a `finally`, move the two new tests to their own file; (5) the pre-existing pre-commit
   failure at `models/tt_dit/tools/diffvae_bench.py:756` (models importing tests); (6) `bin/fasth3-gap-row` once seconds are measured.
 - The chain does not call `ttp progress report result`; record `ttp obligation progress o671` by hand at each wake.
+
+## Run 6706, 15:36 PST 12-12: the device pair moves to blx04 (15:25 PST update)
+
+- f201: the staging copy never left the shared copy lane (4 copies ahead at 15:35 PST), no job was sent there.
+- blx04 job set, in /home/smarton/fasth3/data/t1716/job/ (copies in tt-project/t1716/): run1716.sh (one arm or both in one
+  job, trees stage/tree-2714361fe8e8 and stage/tree-2e1ce1686eb7 over build a29b7b89691c), jobA.spec (before arm alone,
+  570 s: the warm-up, it also gives before rows), jobB.spec (both arms in one job), jobC.spec (after arm alone, only if B
+  falls short), blx04-submit.sh (the template, names changed), judge1716.py (rows file and verdict), chain1716b.sh.
+- Launch: `ttp detach t1716-blx04 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1716/job/chain1716b.sh`.
+  State: /home/smarton/fasth3/data/t1716/blx04/chain1716b.state, log blx04/chain.log, end marker blx04/CHAIN-END
+  (`judge=<0 pass|1 miss|2 not complete> before=<label> after=<label> how=<...>`). The chain posts the ROWS note itself.
+- Outputs: /home/smarton/fasth3/data/t1716/out/<tag>-<before|after>/results.jsonl; rows file DEVICE-ROWS-1716.tsv.
+- Next step when CHAIN-END exists: read DEVICE-ROWS-1716.tsv. judge=0: serve line to 2e1ce1686eb7 (.bak first), note to
+  sulphur, obligation receipt, fasth3-gap-row. judge=1: one revert commit of 2e1ce1686eb7 from origin/ltx-rt, checks, push,
+  note to sulphur. judge=2: say what is missing; a job C or a rerun.
