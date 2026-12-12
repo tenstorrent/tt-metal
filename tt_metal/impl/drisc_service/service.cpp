@@ -217,7 +217,7 @@ Seat place_seat(const metal_SocDescriptor& soc, Seat bank_fields, uint32_t noc, 
     const tt::umd::CoreCoord own_sub = soc.translate_coord_to(core, tt::CoordSystem::LOGICAL);
     const char* map_env = std::getenv("MOE_DRISC_MPFE_MAP");
     const bool old_map = map_env && std::string(map_env) == "old";
-    const size_t phys_ch = soc.get_physical_channel_for_dram_view(static_cast<int>(seat.bank));
+    const size_t phys_ch = soc.dram_view_channels.at(seat.bank);
     const auto mpfe_port = [&](size_t sub) {
         return static_cast<uint8_t>((old_map || phys_ch < 4) ? sub + 1 : 3 - sub);
     };
