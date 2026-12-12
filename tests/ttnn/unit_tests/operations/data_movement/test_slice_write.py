@@ -26,7 +26,8 @@ def _rand_shape(dim_size, choices=(8, 16, 32, 64, 128, 256), max_numel=1 << 22):
     while True:
         ret = [random.choice(choices) for _ in range(dim_size)]
         if dim_size > 5:
-            ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # rank 6+ tensors are too big
+            ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # keep leading dims at 1 (keeps rank 6 shape stable)
+        # <= not <: the rank 5 and 6 shapes are exactly max_numel
         if math.prod(ret) <= max_numel:
             return ret
 
