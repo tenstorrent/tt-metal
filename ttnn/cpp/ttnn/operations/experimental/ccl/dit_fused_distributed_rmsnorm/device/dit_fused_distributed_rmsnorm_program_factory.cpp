@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dit_fused_distributed_rmsnorm_program_factory.hpp"
+#include "dit_fused_distributed_rmsnorm_device_operation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -1553,6 +1555,41 @@ ProgramDescriptor build_program_descriptor(
     KernelDescriptor& reader_kernel = desc.kernels[reader_kernel_idx];
     KernelDescriptor& writer_kernel = desc.kernels[writer_kernel_idx];
     KernelDescriptor& compute_kernel = desc.kernels[compute_kernel_idx];
+
+    // LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): with the switch stored in args.llk2 on, the 1.0 RMS compute
+    // kernel is replaced by tt_metal/tt-llk/llk2/kernels/dit_rmsnorm_fused.cpp for the forms it implements (the traced
+    // block-major streamed POST, all-gather of ring 2 or a local TP=1 reduce, broadcast weight, optional broadcast
+    // RoPE, no bias). Only the source changes, plus the Dest mode / fidelity defines and the CB formats as named
+    // compile-time args; CBs, readers, writers and runtime args stay. Any other form keeps the 1.0 kernel, which the
+    // detection hook then reports as LLK2_SWITCH_MISS.
+    if (args.llk2.on && !is_layernorm) {
+        namespace llk2 = tt::tt_metal::experimental::llk2;
+        const std::string id =
+            llk2::kernel_id(ttsl::get_type_name<DitFusedDistributedRmsnormDeviceOperation>(), compute_kernel);
+        const tt::DataFormat rope_format_llk2 =
+            fuse_rope ? datatype_to_dataformat_converter(rope_cos->dtype()) : tt::DataFormat::Float32;
+        const bool stats_supported =
+            (is_tp_1 && args.ring_size == 1 && !args.per_head_norm) || (use_mux && args.ring_size == 2);
+        const bool form_supported = streaming_low_l1 && block_major_post && !fuse_mm_rope && !args.per_head_norm &&
+                                    has_weight && !has_bias && !per_token_weight && !per_batch_weight &&
+                                    !per_head_rope && !use_tile_row_map && block_size == 4 && !dst_full_sync_en &&
+                                    !math_approx_mode && (!fuse_rope || head_dim_tiles % block_size == 0) &&
+                                    num_tile_cols % block_size == 0 && fp32_dest_acc_en;
+        const bool formats_supported =
+            input_format == tt::DataFormat::Float16_b && output_format == tt::DataFormat::Float16_b &&
+            weight_format == tt::DataFormat::Float16_b && rope_format_llk2 == tt::DataFormat::Float32;
+        if (stats_supported && form_supported && formats_supported && args.llk2.use_llk2(id)) {
+            compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/dit_rmsnorm_fused.cpp";
+            compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "1");
+            compute_kernel.defines.emplace_back(
+                "LLK2_MATH_FIDELITY",
+                std::to_string(math_fidelity == MathFidelity::LoFi ? 0 : static_cast<uint32_t>(math_fidelity)));
+            compute_kernel.named_compile_time_args.emplace_back("input_format", static_cast<uint32_t>(input_format));
+            compute_kernel.named_compile_time_args.emplace_back("output_format", static_cast<uint32_t>(output_format));
+            compute_kernel.named_compile_time_args.emplace_back("weight_format", static_cast<uint32_t>(weight_format));
+            compute_kernel.named_compile_time_args.emplace_back("rope_format", static_cast<uint32_t>(rope_format_llk2));
+        }
+    }
 
     // Virtual (NoC) coords: workers write sticks / inc arrival on their forwarder;
     // forwarders inc the go-sem on their workers.
