@@ -183,6 +183,7 @@ _SWITCHES = {
     "fast_mode": "fast_mode",
     "broadcast_type": "unpack bcast",
     "sfpu_bcast_dim": "Dest bcast",
+    "sfpu_bcast_normalize": "normalize",
     "stable_sort": "stable_sort",
     "fused_sort": "fused_sort",
 }
