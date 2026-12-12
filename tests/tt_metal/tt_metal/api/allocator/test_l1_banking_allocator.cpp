@@ -25,9 +25,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
 #include "internal/tt-2xx/quasar/noc/att/att_address.h"
-#include "internal/tt-2xx/quasar/noc/att/configs/grendel_qsr1_att_config.h"
-#include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
-#include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
+#include "llrt/hal/tt-2xx/quasar/qa_att_windows.hpp"
 
 using namespace tt::tt_metal;
 namespace unit_tests::test_l1_banking_allocator {
@@ -105,18 +103,15 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, L1BanksAreInRowMajorOrderWithAtt) {
             << prev.str() << ") in row-major order";
     }
 
-    // End to end against the map itself: the ATT selectors of the banks' cores are consecutive and ascending.
+    // End to end against the map itself: the ATT selectors of the banks' cores ascend, and are consecutive when every
+    // worker of the map is a bank. A layout that takes workers for dispatch (TT_METAL_TENSIX_DISPATCH_CORES=1) leaves
+    // gaps, which the kernels are told about (JitDeviceConfig::l1_banks_form_selector_run).
     const std::string_view map_name =
         tt::tt_metal::MetalContext::instance().rtoptions().get_noc_att_map().value_or(std::string_view{});
-    const noc_att::MapData* map = nullptr;
-    if (map_name == "grendel_qsr1") {
-        map = &grendel_qsr1_att_config::MAP;
-    } else if (map_name == "quasar_aether_2x3") {
-        map = &quasar_aether_2x3_att_config::MAP;
-    } else if (map_name == "quasar_aether_2x3_uncapped") {
-        map = &quasar_aether_2x3_uncapped_att_config::MAP;
-    }
-    ASSERT_NE(map, nullptr) << "unknown ATT map " << map_name;
+    // Any map of the host's list (qa_att_windows.hpp), so a new map needs no change here.
+    const quasar_att::MapInfo* map_info = quasar_att::find_map(map_name);
+    ASSERT_NE(map_info, nullptr) << "unknown ATT map " << map_name;
+    const noc_att::MapData* map = &map_info->map;
     std::vector<uint32_t> selectors;
     selectors.reserve(num_banks);
     for (uint32_t bank = 0; bank < num_banks; ++bank) {
@@ -126,8 +121,13 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, L1BanksAreInRowMajorOrderWithAtt) {
         ASSERT_TRUE(tile.valid) << "bank " << bank << " core " << virtual_core.str() << " is not in the ATT map";
         selectors.push_back(tile.selector);
     }
-    for (uint32_t bank = 0; bank < num_banks; ++bank) {
-        EXPECT_EQ(selectors[bank], selectors[0] + bank) << "bank " << bank;
+    for (uint32_t bank = 1; bank < num_banks; ++bank) {
+        EXPECT_GT(selectors[bank], selectors[bank - 1]) << "bank " << bank;
+    }
+    if (num_banks == map->worker_selectors.size()) {
+        for (uint32_t bank = 0; bank < num_banks; ++bank) {
+            EXPECT_EQ(selectors[bank], selectors[0] + bank) << "bank " << bank;
+        }
     }
 }
 

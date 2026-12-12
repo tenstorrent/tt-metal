@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "internal/tt-2xx/quasar/noc/att/att.h"
@@ -52,17 +53,29 @@ struct MaskEntry {
     std::uint64_t bar;
 };
 
-struct EndpointEntry {
-    std::uint16_t index;
-    std::uint8_t x;
-    std::uint8_t y;
+/// @brief Consecutive endpoint rows programmed from one of a configuration's
+/// endpoint-word tables ((y << 6) | x by selector). The firmware already
+/// carries those tables for address resolution, so a program points at them
+/// and holds no second copy of the coordinates: the DM firmware's data region
+/// has no room for one on a map with many rows.
+struct EndpointRun {
+    const std::uint16_t* words;
+    std::uint16_t first_index;
+    std::uint16_t count;
 };
+
+/// @brief The run for a window's rows: row endpoint_table_offset + selector
+/// is programmed with words[selector].
+template <std::size_t N>
+constexpr EndpointRun endpoint_run(const Window& window, const std::uint16_t (&words)[N]) {
+    return {words, window.endpoint_table_offset, static_cast<std::uint16_t>(N)};
+}
 
 struct Program {
     const MaskEntry* masks;
     std::uint32_t mask_count;
-    const EndpointEntry* endpoints;
-    std::uint32_t endpoint_count;
+    const EndpointRun* endpoint_runs;
+    std::uint32_t endpoint_run_count;
     std::uint16_t local_endpoint_index;
 };
 

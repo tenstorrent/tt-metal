@@ -16,32 +16,28 @@
  */
 namespace quasar_aether_2x3_uncapped_att_program {
 
+namespace config = quasar_aether_2x3_uncapped_att_config;
+
 inline constexpr noc_att::MaskEntry MASKS[] = {
-    {.slot = 0, .window = quasar_aether_2x3_uncapped_att_config::LOCAL_WINDOW, .bar = 0},
-    {.slot = 1, .window = quasar_aether_2x3_uncapped_att_config::REMOTE_WINDOW, .bar = 0},
-    {.slot = 2, .window = quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW, .bar = 0},
+    {.slot = 0, .window = config::LOCAL_WINDOW, .bar = 0},
+    {.slot = 1, .window = config::REMOTE_WINDOW, .bar = 0},
+    {.slot = 2, .window = config::DRAM_WINDOW, .bar = 0},
 };
 
-inline constexpr noc_att::EndpointEntry ENDPOINTS[] = {
-    // Remote table starts at index 1. Index 0 is patched to the issuing tile
-    // for the local window by noc_att::program_for_test().
-    {.index = 1, .x = 0, .y = 1},  // remote selector 0: left Tensix
-    {.index = 2, .x = 1, .y = 1},  // remote selector 1: right Tensix
-    {.index = 3, .x = 0, .y = 0},  // remote selector 2: left DRAM (64 MiB alias)
-    {.index = 4, .x = 1, .y = 0},  // remote selector 3: right DRAM (64 MiB alias)
-    {.index = 5, .x = 0, .y = 2},  // remote selector 4: dispatch in 2x3_DISPATCH RTL
-    {.index = 6, .x = 1, .y = 2},  // remote selector 5: NOC2AXI in 2x3_DISPATCH RTL
-    // DRAM table starts at index 7.
-    {.index = 7, .x = 0, .y = 0},  // DRAM selector 0: bank 0
-    {.index = 8, .x = 1, .y = 0},  // DRAM selector 1: bank 1
+// Rows 1..6 for the remote window, the base map's (its two DRAM rows are the
+// 64 MiB alias), and rows 7..8 for the DRAM window, banks 0 and 1. Row 0 is set
+// to the issuing tile, for the local window, by noc_att::program_for_test().
+inline constexpr noc_att::EndpointRun ENDPOINT_RUNS[] = {
+    noc_att::endpoint_run(config::REMOTE_WINDOW, config::base::ATT_FULL_TILE_ENDPOINT_WORDS),
+    noc_att::endpoint_run(config::DRAM_WINDOW, config::ATT_DRAM_ENDPOINT_WORDS),
 };
 
 inline constexpr noc_att::Program PROGRAM_IMAGE{
     .masks = MASKS,
     .mask_count = sizeof(MASKS) / sizeof(MASKS[0]),
-    .endpoints = ENDPOINTS,
-    .endpoint_count = sizeof(ENDPOINTS) / sizeof(ENDPOINTS[0]),
-    .local_endpoint_index = 0,
+    .endpoint_runs = ENDPOINT_RUNS,
+    .endpoint_run_count = sizeof(ENDPOINT_RUNS) / sizeof(ENDPOINT_RUNS[0]),
+    .local_endpoint_index = config::LOCAL_WINDOW.endpoint_table_offset,
 };
 
 }  // namespace quasar_aether_2x3_uncapped_att_program
