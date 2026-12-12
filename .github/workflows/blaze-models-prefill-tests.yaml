@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 22 are used.
+      # workflow_dispatch allows at most 25 inputs; 19 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -30,14 +30,6 @@ on:
         type: boolean
         default: false
         description: "K3.1 > k31_runner (SC4 93L + SC1 L24 disaggregated runner legs)"
-      k3_dspark_runner:
-        type: boolean
-        default: false
-        description: "K3 > k3_dspark_runner"
-      kimi_k2_7:
-        type: boolean
-        default: false
-        description: "Kimi-K2.7: every K2.7 leg (also pulls kv_cache_table, ring_joint_sdpa_perf)"
       glm_5_3:
         type: boolean
         default: false
@@ -50,14 +42,10 @@ on:
         type: boolean
         default: false
         description: "GLM > glm_components_suite"
-      dsv4_flash:
+      glm54_sc1:
         type: boolean
         default: false
-        description: "DeepSeek-V4: every V4 leg except transformer depth"
-      dsv4_transformer_depth:
-        type: boolean
-        default: false
-        description: "DeepSeek-V4 > dsv4_transformer_depth (real weights, every layer; only runs when ticked)"
+        description: "GLM-5.4 > glm54_sc1 (single-galaxy SC1 perf leg)"
       minimax_m3:
         type: boolean
         default: false
@@ -188,7 +176,7 @@ jobs:
       sp-config: sc1
       test-type: ${{ needs.validate-test-type.outputs.test-type }}
       # Keep the perf checks in a focused job so the long functional run remains unchanged.
-      exclude-test-group: sdpa_perf,disagg_prefill,dsv4_transformer_depth
+      exclude-test-group: sdpa_perf,disagg_prefill
       resource-prefix: module
 
   Galaxy-Blaze-models-prefill-SDPA-Perf-tests:
@@ -211,26 +199,6 @@ jobs:
       # (mla, determinism, kimi_k3) selects the perf entry here and only here.
       include-test-group: sdpa_perf
       resource-prefix: sdpa-perf
-
-  Galaxy-Blaze-models-prefill-dsv4-depth:
-    needs: [validate-test-type, check-harbor, build-artifact]
-    if: ${{ contains(needs.validate-test-type.outputs.test-type, 'dsv4_transformer_depth') }}
-    permissions:
-      id-token: write
-      contents: read
-      actions: read
-      checks: read
-    secrets: inherit
-    uses: ./.github/workflows/blaze-models-prefill-tests-impl.yaml
-    with:
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enabled-skus: bh_sc1
-      sp-config: sc1
-      test-type: ${{ needs.validate-test-type.outputs.test-type }}
-      include-test-group: dsv4_transformer_depth
-      resource-prefix: dsv4-depth
 
   Galaxy-Blaze-models-prefill-sc4:
     needs: [validate-test-type, check-harbor, build-artifact]
@@ -298,6 +266,10 @@ jobs:
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
+          # sc4 alone: GLM-5.4 runs only its four-stage production placement.
+          - model: glm54
+            title: "(GLM-5.4-744B) disaggregated prefill SC4 perf"
+            sc4_only: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20

@@ -190,13 +190,15 @@ FORCE_INLINE void trid_ring_gather(
     experimental::set_read_trid(noc, 0);  // restore untagged
 }
 
-// The staged KV rows (kv_stage in sparse_sdpa_common.hpp): whole BLOCK-row blocks of the picks' logical rows. Logical
-// row n of the k-th staged block is staged row i = k * BLOCK + n % BLOCK. Staged rows go to cores in runs of RUN rows
+// The staged KV rows (kv_stage in sparse_sdpa_common.hpp): whole blocks of 2^S logical rows, S = BlockShift. Logical
+// row n of the k-th staged block is staged row i = k * 2^S + n % 2^S. Staged rows go to cores in runs of RUN rows
 // of one DRAM bank (kv pages are dealt round-robin over NumBanks banks, so rows i, i + NumBanks, ... are one contiguous
 // read): run u = (i / GROUP) * NumBanks + i % NumBanks lives on core u % NumCores at slots (u / NumCores) * RUN +
 // (i / NumBanks) % RUN, the same L1 address on every core.
-template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run>
+template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run, uint32_t BlockShift>
 struct KvStage {
+    static constexpr uint32_t BLOCK_SHIFT = BlockShift;  // logical rows per staged block: 1 << BLOCK_SHIFT
+    static constexpr uint32_t BLOCK_MASK = (1u << BlockShift) - 1;
     static constexpr uint32_t NUM_CORES = NumCores;
     static constexpr uint32_t NUM_BANKS = NumBanks;
     static constexpr uint32_t RUN = Run;
@@ -218,8 +220,8 @@ struct KvStage {
 
     // Staged row of logical row n, or >= rows when n is in DRAM.
     FORCE_INLINE uint32_t staged_row(uint32_t n) const {
-        const uint32_t k = table[(n >> tuning::BLOCK_SHIFT) & (kv_stage::MAX_BLOCKS - 1)];
-        return (k << tuning::BLOCK_SHIFT) | (n & (kv_stage::BLOCK - 1));
+        const uint32_t k = table[(n >> BlockShift) & (kv_stage::MAX_BLOCKS - 1)];
+        return (k << BlockShift) | (n & BLOCK_MASK);
     }
 
     // Picks lie in blocks [0, nblocks] (the last one partial) or are sentinels.
@@ -403,13 +405,14 @@ inline __attribute__((noinline)) void inc_remote_sem(uint64_t core, uint32_t id)
 }
 
 // The kv_stage block of pick v, clamped to kv_stage::PAST_BLOCKS.
+template <uint32_t BlockShift>
 FORCE_INLINE uint32_t clamped_block(uint32_t v) {
-    return v >> tuning::BLOCK_SHIFT < kv_stage::PAST_BLOCKS ? v >> tuning::BLOCK_SHIFT : kv_stage::PAST_BLOCKS;
+    return v >> BlockShift < kv_stage::PAST_BLOCKS ? v >> BlockShift : kv_stage::PAST_BLOCKS;
 }
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
 // then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
-template <uint32_t TopK>
+template <uint32_t TopK, uint32_t BlockShift>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
     compiler_barrier();
@@ -421,59 +424,70 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
         if (v == INDEX_SENTINEL) {
             break;
         }
-        blocks[n] = clamped_block(v);
+        blocks[n] = clamped_block<BlockShift>(v);
     }
     slot[0] = n;
 }
 
 // Core 0's plan: stage the hottest blocks, as many as minimize COPY_COST_PER_1K * rows / 1024 + MISS_COST * max(0,
 // KNEE_PCT - sampled coverage %) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and
-// how many blocks have each count; whole count levels are taken from the top. Pass 2 lists the blocks above the cut
-// level, then fills up from the cut level. Returns the staged block count. The counts live in the RISC's local memory
-// (zeroed at launch).
-template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks>
+// notes the distinct blocks, then how many blocks have each count; whole count levels are taken from the top. Pass 2
+// lists the blocks above the cut level, then fills up from the cut level. Returns the staged block count. The counts
+// live in the RISC's local memory (zeroed at launch).
+template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks, uint32_t BlockShift>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
     static_assert(LEVELS <= 256, "counts are 8-bit");
-    static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];   // saturating at LEVELS - 1; [nblocks] takes the rest
-    static inline uint16_t level[LEVELS];                     // blocks per count
-    static inline kv_stage::BlockId
-        seen[Samplers * tuning::SAMPLES];  // pass 1's blocks (an L1 load costs ~40 cycles here)
+    // Saturating at 255; [MAX_BLOCKS]: the partial last block and ids past the cache.
+    static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];
+    static inline uint16_t level[LEVELS];                    // blocks per count (counts clamped to LEVELS - 1)
+    // Pass 1's distinct blocks, the MAX_BLOCKS sink included (an L1 load costs ~40 cycles here).
+    static inline kv_stage::BlockId seen[Samplers * tuning::SAMPLES];
 
-    // Pass 1, one sample: note block b and move it up one count level.
+    // Pass 1, one sample: count block b, noting it the first time, without branches (the plan is instruction bound).
+    // The partial last block and ids clamped to kv_stage::PAST_BLOCKS count in [MAX_BLOCKS], noted at most once.
     static FORCE_INLINE void count(uint32_t b, uint32_t nblocks, uint32_t& nseen) {
-        if (b >= nblocks) {
-            return;  // the partial last block, and blocks clamped to kv_stage::PAST_BLOCKS
-        }
-        seen[nseen++] = b;
-        const uint32_t v = counts[b];
-        if (v + 1 < LEVELS) {
-            counts[b] = v + 1;
-            if (v > 0) {
-                level[v]--;
-            }
-            level[v + 1]++;
-        }
+        const uint32_t i = b < nblocks ? b : kv_stage::MAX_BLOCKS;
+        const uint32_t v = counts[i];
+        seen[nseen] = i;
+        nseen += v == 0;
+        counts[i] = v + (v != 255);
+    }
+    static FORCE_INLINE uint32_t level_of(uint32_t i) {
+        const uint32_t v = counts[i];
+        return v < LEVELS ? v : LEVELS - 1;
     }
 
     static FORCE_INLINE uint32_t plan(uint32_t meta, uint32_t nblocks, volatile tt_l1_ptr kv_stage::BlockId* list) {
-        if (nblocks == 0 || CapBlocks == 0) {
+        if (nblocks == 0) {
             return 0;
         }
-        uint32_t nseen = 0, total = 0;  // stageable samples; all samples (the partial last block's always miss)
+        uint32_t nseen = 0, total = 0;  // distinct blocks (with the sink); all samples (past-cache ones always miss)
         for (uint32_t c = 0; c < Samplers; ++c) {
             const uint32_t* slot = reinterpret_cast<const uint32_t*>(meta + c * SlotBytes);  // landed
             total += slot[0];
-            const kv_stage::BlockId* blocks = reinterpret_cast<const kv_stage::BlockId*>(slot + 1);
-            for (uint32_t j = 0; j < slot[0]; ++j) {
-                count(blocks[j], nblocks, nseen);
+            // Two BlockIds per word (little endian).
+            static_assert(sizeof(kv_stage::BlockId) == 2);
+            const uint32_t n = slot[0];
+            const uint32_t* words = slot + 1;
+            for (uint32_t j = 0; j < n / 2; ++j) {
+                const uint32_t w = words[j];
+                count(w & 0xffff, nblocks, nseen);
+                count(w >> 16, nblocks, nseen);
+            }
+            if (n % 2 != 0) {
+                count(words[n / 2] & 0xffff, nblocks, nseen);
             }
         }
-        if (nseen == 0) {
-            return 0;
+        // The ids past the cache always miss: total keeps them, the levels do not.
+        for (uint32_t i = 0; i < nseen; ++i) {  // blocks per count
+            if (seen[i] != kv_stage::MAX_BLOCKS) {
+                level[level_of(seen[i])]++;
+            }
         }
-        // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division.
+        // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division. The cut is costed only
+        // at whole count levels (taking all of a level's blocks); within a level every block is equally hot.
         const uint32_t knee = tuning::KNEE_PCT * total;
         uint32_t best_cost = tuning::MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
         uint32_t taken = 0, covered = 0;
@@ -487,7 +501,7 @@ struct BlockPlan {
             const uint32_t cov = covered * 100;
             const uint32_t miss = cov < knee ? knee - cov : 0;
             const uint32_t cost =
-                tuning::COPY_COST_PER_1K * taken * kv_stage::BLOCK / 1024 * total + tuning::MISS_COST * miss;
+                tuning::COPY_COST_PER_1K * (taken << BlockShift) / 1024 * total + tuning::MISS_COST * miss;
             if (cost < best_cost) {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
@@ -496,10 +510,9 @@ struct BlockPlan {
         for (uint32_t pass = 0; pass < 2; ++pass) {  // above the cut level, then the cut level
             for (uint32_t i = 0; i < nseen && k < best_blocks; ++i) {
                 const uint32_t b = seen[i];
-                const uint32_t v = counts[b];
-                if (pass == 0 ? v > best_level : v == best_level) {
+                const uint32_t v = level_of(b);
+                if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > best_level : v == best_level)) {
                     list[k++] = b;
-                    counts[b] = 0;  // listed once
                 }
             }
         }
@@ -507,7 +520,8 @@ struct BlockPlan {
     }
 };
 
-// Copy this core's runs of the staged blocks (parity: reader 0, writer 1), one read per run.
+// Issue this core's runs of the staged blocks (parity: reader 0, writer 1), one read per run; the caller waits for
+// them (noc_async_read_barrier) after setup work that overlaps the reads.
 template <
     bool BlockCyclic,
     uint32_t ChunkLocal,
@@ -526,17 +540,16 @@ FORCE_INLINE void stage_copy_runs(
     uint32_t parity) {
     constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, RUN_BYTES = RUN * Stage::SLOT_BYTES;
     constexpr uint32_t NumCores = Stage::NUM_CORES, NumBanks = Stage::NUM_BANKS;
-    const uint32_t runs = staged * kv_stage::BLOCK / RUN;
+    const uint32_t runs = (staged << Stage::BLOCK_SHIFT) / RUN;
     for (uint32_t lu = parity; lu * NumCores + core < runs; lu += kv_stage::COPY_RISCS) {
         const uint32_t u = lu * NumCores + core;
         const uint32_t w = (u / NumBanks) * GROUP + u % NumBanks;  // first staged row of the run
-        const uint32_t n = (static_cast<uint32_t>(list[w >> tuning::BLOCK_SHIFT]) << tuning::BLOCK_SHIFT) |
-                           (w & (kv_stage::BLOCK - 1));
+        const uint32_t n =
+            (static_cast<uint32_t>(list[w >> Stage::BLOCK_SHIFT]) << Stage::BLOCK_SHIFT) | (w & Stage::BLOCK_MASK);
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(n);
         noc_async_read(kv.get_noc_addr(page_offset + page), stage.slots + lu * RUN_BYTES, RUN_BYTES);
     }
-    noc_async_read_barrier();
 }
 
 }  // namespace sparse_sdpa

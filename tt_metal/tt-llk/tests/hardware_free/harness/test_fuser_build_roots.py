@@ -64,7 +64,7 @@ def build_one(monkeypatch, checkout, build, *, resolved_includes=False):
     monkeypatch.setattr(TestConfig, "WITH_COVERAGE", False)
 
     config = FuserConfig(
-        [], GlobalConfig(architecture=ChipArchitecture.QUASAR), OperandRegistry()
+        [], GlobalConfig(architecture=ChipArchitecture.QUASAR), OperandRegistry(), []
     )
     config.profiler_build = ProfilerBuild.Yes
     config.coverage_build = CoverageBuild.No

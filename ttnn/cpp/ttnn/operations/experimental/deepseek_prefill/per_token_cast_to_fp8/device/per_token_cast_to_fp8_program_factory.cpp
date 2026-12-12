@@ -198,7 +198,7 @@ KernelIds build_kernels_and_cbs(
 
     // Compute (TRISC): [tilize] -> block amax scale + 1/scale -> divide -> untilize to output_e4m3.
     const uint32_t clamp_min_bits = std::bit_cast<uint32_t>(fp8::SCALE_CLAMP_MIN);
-    const uint32_t clamp_max_bits = std::bit_cast<uint32_t>(3.0e38f);
+    const uint32_t clamp_max_bits = std::bit_cast<uint32_t>(fp8::SCALE_CLAMP_MAX);
     const uint32_t inv_448_bits = std::bit_cast<uint32_t>(1.0f / fp8::E4M3_MAX_NORMAL);
     std::vector<uint32_t> compute_ct_args = {
         cb_in_idx,

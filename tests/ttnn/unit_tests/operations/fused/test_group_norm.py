@@ -2716,14 +2716,12 @@ USER_KERNEL_CONFIG_PATHS = [("mcast", 1, 1024), ("no_mcast", 4, 128), ("sharded"
 # approx_mode and fp32_acc). Tests that compare a user config against the op's default build it with these helpers, so
 # if the default changes, those tests fail and point here. Update both helpers to match the new default.
 #
-# The default uses HiFi4 on every architecture, including Wormhole. On Wormhole, HiFi4 with fp32_dest_acc_en can give
-# rare wrong outputs from a hardware bug (#38306), so other ops (matmul, softmax, batch norm, reductions) drop to HiFi3
-# there. group_norm's default does not yet, so the user config here also uses HiFi4 on Wormhole: otherwise it would not
-# match the default and the comparison would fail for a reason unrelated to the setting under test.
+# The default uses HiFi4, except HiFi3 on Wormhole with fp32_dest_acc_en: there HiFi4 can give rare wrong outputs from a
+# hardware bug (#38306), as in the other ops (matmul, softmax, batch norm, reductions).
 def group_norm_default_kernel_config(device, fp32_dest_acc_en):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=ttnn.MathFidelity.HiFi3 if fp32_dest_acc_en and is_wormhole_b0() else ttnn.MathFidelity.HiFi4,
         math_approx_mode=True,
         fp32_dest_acc_en=fp32_dest_acc_en,
     )
@@ -2770,8 +2768,11 @@ def test_group_norm_user_fp32_dest_acc_en_honored_for_bf16_input(device, use_wel
     def run(fp32_dest_acc_en):
         compute_kernel_config = None
         if fp32_dest_acc_en is not None:
-            # The op's default config with only fp32_dest_acc_en changed (HiFi4 on Wormhole too; see the helper).
-            compute_kernel_config = group_norm_default_kernel_config(device, fp32_dest_acc_en)
+            # The op's default config for this input with only fp32_dest_acc_en changed, so the fidelity stays fixed.
+            compute_kernel_config = group_norm_default_kernel_config(
+                device, group_norm_default_fp32_dest_acc_en(ttnn.bfloat16, use_welford)
+            )
+            compute_kernel_config.fp32_dest_acc_en = fp32_dest_acc_en
         return _run_group_norm_user_kernel_config(device, x, G, path, ttnn.bfloat16, compute_kernel_config, use_welford)
 
     out_default = run(None)
