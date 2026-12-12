@@ -49,5 +49,5 @@ Tensor typecast(
     bool bfp8_pack_precise,
     const std::optional<Tensor>& preallocated_output,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes = false);
+    bool runtime_rows = false);
 }  // namespace ttnn::prim
