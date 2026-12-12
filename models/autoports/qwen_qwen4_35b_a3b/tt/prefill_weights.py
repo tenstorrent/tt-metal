@@ -123,7 +123,7 @@ def layer_items(W: dict, L: int, xp: bool = True):
         g = gr_tensors(W, pre)
         items += [(f"{gname}_wdi", g["wdi"], PREC["gr"]), (f"{gname}_wu", g["wu"], PREC["gr"])]
         small[f"{gname}_hcw"] = W[pre + "hc_norm.weight"].float()
-    if L not in QSA_LAYERS:
+    if L not in QSA_LAYERS and L != 40:  # 40: the MTP drafter's attention layer (tt/spec_mtp.py)
         chips = [gdn_chip(W, c) for c in range(NCHIP)]
         items += [("gdn_in", [d["w_in"] for d in chips], PREC["dense"]),
                   ("gdn_out", [d["w_out"] for d in chips], PREC["dense"]),
@@ -193,11 +193,12 @@ def dump_items(items, small, ldir, log=print, omitted=()):
               open(os.path.join(ldir, "manifest.json"), "w"), indent=1)  # fmt: skip
 
 
-def build(layers, head: bool, root: str = ROOT, force: bool = False, xp: bool | None = None):
-    """xp: build the routed experts too (default cache_xp())."""
+def build(layers, head: bool, root: str = ROOT, force: bool = False, xp: bool | None = None, ck=None):
+    """xp: build the routed experts too (default cache_xp()). ck: a checkpoint proxy (spec_mtp.MtpCheckpoint for
+    layer 40)"""
     from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
 
-    ck = Checkpoint()
+    ck = ck or Checkpoint()
     xp = cache_xp() if xp is None else xp
     for L in layers:
         ldir = os.path.join(root, f"layer_{L:02d}")

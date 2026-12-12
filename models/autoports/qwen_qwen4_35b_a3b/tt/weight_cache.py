@@ -84,7 +84,7 @@ def default_dir(precision: str = "v1") -> str:
 
 
 def is_qsa(L: int) -> bool:
-    return L in QSA_LAYERS
+    return L in QSA_LAYERS or L == 40  # 40: the MTP drafter's decoder layer (tt/spec_mtp.py MtpCheckpoint)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

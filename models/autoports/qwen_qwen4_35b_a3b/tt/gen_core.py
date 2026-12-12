@@ -39,7 +39,14 @@ assert KV_FMT in ("bf16", "bfp8"), KV_FMT
 KV_BFP8 = KV_FMT == "bfp8"
 KV_PAGE = 4608 if KV_BFP8 else 4096
 GROUPS_PER_PAGE = 2 if KV_BFP8 else 1
-PAGES_PER_DEV_BLOCK = 32 // GROUPS_PER_PAGE  # kv pages per device block (32 groups)
+PAGES_PER_DEV_BLOCK = 32 // GROUPS_PER_PAGE
+# QSA indexer tail ring (raw fp32 keys, 512 B per slot): the open group's slot of position p is p % TAIL_SLOTS.
+# 8 (two groups) with speculative decoding: a chain row past a group's completing row writes the NEXT group's slot
+# instead of clobbering a key of the open group (a rejected completion re-completes the group next round from the
+# tail: F2 s16_00 kc of groups 513/514/517/526 wrong with 4 slots). 4 = the release layout (plain serving).
+TAIL_SLOTS = int(os.environ.get("QWEN4_TAIL_SLOTS", "8" if int(os.environ.get("QWEN4_SPEC_K", "0") or 0) > 0 else "4"))
+assert TAIL_SLOTS in (4, 8), TAIL_SLOTS
+TAIL_ROW = 512 * TAIL_SLOTS  # bytes per tail row (one batch slot)  # kv pages per device block (32 groups)
 PAGES_PER_VB = DEV_PER_VB * PAGES_PER_DEV_BLOCK  # 256 x 4096 = 1 MiB | 128 x 4608
 S_TILES = 8 * 16  # fp32 [8, 128, 128] = 128 tiles of 4096 B
 REC_ROWS, REC_PAGE = 8, 1152 * 4  # conv records per slot: 8 rows of 4608 B
@@ -458,13 +465,15 @@ def qsa_max_tile_rows(B: int, NC: int) -> int:
     return QSA_MAXTR * min(qsa_score_cores(bh, B, NC) for bh in range(1, B + 1))
 
 
-def vllm_extra_blocks(max_seqs: int, prefix_caching: bool) -> int:
+def vllm_extra_blocks(max_seqs: int, prefix_caching: bool, spec_k: int = 0) -> int:
     """blocks vLLM allocates on top of the attention pool (vllm-tt-plugin worker._mamba_hybrid_num_blocks): per running
     request one output-reservation block per attention group (1) and its blocks in every Mamba group (N_GDN / N_QSA
     groups; 2 each with prefix caching, mamba_cache_mode align: 1c0ef11, CI image), plus the null block. An upper bound:
     the pins plugin f6fe76b allocated fewer (bk_agentic8: 8 for 8 seats). CI 47874139911 / 47879390601 failed at start
-    with B 4's limit when the cap counted the mode-none 4 per seat"""
-    return max_seqs * (1 + (2 if prefix_caching else 1) * (N_GDN // N_QSA)) + 1
+    with B 4's limit when the cap counted the mode-none 4 per seat. Speculative decoding (spec_k > 0): MambaSpec
+    num_speculative_blocks = K more state blocks per Mamba group per request (f3b spec_on 20:57Z, K=2, 8 seats: B=8
+    saw 1487 blocks = pool 1382 + 105 = 8 x (1 + 4 x 3) + 1)"""
+    return max_seqs * (1 + ((2 if prefix_caching else 1) + spec_k) * (N_GDN // N_QSA)) + 1
 
 
 def qsa_stack_cores(b: int) -> int:
@@ -489,7 +498,7 @@ def decode_context_token_limits(max_seqs: int) -> tuple:
     return tuple(out)
 
 
-def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = True):
+def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = True, spec_k: int = 0):
     """largest KV pool (tokens, VB multiple) every decode stack's QSA batch-sum limit admits, or None (no cap): the
     generator refuses to start when min(blocks vLLM allocates x VB, B x max_len) can exceed it (tt/generator.py). Only
     B 2-7 are capped here: they stay on QMK_QSA_MIN_CORES (23) cores whatever the context (layer.py); B 1 takes 64
@@ -510,6 +519,6 @@ def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = Tr
         lim = (qsa_max_tile_rows(b, max(b, ncb)) - b) * QSA_BLOCK_TOK  # tokens in flight the stack admits
         if b * max_len <= lim:
             continue
-        blocks = lim // VB - vllm_extra_blocks(max_seqs, prefix_caching)
+        blocks = lim // VB - vllm_extra_blocks(max_seqs, prefix_caching, spec_k)
         cap = blocks * VB if cap is None else min(cap, blocks * VB)
     return cap

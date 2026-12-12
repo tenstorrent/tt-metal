@@ -25,7 +25,7 @@ import time
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import QSA_LAYERS
+from models.autoports.qwen_qwen4_35b_a3b.tt.device_state import ATTN_LAYERS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import MkBuilder
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.far_stage import DEFAULT_LANES
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnStage
@@ -156,7 +156,14 @@ def _l1_diag(r, ds):
 class DecodeStack:
     def __init__(self, mesh, B: int, state, *, cache_dir: str, layers=range(40), tiny: bool = False, probe=False,
                  moe_ids=None, verbose=True, head: bool = False, gdn_pos: bool | None = None,
-                 ple_table=None):  # fmt: skip
+                 ple_table=None, chain: int = 1, gdn_sel=None, head_dir: str | None = None,
+                 mtp_head_dir: str | None = None, mtp_state=None):  # fmt: skip
+        # chain > 1 (speculative verify, doc/SPEC_DESIGN.md): rows in chains of `chain` consecutive positions per user
+        # (GDN chain mode + gdn_sel slot selector, QSA_CHAIN, PLE per-row ring). gdn_sel: int32 [1, 32] (read slot |
+        # write slot << 16 per row); also usable with chain 1 (slot remap without copies)
+        self.chain, self.gdn_sel = int(chain), gdn_sel
+        if self.chain > 1 and gdn_sel is None:
+            raise ValueError("DecodeStack: chain mode needs gdn_sel")
         # ple_table: an existing PleTable (DRAM n-gram table) to share, e.g. between the decode bucket stacks
         self.mesh, self.B, self.state, self.tiny = mesh, B, state, tiny
         # gdn_pos: GDN layers read the shared position tensor (idle slots, pos -1, keep their state); needs QSA layers'
@@ -176,10 +183,23 @@ class DecodeStack:
         self.programs = []  # in run order (layer 1: PLE, then the layer)
         self.ple_table = ple_table
         self.cache_dir, self.probe, self.moe_ids, self.verbose = cache_dir, probe, moe_ids, verbose
+        # head_dir: the head's weight cache when it is not cache_dir's (the MTP drafter's head: its own final mixer,
+        # tt/spec_mtp.py; default cache_dir)
+        self.head_dir = head_dir or cache_dir
+        # mtp_head_dir (speculative decoding, tt/spec_gen.py): the MTP drafter in the same stack, after the head:
+        # programs pos, layers.., head, pos (again), layer 40, MTP head (weights from mtp_head_dir). Replayed in
+        # segments (capture_segments / replay_seg): 0 = pos + layers, 1 = head, 2 = pos + layer 40, 3 = MTP head; the
+        # host reads the stream (layer 39's / layer 40's output) after segments 0 / 2 and writes the MTP input rows
+        # before segment 2. One resident stack:
+        # its L1 pools and DeviceState (layer 40's KV in state.qsa[40]) are shared with the target
+        self.mtp_head_dir = mtp_head_dir
+        # mtp_state: a head_stage.DecodeState of the MTP head and its pos program (greedy rows of the drafter, apart
+        # from the target's sampler rows); None: the target's state.decode
+        self.mtp_state = mtp_state
         self.pools["ple"] = {}
         fns, keys = [], []
         self.pools["pos"] = {}
-        if any(L in QSA_LAYERS for L in self.layers):  # the step's first program: QSA positions from the decode rows
+        if any(L in ATTN_LAYERS for L in self.layers):  # the step's first program: QSA positions from the decode rows
             fns.append(lambda ex: build_pos_program(mesh, B, state.decode.t, state.shared_pos, probe=probe, tiny=tiny,
                                                     l1_pool=self.pools["pos"], l1_extra=ex))  # fmt: skip
             keys.append(("pos", None))
@@ -194,6 +214,17 @@ class DecodeStack:
         if head:  # the head program last (mixer -> LM head -> sample -> next embedding into the stream)
             fns.append(lambda ex: self._build("head", ex))
             keys.append(("head", None))
+        if mtp_head_dir:
+            if not head:
+                raise ValueError("DecodeStack: the MTP programs follow the target head (head=True)")
+            mdec = (mtp_state or state.decode).t
+            fns.append(lambda ex: build_pos_program(mesh, B, mdec, state.shared_pos, probe=probe, tiny=tiny,
+                                                    l1_pool=self.pools["pos"], l1_extra=ex))  # fmt: skip
+            keys.append(("pos2", None))
+            fns.append(lambda ex: self._build(40, ex))
+            keys.append(("layer", 40))
+            fns.append(lambda ex: self._build("mtp_head", ex))
+            keys.append(("mtp_head", None))
         # two passes (layer.build_programs): every program's static CBs fit below every live L1 tensor
         # pass 2 of build_programs shows each program only the L1 tensors of the programs built before it, but the pools
         # of later program kinds (QSA, head) were allocated lower in pass 1: every program also sees every pool
@@ -260,6 +291,10 @@ class DecodeStack:
                 self.pos_handle = h
             elif kind == "head":
                 self.head = h
+            elif kind == "pos2":
+                self.pos2_handle = h
+            elif kind == "mtp_head":
+                self.mtp_head = h
             elif kind == "ple":
                 self.ple_handle = h
                 # the prefilled conv ring; pos: each slot's next-token position (the sfpu glue rotates the rings onto
@@ -280,12 +315,14 @@ class DecodeStack:
     def _build(self, L, l1_extra, ple=False):
         mesh, B, state, tiny, probe = self.mesh, self.B, self.state, self.tiny, self.probe
         t0 = time.time()
-        lw = load_layer(mesh, self.cache_dir, L, batch=B)
+        src = {"head": (self.head_dir, "head"), "mtp_head": (self.mtp_head_dir, "head")}.get(L, (self.cache_dir, L))
+        lw = load_layer(mesh, src[0], src[1], batch=B)
         t1 = time.time()
-        W = lw.weights.layer_weights() if L != "head" else None
+        W = lw.weights.layer_weights() if L not in ("head", "mtp_head") else None
         with lw.inject():
-            if L == "head":
-                h = build_head_program(mesh, B, self.stream, state.decode, lw, probe=probe, tiny=tiny,
+            if L in ("head", "mtp_head"):
+                dec = (self.mtp_state or state.decode) if L == "mtp_head" else state.decode
+                h = build_head_program(mesh, B, self.stream, dec, lw, probe=probe, tiny=tiny,
                                        l1_pool=self.pools["head"], l1_extra=l1_extra)  # fmt: skip
             elif ple:
                 if self.ple_table is None:
@@ -295,18 +332,21 @@ class DecodeStack:
                     state=state.decode,
                     w=lw.weights.ple,
                     ring_tiles=int(os.environ.get("QMK_PLE_RING", 0)) or None,
+                    chain=self.chain if self.chain > 1 else 0,
                 )  # deeper PLE weight ring (experiment)
                 h = build_ple_program(mesh, B, self.stream, pd, probe=probe, tiny=tiny, l1_pool=self.pools["ple"],
                                       l1_extra=l1_extra)  # fmt: skip
-            elif L in QSA_LAYERS:
+            elif L in ATTN_LAYERS:
                 h = build_qsa_layer(mesh, W, B, self.stream, state.qsa[L], num_blocks=state.num_blocks,
                                     max_blocks=state.max_blocks, max_pos=state.max_pos, probe=probe, tiny=tiny,
-                                    moe_ids=self.moe_ids, l1_pool=self.pools["qsa"], l1_extra=l1_extra)  # fmt: skip
+                                    moe_ids=self.moe_ids, l1_pool=self.pools["qsa"], l1_extra=l1_extra,
+                                    chain=self.chain)  # fmt: skip
             else:
                 gst = GdnLayerState(GdnStage(mesh, W.params), *state.gdn[L])
                 h = build_gdn_layer(mesh, W, B, self.stream, gst, probe=probe, tiny=tiny, moe_ids=self.moe_ids,
                                     l1_pool=self.pools["gdn"], l1_extra=l1_extra,
-                                    pos_t=state.shared_pos if self.gdn_pos else None)  # fmt: skip
+                                    pos_t=state.shared_pos if self.gdn_pos else None, chain=self.chain,
+                                    sel_t=self.gdn_sel)  # fmt: skip
         h.weights = lw  # keeps the layer's device weights alive with the program
         self.load_s += t1 - t0
         self.build_s += time.time() - t1
@@ -693,10 +733,41 @@ class DecodeStack:
     def replay(self, blocking=False):
         ttnn.execute_trace(self.mesh, self.tid, cq_id=0, blocking=blocking)
 
+    # ---- segments (mtp_head_dir): 0 = pos + layers, 1 = target head, 2 = pos + layer 40, 3 = MTP head
+    def segments(self) -> list:
+        kinds = [k for k, _ in self.keys]
+        ih, ip, im = kinds.index("head"), kinds.index("pos2"), kinds.index("mtp_head")
+        # 0 target layers, 1 head, 2 the MTP pos program, 3 layer 40, 4 the MTP head
+        P = self.programs
+        return [P[:ih], P[ih:ip], P[ip : ip + 1], P[ip + 1 : im], P[im:]]
+
+    def run_seg(self, i: int):
+        for p in self.segments()[i]:
+            p.run()
+
+    def capture_segments(self):
+        """one trace per segment (the programs must have run once)"""
+        for t in getattr(self, "seg_tids", None) or []:
+            ttnn.release_trace(self.mesh, t)
+        self.seg_tids = []
+        for i in range(len(self.segments())):
+            t = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            try:
+                self.run_seg(i)
+            finally:
+                ttnn.end_trace_capture(self.mesh, t, cq_id=0)
+            self.seg_tids.append(t)
+
+    def replay_seg(self, i: int, blocking=False):
+        ttnn.execute_trace(self.mesh, self.seg_tids[i], cq_id=0, blocking=blocking)
+
     def release(self):
         if self.tid is not None:
             ttnn.release_trace(self.mesh, self.tid)
             self.tid = None
+        for t in getattr(self, "seg_tids", None) or []:
+            ttnn.release_trace(self.mesh, t)
+        self.seg_tids = []
 
 
 _IMG = {}  # QWEN4_PARK_DEV: (mesh, L1 address, shard bytes, grid) -> (DRAM image tensor, {dir: program descriptor})

@@ -99,6 +99,24 @@ enum : uint32_t { OP_END = 0, OP_PIX = 1, OP_SCORE = 2, OP_ATT = 3, OP_COMB = 4,
 #define QSA_SEM_PART 5
 #define QSA_SEM_X 6
 #endif
+#ifndef QSA_SEM_CH
+#define QSA_SEM_CH 7  // (builder: allocated only in chain mode)
+#endif
+// QSA_CHAIN (speculative verify, doc/SPEC_DESIGN.md 3c): rows come in chains of QSA_CHAIN consecutive rows (one user's
+// committed token + drafts at consecutive positions; same block-table row). The user's indexer tail lives in
+// row u / QSA_CHAIN (the user's index = its row in the plain stacks: spec on / off share the tails). A row completing a group takes this step's earlier keys from the x rows of its chain and older
+// ones from the tail; tail writes wait until after barrier 1 (no row reads a slot another row of the step writes);
+// with the bfp8 KV format the group-page read-modify-write is handed along the chain (SEM_CH)
+#ifndef QSA_CHAIN
+#define QSA_CHAIN 1
+#endif
+// indexer tail ring (gen_core.TAIL_SLOTS): position p's raw key in slot p % QSA_TAIL_SLOTS (8: two groups, so a chain
+// row past a completing row never overwrites a key of the open group)
+#ifndef QSA_TAIL_SLOTS
+#define QSA_TAIL_SLOTS 4
+#endif
+static_assert(QSA_TAIL_SLOTS == 4 || QSA_TAIL_SLOTS == 8, "QSA tail ring: 4 or 8 slots");
+static_assert(QSA_CHAIN >= 1 && QSA_CHAIN <= 4, "QSA chain: K <= 3 (tail ring of 4, one group completion per chain)");
 constexpr uint32_t SEM_BAR = QSA_SEM_BAR;    // barrier master: arrivals
 constexpr uint32_t SEM_REL = QSA_SEM_REL;    // barrier release count
 constexpr uint32_t SEM_NC = QSA_SEM_NC;      // NCRISC -> BRISC (local): phase done
@@ -106,6 +124,7 @@ constexpr uint32_t SEM_BR = QSA_SEM_BR;      // BRISC -> NCRISC (local): barrier
 constexpr uint32_t SEM_OWN = QSA_SEM_OWN;    // owner: contributor round reports
 constexpr uint32_t SEM_PART = QSA_SEM_PART;  // owner: partial arrivals
 constexpr uint32_t SEM_X = QSA_SEM_X;        // owner: the input rows are ready (builder mode: from core 0)
+constexpr uint32_t SEM_CH = QSA_SEM_CH;      // chain mode: the previous row's KV read-modify-write is done
 // owner scratch layout (words): histograms of the three radix rounds (fine | coarse), contributor reports
 constexpr uint32_t H1F = 0, H1C = 1024, H2F = 1056, H2C = 2080, H3F = 2112, H3C = 4160, HREP = 4224;  // + 4 NC
 constexpr uint32_t OWN_WORDS = HREP + 4 * 64;

@@ -56,7 +56,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import kvfmt
-from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import KV_BFP8, KV_PAGE
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import KV_BFP8, KV_PAGE, TAIL_SLOTS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
 
@@ -82,7 +82,7 @@ C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
 FP32, BF16, U32, BFP8 = ttnn.float32, ttnn.bfloat16, ttnn.uint32, ttnn.bfloat8_b
 KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC request (tiles); it aliases OST (96 KB): <= 48 free
 SCR_BYTES = 32768
-N_SEM = 7
+N_SEM = 8  # (id 7: SEM_CH, chain mode only)
 # top-k round-1 histogram reducers (qsa_common.hpp QSA_RED_MODE): 0 off, 1 two dependent pulls, 2 one pull per reducer,
 # 3 reducers push to the owner
 RED_MODE = int(os.environ.get("QSA_RED", "0"))
@@ -304,8 +304,11 @@ def const_tiles(w: R.Weights) -> torch.Tensor:
 
 
 class QsaStage:
-    def __init__(self, mesh, *, num_blocks: int, max_blocks: int, max_pos: int, grid=(8, 8), B: int = 32):
+    def __init__(self, mesh, *, num_blocks: int, max_blocks: int, max_pos: int, grid=(8, 8), B: int = 32,chain: int = 1):  # fmt: skip
+        """chain > 1: speculative verify rows in chains of `chain` (qsa_common.hpp QSA_CHAIN)"""
         assert max_blocks % 16 == 0
+        assert 1 <= chain <= 4, chain  # (rows past the last whole chain must be inactive)
+        self.chain = chain
         self.mesh = mesh
         self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
         self.gx, self.gy = grid
@@ -349,13 +352,11 @@ class QsaStage:
         per chip at 1M context)"""
         n = self.ndev
         t = {}
-        put = lambda v, shape, dt, lay: (
-            self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay)
-        )  # noqa: E731
+        put = lambda v, shape, dt, lay: (self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay))
         t["kv"] = (put(kv, (self.num_blocks * KV_PAGES_PER_BLOCK, KV_PAGE), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT) if KV_BFP8
                    else put(kv, (self.num_blocks * PAGES_PER_BLOCK, 2048), BF16, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
         t["kc"] = put(kc, (self.num_blocks * PAGES_PER_BLOCK, 128), BF16, ttnn.TILE_LAYOUT)
-        t["tail"] = put(tail, (32, 512), FP32, ttnn.ROW_MAJOR_LAYOUT)
+        t["tail"] = put(tail, (32, 128 * TAIL_SLOTS), FP32, ttnn.ROW_MAJOR_LAYOUT)
         t["bt"] = self._put(bt or [torch.zeros(32, self.max_blocks, dtype=torch.int32)] * n, ttnn.int32,
                             ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["pos"] = self._put(pos or [torch.full((1, 32), -1, dtype=torch.int32)] * n, ttnn.int32,
@@ -411,6 +412,8 @@ class QsaStage:
                 ("QSA_KV_FQ", str(KV_FQ)),
                 ("QSA_KV_BFP8", str(int(KV_BFP8))),
                 ("QSA_K1DBG", os.environ.get("QSA_K1DBG", "0")),
+                ("QSA_CHAIN", str(self.chain)),
+                ("QSA_TAIL_SLOTS", str(TAIL_SLOTS)),
             ]
             + [(f"QSA_CBOFF_{k}", str(v)) for k, v in CB_OFF.items()]
             + [(f"QSA_CBSZ_{k}", str(v)) for k, v in CB_SZ.items()]
@@ -495,11 +498,11 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 
         g = torch.Generator().manual_seed(seed)
         kv = (torch.randn(num_blocks * PAGES_PER_BLOCK, 4, 512, generator=g) * stale).bfloat16().float()
         kc = (torch.randn(num_blocks * PAGES_PER_BLOCK, 128, generator=g) * stale).bfloat16().float()
-        tail = torch.randn(32, 4, 128, generator=g) * stale
+        tail = torch.randn(32, TAIL_SLOTS, 128, generator=g) * stale
     else:
         kv = torch.zeros(num_blocks * PAGES_PER_BLOCK, 4, 512)
         kc = torch.zeros(num_blocks * PAGES_PER_BLOCK, 128)
-        tail = torch.zeros(32, 4, 128)
+        tail = torch.zeros(32, TAIL_SLOTS, 128)
     for u, uc in enumerate(users):
         if uc is None:
             continue
@@ -510,13 +513,14 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 
         cg = uc.kc.shape[0]
         g = torch.arange(cg)
         kc[bt[u, g // 32].long() * 32 + g % 32] = uc.kc
-        tail[u, : n % 4] = uc.tail[: n % 4]
+        t0 = 4 * ((n // 4) % (TAIL_SLOTS // 4))  # the open group's first slot (ring of TAIL_SLOTS)
+        tail[u, t0 : t0 + n % 4] = uc.tail[: n % 4]
         if not stale:
-            tail[u] = uc.tail
+            tail[u, t0 : t0 + 4] = uc.tail
     if KV_BFP8:  # [num_blocks * 32 groups, 4, 512] -> bfp8_b group pages, 2 per 4608-B page
         e, m = kvfmt.encode(kv)
-        return kvfmt.to_pages(e, m).reshape(-1, KV_PAGE), kc, tail.reshape(32, 512)
-    return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
+        return kvfmt.to_pages(e, m).reshape(-1, KV_PAGE), kc, tail.reshape(32, -1)
+    return kv.reshape(-1, 2048), kc, tail.reshape(32, -1)
 
 
 def kv_rows(kv_dev: torch.Tensor) -> torch.Tensor:
@@ -726,8 +730,9 @@ def _make_qsa_mk():
 
         headers: tuple = ()
 
-        def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,out=None, tensors=None, kc_pages=None):  # fmt: skip
+        def __init__(self, name, weights, *, num_blocks, max_blocks, max_pos, cores=None, ncores=64, x=None,out=None, tensors=None, kc_pages=None, chain=1):  # fmt: skip
             self.name, self.w = name, weights
+            self.chain = int(chain)  # > 1: speculative verify rows (qsa_common.hpp QSA_CHAIN)
             self.kc_pages = kc_pages  # CB_KC ring (tiles, multiple of 4); None: 32 (it aliases OST)
             self.num_blocks, self.max_blocks, self.max_pos = num_blocks, max_blocks, max_pos
             self.cores, self.ncores, self.x, self.out = cores, ncores, x, out
@@ -743,7 +748,7 @@ def _make_qsa_mk():
             assert b.batch <= len(self.cores) <= 64, (b.batch, len(self.cores))
             b.role(self.name, self.cores)
             self.st = QsaStage(b.mesh, num_blocks=self.num_blocks, max_blocks=self.max_blocks, max_pos=self.max_pos,
-                               grid=(len(self.cores), 1), B=b.batch)  # fmt: skip
+                               grid=(len(self.cores), 1), B=b.batch, chain=self.chain)  # fmt: skip
             if self.t is None:
                 self.t = self.st.alloc(self.w, debug_sel=False)
             if self.kc_pages is None:
@@ -765,11 +770,11 @@ def _make_qsa_mk():
             check_rings(lambda gi: (b._alias_size(ag[(self.name, gi)]) if len(CB_GROUPS[gi]) > 1 else
                                     b._cb_page(b.cb_reqs[(self.name, CB_GROUPS[gi][0][0])]) *
                                     b.cb_reqs[(self.name, CB_GROUPS[gi][0][0])]["pages"]), self.kc_pages)  # fmt: skip
-            self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES}
+            self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES + (("CH",) if self.chain > 1 else ())}
             self.xg = None
             # QMK_QSA_SPLIT_MAXB: the split's largest bucket; larger buckets build the plain path (one served
-            # QMK_QSA_SPLIT=1 covers every bucket stack)
-            if SPLIT and b.batch <= int(os.environ.get("QMK_QSA_SPLIT_MAXB", 1)):
+            # QMK_QSA_SPLIT=1 covers every bucket stack); spec chain stacks (B = 3U) build the plain path too
+            if SPLIT and self.chain <= 1 and b.batch <= int(os.environ.get("QMK_QSA_SPLIT_MAXB", 1)):
                 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qxg import Xchg
 
                 self.xg = Xchg(b, f"{self.name}_xg", self.cores[: b.batch], nt=SPLIT_NT, e=5, skippable=True)
@@ -811,6 +816,8 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_DIET2 {DIET2}")
             lines.append(f"#define QSA_KV_FQ {KV_FQ}")
             lines.append(f"#define QSA_KV_BFP8 {int(KV_BFP8)}")
+            lines.append(f"#define QSA_CHAIN {self.chain}")
+            lines.append(f"#define QSA_TAIL_SLOTS {TAIL_SLOTS}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
             lines += [f"#define QSA_CBSZ_{k} {v}" for k, v in CB_SZ.items()]
             lines.append(f"#define QSA_W2 {W2}")

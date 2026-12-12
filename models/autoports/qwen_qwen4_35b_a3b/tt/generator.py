@@ -122,7 +122,9 @@ def qsa_norm_weights(cache_dir: str) -> dict:
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 
     out = {}
-    for L in QSA_LAYERS:
+    # + the MTP drafter's layer 40 when the cache holds it (QWEN4_SPEC=mtp: DeviceState layers 0..40)
+    extra = (40,) if os.path.exists(os.path.join(cache_dir, "layer_40", "small.pt")) else ()
+    for L in QSA_LAYERS + extra:
         q = torch.load(os.path.join(cache_dir, f"layer_{L:02d}", "small.pt"))["qsa"]
         out[L] = R.Weights(q["q_norm"], q["k_norm"], q["iq_norm"], q["ik_norm"])
     return out
@@ -452,6 +454,10 @@ class Qwen4Generator:
         self.pos = [-1] * 32  # host mirror of each slot's current position (advanced per replayed step)
         self.fresh = {}  # slot -> (end, (ctx0, ctx1)) of a final prefill not yet reloaded into a decode row
         self.idle_at = {}  # slot -> PLE ring counter when the slot's (continuing) request went idle
+        # slot -> (position, (ctx0, ctx1)): the n-gram context of a row the device rows cannot supply (speculative
+        # decoding's plain steps after verifies, tt/spec_gen.py); unlike `fresh` it leaves the PLE ring bookkeeping alone
+        self.ctx_hint = {}
+        self.spec = None  # tt/spec_gen.SpecGen (QWEN4_SPEC_K > 0): speculative verify steps on chain stacks
         self.ple_store = {}  # vLLM block id -> (ple_ctx [2] long, ple_conv [8192, 9] fp32)
         self.ple_slot = {}  # state in the model: slot -> the PLE carry after the slot's last prefill chunk
         self.state_in_model = False  # set by allocate (no MambaSpec entries)
@@ -498,8 +504,14 @@ class Qwen4Generator:
             self.gdn_qsa = {L: QSA_LAYERS[k % len(QSA_LAYERS)] for k, L in enumerate(gdn)}
         else:
             self.gdn_qsa = {L: self.tidx_qsa[int(e[2])] for L, e in enumerate(per_layer_specs) if is_mamba(e)}
+        from models.autoports.qwen_qwen4_35b_a3b.tt import spec_gen as SG
+        from models.autoports.qwen_qwen4_35b_a3b.tt import spec_mtp as SM
+
+        # QWEN4_SPEC=mtp: + the MTP drafter's layer 40 (its own QSA KV pool over the same blocks; spec_mtp.py)
+        st_layers = range(41) if SM.spec_mode() == "mtp" and SG.spec_k() > 0 else range(40)
         st = DeviceState(self.mesh, B=self.B, max_ctx=self.max_seq_len, num_blocks=GC.DEV_PER_VB * nvb,
-                         qsa_weights=qsa_norm_weights(self.cache_dir))  # fmt: skip
+                         qsa_weights=qsa_norm_weights(self.cache_dir), layers=st_layers,
+                         gdn_rows=SG.gdn_rows_needed(self.B))  # fmt: skip
         st.bt.zero_()
         st.set_block_table(st.bt)
         st.set_positions([-1] * 32)
@@ -509,7 +521,7 @@ class Qwen4Generator:
                                         device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         # QSA tail remap scratch (QWEN4_TAIL_REMAP_DEV, default on: serve_chk_b8 / b16 ALL PASS): same shape / layout as a layer's tail [32, 512] fp32 row-major
-        self.tail_tmp = ttnn.zeros([32, 512], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+        self.tail_tmp = ttnn.zeros([32, 128 * GC.TAIL_SLOTS], dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         t1 = time.time()
         self.dram_gb["state"] = _dram_gb(self.mesh)
@@ -534,6 +546,10 @@ class Qwen4Generator:
         self.dram_gb["decode"] = _dram_gb(self.mesh)
         if len(self.buckets) > 1:
             self._build_buckets(dl)
+            t2 = time.time()
+        if SG.spec_k() > 0:  # speculative decoding: the chain stacks (B = U (K + 1)), parked
+            self.spec = SG.SpecGen(self, SG.spec_k())
+            self.spec.build(dl)
             t2 = time.time()
         # QSA batch-sum limit (qsa_common.hpp Plan::make): the active users' compressed-key tile rows, sum of
         # ceil(floor(n / 4) / 32), must fit MAXTR per score core (min NS over the active count); beyond it the step's
@@ -616,6 +632,10 @@ class Qwen4Generator:
         self.pf = self.PF.Prefill(self.mesh, qsa=QsaPrefill(self.mesh, st), ple_dev=PleTableView(self.ds.ple_table),
                                   xp_banks=xp, dense_src=dense, opts=self.PF.Opts(xp=xp_mode, **_pf_opts()),
                                   buckets=GC.PREFILL_BUCKETS if PF_BUCKETS else None)  # fmt: skip
+        if self.spec is not None and self.spec.mtp is not None:
+            # the MTP drafter's KV filled by every prefill chunk (spec_mtp.MtpPrefill; layer 40 in a chain stack)
+            mds = next(iter(self.spec.stacks.values()))
+            self.pf.after_layers = SM.MtpPrefill(self.mesh, st, mds, self.pf.o, emb=self.pf.emb)
         t3 = time.time()
         self.dram_gb["prefill"] = _dram_gb(self.mesh)
         for _ in range(NOUT):
@@ -709,6 +729,7 @@ class Qwen4Generator:
 
     def _swap_resident(self, bk):
         """park the resident stack, restore stack bk (no state transfer: _switch does that)"""
+        assert self.spec is None or self.spec.res is None, "plain bucket swap while a spec chain stack is resident"
         if self.ds is self.stacks[bk]:
             return
         self.ds.park_l1()
@@ -757,9 +778,30 @@ class Qwen4Generator:
         for bk in self.buckets[:-1]:
             self._swap_resident(bk)
             self._warm_one()
-        if len(self.buckets) > 1:
+        spec_stacks = self.spec.all_stacks() if self.spec is not None else []
+        for sds in spec_stacks:
+            self.spec._resident(sds)
+            self._warm_one()
+        if len(self.buckets) > 1 or spec_stacks:
             self._swap_resident(self.B)
             self._warm_one()
+        if self.spec is not None and self.spec.mtp is not None and self.spec.mtp.dev:
+            for sds in spec_stacks:  # M4a: every stack's fusion allocated + compiled before any capture
+                if sds.mtp_head_dir:
+                    self.spec._resident(sds)
+                    self.spec.mtp.prepare_dev(self, sds)
+        for sds in spec_stacks:
+            t1 = time.time()
+            self.spec._resident(sds)
+            if sds.mtp_head_dir:  # the MTP drafter in the stack: replayed in segments (tt/decode.py capture_segments)
+                self._warm_one()
+                if self.spec.mtp is not None and self.spec.mtp.dev:  # M4a: the fusion ops' traces (spec_gen._Mtp)
+                    self.spec.mtp.capture_dev(self, sds)
+                sds.capture_segments()
+                ttnn.synchronize_device(self.mesh)
+            else:
+                self._capture_one()
+            logger.info(f"Qwen4 spec chain trace captured (B={sds.B}) in {time.time() - t1:.1f}s")
         for bk in self.buckets[:-1]:
             t1 = time.time()
             self._swap_resident(bk)
@@ -945,7 +987,8 @@ class Qwen4Generator:
         # decode buckets: when the requests this prefill finishes take the running count past the resident stack, the
         # restore after the prefill brings up the larger stack instead (the up switch rides on the restore)
         up, up_carry = None, None
-        if park and len(self.buckets) > 1 and os.environ.get("QWEN4_BUCKET_PREFILL_UP", "1") == "1":
+        spec_res = self.spec is not None and self.spec.res is not None  # a chain stack stays resident over it
+        if park and len(self.buckets) > 1 and not spec_res and os.environ.get("QWEN4_BUCKET_PREFILL_UP", "1") == "1":
             live = {i for i in range(32) if self.pos[i] >= 0} | set(self.fresh)
             live |= {int(sl) for sl, im in zip(slots, intermediate) if not im}
             want = self._bucket_for(min(len(live), self.B))
@@ -1440,8 +1483,9 @@ class Qwen4Generator:
         tp = self.copier.table(None, torch.tensor([[int(j), 0, i, 0] for i, j in enumerate(remap)]))
         for L in QSA_LAYERS:
             tail = self.state.qsa[L]["tail"]
-            self.copier.copy(tail, self.tail_tmp, tid, 2048, 2048, 2048)
-            self.copier.copy(self.tail_tmp, tail, tp, 2048, 2048, 2048)
+            R_ = GC.TAIL_ROW
+            self.copier.copy(tail, self.tail_tmp, tid, R_, R_, R_)
+            self.copier.copy(self.tail_tmp, tail, tp, R_, R_, R_)
         ttnn.deallocate(tp[0])
 
     def _clear_tails(self, slots):
@@ -1452,7 +1496,7 @@ class Qwen4Generator:
         t0 = time.time()
         tbl = self.copier.table(None, torch.tensor([[0, 0, int(s_), 0] for s_ in slots]))
         for L in QSA_LAYERS:
-            self.copier.copy(self.zero_src, self.state.qsa[L]["tail"], tbl, 2048, 4096, 2048)
+            self.copier.copy(self.zero_src, self.state.qsa[L]["tail"], tbl, GC.TAIL_ROW, 4096, GC.TAIL_ROW)
         ttnn.deallocate(tbl[0])
         self.timing["tail_clear_s"] = self.timing.get("tail_clear_s", 0.0) + time.time() - t0
 
@@ -1465,6 +1509,13 @@ class Qwen4Generator:
         """final prefill: the slot's PLE ring row from the carry (rotated onto the device counter); the decode row
         follows at the next decode reload (vLLM sends the sampled token at position `end`)"""
         self.fresh[slot] = (end, GC.ngram_ctx(ids, end))
+        if self.spec is not None and self.spec.res is not None:  # chain stack resident: its ring is position-laid
+            if carry.ple_conv is not None:
+                self.spec.admitted(slot, end, carry.ple_conv, self.fresh[slot][1])
+            self.pos[slot] = -1
+            return
+        if self.spec is not None:
+            self.spec.released(slot)
         if carry.ple_conv is not None:
             self._ring_rmw({slot: carry.ple_conv})
         self.pos[slot] = -1  # inactive until the decode reload names it
@@ -1704,6 +1755,8 @@ class Qwen4Generator:
         st = self.state
         nb = int(torch.as_tensor(tokens).shape[0])
         assert nb <= self.B, f"decode batch {nb} > generator B {self.B}"
+        if self.spec is not None and self.spec.res is not None:
+            raise RuntimeError("plain decode while a spec chain stack is resident: route the step through verify()")
         if slot_remap is not None:
             self._remap(slot_remap)
         if len(self.buckets) > 1:
@@ -1720,6 +1773,8 @@ class Qwen4Generator:
                 tok[i], pos[i] = int(toks[i]), p
                 if i in self.fresh and self.fresh[i][0] == p:
                     ctx[i] = self.fresh[i][1]
+                elif i in self.ctx_hint and self.ctx_hint[i][0] == p:
+                    ctx[i] = self.ctx_hint[i][1]
                 elif int(dev_rows[i, HS.S_POS]) == p:  # continuing row: the device's shifted context is right
                     ctx[i] = (int(dev_rows[i, HS.S_CTX0]), int(dev_rows[i, HS.S_CTX1]))
                 else:
@@ -1727,6 +1782,7 @@ class Qwen4Generator:
                                        f"{int(dev_rows[i, HS.S_POS])}, no fresh prefill)")  # fmt: skip
             self._ring_idle(pos, nb)
             self.fresh = {}
+            self.ctx_hint = {}
             if sampling is not None:
                 for i in range(nb):
                     self.book.update(i, sampling.temperature[i], sampling.top_k[i], sampling.top_p[i], sampling.seed[i])

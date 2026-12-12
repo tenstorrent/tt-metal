@@ -106,6 +106,12 @@ FORCE_INLINE void ple2_br() {
     }
     // active rows: bit u (rows >= B count as active); the state rows land in the second gn page (unused until o2)
     uint32_t act = 0xFFFFFFFFu;
+    // C::PCH > 0 (speculative decoding, doc/SPEC_DESIGN.md 3c): per-row ring slots by POSITION, no step counter. One
+    // ring of 18 times per user u = r / PCH: time t lives in slot t % 9 of row u + U * ((t % 18) / 9) (U = B / PCH
+    // users; rows U .. 2U - 1 are spare in a chain stack). 18 >= 9 + K: a rejected draft at time t <= pos0 + K never
+    // overwrites a time >= pos0 + 1 - 9 that the re-run still reads (a 9-slot ring did: F2 18:55Z). Chains of PCH <= 3
+    // rows at consecutive positions never read a time written in the same step (taps t - 3, t - 6, t - 9)
+    [[maybe_unused]] uint32_t prow_pos[C::PCH ? C::B : 1];
     {
         const uint32_t sbuf = pool + (PP::GN + 1) * P32;
         for (uint32_t u = 0; u < C::B; u++) {
@@ -118,17 +124,63 @@ FORCE_INLINE void ple2_br() {
         }
         invalidate_l1_cache();
         for (uint32_t u = 0; u < C::B; u++) {
-            if (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbuf + u * 64)[1] == 0xFFFFFFFFu) {
+            const uint32_t pu = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sbuf + u * 64)[1];
+            if (pu == 0xFFFFFFFFu) {
                 act &= ~(1u << u);
+            }
+            if constexpr (C::PCH > 0) {
+                prow_pos[u] = pu;
             }
         }
     }
+    static_assert(C::PCH <= 3, "PLE per-row ring: chains of <= 3 rows (dilation 3)");
+    constexpr uint32_t PPR = 64 / C::RB;  // 64-B pieces per row per page (piece i = row i % RB)
+    // C::PCH: time t's ring row of row r's user; piece k of page pg -> (page, byte offset)
+    constexpr uint32_t PU = C::PCH ? C::B / C::PCH : 1;
+    static_assert(C::PCH == 0 || 2 * PU <= C::B, "PLE 18-slot ring: needs 2 ring rows per user");
+    [[maybe_unused]] auto head_off = [&](uint32_t r, uint32_t t, uint32_t pg, uint32_t k, uint32_t& hpg) -> uint32_t {
+        const uint32_t hr = r / C::PCH + PU * ((t % 18) / 9);
+        hpg = (hr / C::RB) * C::NQ + pg % C::NQ;
+        return (k * C::RB + hr % C::RB) * 64;
+    };
     // taps h[t-9], h[t-6], h[t-3] = slots c, c + 3, c + 6, one flat page at a time (3 pages, 2 buffers)
     for (uint32_t pg = 0; pg < PP::NR; pg++) {
         cb_reserve_back(C::T_H, 1);
         const uint32_t h = pool + (PP::H + 3 * (pg % 2)) * P32;
-        for (uint32_t i = 0; i < 3; i++) {
-            noc_async_read(ring.get_noc_addr(((c + 3 * i) % 9) * C::NG + s, pg * P32), h + i * P32, P32);
+        if constexpr (C::PCH > 0) {
+            // per active row of this page's half: its taps at slots (t + 3 i) % 9 from the head row's pieces
+            const uint32_t v = pg / C::NQ;
+            for (uint32_t rl = 0; rl < C::RB; rl++) {
+                const uint32_t r = v * C::RB + rl;
+                if (r >= C::B || !((act >> r) & 1)) {
+                    // idle / padding row: zero taps (the counter ring's idle rows read zeros). Stale pool bytes here
+                    // were non-finite at RB 8 and spread to every row (F2 U 2 / B 6, 19:50Z)
+                    for (uint32_t i = 0; i < 3; i++) {
+                        for (uint32_t k = 0; k < PPR; k++) {
+                            volatile tt_l1_ptr uint32_t* z =
+                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h + i * P32 + (k * C::RB + rl) * 64);
+                            for (uint32_t w = 0; w < 16; w++) {
+                                z[w] = 0;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t i = 0; i < 3; i++) {
+                    const uint32_t tt = prow_pos[r] + 18 - 9 + 3 * i;  // time t - 9 + 3 i (+ 18: no wrap below 0)
+                    const uint32_t sl = tt % 9;
+                    for (uint32_t k = 0; k < PPR; k++) {
+                        uint32_t hpg;
+                        const uint32_t off = head_off(r, tt, pg, k, hpg);
+                        noc_async_read(ring.get_noc_addr(sl * C::NG + s, hpg * P32 + off),
+                                       h + i * P32 + (k * C::RB + rl) * 64, 64);  // fmt: skip
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < 3; i++) {
+                noc_async_read(ring.get_noc_addr(((c + 3 * i) % 9) * C::NG + s, pg * P32), h + i * P32, P32);
+            }
         }
         noc_async_read_barrier();
         cb_push_back(C::T_H, 1);
@@ -158,7 +210,22 @@ FORCE_INLINE void ple2_br() {
         const uint32_t src = pool + (PP::GN + pg % 2) * P32;
         constexpr uint32_t RMASK = C::RB >= 32 ? 0xFFFFFFFFu : ((1u << C::RB) - 1);
         const uint32_t rm = (act >> ((pg / C::NQ) * C::RB)) & RMASK;  // this half's rows; piece i = row i % RB
-        if (rm == RMASK) {
+        if constexpr (C::PCH > 0) {
+            // per active row: its gn pieces -> slot t % 9 of the head row's pieces
+            const uint32_t v = pg / C::NQ;
+            for (uint32_t rl = 0; rl < C::RB; rl++) {
+                const uint32_t r = v * C::RB + rl;
+                if (r >= C::B || !((act >> r) & 1)) {
+                    continue;
+                }
+                const uint32_t sl = prow_pos[r] % 9;
+                for (uint32_t k = 0; k < PPR; k++) {
+                    uint32_t hpg;
+                    const uint32_t off = head_off(r, prow_pos[r], pg, k, hpg);
+                    noc_async_write(src + (k * C::RB + rl) * 64, ring.get_noc_addr(sl * C::NG + s, hpg * P32 + off), 64);
+                }
+            }
+        } else if (rm == RMASK) {
             noc_async_write(src, ring.get_noc_addr(c * C::NG + s, pg * P32), P32);
         } else if (rm != 0) {
             for (uint32_t i = 0; i < 64;) {

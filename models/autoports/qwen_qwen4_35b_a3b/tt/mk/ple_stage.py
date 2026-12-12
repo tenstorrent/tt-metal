@@ -263,7 +263,7 @@ class _Glue2(Stage):
                  T_INB=cb["T_INB"], T_GN=cb["T_GN"], RB=lay.RB, T=lay.T, NQ=lay.NQ, HV=lay.HV, NG=lay.NG, TR=b.tr,
                  NWP=pl.nwp, NI=pl.ni, MP=pl.mp, INV_H=f32_bits(1.0 / 2048), EPS_BITS=f32_bits(1e-6),
                  K_SEM=pl.k_sem, V_SEM=pl.v_sem, DONE_SEM=pl.done_sem, SEM_P=pl.sem_p, SUB=int(getattr(pl, "sub", 0)), SIGF=int(getattr(pl, "sigf", 1)),
-                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"], B=lay.B)  # fmt: skip
+                 HW_A=cb["R"], HW_B=cb["R"], HW_OUT=cb["P"], B=lay.B, PCH=pl.pch)  # fmt: skip
         ct = (
             list(ttnn.TensorAccessorArgs(pl.ring).get_compile_time_args())
             + list(ttnn.TensorAccessorArgs(pl.state.t).get_compile_time_args())
@@ -331,16 +331,20 @@ def ring_rows(conv_state: torch.Tensor, pos: int) -> torch.Tensor:
 
 
 def add_ple(b, table: PleTable, state, producer, cores, workers, stream, w: PleWeights, *, wdtype: str = "bf8",
-            glue: str = "sfpu", ring_tiles: int | None = None, gate_debug: bool = False) -> Ple:  # fmt: skip
+            glue: str = "sfpu", ring_tiles: int | None = None, gate_debug: bool = False, chain: int = 0) -> Ple:  # fmt: skip
     """ids + lookup (cores) -> all-gather -> key / value projections -> glue -> r (stream) += PLE out.
     glue "sfpu" (default): on the compute engine of the r cores (workers unused; ple_sfpu.hpp); "dm": the integer
     fixed-point glue on the data movers of the 32 workers (ple.hpp ple_glue).
     ring_tiles: request a deeper weight ring (the builder's ("ring", wdtype) CB on the readers, shrunk to fit L1 at
     build): the readers stream key / value weights while the x path (ids, rows, all-gather) runs (default off).
     gate_debug (sfpu glue): keep the gate in an L1 tensor per r core (pl.gdbg, HV x 4 KB lockstep L1) for read_gate;
-    off in the stack (tests/test_mk_ple.py turns it on for its gate check)."""
+    off in the stack (tests/test_mk_ple.py turns it on for its gate check).
+    chain (sfpu glue): 0 = the batch-uniform ring (step counter); 1..3 = per-row ring slots by position in the chain
+    head's row (speculative verify rows, ple_sfpu.hpp C::PCH; a different ring layout: set_ring_pos)."""
     pl = Ple()
     pl.gate_debug = gate_debug
+    pl.pch = int(chain)
+    assert pl.pch == 0 or glue == "sfpu", "PLE chain mode: sfpu glue only"
     if ring_tiles:
         b.cb(("ring", wdtype), b.readers.cores, wdtype, ring_tiles)
     pl.glue = glue
@@ -566,9 +570,16 @@ def set_ring(pl, rings: list, pos=None):
     B = lay.B
     pos = [pos] * len(rings) if isinstance(pos, int) else list(pos)
     dev = torch.zeros(9, B, 8192)
+    pch = getattr(pl, "pch", 0)
     for u, r in enumerate(rings):
         for k in range(9):
-            dev[k, u] = r[(pos[u] + k) % 9].float()
+            if pch:
+                # chain mode (ple_sfpu.hpp C::PCH): 18-slot ring per user, time t in slot t % 9 of row
+                # u + (B / pch) * ((t % 18) // 9); rings[u] holds times pos - 9 .. pos - 1 (slot time % 9)
+                t = pos[u] - 9 + k
+                dev[t % 9, u + (B // pch) * ((t % 18) // 9)] = r[t % 9].float()
+            else:
+                dev[k, u] = r[(pos[u] + k) % 9].float()
     host = torch.cat([lay.to_flat(dev[k]) for k in range(9)])  # [9 NG, HV NQ 1024]: row = slot NG + core
     h = ttnn.from_torch(host.contiguous(), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                         mesh_mapper=ttnn.ReplicateTensorToMesh(pl.stream.mesh))  # fmt: skip

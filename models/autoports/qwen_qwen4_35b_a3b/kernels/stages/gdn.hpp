@@ -15,6 +15,14 @@
 //          block 0 writes the new conv record (after the exchange: every peer has read the old one); the state tiles
 //          in place; the bf16 output row (NV x 32 values) into row b of the [TR, 1024] output tiles (face-row writes);
 //          SIGNAL_SEM += 1 on each consumer at the end.
+// Slot selector (C::SEL, speculative decoding, doc/SPEC_DESIGN.md D3): rows and state slots are decoupled. sel (int32
+// [1, 32], one 128-B page) holds per row b: bits 0..15 the slot its state / conv record is read from, bits 16..31 the
+// slot it writes (rollback = the next step reads the accepted row's slot: no copies; spec on / off buckets share one
+// slot layout). Chain mode (C::CH > 1, needs SEL): rows come in chains of CH consecutive rows (one user's committed
+// token + CH - 1 drafts); a core runs whole chains (b0 / bstep / nb count chains * CH items in chain units:
+// b = (b0 + (j / CH) bstep) CH + j % CH). Row i > 0 of a chain reads the state row i - 1 wrote (this core's own value
+// block: the writer bumps the local semaphore CHSEM once each item's state is in DRAM; the read slot bits are ignored)
+// and the conv record the reader composed for row i - 1 (CB_CHR, every block).
 // Config C: static constexpr members (see gdn_standalone_cfg.hpp for the list); every fp32 CB the compute unpacks
 // (VEC, CONV, HC, S, VEC2, DELTA, PIN) must be UnpackToDestFp32; DST full sync (8 fp32 tiles).
 #pragma once
@@ -85,6 +93,7 @@ struct GdnRt {
     uint32_t hold_arg0;    // IN_MODE 2: runtime-arg index of the holders' NoC (x, y) pairs
     uint32_t pos_addr;     // C::POS: int32 [1, 32] positions (one 128-B page; -1 = inactive row: no state write)
     uint32_t out_x, out_y;  // OUT_MODE 1: NoC of the core holding the output tiles
+    uint32_t sel_addr;      // C::SEL: int32 [1, 32] per row read slot | write slot << 16 (one 128-B page)
 };
 
 namespace gdn {
@@ -133,6 +142,24 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
     const auto hc_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.hc_addr, HC_PAGE);
     const auto s_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), a.s_addr, TILE32);
     const uint32_t h = a.head;
+    // C::SEL: CB_CHR (no reserve/push) = the record composed for the previous chain row | reader sel | writer sel
+    static_assert(C::CH == 1 || C::SEL, "GDN chain mode needs the slot selector");
+    [[maybe_unused]] uint32_t chr = 0, ch_base = 0;
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* selv = nullptr;
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* chsem = nullptr;
+    if constexpr (C::SEL) {
+        chr = get_write_ptr(C::CB_CHR);
+        const auto sel_acc =
+            TensorAccessor(tensor_accessor::make_interleaved_dspec<C::SEL_DRAM != 0>(), a.sel_addr, 128);
+        noc_async_read(sel_acc.get_noc_addr(0), chr + REC_BYTES, 128);
+        noc_async_read_barrier();
+        selv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chr + REC_BYTES);
+    }
+    if constexpr (C::CH > 1) {
+        chsem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(C::CHSEM));
+        invalidate_l1_cache();
+        ch_base = *chsem;  // the writer bumps it only after this launch's first item (cumulative across launches)
+    }
 
     // trid 2 (covered by the first item's input barrier): head constants, scatter table (host-built,
     // gdn_layout.scatter_table: two 16-bit VEC word offsets per entry, in CB_SCR past the 33 input chunks)
@@ -150,8 +177,18 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
 
     GDN_STAMP_DM(0);
     for (uint32_t j = 0; j < a.nb; j++) {
-        const uint32_t b = a.b0 + j * a.bstep;
+        const uint32_t ci = j % C::CH;
+        const uint32_t b = (a.b0 + (j / C::CH) * a.bstep) * C::CH + ci;
         const uint32_t item = b * NH + h;
+        uint32_t src_it = item;  // the slot this row's state / conv record is read from
+        if constexpr (C::SEL) {
+            if (ci == 0) {
+                src_it = (selv[b] & 0xFFFFu) * NH + h;
+            } else {
+                src_it = (selv[b - 1] >> 16) * NH + h;  // row b - 1's write slot, once the writer has it in DRAM
+                noc_semaphore_wait_min(chsem, ch_base + j);
+            }
+        }
         // trid 1: this core's state tiles (the bulk of the bytes; lands while the inputs are scattered)
         cb_reserve_back(C::CB_S, 4 * NV);
         const uint32_t s_l1 = get_write_ptr(C::CB_S);
@@ -159,7 +196,7 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
             noc_async_read_set_trid(4 + mi);  // per key-tile group: the compute starts pass 1 as each group lands
             for (uint32_t nl = 0; nl < NV; nl++) {
                 noc_async_read(
-                    s_acc.get_noc_addr(item * ST_TILES + mi * 4 + a.blk * NV + nl),
+                    s_acc.get_noc_addr(src_it * ST_TILES + mi * 4 + a.blk * NV + nl),
                     s_l1 + (mi * NV + nl) * TILE32,
                     TILE32);  // fmt: skip
             }
@@ -168,7 +205,11 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
         noc_async_read_set_trid(2);
         cb_reserve_back(C::CB_CONV, 2);
         const uint32_t cv = get_write_ptr(C::CB_CONV);
-        noc_async_read(cv_acc.get_noc_addr(item), cv, REC_BYTES);
+        if (C::CH > 1 && ci != 0) {
+            noc_async_read(self_noc | chr, cv, REC_BYTES);  // the record composed for row b - 1
+        } else {
+            noc_async_read(cv_acc.get_noc_addr(src_it), cv, REC_BYTES);
+        }
         if constexpr (sem_on(C::WAIT_SEM)) {
             if (!waited) {
                 if constexpr (C::IN_MODE >= 1) {  // the (first) holder's semaphore (OutL1 signals the holder), polled
@@ -282,6 +323,13 @@ FORCE_INLINE void gdn_reader(const GdnRt& a) {
             noc_async_write(vec_l1, self_noc | (rw + 24 * 128), 8 * 128);
             noc_async_write(vec_l1 + VV * 128, self_noc | (rw + 32 * 128), 4 * 128);
         }
+        if constexpr (C::CH > 1) {
+            // every block: the record row b + 1 starts from (the previous one was read into cv above: trid 2 landed)
+            noc_async_write(cv + 12 * 128, self_noc | chr, 24 * 128);
+            noc_async_write(vec_l1, self_noc | (chr + 24 * 128), 8 * 128);
+            noc_async_write(vec_l1 + VV * 128, self_noc | (chr + 32 * 128), 4 * 128);
+            noc_async_write_barrier();
+        }
         cb_push_back(C::CB_VEC, 1);
         cb_push_back(C::CB_CONV, 2);
         GDN_STAMP_DM(2 + 3 * (j & 7));
@@ -330,10 +378,22 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
             noc_async_read_barrier();
             posv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pl);
         }
+        [[maybe_unused]] volatile tt_l1_ptr uint32_t* wsel = nullptr;
+        if constexpr (C::SEL) {
+            const uint32_t wl = get_write_ptr(C::CB_CHR) + REC_BYTES + 128;  // the writer's own copy
+            const auto sel_acc =
+                TensorAccessor(tensor_accessor::make_interleaved_dspec<C::SEL_DRAM != 0>(), a.sel_addr, 128);
+            noc_async_read(sel_acc.get_noc_addr(0), wl, 128);
+            noc_async_read_barrier();
+            wsel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wl);
+        }
         GDN_STAMP_DM(64);
         for (uint32_t j = 0; j < a.nb; j++) {
-            const uint32_t b = a.b0 + j * a.bstep;
-            const uint32_t item = b * NH + a.head;
+            const uint32_t b = (a.b0 + (j / C::CH) * a.bstep) * C::CH + j % C::CH;
+            uint32_t item = b * NH + a.head;  // the slot written (state, conv record)
+            if constexpr (C::SEL) {
+                item = (wsel[b] >> 16) * NH + a.head;
+            }
             bool live = true;
             if constexpr (C::POS) {
                 live = posv[b] != 0xFFFFFFFFu;
@@ -386,6 +446,11 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
                 noc_async_writes_flushed();
                 cb_pop_front(C::CB_ST, NV);
             }
+            if constexpr (C::CH > 1) {
+                // chain: row b + 1 (this core's reader) may now read this row's state from DRAM
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(get_semaphore(C::CHSEM)), 1);
+            }
             cb_wait_front(C::CB_ON, NV);
             const uint32_t rp = get_read_ptr(C::CB_ON);
             for (uint32_t nl = 0; nl < NV; nl++) {
@@ -401,6 +466,9 @@ FORCE_INLINE void gdn_writer(const GdnRt& a) {
             GDN_STAMP_DM(65 + (j & 31));
         }
         noc_async_write_barrier();
+        if constexpr (C::CH > 1) {
+            noc_async_atomic_barrier();
+        }
         GDN_STAMP_DM(127);
     }
     if constexpr (sem_on(C::SIGNAL_SEM)) {

@@ -446,7 +446,8 @@ def _add_ple(b: MkBuilder, stream: GrStream, ple: dict):
         raise ValueError(f"PLE: {len(wk)} free cores, needs {nw} workers + {nc} cores")
     assert wk[: len(stream.cores)] == [tuple(c) for c in stream.cores], "the stream cores lead the PLE workers"
     return add_ple(b, ple["table"], ple["state"], PRODUCER, wk[nw : nw + nc], wk[:nw], stream, ple["w"],
-                   wdtype=ple.get("wdtype", "bf8"), ring_tiles=ple.get("ring_tiles"))  # fmt: skip
+                   wdtype=ple.get("wdtype", "bf8"), ring_tiles=ple.get("ring_tiles"),
+                   chain=ple.get("chain", 0))  # fmt: skip
 
 
 def build_ple_program(mesh, B: int, stream: GrStream, ple: dict, *, probe=True, tiny: bool = False,
@@ -529,7 +530,8 @@ def build_pos_program(mesh, B: int, decode_t, pos_t, *, probe=False, tiny: bool 
 def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: GdnLayerState, *, wdtype="bf8",
                     xp_wdtype="bf8", moe_ids=None, probe=True, gdn_cores: int | None = None,
                     n_router: int = 8, tiny: bool = False, l1_pool: dict | None = None,
-                    ple: dict | None = None, l1_extra=None, pos_t=None) -> LayerHandle:  # fmt: skip
+                    ple: dict | None = None, l1_extra=None, pos_t=None, chain: int = 1,
+                    sel_t=None) -> LayerHandle:  # fmt: skip
     """one program: the whole GDN decode layer (module docstring). stream: the persistent GrStream (its cores must be
     the first glue cores of gr_cores()). moe_ids: stored routed experts (default all 256). ple (layer 1): dict(table=
     PleTable, state=DecodeState, w=PleWeights[, nw=32, ncores=4]): the PLE stage first (r += PLE out), the attention
@@ -575,7 +577,7 @@ def build_gdn_layer(mesh, lw: GdnLayerWeights, B: int, stream: GrStream, st: Gdn
     in_target = o_in.targets[hold[0] if nh > 0 else PRODUCER]  # set by the matvec's setup
     h.gdn = b.add(GdnMk(st.gdn, avail, rec_t=st.rec_t, s_t=st.s_t, in_buf=in_buf, in_core=in_core, in_key="gdn_in",
                         in_target=in_target, out_buf=out_buf, out_core=PRODUCER, out_key="gdn_out",
-                        in_perm=True, pos_t=pos_t))  # fmt: skip
+                        in_perm=True, pos_t=pos_t, chain=chain, sel_t=sel_t))  # fmt: skip
     if nh > 0:
         assert set(hold) <= {tuple(int(v) for v in c) for c in h.gdn.cores}, "the GDN input holders must be GDN cores"
     if guest:
@@ -667,7 +669,7 @@ class QsaLayerWeights:
 def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: dict, *, num_blocks: int,
                     max_blocks: int, max_pos: int, wdtype="bf8", xp_wdtype="bf8", moe_ids=None, probe=True,
                     qsa_cores: int | None = None, n_router: int = 8, tiny: bool = False,
-                    l1_pool: dict | None = None, l1_extra=None) -> LayerHandle:  # fmt: skip
+                    l1_pool: dict | None = None, l1_extra=None, chain: int = 1) -> LayerHandle:  # fmt: skip
     """one program: the whole QSA decode layer: attn GR read -> qkv/indexer projection (fp32 out to the QSA stage's
     core 0 L1) -> QsaMk (x / out in L1) -> o feed -> out_proj -> all-reduce -> GR write -> mlp GR read -> MoE -> GR
     write. qsa_t: QsaStage.alloc tensors (paged caches, block table, positions, rope, constants) of this layer."""
@@ -723,7 +725,8 @@ def build_qsa_layer(mesh, lw: QsaLayerWeights, B: int, stream: GrStream, qsa_t: 
     h.qsa = b.add(QsaMk("qsa", lw.norms, num_blocks=num_blocks, max_blocks=max_blocks, max_pos=max_pos, cores=cores,
                         x=XL1(cores[0], xbuf, tr, sem_key="qsa_x", target=lambda: o_in.targets[cores[0]], ncores=K),
                         out=XL1(PRODUCER, obuf, tr, sem_key="qsa_out"), tensors=qsa_t,
-                        kc_pages=int(os.environ["QMK_QSA_KC"]) if os.environ.get("QMK_QSA_KC") else None))  # fmt: skip
+                        kc_pages=int(os.environ["QMK_QSA_KC"]) if os.environ.get("QMK_QSA_KC") else None,
+                        chain=chain))  # fmt: skip
     xo = b.add(XFeed("o", PRODUCER, 1024, buf=obuf, in_key="qsa_out", in_target=h.qsa.out_target))
     h.xbuf, h.obuf = xbuf, obuf
     _finish_layer(b, h, lw, stream, rd_a, xo, wdtype=wdtype, xp_wdtype=xp_wdtype, moe_ids=moe_ids, n_router=n_router,
