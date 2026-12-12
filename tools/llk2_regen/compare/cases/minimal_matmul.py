@@ -415,8 +415,13 @@ def _build(device, seed, key, in0_shape=None, rowwise_gate=False, scalar=0.75):
         return ts if len(ts) > 1 else ts[0]
 
     def first():
+        # timing.py deallocates what this returns: free the other split outputs here
         out = launch()
-        return out[0] if isinstance(out, (list, tuple)) else out
+        if not isinstance(out, (list, tuple)):
+            return out
+        for o in out[1:]:
+            ttnn.deallocate(o)
+        return out[0]
 
     return {"run": run, "launch": first, "meta": meta, "tolerance_class": "composite"}
 
