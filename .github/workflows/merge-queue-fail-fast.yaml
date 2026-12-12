@@ -1,0 +1,31 @@
+name: "[internal] Merge queue fail-fast"
+# Cancels the calling run. The gate workflows call this when a job that their
+# status check counts has failed in a merge group, so the status check fails at
+# once and the merge queue does not wait for the slowest job to remove the entry.
+
+on:
+  workflow_call:
+    inputs:
+      failed-job:
+        required: true
+        type: string
+        description: "Id of the gate job that failed"
+
+permissions:
+  actions: write
+
+jobs:
+  cancel-run:
+    name: cancel the run
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Cancel this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED_JOB: ${{ inputs.failed-job }}
+        run: |
+          echo "::notice title=merge-queue-fail-fast::'${FAILED_JOB}' did not pass. Cancelling run ${GITHUB_RUN_ID}."
+          # 409 means that the run has already ended.
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/cancel" \
+            || echo "::warning::GitHub did not accept the cancel request"
