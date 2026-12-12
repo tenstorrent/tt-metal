@@ -1,0 +1,68 @@
+{
+ "name": "reduce_op_sum_ones_bf16_d32",
+ "pattern": "reduce_row",
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    128,
+    512
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation"
+  },
+  {
+   "shape": [
+    1,
+    1,
+    32,
+    32
+   ],
+   "dtype": "bfloat16",
+   "dist": "reduce_scaler",
+   "params": {
+    "value": 1.0
+   },
+   "role": "tile"
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/reduce_op.cpp",
+  "named_compile_args": {
+   "group": 2,
+   "n_skip": 0
+  },
+  "defines": {
+   "REDUCE_SUM": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/reduce_op_llk2.cpp",
+  "named_compile_args": {
+   "group": 2,
+   "n_skip": 0,
+   "in0_format": 5,
+   "scaler_format": 5,
+   "prev_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "REDUCE_SUM": "1",
+   "RUNTIME_N": "1",
+   "LLK2_DEST_FP32": "1",
+   "LLK2_MATH_FIDELITY": "4"
+  }
+ },
+ "golden": "(x0[..., :512].float().sum(-1, keepdim=True) * 1.0).expand(*x0.shape[:-1], 32)",
+ "tolerance_class": "reduce"
+}
