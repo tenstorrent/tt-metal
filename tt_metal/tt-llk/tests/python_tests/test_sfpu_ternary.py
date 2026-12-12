@@ -296,6 +296,42 @@ def _run_sfpu_ternary(
     )
 
 
+_LN_PI = 1.1447298858
+
+
+def _lgamma_adjusted_inputs(formats, input_dimensions):
+    """Operands as ttnn.lgamma feeds lgamma_adjusted_tile, plus a golden mirroring the kernel.
+
+    in0 = lgamma(z) with z = 1 - x below 0.5 (the Stirling step's output), in1 = log|sin(pi x)|,
+    in2 = x. The golden repeats the kernel's fp32 arithmetic: x < 0.5 takes ln(pi) - in1 - in0
+    (or the +inf pole), otherwise in0, and an infinite x returns +inf.
+    """
+    torch_format = format_dict[formats.input_format]
+    count = input_dimensions[0] * input_dimensions[1]
+    generator = torch.Generator().manual_seed(0)
+    # Both arms, with x kept off the non-positive integer poles.
+    x = (torch.rand(count, generator=generator, dtype=torch.float64) * 10 - 4).to(
+        torch_format
+    )
+    x64 = x.to(torch.float64)
+    x64 = torch.where((x64 <= 0) & ((x64 - x64.round()).abs() < 0.05), x64 + 0.25, x64)
+    x = x64.to(torch_format)
+    x64 = x.to(torch.float64)
+    z = torch.where(x64 < 0.5, 1.0 - x64, x64)
+    src_A = torch.lgamma(z).to(torch_format)
+    src_B = torch.log(torch.sin(torch.pi * x64).abs()).to(torch_format)
+    src_C = x
+
+    stirling, log_sin, x32 = (t.to(torch.float32) for t in (src_A, src_B, src_C))
+    reflection_adj = torch.tensor(_LN_PI, dtype=torch.float32) - log_sin
+    reflected = torch.where(
+        torch.isinf(reflection_adj), reflection_adj, reflection_adj - stirling
+    )
+    golden = torch.where(x32 < 0.5, reflected, stirling)
+    golden = torch.where(torch.isinf(x32), torch.inf, golden)
+    return src_A, src_B, src_C, golden.to(format_dict[formats.output_format])
+
+
 @parametrize(
     formats=input_output_formats(
         [
@@ -310,7 +346,9 @@ def _run_sfpu_ternary(
         MathOperation.SfpuAddcmul,
         MathOperation.SfpuAddcdiv,
         MathOperation.SfpuLerp,
+        MathOperation.SfpuMac,
         MathOperation.SfpuSnakeBeta,
+        MathOperation.SfpuLgammaAdjusted,
     ],
     input_dimensions=_INPUT_DIMENSIONS,
 )
@@ -322,7 +360,16 @@ def test_sfpu_ternary(formats, dest_acc, mathop, input_dimensions):
     ):
         pytest.skip("Bfp8_b is only supported for addcmul")
 
-    _run_sfpu_ternary(formats, dest_acc, mathop, input_dimensions=input_dimensions)
+    explicit_inputs = None
+    if mathop == MathOperation.SfpuLgammaAdjusted:
+        explicit_inputs = _lgamma_adjusted_inputs(formats, input_dimensions)
+    _run_sfpu_ternary(
+        formats,
+        dest_acc,
+        mathop,
+        input_dimensions=input_dimensions,
+        explicit_inputs=explicit_inputs,
+    )
 
 
 # Newton init must program vConstFloatPrgm0 itself (tt-llk#1701 items 2 and 5).

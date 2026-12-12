@@ -367,6 +367,8 @@ class MathOperation(Enum):
     SfpuLerp = OpSpec("lerp", MathOpType.SFPU_TERNARY)
     SfpuMac = OpSpec("mac", MathOpType.SFPU_TERNARY)
     SfpuSnakeBeta = OpSpec("snake_beta", MathOpType.SFPU_TERNARY)
+    # lgamma_adjusted_tile: reflection step of ttnn.lgamma (SfpuType::lgamma, ternary arm).
+    SfpuLgammaAdjusted = OpSpec("lgamma", MathOpType.SFPU_TERNARY)
 
     # =============================================================================
     # SFPU FLOAT UNARY-WITH-SCALAR BINOPS
