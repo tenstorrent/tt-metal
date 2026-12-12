@@ -38,8 +38,8 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 SDPA_CHUNK = 128
 # Sliding attention takes only 128-token key chunks.
 GLOBAL_SDPA_K_CHUNK = 512
-# Fewer Q chunks leave grid rows to split keys.
-GLOBAL_SDPA_Q_CHUNK = 320
+# 54 packed units fill two 5-row key bands.
+GLOBAL_SDPA_Q_CHUNK = 192
 # ring_joint::kKSplitMaxCount.
 SDPA_MAX_K_SPLITS = 4
 
@@ -115,8 +115,8 @@ class ErgoAttention:
         q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
         if self.is_global:
             q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
-            # Key bands of whole rows of (head, Q chunk) units.
-            units = self.local_heads * -(-seq_len_per_chip // q_chunk)
+            # Key bands of whole rows of units packing the heads' Q rows.
+            units = -(-self.local_heads * seq_len_per_chip // q_chunk)
             k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
         self.sdpa_program = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=sdpa_grid,
