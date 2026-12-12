@@ -1731,7 +1731,7 @@
       timeout: 330
       tier: 1
       release_ready: true
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1772,7 +1772,7 @@
       timeout: 40
       tier: 1
       release_ready: false
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1813,7 +1813,7 @@
       timeout: 75
       tier: 1
       release_ready: false
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
@@ -1929,7 +1929,7 @@
       timeout: 65
       tier: 1
       release_ready: true
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: e2e
 
