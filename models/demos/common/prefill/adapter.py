@@ -138,6 +138,9 @@ class PrefillModelAdapter(ABC):
     # L1_SMALL carve-out at mesh-open time (0 = none). Needed when an op routes
     # its semaphores to L1_SMALL (see routing_use_l1_small_for_semaphores).
     l1_small_size: int = 0
+    # Trace region at mesh-open time for a runtime that captures its own traces (not the runner's capture_trace,
+    # PREFILL_USE_TRACE=1, which sizes it from PREFILL_TRACE_REGION_SIZE). 0 = none.
+    trace_region_size: int = 0
     # Route the MoE routing all-gather's global semaphores to L1_SMALL instead of
     # pinning the main-L1 floor. Requires l1_small_size > 0.
     routing_use_l1_small_for_semaphores: bool = False
@@ -158,6 +161,9 @@ class PrefillModelAdapter(ABC):
     # Stored drafter K layout used when comparing against half-split HF goldens.
     dflash_rope_convention: str = "interleaved"
     supports_mtp: bool = False
+    # Whether the runtime runs MTP on a forward that carries media refs (PREFILL_MEDIA_MAX_REFS > 0 with
+    # PREFILL_MTP_LEVELS > 0): its MTP layer embeds an image position's placeholder id, so the lookahead needs no media.
+    supports_media_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
     supports_tp_shard_kv: bool = False
@@ -422,6 +428,8 @@ ADAPTER_PATHS = {
     # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; selected through K3's stack (adapters/kimi_k3_1.py).
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
+    # Qwen3.5-9B VLM, the FLUX.3 Klein prompt upsampler: one (1, 4) column, GDN state as Snapshot configs.
+    "qwen35_9b_pup": "models.demos.blackhole.qwen36.tt.runners.adapter:Qwen35PupPrefillAdapter",
     # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
     "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4PrefillAdapter",

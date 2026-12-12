@@ -37,9 +37,19 @@ def test_the_descriptor_carries_the_runners_settings():
         "model": {"id": "moonshotai/Kimi-K2.7-Code"},
         "capacity": {"max_slots": 16, "kv_depth": 131072},
         "kv": {"num_layers": 61, "layer_begin": 0, "layer_end": 61, "page_tokens": 32},
-        "prefill": {"chunk_size": 5120, "sp_factor": 8, "max_chunks_per_batch": 2, "num_mtp_tokens": 1},
+        "prefill": {
+            "chunk_size": 5120,
+            "sp_factor": 8,
+            "max_chunks_per_batch": 2,
+            "num_mtp_tokens": 1,
+            "media_mtp": False,
+        },
         "io": {"service_id": "kimi27_prefill", "ack_shm_name": "/tt_prefill_layer_completions_kimi27_prefill"},
     }
+
+
+def test_media_mtp_is_the_adapters_support_for_mtp_with_images():
+    assert model_descriptor.prefill_descriptor(**ARGS, media_mtp=True)["prefill"]["media_mtp"] is True
 
 
 def test_write_replaces_the_file_in_one_rename(tmp_path):

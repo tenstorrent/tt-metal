@@ -331,7 +331,9 @@ def _sparse_kv_cache_format():
     return MlaKvCacheFormat.SCALED_FP8 if SCALED_FP8_KV_CACHE else MlaKvCacheFormat.BF16_RM
 
 
-_TRACE_REGION_SIZE = int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 * 1024)) if USE_TRACE else 0
+_TRACE_REGION_SIZE = (
+    int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 * 1024)) if USE_TRACE else ADAPTER.trace_region_size
+)
 
 assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DFLASH=1 are mutually exclusive"
 assert (
@@ -352,7 +354,9 @@ assert not (
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
     f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
 )
-assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
+assert not (
+    MEDIA_MAX_REFS and MTP_LEVELS and not ADAPTER.supports_media_mtp
+), f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_MTP_LEVELS>0: model {ADAPTER.name!r} does not run MTP on media forwards"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -1807,7 +1811,8 @@ def _write_model_descriptor(service_id: str, ack_shm_name: str) -> None:
         model_id=ADAPTER.hf_model_path,
         max_slots=NUM_USERS,
         kv_depth=MAX_SEQ_LEN,
-        num_layers=NUM_LAYERS,
+        # The KV table's layer extent: the MTP decode levels' rows sit at NUM_LAYERS + k (prefill_producer's check).
+        num_layers=NUM_LAYERS + MTP_DECODE_LEVELS,
         page_tokens=ttnn.TILE_SIZE,
         chunk_size=CHUNK_SIZE,
         sp_factor=_sp,
@@ -1815,6 +1820,7 @@ def _write_model_descriptor(service_id: str, ack_shm_name: str) -> None:
         num_mtp_tokens=MTP_LEVELS,
         service_id=service_id,
         ack_shm_name=ack_shm_name,
+        media_mtp=ADAPTER.supports_media_mtp,
     )
     model_descriptor.write(path, doc)
     logger.info(f"[prefill] model descriptor -> {path}")

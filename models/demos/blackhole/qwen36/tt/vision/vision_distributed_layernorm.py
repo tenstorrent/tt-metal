@@ -35,6 +35,7 @@ class DistributedLayerNorm(LightweightModule):
         weight_dtype=ttnn.bfloat8_b,
         eps: float = 1e-05,
         ccl_topology=ttnn.Topology.Linear,
+        fp32_acc: bool = False,
     ):
         super().__init__()
         self.tt_ccl = tt_ccl
@@ -50,6 +51,7 @@ class DistributedLayerNorm(LightweightModule):
             state_dict_prefix=state_dict_prefix,
             weight_cache_path=weight_cache_path,
             weight_dtype=weight_dtype,
+            fp32_acc=fp32_acc,
         )
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:

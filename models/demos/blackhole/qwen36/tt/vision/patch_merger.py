@@ -94,6 +94,7 @@ class PatchMerger(LightweightModule):
             weight_dtype=ttnn.bfloat16,
             eps=1e-6,  # Qwen3_VLPatchMerger hard-codes this
             ccl_topology=args.ccl_topology(),
+            fp32_acc=args.high_precision,
         )
 
         torch_weight = lambda name: torch.transpose(self.state_dict[f"{state_dict_prefix}.{name}.weight"], -2, -1)
@@ -172,7 +173,9 @@ class PatchMerger(LightweightModule):
             self.w1,
             bias=self.b1,
             activation="gelu",
-            compute_kernel_config=self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=self.args.compute_kernel_config_hifi4
+            if self.args.high_precision
+            else self.args.compute_kernel_config_hifi2_fp16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(x_norm)
@@ -182,7 +185,9 @@ class PatchMerger(LightweightModule):
         w2_partial = ttnn.linear(
             w1_out,
             self.w2,
-            compute_kernel_config=self.args.compute_kernel_config_hifi2_fp16,
+            compute_kernel_config=self.args.compute_kernel_config_hifi4
+            if self.args.high_precision
+            else self.args.compute_kernel_config_hifi2_fp16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(w1_out)
