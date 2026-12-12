@@ -13,7 +13,7 @@
 
 #include <internal/fabric.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
@@ -149,6 +149,10 @@ ProgramDescriptor build_converse_chip_program(
     // Row blocks: two "row block pulled" counters per program core (bumped by the fabric_tx readers on a worker),
     // first among the program's semaphores so their ids are the same on every core.
     const uint32_t slot_tiles = converse_slot_tiles(mesh_plan);
+    // Output tile (h_local, token tile row, column) strides: (1, H/G, T*G, V) per head, or (1, 1, T*G, H/G*V) with the
+    // heads concatenated.
+    const uint32_t head_stride = attrs.concat_heads ? geom.Nt : n * geom.Mt * geom.Nt;
+    const uint32_t row_stride = attrs.concat_heads ? geom.hpc * geom.Nt : geom.Nt;
     std::array<uint32_t, 2> consumed_sems{0, 0};
     if (geom.row_blocks > 1) {
         for (auto& id : consumed_sems) {
@@ -257,12 +261,13 @@ ProgramDescriptor build_converse_chip_program(
     writer.compile_time_args[cv::writer_ct::NT] = geom.Nt;
     writer.compile_time_args[cv::writer_ct::MT_BLOCK] = converse::kMtBlock;
     writer.compile_time_args[cv::writer_ct::HEADS_PER_CHIP] = geom.hpc;
-    writer.compile_time_args[cv::writer_ct::RING_SIZE] = n;
     writer.compile_time_args[cv::writer_ct::OUT_TILE_BYTES] = geom.out_tile_bytes;
     writer.compile_time_args[cv::writer_ct::ROW_BLOCKS] = geom.row_blocks;
     writer.compile_time_args[cv::writer_ct::SLOT_TILES] = slot_tiles;
     writer.compile_time_args[cv::writer_ct::CONSUMED_SEM0] = consumed_sems[0];
     writer.compile_time_args[cv::writer_ct::CONSUMED_SEM1] = consumed_sems[1];
+    writer.compile_time_args[cv::writer_ct::HEAD_STRIDE] = head_stride;
+    writer.compile_time_args[cv::writer_ct::ROW_STRIDE] = row_stride;
     TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
@@ -342,6 +347,8 @@ ProgramDescriptor build_converse_chip_program(
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_ADDRS] = cv::cb::TX_ADDRS;
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_META] = cv::cb::TX_META;
     tx_writer.compile_time_args[cv::tx_writer_ct::MAX_DESTS] = ring_plan.max_dests_per_tx;
+    tx_writer.compile_time_args[cv::tx_writer_ct::HEAD_STRIDE] = head_stride;
+    tx_writer.compile_time_args[cv::tx_writer_ct::ROW_STRIDE] = row_stride;
     TensorAccessorArgs(*output.buffer()).append_to(tx_writer.compile_time_args);
     {
         static_assert(
@@ -486,11 +493,13 @@ WorkloadDescriptor AllToAllMatmulConverseProgramFactory::create_workload_descrip
     const AllToAllMatmulInputs& tensor_args,
     std::vector<Tensor>& outputs,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device()).num_dataflow_buffers();
     TT_FATAL(
-        cv::cb::LAST < hal::get_num_dataflow_buffers(),
+        cv::cb::LAST < num_dataflow_buffers,
         "all_to_all_matmul (converse): circular-buffer id {} exceeds the {} circular buffers of this architecture",
         cv::cb::LAST,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
     TT_FATAL(outputs.size() == 1, "all_to_all_matmul (converse): one output, got {}", outputs.size());
     const Tensor& input = tensor_args.input;
     auto* mesh_device = input.device();

@@ -156,6 +156,11 @@
 #define RAND_SEED 0x12345678u
 #endif
 
+// Per-face iterations of the unary harness; the SFPU_TEST_ITERATIONS template parameter overrides it.
+#ifndef SFPU_TEST_ITERATIONS
+#define SFPU_TEST_ITERATIONS SFPU_ITERATIONS
+#endif
+
 namespace test_utils
 {
 
@@ -2898,6 +2903,7 @@ void init_ternary_sfpu_operation_quasar()
  * @param src1_tile Second operand tile index; the true value for where.
  * @param src2_tile Third operand tile index; the false value for where.
  * @param dst_tile Result tile index, which may alias an input.
+ * @param math_format Dest encoding. Int32 makes where load/store Dest as INT32; other formats and ops ignore it.
  * @tparam vector_mode Faces to process; defaults to the whole tile.
  * @note Call @ref init_ternary_sfpu_operation_quasar for the same op before this function.
  */
@@ -2910,12 +2916,42 @@ template <
     ckernel::trisc::DstTileShape TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x32,
     VectorMode vector_mode                  = VectorMode::RC>
 void call_ternary_sfpu_operation_quasar(
-    const std::uint32_t src0_tile, const std::uint32_t src1_tile, const std::uint32_t src2_tile, const std::uint32_t dst_tile)
+    const std::uint32_t src0_tile,
+    const std::uint32_t src1_tile,
+    const std::uint32_t src2_tile,
+    const std::uint32_t dst_tile,
+    [[maybe_unused]] DataFormat math_format = DataFormat::Float32)
 {
     if constexpr (OPERATION == SfpuType::where)
     {
-        SFPU_TERNARY_CALL_TINY_TILE(
-            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_where, (APPROX, ITERATIONS), src0_tile, src1_tile, src2_tile, dst_tile, vector_mode);
+        if (math_format == DataFormat::Int32)
+        {
+            SFPU_TERNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_where,
+                (DataFormat::Int32, APPROX, ITERATIONS),
+                src0_tile,
+                src1_tile,
+                src2_tile,
+                dst_tile,
+                vector_mode);
+        }
+        else
+        {
+            SFPU_TERNARY_CALL_TINY_TILE(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                TILE_SHAPE,
+                calculate_where,
+                (DataFormat::Float32, APPROX, ITERATIONS),
+                src0_tile,
+                src1_tile,
+                src2_tile,
+                dst_tile,
+                vector_mode);
+        }
     }
     else if constexpr (OPERATION == SfpuType::lerp)
     {

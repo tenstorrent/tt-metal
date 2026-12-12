@@ -77,6 +77,7 @@ def run_all_broadcast_impl(
     tensor_mem_layout=None,
     cluster_axis=None,
     mesh_mapper_config=None,
+    use_l1_small_for_semaphores=False,
 ):
     use_sub_devices = False
     if mesh_mapper_config is None:
@@ -215,6 +216,7 @@ def run_all_broadcast_impl(
                     cluster_axis=cluster_axis,
                     topology=all_broadcast_topology,
                     subdevice_id=worker_sub_device_id,
+                    use_l1_small_for_semaphores=use_l1_small_for_semaphores,
                 )
                 tt_out_tensor_list.append(tt_out_tensors)
 
@@ -239,9 +241,16 @@ def run_all_broadcast_impl(
                     logger.error(f"output mismatch for tensor {i}")
                     passed = False
                     assert eq, f"{i} FAILED: {output}"
+    # Every iteration uses a different input and output buffer, so one entry means that
+    # calls 2..num_iters hit the cache and still produced the right outputs (checked above).
     assert (
-        mesh_device.cache_entries_counter.total == 1 or mesh_device.cache_entries_counter.total == num_iters
-    ), f"Device has {mesh_device.cache_entries_counter.total} program cache entries"
+        mesh_device.cache_entries_counter.total == 1
+    ), f"Expected 1 program cache entry over {num_iters} iterations, got {mesh_device.cache_entries_counter.total}"
+    if use_l1_small_for_semaphores:
+        l1_small_buffers = [
+            buf for buf in ttnn._ttnn.reports.get_buffers(mesh_device) if buf.buffer_type == ttnn.BufferType.L1_SMALL
+        ]
+        assert l1_small_buffers, "use_l1_small_for_semaphores=True but no L1_SMALL buffer is allocated"
     mesh_device.reset_sub_device_stall_group()
     if use_sub_devices:
         mesh_device.clear_loaded_sub_device_manager()
@@ -326,6 +335,44 @@ def test_all_broadcast(
         num_iters=num_iters,
         rand_tensor=True,
         mem_config=mem_config,
+    )
+
+
+@pytest.mark.parametrize(
+    "num_devices, num_links, output_shape, layout, input_dtype",
+    [
+        (8, 1, [1, 1, 32, 1024], ttnn.TILE_LAYOUT, ttnn.bfloat16),
+        (8, 1, [10, 8320], ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("num_iters", [3])
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 512}], indirect=True
+)
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+def test_all_broadcast_l1_small_semaphores(
+    mesh_device,
+    num_devices,
+    num_links,
+    output_shape,
+    layout,
+    input_dtype,
+    num_iters,
+    function_level_defaults,
+):
+    run_all_broadcast_impl(
+        mesh_device,
+        num_devices,
+        output_shape,
+        num_links,
+        input_dtype,
+        layout,
+        function_level_defaults,
+        all_broadcast_topology=ttnn.Topology.Linear,
+        num_iters=num_iters,
+        rand_tensor=True,
+        mem_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
+        use_l1_small_for_semaphores=True,
     )
 
 

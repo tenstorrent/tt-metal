@@ -26,9 +26,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -37,12 +35,9 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
-from op_checks import (  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -53,6 +48,7 @@ from op_checks import (  # noqa: E402
     perf_failure,
     traced_op_device_times,
 )
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -76,10 +72,6 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
-
-    @property
-    def sp_axis(self) -> int:
-        return MESH_SP_AXIS.get(self.mesh, 0)
 
     @property
     def id(self) -> str:
@@ -136,35 +128,40 @@ CASES = [
     BlockCase("glm53", "8x4", 5120, pad=(1000, 4100)),
     BlockCase("kimi_k3", "8x4", 5120, pad=(5120, 5120 + 2000)),
     BlockCase("glm53", "8x4", 5120, chunks=((0, 0, 2560), (1, 300, 2000))),
-    # the 4x4 tray-half stage (#61481): SP on the axis-1 ring, TP on the axis-0 line - the block on the transposed mesh
+    # the 4x4 tray-half stage (#61481): SP on the axis-0 line, TP on the axis-1 ring
     # (Kimi-K3 runs its 4x4 stage on the carve below)
-    BlockCase("glm53", "4x4-sp1", 2560),
-    BlockCase("glm53", "4x4-sp1", 5120),
-    BlockCase("glm53", "4x4-sp1", 5120, pad=(1000, 3100)),
-    BlockCase("glm53", "4x4-sp1", 5120, chunks=((0, 0, 2560), (1, 700, 1900))),
+    BlockCase("glm53", "4x4", 2560),
+    BlockCase("glm53", "4x4", 5120),
+    BlockCase("glm53", "4x4", 5120, pad=(1000, 3100)),
+    BlockCase("glm53", "4x4", 5120, chunks=((0, 0, 2560), (1, 700, 1900))),
     # batching as the 4x4 stage runs it (#63276 / #63937: 2,560-token chunks, PREFILL_FORWARD_TOKENS_BUDGET 5120 /
     # 10240): two full chunks a forward, and four with partial ones (p25 / p50 new-token sizes, a resume mid-slab)
-    BlockCase("glm53", "4x4-sp1", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
-    BlockCase("glm53", "4x4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
-    BlockCase("glm53", "4x4-sp1", 10240),
-    BlockCase("glm53", "4x4-sp1", 2560, pad=(2560, 2560 + 1600)),
+    BlockCase("glm53", "4x4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
+    BlockCase("glm53", "4x4", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
+    BlockCase("glm53", "4x4", 10240),
+    BlockCase("glm53", "4x4", 2560, pad=(2560, 2560 + 1600)),
     # GLM-5.3's 4x4 stage on the [RING, RING] carve (run_subtorus_4x4_tests.sh): forwards of one, two and four full
     # 2,560-token chunks, the packed ones with their metadata words (test_moe_block_host_perf's carve cases)
-    BlockCase("glm53", "xy4-sp1", 2560),
-    BlockCase("glm53", "xy4-sp1", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
-    BlockCase("glm53", "xy4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
+    BlockCase("glm53", "xy4", 2560),
+    BlockCase("glm53", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
+    BlockCase("glm53", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
     # Kimi-K3's 4x4 stage on the same carve: one, two and four full chunks, partial and padded chunks, and a
-    # K3.1-configured carve benchmark (SP=4 on mesh axis 1, one 2,560-token chunk; K3's MoE, the mesh opened with K3.1's
+    # K3.1-configured carve benchmark (one 2,560-token chunk; K3's MoE, the mesh opened with K3.1's
     # L1_SMALL_SIZE) - not a K3.1 runner manifest's stage
-    BlockCase("kimi_k3", "xy4-sp1", 2560),
-    BlockCase("kimi_k3", "xy4-sp1", 5120),
-    BlockCase("kimi_k3", "xy4-sp1", 2560, pad=(3 * 2560, 3 * 2560 + 1500)),
-    BlockCase("kimi_k3", "xy4-sp1", 5120, chunks=((0, 0, 1800), (1, 2560, 5120))),
-    BlockCase("kimi_k3", "xy4-sp1", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
-    BlockCase("kimi_k3", "xy4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
-    BlockCase("kimi_k3", "xy4-sp1", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
-    BlockCase("kimi_k3", "xy4-sp1", 10240),
-    BlockCase("kimi_k3_1", "xy4-sp1", 2560),
+    BlockCase("kimi_k3", "xy4", 2560),
+    BlockCase("kimi_k3", "xy4", 5120),
+    BlockCase("kimi_k3", "xy4", 2560, pad=(3 * 2560, 3 * 2560 + 1500)),
+    BlockCase("kimi_k3", "xy4", 5120, chunks=((0, 0, 1800), (1, 2560, 5120))),
+    BlockCase("kimi_k3", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
+    BlockCase("kimi_k3", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 5120), (2, 5120, 7680), (3, 7680, 10240))),
+    BlockCase("kimi_k3", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
+    BlockCase("kimi_k3", "xy4", 10240),
+    BlockCase("kimi_k3_1", "xy4", 2560),
+    # Mistral Large 4 (one Galaxy, 8x4): the Softmax router and I 6144 (16-column units, a one-expert gate/up ring); a
+    # full chunk and a partial one resumed mid-slab
+    BlockCase("mistral_large_4", "8x4", 5120),
+    BlockCase("minimax_m4", "8x4", 5120),
+    BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
 ]
 
 
@@ -250,12 +247,12 @@ def _real_rows(case: BlockCase, R: int) -> torch.Tensor:
 
 
 def _sp(case: BlockCase, mesh_device) -> int:
-    return tuple(mesh_device.shape)[case.sp_axis]
+    return tuple(mesh_device.shape)[0]
 
 
 def _mesh_dims(case: BlockCase) -> tuple:
     """ShardTensor2dMesh / ConcatMesh2dToTensor dims: tokens (dim 2) over the SP axis, hidden (dim 3) over TP"""
-    return (2, 3) if case.sp_axis == 0 else (3, 2)
+    return (2, 3)
 
 
 # the combine's landing for a landing study run (rings / shared / flat_cores / shared_flat_cores); unset: the planner's.
@@ -276,14 +273,13 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-    opts = MoEBlockFfnOptions(combine_snap=combine_snap, sp_axis=case.sp_axis, combine_landing=landing)
+    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
 
     m = MODELS[case.model]
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
     if case.weights == "weka":
         assert m.weka, f"{m.name}: no Weka weights / goldens in these tests"
-        assert case.sp_axis == 0, "Weka cases: SP on mesh axis 0 (the TtMoe cache's placement)"
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import TRACE_100K, resolve_checkpoint, resolve_trace
 
         trace = resolve_trace(TRACE_100K)
@@ -382,19 +378,22 @@ def test_moe_block_determinism(case, mesh_device, device_params):
 # Each op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id, on a Blackhole Galaxy:
 # (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail) - op_checks.BLOCK_OPS's order.
 BLOCK_US = {
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of port groups by packet headers, mean of 2)
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of deferred relay finishes, mean of 2)
+    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of half-sync DEST, mean of 2)
     "dsv41_flash-8x4-5120": (221.5, 178.7, 687.2, 43.8),
-    "glm53-4x4-sp1-10240": (1068.8, 613.9, 1910.4, 193.2),
-    "glm53-4x4-sp1-2560": (317.3, 182.6, 998.2, 73.1),
-    "glm53-4x4-sp1-5120": (533.4, 323.1, 1158.5, 117.1),
+    "glm53-4x4-10240": (1068.8, 613.9, 1910.4, 193.2),
+    "glm53-4x4-2560": (317.3, 182.6, 998.2, 73.1),
+    "glm53-4x4-5120": (533.4, 323.1, 1158.5, 117.1),
     "glm53-4x4-xy-7680": (625.5, 343.1, 1294.5, 98.6),
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
     # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
     "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (774.7, 446.4, 1382.6, 154.2),
-    "glm53-xy4-sp1-2560": (205.2, 135.3, 871.6, 52.2),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (381.0, 241.7, 970.1, 84.4),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
+    "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
@@ -405,12 +404,15 @@ BLOCK_US = {
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
-    "kimi_k3-xy4-sp1-10240": (1395.5, 357.6, 3163.6, 394.3),
-    "kimi_k3-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1390.6, 379.7, 2875.5, 399.3),
-    "kimi_k3-xy4-sp1-2560": (396.5, 118.0, 2755.0, 127.0),
-    "kimi_k3-xy4-sp1-5120": (695.5, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-sp1-5120-packed-2560@0-2560@2560": (693.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-sp1-2560": (394.5, 115.4, 2308.5, 126.4),
+    "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
+    # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2957.4, 399.3),
+    "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
+    "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
+    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
+    "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
+    "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
@@ -463,7 +465,7 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_perf(case, mesh_device, device_params):
-    if case.mesh == "xy4-sp1":
+    if case.mesh == "xy4":
         require_high_power("[RING, RING] 4x4 MoE block perf")
     run = _setup(case, mesh_device)
     ttnn.deallocate(run())  # (weights, programs)
@@ -562,10 +564,10 @@ LANDING_CHUNKS = {
     "minimax_m3": (2048, 2560, 4096, 5120, 7680, 10240),
 }
 LANDING_MESHES = {
-    "glm53": ("8x4", "4x4-y", "4x4-sp1"),
-    "kimi_k3": ("8x4", "4x4-y", "4x4-sp1"),
-    "dsv41_flash": ("8x4", "4x4-y", "4x4-sp1"),
-    "minimax_m3": ("8x4", "4x4-y", "4x4-sp1", "2x4", "4x2"),
+    "glm53": ("8x4", "4x4-y", "4x4"),
+    "kimi_k3": ("8x4", "4x4-y", "4x4"),
+    "dsv41_flash": ("8x4", "4x4-y", "4x4"),
+    "minimax_m3": ("8x4", "4x4-y", "4x4", "2x4", "4x2"),
 }
 
 
@@ -599,13 +601,12 @@ def test_combine_landing_fit(model, mesh, mesh_device, device_params):
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
     m = MODELS[model]
-    sp_axis = MESH_SP_AXIS.get(mesh, 0)
     no_fit = []
     for chunk in LANDING_CHUNKS[model]:
-        if chunk % (tuple(mesh_device.shape)[sp_axis] * 32):
+        if chunk % (tuple(mesh_device.shape)[0] * 32):
             continue
         for landing in LANDINGS:
-            opts = mbf.MoEBlockFfnOptions(sp_axis=sp_axis, combine_landing=landing)
+            opts = mbf.MoEBlockFfnOptions(combine_landing=landing)
             ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, options=opts)
             tag = f"LANDING {model} {mesh} {chunk} {landing or 'auto'}:"
             try:
@@ -685,13 +686,12 @@ def test_combine_landing_sweep(model, mesh, mesh_device, device_params):
     import gc
 
     m = MODELS[model]
-    sp_axis = MESH_SP_AXIS.get(mesh, 0)
     R, C = tuple(mesh_device.shape)
     sd = m.state_dict(R * C)
     wrong = []
     landings = (None, *LANDING_MODES)
     for chunk in LANDING_CHUNKS[model]:
-        if chunk % (tuple(mesh_device.shape)[sp_axis] * 32):
+        if chunk % (tuple(mesh_device.shape)[0] * 32):
             continue
         case = BlockCase(model, mesh, chunk)
         ref = None  # (the planner's choice's output: round 0 runs it first)
@@ -739,7 +739,7 @@ def test_combine_landing_sweep(model, mesh, mesh_device, device_params):
 # One layer's adapter called at two chunks whose plans pack its weights differently (a model whose calls change chunk):
 # each block must get weights packed for its own plans (TtMoEBlockFfn._packing), so each output is a fresh adapter's at
 # that chunk, bit for bit (the combine's snap: the sums do not depend on the rows' landing order).
-SWITCH_STAGES = {"glm53": ("8x4", "4x4-sp1"), "kimi_k3": ("8x4", "4x4-y", "4x4-sp1")}
+SWITCH_STAGES = {"glm53": ("8x4", "4x4"), "kimi_k3": ("8x4", "4x4-y", "4x4")}
 
 
 @pytest.mark.parametrize(
@@ -757,15 +757,14 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
     m = MODELS[model]
-    sp_axis = MESH_SP_AXIS.get(mesh, 0)
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
     sd = m.state_dict(R * C)
-    chunks = [c for c in LANDING_CHUNKS[model] if c % (tuple(mesh_device.shape)[sp_axis] * 32) == 0]
+    chunks = [c for c in LANDING_CHUNKS[model] if c % (tuple(mesh_device.shape)[0] * 32) == 0]
     keys = {}
     try:
         for chunk in chunks:
-            opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP, sp_axis=sp_axis)
+            opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
             probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
             keys[chunk] = probe._packing(probe._block(chunk))
             logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")

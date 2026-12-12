@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <tuple>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
@@ -32,6 +33,13 @@ struct ChunkingParams {
     uint32_t num_chunks_per_stick;
     uint32_t last_chunk_size;
 };
+
+// Per-stick DFB entry/stride: must cover the reader's `unpadded + misalignment` byte read or it spills
+// into the next ring entry (#57382). May be smaller than the old `round_up(unpadded, 2*align)` and that
+// is fine. Single source of truth for the host stride and the DFB entry so the two cannot drift apart.
+inline uint32_t aligned_stick_stride(uint32_t unpadded_row_size_bytes, uint32_t misalignment, uint32_t alignment) {
+    return tt::round_up(unpadded_row_size_bytes + misalignment, alignment);
+}
 
 inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_slice_runtime_args_rm(
     const Tensor& input_tensor,
@@ -71,17 +79,12 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
         accumulated_total_per_dim[i] = num_total_dim * accumulated_total_per_dim[i - 1];
     }
 
-    const auto props = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
-    auto src_buffer_alignment = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
-    auto dst_buffer_alignment = output_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output_tensor.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
     uint32_t begins_bytes = output_tensor_start[-1] * input_tensor.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
-    uint32_t unpadded_row_size_bytes_offset = tt::round_up(unpadded_row_size_bytes, alignment);
+    uint32_t unpadded_row_size_bytes_offset = aligned_stick_stride(unpadded_row_size_bytes, misalignment, alignment);
 
     // The input base address is a tensor binding, not an argument, so this list is scalars only.
     std::vector<uint32_t> common_reader_kernel_args = {
@@ -185,24 +188,16 @@ SliceDfbSizing compute_dfb_size(
     const Shape& output_tensor_start,
     const uint32_t num_sticks_per_core_group_1,
     const uint32_t num_sticks_per_core_group_2) {
-    const auto props = tt::tt_metal::experimental::get_device_properties(*input.device());
-    auto src_buffer_alignment = input.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
-    auto dst_buffer_alignment = output.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? props.dram_alignment()
-                                    : props.node_local_mem_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = tt::tt_metal::experimental::get_device_properties(*input.device())
+                                    .alignment(output.memory_config().buffer_type());
     const auto single_alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
-    auto alignment = single_alignment;
 
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
 
-    if (misalignment != 0) {
-        alignment *= 2;
-    }
     const uint32_t unpadded_row_size_bytes = output.padded_shape()[-1] * input.element_size();
-    const uint32_t stick_size_aligned = tt::round_up(unpadded_row_size_bytes, alignment);
+    const uint32_t stick_size_aligned = aligned_stick_stride(unpadded_row_size_bytes, misalignment, single_alignment);
 
     const uint32_t l1_budget = ttnn::operations::data_movement::get_max_l1_space(input);
 
@@ -214,18 +209,20 @@ SliceDfbSizing compute_dfb_size(
     };
 
     const bool needs_chunking = (misalignment == 0) && (static_cast<uint64_t>(2u) * stick_size_aligned > l1_budget) &&
-                                (stick_size_aligned > alignment);
-    uint32_t stride_for_merge = tt::round_up(unpadded_row_size_bytes, single_alignment);
+                                (stick_size_aligned > single_alignment);
+    // Must match the host's per-stick stride (`unpadded_row_size_bytes_offset`) so `num_read_per_barrier`
+    // agrees with the kernel's and the DFB ring is sized right (#57382).
+    uint32_t stride_for_merge = stick_size_aligned;
 
     if (needs_chunking) {
         // l1_budget/8 leaves headroom for reader + writer CBs pair-batched (each 4*chunk_size).
         uint32_t max_chunk = std::min<uint32_t>(CHUNK_TARGET_BYTES, static_cast<uint32_t>(l1_budget / 8));
-        max_chunk = (max_chunk / alignment) * alignment;
+        max_chunk = (max_chunk / single_alignment) * single_alignment;
         TT_FATAL(
-            max_chunk >= alignment,
+            max_chunk >= single_alignment,
             "ttnn::slice: L1 budget {} B too small for sub-row chunking (alignment {} B)",
             l1_budget,
-            alignment);
+            single_alignment);
 
         uint32_t num_chunks = (unpadded_row_size_bytes + max_chunk - 1) / max_chunk;
         // Odd num_chunks with nrpb=2 straddles the 4-entry DFB ring on the next stick — try an aligned
@@ -234,10 +231,10 @@ SliceDfbSizing compute_dfb_size(
         if ((num_chunks % nrpb) != 0) {
             const uint32_t target_n = num_chunks + (nrpb - (num_chunks % nrpb));
             uint32_t new_max = unpadded_row_size_bytes / target_n;
-            new_max = (new_max / alignment) * alignment;
+            new_max = (new_max / single_alignment) * single_alignment;
             const uint32_t candidate_num_chunks =
-                (new_max >= alignment) ? (unpadded_row_size_bytes + new_max - 1) / new_max : 0;
-            if (new_max >= alignment && (candidate_num_chunks % nrpb) == 0) {
+                (new_max >= single_alignment) ? (unpadded_row_size_bytes + new_max - 1) / new_max : 0;
+            if (new_max >= single_alignment && (candidate_num_chunks % nrpb) == 0) {
                 max_chunk = new_max;
                 num_chunks = candidate_num_chunks;
             }

@@ -21,18 +21,31 @@ def enabled_program_cache(device):
     device.disable_and_clear_program_cache()
 
 
+# (N, C, H*W, grid_y, grid_x, num_groups). The multi-core cases have fewer batches than core rows, so each
+# batch is split across cores and the receiver kernels merge per-core statistics.
+FP32_LARGE_OFFSET_DRAM_CASES = [
+    pytest.param(1, 64, 32, 1, 1, 1, id="1x1-G1"),
+    pytest.param(1, 64, 32, 1, 1, 2, id="1x1-G2"),
+    pytest.param(1, 256, 1024, 8, 8, 32, id="8x8-N1-G32"),
+    pytest.param(2, 256, 1024, 8, 8, 32, id="8x8-N2-G32"),
+    pytest.param(1, 256, 1024, 4, 8, 32, id="4x8-N1-G32"),
+]
+
+
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
 @pytest.mark.parametrize("has_affine", [False, True], ids=["plain", "affine"])
-@pytest.mark.parametrize("num_groups", [1, 2])
+@pytest.mark.parametrize("N, C, HW, grid_y, grid_x, num_groups", FP32_LARGE_OFFSET_DRAM_CASES)
 @pytest.mark.parametrize(
     "constant",
     [None, 1e38, -1e38, 1e-37, -1e-37],
     ids=["offset", "large_positive", "large_negative", "small_positive", "small_negative"],
 )
-def test_group_norm_fp32_large_offset_DRAM(device, has_affine, num_groups, constant):
+def test_group_norm_fp32_large_offset_DRAM(device, N, C, HW, grid_y, grid_x, num_groups, has_affine, constant):
     """The FP32 finalizer must not truncate x and mean to TF32 before subtraction."""
+    if device.core_grid.y < grid_y or device.core_grid.x < grid_x:
+        pytest.skip(f"device grid too small for {grid_y}x{grid_x}")
+    grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
     torch.manual_seed(7)
-    N, C, HW = 1, 64, 32
     x = 1_000_000.0 + 128.0 * (torch.rand((N, 1, HW, C), dtype=torch.float32) - 0.5)
     if constant is not None:
         x.fill_(constant)
@@ -43,9 +56,17 @@ def test_group_norm_fp32_large_offset_DRAM(device, has_affine, num_groups, const
         # statistics result, not parameter truncation in that later stage.
         bias = bias.to(torch.bfloat16).to(torch.float32)
     if constant is None:
-        reference = torch.nn.functional.group_norm(
-            x.view(N, HW, C).permute(0, 2, 1).reshape(N, C, 1, HW), num_groups, weight=weight, bias=bias
-        ).permute(0, 2, 3, 1)
+        # float64: torch's fp32 group_norm is wrong at this offset for N > 1.
+        reference = (
+            torch.nn.functional.group_norm(
+                x.double().view(N, HW, C).permute(0, 2, 1).reshape(N, C, 1, HW),
+                num_groups,
+                weight=weight.double() if has_affine else None,
+                bias=bias.double() if has_affine else None,
+            )
+            .permute(0, 2, 3, 1)
+            .float()
+        )
     else:
         # Constant populations normalise to zero. Avoid an overflowing CPU
         # statistics reference; affine output must equal beta exactly.
@@ -71,7 +92,7 @@ def test_group_norm_fp32_large_offset_DRAM(device, has_affine, num_groups, const
             C,
             num_groups,
             device,
-            core_grid=ttnn.CoreGrid(y=1, x=1),
+            core_grid=grid,
             return_mask=False,
             dtype=ttnn.float32,
         )
@@ -83,7 +104,7 @@ def test_group_norm_fp32_large_offset_DRAM(device, has_affine, num_groups, const
         weight=gamma,
         bias=beta,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        core_grid=ttnn.CoreGrid(y=1, x=1),
+        core_grid=grid,
         dtype=ttnn.float32,
         compute_kernel_config=compute_kernel_config,
         use_welford=True,
@@ -160,13 +181,26 @@ def test_group_norm_interleaved_l1_replay_respects_occupied_l1(device, enabled_p
     assert device.num_program_cache_entries() == entries_with_replay + 1
 
 
+# (dtype, offset, num_out_blocks, cores_y). The 1e6 offset runs on the multi-core grids only, where the receivers
+# merge statistics, and with one block count to bound the nightly run time.
+STREAMING_STATS_WRAP_CASES = [
+    pytest.param(dtype, offset, num_out_blocks, cores_y, id=f"cores_y={cores_y}-num_out_blocks={num_out_blocks}-{name}")
+    for name, dtype, offset in (
+        ("bf16", ttnn.bfloat16, 0.0),
+        ("fp32", ttnn.float32, 0.0),
+        ("fp32_offset", ttnn.float32, 1_000_000.0),
+    )
+    for num_out_blocks in (13, 17, 73)
+    for cores_y in (1, 4, 8)
+    if offset == 0.0 or (cores_y > 1 and num_out_blocks == 13)
+]
+
+
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
-@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
-@pytest.mark.parametrize("num_out_blocks", [13, 17, 73])
-@pytest.mark.parametrize("cores_y", [1, 4, 8])
+@pytest.mark.parametrize("dtype, offset, num_out_blocks, cores_y", STREAMING_STATS_WRAP_CASES)
 @pytest.mark.parametrize("C, cores_x, groups", [(64, 1, 2), (256, 8, 32)], ids=["strided", "bank_contiguous"])
 def test_group_norm_streaming_stats_wrap_DRAM(
-    device, enabled_program_cache, dtype, num_out_blocks, cores_y, C, cores_x, groups
+    device, enabled_program_cache, dtype, offset, num_out_blocks, cores_y, C, cores_x, groups
 ):
     available_grid = device.compute_with_storage_grid_size()
     if cores_x > available_grid.x or cores_y > available_grid.y:
@@ -192,9 +226,10 @@ def test_group_norm_streaming_stats_wrap_DRAM(
     )
     for seed in (13, 17):
         torch.manual_seed(seed)
-        x = torch.randn((N, C, 1, HW)).to(torch_dtype).float()
-        reference = torch.nn.functional.group_norm(x, groups, weight, bias, eps=1e-5)
-        reference = reference.permute(0, 2, 3, 1).contiguous()
+        x = (offset + torch.randn((N, C, 1, HW))).to(torch_dtype).float()
+        # float64: torch's fp32 group_norm is wrong at a large offset for N > 1.
+        reference = torch.nn.functional.group_norm(x.double(), groups, weight.double(), bias.double(), eps=1e-5)
+        reference = reference.permute(0, 2, 3, 1).contiguous().float()
         input_tensor = ttnn.from_torch(
             x.permute(0, 2, 3, 1).contiguous(),
             dtype=dtype,

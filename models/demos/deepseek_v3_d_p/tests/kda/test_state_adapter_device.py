@@ -103,8 +103,8 @@ def _single_stage_layout(mesh_device, slab, count):
     ]
 
 
-# The meshes K3 runs on: SP on axis 0 of the 8x4 Galaxy and of a 2x4 LoudBox, SP on the axis-1 ring of a 4x4 stage (a
-# Galaxy tray half, run_4x4_stage_tests.sh).
+# The meshes K3 runs on: SP on axis 0 of the 8x4 Galaxy, of a 2x4 LoudBox and of a 4x4 stage (a Galaxy tray half,
+# run_4x4_stage_tests.sh).
 @pytest.mark.parametrize(
     "mesh_device,device_params,sp_axis",
     [
@@ -115,7 +115,7 @@ def _single_stage_layout(mesh_device, slab, count):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=f"mesh-{shape[0]}x{shape[1]}"),
             id=case_id,
         )
-        for shape, sp_axis, case_id in (((8, 4), 0, "8x4"), ((2, 4), 0, "2x4"), ((4, 4), 1, "4x4-sp1"))
+        for shape, sp_axis, case_id in (((8, 4), 0, "8x4"), ((2, 4), 0, "2x4"), ((4, 4), 0, "4x4"))
     ],
     indirect=["mesh_device", "device_params"],
 )

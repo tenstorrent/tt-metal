@@ -15,7 +15,6 @@ device time the op is expected to take there.
 Weights: flat_cases.weight_sets (seeded random, N_W sets round-robin over the experts)."""
 
 import importlib.util
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,12 +23,18 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.moe_block_op_checks import (
+    PERF_RUNS,
+    DeterminismMarker,
+    check_perf,
+    machine,
+    median_us,
+    op_device_times,
+)
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[6]
-sys.path.insert(0, str(HERE.parent))
-from op_checks import PERF_RUNS, DeterminismMarker, check_perf, machine, median_us, op_device_times  # noqa: E402
 
 
 def _load(name, path):
@@ -155,6 +160,12 @@ CASES = [
     # DeepSeek V4.1 Flash
     *(FlatCase("dsv41_flash", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("dsv41_flash", "8x4", 10240, "uniform"),
+    # Mistral Large 4 (I 6144: 6-wide units, a gate/up weight ring of 1.75 experts, column passes) and MiniMax-M4 (H 7168:
+    # an x ring of 28 K-blocks, 5-wide units whose h tiles are shared between cores)
+    *(FlatCase("mistral_large", "8x4", 5120, r) for r in ROUTINGS),
+    FlatCase("mistral_large", "8x4", 10240, "uniform"),
+    *(FlatCase("m4", "8x4", 5120, r) for r in ROUTINGS),
+    FlatCase("m4", "8x4", 10240, "uniform"),
     # the other activations, one case each
     FlatCase("glm53_flash", "8x4", 5120, "uniform"),
     FlatCase("k27", "8x4", 5120, "uniform"),
@@ -306,6 +317,140 @@ def test_flat_expert_short_x_ring(device):
     pytest.skip(
         f"no arena gives a plan with an x ring shorter than its K blocks (arena, K, ring, rows, passes): {tried}"
     )
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_flat_expert_stream_ring(device):
+    """Fractional gate/up weight stream rings (1.75 / 1.5 / 1.25 experts) covering both compute_sub_block (no row
+    passes, M3 at shrunk arenas) and compute_sub_block_in_row_passes (H 3072, I 4096 bf8 with row passes)."""
+    _skip_unless_supported(device)
+    # 1. compute_sub_block with 1.5 and 1.25 stream rings (M3, 24 K blocks)
+    case = FlatCase("m3", "8x4", 5120, "uniform")
+    md = cases.MODELS[case.model]
+    _, _, _, gids, _ = _inputs(case)
+    seen_ratios = set()
+    for arena in (675_000, 600_000):
+        layout = dict(arena_bytes=arena)
+        lay = weights_py.moe_block_utils.flat_routed_expert_plan(
+            device, md["H"], md["I"], len(gids), md["E"], case.chunk, pin=1, layout=weights_py.flat_layout(layout)
+        ).as_dict()
+        k, wring, rp = lay["gate_up_k_blocks"], lay["gate_up_weight_ring_blocks"], lay["gate_up_row_passes"]
+        assert not rp and wring < 2 * k and wring % k != 0, f"expected non-row-pass stream ring at {arena}: {lay}"
+        seen_ratios.add(round(wring / k, 2))
+        logger.info(
+            f"stream ring (compute_sub_block): arena {arena} B, weight ring {wring}/{k} ({wring / k:.2f} experts)"
+        )
+        _check_accuracy(case, device, layout)
+    assert {1.5, 1.25}.issubset(seen_ratios), f"expected 1.5 and 1.25 stream rings, got {seen_ratios}"
+
+    # 2. compute_sub_block_in_row_passes with 1.75 stream ring (H 3072, I 4096, bf8 weights, MT=2 row passes)
+    H, I, E, NG, chunk = 3072, 4096, 8, 64, 512
+    layout_rp = dict(arena_bytes=1_000_000)
+    lay = weights_py.moe_block_utils.flat_routed_expert_plan(
+        device, H, I, E, NG, chunk, weights_bf8=True, pin=1, layout=weights_py.flat_layout(layout_rp)
+    ).as_dict()
+    k, wring, rp, mt = (
+        lay["gate_up_k_blocks"],
+        lay["gate_up_weight_ring_blocks"],
+        lay["gate_up_row_passes"],
+        lay["row_tiles_per_sub_block"],
+    )
+    assert (
+        rp and mt >= 2 and wring < 2 * k and wring % k != 0
+    ), f"expected row-pass stream ring, got rp={rp}, MT={mt}, wring={wring}/{k}"
+    gids = [(NG // E) * e + 1 for e in range(E)]
+    counts = [96, 64, 128, 32, 80, 96, 48, 112]
+    offs = [sum(-(-c // 32) * 32 for c in counts[:e]) for e in range(E)]
+    rows = offs[-1] + -(-counts[-1] // 32) * 32 + 64
+    g = torch.Generator().manual_seed(77)
+    x = torch.zeros(rows, H)
+    c_ = torch.zeros(1, NG, dtype=torch.int32)
+    r_ = torch.zeros(1, NG, dtype=torch.int32)
+    for e, gid in enumerate(gids):
+        x[offs[e] : offs[e] + counts[e]] = torch.randn(counts[e], H, generator=g)
+        c_[0, gid], r_[0, gid] = counts[e], offs[e]
+    wsets = cases.weight_sets(H, I)
+    op = weights_py.FlatRoutedExpert(
+        device,
+        [[wsets[e % cases.N_W] for e in range(E)]],
+        m=chunk,
+        H=H,
+        I=I,
+        gids=[gids],
+        n_global=NG,
+        act="silu",
+        wdtype="bf8",
+        pin=1,
+        layout=layout_rp,
+    )
+    y = op(_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
+    y_host = ttnn.to_torch(y).float()
+    ttnn.deallocate(y)
+    op.close()
+    q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
+    wq = [tuple(q(w) for w in ws) for ws in wsets]
+    worst = 1.0
+    for e, (o, c) in enumerate(zip(offs, counts)):
+        xe = x[o : o + c].to(torch.bfloat16).float()
+        wg, wu, wd = wq[e % cases.N_W]
+        ref = weights_py.act_ref(xe @ wg, xe @ wu, "silu") @ wd
+        ok, pcc = comp_pcc(ref, y_host[o : o + c], PCC)
+        worst = min(worst, float(pcc))
+        assert ok, f"row-pass stream ring expert {e}: pcc {pcc}"
+    logger.info(f"stream ring (row_passes, wring={wring}/{k}, MT={mt}): worst pcc {worst:.5f}")
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_flat_expert_col_pass_x_wrap(device):
+    """Column passes with x_ring_blocks not a multiple of k_blocks (H 4096, I 5120 -> 5-wide units, 16 K blocks in
+    a 24-block x ring): later sub-blocks start mid-ring and non-last passes must wrap x_cb reads."""
+    _skip_unless_supported(device)
+    H, I, E, NG, chunk = 4096, 5120, 4, 32, 512
+    lay = weights_py.moe_block_utils.flat_routed_expert_plan(
+        device, H, I, E, NG, chunk, pin=1, layout=weights_py.flat_layout(None)
+    ).as_dict()
+    k, xring, cp = lay["gate_up_k_blocks"], lay["x_ring_blocks"], lay["gate_up_col_pass_units"]
+    assert (
+        cp != 0 and xring >= k and xring % k != 0
+    ), f"expected column passes with wrapping x ring, got col_pass_units={cp}, x_ring={xring}, k_blocks={k}"
+    gids = [(NG // E) * e + 1 for e in range(E)]
+    counts = [128, 96, 160, 64]
+    offs = [sum(-(-c // 32) * 32 for c in counts[:e]) for e in range(E)]
+    rows = offs[-1] + -(-counts[-1] // 32) * 32 + 64
+    g = torch.Generator().manual_seed(42)
+    x = torch.zeros(rows, H)
+    c_ = torch.zeros(1, NG, dtype=torch.int32)
+    r_ = torch.zeros(1, NG, dtype=torch.int32)
+    for e, gid in enumerate(gids):
+        x[offs[e] : offs[e] + counts[e]] = torch.randn(counts[e], H, generator=g)
+        c_[0, gid], r_[0, gid] = counts[e], offs[e]
+    wsets = cases.weight_sets(H, I)
+    op = weights_py.FlatRoutedExpert(
+        device,
+        [[wsets[e % cases.N_W] for e in range(E)]],
+        m=chunk,
+        H=H,
+        I=I,
+        gids=[gids],
+        n_global=NG,
+        act="silu",
+        pin=1,
+    )
+    y = op(_rm(x, ttnn.bfloat16, device), _rm(c_, ttnn.uint32, device), _rm(r_, ttnn.uint32, device))
+    y_host = ttnn.to_torch(y).float()
+    ttnn.deallocate(y)
+    op.close()
+    q = lambda w: ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)).float()  # noqa: E731
+    wq = [tuple(q(w) for w in ws) for ws in wsets]
+    worst = 1.0
+    for e, (o, c) in enumerate(zip(offs, counts)):
+        xe = x[o : o + c].to(torch.bfloat16).float()
+        wg, wu, wd = wq[e % cases.N_W]
+        ref = weights_py.act_ref(xe @ wg, xe @ wu, "silu") @ wd
+        ok, pcc = comp_pcc(ref, y_host[o : o + c], PCC)
+        worst = min(worst, float(pcc))
+        assert ok, f"col_pass x wrap expert {e}: pcc {pcc}"
+    logger.info(f"col_pass x wrap (x_ring={xring}, k_blocks={k}, col_pass_units={cp}): worst pcc {worst:.5f}")
 
 
 @pytest.mark.timeout(1800)
