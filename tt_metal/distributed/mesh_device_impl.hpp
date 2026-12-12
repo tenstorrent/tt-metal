@@ -450,7 +450,6 @@ public:
 
     bool close() override;
     bool close_impl(MeshDevice* pimpl_wrapper, bool wait_for_peers = true);
-    static void close_remaining_rank_meshes();  // Called before the process exit hook destroys MetalContext.
     static uint64_t close_count();  // MeshDevice closes so far.
     /// A handle that expires when this MeshDevice's devices close: every MeshDevice that holds them, such as a submesh
     /// and its parent, has released them.

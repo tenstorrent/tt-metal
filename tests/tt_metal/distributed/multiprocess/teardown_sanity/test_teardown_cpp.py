@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sanity_common import (  # noqa: E402
+    CONFLICT_DESC,
     DEADLINE_END,
     DEADLINE_HANG,
     THREE_RANK_BINDING,
@@ -28,6 +29,7 @@ from sanity_common import (  # noqa: E402
     ended,
     fault_delivered,
     ttrun_cmd,
+    mpirun_path,
     nonzero,
     rank_checkpoints,
     rank_saw,
@@ -35,7 +37,7 @@ from sanity_common import (  # noqa: E402
     reached,
     run_case as observe_case,
     stopped_at_ttrun,
-    stopped_by,
+    failed_at,
     tore_down,
 )
 
@@ -78,8 +80,9 @@ def test_sigterm_in_a_wait(coll, victim, waiting_rank):
     )
     fault_delivered(r)
     ended(r)
-    stopped_by(r, waiting_rank, "exited with code 143", 143)
-    tore_down(r, ranks=(waiting_rank, 1 - waiting_rank), reason="SIGTERM")
+    failed_at(r, waiting_rank, "exited with code 143", 143)
+    tore_down(r, ranks=(waiting_rank,), code=143)
+    tore_down(r, ranks=(1 - waiting_rank,), reason="uncaught C++ exception", code=1)
     assert r.log.count(f"[rank {waiting_rank}] teardown initiated:") == 1, r.log[-3000:]
     assert "did not complete within 5 s" not in r.log, r.log[-3000:]
     clean(r)
@@ -139,7 +142,7 @@ def test_stop_at_ttrun(sig, command):
 
 def test_sigterm_to_one_rank():
     """SIGTERM to rank 1's pid only (kill, scancel of one task) while it waits: it leaves with 143 without a stop
-    having reached its wrapper, which reports "exited with code 143" and stops the job."""
+    having reached its wrapper. The survivor lets DistributedException escape and requests STOP."""
     r = run_case(
         "cpp_sigterm_one_rank",
         {"PROBE_COLL": "barrier_slow", "PROBE_VICTIM": "0", "PROBE_SLOW_S": "8"},
@@ -148,8 +151,9 @@ def test_sigterm_to_one_rank():
         signal_on_marker="coll_ready",
     )
     ended(r)
-    stopped_by(r, 1, "exited with code 143", 143)
-    tore_down(r)
+    failed_at(r, 1, "exited with code 143", 143)
+    tore_down(r, ranks=(1,), code=143)
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
@@ -169,26 +173,54 @@ def test_sigterm_to_one_rank():
 def test_failure_stops_the_job(scenario, reason, code, command):
     """Rank 1 fails in its own code while rank 0 waits in a barrier: an uncaught exception (the TT_FATAL shape,
     std::terminate), exit(1) (on_exit sees the status), DistributedContext::abort(2). The rank writes the failed
-    word and leaves through teardown with its code; the wrapper stops the job with that reason; rank 0 tears down."""
+    report and exits with its code. Explicit abort requests STOP. Otherwise rank 0 escalates its uncaught peer exit."""
     r = run_case(
         f"cpp_{scenario}", {"PROBE_SCENARIO": scenario, "PROBE_PHASE": "after_open"}, DEADLINE_END, cmd=command()
     )
     ended(r)
-    stopped_by(r, 1, reason, code)
+    failed_at(r, 1, reason, code)
     tore_down(r, ranks=(1,), reason=reason)
-    tore_down(r, ranks=(0,))
+    if scenario == "abort_n":
+        assert "rank 1 requested job-wide STOP" in r.log, r.log[-3000:]
+        tore_down(r, ranks=(0,), code=143)
+    else:
+        tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
+    clean(r)
+
+
+def test_explicit_abort_without_rank_wrapper():
+    """DistributedContext::abort under bare mpirun still invokes MPI_Abort with the requested code."""
+    r = run_case(
+        "cpp_bare_abort",
+        {"PROBE_SCENARIO": "abort_n", "PROBE_PHASE": "after_open"},
+        DEADLINE_END,
+        cmd=[
+            mpirun_path(),
+            "--allow-run-as-root",
+            "--oversubscribe",
+            "--mca",
+            "btl",
+            "self,tcp",
+            "-np",
+            "2",
+            str(PROBE_BIN),
+        ],
+    )
+    ended(r)
+    assert r.exit == 2 and re.search(r"MPI_Abort.*rank 1", r.log, re.I | re.S), r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log, r.log[-3000:]
     clean(r)
 
 
 def test_exit_without_hooks():
-    """Rank 1 _exit(1)s: no hook runs and no teardown line; its wrapper sees the exit and stops the job."""
+    """Rank 1 _exit(1)s: no hook runs. Its wrapper notifies the survivor, which lets DistributedException escape."""
     r = run_case(
         "cpp_exit_nofinalize", {"PROBE_SCENARIO": "exit_nofinalize", "PROBE_PHASE": "after_open"}, DEADLINE_END
     )
     ended(r)
-    stopped_by(r, 1, "exited with code 1", 1)
+    failed_at(r, 1, "exited with code 1", 1)
     assert "[rank 1] teardown initiated" not in r.log, r.log[-3000:]
-    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
@@ -207,22 +239,22 @@ def test_exit_without_hooks():
 )
 def test_death_stops_the_job(scenario, signum, command):
     """Rank 1 dies on a signal (SIGKILL, SIGSEGV, abort(), a SIGINT to its pid: the default disposition for a C++
-    rank): its wrapper stops the job in its place, naming the signal; rank 0 tears down; 128 + the signal."""
+    rank). Its wrapper names the signal and rank 0 tears down after an uncaught DistributedException."""
     r = run_case(
         f"cpp_{scenario}", {"PROBE_SCENARIO": scenario, "PROBE_PHASE": "after_open"}, DEADLINE_END, cmd=command()
     )
     ended(r)
-    stopped_by(r, 1, f"killed by signal {signum}", 128 + signum)
+    failed_at(r, 1, f"killed by signal {signum}", 128 + signum)
     if command is mesh_cmd:
-        rank_saw(r, 0, "close_done")
-    tore_down(r, ranks=(0,))
+        rank_saw(r, 0, "retained_mesh_closed_at_exit")
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
 @pytest.mark.parametrize("command", [context_cmd, mesh_cmd], ids=["context", "mesh"])
 def test_throw_while_peer_in_split(command):
     """Rank 1 throws while rank 0 is inside a communicator split (no non-blocking form in MPI; it runs on a helper
-    thread and is polled): rank 0 leaves it on the SIGTERM and tears down; 1 naming rank 1."""
+    thread and is polled). Rank 0 leaves split with DistributedException and requests STOP."""
     r = run_case(
         "cpp_split_peer_throws",
         {"PROBE_COLL": "split_peer_throws"},
@@ -230,19 +262,17 @@ def test_throw_while_peer_in_split(command):
         cmd=command(),
     )
     ended(r)
-    stopped_by(r, 1, "uncaught C++ exception: injected failure while the peers are in split", 1)
+    failed_at(r, 1, "uncaught C++ exception: injected failure while the peers are in split", 1)
     reached(r, 0, "coll_split_enter")
-    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # a peer's death or exit, delivered to the survivor
 # ---------------------------------------------------------------------------------------------------------------
-def test_peer_dead_ulfm_leaves_as_stopped():
-    """Rank 1 SIGKILLed with ULFM on, so rank 0's barrier sees MPI_ERR_PROC_FAILED: the wait gives the dead rank's
-    wrapper's SIGTERM up to 2 s and rank 0 leaves as a stopped rank (teardown starts on SIGTERM), not as a second failure.
-    """
+def test_peer_dead_ulfm_requests_stop():
+    """A peer death observed through ULFM and the wrapper reaches the survivor only once."""
     r = run_case(
         "cpp_peer_dead_ulfm",
         {"PROBE_COLL": "barrier_dead_peer"},
@@ -250,17 +280,17 @@ def test_peer_dead_ulfm_leaves_as_stopped():
         cmd=context_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
     )
     ended(r)
-    assert re.search(r"\[rank 1\] .*killed by signal 9.*stopping the job \(exit 137\)", r.log), r.log[-3000:]
-    tore_down(r, ranks=(0,), reason="SIGTERM")
-    assert "[rank 0] teardown initiated: uncaught" not in r.log, r.log[-3000:]
+    failed_at(r, 1, "killed by signal 9", 137)
+    rc_contains(r, 0, "DistributedException")
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
 def test_peer_dead_with_its_wrapper_is_named_by_the_survivor():
     """Rank 1 and its wrapper SIGKILLed together (a lost node): no stop line, no SIGTERM. Rank 0's barrier sees
-    MPI_ERR_PROC_FAILED, waits its 2 s for a signal that never comes, then fails on its own naming the dead world
-    rank (MPIX_Comm_get_failed): "world rank(s) 1 gone and no stop reached this rank within 2 s". Its wrapper
-    stops the job; nothing left."""
+    MPI_ERR_PROC_FAILED, waits its 2 s for a signal that never comes, then throws naming the dead world rank
+    (MPIX_Comm_get_failed): "world rank(s) 1 gone and no stop reached this rank within 2 s". Uncaught, that fails
+    rank 0 and its wrapper stops the job; nothing left."""
     r = run_case(
         "cpp_peer_dead_with_wrapper",
         {"PROBE_COLL": "barrier_dead_peer", "PROBE_SCENARIO": "sigkill_with_wrapper"},
@@ -269,7 +299,11 @@ def test_peer_dead_with_its_wrapper_is_named_by_the_survivor():
     )
     ended(r)
     assert "world rank(s) 1 gone and no stop reached this rank within 2 s" in r.log, r.log[-3000:]
-    tore_down(r, ranks=(0,), reason="uncaught C++ exception: MPI_Test failed: world rank(s) 1 gone")
+    tore_down(
+        r,
+        ranks=(0,),
+        reason="uncaught C++ exception: [MPIContext] rank 0: barrier abandoned, MPI_Test failed: world rank(s) 1 gone",
+    )
     clean(r)
 
 
@@ -298,8 +332,8 @@ def test_poll_after_losing_rank_and_wrapper(budget):
 
 
 def test_peer_exit_notify_is_an_exception():
-    """tt-run --on-peer-exit notify: rank 1 exits 1 while rank 0 waits in a receive from it, and the job goes on.
-    Rank 0's wait throws PeerExitError (the SIGUSR1 receiver); the probe catches it (PROBE_ON_ERROR=continue),
+    """rank 1 exits 1 while rank 0 waits in a receive from it, and the job goes on.
+    Rank 0's wait throws DistributedException naming rank 1; the probe catches it (PROBE_ON_ERROR=continue),
     closes and exits 0."""
     r = run_case(
         "cpp_peer_exit_notify",
@@ -310,27 +344,13 @@ def test_peer_exit_notify_is_an_exception():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
-    rc_contains(r, 0, "PeerExitError")
+    rc_contains(r, 0, "DistributedException")
     reached(r, 0, "main_exit")
-    assert "stopping the job" not in r.log, r.log[-3000:]
-    clean(r)
-
-
-def test_peer_exit_notify_without_handler_starts_teardown():
-    """The wrapper sends SIGTERM to a survivor that cannot receive a peer notification."""
-    r = run_case(
-        "cpp_notify_without_handler",
-        {"PROBE_SCENARIO": "exit1", "PROBE_COLL": "barrier_without_notify_handler"},
-        DEADLINE_END,
-        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
-    )
-    ended(r)
-    tore_down(r, ranks=(0,), code=143)
-    assert r.log.count("[rank 0] teardown initiated:") == 1 and "forced (SIGKILL)" not in r.log, r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -346,35 +366,55 @@ def test_peer_exit_notify_survivors_recover(operation):
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     for original, recovered in [(0, 0), (2, 1)]:
         if operation == "recover":
-            rc_contains(r, original, "PeerExitError")
+            rc_contains(r, original, "DistributedException")
         else:
             rank_saw(r, original, "receive_buffer_released")
         rank_saw(r, original, "peer_still_failed_before_shrink")
         rank_saw(r, original, f"recover_size=2 rank={recovered}")
         rank_saw(r, original, "coll_barrier_after_shrink_rc=SUCCESS")
         reached(r, original, "main_exit")
-    assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log and "forced" not in r.log, r.log[-3000:]
     clean(r)
 
 
-def test_uncaught_peer_exit_closes_mesh():
+def test_uncaught_peer_exit_stops_survivor_in_shrink():
+    r = run_case(
+        "cpp_mixed_recovery",
+        {"PROBE_SCENARIO": "sigkill", "PROBE_COLL": "mixed_recovery"},
+        DEADLINE_END,
+        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None),
+    )
+    ended(r)
+    rank_saw(r, 0, "coll_revoke_and_shrink_enter")
+    rank_saw(r, 2, "peer_recovery_revoked")
+    from ttnn.distributed.ttrun import ReportCode
+
+    assert {m.rank for m in rank_checkpoints(r.log, ReportCode.JOB_STOP_REQUESTED)} == {2}, r.log[-4000:]
+    tore_down(r, ranks=(0,), reason="SIGTERM", code=143)
+    assert r.exit == 137 and "origin=rank 1 on " in r.log, r.log[-4000:]
+    assert "job forced down" not in r.log and "forced (SIGKILL)" not in r.log, r.log[-4000:]
+    clean(r)
+
+
+@pytest.mark.parametrize("remote_child", [False, True], ids=["mesh", "with_remote_submesh"])
+def test_uncaught_peer_exit_closes_mesh(remote_child):
     check_uncaught_peer_exit(
-        mesh_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        [*mesh_cmd(), "--submeshes"] if remote_child else mesh_cmd(),
         survivors=(0,),
         reason="uncaught C++ exception",
-        mesh_marker="retained_mesh_closed_at_exit",
+        mesh_marker="remote_child_and_parent_closed_locally" if remote_child else "retained_mesh_closed_at_exit",
     )
 
 
 def test_uncaught_peer_exit_on_both_survivors():
     check_uncaught_peer_exit(
-        context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        context_cmd(binding=THREE_RANK_BINDING, mapping=None),
         survivors=(0, 2),
         reason="uncaught C++ exception",
     )
@@ -403,7 +443,6 @@ def test_sigterm_during_finalize_and_outside_mpi():
 @pytest.mark.parametrize(
     "coll, what, waiting_rank",
     [
-        ("barrier_skip", "barrier", 0),
         ("send_no_recv", "send", 1),
         ("recv_no_send", "recv", 0),
         ("irecv_no_send", "wait", 0),
@@ -422,7 +461,7 @@ def test_operation_timeout_fails_the_rank(coll, what, waiting_rank):
     ended(r)
     reason = f"{what} did not complete within 4 s"
     rc_contains(r, waiting_rank, reason)
-    stopped_by(r, waiting_rank, reason, 1)
+    failed_at(r, waiting_rank, reason, 1)
     tore_down(r, ranks=(waiting_rank,), reason=reason)
     clean(r)
 
@@ -432,8 +471,13 @@ def test_operation_timeout_fails_the_rank(coll, what, waiting_rank):
     [
         ("LatePeerWithinDeadline", {}),
         ("NoDeadlineWithMetalOperationTimeout", {"TT_METAL_OPERATION_TIMEOUT_SECONDS": "0.2"}),
+        ("TwoTimedBarriersInARow", {}),
     ],
-    ids=["slow_collective_is_not_a_timeout", "default_wait_ignores_operation_timeout_env"],
+    ids=[
+        "slow_collective_is_not_a_timeout",
+        "default_wait_ignores_operation_timeout_env",
+        "timed_barriers_leave_nothing_behind",
+    ],
 )
 def test_context_wait_exits_cleanly(gtest, env):
     case = f"DistributedContextWait.{gtest}"
@@ -495,17 +539,32 @@ def test_application_checkpoint():
     clean(r)
 
 
-def test_early_exit0_peer_times_out():
-    """Rank 1 exits 0 while rank 0 enters a barrier (P27: no error anywhere): with the operation timeout set, rank
-    0's barrier gives up and fails the rank; the job ends 1 naming rank 0."""
+@pytest.mark.parametrize("victim, waiting_rank", [(1, 0), (0, 1)], ids=["peer_missing", "root_missing"])
+def test_barrier_timeout_names_the_missing_rank(victim, waiting_rank):
+    """A timed barrier names the rank that never arrived, whichever rank it is, and stops the job like any other
+    timed call: the waiting rank fails with the name, the late rank gets the stop."""
     r = run_case(
-        "cpp_exit0_early",
-        {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"},
+        f"cpp_barrier_timeout_victim{victim}",
+        {"PROBE_COLL": "barrier_skip", "PROBE_VICTIM": str(victim)},
         DEADLINE_END,
         cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
-    stopped_by(r, 0, "barrier did not complete within", 1)
+    reason = f"barrier did not complete within 4 s: rank {victim} never arrived"
+    rc_contains(r, waiting_rank, f"DistributedException: {reason}")
+    failed_at(r, waiting_rank, reason, 1)
+    tore_down(r, ranks=(waiting_rank,), reason=reason)
+    clean(r)
+
+
+def test_early_exit0_peer_times_out():
+    """Rank 1 exits 0 while rank 0 enters a barrier (P27: no error anywhere). Rank 1's wrapper reports it finalizing;
+    rank 0's barrier, which can never complete now, gives up 2 s later naming rank 1, and the uncaught exception
+    fails rank 0: the job ends 1 naming rank 0, with no operation timeout needed."""
+    r = run_case("cpp_exit0_early", {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"}, DEADLINE_END)
+    ended(r)
+    failed_at(r, 0, "barrier abandoned, rank 1 finalizing", 1)
+    assert "did not complete within" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -528,21 +587,20 @@ def test_ctrl_z_pauses_and_resumes():
 
 
 def test_dead_peer_barrier():
-    """Rank 1 is SIGKILLed before a barrier. Its wrapper (tt-run-rank) stops the job in its place: rank 0 leaves the
-    barrier on the SIGTERM, enters teardown, and tt-run returns 137 naming rank 1."""
+    """Rank 1 is SIGKILLed. Rank 0 leaves its barrier with an uncaught DistributedException. tt-run returns 137."""
     r = run_case("dead_peer_barrier", {"PROBE_COLL": "barrier_dead_peer"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
-    tore_down(r, ranks=(0,))
+    failed_at(r, 1, "was killed by signal 9 (SIGKILL)", 137)
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
 def test_dead_peer_recv():
-    """Rank 1 is SIGKILLed before rank 0's recv: rank 0 leaves the recv on the SIGTERM and tears down; 137, rank 1."""
+    """Rank 0 leaves a pending receive when rank 1 dies, then escalates the uncaught DistributedException."""
     r = run_case("dead_peer_recv", {"PROBE_COLL": "recv_dead_peer"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "was killed by signal 9 (SIGKILL)", 137)
-    tore_down(r, ranks=(0,))
+    failed_at(r, 1, "was killed by signal 9 (SIGKILL)", 137)
+    tore_down(r, ranks=(0,), reason="uncaught C++ exception", code=1)
     clean(r)
 
 
@@ -674,7 +732,7 @@ def test_fabric_mismatch():
     r = run_case("cppmesh_fabric_mismatch", {"PROBE_FABRIC_RANK": "1"}, DEADLINE_END, cmd=mesh_cmd())
     ended(r)
     nonzero(r)
-    assert "stopping the job" in r.log, r.log[-3000:]
+    assert "outcome=failed" in r.log and "origin=rank " in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -689,25 +747,23 @@ def test_descriptor_conflict(tmp_path):
     )
     ended(r)
     nonzero(r)
-    assert "stopping the job" in r.log, r.log[-3000:]
+    assert "outcome=failed" in r.log and "origin=rank " in r.log, r.log[-3000:]
     clean(r)
 
 
-def test_survivor_tears_down_ulfm():
-    """Rank 1 SIGKILLed with the mesh open, ULFM on: rank 0's wait sees the error, gives the SIGTERM its moment and
-    leaves as a stopped rank, not as a second failure (its own close is the later teardown step)."""
+def test_caught_peer_exit_allows_local_mesh_close():
+    """The survivor can close its mesh and exit cleanly after catching the peer exception."""
     r = run_case(
-        "cppmesh_survivor_ulfm",
-        {
-            "PROBE_SCENARIO": "sigkill",
-            "PROBE_PHASE": "after_open",
-            "PROBE_ON_ERROR": "continue",
-        },
+        "cppmesh_caught_peer_exit",
+        {"PROBE_SCENARIO": "sigkill", "PROBE_ON_ERROR": "continue"},
         DEADLINE_HANG,
         cmd=mesh_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
     )
     ended(r)
-    tore_down(r, ranks=(0,), reason="SIGTERM")
+    failed_at(r, 1, "killed by signal 9", 137)
+    rc_contains(r, 0, "DistributedException")
+    rank_saw(r, 0, "close_done")
+    assert "requested job-wide STOP" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -730,10 +786,87 @@ def test_abort_core_dump():
         cmd=ttrun_cmd(rank_program=program),
     )
     ended(r)
-    stopped_by(r, 1, "killed by signal 6", 134)
+    failed_at(r, 1, "killed by signal 6", 134)
     # tt-run's own job time (launch to the end of the job), not the harness wall clock, which also counts tt-run's and
     # the ranks' start-up on a loaded runner.
     m = re.search(r"job end: .* elapsed=([0-9.]+)s", r.log)
     assert m, r.log[-2000:]
     assert float(m.group(1)) < 20, f"P8: the aborting rank's core dump held the job for {m.group(1)} s\n{r.log[-2000:]}"
+    clean(r)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# single host: no launcher, no wrapper, the same rank control
+# ---------------------------------------------------------------------------------------------------------------
+SINGLE_HOST_ENV = {"PROBE_VICTIM": "0", "PROBE_MESH_ROWS": "1", "PROBE_MESH_COLS": "1"}
+single_host_cmd = [str(PROBE_BIN), "--mesh"]
+
+
+def _single_host(name, env, **options):
+    """One probe process on its own: SingleHostContext, a 1x1 mock mesh, no launcher and no wrapper."""
+    mock = {"TT_METAL_MOCK_CLUSTER_DESC_PATH": str(ROOT / CONFLICT_DESC)}
+    r = observe_case(name, {**SINGLE_HOST_ENV, **mock, **env}, DEADLINE_END, cmd=single_host_cmd, **options)
+    ended(r)
+    assert "tt-run-rank" not in r.log and "stopping the job" not in r.log, r.log[-3000:]
+    return r
+
+
+def test_single_host_clean():
+    """Alone, the probe opens and closes its mesh and exits 0 with no teardown line."""
+    r = _single_host("single_host_clean", {})
+    assert r.exit == 0 and "teardown initiated" not in r.log, str(r)
+    reached(r, 0, "main_exit")
+    clean(r)
+
+
+@pytest.mark.parametrize(
+    "sig, scenario, code, name",
+    [
+        (signal.SIGTERM, "hang", 143, "SIGTERM"),
+        (signal.SIGINT, "hang", 130, "SIGINT"),
+        (signal.SIGTERM, "shm_hang", 143, "SIGTERM"),
+    ],
+    ids=["sigterm", "ctrl_c", "sigterm_with_shm"],
+)
+def test_single_host_stop(sig, scenario, code, name):
+    """A stop at a single-host C++ process asleep outside any call ends it 1 s later with its teardown line, as the
+    stop thread does for a rank under tt-run; Ctrl-C reaches the same handler. A tracked shm segment (its tracker
+    installs a SIGTERM handler of its own over rank control's) is unlinked first and the signal still arrives."""
+    env = {"PROBE_SCENARIO": "hang"} if scenario == "hang" else {"PROBE_COLL": scenario}
+    # The hang acts 0.3 s after the open and never reaches coll_ready; the shm scenario is a collective.
+    marker, after = ("open_enter", 1.5) if scenario == "hang" else ("coll_ready", 0.5)
+    r = _single_host(f"single_host_{scenario}_{name}", env, rank_signal=(0, sig, after), signal_on_marker=marker)
+    fault_delivered(r)
+    assert r.exit == code, str(r)
+    tore_down(r, ranks=(0,), reason=name, code=code)
+    assert r.log.count("[rank 0] teardown initiated:") == 1, r.log[-3000:]
+    assert r.wall_s < 10, f"the stop took too long: {r}"
+    if scenario == "shm_hang":
+        rank_saw(r, 0, "shm_tracked")
+        assert not [p for p in Path("/dev/shm").glob("tt_probe_*")], "the tracked segment was left behind"
+    clean(r)
+
+
+def test_single_host_stop_requested_unwinds():
+    """An application loop that polls rank_control::stop_requested() claims the stop, closes its mesh and exits
+    143 itself: the stop thread stood down."""
+    r = _single_host(
+        "single_host_stop_poll",
+        {"PROBE_COLL": "stop_poll"},
+        rank_signal=(0, signal.SIGTERM, 0.5),
+        signal_on_marker="coll_ready",
+    )
+    fault_delivered(r)
+    rank_saw(r, 0, "stop_claimed")
+    reached(r, 0, "close_done")
+    tore_down(r, ranks=(0,), reason="SIGTERM", code=143)  # logged by the exit hook, not by the stop thread
+    assert r.exit == 143 and r.log.count("[rank 0] teardown initiated:") == 1, str(r)
+    clean(r)
+
+
+def test_single_host_uncaught_exception():
+    """An uncaught exception in a single-host process is reported by the same terminate handler and ends it 1."""
+    r = _single_host("single_host_throw", {"PROBE_SCENARIO": "throw", "PROBE_PHASE": "after_open"})
+    assert r.exit == 1, str(r)
+    assert "[MPIContext] std::terminate: uncaught exception: injected failure at after_open" in r.log, r.log[-3000:]
     clean(r)
