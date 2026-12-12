@@ -12,6 +12,13 @@
 #include "profiler.h"
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
+#include "params.h"
+
+// ema_tile writes its result to dst + EMA_OUTPUT_TILE_DELTA (1), so each Ema input tile takes two Dest tiles and the
+// output tile is the one packed.
+constexpr bool EMA_LAYOUT = (SFPU_UNARY_OPERATION == SfpuType::ema);
+constexpr std::uint32_t DST_TILE_STRIDE = EMA_LAYOUT ? 2 : 1;
+constexpr std::uint32_t OUT_TILE_OFFSET = EMA_LAYOUT ? 1 : 0;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -35,7 +42,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
@@ -113,7 +120,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t section = 0; section < num_sections; ++section)
                 {
                     const std::uint32_t l1_tile_idx = section * section_tiles;
-                    if constexpr (unpack_to_dest)
+                    if constexpr (unpack_to_dest && EMA_LAYOUT)
+                    {
+                        for (std::uint32_t i = 0; i < section_tiles; ++i)
+                        {
+                            _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx + i, DST_TILE_STRIDE * i /*dst_tile_idx*/, 1 /*num_tiles*/);
+                        }
+                    }
+                    else if constexpr (unpack_to_dest)
                     {
                         _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, section_tiles);
                     }
@@ -162,7 +176,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const Operand& buffer_B             = params.buffer_B;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
@@ -186,7 +200,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (sfpu_pass)
         {
             _llk_math_eltwise_sfpu_init_();
-            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE>();
+            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE, OUT_TILE_OFFSET>();
         }
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
@@ -242,7 +256,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < section_tiles; ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + DST_TILE_STRIDE * i);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -259,7 +273,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             if (i % 2 == 0)
                             {
                                 test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
-                                    DST_INDEX + i /*dst_index*/,
+                                    DST_INDEX + DST_TILE_STRIDE * i /*dst_index*/,
                                     sfpu_in_format,
                                     true /*first*/,
                                     5.0f /*fill_const_value*/,
@@ -275,7 +289,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 APPROX_MODE,
                                 SFPU_TEST_ITERATIONS,
                                 TYPECAST_IN_FORMAT,
-                                TYPECAST_OUT_FORMAT>(DST_INDEX + i, sfpu_in_format);
+                                TYPECAST_OUT_FORMAT>(DST_INDEX + DST_TILE_STRIDE * i, sfpu_in_format);
                         }
                     }
                 }
@@ -316,7 +330,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_Res           = params.buffer_Res;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
@@ -327,7 +341,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
+        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, EMA_LAYOUT ? 1 : section_tiles);
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
         // writes before TILE_LOOP.
@@ -365,7 +379,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
-                _llk_pack_(DST_INDEX, (pass % num_sections) * section_tiles /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                if constexpr (EMA_LAYOUT)
+                {
+                    // Outputs sit between the inputs in Dest, so one tile per pack.
+                    for (std::uint32_t i = 0; i < section_tiles; ++i)
+                    {
+                        _llk_pack_(
+                            DST_INDEX + DST_TILE_STRIDE * i + OUT_TILE_OFFSET, (pass % num_sections) * section_tiles + i /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    }
+                }
+                else
+                {
+                    _llk_pack_(DST_INDEX, (pass % num_sections) * section_tiles /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
