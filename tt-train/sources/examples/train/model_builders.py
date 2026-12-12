@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Callable, Literal, NamedTuple
 
 import ttml
@@ -20,14 +20,24 @@ from ttml.models.nanogpt import NanoGPT, NanoGPTConfig, NanoGPTExperimentalConfi
 from ttml.models.nanogpt.flops import calculate_flops_per_token as _gpt2_flops
 from ttml.models.qwen3 import Qwen3, Qwen3Config, Qwen3RopeScalingConfig
 from ttml.models.qwen3.flops import calculate_flops_per_token as _qwen3_flops
+from ttml.models.qwen3_5 import FSDP_REPLICATE as _QWEN3_5_FSDP_REPLICATE
+from ttml.models.qwen3_5 import Qwen3_5, Qwen3_5Config
+from ttml.models.qwen3_5.flops import calculate_flops_per_token as _qwen3_5_flops
 
-Model = NanoGPT | Llama | DeepSeek | Qwen3
+Model = NanoGPT | Llama | DeepSeek | Qwen3 | Qwen3_5
 
 FLOPS_REGISTRY: dict[str, Callable] = {
     "deepseek": _deepseek_flops,
     "gpt2": _gpt2_flops,
     "llama": _llama_flops,
     "qwen3": _qwen3_flops,
+    "qwen3_5": _qwen3_5_flops,
+}
+
+# Parameters FSDP keeps replicated when device_config.fsdp_replicate_params is not set: ones too small to shard into
+# whole tiles over a mesh axis (Qwen3.5's per-head DeltaNet gates and conv taps).
+FSDP_REPLICATE_DEFAULTS: dict[str, list[str]] = {
+    "qwen3_5": _QWEN3_5_FSDP_REPLICATE,
 }
 
 
@@ -104,7 +114,25 @@ class Qwen3Spec:
     original_context_length: int = 0
 
 
-ModelSpec = GPT2Spec | LlamaSpec | DeepSeekSpec | Qwen3Spec
+@dataclass
+class Qwen3_5Spec:
+    """Qwen3.5 dense: Gated DeltaNet layers with a gated full-attention layer every ``full_attention_interval``."""
+
+    num_groups: int = 4  # KV heads of the gated full attention
+    head_dim: int = 256
+    intermediate_dim: int | None = None
+    theta: float = 10_000_000.0
+    partial_rotary_factor: float = 0.25
+    linear_num_key_heads: int = 16
+    linear_num_value_heads: int = 32
+    linear_key_head_dim: int = 128
+    linear_value_head_dim: int = 128
+    linear_conv_kernel_dim: int = 4
+    full_attention_interval: int = 4
+    rms_norm_eps: float = 1e-6
+
+
+ModelSpec = GPT2Spec | LlamaSpec | DeepSeekSpec | Qwen3Spec | Qwen3_5Spec
 
 
 @dataclass
@@ -346,6 +374,43 @@ def _build_qwen3(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
     )
 
 
+def _parse_qwen3_5(tc: dict) -> Qwen3_5Spec:
+    spec = Qwen3_5Spec()
+    for f in fields(spec):
+        setattr(spec, f.name, tc.get(f.name, getattr(spec, f.name)))
+    return spec
+
+
+def _build_qwen3_5(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
+    if tp_strategy.tensor_parallel or tp_strategy.sequence_parallel:
+        raise ValueError("model_type=qwen3_5 has no tensor- or sequence-parallel path; use FSDP")
+    assert isinstance(cfg.spec, Qwen3_5Spec)
+    spec = cfg.spec
+    return Qwen3_5(
+        Qwen3_5Config(
+            hidden_size=cfg.embedding_dim,
+            intermediate_size=spec.intermediate_dim or _default_mlp_inter_dim(cfg.embedding_dim),
+            num_hidden_layers=cfg.num_blocks,
+            num_attention_heads=cfg.num_heads,
+            num_key_value_heads=spec.num_groups,
+            head_dim=spec.head_dim,
+            rotary_dim=int(spec.head_dim * spec.partial_rotary_factor),
+            linear_num_key_heads=spec.linear_num_key_heads,
+            linear_num_value_heads=spec.linear_num_value_heads,
+            linear_key_head_dim=spec.linear_key_head_dim,
+            linear_value_head_dim=spec.linear_value_head_dim,
+            linear_conv_kernel_dim=spec.linear_conv_kernel_dim,
+            full_attention_interval=spec.full_attention_interval,
+            vocab_size=round_up_to_tile(cfg.vocab_size, 32),
+            max_position_embeddings=cfg.max_sequence_length,
+            rms_norm_eps=spec.rms_norm_eps,
+            rope_theta=spec.theta,
+            runner_type=cfg.runner_type,
+            weight_tying=cfg.weight_tying,
+        )
+    )
+
+
 ParseFn = Callable[[dict], ModelSpec]
 BuildFn = Callable[[ModelConfig, TPStrategy], Model]
 
@@ -362,6 +427,7 @@ MODEL_ADAPTERS: dict[str, ModelAdapter] = {
     "llama": ModelAdapter(_parse_llama, _build_llama),
     "deepseek": ModelAdapter(_parse_deepseek, _build_deepseek),
     "qwen3": ModelAdapter(_parse_qwen3, _build_qwen3),
+    "qwen3_5": ModelAdapter(_parse_qwen3_5, _build_qwen3_5),
 }
 
 
