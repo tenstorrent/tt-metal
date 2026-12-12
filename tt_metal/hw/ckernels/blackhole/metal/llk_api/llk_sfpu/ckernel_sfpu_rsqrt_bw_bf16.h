@@ -48,6 +48,8 @@ inline void calculate_rsqrt_bw_bf16() {
             result = 0.0f;
         }
         v_endif;
+        // DEST holds x as BF16 bits: exponent 7:0, mantissa 14:8, sign 15 (not the encoding's 0x7f80, 0x007f).
+        vUInt raw = dst_reg[d].mode<::sfpi::DataLayout::U16>();
         {
             vFloat x = dst_reg[d];
             vFloat q = x + 0.0f;
@@ -55,7 +57,11 @@ inline void calculate_rsqrt_bw_bf16() {
             v_endif;
             v_if(setsgn(q, 0) == 0.0f) {
                 vFloat infinity = sFloat16b(std::numeric_limits<float>::infinity());
+                // Only the exact -0.0 pattern (sign 15 set, exponent 7:0 and mantissa 14:8 zero)
+                // flips the pole. Negative subnormals flush to zero like +0 and keep its pole.
                 result = -copysgn(infinity, grad);
+                v_if((raw & 0x8000) != 0 && (raw & 0x7fff) == 0) { result = -result; }
+                v_endif;
                 v_if(setsgn(grad, 0) == 0.0f || as<vInt>(setsgn(grad, 0)) > 0x7f800000) {
                     result = std::numeric_limits<float>::quiet_NaN();
                 }
@@ -64,8 +70,6 @@ inline void calculate_rsqrt_bw_bf16() {
             v_endif;
         }
         // An infinite x takes the derivative's limit and a NaN gives NaN.
-        // DEST holds x as BF16 bits: exponent 7:0, mantissa 14:8, sign 15 (not the encoding's 0x7f80, 0x007f).
-        vUInt raw = dst_reg[d].mode<::sfpi::DataLayout::U16>();
         v_if((raw & 0x00ff) == 0x00ff) {
             result = 0.0f;
             v_if(vFloat(dst_reg[d]) < 0.0f) { result = std::numeric_limits<float>::quiet_NaN(); }
