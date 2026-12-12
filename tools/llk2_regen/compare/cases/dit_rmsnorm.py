@@ -32,6 +32,9 @@ from cmp_inputs import generate  # noqa: E402
 H_PER_DEVICE = 2560
 HEADS = 20
 EPS = 1e-6
+# Fabric links of the stats all-gather (traced: 2). REGEN_DIT_LINKS=1 changes only the data movement (forwarders),
+# not the compute kernel's CT args / id.
+LINKS = int(os.environ.get("REGEN_DIT_LINKS", "2"))
 
 
 def _ckc():
@@ -60,12 +63,18 @@ def _to_torch(out, dev, ring):
     return ttnn.to_torch(out)
 
 
-def _norm_case(dev, seed, n, rope, ring):
+def _norm_case(dev, seed, n, rope, ring, nonfinite=False):
     num_dev = dev.get_num_devices() if ring else 1
     mesh_shape = tuple(dev.shape) if ring else (1, 1)
     cols = mesh_shape[1] if ring else 1
     h_total = H_PER_DEVICE * cols
     x_t = generate({"shape": [1, 1, n, h_total], "dist": "activation"}, seed, 0)
+    if nonfinite:
+        # A few rows carry inf / -inf / nan (one element each, on either half of the gathered row): those rows'
+        # 1/rms is 0 or nan on every device of the ring; the other rows must stay finite.
+        x_t[0, 0, 5, 7] = float("inf")
+        x_t[0, 0, 40, h_total - 3] = float("-inf")
+        x_t[0, 0, 100, h_total // 2 + 11] = float("nan")
     w_t = 1.0 + generate({"shape": [1, h_total], "dist": "normal", "params": {"mean": 0.0, "std": 0.1}}, seed, 1)
     if ring:
         shard = ttnn.ShardTensor2dMesh(dev, dims=(None, 3), mesh_shape=mesh_shape)
@@ -95,7 +104,7 @@ def _norm_case(dev, seed, n, rope, ring):
             dev,
             num_heads_per_device=HEADS,
             per_head_norm=False,
-            num_links=2,
+            num_links=LINKS,
             weight=w,
             transformation_mat=kw.get("transformation_mat"),
             rope_cos=kw.get("rope_cos"),
@@ -116,7 +125,7 @@ def _norm_case(dev, seed, n, rope, ring):
             weight=weight,
             compute_kernel_config=_ckc(),
             persistent_output_buffer=stats,
-            num_preferred_links=2 if ring else None,
+            num_preferred_links=LINKS if ring else None,
             **kw,
         )
 
@@ -158,6 +167,14 @@ def ring_norope_512(dev, seed):  # d3a3dae2: its traced shape (16 workers)
 
 def ring_rope_3072(dev, seed):  # 96 tile rows over 64 workers: two rows on some workers (the row loop)
     return _norm_case(dev, seed, 3072, rope=True, ring=True)
+
+
+def ring_nonfinite_rope_512(dev, seed):  # inf / -inf / nan inputs through the ring stats (d3a3dae2's ids + RoPE)
+    return _norm_case(dev, seed, 512, rope=True, ring=True, nonfinite=True)
+
+
+def ring_nonfinite_norope_512(dev, seed):  # d3a3dae2's kernel id with inf / -inf / nan inputs
+    return _norm_case(dev, seed, 512, rope=False, ring=True, nonfinite=True)
 
 
 def ring_rope_512(dev, seed):
