@@ -13,16 +13,35 @@
 #############################################################
 # Version and hash configuration
 # These must match the versions in the main Dockerfile
+#
+# Tools that ship prebuilt binaries carry one hash per architecture. The
+# install scripts pick the right one from TARGETARCH via lib-tool-arch.sh, and
+# fail loudly when a tool publishes nothing for the architecture being built.
 #############################################################
 
+# Declared before the first FROM so the manylinux selection below can use it.
+# BuildKit fills it in: amd64, arm64 or riscv64.
+ARG TARGETARCH
+
 ARG CCACHE_VERSION=4.14
-ARG CCACHE_SHA256=45a91165db7092e67c6208ada03f54700e684c4cd3735f9031de95669ed9272c
+ARG CCACHE_SHA256_AMD64=45a91165db7092e67c6208ada03f54700e684c4cd3735f9031de95669ed9272c
+ARG CCACHE_SHA256_ARM64=8182a7e909a4a453e2b3011de9dafef11fd1bd35364947816e0126e467137dc2
+ARG CCACHE_SHA256_RISCV64=621cc5893602997a1b54c8b1b4da950cf6114c5875765f71d00d8c69d7d3330d
+
+# ccache's S3 remote-storage helper, downloaded by the same install script.
+ARG STORAGE_HELPER_SHA256_AMD64=3ac52edbcbda895c5514f13eac39e6d9a9e2550234b331c8e14050a94b79854c
+ARG STORAGE_HELPER_SHA256_ARM64=5fc05155369b1ba950043df79bcddc1313e09b9df8b6644a5143050ed1bf503f
+ARG STORAGE_HELPER_SHA256_RISCV64=07891a3066b8753adc531eb0e7533234292c7c70f05ac973b8e0d737e2361885
 
 ARG MOLD_VERSION=2.42.0
-ARG MOLD_SHA256=f5ed2f6e31d1ada4f07fe766fe0de7a73104d1c5cdc59086fcecc16a43720b6d
+ARG MOLD_SHA256_AMD64=f5ed2f6e31d1ada4f07fe766fe0de7a73104d1c5cdc59086fcecc16a43720b6d
+ARG MOLD_SHA256_ARM64=3c9a0a3624aac8a2007569ae50c33b3129a0f0ae8bcc974aeee2f8939d295190
+ARG MOLD_SHA256_RISCV64=d6c2ab039f0e84a3231d5b59afef7efeb97a750f9b582a7fdaee98780a2c8f22
 
 ARG DOXYGEN_VERSION=1.16.1
 ARG DOXYGEN_SHA256=a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd
+# Only amd64 has a published binary; every other architecture builds this.
+ARG DOXYGEN_SOURCE_SHA256=201ce33b514ea87cc1697c0dcf829692c2695c1812683a9cc622194b05e263a8
 
 ARG CLANGBUILDANALYZER_VERSION=1.6.0
 ARG CLANGBUILDANALYZER_SHA256=868a8d34ecb9b65da4e5874342062a12c081ce4385c7ddd6ce7d557a0c5c292d
@@ -32,15 +51,27 @@ ARG CLANGBUILDANALYZER_SHA256=868a8d34ecb9b65da4e5874342062a12c081ce4385c7ddd6ce
 ARG IWYU_VERSION=0.24
 ARG IWYU_SHA256=897b4c864a983f493c8efef4a1a9a2d429fd7ead1011f7a41743ed7b6dbe8c2e
 ARG IWYU_LLVM_MAJOR=20
+# Ubuntu release for the architectures that take Clang from the distro archive
+# instead of apt.llvm.org - see the iwyu-builder stages. Named in an ARG so
+# compute-tool-tags.sh folds it into the iwyu hash, since changing it changes
+# the glibc the tool is built against.
+ARG IWYU_DISTRO_UBUNTU_VERSION=24.04
 
 ARG GDB_VERSION=14.2
 ARG GDB_SHA256=2d4dd8061d8ded12b6c63f55e45344881e8226105f4d2a9b234040efa5ce7772
 
 ARG CMAKE_VERSION=4.2.3
-ARG CMAKE_SHA256=5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+ARG CMAKE_SHA256_AMD64=5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+ARG CMAKE_SHA256_ARM64=e529c75f18f27ba27c52b329efe7b1f98dc32ccc0c6d193c7ab343f888962672
+# Kitware publishes no riscv64 binary. Left empty on purpose: install-cmake.sh
+# fails with an explanation rather than installing the wrong architecture.
+# riscv64 has no published binary; it cross-builds from the source tarball.
+ARG CMAKE_SOURCE_SHA256=7efaccde8c5a6b2968bad6ce0fe60e19b6e10701a12fce948c2bf79bac8a11e9
 
 ARG YQ_VERSION=v4.44.6
-ARG YQ_SHA256=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
+ARG YQ_SHA256_AMD64=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
+ARG YQ_SHA256_ARM64=9477ac3cc447b6c083986129e35af8122eb2b938fe55c9c3e40436fb966e5813
+ARG YQ_SHA256_RISCV64=27381654d7ad73f037a5c73f8685c76287186dad24ebdecd8d530508fe56e0ee
 
 # zstd v1.5.7 (commit f8745da6ff1ad1e7bab384bd1f9d742439278e99).
 # SHA256 is for the release source tarball zstd-1.5.7.tar.gz, matching the
@@ -79,7 +110,9 @@ ARG UCX_VERSION=1.22.0
 ARG UCX_SHA256=258941cddd14ca60d38c0d31b9b09ec1052c901086841011a498da8b55a3cb24
 
 ARG ORAS_VERSION=1.3.3
-ARG ORAS_SHA256=9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59
+ARG ORAS_SHA256_AMD64=9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59
+ARG ORAS_SHA256_ARM64=ac7156f93a21e903f7ad606c792f3560f17e0cd0e36365634701b1e7cc4e4eca
+ARG ORAS_SHA256_RISCV64=bf87d5d86e92c87e46c5dfbbd52af1e804ba6d2ec9fb44096a3a78e2c1df823e
 
 # Declared before the first FROM so it's usable there. Pinned by digest,
 # not tag, to guard against supply-chain compromise.
@@ -90,6 +123,12 @@ ARG SYFT_SCANNER_DIGEST=sha256:79e7b013cbec16bbb436f312819a49a4a57752b2270c1a933
 # needs) since we control the re-published copy either way.
 ARG DOCKERFILE_FRONTEND_VERSION=1.25
 ARG DOCKERFILE_FRONTEND_DIGEST=sha256:0adf442eae370b6087e08edc7c50b552d80ddf261576f4ebd6421006b2461f12
+
+# Revision of dockerfile/riscv64-wheels-cp312.txt. The manifest pins each wheel
+# by sha256, so this is not a package version - it is the knob that moves the
+# wheelhouse tool tag when the pinned set changes. Bump it whenever that file
+# is edited.
+ARG WHEELHOUSE_VERSION=1
 
 # NOTE: SFPI version/hash are NOT defined here as ARGs.
 # The single source of truth for SFPI version information is:
@@ -104,7 +143,13 @@ ARG DOCKERFILE_FRONTEND_DIGEST=sha256:0adf442eae370b6087e08edc7c50b552d80ddf2615
 
 FROM ubuntu:22.04 AS ccache-builder
 ARG CCACHE_VERSION
-ARG CCACHE_SHA256
+ARG CCACHE_SHA256_AMD64
+ARG CCACHE_SHA256_ARM64
+ARG CCACHE_SHA256_RISCV64
+ARG STORAGE_HELPER_SHA256_AMD64
+ARG STORAGE_HELPER_SHA256_ARM64
+ARG STORAGE_HELPER_SHA256_RISCV64
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
 # Enforce strict error handling: exit on error, unset vars, pipe failures
@@ -113,9 +158,16 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget ca-certificates python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-ccache.sh /tmp/install-ccache.sh
 RUN CCACHE_VERSION=${CCACHE_VERSION} \
-    CCACHE_SHA256=${CCACHE_SHA256} \
+    CCACHE_SHA256_AMD64=${CCACHE_SHA256_AMD64} \
+    CCACHE_SHA256_ARM64=${CCACHE_SHA256_ARM64} \
+    CCACHE_SHA256_RISCV64=${CCACHE_SHA256_RISCV64} \
+    STORAGE_HELPER_SHA256_AMD64=${STORAGE_HELPER_SHA256_AMD64} \
+    STORAGE_HELPER_SHA256_ARM64=${STORAGE_HELPER_SHA256_ARM64} \
+    STORAGE_HELPER_SHA256_RISCV64=${STORAGE_HELPER_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-ccache.sh
 
@@ -132,16 +184,23 @@ COPY --from=ccache-builder /install/ /install/
 # Outputs: /install/bin/mold, /install/lib/mold/...
 #############################################################
 
-FROM alpine:3.19 AS mold-builder
+FROM alpine:3.21 AS mold-builder
 ARG MOLD_VERSION
-ARG MOLD_SHA256
+ARG MOLD_SHA256_AMD64
+ARG MOLD_SHA256_ARM64
+ARG MOLD_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-mold.sh /tmp/install-mold.sh
 RUN MOLD_VERSION=${MOLD_VERSION} \
-    MOLD_SHA256=${MOLD_SHA256} \
+    MOLD_SHA256_AMD64=${MOLD_SHA256_AMD64} \
+    MOLD_SHA256_ARM64=${MOLD_SHA256_ARM64} \
+    MOLD_SHA256_RISCV64=${MOLD_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-mold.sh
 
@@ -158,7 +217,10 @@ COPY --from=mold-builder /install/ /install/
 # Outputs: /install/bin/doxygen
 #############################################################
 
-FROM ubuntu:22.04 AS doxygen-builder
+# doxygen.nl publishes exactly one Linux binary and it is x86_64 - there is no
+# aarch64 or riscv64 build. amd64 takes that binary; everything else compiles
+# the same release from source, so every architecture ends up on one version.
+FROM ubuntu:22.04 AS doxygen-binary
 ARG DOXYGEN_VERSION
 ARG DOXYGEN_SHA256
 
@@ -174,6 +236,28 @@ RUN DOXYGEN_VERSION=${DOXYGEN_VERSION} \
     DOXYGEN_SHA256=${DOXYGEN_SHA256} \
     INSTALL_PREFIX=/install \
     /bin/bash /tmp/install-doxygen.sh
+
+FROM ubuntu:22.04 AS doxygen-source
+ARG DOXYGEN_VERSION
+ARG DOXYGEN_SOURCE_SHA256
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake flex bison python3 \
+    curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dockerfile/scripts/install-doxygen-source.sh /tmp/install-doxygen-source.sh
+RUN DOXYGEN_VERSION=${DOXYGEN_VERSION} \
+    DOXYGEN_SOURCE_SHA256=${DOXYGEN_SOURCE_SHA256} \
+    INSTALL_PREFIX=/install \
+    /bin/bash /tmp/install-doxygen-source.sh
+
+FROM doxygen-binary AS doxygen-builder-amd64
+FROM doxygen-source AS doxygen-builder-arm64
+FROM doxygen-source AS doxygen-builder-riscv64
+FROM doxygen-builder-${TARGETARCH} AS doxygen-builder
 
 FROM scratch AS doxygen
 ARG DOXYGEN_VERSION
@@ -218,7 +302,10 @@ COPY --from=clangbuildanalyzer-builder /install/ /install/
 # Outputs: /install/bin/include-what-you-use, /install/lib/clang/<major>/include
 #############################################################
 
-FROM ubuntu:22.04 AS iwyu-builder
+# Clang comes from apt.llvm.org here, on jammy, so the tool links against
+# glibc 2.35 and runs in both the 22.04 and 24.04 images. apt.llvm.org
+# publishes amd64 and arm64 for jammy and nothing else.
+FROM ubuntu:22.04 AS iwyu-builder-apt-llvm
 ARG IWYU_VERSION
 ARG IWYU_SHA256
 ARG IWYU_LLVM_MAJOR
@@ -241,6 +328,42 @@ RUN IWYU_VERSION=${IWYU_VERSION} \
     IWYU_LLVM_MAJOR=${IWYU_LLVM_MAJOR} \
     INSTALL_PREFIX=/install \
     /bin/bash /tmp/install-iwyu.sh
+
+# apt.llvm.org has no riscv64 for any codename, which is what made this the one
+# tool riscv64 could not build at all. Ubuntu itself ships the same Clang major
+# for riscv64 - noble-updates carries clang-20 1:20.1.2 - so take it from the
+# distro archive, exactly as install_dependencies.sh already does for the image
+# when apt.llvm.org has no repository for a codename.
+#
+# This means noble, because jammy's archive stops at clang-15, so the tool here
+# links against glibc 2.39 and will not run in a 22.04 image. That is safe only
+# because riscv64 images are 24.04: publish-release-image-wrapper.yaml rejects
+# riscv64 on 22.04 outright, since uv publishes no managed Python 3.10 for it.
+# Keep those two facts together - if riscv64 ever gets a 22.04 image, this stage
+# has to change with it.
+FROM ubuntu:${IWYU_DISTRO_UBUNTU_VERSION} AS iwyu-builder-distro-llvm
+ARG IWYU_VERSION
+ARG IWYU_SHA256
+ARG IWYU_LLVM_MAJOR
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    wget ca-certificates cmake build-essential \
+    clang-${IWYU_LLVM_MAJOR} libclang-${IWYU_LLVM_MAJOR}-dev llvm-${IWYU_LLVM_MAJOR}-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dockerfile/scripts/install-iwyu.sh /tmp/install-iwyu.sh
+RUN IWYU_VERSION=${IWYU_VERSION} \
+    IWYU_SHA256=${IWYU_SHA256} \
+    IWYU_LLVM_MAJOR=${IWYU_LLVM_MAJOR} \
+    INSTALL_PREFIX=/install \
+    /bin/bash /tmp/install-iwyu.sh
+
+FROM iwyu-builder-apt-llvm AS iwyu-builder-amd64
+FROM iwyu-builder-apt-llvm AS iwyu-builder-arm64
+FROM iwyu-builder-distro-llvm AS iwyu-builder-riscv64
+FROM iwyu-builder-${TARGETARCH} AS iwyu-builder
 
 FROM scratch AS iwyu
 ARG IWYU_VERSION
@@ -281,22 +404,62 @@ LABEL org.opencontainers.image.version="${GDB_VERSION}"
 COPY --from=gdb-builder /install/ /install/
 
 #############################################################
-# cmake - simple tarball extraction
+# cmake
 # Outputs: /install/bin/cmake, /install/share/cmake-*/, ...
+#
+# Kitware publishes linux-x86_64 and linux-aarch64 binaries and nothing else,
+# so amd64 and arm64 just unpack a tarball. riscv64 has no published build, and
+# Ubuntu's own package is too old to be an answer: 24.04 ships 3.28, and
+# tt-metal's cmake_minimum_required(VERSION 3.25...4.2) would then configure
+# riscv64 under a different policy set than every other architecture. So
+# riscv64 cross-compiles cmake from the same source release the others get a
+# binary of, on the BUILD machine, and ends up on the identical version.
 #############################################################
 
-FROM alpine:3.19 AS cmake-builder
+FROM alpine:3.21 AS cmake-tarball
 ARG CMAKE_VERSION
-ARG CMAKE_SHA256
+ARG CMAKE_SHA256_AMD64
+ARG CMAKE_SHA256_ARM64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-cmake.sh /tmp/install-cmake.sh
 RUN CMAKE_VERSION=${CMAKE_VERSION} \
-    CMAKE_SHA256=${CMAKE_SHA256} \
+    CMAKE_SHA256_AMD64=${CMAKE_SHA256_AMD64} \
+    CMAKE_SHA256_ARM64=${CMAKE_SHA256_ARM64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-cmake.sh
+
+# Cross-build for riscv64. This runs natively on the build machine - nothing
+# riscv64 is ever executed - so it costs a compile, not an emulated one, and
+# only when the cmake version changes.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS cmake-cross
+ARG CMAKE_VERSION
+ARG CMAKE_SOURCE_SHA256
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc-riscv64-linux-gnu g++-riscv64-linux-gnu binutils-riscv64-linux-gnu \
+        cmake ninja-build file ca-certificates curl make \
+    && rm -rf /var/lib/apt/lists/*
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/install-cmake-cross.sh /tmp/install-cmake-cross.sh
+RUN CMAKE_VERSION=${CMAKE_VERSION} \
+    CMAKE_SOURCE_SHA256=${CMAKE_SOURCE_SHA256} \
+    INSTALL_DIR=/install \
+    /bin/bash /tmp/install-cmake-cross.sh
+
+FROM cmake-tarball AS cmake-builder-amd64
+FROM cmake-tarball AS cmake-builder-arm64
+FROM cmake-cross AS cmake-builder-riscv64
+# BuildKit only builds the stages the final target actually reaches, so the
+# cross build is skipped entirely on amd64 and arm64, and the tarball download
+# is skipped on riscv64.
+FROM cmake-builder-${TARGETARCH} AS cmake-builder
 
 FROM scratch AS cmake
 ARG CMAKE_VERSION
@@ -311,16 +474,23 @@ COPY --from=cmake-builder /install/ /install/
 # Outputs: /install/bin/yq
 #############################################################
 
-FROM alpine:3.19 AS yq-builder
+FROM alpine:3.21 AS yq-builder
 ARG YQ_VERSION
-ARG YQ_SHA256
+ARG YQ_SHA256_AMD64
+ARG YQ_SHA256_ARM64
+ARG YQ_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-yq.sh /tmp/install-yq.sh
 RUN YQ_VERSION=${YQ_VERSION} \
-    YQ_SHA256=${YQ_SHA256} \
+    YQ_SHA256_AMD64=${YQ_SHA256_AMD64} \
+    YQ_SHA256_ARM64=${YQ_SHA256_ARM64} \
+    YQ_SHA256_RISCV64=${YQ_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-yq.sh
 
@@ -337,15 +507,39 @@ COPY --from=yq-builder /install/ /install/
 # Outputs: /install/bin/zstd, /install/lib/libzstd.*, /install/include/...
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS zstd-builder
+#############################################################
+# manylinux base for the ABI-sensitive tools
+#
+# zstd, curl and openmpi are built against manylinux for the architecture being
+# produced, so their ABI matches the wheels shipped beside them. Unreferenced
+# stages are pruned from the build graph, so only the selected one is pulled.
+#
+# riscv64 has no 2_34 image - the manylinux riscv64 baseline starts at 2_39 -
+# so riscv64 builds against a glibc generation newer than the other two.
+#############################################################
+
+FROM quay.io/pypa/manylinux_2_34_x86_64 AS manylinux-amd64
+FROM quay.io/pypa/manylinux_2_34_aarch64 AS manylinux-arm64
+FROM quay.io/pypa/manylinux_2_39_riscv64 AS manylinux-riscv64
+FROM manylinux-${TARGETARCH} AS manylinux-base
+
+FROM manylinux-base AS zstd-builder
 ARG ZSTD_VERSION
 ARG ZSTD_SHA256
 
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Build deps matching manylinux (AlmaLinux 9) for ABI compatibility
 RUN dnf install -y \
@@ -381,7 +575,7 @@ COPY --from=zstd-builder /install/ /install/
 # on both destinations with "version `OPENSSL_3.2.0' not found".
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS curl-builder
+FROM manylinux-base AS curl-builder
 ARG CURL_VERSION
 ARG CURL_SHA256
 ARG OPENSSL_VERSION
@@ -390,8 +584,16 @@ ARG OPENSSL_SHA256
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Build deps matching manylinux (AlmaLinux 9) for ABI compatibility.
 # perl is required to run OpenSSL's Configure (install-curl.sh builds OpenSSL
@@ -458,11 +660,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy SFPI version info files (single source of truth)
 COPY tt_metal/sfpi-version /tmp/sfpi-version
 COPY tt_metal/sfpi-info.sh /tmp/sfpi-info.sh
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-sfpi.sh /tmp/install-sfpi.sh
 
 # Install SFPI - version/hash are read from sfpi-version file
+ARG TARGETARCH
 RUN SFPI_INFO_SCRIPT=/tmp/sfpi-info.sh \
     SFPI_VERSION_FILE=/tmp/sfpi-version \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-sfpi.sh
 
@@ -480,7 +685,7 @@ COPY --from=sfpi-builder /install/ /install/
 # which produces /opt/openmpi-<tag>-ulfm/ in the final image.
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS openmpi-builder
+FROM manylinux-base AS openmpi-builder-native
 ARG OMPI_VERSION
 ARG OMPI_COMMIT_SHA
 ARG UCX_VERSION
@@ -489,8 +694,16 @@ ARG UCX_SHA256
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Install zstd from the pre-built zstd-builder stage (provides libzstd for OpenMPI)
 COPY --from=zstd-builder /install/ /usr/local/
@@ -542,6 +755,109 @@ RUN OMPI_VERSION=${OMPI_VERSION} \
     INSTALL_DIR=/opt \
     /bin/bash /tmp/install-openmpi.sh
 
+#############################################################
+# OpenMPI, cross-built for riscv64
+#
+# Emulated, this layer took 1h57m on 20 cores - the single most expensive
+# thing in the riscv64 pipeline. Almost none of that is compilation: UCX's
+# and OpenMPI's configure scripts, and OpenMPI's autogen.pl, are thousands of
+# small compile-link-run probes, which is the workload QEMU is worst at.
+#
+# So run the toolchain natively and give it a riscv64 sysroot. The sysroot is
+# assembled by the target distribution's own dnf, in an emulated container,
+# which costs about 45s and is the only emulated step left; the glibc the
+# result is built against is therefore exactly the one the native build used.
+#############################################################
+
+FROM manylinux-riscv64 AS openmpi-sysroot
+# Same repo fix-up as the native builder (see above); Rocky 10 has no baseurl
+# to restore, so this is a no-op there and kept only for symmetry.
+RUN FILES=(/etc/yum.repos.d/*.repo) && \
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
+# The target-side libraries OpenMPI and UCX link against. Headers and
+# libraries only - nothing here is ever executed.
+RUN dnf install -y --setopt=install_weak_deps=False \
+        glibc-devel \
+        hwloc-devel \
+        libevent-devel \
+        numactl-devel \
+        zlib-devel \
+        libibverbs-devel \
+        librdmacm-devel \
+        rdma-core-devel \
+    && dnf clean all
+
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/ubuntu:24.04 AS openmpi-builder-cross
+ARG OMPI_VERSION
+ARG OMPI_COMMIT_SHA
+ARG UCX_VERSION
+ARG UCX_SHA256
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# The cross toolchain plus what autogen.pl and the configure scripts need.
+# No gfortran: MPI's Fortran bindings cannot be configured cross (see
+# install-openmpi.sh), so this build disables them.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        bison \
+        bzip2 \
+        ca-certificates \
+        curl \
+        file \
+        flex \
+        g++-riscv64-linux-gnu \
+        gawk \
+        gcc-riscv64-linux-gnu \
+        git \
+        libtool \
+        m4 \
+        make \
+        perl \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# The sysroot. Rocky keeps /lib and /lib64 as symlinks into /usr, and the
+# dynamic linker is named through /lib, so recreate both or the link step
+# fails with "cannot find /lib/ld-linux-riscv64-lp64d.so.1 inside /sysroot".
+ENV CROSS_SYSROOT=/sysroot
+ENV CROSS_HOST=riscv64-linux-gnu
+COPY --from=openmpi-sysroot /usr/include/ /sysroot/usr/include/
+COPY --from=openmpi-sysroot /usr/lib/ /sysroot/usr/lib/
+COPY --from=openmpi-sysroot /usr/lib64/ /sysroot/usr/lib64/
+RUN ln -s usr/lib /sysroot/lib && ln -s usr/lib64 /sysroot/lib64
+
+# zstd for the target, from the same stage the native builder uses. Landing it
+# under the sysroot's /usr is what lets --sysroot find it without extra flags.
+COPY --from=zstd-builder /install/ /sysroot/usr/
+
+COPY .github/scripts/install-slurm.sh /tmp/install-slurm.sh
+RUN /bin/bash /tmp/install-slurm.sh
+
+COPY dockerfile/scripts/install-ucx.sh /tmp/install-ucx.sh
+RUN UCX_VERSION=${UCX_VERSION} \
+    UCX_SHA256=${UCX_SHA256} \
+    UCX_PREFIX=/opt/openmpi-${OMPI_VERSION}-ulfm \
+    UCX_JOBS=$(nproc) \
+    /bin/bash /tmp/install-ucx.sh
+
+COPY dockerfile/scripts/install-openmpi.sh /tmp/install-openmpi.sh
+RUN OMPI_VERSION=${OMPI_VERSION} \
+    OMPI_COMMIT_SHA=${OMPI_COMMIT_SHA} \
+    UCX_PREFIX=/opt/openmpi-${OMPI_VERSION}-ulfm \
+    INSTALL_DIR=/opt \
+    /bin/bash /tmp/install-openmpi.sh
+
+# amd64 and arm64 have runners of their own, so they build natively and the
+# cross stages above are pruned from their graph.
+FROM openmpi-builder-native AS openmpi-builder-amd64
+FROM openmpi-builder-native AS openmpi-builder-arm64
+FROM openmpi-builder-cross AS openmpi-builder-riscv64
+FROM openmpi-builder-${TARGETARCH} AS openmpi-builder
+
 # Destination path must match consumers: Dockerfile copies /install/ to /opt/, yielding /opt/openmpi-<tag>-ulfm/
 FROM scratch AS openmpi
 ARG OMPI_VERSION
@@ -556,16 +872,28 @@ COPY --from=openmpi-builder /opt/openmpi-${OMPI_VERSION}-ulfm/ /install/openmpi-
 # Outputs: /install/bin/oras
 #############################################################
 
-FROM alpine:3.19 AS oras-builder
+# Pinned to $BUILDPLATFORM: this stage only wgets and unpacks a release
+# binary chosen by TARGETARCH, so there is nothing to gain from emulating it -
+# and the oras image is built for all three platforms at once (see
+# compute-tool-tags.sh), which without this pin would need QEMU for two of
+# them just to run tar.
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS oras-builder
 ARG ORAS_VERSION
-ARG ORAS_SHA256
+ARG ORAS_SHA256_AMD64
+ARG ORAS_SHA256_ARM64
+ARG ORAS_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-oras.sh /tmp/install-oras.sh
 RUN ORAS_VERSION=${ORAS_VERSION} \
-    ORAS_SHA256=${ORAS_SHA256} \
+    ORAS_SHA256_AMD64=${ORAS_SHA256_AMD64} \
+    ORAS_SHA256_ARM64=${ORAS_SHA256_ARM64} \
+    ORAS_SHA256_RISCV64=${ORAS_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-oras.sh
 
@@ -576,6 +904,46 @@ LABEL org.opencontainers.image.description="oras - OCI Registry As Storage CLI"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${ORAS_VERSION}"
 COPY --from=oras-builder /install/ /install/
+
+#############################################################
+# wheelhouse - pinned riscv64 Python wheels for the release venv
+#
+# The ttnn wheel pulls in eight packages with compiled extensions that PyPI
+# has no riscv64 build of. Without this layer the emulated release build
+# compiles every one of them from its sdist; numpy and pandas alone are most
+# of an hour. See dockerfile/riscv64-wheels-cp312.txt for what is pinned and
+# where it comes from.
+#
+# Mirroring a wheel is a download and a checksum, not a build, so every stage
+# here is pinned to $BUILDPLATFORM: this tool layer is never emulated, on any
+# target architecture. amd64 and arm64 install from PyPI as before and get an
+# empty wheelhouse, which keeps the release stage's COPY the same everywhere.
+#
+# Outputs: /install/wheelhouse/*.whl
+#############################################################
+
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS wheelhouse-empty
+RUN mkdir -p /install/wheelhouse
+
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS wheelhouse-mirror
+RUN apk add --no-cache bash curl coreutils findutils
+COPY dockerfile/riscv64-wheels-cp312.txt /tmp/riscv64-wheels-cp312.txt
+COPY dockerfile/scripts/fetch-riscv64-wheels.sh /tmp/fetch-riscv64-wheels.sh
+RUN /bin/bash /tmp/fetch-riscv64-wheels.sh \
+    /tmp/riscv64-wheels-cp312.txt \
+    /install/wheelhouse
+
+FROM wheelhouse-empty AS wheelhouse-builder-amd64
+FROM wheelhouse-empty AS wheelhouse-builder-arm64
+FROM wheelhouse-mirror AS wheelhouse-builder-riscv64
+FROM wheelhouse-builder-${TARGETARCH} AS wheelhouse-builder
+
+FROM scratch AS wheelhouse
+ARG WHEELHOUSE_VERSION
+LABEL org.opencontainers.image.source="https://gitlab.com/api/v4/projects/56254198/packages/pypi/simple"
+LABEL org.opencontainers.image.description="Pinned riscv64 CPython 3.12 wheels mirrored from the RISE package index"
+LABEL org.opencontainers.image.version="${WHEELHOUSE_VERSION}"
+COPY --from=wheelhouse-builder /install/ /install/
 
 #############################################################
 # syft-scanner - BuildKit's SBOM attestation generator image, re-hosted

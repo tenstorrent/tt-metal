@@ -10,6 +10,20 @@ SLURM_URL="https://github.com/SchedMD/slurm/releases/download/slurm-25-11-4-1/${
 SLURM_SHA256="237f515adcb37b99ff6cb3e1fa81691a5f7188e94c3b6b495858b4eaecf6531d"
 SLURM_PREFIX="${SLURM_PREFIX:-/opt/slurm}"
 
+# Cross-compilation. Set CROSS_HOST to a target triple (and CROSS_SYSROOT to a
+# filesystem for it) to build on one architecture for another; leave both unset
+# for an ordinary native build. See the openmpi-builder-cross stage in
+# dockerfile/Dockerfile.tools for why: emulating this build costs hours.
+CROSS_HOST="${CROSS_HOST:-}"
+CROSS_SYSROOT="${CROSS_SYSROOT:-}"
+CONFIGURE_ARGS=()
+if [ -n "${CROSS_HOST}" ]; then
+    [ -n "${CROSS_SYSROOT}" ] || { echo "[ERROR] CROSS_HOST set without CROSS_SYSROOT" >&2; exit 1; }
+    CONFIGURE_ARGS+=(--host="${CROSS_HOST}" --build="$(uname -m)-pc-linux-gnu")
+    export CC="${CROSS_HOST}-gcc --sysroot=${CROSS_SYSROOT}"
+    export LDFLAGS="-L${CROSS_SYSROOT}/usr/lib64 -Wl,-rpath-link,${CROSS_SYSROOT}/usr/lib64 ${LDFLAGS:-}"
+fi
+
 WORKDIR="/tmp/slurm-build"
 rm -rf "${WORKDIR}"
 mkdir -p "${WORKDIR}"
@@ -27,6 +41,7 @@ cd "slurm-${SLURM_VERSION}"
 
 echo "==> Configuring (headers + libs only)..."
 ./configure \
+    "${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}" \
     --prefix="${SLURM_PREFIX}" \
     --disable-debug \
     --disable-x11 \
@@ -54,7 +69,15 @@ cp -a src/api/.libs/libslurm.a   "${SLURM_PREFIX}/lib/" 2>/dev/null || true
 # Guard: ensure libslurm.so has no munge runtime dependency.
 # munge is only needed for Slurm daemon auth — the API library must be clean
 # so that runtime containers without munge can load binaries built against it.
-if ldd "${SLURM_PREFIX}/lib/libslurm.so" 2>/dev/null | grep -q munge; then
+#
+# ldd runs the loader, so it only works on a library for this machine. A cross
+# build reads the same DT_NEEDED entries statically instead.
+if [ -n "${CROSS_HOST}" ]; then
+    NEEDED_CMD=("${CROSS_HOST}-readelf" -d "${SLURM_PREFIX}/lib/libslurm.so")
+else
+    NEEDED_CMD=(ldd "${SLURM_PREFIX}/lib/libslurm.so")
+fi
+if grep -q munge <<<"$("${NEEDED_CMD[@]}" 2>/dev/null || true)"; then
     echo "[ERROR] libslurm.so links against libmunge — runtime containers will fail to load." >&2
     exit 1
 fi

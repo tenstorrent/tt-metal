@@ -14,6 +14,33 @@ on:
         required: true
         type: string
         description: "Image type: release or release-models"
+      architecture:
+        required: false
+        type: string
+        default: amd64
+        description: >-
+          Docker architecture to build for. Names the image repo
+          (tt-metalium-<platform>-<image>-<arch>) and selects the
+          per-architecture tool layers, which are pulled here rather than
+          built. Set emulate when the runner is not of this architecture.
+      runs-on:
+        required: false
+        type: string
+        default: tt-ubuntu-2204-large-stable
+        description: "Runner label for the image build."
+      verify-runs-on:
+        required: false
+        type: string
+        default: ubuntu-latest
+        description: >-
+          Runner label for the hardware-free image check. Should be a runner of
+          inputs.architecture where one exists, so the image runs natively;
+          otherwise any runner, with emulate set so QEMU is registered.
+      emulate:
+        required: false
+        type: boolean
+        default: false
+        description: "Set when the runner is NOT of inputs.architecture. Registers QEMU and builds the image for that platform instead of the runner's. Assembling a release image is apt plus a pip install of an already-built wheel, so emulating it is cheap - unlike the wheel build, which is cross-compiled instead."
       tag-latest:
         required: false
         type: boolean
@@ -40,9 +67,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: tt-ubuntu-2204-large-stable
+    runs-on: ${{ inputs['runs-on'] }}
     outputs:
       image_digest: ${{ steps.get-digest.outputs.IMAGE_DIGEST }}
+      python_version: ${{ steps.generate-tag-name.outputs.PYTHON_VERSION }}
     steps:
       - name: Checkout
         uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
@@ -64,6 +92,11 @@ jobs:
           # the proxy and connect to Harbor directly, which times out.
           echo "PROXY_HTTP=${HTTP_PROXY:-${http_proxy:-}}" >> "$GITHUB_ENV"
           echo "PROXY_HTTPS=${HTTPS_PROXY:-${https_proxy:-}}" >> "$GITHUB_ENV"
+      - name: Set up QEMU for ${{ inputs.architecture }}
+        if: ${{ inputs.emulate }}
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: ${{ inputs.architecture }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
         with:
@@ -98,14 +131,14 @@ jobs:
           fi
           echo "PYTHON_VERSION=$PYTHON_VERSION" >> $GITHUB_ENV
           echo "PYTHON_VERSION=$PYTHON_VERSION" >> $GITHUB_OUTPUT
-          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-${{ inputs.platform }}-${{ inputs.image }}-amd64
+          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-${{ inputs.platform }}-${{ inputs.image }}-${{ inputs.architecture }}
           echo "REPO_IMAGE_NAME=$REPO_IMAGE_NAME" >> $GITHUB_ENV
           TAG_NAME=$REPO_IMAGE_NAME:${{ inputs.version }}
           echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
       - name: Compute tool tags
         id: tool-tags
         run: |
-          TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "${{ github.repository }}")
+          TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "${{ github.repository }}" "${{ inputs.architecture }}")
           {
             echo "tool_tags<<EOF"
             echo "$TOOL_TAGS"
@@ -134,6 +167,11 @@ jobs:
             [ "$tag" = "null" ] && { echo "ERROR: missing tag for tool '$tool' in compute-tool-tags output"; exit 1; }
             SET+="${TARGET}.contexts.${tool}-layer=docker-image://${HARBOR_PREFIX}${tag}"$'\n'
           done
+          if [ "${{ inputs.emulate }}" = "true" ]; then
+            # Without this the bake would build for the runner's own platform
+            # and publish it under an ${{ inputs.architecture }} name.
+            SET+="${TARGET}.platform=linux/${{ inputs.architecture }}"$'\n'
+          fi
           SET+="${TARGET}.tags=${TAG_NAME}"$'\n'
           SET+="${TARGET}.output=type=image,push=true,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true"$'\n'
           SET+="${TARGET}.args.WHEEL_FILENAME=${WHEEL_FILENAME}"$'\n'
@@ -185,8 +223,72 @@ jobs:
           echo "Built image: $IMAGE_ID"
           echo "IMAGE_DIGEST=$IMAGE_ID" >> $GITHUB_OUTPUT
 
-  smoke-test-docker-image:
+  verify-docker-image:
+    # Hardware-free checks on the image that was just published, for EVERY
+    # architecture. smoke-test-docker-image below needs a Wormhole card and so
+    # only ever runs on amd64; there is no arm64 or riscv64 Tenstorrent
+    # hardware, which left those images published with nothing checked at all
+    # and - because tag-docker-image-as-latest treats a skipped smoke test as
+    # a pass - taggable as latest unverified.
+    #
+    # This does not replace the hardware test. It catches what does not need a
+    # card: an image built for the wrong architecture, a broken venv, a ttnn
+    # that will not import, an OpenMPI without its UCX components, a missing
+    # sfpi. See .github/scripts/smoke-image.sh.
+    name: "Verify ${{ inputs.image }} (${{ inputs.architecture }})"
     if: ${{ !inputs.dry-run }}
+    needs: create-docker-release-image
+    runs-on: ${{ inputs['verify-runs-on'] }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+      - name: Set up QEMU for ${{ inputs.architecture }}
+        if: ${{ inputs.emulate }}
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+        with:
+          platforms: ${{ inputs.architecture }}
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Hardware-free smoke test
+        env:
+          IMAGE: ${{ needs.create-docker-release-image.outputs.image_digest }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          PYTHON_VERSION: ${{ needs.create-docker-release-image.outputs.python_version }}
+        run: |
+          set -euo pipefail
+          docker pull --platform "linux/${ARCHITECTURE}" "$IMAGE"
+          # Check the registry metadata before running anything. Inside an
+          # emulated container `uname -m` reports the emulated architecture
+          # whatever the manifest claims, so the label has to be checked from
+          # outside as well as in.
+          GOT=$(docker image inspect --format '{{.Architecture}}' "$IMAGE")
+          if [ "$GOT" != "$ARCHITECTURE" ]; then
+            echo "::error::image manifest says ${GOT}, expected ${ARCHITECTURE}"
+            exit 1
+          fi
+          echo "image manifest architecture: ${GOT}"
+          docker run --rm --platform "linux/${ARCHITECTURE}" \
+            -e EXPECT_ARCH="${ARCHITECTURE}" \
+            -e EXPECT_PYTHON="${PYTHON_VERSION}" \
+            -v "${PWD}/.github/scripts/smoke-image.sh:/smoke-image.sh:ro" \
+            "$IMAGE" bash /smoke-image.sh
+
+  smoke-test-docker-image:
+    # The smoke-test runners are amd64 hosts with Wormhole cards, so they can
+    # only run an amd64 image. Another architecture is published untested until
+    # there is hardware of that architecture to test it on.
+    if: ${{ !inputs.dry-run && inputs.architecture == 'amd64' }}
     needs: create-docker-release-image
     strategy:
       matrix:
@@ -241,8 +343,18 @@ jobs:
       - uses: tenstorrent/tt-metal/.github/actions/cleanup@main
         if: always()
   tag-docker-image-as-latest:
-    if: ${{ !inputs.dry-run }}
-    needs: [smoke-test-docker-image, create-docker-release-image]
+    needs: [smoke-test-docker-image, verify-docker-image, create-docker-release-image]
+    # Proceed when the smoke test passed, and also when it was skipped because
+    # this architecture has no hardware to run it on; a build failure still
+    # stops it. verify-docker-image is required outright rather than merely
+    # "not failed": it runs for every architecture whenever this job does, so
+    # there is no skip to tolerate, and it is the only check an arm64 or
+    # riscv64 image gets before being tagged latest.
+    if: >-
+      ${{ !inputs.dry-run && !cancelled()
+      && needs.create-docker-release-image.result == 'success'
+      && needs.verify-docker-image.result == 'success'
+      && needs.smoke-test-docker-image.result != 'failure' }}
     runs-on: ubuntu-latest
     steps:
       - name: Docker login
@@ -261,7 +373,7 @@ jobs:
             LATEST_TAG=latest-rc
           fi
           echo "Determined that the current tag is " $LATEST_TAG
-          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-${{ inputs.platform }}-${{ inputs.image }}-amd64
+          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-${{ inputs.platform }}-${{ inputs.image }}-${{ inputs.architecture }}
           # Pull by digest to ensure we tag the exact image we built and tested
           IMAGE_DIGEST="${{ needs.create-docker-release-image.outputs.image_digest }}"
           docker pull "$IMAGE_DIGEST"

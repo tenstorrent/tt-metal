@@ -16,13 +16,197 @@ on:
           - "ubuntu-22.04"
           - "ubuntu-24.04"
         description: "Platform to build and test"
+      architecture:
+        required: false
+        type: choice
+        default: "amd64"
+        options:
+          - "amd64"
+          - "arm64"
+          - "riscv64"
+        description: "Host architecture to build for. The image is published as tt-metalium-<platform>-<image>-<arch>."
+      runs-on:
+        required: false
+        type: string
+        default: ""
+        description: "Runner label for the build and image jobs. Leave empty to use this architecture's default; required for an architecture with no default yet."
 jobs:
   check-harbor:
     uses: ./.github/workflows/check-harbor.yaml
 
+  # The build is native, not emulated, so the architecture decides both the
+  # CMake toolchain file and which runner pool the work goes to. Only amd64 has
+  # a default runner pool today; the others take a label from the dispatch
+  # input until pools exist for them.
+  resolve-architecture:
+    runs-on: ubuntu-slim
+    outputs:
+      toolchain: ${{ steps.resolve.outputs.toolchain }}
+      runs-on: ${{ steps.resolve.outputs.runs-on }}
+      tool-runs-on: ${{ steps.resolve.outputs.tool-runs-on }}
+      verify-runs-on: ${{ steps.resolve.outputs.verify-runs-on }}
+      emulate: ${{ steps.resolve.outputs.emulate }}
+      images: ${{ steps.resolve.outputs.images }}
+    steps:
+      - name: Resolve toolchain and runner
+        id: resolve
+        run: |
+          set -euo pipefail
+          # EMULATE marks an architecture with no runner pool: the wheel is
+          # cross-compiled on an amd64 runner and only the image assembly is
+          # emulated. amd64 and arm64 build natively and leave it false.
+          EMULATE=false
+          # Both release images, unless an architecture cannot build one.
+          IMAGES='["release","release-models"]'
+          case "${{ inputs.architecture }}" in
+            amd64)
+              echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
+              TOOL_RUNNER=ubuntu-latest
+              VERIFY_RUNNER=ubuntu-latest
+              ;;
+            arm64)
+              echo "toolchain=cmake/aarch64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              # GitHub-hosted arm64. build-aarch64-native.yaml builds
+              # tt-metal here with the Python bindings and imports the wheel it
+              # produces, so both the pool and the heaviest part of this build
+              # are known to work.
+              # Replace with a Tenstorrent arm64 pool once one exists.
+              DEFAULT_RUNNER=ubuntu-24.04-arm
+              TOOL_RUNNER=ubuntu-24.04-arm
+              # Native, so the image runs for real rather than under QEMU.
+              VERIFY_RUNNER=ubuntu-24.04-arm
+              ;;
+            riscv64)
+              # No riscv64 runners exist anywhere, so this one is a true cross
+              # build: an amd64 runner, a cross toolchain file, and a sysroot.
+              # See cmake/host-tools.cmake for the generators that still have
+              # to run on the build host.
+              echo "toolchain=cmake/riscv64-linux-clang-20-cross-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
+              # The other architectures build their tool layers natively, so a
+              # shared runner is plenty. riscv64's are emulated, and that is
+              # the slowest thing in this whole pipeline: openmpi took 1h57m on
+              # 20 cores, and most of the rest of the set is minutes. On a
+              # 4-core shared runner that risks the 6-hour job limit, so send
+              # these to the pool with the cores. They are content-addressed
+              # and so only rebuild when a tool version actually moves.
+              TOOL_RUNNER=tt-ubuntu-2204-large-stable
+              # No riscv64 runners exist, so the image is checked under QEMU on
+              # a shared amd64 one. Slow per instruction, but the checks are
+              # an import and a few version strings, not a build.
+              VERIFY_RUNNER=ubuntu-latest
+              EMULATE=true
+              # release-models is not buildable here, and not for want of
+              # trying. Unlike `release`, which installs a wheel built
+              # elsewhere, release-models clones tt-metal and runs
+              # ./build_metal.sh INSIDE the image - so on riscv64 that is a
+              # full tt-metal compile under emulation, which measured ~8x
+              # native on this project's own tool builds. It then runs
+              # create_venv.sh, whose requirements-dev.txt has 75 direct
+              # entries, most with no riscv64 wheel on PyPI and several needing
+              # a Rust toolchain. Together that is far past the six-hour job
+              # limit, so publish the release image alone rather than fail the
+              # whole run after burning a day of runner time.
+              IMAGES='["release"]'
+              # The release image builds its venv with uv's managed Python,
+              # and astral-sh/python-build-standalone publishes riscv64 builds
+              # only from 3.11 up. Ubuntu 22.04 would ask for 3.10 and fail
+              # part-way through an emulated image build, so say so now.
+              if [ "${{ inputs.platform }}" != "ubuntu-24.04" ]; then
+                echo "riscv64 images need Ubuntu 24.04 (Python 3.12)." >&2
+                echo "uv has no managed Python 3.10 for riscv64, which is what ${{ inputs.platform }} would ask for." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unsupported architecture: ${{ inputs.architecture }}" >&2
+              exit 1
+              ;;
+          esac
+          RUNNER="${{ inputs['runs-on'] }}"
+          RUNNER="${RUNNER:-$DEFAULT_RUNNER}"
+          if [ -z "$RUNNER" ]; then
+            echo "No default runner pool for ${{ inputs.architecture }}; pass runs-on." >&2
+            exit 1
+          fi
+          {
+            echo "runs-on=$RUNNER"
+            # The tool layers are small where they are native, so those
+            # build on a shared runner rather than the large pool the wheel
+            # needs. Emulated ones override TOOL_RUNNER above.
+            echo "tool-runs-on=${TOOL_RUNNER:-$RUNNER}"
+            # The hardware-free image check wants a runner of the image's own
+            # architecture where one exists; EMULATE covers the case where it
+            # does not.
+            echo "verify-runs-on=${VERIFY_RUNNER:-ubuntu-latest}"
+            echo "emulate=$EMULATE"
+            echo "images=$IMAGES"
+          } >> "$GITHUB_OUTPUT"
+
+  # Tool layers are per-architecture, so an architecture nothing has published
+  # before has none of them in the registry. Build whatever is missing before
+  # the wheel build or the image bake tries to pull it.
+  tool-data:
+    needs: [resolve-architecture]
+    if: ${{ !cancelled() && needs.resolve-architecture.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tool_data: ${{ steps.data.outputs.tool_data }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute tool data
+        id: data
+        env:
+          ARCHITECTURE: ${{ inputs.architecture }}
+          IMAGES: ${{ needs.resolve-architecture.outputs.images }}
+        run: |
+          set -euo pipefail
+          # Only the tool layers the images this run publishes actually copy.
+          # riscv64 publishes `release` alone, so it no longer waits on - or
+          # fails to build - the nine layers only the CI and developer images
+          # use.
+          TARGETS=$(echo "$IMAGES" | jq -r 'join(" ")')
+          TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY" --arch "$ARCHITECTURE" --targets "$TARGETS")
+          {
+            echo "tool_data<<EOJSON"
+            echo "$TOOL_DATA"
+            echo "EOJSON"
+          } >> "$GITHUB_OUTPUT"
+
+  build-tools:
+    needs: [resolve-architecture, tool-data]
+    if: >-
+      ${{ !cancelled() && needs.tool-data.result == 'success'
+      && fromJson(needs.tool-data.outputs.tool_data).any_missing == 'true' }}
+    uses: ./.github/workflows/build-docker-tools.yaml
+    permissions:
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      tool-data: ${{ needs.tool-data.outputs.tool_data }}
+      architecture: ${{ inputs.architecture }}
+      runs-on: ${{ needs.resolve-architecture.outputs['tool-runs-on'] }}
+
   build-artifact:
-    needs: check-harbor
-    if: ${{ !cancelled() }}
+    needs: [check-harbor, resolve-architecture, build-tools]
+    if: >-
+      ${{ !cancelled() && needs.resolve-architecture.result == 'success'
+      && needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' }}
     uses: ./.github/workflows/build-artifact.yaml
     permissions:
       packages: write
@@ -33,6 +217,9 @@ jobs:
       build-wheel: true
       platform: ${{ inputs.platform == 'ubuntu-24.04' && 'Ubuntu 24.04' || 'Ubuntu 22.04' }}
       enable-lto: false
+      architecture: ${{ inputs.architecture }}
+      toolchain: ${{ needs.resolve-architecture.outputs.toolchain }}
+      runs-on: ${{ needs.resolve-architecture.outputs.runs-on }}
   create-image-tag-name:
     runs-on: ubuntu-slim
     outputs:
@@ -45,7 +232,7 @@ jobs:
   publish-release-image:
     strategy:
       matrix:
-        image: [release, release-models]
+        image: ${{ fromJson(needs.resolve-architecture.outputs.images) }}
     uses: ./.github/workflows/publish-release-image.yaml
     permissions:
       packages: write
@@ -54,7 +241,12 @@ jobs:
       - check-harbor
       - build-artifact
       - create-image-tag-name
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && needs.create-image-tag-name.result == 'success' }}
+      - resolve-architecture
+      - build-tools
+    if: >-
+      ${{ !cancelled() && needs.build-artifact.result == 'success'
+      && needs.create-image-tag-name.result == 'success'
+      && needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' }}
     secrets: inherit
     with:
       version: dev-${{ needs.create-image-tag-name.outputs.image-tag-name }}
@@ -63,3 +255,7 @@ jobs:
       platform: ${{ inputs.platform }}
       image: ${{ matrix.image }}
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      architecture: ${{ inputs.architecture }}
+      runs-on: ${{ needs.resolve-architecture.outputs.runs-on }}
+      verify-runs-on: ${{ needs.resolve-architecture.outputs['verify-runs-on'] }}
+      emulate: ${{ needs.resolve-architecture.outputs.emulate == 'true' }}

@@ -8,6 +8,13 @@ set(DEFAULT_COMPONENT_NAME ${CMAKE_INSTALL_DEFAULT_COMPONENT_NAME})
 
 add_compile_options(-w)
 
+# protoc, flatc and capnp are run during the build, not just linked. When
+# cross-compiling they must come from a native build instead of being built
+# here for the target. Has to run before the CPMAddPackage() calls below,
+# which read the options it sets.
+include(${PROJECT_SOURCE_DIR}/cmake/host-tools.cmake)
+tt_host_tools_configure_options()
+
 ############################################################################################################################
 # NUMA
 ############################################################################################################################
@@ -477,3 +484,11 @@ CPMAddPackage(
     OPTIONS
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
 )
+
+############################################################################################################################
+# Host build tools (cross builds only)
+#
+# Imports protoc and flatc as executables from the host tools directory. A
+# no-op in a native build, where the packages above built their own.
+############################################################################################################################
+tt_host_tools_define_targets()

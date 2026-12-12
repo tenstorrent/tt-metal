@@ -11,6 +11,9 @@
 set -euo pipefail
 
 
+# shellcheck source=dockerfile/scripts/lib-tool-arch.sh
+source "${LIB_TOOL_ARCH:-$(dirname "${BASH_SOURCE[0]}")/lib-tool-arch.sh}"
+
 INSTALL_DIR="${INSTALL_DIR:-/install}"
 
 # Source SFPI version information from the canonical source files
@@ -32,8 +35,8 @@ fi
 # shellcheck source=/dev/null
 source "$SFPI_VERSION_FILE"
 
-# For Docker tool image builds, we always target x86_64 debian .deb
-SFPI_ARCH="x86_64"
+# sfpi-version names its hash variables with the uname spelling.
+SFPI_ARCH="$(tool_arch_uname)"
 SFPI_DIST="debian"
 SFPI_PKG="deb"
 

@@ -33,7 +33,17 @@ on:
         required: false
         type: string
         default: "amd64"
-        description: "Architecture for legacy callers; only amd64 is currently supported"
+        description: >-
+          Architecture to build the images for. These images are built
+          natively, so runs-on must be a runner of this architecture.
+      runs-on:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Runner label for the jobs that build images. Empty picks this
+          architecture's default. The metadata and tag-latest jobs are
+          registry work and always run on a shared runner.
       ref:
         required: false
         type: string
@@ -111,6 +121,12 @@ on:
         default: "amd64"
         options:
           - "amd64"
+          - "arm64"
+      runs-on:
+        required: false
+        type: string
+        default: ""
+        description: "Runner label for the image build jobs. Empty picks this architecture's default."
       harbor-prefix:
         required: false
         type: string
@@ -138,7 +154,29 @@ jobs:
       tool_data: ${{ steps.metadata.outputs.tool_data }}
       llk-ci-exists: ${{ steps.llk-images.outputs.llk-ci-exists }}
       llk-ci-tag: ${{ steps.llk-images.outputs.llk-ci-tag }}
+      runs-on: ${{ steps.runner.outputs.runs-on }}
     steps:
+      - name: Resolve the image build runner
+        id: runner
+        env:
+          REQUESTED: ${{ inputs['runs-on'] }}
+        run: |
+          set -euo pipefail
+          # These images are built natively, not emulated, so the runner has
+          # to be of the architecture being built.
+          case "${{ inputs.architecture }}" in
+            amd64) DEFAULT_RUNNER=ubuntu-latest ;;
+            arm64) DEFAULT_RUNNER=ubuntu-24.04-arm ;;
+            *) DEFAULT_RUNNER="" ;;
+          esac
+          RUNNER="${REQUESTED:-$DEFAULT_RUNNER}"
+          if [ -z "$RUNNER" ]; then
+            echo "::error::No default runner pool for ${{ inputs.architecture }}; pass runs-on."
+            exit 1
+          fi
+          echo "runs-on=$RUNNER" >> "$GITHUB_OUTPUT"
+          echo "Building ${{ inputs.architecture }} images on $RUNNER"
+
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
@@ -158,11 +196,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "${INPUT_ARCHITECTURE}" != "amd64" ]; then
-            echo "::error::build-docker-artifact currently supports only amd64 when computing metadata internally"
-            exit 1
-          fi
-
           if [ -n "$INPUT_PLATFORM_DATA" ]; then
             PLATFORM_DATA=$(echo "$INPUT_PLATFORM_DATA" | jq -ce '.')
           else
@@ -178,7 +211,7 @@ jobs:
                 exit 1
                 ;;
             esac
-            PLATFORM_DATA=$(.github/scripts/compute-platform-data.sh "$VERSION" "$GITHUB_REPOSITORY_VALUE")
+            PLATFORM_DATA=$(.github/scripts/compute-platform-data.sh "$VERSION" "$GITHUB_REPOSITORY_VALUE" --arch "$INPUT_ARCHITECTURE")
             PLATFORM_DATA=$(echo "$PLATFORM_DATA" | jq -ce '.')
           fi
 
@@ -204,7 +237,7 @@ jobs:
           elif [ "$FINAL_IMAGES_MISSING" != "true" ]; then
             # All final images are already present. Only compute canonical tool tags
             # for outputs; avoid per-tool manifest checks on the registry.
-            TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$GITHUB_REPOSITORY_VALUE" | jq -ce '.')
+            TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$GITHUB_REPOSITORY_VALUE" "$INPUT_ARCHITECTURE" | jq -ce '.')
             TOOL_DATA=$(jq -cn --argjson tool_tags "$TOOL_TAGS" \
               '{tool_tags: $tool_tags, any_missing: "false"}')
             {
@@ -215,7 +248,7 @@ jobs:
           else
             # Standalone call: check which tool images are missing so build-tools can
             # build only what's needed before the bake jobs run.
-            TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY_VALUE")
+            TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY_VALUE" --arch "$INPUT_ARCHITECTURE")
             TOOL_TAGS=$(echo "$TOOL_DATA" | jq -ce '.tool_tags')
             {
               echo "tool_data<<EOJSON"
@@ -269,6 +302,8 @@ jobs:
     uses: ./.github/workflows/build-docker-tools.yaml
     with:
       tool-data: ${{ needs.metadata.outputs.tool_data }}
+      architecture: ${{ inputs.architecture }}
+      runs-on: ${{ needs.metadata.outputs['runs-on'] }}
     secrets: inherit
 
   # Build venv images only if missing final images require them.
@@ -283,6 +318,7 @@ jobs:
     uses: ./.github/workflows/build-docker-python-venvs.yaml
     with:
       platform-data: ${{ needs.metadata.outputs.platform_data }}
+      runs-on: ${{ needs.metadata.outputs['runs-on'] }}
     secrets: inherit
 
   # Build Ubuntu images (ci-build-light, ci-build, ci-test-light, ci-test, dev-light, dev, basic-dev, basic-ttnn-runtime)
@@ -301,7 +337,7 @@ jobs:
        fromJson(needs.metadata.outputs.platform_data).basic_dev_exists != 'true' ||
        fromJson(needs.metadata.outputs.platform_data).basic_ttnn_exists != 'true')
     timeout-minutes: 90
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.metadata.outputs['runs-on'] }}
     steps:
       - name: ⬇️ Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -465,7 +501,7 @@ jobs:
       inputs.build-manylinux == true &&
       fromJson(needs.metadata.outputs.platform_data).manylinux_exists != 'true'
     timeout-minutes: 90
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.metadata.outputs['runs-on'] }}
     steps:
       - name: ⬇️ Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -545,9 +581,14 @@ jobs:
   build-llk-images:
     name: "🐳️ Build LLK Docker images"
     needs: [metadata]
+    # amd64 only, and deliberately so: the LLK image tag carries no
+    # architecture (tt-llk-ci-ubuntu-22-04:<tag>), so building it anywhere else
+    # would push a foreign image over the one amd64 CI pulls. Give that tag an
+    # architecture before lifting this.
     if: |
       needs.metadata.outputs.llk-ci-exists != 'true' &&
-      inputs.skip-llk-build != true
+      inputs.skip-llk-build != true &&
+      inputs.architecture == 'amd64'
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:

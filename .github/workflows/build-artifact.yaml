@@ -367,7 +367,13 @@ jobs:
     secrets: inherit
     with:
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
-      architecture: ${{ inputs.architecture }}
+      # The architecture of the container the build RUNS IN, which is the
+      # runner's, not the target's. They are the same for every architecture
+      # that builds natively. riscv64 cross-compiles on an amd64 runner, so an
+      # riscv64 image could not be started there at all; clang is a cross
+      # compiler already, and the sysroot supplies the target's headers and
+      # libraries.
+      architecture: ${{ inputs.architecture == 'riscv64' && 'amd64' || inputs.architecture }}
       ref: ${{ inputs.ref }}
       harbor-prefix: ${{ inputs.harbor-prefix }}
   download-artifacts:
@@ -460,6 +466,18 @@ jobs:
       CPM_S3_PREFIX: cpm/tt-metal
       CCACHE_S3_READONLY: "false"
       CCACHE_S3_DEBUG: "false"
+      # Only read when the build is a cross build, which today means riscv64:
+      # cmake/riscv64-linux-clang-20-cross-toolchain.cmake and
+      # cmake/host-tools.cmake both fall back to these environment variables.
+      # Set for every architecture because the toolchain file is re-read on
+      # every cmake invocation, and harmless where nothing is cross-compiled.
+      RISCV64_SYSROOT: /opt/riscv64-sysroot
+      TT_HOST_TOOLS_DIR: /opt/tt-host-tools
+      # Package the wheel from the tree this job compiled, rather than letting
+      # the cibuildwheel job compile it a second time. Callers ask for that
+      # directly with build-inplace-wheel; a riscv64 release wheel has no other
+      # way to be built, since cibuildwheel cannot cross-compile.
+      WHEEL_FROM_TREE: ${{ inputs.build-inplace-wheel || (inputs.build-wheel && inputs.architecture == 'riscv64') }}
     container:
       # Callers that pre-resolve via resolve-docker-pull-refs pass already-prefixed
       # tags with harbor-prefix=''; callers with raw GHCR tags pass harbor-prefix
@@ -662,6 +680,67 @@ jobs:
         run: |
           [ -f .cpmcache.tar.zst ] && tar -I 'zstd -T0' -xf .cpmcache.tar.zst || true
 
+      # riscv64 is the one architecture with no runner pool anywhere, so its
+      # build is a real cross build and two things have to exist before
+      # configure can run: a sysroot to compile and link the target against,
+      # and the code generators, which RUN on the runner and so have to be
+      # built for it rather than for the target.
+      #
+      # Both are a pure function of their script plus a release number, so they
+      # are cached on exactly that: a cache hit means the inputs that produce
+      # them have not moved. The sysroot is about a minute of downloading and
+      # the generators several minutes of compiling, on every riscv64 build.
+      - name: 📦 Restore the riscv64 sysroot
+        if: ${{ inputs.architecture == 'riscv64' }}
+        id: sysroot-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.RISCV64_SYSROOT }}
+          key: riscv64-sysroot-${{ needs.parse-platform.outputs.version }}-${{ hashFiles('scripts/build-riscv64-sysroot.sh') }}
+
+      - name: 🧰 Build the riscv64 sysroot
+        if: ${{ inputs.architecture == 'riscv64' && steps.sysroot-cache.outputs.cache-hit != 'true' }}
+        env:
+          # The sysroot decides which glibc the binaries require, so it tracks
+          # the Ubuntu release of the image they will run in - not the release
+          # of the container they are built in, which is the host's.
+          UBUNTU_VERSION: ${{ needs.parse-platform.outputs.version }}
+        run: |
+          # The apt backend needs no docker daemon, which this containerised
+          # job does not have, and no emulation.
+          scripts/build-riscv64-sysroot.sh "$RISCV64_SYSROOT" --backend apt
+
+      - name: 📦 Save the riscv64 sysroot
+        if: ${{ inputs.architecture == 'riscv64' && steps.sysroot-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.RISCV64_SYSROOT }}
+          key: ${{ steps.sysroot-cache.outputs.cache-primary-key }}
+
+      - name: 📦 Restore the host generators
+        if: ${{ inputs.architecture == 'riscv64' }}
+        id: host-tools-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.TT_HOST_TOOLS_DIR }}
+          # The versions the generators are pinned to live in the script, so
+          # hashing it covers a version bump as well as a change in the build.
+          key: tt-host-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-host-tools.sh') }}
+
+      - name: 🧰 Build the host generators (protoc, flatc, capnp)
+        if: ${{ inputs.architecture == 'riscv64' && steps.host-tools-cache.outputs.cache-hit != 'true' }}
+        run: |
+          # These are RUN during the build rather than shipped, so they have to
+          # be binaries for this runner, not for the target.
+          scripts/build-host-tools.sh "$TT_HOST_TOOLS_DIR"
+
+      - name: 📦 Save the host generators
+        if: ${{ inputs.architecture == 'riscv64' && steps.host-tools-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.TT_HOST_TOOLS_DIR }}
+          key: ${{ steps.host-tools-cache.outputs.cache-primary-key }}
+
       - name: 🔧 CMake configure
         run: |
           set -eu # basic shell hygiene
@@ -854,11 +933,27 @@ jobs:
 
       - name: 🐍 Package wheel
         id: build_inplace_wheel
-        if: ${{ inputs.build-inplace-wheel }}
+        if: ${{ env.WHEEL_FROM_TREE == 'true' }}
         run: |
+          set -euo pipefail
           # Wheel from the precompiled tree (TT_FROM_PRECOMPILED_DIR) — no recompile.
           # Build isolation pulls the pyproject build-system pins.
           export TT_FROM_PRECOMPILED_DIR=/work
+
+          if [ "${{ inputs.architecture }}" = "riscv64" ]; then
+            # Left alone, setuptools tags the wheel for the machine doing the
+            # building, so a cross-built wheel would claim x86_64 while holding
+            # riscv64 objects - installing happily on the wrong machine and
+            # failing at import. _PYTHON_HOST_PLATFORM is setuptools' own
+            # mechanism for exactly this, and gives a linux_riscv64 tag.
+            #
+            # auditwheel then needs no help: it reads the architecture from the
+            # wheel's filename, not from the machine, and picks the lowest
+            # manylinux policy the wheel's symbols allow.
+            export _PYTHON_HOST_PLATFORM="linux-riscv64"
+            echo "Cross wheel: tagging for ${_PYTHON_HOST_PLATFORM}"
+          fi
+
           python3 -m build --wheel --outdir /work/wheelhouse-raw
 
           # auditwheel bundles transitively-linked libs (libtracy etc.) so the wheel is
@@ -876,7 +971,8 @@ jobs:
           echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: 🔍 Import the wheel in a clean venv
-        if: ${{ inputs.build-inplace-wheel && github.event_name == 'merge_group' }}
+        # Skipped when cross-compiling: the runner cannot execute the wheel.
+        if: ${{ env.WHEEL_FROM_TREE == 'true' && github.event_name == 'merge_group' && inputs.architecture != 'riscv64' }}
         timeout-minutes: 10
         run: |
           # ttnn must import on its declared dependencies alone.
@@ -885,7 +981,7 @@ jobs:
           cd / && "$RUNNER_TEMP/wheel-smoke/bin/python" -c "import ttnn"
 
       - name: ☁️ Upload wheel package
-        if: ${{ inputs.build-inplace-wheel }}
+        if: ${{ env.WHEEL_FROM_TREE == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         timeout-minutes: 10
         with:
@@ -944,7 +1040,12 @@ jobs:
 
   build-wheel:
     # Use always() so this job runs even when build-docker-image is skipped (pre-built tags provided)
-    if: ${{ always() && !failure() && !cancelled() && inputs.build-wheel && inputs.use-artifacts-from-run == '' }}
+    # riscv64 is excluded on purpose: cibuildwheel compiles inside a container
+    # of the TARGET architecture, which for riscv64 means emulation. The cross
+    # build in the job above packages that wheel from its own tree instead.
+    if: >-
+      ${{ always() && !failure() && !cancelled() && inputs.build-wheel
+      && inputs.use-artifacts-from-run == '' && inputs.architecture != 'riscv64' }}
     name: 🐍 Build wheel (Python ${{ needs.parse-platform.outputs.python-version }})
     uses: ./.github/workflows/wheels.yaml
     needs: [parse-platform, build-docker-image]
@@ -964,3 +1065,4 @@ jobs:
       build-type: ${{ inputs.build-type || 'Release' }}
       runs-on: ${{ inputs['runs-on'] }}
       checkout-filter: ${{ inputs.checkout-filter }}
+      architecture: ${{ inputs.architecture }}

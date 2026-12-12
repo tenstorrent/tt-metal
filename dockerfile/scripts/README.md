@@ -34,6 +34,7 @@ The Docker build system uses **pre-built tool images** stored in GHCR (GitHub Co
    | curl | HTTPS client; needed at >=8.x for Garage/S3 SigV4 uploads (MINFRA-1374) |
    | sfpi | SFPI compiler tools |
    | openmpi | MPI implementation for distributed computing |
+   | wheelhouse | Prebuilt riscv64 Python wheels for the release venv; empty on amd64 and arm64 |
 
 2. **Official Image Layers** (`uv-layer`)
    - Uses `COPY --from=` with SHA256-pinned official images
@@ -75,9 +76,11 @@ docker buildx bake -f dockerfile/docker-bake.hcl tools
 |--------|---------|
 | `install-ccache.sh` | Install ccache binary release |
 | `install-cmake.sh` | Install CMake binary release |
+| `install-cmake-cross.sh` | Cross-build CMake for riscv64 on the build machine (Kitware publishes no riscv64 binary) |
 | `install-clangbuildanalyzer.sh` | Build and install ClangBuildAnalyzer |
 | `install-curl.sh` | Build and install curl from source |
-| `install-doxygen.sh` | Build and install doxygen from source |
+| `install-doxygen.sh` | Install the published doxygen binary (x86_64 only) |
+| `install-doxygen-source.sh` | Build doxygen from source, for arm64 and riscv64 |
 | `install-gdb.sh` | Build and install GDB from source |
 | `install-iwyu.sh` | Build and install include-what-you-use |
 | `install-mold.sh` | Install mold linker binary release |
@@ -85,6 +88,10 @@ docker buildx bake -f dockerfile/docker-bake.hcl tools
 | `install-sfpi.sh` | Install SFPI compiler tools |
 | `install-yq.sh` | Install yq binary release |
 | `install-zstd.sh` | Build and install Zstandard from source tarball |
+| `install-uv-riscv64.sh` | Unpack the uv release tarball for riscv64 (astral-sh publishes no riscv64 image) |
+| `fetch-riscv64-wheels.sh` | Mirror the pinned riscv64 Python wheels named in `../riscv64-wheels-cp312.txt`, verifying each sha256 |
+| `create-release-venv.sh` | Build the release image's venv and install the ttnn wheel into it |
+| `lib-tool-arch.sh` | Shared architecture helpers, sourced by the install scripts |
 | `compute-hashes.sh` | Utility to compute SHA256 hashes for updates |
 
 ## Updating Tool Versions
@@ -96,6 +103,13 @@ docker buildx bake -f dockerfile/docker-bake.hcl tools
 3. Sync the fallback `ARG UV_IMAGE=ghcr.io/astral-sh/uv@sha256:...` default in `Dockerfile`, `Dockerfile.python`, `Dockerfile.basic-dev` and `Dockerfile.evaluation`
 4. Update `UV_VERSION` and `UV_INSTALLER_SHA256` in `scripts/install-uv.sh`
    (`curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sha256sum`)
+5. Update `UV_VERSION` and `UV_SHA256_RISCV64` in `dockerfile/docker-bake.hcl`,
+   and sync the fallback defaults in `Dockerfile`. uv publishes no
+   riscv64 container image, so that architecture takes uv from the release
+   tarball and needs the version spelled out rather than a digest. They must
+   name the same release as the digest above — `docker run --rm --entrypoint
+   /uv <UV_IMAGE> --version` says which that is, and the checksum comes from
+   `curl -fsSL https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-riscv64gc-unknown-linux-musl.tar.gz.sha256`
 
 ### Updating other tools
 
@@ -130,6 +144,7 @@ CCACHE_VERSION=4.11.0 ./dockerfile/scripts/compute-hashes.sh
 | zstd | GitHub release `*.tar.gz.sha256` sidecar |
 | sfpi | Internal release artifacts |
 | openmpi | OpenMPI download page checksums |
+| riscv64 wheels | The RISE package index itself - its URLs are content-addressed by sha256, so the hash in `riscv64-wheels-cp312.txt` is the URL |
 
 ## Standalone Script Usage
 

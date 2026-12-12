@@ -1,11 +1,15 @@
 #!/bin/bash
 # Compute platform-specific Docker image tags and check existence
 #
-# Usage: compute-platform-data.sh <version> <repo> [--force-rebuild] [--check-exists]
+# Usage: compute-platform-data.sh <version> <repo> [--arch ARCH] [--force-rebuild] [--check-exists]
 #
 # Arguments:
 #   version       Ubuntu version (e.g., "22.04" or "24.04")
 #   repo          GitHub repository (e.g., "owner/repo")
+#   --arch ARCH      Target architecture: amd64 (default), arm64 or riscv64.
+#                    Every image name carries it, because these images hold
+#                    compiled binaries and one architecture's must never be
+#                    served for another's.
 #   --force-rebuild  Treat all images as missing (optional)
 #   --check-exists   Check if images exist in registry (optional, default: true)
 #
@@ -17,7 +21,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 <version> <repo> [--force-rebuild] [--check-exists]" >&2
+    echo "Usage: $0 <version> <repo> [--arch ARCH] [--force-rebuild] [--check-exists]" >&2
     exit 1
 }
 
@@ -31,9 +35,14 @@ shift 2
 
 FORCE_REBUILD=false
 CHECK_EXISTS=true
+ARCH="${TOOL_ARCH:-amd64}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)
+            ARCH="${2:?--arch requires a value}"
+            shift 2
+            ;;
         --force-rebuild)
             FORCE_REBUILD=true
             shift
@@ -53,8 +62,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$ARCH" in
+    amd64 | arm64 | riscv64) ;;
+    *)
+        echo "ERROR: unsupported architecture '$ARCH' (expected amd64, arm64 or riscv64)" >&2
+        exit 1
+        ;;
+esac
+
 DISTRO="ubuntu"
-ARCH="amd64"
 
 # Determine Python version based on Ubuntu version
 if [ "$VERSION" = "24.04" ]; then
@@ -265,7 +281,10 @@ CI_TEST_VENV_HASH=$(.github/scripts/dockerfile-hash.sh dockerfile/Dockerfile.pyt
 # Compute canonical tool tag material without registry access. Final image hashes
 # include this explicitly so a dev-image manifest hit can stand in for the
 # upstream tool/venv chain on the common "everything already exists" path.
-TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$REPO")
+# Per-architecture, like everything else here: these tags are hash material
+# for the images below, so they must name the layers those images will
+# actually copy from.
+TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$REPO" "$ARCH")
 TOOL_TAGS_HASH=$(echo "$TOOL_TAGS" | jq -S -c '.' | sha1sum | cut -d' ' -f1)
 
 # Main image tags include the dependency hashes their targets consume. DEV_HASH
@@ -292,9 +311,12 @@ BASIC_DEV_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_DEV_NAME}:${BASIC_DEV_HASH}"
 BASIC_TTNN_TAG="ghcr.io/${REPO}/tt-metalium/${BASIC_TTNN_NAME}:${BASIC_TTNN_HASH}"
 MANYLINUX_TAG="ghcr.io/${REPO}/tt-metalium/manylinux-${ARCH}:${MANYLINUX_HASH}"
 
+# A venv image holds installed wheels, so it is as architecture-specific as
+# any other image here. The architecture goes in the tag rather than the
+# repository name so the existing repositories keep working.
 BASE_VENV="ghcr.io/${REPO}/tt-metalium/python-venv"
-CI_BUILD_VENV_TAG="${BASE_VENV}/ci-build:${VERSION_NODOT}-${CI_BUILD_VENV_HASH}"
-CI_TEST_VENV_TAG="${BASE_VENV}/ci-test:${VERSION_NODOT}-${CI_TEST_VENV_HASH}"
+CI_BUILD_VENV_TAG="${BASE_VENV}/ci-build:${VERSION_NODOT}-${CI_BUILD_VENV_HASH}-${ARCH}"
+CI_TEST_VENV_TAG="${BASE_VENV}/ci-test:${VERSION_NODOT}-${CI_TEST_VENV_HASH}-${ARCH}"
 
 # Check existence (or set all to false if force-rebuild)
 if [ "$FORCE_REBUILD" = "true" ]; then

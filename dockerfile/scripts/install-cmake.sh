@@ -4,14 +4,24 @@
 
 set -euo pipefail
 
+# shellcheck source=dockerfile/scripts/lib-tool-arch.sh
+source "${LIB_TOOL_ARCH:-$(dirname "${BASH_SOURCE[0]}")/lib-tool-arch.sh}"
+
 CMAKE_VERSION=${CMAKE_VERSION:?CMAKE_VERSION is required}
-CMAKE_SHA256=${CMAKE_SHA256:?CMAKE_SHA256 is required}
 INSTALL_DIR=${INSTALL_DIR:-/usr/local}
 
-TARBALL_URL="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
-TMPFILE="/tmp/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
+# Kitware names its tarballs with the uname spelling. Note that Kitware
+# publishes no riscv64 binary, so tool_checksum fails there by design; a
+# riscv64 image gets cmake from the cmake-cross stage in Dockerfile.tools,
+# which cross-builds the same release from source, so this script is never
+# reached with TARGET_ARCH=riscv64.
+CMAKE_ARCH="$(tool_arch_uname)"
+CMAKE_SHA256="$(tool_checksum CMAKE_SHA256)"
 
-echo "Installing cmake ${CMAKE_VERSION}..."
+TARBALL_URL="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-${CMAKE_ARCH}.tar.gz"
+TMPFILE="/tmp/cmake-${CMAKE_VERSION}-linux-${CMAKE_ARCH}.tar.gz"
+
+echo "Installing cmake ${CMAKE_VERSION} for ${CMAKE_ARCH}..."
 
 # Download (use curl if wget not available)
 if command -v wget &> /dev/null; then
@@ -27,7 +37,7 @@ if ! echo "${CMAKE_SHA256}  ${TMPFILE}" | sha256sum -c - ; then
 fi
 
 # Extract to install directory
-# The tarball contains cmake-X.Y.Z-linux-x86_64/{bin, doc, man, share}
+# The tarball contains cmake-X.Y.Z-linux-<arch>/{bin, doc, man, share}
 mkdir -p "${INSTALL_DIR}"
 tar -xzf "${TMPFILE}" -C "${INSTALL_DIR}" --strip-components=1
 

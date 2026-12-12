@@ -271,7 +271,7 @@ These utilities are part of the build architecture even though they are not Dock
 | Utility | Purpose | Why it is separate |
 |---------|---------|--------------------|
 | `.github/scripts/compute-tool-tags.sh` | Computes deterministic `tool-tags` JSON such as `ccache-tag` or `sfpi-tag` from the tool version source of truth plus install-script content hashes | This script is pure tag computation. It does not check the registry. Keeping it pure makes the tag format reusable anywhere a workflow needs the canonical tag values |
-| `.github/scripts/compute-tool-data.sh` | Wraps `compute-tool-tags.sh`, checks whether each tool image already exists, and emits `*_exists` booleans plus `any_missing` | CI needs both the tag values and the build/no-build decision. Separating this from `compute-tool-tags.sh` avoids duplicating tag logic while keeping registry access optional |
+| `.github/scripts/compute-tool-data.sh` | Wraps `compute-tool-tags.sh`, checks whether each tool image already exists, and emits `*_exists` booleans plus `any_missing`. With `--targets "<bake targets>"` it narrows the required set to the tool layers those targets consume, plus `dockerfile-frontend`, `syft-scanner` and `oras` | CI needs both the tag values and the build/no-build decision. Separating this from `compute-tool-tags.sh` avoids duplicating tag logic while keeping registry access optional. The `--targets` narrowing is what keeps an architecture from being required to build tool layers none of its images copy |
 | `.github/scripts/compute-platform-data.sh` | Computes tags, existence metadata, and venv required flags for platform images and Python venv images, including all `*-light` images | Tool and venv changes affect downstream image hashes. This script checks the dependency-aware `dev` image first as a canary, then inspects light image manifests and only checks dependency manifests when a missing final image needs them |
 | `.github/scripts/dockerfile-hash.sh` | Hashes a Dockerfile together with its `COPY` inputs and selected extra files | This is the cache-drift guardrail for content-addressed image tags. When tool-related files change, downstream image tags change automatically |
 | `.github/actions/manual-docker-bake` | Shared wrapper that runs `docker buildx bake` via CLI with retries, env setup, and post-build validation | CI intentionally uses manual Bake instead of `docker/bake-action`, so this action centralizes the reliable invocation pattern in one place |
@@ -285,6 +285,186 @@ These utilities are part of the build architecture even though they are not Dock
 - The split matters because some callers only need canonical tags, while others also need existence checks to decide whether to skip or trigger builds.
 - It also keeps local validation easy: you can run `compute-tool-tags.sh` without requiring registry access, and only use `compute-tool-data.sh` when you want the CI-style missing-image decision.
 
+## Architectures
+
+Images are built for one architecture at a time, named in Docker's spelling
+(`amd64`, `arm64`, `riscv64`) and carried through as a `--arch` argument to the
+tag scripts and an `architecture` input to the workflows. Tool image tags end
+in `-<arch>`, so the three never collide in the registry.
+
+| Architecture | How it is built | Status |
+|---|---|---|
+| `amd64` | Native, on the Tenstorrent pool | Everything |
+| `arm64` | Native, on GitHub-hosted `ubuntu-24.04-arm` | CI images, manylinux images, release images, wheels |
+| `riscv64` | Cross-compiled on an `amd64` runner; only the image assembly is emulated | Release image only, and only on Ubuntu 24.04 |
+
+riscv64 has no runner pool anywhere, so its build is a real cross build:
+`cmake/riscv64-linux-clang-20-cross-toolchain.cmake`, a sysroot from
+`scripts/build-riscv64-sysroot.sh`, and the code generators from
+`scripts/build-host-tools.sh`, which run on the build host and so are built for
+it rather than for the target. Ubuntu 22.04 is refused for riscv64 because the
+release image builds its venv with uv's managed Python and
+`python-build-standalone` publishes no riscv64 Python 3.10.
+
+### Which tool layers an architecture builds
+
+The preflight does not build every tool for every architecture. It builds the
+layers the images that architecture publishes actually consume, which
+`.github/scripts/compute-tool-data.sh --targets` derives from those targets'
+bake contexts.
+
+| Image | Tool layers |
+|---|---|
+| `release` | `cmake` `zstd` `openmpi` `sfpi` `wheelhouse` |
+| `release-models` | `cmake` `zstd` `openmpi` `sfpi` |
+| CI and developer images | the above plus `ccache` `mold` `doxygen` `clangbuildanalyzer` `gdb` `yq` `curl` `iwyu` |
+
+Every image build additionally needs `dockerfile-frontend` (the `# syntax=`
+frontend) and `syft-scanner` and `oras` (SBOM generation and enrichment),
+which are not layers in any image.
+
+Because those three are not layers, they are the only tools whose tags carry
+no `-<arch>` suffix. They run on the machine doing the build rather than
+inside the image being built - BuildKit pulls the frontend and the SBOM
+generator itself, and `manual-docker-bake.sh` extracts `oras` and executes it
+on the runner - so each is published as a single multi-platform tag and every
+consumer resolves the architecture it needs. That also keeps the frontend tag
+equal to the literal `# syntax=` line at the top of each Dockerfile, which
+cannot carry a suffix.
+
+riscv64 publishes `release` alone, so this is the difference between six tool
+layers and sixteen. The nine it does not need cost about 1h45m of emulation
+between them, and one of them - `iwyu` - used to fail outright there. Wiring a layer into
+`_main-common` rather than `_main-ci-common` therefore has a real cost: put
+each one on the narrowest target that copies it.
+
+### Selecting per-architecture sources
+
+Several upstreams do not publish a build for every architecture. The pattern
+everywhere is one stage per architecture plus a selector, because BuildKit only
+builds the stages the final target actually reaches - so the two that are not
+needed are never pulled or run:
+
+```dockerfile
+ARG TARGETARCH            # before the first FROM, or FROM cannot expand it
+
+FROM <published binary>        AS <tool>-builder-amd64
+FROM <published binary>        AS <tool>-builder-arm64
+FROM <built from source>       AS <tool>-builder-riscv64
+FROM <tool>-builder-${TARGETARCH} AS <tool>-builder
+```
+
+Where it is used today, and why:
+
+| Tool | amd64 | arm64 | riscv64 |
+|---|---|---|---|
+| `uv` | official image | official image | release tarball - astral-sh publishes no riscv64 image |
+| `cmake` | Kitware binary | Kitware binary | cross-built from the same source release - Kitware publishes x86_64 and aarch64 only, and Ubuntu's 3.28 would configure under a different policy set than `cmake_minimum_required(VERSION 3.25...4.2)` gives everyone else |
+| `doxygen` | published binary | built from source | built from source - doxygen.nl publishes one Linux binary and it is x86_64 |
+| `manylinux` base | `manylinux_2_34_x86_64` | `manylinux_2_34_aarch64` | `manylinux_2_39_riscv64` - the riscv64 baseline starts at 2_39, and that image is Rocky 10, not AlmaLinux 9 |
+| `wheelhouse` | empty | empty | eight prebuilt Python wheels, mirrored and pinned - see below |
+| `openmpi` | native, in manylinux | native, in manylinux | cross-built on an amd64 builder against a riscv64 sysroot - see below |
+| `iwyu` | jammy + apt.llvm.org | jammy + apt.llvm.org | noble + the distro archive - apt.llvm.org publishes no riscv64 for any codename, and jammy's own archive stops at clang-15 |
+
+A stage that only downloads and unpacks is pinned to
+`--platform=$BUILDPLATFORM`: there is nothing to gain from running it emulated.
+
+### OpenMPI on riscv64
+
+OpenMPI is cross-built rather than emulated. Under QEMU this layer took 1h57m
+on 20 cores, which was the single most expensive step in the riscv64 pipeline,
+and almost none of it was compilation: UCX's and OpenMPI's `configure`, and
+OpenMPI's `autogen.pl`, are thousands of small compile-link-run probes, which
+is exactly the workload emulation is worst at.
+
+The `openmpi-builder-cross` stage runs an Ubuntu 24.04 cross toolchain
+(`gcc-riscv64-linux-gnu`) on `$BUILDPLATFORM` against a riscv64 sysroot, and
+Slurm, UCX and OpenMPI are all configured with `--host=riscv64-linux-gnu`. The
+install scripts take `CROSS_HOST` and `CROSS_SYSROOT`; unset, they build
+natively exactly as before, which is what amd64 and arm64 still do.
+
+The sysroot is assembled by the target distribution's own `dnf` inside an
+emulated `manylinux_2_39_riscv64` container and then copied out - about 45s,
+and the only emulated step left. Doing it that way rather than from Ubuntu's
+cross packages keeps the glibc the result is built against identical to the
+one the native build used. Rocky keeps `/lib` and `/lib64` as symlinks into
+`/usr`, and the dynamic linker is named through `/lib`, so the stage recreates
+both; without them the link step fails with `cannot find
+/lib/ld-linux-riscv64-lp64d.so.1 inside /sysroot`.
+
+Two guards had to change, because they ran target binaries: the munge check
+now reads `DT_NEEDED` with `readelf` instead of `ldd`, and the UCX component
+check looks for `mca_osc_ucx_component` and `mca_pml_ucx_component` in
+`libmpi` with `nm` instead of asking `ompi_info`. Both are equivalent here
+because the build disables the MCA DSOs, so the components are linked into
+`libmpi` itself. Native builds still use `ldd` and `ompi_info`.
+
+### Python dependencies on riscv64
+
+The release image installs the ttnn wheel into a venv, and ttnn's dependency
+closure contains eight packages with compiled extensions: `numpy`, `pandas`,
+`pyyaml`, `pillow`, `matplotlib`, `contourpy`, `kiwisolver` and `ml_dtypes`.
+PyPI publishes no riscv64 wheel for any of them, so a plain install falls back
+to building each from its sdist - under emulation, on every build. numpy and
+pandas alone are most of an hour.
+
+The `wheelhouse` tool layer mirrors prebuilt riscv64 wheels instead. They come
+from the RISE project's package index, which builds them on native riscv64
+hardware; `dockerfile/riscv64-wheels-cp312.txt` pins each one by sha256, and
+`fetch-riscv64-wheels.sh` verifies every file before it lands. The layer is
+published to Tenstorrent's registry like every other tool image, so the release
+build installs from our own registry and reaches no third-party index.
+
+Mirroring is a download, not a build, so the whole layer is pinned to
+`$BUILDPLATFORM` and never emulated: 24s for riscv64, and an empty wheelhouse
+in a quarter of a second for amd64 and arm64, which resolve from PyPI as
+before. `create-release-venv.sh` keeps one code path for all three - uv's
+managed Python everywhere - and on riscv64 adds `--find-links`, a constraint
+pinning each package to the mirrored version, and `--only-binary` for those
+eight, so a pin that fails to bind fails the build instead of quietly starting
+an hour-long compile.
+
+The wheels are cp312-only, which is consistent with riscv64 being restricted to
+Ubuntu 24.04. Bumping Python means re-resolving the manifest and bumping
+`ARG WHEELHOUSE_VERSION`; both the fetch script and the venv script check the
+interpreter tag and say so rather than falling through to sdist builds.
+
+### What the emulated builds cost
+
+riscv64 tool layers are built under emulation, which is the slowest thing in
+the pipeline by a wide margin. Measured on a 20-core x86_64 host:
+
+| Tool image | riscv64 | Note |
+|---|---|---|
+| `cmake` | 2m28s | Cross-built, not emulated - it runs on the build machine |
+| `zstd` | 5m05s | |
+| `curl` | 23m38s | OpenSSL is statically linked into it |
+| `openmpi` | 1h57m | UCX plus OpenMPI from git, with autogen |
+
+That is why riscv64's tool layers go to the large runner pool rather than a
+shared runner: on four cores, openmpi alone would be in reach of the six-hour
+job limit. The tags are content-addressed, so this is paid once per version
+bump, not per build.
+
+For comparison, arm64 is native in CI but emulated here, which is why a local
+cross-check is misleading about it: doxygen from source took 45m10s emulated
+and well under a minute's worth of that work natively.
+
+### Adding an architecture to a tool
+
+1. Add `ARG <TOOL>_SHA256_<ARCH>` next to the others in `Dockerfile.tools` and
+   fill it from `dockerfile/scripts/compute-hashes.sh <tool>`, which reads every
+   version out of `Dockerfile.tools` and prints one hash per architecture, named
+   exactly as the ARG that holds it. It says so when an architecture has no
+   published build.
+2. If there is no published build, add a second install script and the selector
+   stages above. Name it `install-<tool>-source.sh` or `install-<tool>-cross.sh`:
+   `compute-tool-tags.sh` picks up those two suffixes automatically, so editing
+   one moves the tool tag. Any other name leaves the script outside the tag and
+   a stale image will be reused.
+3. Leave the ARG empty rather than guessing a hash. The install script then
+   fails with an explanation instead of installing the wrong architecture.
+
 ## Adding a New Tool
 
 Use this checklist when adding a new tool. All listed files must be updated to avoid build failures or cache drift.
@@ -293,10 +473,10 @@ Use this checklist when adding a new tool. All listed files must be updated to a
 |---|------|--------|
 | 1 | `dockerfile/Dockerfile.tools` | Add version metadata (`ARG <TOOL>_VERSION` or `ARG <TOOL>_TAG`, plus `ARG <TOOL>_SHA256` when applicable) unless the tool already has an external single source of truth like `sfpi`. Add a builder stage that installs into `/install`, then add `FROM scratch AS <tool>` as the exported tool target |
 | 2 | `dockerfile/scripts/install-<tool>.sh` | Create or reuse an install script unless the tool is copied directly from an official pinned image. Follow existing script conventions: `set -euo pipefail`, SHA256 verification, and install into `/install` or `/install/...` |
-| 3 | `dockerfile/docker-bake.hcl` | Add `target "<tool>"`, add it to group `tools`, and wire `<tool>-layer = "target:<tool>"` into every consumer target that should receive it: `_main-common`, `_basic-common`, `manylinux`, and/or `evaluation` |
+| 3 | `dockerfile/docker-bake.hcl` | Add `target "<tool>"`, add it to group `tools`, and wire `<tool>-layer = "target:<tool>"` into every consumer target that should receive it: `_main-common` (the `base` stage, so every main image), `_main-ci-common` (the CI and developer images only), `_basic-common`, `manylinux`, and/or `evaluation`. Wire it into the narrowest one that works - the contexts are read as the answer to "which tool images does this target need?", so a tool listed on a target that never copies it gets built for every architecture that publishes that target |
 | 4 | Consuming Dockerfiles (`dockerfile/Dockerfile`, `dockerfile/Dockerfile.basic-dev`, `dockerfile/Dockerfile.manylinux`, `dockerfile/Dockerfile.evaluation`) | For each image that uses the tool, add `FROM scratch AS <tool>-layer` and the actual `COPY --from=<tool>-layer ...` or `RUN --mount=from=<tool>-layer ...` usage. Do not add only the stub; the tool must also be consumed in the build stage |
 | 5 | `.github/scripts/compute-tool-tags.sh` | Add version extraction from the real source of truth, compute the content hash from the install script and any version file(s), then add the new `--arg` and `"<tool>-tag"` JSON entry |
-| 6 | `.github/scripts/compute-tool-data.sh` | **No changes needed.** The `TOOLS` list and per-tool existence flags are now derived automatically from `docker buildx bake --print tools` |
+| 6 | `.github/scripts/compute-tool-data.sh` | **No changes needed.** The `TOOLS` list and per-tool existence flags are derived automatically - from the `tools` group by default, and from the named targets' `-layer` contexts when a caller passes `--targets` |
 | 7 | `.github/workflows/build-docker-tools.yaml` | **No changes needed.** The `add_if_missing` loop now iterates over bake group targets automatically |
 | 8 | `.github/workflows/build-docker-artifact.yaml` | **No changes needed for tool-only additions.** `ALL_TOOLS`, `BASIC_TOOLS`, and the manylinux tool loop are derived automatically from `docker buildx bake --print` via `get-target-tools.sh`. Update this workflow when adding/removing image targets or changing per-target venv context wiring |
 | 9 | `.github/scripts/get-target-tools.sh` | **No changes needed for tool-only additions.** Tool lists are derived from bake at runtime. Update comments/examples if target names or groups change |
