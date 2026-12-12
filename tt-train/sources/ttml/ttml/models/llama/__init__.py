@@ -129,35 +129,41 @@ class LlamaConfig:
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
         if self.tp_strategy.tensor_parallel:
-            if (
-                self.weight_tying == WeightTyingType.Enabled
-                and self.embedding_placement != EmbeddingPlacement.VocabParallel
-            ):
-                raise ValueError(
-                    "weight tying ties the token embedding to the vocab-parallel LM head, so "
-                    "the embedding must share that layout: embedding_placement must be "
-                    f"VocabParallel, got {self.embedding_placement.name}. Set "
-                    "embedding_placement=VocabParallel or weight_tying=Disabled."
-                )
-            tp_size = ttml.mesh().axis_size("tp")
-            if self.num_attention_heads % tp_size != 0:
-                raise ValueError(
-                    "Number of attention heads must be divisible by TP size. "
-                    f"num_attention_heads={self.num_attention_heads}, tp_size={tp_size}"
-                )
-            if self.num_key_value_heads % tp_size != 0:
-                raise ValueError(
-                    "Number of key/value heads must be divisible by TP size. "
-                    f"num_key_value_heads={self.num_key_value_heads}, tp_size={tp_size}"
-                )
-            intermediate_size = self.intermediate_size
-            if intermediate_size is None:
-                intermediate_size = compute_swiglu_intermediate_size(self.hidden_size)
-            if intermediate_size % tp_size != 0:
-                raise ValueError(
-                    "Intermediate size must be divisible by TP size. "
-                    f"intermediate_size={intermediate_size}, tp_size={tp_size}"
-                )
+            self.check_tensor_parallel(ttml.mesh().axis_size("tp"))
+
+    def check_tensor_parallel(self, tp_size: int) -> None:
+        """Raise ``ValueError`` unless *tp_size* devices on the ``"tp"`` axis can split this model: weight tying
+        needs the vocab-parallel embedding, and *tp_size* must divide ``num_attention_heads``,
+        ``num_key_value_heads`` and ``intermediate_size``. Needs no device: ``__post_init__`` runs it with the open
+        mesh's ``"tp"`` size when tensor parallel is on, and ``ttml.models.check_hf`` before a device opens."""
+        if (
+            self.weight_tying == WeightTyingType.Enabled
+            and self.embedding_placement != EmbeddingPlacement.VocabParallel
+        ):
+            raise ValueError(
+                "weight tying ties the token embedding to the vocab-parallel LM head, so "
+                "the embedding must share that layout: embedding_placement must be "
+                f"VocabParallel, got {self.embedding_placement.name}. Set "
+                "embedding_placement=VocabParallel or weight_tying=Disabled."
+            )
+        if self.num_attention_heads % tp_size != 0:
+            raise ValueError(
+                "Number of attention heads must be divisible by TP size. "
+                f"num_attention_heads={self.num_attention_heads}, tp_size={tp_size}"
+            )
+        if self.num_key_value_heads % tp_size != 0:
+            raise ValueError(
+                "Number of key/value heads must be divisible by TP size. "
+                f"num_key_value_heads={self.num_key_value_heads}, tp_size={tp_size}"
+            )
+        intermediate_size = self.intermediate_size
+        if intermediate_size is None:
+            intermediate_size = compute_swiglu_intermediate_size(self.hidden_size)
+        if intermediate_size % tp_size != 0:
+            raise ValueError(
+                "Intermediate size must be divisible by TP size. "
+                f"intermediate_size={intermediate_size}, tp_size={tp_size}"
+            )
 
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
