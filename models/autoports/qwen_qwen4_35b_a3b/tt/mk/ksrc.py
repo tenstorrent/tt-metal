@@ -6,7 +6,12 @@ SNAPSHOT=1 run, whose tt-metal include root is the live tree, never mixes versio
 inline_source(path) -> text: the file with each `#include "models/autoports/qwen_qwen4_35b_a3b/<rel>"` (and each
 quoted relative include that names a file inside the model folder) replaced by that file's text, recursively. Each
 inlined file is wrapped in a generated include guard (its `#pragma once` dropped), so the result preprocesses exactly
-as the original: a header included under two different `#if` branches is still seen by both."""
+as the original: a header included under two different `#if` branches is still seen by both.
+
+Both are cached per process: the result is a pure function of the files read, so it is kept with the (path,
+mtime_ns, size) of each of them and reused while none changed (a few stat calls instead of re-reading and
+regex-expanding the sources; descriptor rebuilds call inline_source on every QSA descriptor-cache miss, i.e. on
+every served turn at a new prefix position: ~30 ms of a ~310 ms small-turn prefill step at 130K, X's profile)."""
 
 from __future__ import annotations
 
@@ -34,7 +39,8 @@ def _guard(path: str) -> str:
     return "QMK_INL_" + re.sub(r"[^A-Za-z0-9]", "_", rel).upper()
 
 
-def _expand(path: str, stack: tuple) -> str:
+def _expand(path: str, stack: tuple, deps: list) -> str:
+    deps.append(_stamp(path))
     with open(path) as f:
         text = _PRAGMA.sub("", f.read())
     cur = os.path.dirname(path)
@@ -47,24 +53,46 @@ def _expand(path: str, stack: tuple) -> str:
         elif p in stack:  # a cycle: its guard is already defined at this point
             out.append(f"// (cyclic include of {os.path.relpath(p, MODEL_DIR)} skipped)")
         else:
-            out.append(_wrap(p, stack + (p,)))
+            out.append(_wrap(p, stack + (p,), deps))
     return "\n".join(out)
 
 
-def _wrap(path: str, stack: tuple) -> str:
+def _wrap(path: str, stack: tuple, deps: list) -> str:
     g = _guard(path)
     rel = os.path.relpath(path, MODEL_DIR)
-    return f"// ---- inlined {rel} ----\n#ifndef {g}\n#define {g}\n{_expand(path, stack)}\n#endif  // {g}\n"
+    return f"// ---- inlined {rel} ----\n#ifndef {g}\n#define {g}\n{_expand(path, stack, deps)}\n#endif  // {g}\n"
+
+
+def _stamp(path: str) -> tuple:
+    st = os.stat(path)
+    return (path, st.st_mtime_ns, st.st_size)
+
+
+# (kind, abspath) -> (deps, text); deps: the (path, mtime_ns, size) of every file the text was made from
+_CACHE: dict = {}
+
+
+def _cached(kind: str, path: str, make) -> str:
+    key = (kind, os.path.abspath(path))
+    hit = _CACHE.get(key)
+    if hit is not None:
+        try:
+            if all(_stamp(d[0]) == d for d in hit[0]):
+                return hit[1]
+        except OSError:
+            pass
+    deps: list = []
+    text = make(key[1], deps)
+    _CACHE[key] = (tuple(deps), text)
+    return text
 
 
 def inline_source(path: str) -> str:
     """the file's text with every model-folder include inlined (recursively, include-guarded); the file itself is
     not wrapped (a kernel .cpp) unless it is included again from below"""
-    path = os.path.abspath(path)
-    return _expand(path, (path,))
+    return _cached("src", path, lambda p, deps: _expand(p, (p,), deps))
 
 
 def inline_header(path: str) -> str:
     """a header's text, include-guarded and with its model-folder includes inlined (for concatenated sources)"""
-    path = os.path.abspath(path)
-    return _wrap(path, (path,))
+    return _cached("hdr", path, lambda p, deps: _wrap(p, (p,), deps))
