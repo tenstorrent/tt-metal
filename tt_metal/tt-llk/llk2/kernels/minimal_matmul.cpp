@@ -14,7 +14,7 @@
 //            A clamped subblock (h < subblock_h or w < subblock_w, 1.0's run-time rt_dim / ct_dim) dispatches to
 //            the matmul of that compile-time shape.
 //   epilogue over the whole block (as 1.0, also for a clamped one), a tile row at a time, `chunk` tiles per Dest
-//            section:
+//            section (without the ternary: `epi_rows` tile rows per call when a whole tile row fits a section):
 //     none              copy (through SrcA, 1.0's Default unpack mode) [+ gelu_tanh] -> out
 //     FUSE_BIAS         add<Row>(intermediate, bias) [+ gelu_tanh] -> out
 //     FUSE_TERNARY      [add<Row>(intermediate, bias) -> intermediate]; mul<Row or none>(intermediate, ternary_b)
@@ -95,6 +95,23 @@ constexpr std::uint32_t chunk_for(std::uint32_t n)
 
 constexpr std::uint32_t chunk = chunk_for(N_block_tiles);
 using ChunkRing               = llk::DestRing<llk::dst_spec<32, 32 * chunk, llk::kernel_dest_format>>;
+
+// Non-ternary epilogue: when a whole tile row fits a section, the tile rows per call (the largest divisor of the
+// block height that fits), so a narrow block is not one configure per tile row (2.0's per-call cost; 1.0 inits once
+// per block). Out is then reserved and pushed that many rows at a time (1.0 reserves the block, pushes per row).
+constexpr std::uint32_t epi_rows_for(std::uint32_t m, std::uint32_t n)
+{
+    std::uint32_t r = m;
+    while (r > 1 && (m % r != 0 || r * n > dest_section_tiles))
+    {
+        --r;
+    }
+    return r;
+}
+
+constexpr std::uint32_t epi_rows         = chunk == N_block_tiles ? epi_rows_for(M_block_tiles, N_block_tiles) : 1;
+using EpiRing                            = llk::DestRing<llk::dst_spec<32 * epi_rows, 32 * chunk, llk::kernel_dest_format>>;
+constexpr const llk::Spec& out_rows_spec = llk::l1_spec<32 * epi_rows, 32 * N_block_tiles, out_format>;
 
 constexpr auto acc_pack     = llk::pack_modifiers {.l1_acc = llk::Toggle::Runtime};
 constexpr auto row_bcast    = llk::eltwise_binary_modifiers {.bcast = llk::Broadcast::Row};
@@ -248,21 +265,22 @@ void kernel_main()
 #ifdef FUSE_BIAS
             auto bias = llk::wait_front<bias_spec>(dfb_in2);
 #endif
-            for (std::uint32_t m = 0; m < M_block_tiles; m++)
+            for (std::uint32_t m = 0; m < M_block_tiles; m += epi_rows)
             {
-                auto out_row = llk::reserve_back<out_row_spec>(dfb_out);
+                auto out_rows = llk::reserve_back<out_rows_spec>(dfb_out);
                 for (std::uint32_t n0 = 0; n0 < N_block_tiles; n0 += chunk)
                 {
+                    const auto in = llk::cols<chunk>(llk::rows<epi_rows>(partials, m), n0);
 #ifdef FUSE_BIAS
-                    auto y = llk::add<row_bcast>(row_chunk(partials, m, n0), llk::cols<chunk>(bias, n0), llk::reserve_back<ChunkRing>());
+                    auto y = llk::add<row_bcast>(in, llk::cols<chunk>(bias, n0), llk::reserve_back<EpiRing>());
 #else
-                    auto y = llk::copy<through_srca>(row_chunk(partials, m, n0), llk::reserve_back<ChunkRing>());
+                    auto y = llk::copy<through_srca>(in, llk::reserve_back<EpiRing>());
 #endif
                     auto z = activation(y);
-                    llk::pack(z, llk::cols<chunk>(out_row, n0));
+                    llk::pack(z, llk::cols<chunk>(out_rows, n0));
                     llk::release(z);
                 }
-                llk::release(out_row);
+                llk::release(out_rows);
             }
 #ifdef FUSE_BIAS
             llk::release(bias);

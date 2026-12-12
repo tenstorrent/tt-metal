@@ -450,6 +450,7 @@ v_6c7c5eb4_m55 = _make("6c7c5eb4", in0_shape=[1, 1, 32 * 55, 32])
 s_4738aab5 = _make("4738aab5", in0_shape=[1, 1, 32 * 81, 64])
 s_42c8f4a7 = _make("42c8f4a7", in0_shape=[1, 1, 32 * 81, 5120])
 s_01a28afb = _make("01a28afb", in0_shape=[1, 1, 32 * 217, 5120])
+s_50300040 = _make("50300040", in0_shape=[1, 1, 32 * 81, 5120])
 # FUSE_TERNARY with a full gate (broadcast_ternary_b = 0): same variant, the run-time arg's other branch.
 x_ternary_rowwise = _make("42c8f4a7", rowwise_gate=True)
 x_ternary_rowwise.__name__ = "x_ternary_rowwise"
