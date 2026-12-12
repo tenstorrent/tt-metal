@@ -354,8 +354,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
       fed the device's input of that step and chunk, ``teacher_forced``): a layer's contribution and a gate's update
       within the error the floor's noise assumes at that site.
     * Taps (``accuracy.BARS["stack.free.<tap>"]``, STREAM_TAPS: prelude out, pass-1 out, gate 1, pass-2 out, gate 2,
-      coda out): PCC above, NRMSE below, and fitted gain within a band around, the reference's own drift when every
-      site carries its error (worst of the seeds, with a margin).
+      coda out): PCC and NRMSE must clear the reference noise floor. Fitted gain must stay within each tap's
+      calibrated band (see accuracy.py).
 
     Per-chunk PCC is reported. The input is checked first: the device's embedding rows equal the reference's input.
     Known deviations (``accuracy.EXPECTED_FAILURES``: layer 0's gain at long context) make it an expected failure
