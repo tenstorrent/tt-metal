@@ -384,15 +384,34 @@ void py_module(nb::module_& m) {
 
         py_moe.def(
             "moe_ffn_swiglu_fw",
-            &ttml::ops::moe_ffn_swiglu_fw,
+            [](const ttml::autograd::TensorPtr& grouped,
+               const ttnn::Tensor& offsets,
+               const std::vector<ttml::autograd::TensorPtr>& w_gate,
+               const std::vector<ttml::autograd::TensorPtr>& w_up,
+               const std::vector<ttml::autograd::TensorPtr>& w_down,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                return ttml::ops::moe_ffn_swiglu_fw(
+                    grouped,
+                    offsets,
+                    w_gate,
+                    w_up,
+                    w_down,
+                    ttml::metal::glu_activation_from_name(activation, alpha, limit));
+            },
             nb::arg("grouped"),
             nb::arg("offsets"),
             nb::arg("w_gate"),
             nb::arg("w_up"),
             nb::arg("w_down"),
-            "Per-expert SwiGLU FFN on grouped layout. For each local expert e:\n"
-            "  Y_e = (SiLU(X_e @ W_gate_e) * (X_e @ W_up_e)) @ W_down_e\n"
-            "where X_e = grouped[offsets[e] : offsets[e+1], :].\n"
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = 1.702F,
+            nb::arg("limit") = 7.0F,
+            "Per-expert gated FFN on grouped layout. For each local expert e:\n"
+            "  Y_e = act(X_e @ W_gate_e, X_e @ W_up_e) @ W_down_e\n"
+            "where X_e = grouped[offsets[e] : offsets[e+1], :] and act is \"silu\" (SiLU(gate) * up) or\n"
+            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit)).\n"
             "Returns Y [1, 1, T_cap, H] with autograd through grouped and the\n"
             "per-expert weight lists.");
     }
