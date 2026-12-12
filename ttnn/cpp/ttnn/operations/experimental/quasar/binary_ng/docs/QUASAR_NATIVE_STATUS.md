@@ -130,6 +130,29 @@ untracked evidence packet.
   copy and transpose gtests with LLK asserts on, 2 passed; `*ReconfigSrcA` 2 passed; `test_quasar_transpose_shrink.py`
   4 passed; clang-format and clang-tidy clean. No Quasar test runs a kernel that the wider gate newly reaches (welford,
   the matmul in0 transpose, moe_grouped_topk), so the gtest stands in for them.
+- **Fifth commit: the LLK review of PR #69236, SrcB reconfig tracking.** SrcB reconfig tracking compares table formats
+  only, so it does not see fix 1's write of unpacker 1, and the Quasar inits that unpack an operand into SrcB did not
+  set its format. So "SrcB op on Y, SrcA-route copy of X, SrcB op on Y" unpacked Y with X's format. The gdn decode and
+  spec step kernels have this order (their tests run on Blackhole only), so the fourth commit's "no kernel relies on
+  unpacker 1's old state" was wrong. Now one helper, `llk_unpack_set_unp1_format`, sets unpacker 1 to the format of the
+  operand that it reads, in a kernel that unpacks to a 32-bit Dest. Each init that unpacks an operand into SrcB calls it
+  (eltwise binary and broadcast, matmul before the MxFp4 override, reduce with the data operand for a row SUM or AVG,
+  tilize-AB, the unpack-A broadcast and dest-reuse routes, two experimental inits), and fix 1 goes through it. It skips
+  a Float32 or Int32 table format, which SrcB does not take. Three new LLK gtests run an Int8 op, a Float16_b copy on
+  the SrcA route and the same Int8 op: `TensixTestMatmulInt8AroundBf16CopyOn32BitDest`,
+  `TensixTestEltwiseAddInt8AroundBf16CopyOn32BitDest` and `TensixComputeReduceRowInt8AroundBf16CopyOn32BitDest`. Each
+  aborts on the fourth commit (ttsim `check_unpack_formats: in_fmt=14 out_fmt=5`) and gives the exact Int32 result with
+  the fix. The new case `test_quasar_matmul_reuse_config_fp32_partials_to_dest` runs `transpose_a` with float32 partials
+  unpacked to Dest, so the in0 transpose takes the gated SrcA route. 5 planted defects, each caught, each revert passed:
+  no call in the matmul init (1 of 1 fails), the helper writes unpacker 0 (2 of 2), the non-transpose init for a
+  transpose request (1 of 1: PCC 0.04), no call in the binary init (1 of 1), no call in the reduce init (1 of 1). Runs:
+  the union of the Quasar LLK gtests 866 tests, 739 passed and 127 skipped (the fourth commit's plus the three new
+  gtests); the new matmul and add gtests, the 16-bit-on-32-bit-Dest gtests and `QuasarMatmulInt8/*` with LLK asserts on,
+  6 passed (the reduce gtest also passes with them); the matmul reuse module 10 passed; the fp32-partials matmul cases
+  of the unified (9), legacy MX (16) and batched DRAM-sharded (3) tests passed; the module and the other binary_ng
+  suites and the VAD files with the same outcome for every test id as for the fourth commit; clang-format, clang-tidy
+  and black clean. ttsim does not model the precision of an unpacker's output format, so the review's float example
+  cannot fail there; the tests use Int8, a pair that ttsim refuses.
 - **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
   of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
   it (it passes alone).

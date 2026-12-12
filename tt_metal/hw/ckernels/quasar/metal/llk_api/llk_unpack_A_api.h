@@ -57,6 +57,9 @@ inline void llk_unpack_A_init_route(
 
     constexpr std::uint8_t bfd_id = unpack_a_bfd_id<BType, binary_reuse_dest, unpack_to_dest>();
     llk_unpack_program_bfd<bfd_id>(operand_id);
+    if constexpr (bfd_id == ckernel::trisc::BFD_ID_UNP1) {
+        llk_unpack_set_unp1_format(operand_id);
+    }
 
     if constexpr (binary_reuse_dest != EltwiseBinaryReuseDestType::NONE) {
         static_assert(unpack_to_dest == false, "unpack_to_dest is not yet supported on Quasar");
@@ -83,13 +86,9 @@ inline void llk_unpack_A_init_route(
                 // the DEST layout the pack side reads (_llk_unpack_to_dest_tile_rows_).
                 _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape);
             } else {
-                if constexpr (DST_ACCUM_MODE && UnpackToDestEn) {
-                    // On a 32-bit Dest, every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through
-                    // unpacker 1. In a kernel that unpacks to Dest, unpacker 1 may hold another operand's Float32,
-                    // which no Src register takes, so set it also when llk_unpack_A_init got unpack_to_dest=false.
-                    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, DST_ACCUM_MODE>(
-                        unpack_src_format[operand_id], unpack_dst_format[operand_id]);
-                }
+                // On a 32-bit Dest, every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1,
+                // which may hold another operand's Float32. Each init that unpacks an operand into SrcB sets it back.
+                llk_unpack_set_unp1_format(operand_id);
                 if (transpose_of_faces && within_face_16x16_transpose) {
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true, DST_ACCUM_MODE, binary_reuse_dest>(
                         bfd_id, tensor_shape, 1);
@@ -129,7 +128,8 @@ inline void llk_unpack_A_init_route(
  * with tile_regs_return after the copies finish. Any other operand goes through UNP_A
  * (`_llk_unpack_unary_operand_init_`). With a 32-bit DEST in a kernel that unpacks to DEST (`UnpackToDestEn`), that
  * SrcA route also sets unpacker 1 to the operand's format, whatever the call site passes as `unpack_to_dest`, because
- * every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1.
+ * every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1. The next init that unpacks an
+ * operand into SrcB sets unpacker 1 to that operand's format (@ref llk_unpack_set_unp1_format).
  *
  * @tparam BType: Broadcast type; BroadcastType::NONE selects the plain unary path
  * @tparam acc_to_dest: On the broadcast path, zero SrcA per tile so math can accumulate the broadcast into dest; must
