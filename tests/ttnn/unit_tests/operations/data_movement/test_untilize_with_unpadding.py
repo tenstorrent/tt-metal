@@ -1622,7 +1622,7 @@ def test_untilize_with_unpadding_nonempty_input_rejects_empty_sharded_output(dev
         ttnn.untilize_with_unpadding(tilized, ttnn.Shape([4294967295, 63]))
 
 
-# sub_core_grids untilize is restricted to tensors one tile row tall, because the writer would
+# The sub_core_grids untilize factory is restricted to tensors one tile row tall, because the writer would
 # otherwise deadlock. An empty input runs no kernel at all, so the restriction does not apply --
 # and rejecting it would mean a valid subgrid works for [32, 32] but not for [32, 0].
 @pytest.mark.parametrize("shape", [(32, 0), (0, 32)])
