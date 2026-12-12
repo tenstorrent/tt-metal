@@ -23,10 +23,12 @@
   # 909 on the high-noise expert, 714 on the low-noise one) and every UniPC order (predictor and corrector at orders
   # 1 and 2, the last-step taper); each step launches the same kernels, so per-launch device time times the 40-step
   # launch counts from the e2e trace job gives the 40-step share. The perf test's timing band fails at 3 steps by
-  # design: tracy runs without --check-exit-code, so the report is still written.
+  # design: tracy runs without --check-exit-code, so the report is still written. Even so, run 48901319414 filled the
+  # profiler buffers (432 of 38278 launches kept): WAN_PERF_READ_PROFILER=1 makes the test read the device profiler
+  # after each model load, the text encoding, each denoising step and each VAE chunk (test-side, no model change).
   cmd: |
     unset HF_HUB_OFFLINE
-    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE TRACY_NO_SYS_TRACE=1 WAN_PERF_STEPS=3 WAN_PERF_READ_PROFILER=1
     export TT_LLK2_TRACE_DIR=$PWD/generated/llk2_trace_devperf
     export TT_LLK2_TRACE_PARTS="text_encoder=models/tt_dit/encoders/**,models/tt_dit/pipelines/wan/text_encoder.py;dit=models/tt_dit/models/transformers/wan2_2/**;vae=models/tt_dit/models/vae/**"
     export PYTHONPATH=$PWD/tools/llk2_regen:$PYTHONPATH
