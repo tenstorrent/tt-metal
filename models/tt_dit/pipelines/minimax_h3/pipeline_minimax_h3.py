@@ -172,10 +172,6 @@ MINIMAX_H3_PIXEL_STD = _MINIMAX_H3_PIXEL_STD
 # clean -- posterior mean, no fp16 round trip, no noise augmentation -- unlike the visual
 # conditioning rows, which sit at max(t, 0.999). See `references.py`.
 MINIMAX_H3_AUDIO_CONDITION_TIMESTEP = 1.0
-# `prepare_modulation`'s stacked timestep rows are padded to this, so its programs (and the per-step row lookup's)
-# are the same for every step count that fits: the warmup's short denoise compiles them, and a request that needs
-# more rows is rejected instead of compiling new ones.
-ADALN_PREPARED_ROWS = 256
 
 # Read from the two scheduler_config.json files, which hold nothing else. Distillation adapters may
 # need other shifts.
@@ -898,8 +894,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
         the precedence (kwarg > MINIMAX_H3_DYNAMIC_LENGTH > preset) and how the bucketed kwargs keep that path.
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks that path's
-        all-gather matmul pins. `precompute_adaln_modulation` projects every step's adaLN tables once at the start of a
-        denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`
+        all-gather matmul pins. `precompute_adaln_modulation` computes the adaLN modulation on the host
+        (`host_adaln_minimax_h3`): once per noise level in fp32, kept across requests, uploaded per step key, with the
+        DiT built without its adaLN projections (13B params never on the device); `trace_denoise` configs project
+        on the device every step instead. `ff1_output_dtype`
         (e.g. `ttnn.bfloat8_b`, lossy) is the DiT feed-forward's ff1 -> ff2 intermediate dtype (None: bfloat16).
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
@@ -949,6 +947,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
+        # A traced denoise replays fixed buffers, so it keeps the device projection; every eager path takes host tables.
+        self.host_adaln = precompute_adaln_modulation and not self.trace_denoise
+        self._host_modulation = None  # HostModulation, built on the first denoise
         self.ff1_output_dtype = ff1_output_dtype
         self.dit_fsdp, fsdp_source = _resolve_dit_fsdp(
             preset, dit_fsdp=dit_fsdp, task=task, dynamic_length=self.dynamic_length
@@ -986,7 +987,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_audio_out_idx = StateTensor()
         self._tt_timestep = StateTensor()
         self._tt_endpoint_timestep = StateTensor()
-        self._tt_modulation_row_indices = StateTensor()
         self._tt_logical_n = StateTensor()
         # True during `warmup`, whose output is discarded.
         self._warming = False
@@ -1238,7 +1238,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         padded length up to `max_sequence_length`; passing any bucketed kwarg instead keeps that path. `dit_fsdp`
         (MINIMAX_H3_DIT_FSDP=0|1 > kwarg > preset) is on by default for dynamic-length ref2va, see `_resolve_dit_fsdp`.
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
-        path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
+        path's all-gather matmul pins. `precompute_adaln_modulation` (default on) computes the adaLN tables on the host once a
         denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`: see
         `__init__`.
         """
@@ -1540,7 +1540,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         true_seq_len = seq_len
         sp_alignment = self.sp_factor * ttnn.TILE_SIZE
-        if self.task == "ref2va" and self.sp_factor > 1:
+        # ref2va and image pad the presentation to a warmed ladder rung (the text encoder keys programs on its
+        # length); the other tasks pad only to SP * TILE.
+        # Image pads at any SP (a DP replica can be SP=1); its rungs are TILE multiples.
+        if self.task == "image" or (self.task == "ref2va" and self.sp_factor > 1):
             target = self._force_prompt_pad
             if target is None:
                 target = select_bucket(seq_len, self.presentation_ladder)
@@ -1730,7 +1733,93 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------ denoiser
 
     def _dit_weight_mode(self) -> str:
-        return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
+        mode = "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
+        # A host-modulation DiT saves no adaLN projections, so its cache must not serve a device-modulation one.
+        return f"{mode}_hostmod" if self.host_adaln else mode
+
+    def _host_adaln_sources(self) -> dict:
+        """Adapter-specific inputs of `HostAdaLN.from_checkpoint` (deltas, fused time embedders, two-time gate);
+        none for the base model."""
+        return {}
+
+    def _serving_num_inference_steps(self) -> int:
+        """The step count warmup computes the host adaLN levels for: `__call__`'s default."""
+        return 50
+
+    def _host_modulation_for(self, transformer: MiniMaxH3Transformer3DModel):
+        """The host adaLN and its device table cache, built once. The host weights (~26 GB) stay resident: a request's
+        schedule may bring noise levels not seen before."""
+        if self._host_modulation is None:
+            from ...models.transformers.minimax_h3.host_adaln_minimax_h3 import (
+                HostAdaLN,
+                HostModulation,
+                default_budget_bytes,
+            )
+
+            started = time.time()
+            blocks = transformer.transformer_blocks
+            adaln = HostAdaLN.from_checkpoint(
+                self.weights_dir / self.transformer_subfolder,
+                num_layers=len(blocks),
+                fold_norm_weight=blocks[0]._fold_norm_weight,
+                **self._host_adaln_sources(),
+            )
+            budget = default_budget_bytes(
+                num_layers=len(blocks),
+                hidden_size=adaln.hidden_size,
+                time_embed_dim=self.transformer_config["time_embed_dim"],
+                weight_shards=self.tp_factor * (self.sp_factor if self.dit_fsdp else 1),
+            )
+            self._host_modulation = HostModulation(adaln, transformer, budget_bytes=budget)
+            self._host_log(
+                f"host adaLN: {len(blocks)} blocks read in {time.time() - started:.1f}s, device budget "
+                f"{budget / 2**20:.0f} MiB/chip{'' if adaln.gate is None else f', two-time gate {adaln.gate:g}'}"
+            )
+        return self._host_modulation
+
+    def _step_slot_levels(
+        self,
+        i: int,
+        slot_roles: Sequence[str],
+        timesteps: torch.Tensor,
+        audio_timesteps: torch.Tensor,
+        endpoints: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Step i's per-slot noise level `t` (and, for two-time conditioning, endpoint `r`)."""
+        t = float(timesteps[i])
+        level_kwargs = {"video_timestep": t, "audio_timestep": float(audio_timesteps[i])}
+        if "condition_video" in slot_roles:
+            level_kwargs["condition_video_timestep"] = max(t, MINIMAX_H3_KEYFRAME_NOISE_AUG)
+        if "condition_audio" in slot_roles:
+            level_kwargs["condition_audio_timestep"] = MINIMAX_H3_AUDIO_CONDITION_TIMESTEP
+        if endpoints is None:
+            return slot_levels(slot_roles, **level_kwargs), None
+        # Conditioning slots are anchors with nowhere to go, so their interval is empty: r == t.
+        endpoint_kwargs = {
+            **level_kwargs,
+            "video_timestep": float(endpoints[0][i]),
+            "audio_timestep": float(endpoints[1][i]),
+        }
+        return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
+
+    def _prime_host_adaln(self) -> None:
+        """Compute the serving schedule's noise levels on the host now, so its first request only uploads."""
+        from ...models.transformers.minimax_h3.host_adaln_minimax_h3 import step_key
+
+        started = time.time()
+        modulation = self._host_modulation_for(self._prepare_transformer())
+        scheduler, audio_scheduler = self._build_schedulers(self._serving_num_inference_steps())
+        endpoints = self._step_endpoints(scheduler, audio_scheduler)
+        keys = [
+            step_key(
+                *self._step_slot_levels(
+                    i, self.adaln_slot_roles, scheduler.timesteps, audio_scheduler.timesteps, endpoints
+                )
+            )
+            for i in range(len(scheduler.timesteps))
+        ]
+        computed = modulation.adaln.compute(lv for key in keys for lv in key)
+        self._host_log(f"host adaLN: primed {computed} levels for {len(keys)} steps in {time.time() - started:.1f}s")
 
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
         config = {k: v for k, v in self.transformer_config.items() if k not in ("rope_freq_dim", "rope_theta")}
@@ -1752,6 +1841,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
+            host_modulation=self.host_adaln,
         )
 
     @property
@@ -2795,6 +2885,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self.trace_audio = trace_audio
             self._log_generation = True
             self._warming = False
+        if self.host_adaln:
+            self._prime_host_adaln()  # outside `_warming`, so an adapter's serving schedule applies
 
     def _warm_denoise_buckets(
         self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict]
@@ -3459,21 +3551,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         t_first = t_steady = 0.0
 
         def step_levels(i: int) -> tuple[torch.Tensor, torch.Tensor | None]:
-            t = float(timesteps[i])
-            level_kwargs = {"video_timestep": t, "audio_timestep": float(audio_timesteps[i])}
-            if "condition_video" in slot_roles:
-                level_kwargs["condition_video_timestep"] = max(t, MINIMAX_H3_KEYFRAME_NOISE_AUG)
-            if "condition_audio" in slot_roles:
-                level_kwargs["condition_audio_timestep"] = MINIMAX_H3_AUDIO_CONDITION_TIMESTEP
-            if endpoints is None:
-                return slot_levels(slot_roles, **level_kwargs), None
-            # Conditioning slots are anchors with nowhere to go, so their interval is empty: r == t.
-            endpoint_kwargs = {
-                **level_kwargs,
-                "video_timestep": float(endpoints[0][i]),
-                "audio_timestep": float(endpoints[1][i]),
-            }
-            return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
+            return self._step_slot_levels(i, slot_roles, timesteps, audio_timesteps, endpoints)
 
         def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> None:
             timestep, endpoint = levels
@@ -3486,31 +3564,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 )
 
         upload_levels(step_levels(0))
-        # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
-        # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
-        # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
-        # prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
-        # config projects once a step on every request, its untraced first one included.
-        precompute_adaln_modulation = not self.trace_denoise and self.precompute_adaln_modulation
-        if precompute_adaln_modulation:
-            levels = [step_levels(i) for i in range(len(timesteps))]
-            num_slots = levels[0][0].numel()
-            if len(levels) * num_slots > ADALN_PREPARED_ROWS:
-                raise ValueError(
-                    f"{len(levels)} denoising steps x {num_slots} adaLN slots need {len(levels) * num_slots} prepared "
-                    f"rows, more than the {ADALN_PREPARED_ROWS} the warmup compiles for; use at most "
-                    f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
-                )
+        # Every step's adaLN tables, keyed by its slots' noise levels: computed on the host the first time a level is
+        # seen, kept on the device across requests within the budget (the rest stream a step at a time).
+        host_modulation = self._host_modulation_for(transformer) if self.host_adaln else None
+        if host_modulation is not None:
+            from ...models.transformers.minimax_h3.host_adaln_minimax_h3 import step_key
 
-            def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
-
-            def modulation_row_indices(i: int) -> dict:
-                rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
-                self._tt_modulation_row_indices.update(self._replicated_indices(rows), traced=False)
-                return {"modulation_row_indices": self._tt_modulation_row_indices.value}
+            step_keys = [step_key(*step_levels(i)) for i in range(len(timesteps))]
+            host_modulation.prepare(step_keys)
 
         if _is_host_rank():
             _tqdm_spacer()
@@ -3522,72 +3583,62 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             else nullcontext()
         )
         with transient:
-            try:
-                if precompute_adaln_modulation:
-                    # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
-                    # inside the try, so a failed prepare releases the tables already built.
-                    stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
-                    transformer.prepare_modulation(stacked_ts, stacked_ep)
-                    ttnn.deallocate(stacked_ts)
-                    if stacked_ep is not None:
-                        ttnn.deallocate(stacked_ep)
-                for i, t in enumerate(
-                    tqdm.tqdm(
-                        timesteps,
-                        desc="Denoising",
-                        disable=(not _is_host_rank()),
-                        file=sys.stderr,
-                        bar_format=_TQDM_BAR_FORMAT,
+            for i, t in enumerate(
+                tqdm.tqdm(
+                    timesteps,
+                    desc="Denoising",
+                    disable=(not _is_host_rank()),
+                    file=sys.stderr,
+                    bar_format=_TQDM_BAR_FORMAT,
+                )
+            ):
+                t_step = time.time()
+                self._before_step(transformer, i)
+                modulation_key = None if host_modulation is None else host_modulation.acquire(step_keys[i])
+                try:
+                    video_velocity, audio_velocity = transformer(
+                        video_1BVC=self._tt_video.value,
+                        audio_1BAC=self._tt_audio.value,
+                        assembly_indices=state.assembly_idx.value,
+                        video_out_indices=self._tt_video_out_idx.value,
+                        audio_out_indices=self._tt_audio_out_idx.value,
+                        timestep=self._tt_timestep.value,
+                        adaln_indices=state.adaln.value,
+                        timestep_indices=state.tsi.value,
+                        rope_cos=state.rope_cos.value,
+                        rope_sin=state.rope_sin.value,
+                        logical_n=self._tt_logical_n.value,
+                        pad_to=rung,
+                        traced=traced,
+                        **tilerow_kwargs,
+                        **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                        modulation_key=modulation_key,
                     )
-                ):
-                    t_step = time.time()
-                    self._before_step(transformer, i)
-                    try:
-                        video_velocity, audio_velocity = transformer(
-                            video_1BVC=self._tt_video.value,
-                            audio_1BAC=self._tt_audio.value,
-                            assembly_indices=state.assembly_idx.value,
-                            video_out_indices=self._tt_video_out_idx.value,
-                            audio_out_indices=self._tt_audio_out_idx.value,
-                            timestep=self._tt_timestep.value,
-                            adaln_indices=state.adaln.value,
-                            timestep_indices=state.tsi.value,
-                            rope_cos=state.rope_cos.value,
-                            rope_sin=state.rope_sin.value,
-                            logical_n=self._tt_logical_n.value,
-                            pad_to=rung,
-                            traced=traced,
-                            **tilerow_kwargs,
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
-                            **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
-                        )
-                    except RuntimeError as err:
-                        if "Out of Memory" in str(err):
-                            # The forward's locals are gone by now; this is the resident set that remains.
-                            dram_probe.report(f"after OOM in step {i + 1}, rung {rung} (forward unwound)")
-                        raise
+                except RuntimeError as err:
+                    if "Out of Memory" in str(err):
+                        # The forward's locals are gone by now; this is the resident set that remains.
+                        dram_probe.report(f"after OOM in step {i + 1}, rung {rung} (forward unwound)")
+                    raise
 
-                    ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_video.value, video_velocity)
-                    ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_audio.value, audio_velocity)
-                    if i + 1 < len(timesteps):
-                        upload_levels(step_levels(i + 1))
-                    ttnn.synchronize_device(self.mesh_device)
-                    if ttnn.using_distributed_env():
-                        ttnn.distributed_context_barrier()
-                    if i == 0:
-                        dram_probe.report(f"after step 1, rung {rung}")
-                    t_step = time.time() - t_step
-                    if i == 0:
-                        t_first = t_step
-                    else:
-                        t_steady += t_step
-                    on_event(DenoiseStep(step=i + 1, total=len(timesteps), sigma=float(t)))
-            finally:
-                if precompute_adaln_modulation:
-                    transformer.release_modulation()
+                if host_modulation is not None:
+                    host_modulation.release(modulation_key)  # frees a streamed step's tables after its forward
+                ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
+                ttnn.add_(self._tt_video.value, video_velocity)
+                ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
+                ttnn.add_(self._tt_audio.value, audio_velocity)
+                if i + 1 < len(timesteps):
+                    upload_levels(step_levels(i + 1))
+                ttnn.synchronize_device(self.mesh_device)
+                if ttnn.using_distributed_env():
+                    ttnn.distributed_context_barrier()
+                if i == 0:
+                    dram_probe.report(f"after step 1, rung {rung}")
+                t_step = time.time() - t_step
+                if i == 0:
+                    t_first = t_step
+                else:
+                    t_steady += t_step
+                on_event(DenoiseStep(step=i + 1, total=len(timesteps), sigma=float(t)))
             state.warm = True
             steady_steps = max(len(timesteps) - 1, 1)
             self._log(
