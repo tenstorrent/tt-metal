@@ -2388,6 +2388,7 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_matmul_custom": "perf_matmul_custom"},
+        "column_defaults": {"unpack_transpose_faces": "Transpose.No"},
     },
     "perf_matmul_in1_column_stride": {
         "version": 1,

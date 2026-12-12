@@ -63,6 +63,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("REINIT")
         _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
+        // L1_TO_L1 times REINIT up to pack's zone end; hold it until every thread has finished its reinit.
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(llk_barrier::is_action_thread());
+        }
+#endif
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -130,6 +137,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         // Math half of mm_no_mop_reinit_short (llk_math_matmul_reinit_no_mop): restore addrmods and counters
         // without re-recording the replay/MOP. The TILE_LOOP below runs on the reinitialized state.
+        // Blackhole's LLK has no matmul_reinit_no_mop, so this copies the body of the Blackhole llk_api
+        // llk_math_matmul_reinit_no_mop; keep the two in sync.
         START_PERF_MEASURE("REINIT")
 #ifdef ARCH_BLACKHOLE
         matmul_configure_addrmod_reinit<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES);
@@ -138,6 +147,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         matmul_reinit_no_mop<MATH_FIDELITY, THROTTLE_LEVEL>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
 #endif
         PROFILER_SYNC();
+        // Pairs with the unpack and pack rendezvous that hold pack's REINIT end in L1_TO_L1.
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(llk_barrier::is_action_thread());
+        }
+#endif
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -200,9 +216,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
-        // Pack has no reinit; the zone stays open so L1_TO_L1 can pair unpack and pack.
+        // Pack has no reinit: it emits an empty REINIT zone so L1_TO_L1 can pair it with unpack, and in
+        // L1_TO_L1 the rendezvous holds its end until unpack and math have finished their reinit.
         START_PERF_MEASURE("REINIT")
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(llk_barrier::is_action_thread());
+        }
+#endif
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
