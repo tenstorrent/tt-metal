@@ -327,6 +327,15 @@ class WhisperGenerator:
         # Host/device staging for token IDs (enlarged decode trace and non-traced decode steps).
         self.token_id_host = defaultdict(lambda: None)
         self.token_id_device = defaultdict(lambda: None)
+        self.logprob_device = defaultdict(lambda: None)
+        self.logprob_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+        self._traced_logprob = None
+        self._pending_logprob_host = None
 
         # Pre-allocated encoder_hidden_states tensor
         # encoder_seq_len = 1500 for Whisper (30s max audio / 20ms per frame)
@@ -380,23 +389,43 @@ class WhisperGenerator:
             )
             self.token_id_device[batch_size] = host_tensor.to(mesh_device, ttnn.DRAM_MEMORY_CONFIG)
             self.token_id_host[batch_size] = host_tensor
-
-        # Pre-computed suppress tokens mask for on-device argmax (greedy decode)
-        # Sets suppressed token logits to -inf so argmax skips them
-        self.tt_suppress_mask = None
-        if hasattr(config, "suppress_tokens") and config.suppress_tokens:
-            vocab_size = config.vocab_size
-            suppress_mask = torch.zeros(1, 1, vocab_size, dtype=torch.bfloat16)
-            for token_id in config.suppress_tokens:
-                if 0 <= token_id < vocab_size:
-                    suppress_mask[0, 0, token_id] = float("-inf")
-            self.tt_suppress_mask = ttnn.from_torch(
-                suppress_mask,
-                dtype=ttnn.bfloat16,
+            # Log-probability of the token the decode trace's on-device argmax picks, written by the
+            # trace next to the token so the traced steps contribute to avg_logprob. Allocated here,
+            # outside any trace capture, so the buffer is stable across replays.
+            self.logprob_device[batch_size] = ttnn.from_torch(
+                torch.zeros((global_batch, 1, 1), dtype=torch.float32),
+                dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=input_mesh_mapper,
             )
+
+        # Vocabulary padding for the traced decode step. The LM head weight is zero-padded to a multiple of
+        # 1024 columns and the mask below is -inf there, so the logits row can be viewed as a dense
+        # [batch, 32, vocab_padded / 32] block. The log-probability reduction then runs on that dense
+        # block instead of on a single-row tile layout, where every reduction is serial on one core.
+        vocab_width = self.ttnn_linear_weight.shape[-1]
+        self.logits_padded_width = ((vocab_width + 1023) // 1024) * 1024
+        self.ttnn_linear_weight_padded = ttnn.pad(
+            self.ttnn_linear_weight, [(0, 0), (0, self.logits_padded_width - vocab_width)], value=0.0
+        )
+
+        # Pre-computed logits mask for on-device argmax (greedy decode): suppressed tokens and the
+        # padding columns are set to -inf so neither argmax nor the log-probability sum sees them
+        vocab_size = config.vocab_size if hasattr(config, "vocab_size") else vocab_width
+        suppress_mask = torch.zeros(1, 1, self.logits_padded_width, dtype=torch.bfloat16)
+        suppress_mask[0, 0, vocab_width:] = float("-inf")
+        for token_id in getattr(config, "suppress_tokens", None) or []:
+            if 0 <= token_id < vocab_size:
+                suppress_mask[0, 0, token_id] = float("-inf")
+        self.tt_suppress_mask = ttnn.from_torch(
+            suppress_mask,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=input_mesh_mapper,
+        )
 
     def _get_batch_size_per_device(self, unpadded_batch_size):
         if unpadded_batch_size % self.mesh_device.get_num_devices() != 0:
@@ -479,6 +508,7 @@ class WhisperGenerator:
                 logger.debug(f"Released decode trace for batch size per device {trace_key}")
         self.token_id_host.clear()
         self.token_id_device.clear()
+        self.logprob_device.clear()
         self.decode_pos_embed.clear()
 
     def _capture_decode_trace(self, trace_key, decode_pos, batch_size):
@@ -531,11 +561,10 @@ class WhisperGenerator:
 
             # LM head projection
             decoder_output = ttnn.squeeze(decoder_output, 1)
-            logits = decoder_output @ self.ttnn_linear_weight
+            logits = decoder_output @ self.ttnn_linear_weight_padded
 
-            # Apply suppress tokens mask (sets suppressed logits to -inf)
-            if self.tt_suppress_mask is not None:
-                logits = logits + self.tt_suppress_mask
+            # Apply the mask (suppressed tokens and vocabulary padding become -inf)
+            logits = logits + self.tt_suppress_mask
 
             # Convert to ROW_MAJOR for argmax
             logits_rm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
@@ -543,6 +572,24 @@ class WhisperGenerator:
             # Argmax -> separate tensor, then copy to feedback buffer
             argmax_result = ttnn.argmax(logits_rm, dim=-1)
             ttnn.copy(argmax_result, self.token_id_device[trace_key])
+
+            # Log-probability of the argmax token = -log(sum(exp(logits - max))), the same value the
+            # host path gathers from log_softmax, so traced steps count in avg_logprob too. The padded
+            # logits row is viewed as a dense [batch, 32, width / 32] block (one tile row, the reduction
+            # is spread over tiles instead of one single-row tile per vocabulary chunk). The device
+            # stores log(sum); the host negates it.
+            dense = ttnn.to_layout(
+                ttnn.reshape(logits_rm, (logits_rm.shape[0], 32, self.logits_padded_width // 32)),
+                ttnn.TILE_LAYOUT,
+            )
+            dense_max = ttnn.max(dense, dim=(-2, -1), keepdim=True)
+            dense_exp = ttnn.subtract(dense, dense_max, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP)])
+            dense_sum = ttnn.sum(
+                dense_exp, dim=(-2, -1), keepdim=True, compute_kernel_config=self.logprob_compute_kernel_config
+            )
+            log_sum = ttnn.typecast(ttnn.log(dense_sum), ttnn.float32)
+            log_sum = ttnn.reshape(log_sum, self.logprob_device[trace_key].shape)
+            ttnn.copy(log_sum, self.logprob_device[trace_key])
 
             # Increment both position tensors for next iteration
             ttnn.plus_one(self.current_decode_pos_per_size[trace_key])
@@ -589,17 +636,19 @@ class WhisperGenerator:
         if self.trace_id_decode[trace_key] is None:
             raise RuntimeError("Decode trace not captured. Call _capture_decode_trace first.")
 
-        ttnn.execute_trace(self.mesh_device, self.trace_id_decode[trace_key], cq_id=0, blocking=blocking)
-
         if not blocking:
+            ttnn.execute_trace(self.mesh_device, self.trace_id_decode[trace_key], cq_id=0, blocking=False)
             self._op_event = ttnn.record_event(self.mesh_device, 0)
             return None
 
-        # Read back the tiny token tensor
-        sampled_token = ttnn.to_torch(
-            self.token_id_device[trace_key],
-            mesh_composer=self.output_mesh_composer,
-        )
+        # Enqueue the trace and both tiny read-backs (token and its log-probability) behind it, then
+        # wait once for the pair instead of once per tensor
+        ttnn.execute_trace(self.mesh_device, self.trace_id_decode[trace_key], cq_id=0, blocking=False)
+        token_host = ttnn.from_device(self.token_id_device[trace_key], blocking=False, cq_id=0)
+        logprob_host = ttnn.from_device(self.logprob_device[trace_key], blocking=False, cq_id=0)
+        ttnn.synchronize_device(self.mesh_device)
+        sampled_token = ttnn.to_torch(token_host, mesh_composer=self.output_mesh_composer)
+        self._traced_logprob = -ttnn.to_torch(logprob_host, mesh_composer=self.output_mesh_composer).reshape(-1)
 
         return sampled_token
 
@@ -610,6 +659,7 @@ class WhisperGenerator:
         and is therefore automatically ordered after the trace's argmax write.
         """
         token_host = ttnn.from_device(self.token_id_device[trace_key], blocking=False, cq_id=0)
+        self._pending_logprob_host = ttnn.from_device(self.logprob_device[trace_key], blocking=False, cq_id=0)
         self._read_event = ttnn.record_event(self.mesh_device, 0)
         return token_host, self._read_event
 
@@ -680,7 +730,11 @@ class WhisperGenerator:
         assert self._pending_token_host is not None, "No pending decode token to consume"
         ttnn.event_synchronize(self._read_event)
         sampled = ttnn.to_torch(self._pending_token_host, mesh_composer=self.output_mesh_composer)
+        self._traced_logprob = -ttnn.to_torch(
+            self._pending_logprob_host, mesh_composer=self.output_mesh_composer
+        ).reshape(-1)
         self._pending_token_host = None
+        self._pending_logprob_host = None
         return sampled.reshape(-1).long()
 
     @staticmethod
@@ -872,8 +926,16 @@ class WhisperGenerator:
             )
 
         # Non-streaming mode: Try generation with different temperatures
-        best_output = None
-        best_quality_score = float("inf")
+        attempts = []
+        silent_items = {}
+
+        def restore_silent_items(output):
+            result_data, avg_logprobs, no_speech_probs = output[:3]
+            self._blank_silent_items(result_data, silent_items, return_timestamps)
+            for idx, (avg_logprob, no_speech_prob) in silent_items.items():
+                avg_logprobs[idx] = avg_logprob
+                no_speech_probs[idx] = no_speech_prob
+            return output
 
         for temperature in temps_to_try:
             logger.info(f"Trying generation with temperature: {temperature}")
@@ -901,7 +963,10 @@ class WhisperGenerator:
 
                 # Check quality for each result
                 all_good = True
+                compression_ratios = {}
                 for idx, data in enumerate(result_data):
+                    if idx in silent_items:
+                        continue
                     wants_timestamps = (
                         return_timestamps[idx] if isinstance(return_timestamps, list) else return_timestamps
                     )
@@ -912,6 +977,7 @@ class WhisperGenerator:
                         text = data
 
                     compression_ratio = self._calculate_compression_ratio(text)
+                    compression_ratios[idx] = compression_ratio
                     # Extract per-batch-item metrics
                     avg_logprob = avg_logprobs[idx].item() if idx < len(avg_logprobs) else DEFAULT_AVG_LOGPROB
                     no_speech_prob = (
@@ -931,39 +997,29 @@ class WhisperGenerator:
                     if not is_good:
                         logger.info(f"Quality check failed with temperature {temperature}: {reason}")
                         all_good = False
-                        break
+                        continue
+                    if reason == "silence_detected":
+                        silent_items[idx] = (avg_logprob, no_speech_prob)
 
+                attempt = (result_data, avg_logprobs, no_speech_probs)
+                if return_perf_metrics:
+                    attempt += (attempt_perf,)
                 if all_good:
                     logger.info(f"Generation successful with temperature {temperature}")
-                    if return_perf_metrics:
-                        return (result_data, avg_logprobs, no_speech_probs, attempt_perf)
-                    else:
-                        return (result_data, avg_logprobs, no_speech_probs)
-
-                # Track best attempt
-                avg_compression = sum(
-                    self._calculate_compression_ratio(
-                        " ".join([segment["text"] for segment in data])
-                        if (return_timestamps[idx] if isinstance(return_timestamps, list) else return_timestamps)
-                        else data
-                    )
-                    for idx, data in enumerate(result_data)
-                ) / len(result_data)
-                if avg_compression < best_quality_score:
-                    best_quality_score = avg_compression
-                    if return_perf_metrics:
-                        best_output = (result_data, avg_logprobs, no_speech_probs, attempt_perf)
-                    else:
-                        best_output = (result_data, avg_logprobs, no_speech_probs)
+                    return restore_silent_items(attempt)
+                attempts.append((attempt, compression_ratios))
 
             except Exception as e:
                 logger.warning(f"Generation failed with temperature {temperature}: {e}")
                 continue
 
-        # If all temperatures failed, return best attempt
+        # If all temperatures failed, compare only the remaining non-silent items.
         logger.warning("All temperature attempts failed quality checks, returning best attempt")
-        if best_output is not None:
-            return best_output
+        if attempts:
+            best_output, _ = min(
+                attempts, key=lambda attempt: sum(ratio for idx, ratio in attempt[1].items() if idx not in silent_items)
+            )
+            return restore_silent_items(best_output)
         else:
             if any(return_timestamps) if isinstance(return_timestamps, list) else return_timestamps:
                 empty_segments = [[] for _ in range(unpadded_batch_size)]
@@ -991,6 +1047,13 @@ class WhisperGenerator:
                         torch.zeros(unpadded_batch_size),
                     )
 
+    @staticmethod
+    def _blank_silent_items(result_data, silent_items, return_timestamps):
+        """Replace the text of items judged silent with an empty result (no text, no segments)."""
+        for idx in silent_items:
+            wants_timestamps = return_timestamps[idx] if isinstance(return_timestamps, list) else return_timestamps
+            result_data[idx] = [] if wants_timestamps else ""
+
     def _generate_with_temperature(
         self,
         temperature,
@@ -1011,9 +1074,7 @@ class WhisperGenerator:
         Uses pre-allocated self.encoder_hidden_states instead of a passed encoder_hidden_states parameter.
         """
         # Defensive cleanup in case a previous temperature attempt raised mid-loop before
-        # draining 2CQ state. _release_captured_traces_before_new_generation is only called
-        # at the start of each generate() call, not between temperature attempts, so we
-        # re-synchronize here to make sure CQ 1 is idle before we start enqueuing again.
+        # draining 2CQ state. Ensure both queues are idle before releasing or reusing a trace.
         if (
             self._pending_token_host is not None
             or self._pending_forced_tokens is not None
@@ -1022,9 +1083,13 @@ class WhisperGenerator:
         ):
             ttnn.synchronize_device(self.mesh_device)
             self._pending_token_host = None
+            self._pending_logprob_host = None
             self._pending_forced_tokens = None
             self._read_event = None
             self._write_event = None
+
+        if temperature != 0:
+            self._release_captured_traces_before_new_generation()
 
         return_timestamps_for_prefix = (
             any(return_timestamps) if isinstance(return_timestamps, list) else return_timestamps
@@ -1104,7 +1169,18 @@ class WhisperGenerator:
         stream_token_cache = [[] for _ in range(unpadded_batch_size)]
         total_decode_time = 0
         prompt_is_done = [False for _ in range(unpadded_batch_size)]
-        log_probs = []  # Track log probabilities
+        logprob_sums = torch.zeros(unpadded_batch_size)
+        logprob_counts = torch.zeros(unpadded_batch_size, dtype=torch.long)
+
+        def record_logprobs(scores):
+            # A row is still active when its first EOS is scored.
+            active = ~torch.tensor(prompt_is_done)
+            logprob_sums.add_(scores[:unpadded_batch_size].float().masked_fill(~active, 0))
+            logprob_counts.add_(active)
+
+        def mean_logprobs():
+            return logprob_sums / logprob_counts.clamp_min(1)
+
         no_speech_probs = None  # Will be extracted from first frame logits
 
         # Track full token sequences for timestamp extraction
@@ -1161,10 +1237,14 @@ class WhisperGenerator:
             ttft = time.time() - start_encode
 
             with torch.no_grad():
-                probs = torch.softmax(next_token_logits, dim=-1)
+                # <|nospeech|> probability is read at the <|startoftranscript|> position (as in
+                # openai/whisper and HF generate), before language/task tokens are forced; at the
+                # last forced position the model has been told speech is present and it is ~0.
+                sot_index = prefix_sequence.index(STARTOFTRANSCRIPT_TOKEN_ID)
+                probs = torch.softmax(logits_to_torch[:, sot_index, :], dim=-1)
                 no_speech_probs = probs[:, NO_SPEECH_TOKEN_ID]
 
-                log_probs.append(
+                record_logprobs(
                     torch.log_softmax(next_tokens_scores, dim=-1)
                     .gather(1, first_transcription_token.unsqueeze(1))
                     .squeeze(1)
@@ -1185,7 +1265,7 @@ class WhisperGenerator:
                 ttnn_transcription = self._stream_incremental_texts(
                     self.processor, stream_token_cache, first_transcription_token
                 )
-                current_avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
+                current_avg_logprob = mean_logprobs()
 
                 if return_perf_metrics:
                     yield ttnn_transcription, current_avg_logprob, no_speech_probs, _perf(), False
@@ -1237,6 +1317,7 @@ class WhisperGenerator:
 
         for i in tqdm(range(generation_start, MAX_GEN_LEN), desc=f"Decode inference iterations (temp={temperature})"):
             start_iter = time.time()
+            traced_logprob = None
 
             if (
                 self.kv_cache_per_batch_size[trace_key]
@@ -1273,7 +1354,9 @@ class WhisperGenerator:
 
                 # Note: decode_pos already incremented inside trace (plus_one)
                 input_ids = next_tokens[:, None]
-                next_token_logits = None  # Not available on traced path
+                next_token_logits = None  # Logits stay on device; the trace returns the chosen token's log-prob
+                if i not in forced_tokens_dict:
+                    traced_logprob = self._traced_logprob[:unpadded_batch_size].float()
 
             else:
                 (
@@ -1375,13 +1458,15 @@ class WhisperGenerator:
                     else:
                         logger.info(f"Skipping trace capture for temp={temperature} (host-side sampling)")
 
-            # Track log probabilities (only available on un-traced path)
+            # Track log probabilities (traced steps read them from the trace output)
             if i >= transcription_start_pos:
                 if next_token_logits is not None:
                     with torch.no_grad():
-                        log_probs.append(
+                        record_logprobs(
                             torch.log_softmax(next_tokens_scores, dim=-1).gather(1, next_tokens.unsqueeze(1)).squeeze(1)
                         )
+                elif traced_logprob is not None:
+                    record_logprobs(traced_logprob)
 
                 if collect_output_ids:
                     output_ids.append(next_tokens)
@@ -1438,10 +1523,7 @@ class WhisperGenerator:
                 ttnn_transcription = self._stream_incremental_texts(self.processor, stream_token_cache, next_tokens)
 
                 # Calculate current average log probability for each batch item
-                if log_probs:
-                    current_avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
-                else:
-                    current_avg_logprob = torch.zeros(unpadded_batch_size)
+                current_avg_logprob = mean_logprobs()
 
                 # Use zeros for no_speech_probs if not yet calculated
                 if no_speech_probs is None:
@@ -1481,10 +1563,7 @@ class WhisperGenerator:
         logger.info(f"Average decode throughput (total batch): {(avg_decode_throughput * unpadded_batch_size):.3f} t/s")
 
         # Calculate average log probability for each batch item
-        if log_probs:
-            avg_logprob = torch.stack(log_probs, dim=1).mean(dim=1)
-        else:
-            avg_logprob = torch.zeros(unpadded_batch_size)
+        avg_logprob = mean_logprobs()
 
         # Use zeros for no_speech_probs if not calculated
         if no_speech_probs is None:
@@ -1614,17 +1693,31 @@ class WhisperGenerator:
         no_speech_threshold: Optional[float],
     ) -> Tuple[bool, str]:
         """
-        Check if generation passes quality thresholds.
+        Check if generation passes quality thresholds, following openai/whisper
+        (transcribe.py decode_with_fallback) and HF WhisperGenerationMixin._need_fallback.
+
+        A segment needs a hotter retry when its compression ratio is above the threshold or its
+        average log-probability is below the threshold. Silence overrides that: when the
+        no-speech probability is above its threshold and the average log-probability is below
+        the log-probability threshold, the attempt is accepted (no retry) with reason
+        "silence_detected"; the caller then returns no text for that item, as the reference
+        implementations skip the segment.
         """
-        # Check for silence
-        if no_speech_threshold is not None and logprob_threshold is not None:
-            if no_speech_prob > no_speech_threshold and avg_logprob < logprob_threshold:
-                return False, "silence_detected"
+        if (
+            no_speech_threshold is not None
+            and logprob_threshold is not None
+            and no_speech_prob > no_speech_threshold
+            and avg_logprob < logprob_threshold
+        ):
+            return True, "silence_detected"
 
         # Check compression ratio (high ratio indicates repetitive text)
         if compression_ratio_threshold is not None:
             if compression_ratio > compression_ratio_threshold:
                 return False, "high_compression_ratio"
+
+        if logprob_threshold is not None and avg_logprob < logprob_threshold:
+            return False, "low_avg_logprob"
 
         return True, "quality_good"
 
