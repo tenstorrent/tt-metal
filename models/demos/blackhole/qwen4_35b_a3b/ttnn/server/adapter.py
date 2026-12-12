@@ -211,6 +211,12 @@ def chunked_enabled() -> bool:
     return os.environ.get("QWEN4_CHUNKED_PREFILL", "0") == "1" and prefix_enabled() and adm.enabled()
 
 
+def _vocab_size() -> int:
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import CFG
+
+    return int(CFG.vocab_size)
+
+
 class _Chunked:
     """A prefill under way between two ``prefill_forward`` calls: the lane it holds, its prefix handle, the resumable driver job and the full prompt (from the admission hold).  (A plain class: the host tests load this module without registering it in ``sys.modules``, which ``@dataclass`` needs under ``from __future__ import annotations``.)"""
 
@@ -1110,6 +1116,15 @@ class Qwen4MTPForCausalLM:
             for x in holds.values():
                 self.gate.release(x.rid)
         self._sync()
+        if nxt is not None and (nxt >= 0).any() and (nxt < 0).any():
+            # A call that mixes an intermediate chunk with a last chunk is host-sampled by the plugin (an intermediate row must not advance the device RNG), which reads [rows, 1, vocab] logits: the
+            # tokens the device already chose go back as one-hot logits (greedy and any temperature pick them; the argmax-only model samples nothing else).
+            vocab = getattr(self, "_vocab", None) or _vocab_size()
+            lg = torch.zeros(N, 1, vocab, dtype=torch.float32)
+            for i in range(N):
+                if int(nxt[i]) < 0:
+                    lg[i, 0, first[i]] = 1e4
+            return (lg, torch.zeros(N, dtype=torch.int64)) if self.mrope else lg
         ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
         deltas = torch.zeros(N, dtype=torch.int64)
         return (ids, deltas) if self.mrope else ids

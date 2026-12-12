@@ -261,3 +261,32 @@ def test_the_flag_off_path_never_enters_the_chunked_code(monkeypatch):
     assert first(res) == [cold_first(P)] and not a._chunk
     a.release_request(0)
     idle(a, pg)
+
+
+def test_a_call_mixing_an_intermediate_chunk_and_a_last_chunk_returns_one_hot_logits(monkeypatch):
+    """The plugin host-samples such a call and reads [rows, 1, vocab]; (N, 1) token ids were refused as 'malformed logits' (run C, mnbt 8192)."""
+    a, model, drv, pg = chunked(monkeypatch)
+    a._vocab = fk.VOCAB
+    P, S = prompt(1, 1000), prompt(2, 300)
+    admit(a, "long", P)
+    admit(a, "short", S)
+    toks = torch.zeros(2, 512, dtype=torch.int64)
+    toks[0, :512], toks[1, :300] = torch.tensor(P[:512]), torch.tensor(S)
+    res = a.prefill_forward(
+        toks,
+        None,
+        None,
+        prompt_lens=np.array([512, 300]),
+        start_pos=np.array([0, 0]),
+        empty_slots=[5, 2],
+        request_ids=["long", "short"],
+        next_token_ids=torch.tensor([P[512], -1]),
+    )
+    res = res[0] if isinstance(res, tuple) else res  # (logits, rope_deltas) when the model is an mrope one (the toy is)
+    assert tuple(res.shape) == (2, 1, fk.VOCAB) and res.dtype == torch.float32
+    assert int(res[1, 0].argmax()) == cold_first(S) and not res[0].any()  # the intermediate row samples nothing
+    assert first(chunk_call(a, "long", P, 512, 768, 5, False)) == [0]  # the long prompt goes on
+    assert first(chunk_call(a, "long", P, 768, 1000, 5, True)) == [cold_first(P)]
+    a.release_request(5)
+    a.release_request(2)
+    idle(a, pg)
