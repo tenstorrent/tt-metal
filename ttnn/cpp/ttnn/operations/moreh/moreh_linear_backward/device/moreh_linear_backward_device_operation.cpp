@@ -16,6 +16,10 @@ namespace ttnn::operations::moreh::moreh_linear_backward {
 
 void MorehBiasAddBackwardOperation::validate_inputs(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    TT_FATAL(
+        tensor_args.output_grad.layout() == Layout::TILE,
+        "moreh_bias_add_backward requires output_grad in TILE layout, got {}",
+        tensor_args.output_grad.layout());
     const auto& bias_grad = tensor_args.bias_grad;
 
     if (bias_grad.has_value()) {
