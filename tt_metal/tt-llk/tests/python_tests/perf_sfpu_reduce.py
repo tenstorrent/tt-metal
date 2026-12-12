@@ -4,24 +4,23 @@
 
 import pytest
 from helpers.golden_generators import ELEMENTS_PER_TILE
-from helpers.llk_params import DestAccumulation, PerfRunType, ReducePool
+from helpers.llk_params import DestAccumulation, ReducePool
 from helpers.param_config import parametrize
+from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_sfpu_reduce import (
+    SFPU_REDUCE_PERF_DIMENSIONS,
     SFPU_REDUCE_PERF_SWEEP,
+    SfpuReduceDispatch,
     _run_sfpu_reduce,
     _sfpu_reduce_config_kwargs,
     is_valid_reduce_dimension,
     use_int32_twos_complement,
 )
 
-SINGLE_TILE = [32, 32]
-# Dest-full blocks that the Quasar perf sweep also times, kept where the functional
-# validity check accepts them.
-MULTI_TILE_DIMENSIONS = [[128, 32], [32, 128], [64, 64]]
+SINGLE_TILE, *MULTI_TILE_DIMENSIONS = SFPU_REDUCE_PERF_DIMENSIONS
 
-# Multi-tile shapes use the single loop factor 50, a point of the existing series.
-SINGLE_TILE_LOOP_FACTORS = list(range(10, 201, 10))
-MULTI_TILE_LOOP_FACTORS = [50]
+# Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
+LOOP_FACTOR = 50
 
 
 def perf_input_dimensions(mathop, formats):
@@ -30,14 +29,6 @@ def perf_input_dimensions(mathop, formats):
         for dim in MULTI_TILE_DIMENSIONS
         if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
     ]
-
-
-def perf_loop_factors(input_dimensions):
-    return (
-        SINGLE_TILE_LOOP_FACTORS
-        if input_dimensions == SINGLE_TILE
-        else MULTI_TILE_LOOP_FACTORS
-    )
 
 
 @pytest.mark.perf
@@ -52,8 +43,9 @@ def perf_loop_factors(input_dimensions):
         ],
     },
     input_dimensions=perf_input_dimensions,
-    run_types=[[PerfRunType.MATH_ISOLATE]],
-    loop_factor=perf_loop_factors,
+    sfpu_reduce_dispatch=list(SfpuReduceDispatch),
+    run_types=[ALL_PERF_RUN_TYPES],
+    loop_factor=[LOOP_FACTOR],
     is_perf=[True],
 )
 def test_perf_sfpu_reduce(
@@ -63,6 +55,7 @@ def test_perf_sfpu_reduce(
     mathop,
     pool_type,
     input_dimensions,
+    sfpu_reduce_dispatch,
     run_types,
     loop_factor,
     is_perf,
@@ -82,6 +75,7 @@ def test_perf_sfpu_reduce(
             is_perf=is_perf,
             loop_factor=loop_factor,
             twos_complement=use_int32_twos_complement(formats, pool_type, mathop),
+            sfpu_reduce_dispatch=sfpu_reduce_dispatch,
         ),
         is_perf=is_perf,
         perf_report=perf_report,
