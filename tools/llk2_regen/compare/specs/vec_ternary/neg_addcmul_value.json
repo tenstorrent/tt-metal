@@ -1,0 +1,95 @@
+{
+ "name": "vec_ternary_neg_addcmul_value",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_ternary_op.cpp",
+  "named_compile_args": {
+   "chunk": 1,
+   "value": 1060320051
+  },
+  "defines": {
+   "VT_ADDCMUL": "1",
+   "VT_DF": "Float16_b"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_ternary_op_llk2.cpp",
+  "named_compile_args": {
+   "chunk": 1,
+   "value": 1061158912,
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "VT_ADDCMUL": "1",
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0 + 0.7 * x1 * x2",
+ "tolerance_class": "sfpu"
+}
