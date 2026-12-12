@@ -1,0 +1,1613 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The codegen route of ttnn.experimental.quasar.conv2d: which calls go to the codegen path, that its planner decides
+the recorded plan of each model call (EXPECTED_PLANS, at the end), and that a routed call gives the convolution
+(against torch, the same output on every call)."""
+
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+import ttnn
+from tt_py_test_utils_common.utility_functions import is_quasar
+
+# --- The torch reference of a convolution, the accuracy limits, where an input tensor is put, the arguments of a
+# call, and the calls ResNet-50 and YOLOv8l make ---
+
+TILE = 32
+
+# (PCC at least, relative RMS at most) of a bfloat16 result at HiFi4, by `fp32_dest_acc_en`. A 16-bit accumulator
+# rounds at every addition, and an output element is a sum of up to 2304 products, so its limits are looser.
+# The relative RMS is the RMS error over the reference's standard deviation: the tests draw zero-mean values.
+TOLERANCE = {True: (0.995, 0.04), False: (0.99, 0.13)}
+
+# The PCC the models' own op tests ask of their calls, which run at LoFi with a 16-bit accumulator.
+RESNET_PCC = 0.99
+YOLO_PCC = 0.98
+
+_ACTIVATIONS = {
+    "relu": torch.relu,
+    "silu": torch.nn.functional.silu,
+    "sigmoid": torch.sigmoid,
+    "tanh": torch.tanh,
+    "gelu": torch.nn.functional.gelu,
+}
+
+
+def padding4(padding):
+    """`padding` as (top, bottom, left, right): `(ph, pw)` is `(ph, ph, pw, pw)`."""
+    padding = tuple(int(p) for p in padding)
+    return (padding[0], padding[0], padding[1], padding[1]) if len(padding) == 2 else padding
+
+
+def activation_name(conv_config):
+    """The fused activation of a `Conv2dConfig` (or None) as the name `torch_conv2d` takes: None or "relu", ..."""
+    activation = None if conv_config is None else conv_config.activation
+    if activation is None:
+        return None
+    return str(getattr(activation.op_type, "name", activation.op_type)).rsplit(".", 1)[-1].lower()
+
+
+# ---------------------------------------------------------------------------
+# The reference and the comparison
+# ---------------------------------------------------------------------------
+
+
+def torch_conv2d(images, weight, bias, stride, padding, dilation=(1, 1), groups=1, activation=None, pad_mode="zeros"):
+    """The convolution in float64 with torch. `images` is `[N, H, W, C_in]`, `weight` `[C_out, C_in/groups, kH, kW]`,
+    `bias` C_out values or None, `padding` (h, w) or (top, bottom, left, right), `activation` None or a name
+    ("relu", "silu", ...). Returns `[1, 1, N*H_out*W_out, C_out]`, the shape of the op's output."""
+    top, bottom, left, right = padding4(padding)
+    x = images.double().permute(0, 3, 1, 2)
+    if top or bottom or left or right:
+        mode = "replicate" if pad_mode == "replicate" else "constant"
+        x = torch.nn.functional.pad(x, (left, right, top, bottom), mode=mode)
+    # One thread: these convolutions are small, and a thread per core is far slower on a host that is busy.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        out = torch.nn.functional.conv2d(
+            x,
+            weight.double(),
+            None if bias is None else bias.double().reshape(-1),
+            stride=tuple(stride),
+            padding=0,
+            dilation=tuple(dilation),
+            groups=groups,
+        )
+    finally:
+        torch.set_num_threads(threads)
+    if activation is not None:
+        out = _ACTIVATIONS[activation](out)
+    n, c, h, w = out.shape
+    return out.permute(0, 2, 3, 1).reshape(1, 1, n * h * w, c)
+
+
+def pcc(a, b):
+    """Pearson's correlation of two tensors' values."""
+    return torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1].item()
+
+
+def relative_rms(got, expected):
+    """The RMS error over the reference's standard deviation."""
+    return ((got.double() - expected).pow(2).mean().sqrt() / expected.std()).item()
+
+
+def assert_close(got, expected, fp32_dest_acc_en):
+    """A bfloat16 result against its reference at TOLERANCE."""
+    min_pcc, max_rms = TOLERANCE[bool(fp32_dest_acc_en)]
+    p, rms = pcc(got, expected), relative_rms(got, expected)
+    assert p >= min_pcc and rms <= max_rms, f"pcc={p:.6f} rel_rms={rms:.5f}"
+
+
+# ---------------------------------------------------------------------------
+# Where an input tensor is put
+# ---------------------------------------------------------------------------
+
+
+def height_sharded_l1(shape, layout, device):
+    """The memory config of a tensor of `shape` height-sharded in L1, sized the way tt-metal's model tests size
+    one: every dimension but the last is flattened into rows, and the rows are dealt evenly to the largest number
+    of the device's cores that divides them. In tile layout the rows are those of the padded shape and a shard
+    holds whole tiles."""
+    shape = [1] * (2 - len(shape)) + [int(d) for d in shape]
+    tile = layout == ttnn.TILE_LAYOUT
+    if tile:
+        shape = shape[:-2] + [-(-shape[-2] // TILE) * TILE, -(-shape[-1] // TILE) * TILE]
+    rows, width, step = math.prod(shape[:-1]), shape[-1], TILE if tile else 1
+    grid = device.compute_with_storage_grid_size()
+    most = max(1, min(grid.x * grid.y, rows))
+    count = next(n for n in range(most, 0, -1) if rows % n == 0 and (rows // n) % step == 0)
+    return ttnn.create_sharded_memory_config(
+        shape=(rows // count, width),
+        core_grid=ttnn.num_cores_to_corerangeset(count, grid, row_wise=True),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+def _height_shards(cores, shard_rows, width, device):
+    grid = device.compute_with_storage_grid_size()
+    spec = ttnn.ShardSpec(
+        ttnn.num_cores_to_corerangeset(cores, grid, True), [shard_rows, width], ttnn.ShardOrientation.ROW_MAJOR
+    )
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+
+def height_sharded_l1_over(shards, rows, width, device):
+    """The memory config of `rows` rows of `width` height-sharded in L1 over `shards` cores, the last shard short
+    where `shards` does not divide the rows (so that shards cut image rows)."""
+    return _height_shards(shards, -(-rows // shards), width, device)
+
+
+def height_sharded_l1_by(shard_rows, rows, width, device):
+    """The same in shards of `shard_rows` rows, on as many cores as that takes."""
+    return _height_shards(-(-rows // shard_rows), shard_rows, width, device)
+
+
+def put(x, where, device, layout=ttnn.ROW_MAJOR_LAYOUT):
+    """The bfloat16 tensor of `x` where a test wants its input: "host" (a host tensor), "DRAM" or "L1"
+    (interleaved), "L1/height" (height-sharded in L1 as `height_sharded_l1` sizes it) or "L1/<n>" (height-sharded
+    in L1 over n cores, a row-major tensor of rank 4) or "L1/rows=<r>" (the same in shards of r rows)."""
+    if where == "host":
+        return ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout)
+    if where == "L1/height":
+        config = height_sharded_l1(tuple(x.shape), layout, device)
+    elif where.startswith("L1/rows="):
+        config = height_sharded_l1_by(int(where.split("=")[1]), x.shape[2], x.shape[3], device)
+    elif where.startswith("L1/"):
+        config = height_sharded_l1_over(int(where.split("/")[1]), x.shape[2], x.shape[3], device)
+    else:
+        config = {"DRAM": ttnn.DRAM_MEMORY_CONFIG, "L1": ttnn.L1_MEMORY_CONFIG}[where]
+    return ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=config)
+
+
+# ---------------------------------------------------------------------------
+# The arguments of a call
+# ---------------------------------------------------------------------------
+
+
+def random_values(n, h, w, c_in, c_out, kernel, *, nhwc=False, weight_scale=1.0, seed=0):
+    """(input, weight, bias) of a convolution as torch tensors holding bfloat16 values, drawn standard normal in
+    that order from `seed`. The input is `[1, 1, N*H*W, C_in]`, or `[N, H, W, C_in]` with `nhwc`."""
+    torch.manual_seed(seed)
+    x = torch.randn((n, h, w, c_in) if nhwc else (1, 1, n * h * w, c_in)).to(torch.bfloat16)
+    weight = (torch.randn(c_out, c_in, *kernel) * weight_scale).to(torch.bfloat16)
+    bias = torch.randn(1, 1, 1, c_out).to(torch.bfloat16)
+    return x, weight, bias
+
+
+def compute_config(fp32_dest_acc_en, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False):
+    return ttnn.ComputeConfigDescriptor(
+        math_fidelity=math_fidelity, fp32_dest_acc_en=fp32_dest_acc_en, math_approx_mode=math_approx_mode
+    )
+
+
+def relu_config(**fields):
+    """A `Conv2dConfig` with a fused ReLU."""
+    return ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU), **fields)
+
+
+def call_arguments(
+    device,
+    input_tensor,
+    weight,
+    bias,
+    n,
+    h,
+    w,
+    stride=(1, 1),
+    padding=(0, 0),
+    *,
+    conv_config=None,
+    compute_config=None,
+    dtype=None,
+):
+    """Every argument of a conv2d call, by keyword, as ttnn.experimental.quasar.conv2d takes them. `weight` is the
+    torch tensor `[C_out, C_in, kH, kW]` and `bias` `[1, 1, 1, C_out]` or None; both are passed as bfloat16 host
+    tensors. The call asks for the output's sizes and for the prepared weight and bias."""
+    c_out, c_in, kh, kw = weight.shape
+    return dict(
+        input_tensor=input_tensor,
+        weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
+        device=device,
+        in_channels=c_in,
+        out_channels=c_out,
+        batch_size=n,
+        input_height=h,
+        input_width=w,
+        kernel_size=(kh, kw),
+        stride=tuple(stride),
+        padding=tuple(padding),
+        dilation=(1, 1),
+        groups=1,
+        dtype=dtype,
+        bias_tensor=None if bias is None else ttnn.from_torch(bias, dtype=ttnn.bfloat16),
+        conv_config=conv_config,
+        compute_config=compute_config,
+        memory_config=None,
+        slice_config=None,
+        return_output_dim=True,
+        return_weights_and_bias=True,
+    )
+
+
+def expected_of(arguments, x, weight, bias):
+    """The reference of a call built by `call_arguments` from the torch tensors it was built from."""
+    n, h, w = arguments["batch_size"], arguments["input_height"], arguments["input_width"]
+    return torch_conv2d(
+        x.double().reshape(n, h, w, -1),
+        weight,
+        bias,
+        arguments["stride"],
+        arguments["padding"],
+        arguments["dilation"],
+        arguments["groups"],
+        activation_name(arguments["conv_config"]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The calls the models make
+# ---------------------------------------------------------------------------
+
+
+def resnet_call(
+    device,
+    h,
+    w,
+    c_in,
+    c_out,
+    kernel,
+    stride=(1, 1),
+    padding=(0, 0),
+    activation="relu",
+    n=16,
+    *,
+    layout=ttnn.ROW_MAJOR_LAYOUT,
+    seed=0,
+    **config,
+):
+    """A convolution of ResNet-50 as the model's op tests call it, on a batch of `n` images (the model runs with
+    16): a bfloat16 input `[1, 1, N*H*W, C_in]` height-sharded in L1, bfloat16 weight and bias on the host, the
+    model's `Conv2dConfig` (with a ReLU for the convolutions inside a block, without one for a downsample or the
+    1x1 that widens a block) and its compute config (LoFi, approximation on, a 16-bit accumulator).
+    `config` overrides fields of the `Conv2dConfig`. Returns `(arguments, input, weight, bias)`, the last three as
+    torch tensors. The call frees its input (`deallocate_activation`): build it anew for every call."""
+    x, weight, bias = random_values(n, h, w, c_in, c_out, kernel, seed=seed)
+    fields = dict(
+        weights_dtype=ttnn.bfloat16,
+        activation=None if activation is None else ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, activation.upper())),
+        shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        reshard_if_not_optimal=True,
+        deallocate_activation=True,
+        reallocate_halo_output=activation != "relu",
+        act_block_h_override=32,
+    )
+    fields.update(config)
+    arguments = call_arguments(
+        device,
+        put(x, "L1/height", device, layout),
+        weight,
+        bias,
+        n,
+        h,
+        w,
+        stride,
+        padding,
+        conv_config=ttnn.Conv2dConfig(**fields),
+        compute_config=compute_config(False, ttnn.MathFidelity.LoFi, True),
+        dtype=ttnn.bfloat16,
+    )
+    return arguments, x, weight, bias
+
+
+def yolo_call(
+    device, h, w, c_in, c_out, kernel, stride=1, *, n=1, padding=None, activation=None, fp32_dest_acc_en=False, seed=0
+):
+    """A convolution of YOLOv8l as its op tests call it: a bfloat16 input `[N, H, W, C_in]` on the host, a
+    `kernel` x `kernel` window (3 with a padding of 1, or 1 with none, unless `padding` says otherwise) at `stride`,
+    bfloat16 weight and bias on the host, a `Conv2dConfig` that states the weights' dtype and leaves the sharding to
+    the op, and the tests' compute config (LoFi, a 16-bit accumulator). Returns `(arguments, input, weight, bias)`,
+    the last three as torch tensors."""
+    x, weight, bias = random_values(n, h, w, c_in, c_out, (kernel, kernel), nhwc=True, seed=seed)
+    if padding is None:
+        padding = 1 if kernel == 3 else 0
+    fields = {"weights_dtype": ttnn.bfloat16}
+    if activation is not None:
+        fields["activation"] = ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, activation.upper()))
+    arguments = call_arguments(
+        device,
+        put(x, "host", device),
+        weight,
+        bias,
+        n,
+        h,
+        w,
+        (stride, stride),
+        (padding, padding),
+        conv_config=ttnn.Conv2dConfig(**fields),
+        compute_config=compute_config(fp32_dest_acc_en, ttnn.MathFidelity.LoFi, False),
+        dtype=ttnn.bfloat16,
+    )
+    return arguments, x, weight, bias
+
+
+# --- The tests ---
+
+pytestmark = pytest.mark.use_module_device({"l1_small_size": 24576})
+
+# The codegen path is validated on Quasar alone: on Wormhole and Blackhole the route leaves every call to the native op.
+quasar_only = pytest.mark.skipif(not is_quasar(), reason="the codegen path runs on Quasar only")
+
+_QUASAR = ttnn._ttnn.operations.experimental.quasar
+force_native = _QUASAR.conv2d_force_native
+force_codegen = _QUASAR.conv2d_force_codegen
+codegen_route = _QUASAR.conv2d_codegen_route
+
+# The designs, by the names of their plan classes (the route's query names a design so).
+_DESIGNS = {
+    "Plan": "Base",
+    "NeoChannelsPlan": "NeoChannels",
+    "KsplitPlan": "Ksplit",
+    "PlanesPlan": "Planes",
+    "PadPlan": "Pad",
+}
+
+
+def _resnet(h, w, c_in, c_out, kernel, stride=(1, 1), padding=(0, 0), activation="relu", n=16, **fields):
+    return lambda device, seed=0: resnet_call(
+        device, h, w, c_in, c_out, kernel, stride, padding, activation, n, seed=seed, **fields
+    )
+
+
+def _yolo(side, c_in, c_out, kernel, stride=1):
+    return lambda device, seed=0: yolo_call(device, side, side, c_in, c_out, kernel, stride, seed=seed)
+
+
+# The models' calls: (builder, the design the route's planner gives them).
+CASES = {
+    "resnet50_layer2_conv2_full": (
+        _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), n=1, act_block_h_override=0),
+        "Pad",
+    ),
+    "resnet50_layer3_conv2_full": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1), n=1), "Base"),
+    "resnet50_layer3_conv3_full": (_resnet(14, 14, 256, 1024, (1, 1), activation=None, n=1), "Base"),
+    "resnet50_layer3_conv1_full": (_resnet(14, 14, 1024, 256, (1, 1), n=1), "Base"),
+    "resnet50_layer4_conv2_b16": (_resnet(7, 7, 512, 512, (3, 3), (1, 1), (1, 1)), "Base"),
+    "resnet50_stem_folded_b16": (_resnet(115, 115, 16, 64, (4, 4)), "Base"),
+    "resnet50_layer2_downsample_b16": (_resnet(56, 56, 256, 512, (1, 1), (2, 2), activation=None), "Base"),
+    "yolov8l_1x1_320_128_160": (_yolo(160, 320, 128, 1), "Base"),
+    "yolov8l_1x1_768_128_80": (_yolo(80, 768, 128, 1), "Base"),
+    "yolov8l_1x1_128_64_160": (_yolo(160, 128, 64, 1), "Base"),
+    "yolov8l_3x3s2_512_512_40": (_yolo(40, 512, 512, 3, 2), "Base"),
+    "yolov8l_1x1_1280_512_20": (_yolo(20, 1280, 512, 1), "Base"),
+    "resnet50_layer3_conv2_b16": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1)), "Pad"),
+    "resnet50_layer2_conv2_b16": (_resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), act_block_h_override=0), "Pad"),
+    "resnet50_layer1_conv2_b16": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1)), "Pad"),
+    "resnet50_layer3_conv3_b16": (_resnet(14, 14, 256, 1024, (1, 1), activation=None), "NeoChannels"),
+    "resnet50_layer3_conv1_b16": (_resnet(14, 14, 1024, 256, (1, 1)), "NeoChannels"),
+    "resnet50_layer1_conv3_b16": (_resnet(56, 56, 64, 256, (1, 1), activation=None), "NeoChannels"),
+    "resnet50_layer2_conv3_b16": (_resnet(28, 28, 128, 512, (1, 1), activation=None), "NeoChannels"),
+    "yolov8l_3x3_256_256_80": (_yolo(80, 256, 256, 3), "Planes"),
+    "yolov8l_3x3_256_64_80": (_yolo(80, 256, 64, 3), "Planes"),
+    "yolov8l_3x3_256_256_40": (_yolo(40, 256, 256, 3), "Planes"),
+    "yolov8l_3x3s2_128_256_160": (_yolo(160, 128, 256, 3, 2), "Planes"),
+    "yolov8l_3x3_128_128_80": (_yolo(80, 128, 128, 3), "Planes"),
+    "yolov8l_1x1_1024_256_80": (_yolo(80, 1024, 256, 1), "NeoChannels"),
+    "yolov8l_3x3s2_256_512_80": (_yolo(80, 256, 512, 3, 2), "Planes"),
+    "yolov8l_1x1_2048_512_40": (_yolo(40, 2048, 512, 1), "Ksplit"),
+    "yolov8l_3x3_512_256_40": (_yolo(40, 512, 256, 3), "Planes"),
+    "yolov8l_3x3_512_64_40": (_yolo(40, 512, 64, 3), "Planes"),
+    "yolov8l_1x1_640_256_80": (_yolo(80, 640, 256, 1), "NeoChannels"),
+    "yolov8l_3x3s2_256_256_80": (_yolo(80, 256, 256, 3, 2), "Planes"),
+    "yolov8l_1x1_1280_512_40": (_yolo(40, 1280, 512, 1), "Ksplit"),
+    "yolov8l_3x3_512_256_20": (_yolo(20, 512, 256, 3), "Planes"),
+    "yolov8l_3x3_512_64_20": (_yolo(20, 512, 64, 3), "Planes"),
+    "yolov8l_3x3_256_256_20": (_yolo(20, 256, 256, 3), "Planes"),
+    "yolov8l_1x1_1024_256_40": (_yolo(40, 1024, 256, 1), "NeoChannels"),
+}
+
+# The merge gate's calls, on its two-core device (tt-metal's core grid override GRID_CASES_GRID): (builder, design).
+GRID_ENV = "TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE"
+GRID_CASES_GRID = "3,2"
+GRID_CASES = {
+    "resnet50_layer1_conv2_lofi": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1), n=1), "Pad"),
+    "resnet50_layer2_conv2_lofi": (
+        _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), n=1, act_block_h_override=0),
+        "Pad",
+    ),
+    "resnet50_layer3_downsample_lofi": (_resnet(28, 28, 512, 1024, (1, 1), (2, 2), activation=None, n=1), "Base"),
+    # YOLOv8's detection head (80 classes): two tile-rows a unit over three channel tiles, an odd count.
+    "yolov8s_1x1_128_80_40": (_yolo(40, 128, 80, 1), "Base"),
+    "yolov8l_1x1_256_80_20": (_yolo(20, 256, 80, 1), "Base"),
+}
+ALL_CASES = {**CASES, **GRID_CASES}
+
+# The designs the route takes to the codegen path; a call of any other design stays on the native op.
+ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit"}
+
+BASE_CASES = [name for name, (_, design) in CASES.items() if design == "Base"]
+# The calls the route takes, on the full device and on the merge gate's device.
+ROUTED_CASES = [name for name, (_, design) in CASES.items() if design in ROUTED]
+ROUTED_GRID_CASES = [name for name, (_, design) in GRID_CASES.items() if design in ROUTED]
+
+
+def on_grid_device():
+    return os.environ.get(GRID_ENV) == GRID_CASES_GRID
+
+
+def skip_unless_device_of(name):
+    """A merge-gate case runs only on its device (a session of test_on_the_merge_gate_device); a full-device case only
+    on the full device."""
+    if (name in GRID_CASES) != on_grid_device():
+        pytest.skip("runs on the merge gate's device" if name in GRID_CASES else "runs on the full device")
+
+
+def session_env(**changes):
+    """The environment of a pytest session in a process of its own: not an xdist worker, not forked."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_XDIST")}
+    env["PYTEST_ADDOPTS"] = " ".join(o for o in env.get("PYTEST_ADDOPTS", "").split() if o != "--forked")
+    env.update(changes)
+    return env
+
+
+def run_session(node, env, *extra):
+    root = Path(__file__).resolve().parents[7]
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", node, *extra],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def device_config(device, config):
+    """A ComputeConfigDescriptor as the device compute kernel config the native op's binding takes."""
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=config.math_fidelity,
+        math_approx_mode=config.math_approx_mode,
+        fp32_dest_acc_en=config.fp32_dest_acc_en,
+    )
+
+
+def build(name, device, seed=0):
+    """(arguments, input, weight, bias) of a case, its compute config as the native op's binding takes it."""
+    arguments, x, weight, bias = ALL_CASES[name][0](device, seed)
+    arguments["compute_config"] = device_config(device, arguments["compute_config"])
+    return arguments, x, weight, bias
+
+
+def query_arguments(arguments):
+    return {k: v for k, v in arguments.items() if k not in ("return_output_dim", "return_weights_and_bias")}
+
+
+def free_input(arguments):
+    if arguments["input_tensor"].storage_type() == ttnn.StorageType.DEVICE:
+        ttnn.deallocate(arguments["input_tensor"])
+
+
+# ---------------------------------------------------------------------------
+# Routing and the planner
+# ---------------------------------------------------------------------------
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(ALL_CASES))
+def test_route_and_plan(device, name):
+    """The route takes exactly the calls whose design it serves, and its planner decides the recorded plan."""
+    skip_unless_device_of(name)
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    expected = ALL_CASES[name][1]
+    assert route["arch"] and route["execution_controls"] and route["scope_refusal"] == "", route
+    assert _DESIGNS[route["design"]] == expected, route
+    assert route["routes"] == (expected in ROUTED), route
+    plan = EXPECTED_PLANS[name]
+    assert route["design"] == plan["design"], route
+    for field, value in plan.items():
+        assert route[field] == value, (field, route[field], value)
+
+
+def _small_call(device, **changes):
+    """A small 3x3 call from the host, every argument by keyword, with `changes` applied."""
+    x, weight, bias = random_values(1, 16, 16, 32, 32, (3, 3), nhwc=True)
+    arguments = call_arguments(
+        device,
+        put(x, "host", device),
+        weight,
+        bias,
+        1,
+        16,
+        16,
+        (1, 1),
+        (1, 1),
+        compute_config=device_config(device, compute_config(False)),
+    )
+    arguments.update(changes)
+    return query_arguments(arguments)
+
+
+@quasar_only
+@pytest.mark.parametrize(
+    "changes, gate",
+    [
+        (dict(slice_config=ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=2)), "controls"),
+        (
+            dict(conv_config=ttnn.Conv2dConfig(core_grid=None, override_sharding_config=False, transpose_shards=True)),
+            "controls",
+        ),
+        (dict(bias_tensor=None), "scope"),
+        (dict(groups=2), "scope"),
+        (dict(dilation=(2, 2), padding=(2, 2)), "scope"),
+        (dict(padding=(1, 0)), "scope"),
+        (dict(conv_config=ttnn.Conv2dConfig(shard_layout=ttnn.TensorMemoryLayout.BLOCK_SHARDED)), "scope"),
+        (dict(memory_config=ttnn.DRAM_MEMORY_CONFIG), "scope"),
+        (dict(dtype=ttnn.float32), "scope"),
+    ],
+)
+def test_route_refuses_calls_outside_its_gates(device, changes, gate):
+    route = codegen_route(**_small_call(device, **changes))
+    assert not route["routes"], route
+    if gate == "controls":
+        assert not route["execution_controls"], route
+    else:
+        assert route["execution_controls"] and route["scope_refusal"] != "", route
+
+
+@quasar_only
+def test_route_takes_a_small_call(device):
+    route = codegen_route(**_small_call(device))
+    assert route["routes"] and route["design"] == "Plan", route
+
+
+@quasar_only
+def test_force_codegen_raises_outside_its_scope(device, expect_error):
+    with expect_error(RuntimeError, "the codegen path does not take this call: bias: none"):
+        force_codegen(**_small_call(device, bias_tensor=None), return_output_dim=False, return_weights_and_bias=False)
+
+
+@pytest.mark.skipif(is_quasar(), reason="checks the non-Quasar guard")
+def test_route_leaves_every_call_to_native_off_quasar(device, expect_error):
+    """Off Quasar the architecture gate refuses a call the route takes on Quasar, and force-codegen refuses it before
+    any device work."""
+    arguments = _small_call(device)
+    route = codegen_route(**arguments)
+    assert not route["arch"] and not route["routes"], route
+    with expect_error(RuntimeError, "the codegen path does not run on this architecture"):
+        force_codegen(**arguments, return_output_dim=False, return_weights_and_bias=False)
+
+
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+
+
+# The accuracy a model call must have against torch (float64): its inputs are drawn standard normal and its sums run
+# at LoFi with a 16-bit accumulator over up to 4608 products. The limits are about twice the largest error of the
+# routed calls (PCC 0.99975, relative RMS 0.022), tighter than the models' own op tests ask (0.99 and 0.98).
+MIN_PCC = 0.999
+MAX_RELATIVE_RMS = 0.05
+
+
+def _output_dims(arguments):
+    (kh, kw), (sh, sw), (ph, pw) = arguments["kernel_size"], arguments["stride"], arguments["padding"]
+    return (
+        (arguments["input_height"] + 2 * ph - kh) // sh + 1,
+        (arguments["input_width"] + 2 * pw - kw) // sw + 1,
+    )
+
+
+@quasar_only
+@pytest.mark.parametrize("name", ROUTED_CASES + ROUTED_GRID_CASES)
+def test_routed_call_gives_the_convolution(device, name):
+    """A routed call gives the convolution within the models' tolerance of torch, the same output bit for bit when
+    made again, the output sizes of the convolution, and a prepared weight and bias kept on the device."""
+    skip_unless_device_of(name)
+    arguments, x, weight, bias = build(name, device)
+    first, dims, (prepared_weight, prepared_bias) = ttnn.experimental.quasar.conv2d(**arguments)
+    assert tuple(dims) == _output_dims(arguments)
+    assert prepared_weight.storage_type() == ttnn.StorageType.DEVICE
+    assert prepared_bias.storage_type() == ttnn.StorageType.DEVICE
+    got = ttnn.to_torch(first)
+    expected = expected_of(arguments, x, weight, bias)
+    got = got.double().reshape(expected.shape)
+    assert pcc(got, expected) >= MIN_PCC
+    assert relative_rms(got, expected) <= MAX_RELATIVE_RMS
+    again_arguments, *_ = build(name, device)
+    again = ttnn.experimental.quasar.conv2d(**again_arguments)[0]
+    assert again.memory_config() == first.memory_config()
+    assert torch.equal(ttnn.to_torch(again), ttnn.to_torch(first)), "a second call gives a different output"
+    for t in (first, again, prepared_weight, prepared_bias):
+        ttnn.deallocate(t)
+
+
+@quasar_only
+def test_on_the_merge_gate_device():
+    """The merge gate's cases, in a session of their own on the merge gate's device (the core grid is fixed when the
+    device opens)."""
+    if on_grid_device():
+        pytest.skip("this is the merge gate's session")
+    result = run_session(__file__, session_env(**{GRID_ENV: GRID_CASES_GRID}), "-k", " or ".join(GRID_CASES))
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output[-5000:]
+    assert " passed" in output, output[-3000:]
+
+
+@quasar_only
+def test_force_native_is_the_native_op(device):
+    """force-native gives the native op's result: the result the route gives a call it leaves to the native op (a
+    call of the same shape outside the codegen scope: no bias), and a result within tolerance of torch."""
+    name = "resnet50_layer3_conv1_full"
+    arguments, x, weight, _ = build(name, device)
+    arguments["bias_tensor"] = None
+    assert not codegen_route(**query_arguments(arguments))["routes"]
+    native = force_native(**arguments)[0]
+    arguments, *_ = build(name, device)
+    arguments["bias_tensor"] = None
+    routed = ttnn.experimental.quasar.conv2d(**arguments)[0]
+    got = ttnn.to_torch(native)
+    assert torch.equal(got, ttnn.to_torch(routed))
+    expected = expected_of(arguments, x, weight, None)
+    assert pcc(got.double().reshape(expected.shape), expected) >= RESNET_PCC
+
+
+@quasar_only
+@pytest.mark.parametrize("name", ["resnet50_layer3_conv2_full", "yolov8l_1x1_1280_512_20"])
+def test_returned_weights_and_bias_round_trip(device, name):
+    """The prepared weight and bias a routed call returns, passed back in, give the same output on the codegen path."""
+    arguments, *_ = build(name, device)
+    first, _, (weight, bias) = ttnn.experimental.quasar.conv2d(**arguments)
+    arguments, *_ = build(name, device)
+    arguments["weight_tensor"], arguments["bias_tensor"] = weight, bias
+    second = force_codegen(**arguments)[0]
+    assert torch.equal(ttnn.to_torch(first), ttnn.to_torch(second))
+
+
+@quasar_only
+@pytest.mark.parametrize(
+    "c_in, c_out, kernel, padding, routes",
+    [
+        (16, 64, 4, 0, True),  # tap-major rows of whole tiles: the native layout is the codegen DENSE layout
+        (8, 32, 4, 0, True),
+        (32, 64, 3, 0, False),  # the native weight carries row padding: told apart, stays native
+        (16, 64, 3, 1, False),  # rows not whole tiles
+        (48, 40, 3, 1, False),  # columns not whole tiles
+    ],
+)
+def test_native_prepared_weights(device, c_in, c_out, kernel, padding, routes):
+    """A weight and bias the native op prepared go to the codegen path only where their shape is the codegen layout's,
+    and give the convolution there."""
+
+    def arguments():
+        x, weight, bias = random_values(1, 12, 12, c_in, c_out, (kernel, kernel), nhwc=True)
+        a = call_arguments(
+            device,
+            put(x, "host", device),
+            weight,
+            bias,
+            1,
+            12,
+            12,
+            (1, 1),
+            (padding, padding),
+            compute_config=device_config(device, compute_config(True)),
+        )
+        return a, x, weight, bias
+
+    a, *_ = arguments()
+    _, _, (weight_n, bias_n) = force_native(**a)
+    a, x, weight, bias = arguments()
+    a["weight_tensor"], a["bias_tensor"] = weight_n, bias_n
+    assert codegen_route(**query_arguments(a))["routes"] == routes
+    out = ttnn.experimental.quasar.conv2d(**a)[0]
+    expected = expected_of(a, x, weight, bias)
+    assert pcc(ttnn.to_torch(out).double().reshape(expected.shape), expected) >= 0.999
+
+
+# --- The plan the codegen route decides for each model call: its design and the fields of the plan that decide the
+# program (the route query's fields beside its gates). A change to the planner that changes one of these changes the
+# program a model call runs; update the table only with a reason ---
+
+EXPECTED_PLANS = {
+    "resnet50_layer2_conv2_full": {
+        "design": "PadPlan",
+        "g_m": 4,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 28,
+        "wp": 32,
+        "grid_cores": 32,
+        "group_rows": 0,
+        "stair": False,
+        "head_wave": True,
+        "col": False,
+    },
+    "resnet50_layer3_conv2_full": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 7,
+    },
+    "resnet50_layer3_conv3_full": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 7,
+    },
+    "resnet50_layer3_conv1_full": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 7,
+    },
+    "resnet50_layer4_conv2_b16": {
+        "design": "Plan",
+        "g_m": 4,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 28,
+    },
+    "resnet50_stem_folded_b16": {
+        "design": "Plan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 25,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": True,
+        "host_upload": "",
+        "in_shard_rows": 8464,
+    },
+    "resnet50_layer2_downsample_b16": {
+        "design": "Plan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+    },
+    "yolov8l_1x1_320_128_160": {
+        "design": "Plan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1024,
+    },
+    "yolov8l_1x1_768_128_80": {
+        "design": "Plan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+    },
+    "yolov8l_1x1_128_64_160": {
+        "design": "Plan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1024,
+    },
+    "yolov8l_3x3s2_512_512_40": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+    },
+    "yolov8l_1x1_1280_512_20": {
+        "design": "Plan",
+        "g_m": 4,
+        "g_n": 4,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 32,
+    },
+    "resnet50_layer3_conv2_b16": {
+        "design": "PadPlan",
+        "g_m": 16,
+        "g_n": 2,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 98,
+        "wp": 16,
+        "grid_cores": 32,
+        "group_rows": 7,
+        "stair": True,
+        "head_wave": True,
+        "col": True,
+    },
+    "resnet50_layer2_conv2_b16": {
+        "design": "PadPlan",
+        "g_m": 28,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 392,
+        "wp": 32,
+        "grid_cores": 32,
+        "group_rows": 0,
+        "stair": False,
+        "head_wave": False,
+        "col": False,
+    },
+    "resnet50_layer1_conv2_b16": {
+        "design": "PadPlan",
+        "g_m": 30,
+        "g_n": 1,
+        "rounds_per_group": 7,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "wp": 60,
+        "grid_cores": 32,
+        "group_rows": 0,
+        "stair": False,
+        "head_wave": False,
+        "col": False,
+    },
+    "resnet50_layer3_conv3_b16": {
+        "design": "NeoChannelsPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 98,
+        "head_wave": True,
+        "head_share_rows": [4, 4, 8, 8, 8],
+        "wmc_shares": 5,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 8,
+        "pass_rows": 4,
+        "n_sub": 2,
+        "wslot": True,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (4, 3),
+            (5, 3),
+            (6, 3),
+            (7, 3),
+        ],
+    },
+    "resnet50_layer3_conv1_b16": {
+        "design": "NeoChannelsPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 98,
+        "head_wave": True,
+        "head_share_rows": [3, 5, 9, 15],
+        "wmc_shares": 4,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "n_neo": 2,
+        "pass_rows": 4,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (6, 1),
+            (5, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 3),
+            (5, 2),
+            (6, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (4, 3),
+            (5, 3),
+            (6, 3),
+            (7, 3),
+        ],
+    },
+    "resnet50_layer1_conv3_b16": {
+        "design": "NeoChannelsPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 25,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "head_wave": True,
+        "head_share_rows": [2],
+        "wmc_shares": 1,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 2,
+        "pass_rows": 4,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (4, 3),
+            (5, 3),
+            (6, 3),
+            (7, 3),
+        ],
+    },
+    "resnet50_layer2_conv3_b16": {
+        "design": "NeoChannelsPlan",
+        "g_m": 28,
+        "g_n": 1,
+        "rounds_per_group": 7,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 392,
+        "head_wave": True,
+        "head_share_rows": [2, 2],
+        "wmc_shares": 2,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 4,
+        "pass_rows": 2,
+        "n_sub": 4,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (4, 0),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (5, 3),
+            (6, 3),
+            (7, 3),
+        ],
+    },
+    "yolov8l_3x3_256_256_80": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 16,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 3552,
+        "wave": "head",
+        "head_share_rows": [6, 11, 11, 11, 11, 11, 11],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 4,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3_256_64_80": {
+        "design": "PlanesPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1248,
+        "wave": "head",
+        "head_share_rows": [2, 10, 10, 10, 10, 10, 10, 10],
+        "wmc_shares": 8,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3_256_256_40": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1008,
+        "wave": "head",
+        "head_share_rows": [6, 11, 11, 11, 11, 11, 11],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3s2_128_256_160": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 16,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 6384,
+        "wave": "head",
+        "head_share_rows": [4, 8, 8, 8, 8],
+        "wmc_shares": 5,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "units_per_neo": 4,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3_128_128_80": {
+        "design": "PlanesPlan",
+        "g_m": 14,
+        "g_n": 2,
+        "rounds_per_group": 8,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 2016,
+        "wave": "head",
+        "head_share_rows": [4, 8, 8, 8, 8],
+        "wmc_shares": 5,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "units_per_neo": 2,
+        "n_sub": 2,
+    },
+    "yolov8l_1x1_1024_256_80": {
+        "design": "NeoChannelsPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+        "head_wave": True,
+        "head_share_rows": [3, 5, 9, 15],
+        "wmc_shares": 4,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "n_neo": 2,
+        "pass_rows": 4,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+        ],
+    },
+    "yolov8l_3x3s2_256_512_80": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1656,
+        "wave": "head",
+        "head_share_rows": [6, 11, 11, 11, 11, 11, 11],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 4,
+    },
+    "yolov8l_1x1_2048_512_40": {
+        "design": "KsplitPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+        "g_k": 4,
+        "k_slice_tiles": 16,
+        "in_pitch": 1024,
+        "n_blk": 4,
+        "units_per_neo": 1,
+        "wmc_shares": 7,
+        "wmc_pipe": True,
+        "wmc_bias_inject": True,
+    },
+    "yolov8l_3x3_512_256_40": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1008,
+        "wave": "head",
+        "head_share_rows": [6, 23, 23, 23, 23, 23, 23],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3_512_64_40": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 2,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1008,
+        "wave": "head",
+        "head_share_rows": [12, 16, 20, 24, 24, 24, 24],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 1,
+    },
+    "yolov8l_1x1_640_256_80": {
+        "design": "NeoChannelsPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+        "head_wave": True,
+        "head_share_rows": [2, 4, 7, 7],
+        "wmc_shares": 4,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 2,
+        "pass_rows": 4,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+        ],
+    },
+    "yolov8l_3x3s2_256_256_80": {
+        "design": "PlanesPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1656,
+        "wave": "head",
+        "head_share_rows": [6, 11, 11, 11, 11, 11, 11],
+        "wmc_shares": 7,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_1x1_1280_512_40": {
+        "design": "KsplitPlan",
+        "g_m": 7,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+        "g_k": 4,
+        "k_slice_tiles": 10,
+        "in_pitch": 640,
+        "n_blk": 4,
+        "units_per_neo": 1,
+        "wmc_shares": 7,
+        "wmc_pipe": True,
+        "wmc_bias_inject": True,
+    },
+    "yolov8l_3x3_512_256_20": {
+        "design": "PlanesPlan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 888,
+        "wave": "pipe",
+        "head_share_rows": [],
+        "wmc_shares": 2,
+        "wmc_bias_inject": False,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_3x3_512_64_20": {
+        "design": "PlanesPlan",
+        "g_m": 2,
+        "g_n": 2,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 888,
+        "wave": "pipe",
+        "head_share_rows": [],
+        "wmc_shares": 2,
+        "wmc_bias_inject": False,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 1,
+    },
+    "yolov8l_3x3_256_256_20": {
+        "design": "PlanesPlan",
+        "g_m": 2,
+        "g_n": 4,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": True,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 888,
+        "wave": "pipe",
+        "head_share_rows": [],
+        "wmc_shares": 2,
+        "wmc_bias_inject": False,
+        "head_bias_rows": False,
+        "units_per_neo": 1,
+        "n_sub": 2,
+    },
+    "yolov8l_1x1_1024_256_40": {
+        "design": "NeoChannelsPlan",
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 64,
+        "head_wave": True,
+        "head_share_rows": [3, 5, 9, 15],
+        "wmc_shares": 4,
+        "wmc_bias_inject": True,
+        "head_bias_rows": False,
+        "n_neo": 2,
+        "pass_rows": 2,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+        ],
+    },
+    "resnet50_layer1_conv2_lofi": {
+        "design": "PadPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 7,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "wp": 60,
+        "grid_cores": 2,
+        "group_rows": 0,
+        "stair": False,
+        "head_wave": False,
+        "col": False,
+    },
+    "resnet50_layer2_conv2_lofi": {
+        "design": "PadPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 392,
+        "wp": 32,
+        "grid_cores": 2,
+        "group_rows": 0,
+        "stair": False,
+        "head_wave": False,
+        "col": False,
+    },
+    "resnet50_layer3_downsample_lofi": {
+        "design": "Plan",
+        "g_m": 1,
+        "g_n": 2,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 392,
+    },
+    "yolov8s_1x1_128_80_40": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 4,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 1024,
+    },
+    "yolov8l_1x1_256_80_20": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 256,
+    },
+}

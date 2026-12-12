@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
+// every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS: PlanKind::Base), PADGRID
+// (PlanKind::Pad, with STAIR), PLANES (PlanKind::Planes, with its wave), NEO_CHANNELS (PlanKind::NeoChannels, with its
+// head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K slice's geometry and the call's own). Each
+// design's program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
+// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp).
+//
+// Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
+// grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
+// rounded on its own (no fused multiply-adds: conv2d_codegen_plan.cpp), so that ties between plans fall one way.
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ttnn::operations::experimental::quasar::conv2d_codegen {
+
+using i64 = std::int64_t;
+
+inline constexpr i64 kTile = 32;
+inline constexpr i64 kFace = 16;
+// The largest ring on the compute side: a uint16 extent in 16 B units.
+inline constexpr i64 kRingCap = 1'048'560;
+// L1 kept back from the unreserved region for the runtime's own use.
+inline constexpr i64 kL1ReserveBytes = 65536;
+
+// The thread plan: 4 gather readers (thread t feeds NEO t), 1 weight reader, 4 NEOs, 1 writer.
+inline constexpr i64 kReaders = 4;
+inline constexpr i64 kWeightReaders = 1;
+inline constexpr i64 kCompute = 4;
+inline constexpr i64 kWriters = 1;
+
+// The block knobs and the rule's constants, each defined once here.
+inline constexpr i64 kUnitTileRows = 1;
+inline constexpr i64 kOutDepthSubblocks = 2;
+inline constexpr i64 kWindowTilesDepth = 1;
+inline constexpr i64 kWindowDepthUnits = 2;
+inline constexpr i64 kTapsWindowDepthUnits = 3;
+inline constexpr i64 kBandStageInflight = 8192;
+inline constexpr i64 kBandStageBatchMin = 8;
+inline constexpr i64 kBandStageBatchMax = 256;
+inline constexpr i64 kBandReadBytes = 4096;
+inline constexpr i64 kBandChunkMinStagedBytes = 2560 * 1024;
+inline constexpr i64 kGatherInflight = 8192;
+inline constexpr i64 kGatherInflightMin = 8;
+inline constexpr i64 kGatherInflightMax = 256;
+inline constexpr i64 kLeanBandStickBytes = 2048;
+inline constexpr i64 kLeanShardStickBytes = 512;
+inline constexpr i64 kUnbandInDepth = 2;
+inline constexpr i64 kWmcMinSliceTiles = 16;
+inline constexpr i64 kWmcShareTiles = 64;
+inline constexpr i64 kWmcShareTilesTaps = 48;
+inline constexpr i64 kWmcShareMinTiles = 16;
+inline constexpr i64 kWmcBiasInjectMinTiles = 64;
+inline constexpr i64 kWmcMaxRects = 3;
+inline constexpr i64 kWmcDramReaders = 6;
+inline constexpr i64 kMinWindowDepthBlocks = 1;
+inline constexpr i64 kWmcSelfMax = 1;
+
+enum class Source { Shard, L1, Dram };
+// Where the op puts an input that comes from the host: None for an input on the device.
+enum class HostUpload { None, L1Shards, Dram };
+
+// Everything the call fixes, independent of the plan.
+struct Geometry {
+    i64 n = 0, h = 0, w = 0, c_in = 0, c_out = 0;
+    i64 kh = 0, kw = 0, sh = 0, sw = 0, pt = 0, pb = 0, pl = 0, pr = 0, dh = 0, dw = 0;
+    i64 h_out = 0, w_out = 0;
+    i64 tile_bytes = 0;
+    i64 elem_bytes = 0;
+    i64 in_shard_rows = 0;
+    i64 in_shard_bytes = 0;
+    bool fp32_dest_acc_en = false;
+    bool has_bias = false;
+    Source source = Source::Shard;
+    i64 in_pitch = 0;
+    bool tiled = false;
+    i64 in_w_stride = 0;
+    HostUpload host_upload = HostUpload::None;
+    // The cores (x, y) of a height-sharded input's shards, in shard order.
+    std::vector<std::pair<i64, i64>> in_shard_cores;
+    bool in_shards_by_plan = false;
+    bool taps_regime = false;
+
+    bool banded() const;
+    bool unband() const { return tiled; }
+    i64 source_sticks() const;
+    i64 m() const { return n * h_out * w_out; }
+    i64 m_t() const;
+    i64 taps() const { return kh * kw; }
+    i64 c_in_t() const;
+    bool dense() const;
+    i64 stick_bytes() const { return c_in * elem_bytes; }
+    i64 stick_faces() const;
+    i64 entry_slack_bytes() const;
+    double window_tiles() const;
+    i64 gather_reads() const;
+    double gather_runs() const;
+    i64 k() const { return taps() * c_in; }
+    i64 k_t() const;
+    i64 entry_tiles() const;
+    i64 row_entries() const;
+    i64 n_t() const;
+};
+
+// NeoChannels: a cluster's NEOs (its compute engines) split its output channels (N) between them, each NEO over all
+// of the cluster's rows; in the base design each NEO takes its own rows over all of the cluster's channels.
+enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad };
+
+const char* plan_kind_name(PlanKind kind);
+
+// The terms of a plan's limit, by name (absent terms are not part of the limit).
+struct LimitTerms {
+    double engine = 0, gather = 0, weight = 0, stage = 0, part = 0;
+    std::optional<double> deliver, land, compact;
+    double max() const;
+};
+
+// A plan of any design: the base plan's fields, with the fields of the other designs where `kind` says. Each method
+// is the base design's, with each other design's override chosen by `kind`.
+struct Plan {
+    PlanKind kind = PlanKind::Base;
+    Geometry geo;
+    i64 g_m = 1, g_n = 1, rounds_per_group = 1, m_b = 1;
+    bool out_dram = false;
+    bool weight_mcast = false;
+    i64 grid_x = 0;
+    // PADGRID (the slots' dealing: the rule decides on it); STAIR: the group's tiles dealt to the NEOs as runs of one
+    // staircase path; head_first: the plan as the head-first wave reads it (its own shares,
+    // readers, pipe and bias injector: head_rows, head_readers, wmc_pipe, wmc_bias_inject), set by the program factory
+    // only
+    i64 wp = 0, grid_cores = 0, group_rows_pad = 0;
+    bool stair = false;
+    bool head_first = false;
+    // KSPLIT: the K groups and the call's own geometry (geo is the K slice's)
+    i64 g_k = 2;
+    std::optional<Geometry> full;
+
+    i64 C() const { return kCompute; }
+    i64 n_b() const;
+    i64 num_rounds() const;
+    bool mb2() const;
+    i64 n_sub() const;
+    i64 clusters() const { return g_m * g_n; }
+    bool wmc() const;
+    bool wmc_dram_bound() const;
+    i64 wmc_dram_readers() const;
+    bool wmc_pipe() const;
+    bool wmc_bias_inject() const;
+    i64 wmc_shares() const;
+    i64 window_depth_blocks() const;
+    i64 gather_inflight() const;
+    i64 window_rows_entries() const { return window_depth_blocks() * C(); }
+    i64 k_lo() const;
+    i64 k_hi() const { return geo.k_t() - k_lo(); }
+    i64 kw_lo() const;
+    i64 kw_hi() const { return geo.k_t() - kw_lo(); }
+    i64 window_tiles_entries() const;
+    i64 window_tiles_hi_entries() const;
+    i64 weight_entries() const { return kw_lo() * n_b(); }
+    i64 weight_hi_entries() const { return kw_hi() * n_b(); }
+    i64 bias_entries() const { return n_b(); }
+    i64 out_entries() const;
+    bool out_in_place() const;
+    bool out_shadow() const;
+    i64 out_shard_rows() const;
+    std::pair<i64, i64> group_rounds(i64 m) const;
+    std::pair<i64, i64> band_of(i64 m) const;
+    i64 band_sticks() const;
+    i64 band_rows_of(i64 m) const;
+    i64 band_rows_per_neo() const;
+    i64 band_rows_entries() const;
+    i64 band_tiles_entries() const;
+    i64 band_stage_batch() const;
+    i64 band_bytes() const;
+    i64 band_staged_bytes() const;
+    bool band_chunked() const;
+    i64 ring_bytes() const;
+    i64 footprint_bytes() const;
+    bool rounds_rotated() const;
+    i64 round_rot(i64 n, i64 rounds) const;
+    bool gather_own_shard() const;
+    LimitTerms limit_terms() const;
+    double limit() const;
+    double unit_limit() const;
+    i64 group_rows(bool self_tail) const;
+    i64 wave_rows() const;
+    bool wmc_self_tail() const;
+
+    // NEO_CHANNELS
+    i64 n_neo() const;
+    i64 pass_rows() const;
+    i64 passes() const;
+    i64 pass_units() const;
+    double land() const;
+    double chain() const;
+    std::pair<double, double> rank() const;
+    // The weight ring's slots pass-major (CONV2D_WSLOT) where a row-pair is several passes: a K tile of one pass group
+    // is every NEO's N_sub channel tiles (a run of N_sub, runs N_neo columns apart)
+    i64 wslot_group_tiles() const;
+    bool wslot() const { return passes() > 1; }
+    // The slots of one row of the head-first wave's shares: a K tile of a pass group (NEO_CHANNELS), else a K tile-row
+    i64 head_unit() const;
+    // cb_band entries of one row-pair
+    i64 band_unit_entries() const;
+    // The plan stages its clusters' bands from the input's shards (the shard-local placement, shard_local_cores)
+    bool band_from_shards() const { return kind == PlanKind::NeoChannels; }
+    // The shares of the wave a shard-local placement is made for: the head-first wave's where the plan takes it
+    i64 placed_shares() const;
+    // KSPLIT
+    i64 n_blk() const;
+    i64 units_per_neo() const;
+    i64 blk() const;
+    i64 band_entries() const;
+    i64 send_entries() const;
+    // PLANES
+    i64 group_sticks() const;
+    i64 shard_sticks() const;
+    i64 shard_bytes() const;
+    i64 last_tiles() const;
+    double deliver() const;
+    double store() const;
+    // A K-ordered cut of the slice in K tile-rows: about `share_tiles` tiles a piece, at most `most` pieces
+    std::vector<i64> planes_rows(i64 most, i64 share_tiles) const;
+    // The plan's wave is the streamed head-first one (else the PIPE wave)
+    bool planes_head() const;
+    // PADGRID
+    i64 hp() const;
+    i64 img_out() const;
+    i64 img_in() const;
+    i64 m_pad_t() const;
+    i64 group_tile_rows() const;
+    std::pair<i64, i64> group_span(i64 m) const;
+    i64 reach() const;
+    i64 padded_base(i64 p) const;
+    i64 compact_landing() const;
+    // STAIR: (tiles a NEO, passes, tiles a pass) of a group of `rows` padded tile-rows
+    std::array<i64, 3> stair_shape(i64 rows) const;
+    i64 stair_tiles() const { return stair_shape(group_tile_rows())[0]; }
+    i64 stair_passes() const { return stair_shape(group_tile_rows())[1]; }
+    i64 stair_len() const { return stair_shape(group_tile_rows())[2]; }
+    i64 stair_group_passes(i64 m) const;
+    double stair_engine_weight() const;
+    double slot_engine_weight() const;
+    bool stair_better() const;
+    double compact_exposed() const;
+    i64 out_block() const { return stair ? stair_len() : m_b * n_b(); }
+    // [(first input stick, sticks)] of M group m's band that its reader reads, and {input shard core: bytes} of them
+    std::vector<std::pair<i64, i64>> real_runs_of(i64 m) const;
+    std::map<std::pair<i64, i64>, i64> band_sources(i64 m) const;
+    i64 out_shards() const;
+    // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
+    // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
+    std::vector<i64> head_rows() const;
+    i64 head_shares() const { return static_cast<i64>(head_rows().size()); }
+    i64 head_readers() const;
+    bool head_wave(i64 rects) const;
+};
+
+// The tilizing helpers of the base plan (wmc_progressive, wmc_sub_major, fused_tilize).
+bool wmc_progressive(const Plan& plan);
+bool wmc_sub_major(const Plan& plan);
+bool fused_tilize(const Plan& plan);
+bool lean_gather(const Geometry& geo, i64 page_pitch, bool from_band);
+std::vector<std::array<i64, 4>> wmc_group_rects(i64 first, i64 count, i64 grid_x);
+std::vector<std::size_t> wmc_tail_rects(const std::vector<std::array<i64, 4>>& rects);
+
+// What the rule needs of a call beside its geometries.
+struct PlanInputs {
+    bool host = false;
+    // An input on the device: its one geometry. A host input: the geometry of each place the op may put it, the L1
+    // shards first, then DRAM (HostUpload::L1Shards, HostUpload::Dram).
+    std::vector<Geometry> geos;
+    // A prepared weight's rows (a device weight an earlier call returned); nullopt for a host weight.
+    std::optional<i64> weight_rows;
+    // The output goes to DRAM (plan_of_call: an input not in L1, and not one matrix product).
+    bool out_dram = false;
+    // The call is one matrix product (call_is_matmul, with the call's shard_layout).
+    bool is_matmul = false;
+    i64 grid_x = 0, grid_y = 0;
+    i64 l1_budget = 0;
+    i64 host_l1_budget = 0;
+    // KSPLIT and PLANES: bfloat16 prepared weights; KSPLIT: an output placed where the op chooses.
+    bool weight_bf16 = false;
+    bool output_free = false;
+    i64 l1_alignment = 16;
+};
+
+// The design and plan the rule gives a call, or the reason no plan fits.
+struct PlanChoice {
+    std::optional<Plan> plan;
+    std::string refusal;
+};
+
+PlanChoice plan_of(const PlanInputs& inputs);
+
+// The base plan's host-input shard and its shard count.
+Geometry host_shards_for(const Geometry& geo, i64 out_shard_rows, i64 g_n = 1);
+i64 host_shard_count(const Geometry& geo);
+
+}  // namespace ttnn::operations::experimental::quasar::conv2d_codegen

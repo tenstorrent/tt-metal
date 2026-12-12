@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_device_operation.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <tt_stl/assert.hpp>
+
+#include "ttnn/operation.hpp"
+
+namespace ttnn::prim {
+
+namespace {
+
+namespace cg = ttnn::operations::experimental::quasar::conv2d_codegen;
+
+// Every field of a geometry, appended to `key`.
+void append_geometry(std::vector<std::int64_t>& key, const cg::Geometry& g) {
+    const std::vector<std::int64_t> fields = {
+        g.n,
+        g.h,
+        g.w,
+        g.c_in,
+        g.c_out,
+        g.kh,
+        g.kw,
+        g.sh,
+        g.sw,
+        g.pt,
+        g.pb,
+        g.pl,
+        g.pr,
+        g.dh,
+        g.dw,
+        g.h_out,
+        g.w_out,
+        g.tile_bytes,
+        g.elem_bytes,
+        g.in_shard_rows,
+        g.in_shard_bytes,
+        g.fp32_dest_acc_en,
+        g.has_bias,
+        static_cast<std::int64_t>(g.source),
+        g.in_pitch,
+        g.tiled,
+        g.in_w_stride,
+        static_cast<std::int64_t>(g.host_upload),
+        g.in_shards_by_plan,
+        g.taps_regime,
+        static_cast<std::int64_t>(g.in_shard_cores.size())};
+    key.insert(key.end(), fields.begin(), fields.end());
+    for (const auto& [x, y] : g.in_shard_cores) {
+        key.push_back(x);
+        key.push_back(y);
+    }
+}
+
+// Every field of a plan and its geometries (a KsplitPlan's K groups and the call's own geometry beside the K
+// slice's), in one list.
+std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
+    std::vector<std::int64_t> key = {
+        static_cast<std::int64_t>(plan.kind),
+        plan.g_m,
+        plan.g_n,
+        plan.rounds_per_group,
+        plan.m_b,
+        plan.out_dram,
+        plan.weight_mcast,
+        plan.grid_x,
+        plan.wp,
+        plan.grid_cores,
+        plan.group_rows_pad,
+        plan.stair,
+        plan.head_first,
+        plan.g_k,
+        plan.full.has_value()};
+    append_geometry(key, plan.geo);
+    if (plan.full) {
+        append_geometry(key, *plan.full);
+    }
+    return key;
+}
+
+}  // namespace
+
+Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::select_program_factory(
+    const operation_attributes_t& params, const tensor_args_t&) {
+    if (params.plan.kind == cg::PlanKind::Pad) {
+        return Conv2dCodegenPadgridProgramFactory{};
+    }
+    if (params.plan.kind == cg::PlanKind::Planes) {
+        return Conv2dCodegenPlanesProgramFactory{};
+    }
+    if (params.plan.kind == cg::PlanKind::NeoChannels) {
+        return Conv2dCodegenNeoChannelsProgramFactory{};
+    }
+    if (params.plan.kind == cg::PlanKind::Ksplit) {
+        return Conv2dCodegenKsplitProgramFactory{};
+    }
+    return Conv2dCodegenProgramFactory{};
+}
+
+void Conv2dCodegenDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& params, const tensor_args_t& inputs) {
+    TT_FATAL(
+        params.plan.kind == cg::PlanKind::Base || params.plan.kind == cg::PlanKind::Pad ||
+            params.plan.kind == cg::PlanKind::Planes || params.plan.kind == cg::PlanKind::NeoChannels ||
+            params.plan.kind == cg::PlanKind::Ksplit,
+        "conv2d codegen: only the base plan, the PadPlan, the PlanesPlan, the NeoChannelsPlan and the KsplitPlan have "
+        "a "
+        "program "
+        "factory");
+    TT_FATAL(inputs.input.is_allocated() && inputs.weight.is_allocated(), "conv2d codegen: operands not on device");
+    TT_FATAL(inputs.output.is_allocated(), "conv2d codegen: the output is not allocated");
+    TT_FATAL(
+        inputs.bias.has_value() == params.plan.geo.has_bias, "conv2d codegen: the plan was sized for another bias");
+}
+
+Conv2dCodegenDeviceOperation::spec_return_value_t Conv2dCodegenDeviceOperation::compute_output_specs(
+    const operation_attributes_t&, const tensor_args_t& inputs) {
+    return inputs.output.tensor_spec();
+}
+
+Conv2dCodegenDeviceOperation::tensor_return_value_t Conv2dCodegenDeviceOperation::create_output_tensors(
+    const operation_attributes_t&, const tensor_args_t& inputs) {
+    return inputs.output;
+}
+
+ttsl::hash::hash_t Conv2dCodegenDeviceOperation::compute_program_hash(
+    const operation_attributes_t& params, const tensor_args_t& inputs) {
+    const std::optional<tt::tt_metal::TensorSpec> bias_spec =
+        inputs.bias.has_value() ? std::optional(inputs.bias->tensor_spec()) : std::nullopt;
+    return tt::tt_metal::operation::hash_operation<Conv2dCodegenDeviceOperation>(
+        plan_key(params.plan),
+        static_cast<std::uint32_t>(params.activation),
+        params.math_fidelity,
+        params.math_approx_mode,
+        params.fp32_dest_acc_en,
+        inputs.input.tensor_spec(),
+        inputs.weight.tensor_spec(),
+        bias_spec,
+        inputs.output.tensor_spec());
+}
+
+Tensor conv2d_codegen(const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs) {
+    return ttnn::device_operation::launch<Conv2dCodegenDeviceOperation>(params, inputs);
+}
+
+}  // namespace ttnn::prim

@@ -45,11 +45,20 @@ LAYER_CONV2 = [
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("act_block_h_override", [0, 32], ids=["abh0", "abh32"])
 @pytest.mark.parametrize("layer, in_ch, out_ch, spatial, tid", LAYER_CONV2, ids=[c[-1] for c in LAYER_CONV2])
-def test_layer_conv2_modelcfg(mesh_device, layer, in_ch, out_ch, spatial, tid, act_block_h_override, monkeypatch):
+@pytest.mark.parametrize("conv2d_path", ["conv2d", "force_native"])
+def test_layer_conv2_modelcfg(
+    mesh_device, layer, in_ch, out_ch, spatial, tid, act_block_h_override, conv2d_path, monkeypatch
+):
     """layer1/2 conv2 with the MODEL's conv2 config. abh0 should pass (like the standalone test); abh32 mirrors
     the model. If abh32 faults with UNPACK 0x19, act_block_h_override=32 is the trigger."""
     device = mesh_device
     torch.manual_seed(0)
+    # Explicitly cover both native and generated paths.
+    conv2d = (
+        ttnn.experimental.quasar.conv2d
+        if conv2d_path == "conv2d"
+        else ttnn._ttnn.operations.experimental.quasar.conv2d_force_native
+    )
 
     # Force the split for the height-sharded conv2 (same as the model command).
     monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")  # monkeypatch auto-restores after the test
@@ -102,7 +111,7 @@ def test_layer_conv2_modelcfg(mesh_device, layer, in_ch, out_ch, spatial, tid, a
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
     )
 
-    out, [oh, ow], _wb = ttnn.experimental.quasar.conv2d(
+    out, [oh, ow], _wb = conv2d(
         input_tensor=tt_input,
         weight_tensor=tt_weight,
         bias_tensor=tt_bias,
