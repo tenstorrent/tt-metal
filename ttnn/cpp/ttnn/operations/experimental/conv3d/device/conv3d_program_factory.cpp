@@ -5,6 +5,7 @@
 #include <functional>
 #include "conv3d_program_factory.hpp"
 #include "conv3d_device_operation_types.hpp"
+#include "conv3d_device_operation.hpp"
 #include "kernels/conv3d_gather_tuning.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/utils/math.hpp>
@@ -19,6 +20,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <hostdevcommon/common_values.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -1026,6 +1028,35 @@ tt::tt_metal::ProgramDescriptor Conv3dProgramFactory::create_descriptor(
         .unpack_to_dest_mode = unpack_to_dest_mode,
         .math_approx_mode = math_approx_mode,
     };
+
+    // LLK 2.0 (regen run wan22_t2v_qb2-20261211-2106): with the switch stored in operation_attributes.llk2 on, the 1.0
+    // compute kernel is replaced by tt_metal/tt-llk/llk2/kernels/conv3d_compute.cpp for the forms it implements:
+    // bf16 activations, weights, bias and output; fp32 Dest; Dest half sync; out_subblock_h 1 and one in1 subblock
+    // (matmul_N_t <= the Dest tiles); bf16 or fp32 partials (C_in blocks reduced over workers through the FPU add);
+    // streaming or full-block output; no fp32-exact tail and no fp32 operand split. Only the source changes, plus
+    // the Dest mode / fidelity defines and the two CB formats as named compile-time args; CBs, readers, writers and
+    // runtime args stay. Any other form keeps the 1.0 kernel, which the detection hook reports as LLK2_SWITCH_MISS.
+    if (operation_attributes.llk2.on) {
+        namespace llk2 = tt::tt_metal::experimental::llk2;
+        const std::string id = llk2::kernel_id(ttsl::get_type_name<Conv3dDeviceOperation>(), compute_desc);
+        const bool form_supported = !use_fp32_exact && !operand_split && fp32_dest_acc_en && !dst_full_sync_en &&
+                                    out_subblock_h == 1 && matmul_N_t <= dst_size && out_subblock_w == matmul_N_t &&
+                                    in0_num_subblocks == 1 && in1_num_subblocks == 1;
+        const bool formats_supported =
+            data_format == tt::DataFormat::Float16_b &&
+            (partial_data_format == tt::DataFormat::Float16_b || partial_data_format == tt::DataFormat::Float32);
+        if (form_supported && formats_supported && operation_attributes.llk2.use_llk2(id)) {
+            compute_desc.kernel_source = "tt_metal/tt-llk/llk2/kernels/conv3d_compute.cpp";
+            compute_desc.defines.emplace_back("LLK2_DEST_FP32", "1");
+            compute_desc.defines.emplace_back(
+                "LLK2_MATH_FIDELITY",
+                std::to_string(
+                    math_fidelity == tt::tt_metal::MathFidelity::LoFi ? 0 : static_cast<uint32_t>(math_fidelity)));
+            compute_desc.named_compile_time_args.emplace_back("data_format", static_cast<uint32_t>(data_format));
+            compute_desc.named_compile_time_args.emplace_back(
+                "partial_format", static_cast<uint32_t>(partial_data_format));
+        }
+    }
 
     std::vector<uint32_t> writer_compile_time_args = {
         cb_matmul_result_rm_id,
