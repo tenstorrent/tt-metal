@@ -1098,3 +1098,132 @@ def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
     input_tensor = ttnn.from_torch(torch.rand((32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Output dtype must be FLOAT32, BFLOAT16, BFLOAT8_B or an MX format"):
         ttnn.layer_norm(input_tensor, dtype=ttnn.uint32)
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize(
+    "shape, has_weight, has_bias, has_residual, offset",
+    [
+        ((1, 1, 64, 17), False, False, False, 0.0),
+        ((1, 1, 64, 32), False, False, False, 0.0),
+        ((1, 1, 128, 256), False, False, False, 1.5),
+        ((1, 1, 128, 256), True, True, False, 1.5),
+        ((1, 1, 128, 256), True, False, False, 0.0),
+        ((1, 1, 128, 256), False, True, False, 0.0),
+        ((1, 1, 128, 288), True, False, True, 1.5),
+        ((1, 1, 128, 288), False, True, True, 1.5),
+        ((1, 1, 128, 256), True, True, True, 50.0),
+        ((1, 1, 64, 512), False, False, False, 100.0),
+        ((1, 1, 64, 4096), False, False, False, 1.5),
+        ((1, 1, 64, 4096), True, True, False, 1.5),
+        ((1, 1, 64, 4096), True, True, True, 1.5),
+        # >= 6 MiB DRAM I/O cases crossing kDualNocMinDramBytes (compact + large-tensor paths)
+        ((1, 1, 8192, 256), True, True, False, 1.5),
+        ((1, 1, 256, 4096), True, True, True, 1.5),
+    ],
+)
+def test_layer_norm_welford_true_fp32_accuracy(device, shape, has_weight, has_bias, has_residual, offset):
+    """Interleaved FP32 Welford layernorm maintains full IEEE-754 FP32 accuracy (no TF32 truncation)."""
+    torch.manual_seed(0)
+    width = shape[-1]
+    eps = 1e-5
+    torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + offset
+    ref_input = torch_input.double()
+
+    torch_residual = None
+    tt_residual = None
+    if has_residual:
+        torch_residual = torch.randn(shape, dtype=torch.float32) * 0.5
+        ref_input = ref_input + torch_residual.double()
+        tt_residual = ttnn.from_torch(torch_residual, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ref_weight = None
+    tt_weight = None
+    if has_weight:
+        torch_weight = torch.randn((width,), dtype=torch.float32) * 0.5 + 1.0
+        ref_weight = torch_weight.double()
+        tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ref_bias = None
+    tt_bias = None
+    if has_bias:
+        torch_bias = torch.randn((width,), dtype=torch.float32) * 0.5
+        ref_bias = torch_bias.double()
+        tt_bias = ttnn.from_torch(torch_bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = torch.nn.functional.layer_norm(
+        ref_input,
+        normalized_shape=[width],
+        weight=ref_weight,
+        bias=ref_bias,
+        eps=eps,
+    ).float()
+
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    output = ttnn.layer_norm(
+        tt_input,
+        epsilon=eps,
+        weight=tt_weight,
+        bias=tt_bias,
+        residual_input_tensor=tt_residual,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+        compute_kernel_config=compute_kernel_config,
+        recip_tensor=create_recip_tensor(device, width, True),
+    )
+    actual = ttnn.to_torch(output).float()
+    rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
+    max_abs = (actual - expected).abs().max().item()
+    assert rel_l2 < 2e-6, f"shape={shape} offset={offset}: rel_l2={rel_l2:.3e} >= 2e-6 (max_abs={max_abs:.3e})"
+    assert max_abs < 2e-5, f"shape={shape} offset={offset}: max_abs={max_abs:.3e} >= 2e-5 (rel_l2={rel_l2:.3e})"
+
+
+@run_for_wormhole_b0_or_blackhole()
+def test_layer_norm_welford_true_fp32_dual_noc_program_cache_repeat(device):
+    """Verify repeated calls (program-cache hit) on the >= 6 MiB dual-NOC FP32 Welford path."""
+    shape = (1, 1, 8192, 256)  # 16 MiB DRAM I/O (>= 6 MiB dual-NOC threshold)
+    width = shape[-1]
+    eps = 1e-5
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    recip_tensor = create_recip_tensor(device, width, True)
+
+    for seed in (10, 20):
+        torch.manual_seed(seed)
+        torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + 1.5
+        torch_weight = torch.randn((width,), dtype=torch.float32) * 0.5 + 1.0
+        torch_bias = torch.randn((width,), dtype=torch.float32) * 0.5
+        expected = torch.nn.functional.layer_norm(
+            torch_input.double(),
+            normalized_shape=[width],
+            weight=torch_weight.double(),
+            bias=torch_bias.double(),
+            eps=eps,
+        ).float()
+
+        tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_bias = ttnn.from_torch(torch_bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        output = ttnn.layer_norm(
+            tt_input,
+            epsilon=eps,
+            weight=tt_weight,
+            bias=tt_bias,
+            program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+            compute_kernel_config=compute_kernel_config,
+            recip_tensor=recip_tensor,
+        )
+        actual = ttnn.to_torch(output).float()
+        rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
+        max_abs = (actual - expected).abs().max().item()
+        assert rel_l2 < 2e-6, f"seed={seed}: rel_l2={rel_l2:.3e} >= 2e-6 (max_abs={max_abs:.3e})"
+        assert max_abs < 2e-5, f"seed={seed}: max_abs={max_abs:.3e} >= 2e-5 (rel_l2={rel_l2:.3e})"

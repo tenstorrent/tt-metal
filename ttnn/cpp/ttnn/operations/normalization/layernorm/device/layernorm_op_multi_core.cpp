@@ -75,8 +75,10 @@ constexpr std::uint32_t kLayerNormAffineMcastMinCores = 20;
 
 // Kernel identities within the ProgramSpec.
 const m2::KernelSpecName READER{"reader"};
+const m2::KernelSpecName READER_ALT{"reader_alt"};
 const m2::KernelSpecName READER_MCAST_RECEIVER{"reader_mcast_receiver"};
 const m2::KernelSpecName WRITER{"writer"};
+const m2::KernelSpecName WRITER_ALT{"writer_alt"};
 const m2::KernelSpecName COMPUTE{"compute"};
 
 const m2::SemaphoreSpecName AFFINE_READY{"affine_ready"};
@@ -581,6 +583,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
 
     const bool compact_fp32_finalizer = selected_plan.compact_fp32_finalizer;
     const bool compact_fp32_pre_add = compact_fp32_finalizer && b.has_value();
+    const bool fp32_sfpu_affine =
+        (compact_fp32_finalizer || (fp32_sfpu_finalizer && large_tensor_needed)) &&
+        (gamma.has_value() || beta.has_value()) &&
+        (!gamma.has_value() || gamma_data_format == tt::DataFormat::Float32) &&
+        (!beta.has_value() || beta_data_format == tt::DataFormat::Float32);
     // The large-tensor reader reads gamma/beta as whole tiles, so row-major gamma/beta (32-wide pages) would be
     // misread as tiles and silently give wrong results. TILE gamma/beta work with both input layouts.
     TT_FATAL(
@@ -1048,6 +1055,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         compute.compile_time_args.emplace("tile_width", ttnn::types::TILE_SIZE);
         compute.compile_time_args.emplace("fuse_pre_add", static_cast<uint32_t>(fuse_pre_add));
         compute.compile_time_args.emplace("reciprocal_w", std::bit_cast<uint32_t>(1.0f / static_cast<float>(W)));
+        compute.runtime_arg_schema.runtime_arg_names.push_back("eps");
     } else {
         compute.compile_time_args.emplace("tile_width", tile_width);
         compute.compile_time_args.emplace("float32_reduction", static_cast<uint32_t>(float32_reduction));
@@ -1088,6 +1096,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
     if (compact_fp32_pre_add) {
         compute.compiler_options.defines.emplace("COMPACT_FP32_PRE_ADD", "1");
+    }
+    if (fp32_sfpu_affine) {
+        compute.compiler_options.defines.emplace("FP32_SFPU_AFFINE", "1");
     }
     if (fused_pre_add_replay) {
         compute.compiler_options.defines.emplace("FUSED_PRE_ADD_REPLAY", "1");
@@ -1227,6 +1238,19 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         if (compact_fp32_finalizer || (fp32_sfpu_finalizer && large_tensor_needed)) {
             unpack_to_dest.push_back(EX2PE_FP32);
         }
+        if (fp32_sfpu_affine) {
+            if (large_tensor_needed) {
+                unpack_to_dest.push_back(XMM);
+            } else {
+                unpack_to_dest.push_back(FUSION);
+            }
+            if (gamma.has_value()) {
+                unpack_to_dest.push_back(GAMMA);
+            }
+            if (beta.has_value()) {
+                unpack_to_dest.push_back(BETA);
+            }
+        }
         for (const auto& dfb : unpack_to_dest) {
             modes.emplace(dfb, UnpackMode::UnpackToDest);
         }
@@ -1244,15 +1268,58 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Runtime arguments
+    //                      Runtime arguments & Dual-NOC balancing
     ////////////////////////////////////////////////////////////////////////////
+    const auto grid_size = device->compute_with_storage_grid_size();
+    std::uint64_t dram_io_bytes = 0;
+    if (a.buffer()->buffer_type() == BufferType::DRAM) {
+        dram_io_bytes += a.buffer()->size();
+    }
+    if (output.buffer()->buffer_type() == BufferType::DRAM) {
+        dram_io_bytes += output.buffer()->size();
+    }
+    if (b.has_value() && b->buffer()->buffer_type() == BufferType::DRAM) {
+        dram_io_bytes += b->buffer()->size();
+    }
+    // For the FP32 SFPU Welford DRAM path, require >= 6 MiB of DRAM traffic so the extra work-unit
+    // dispatch overhead never outweighs the DRAM bandwidth gain on smaller tensors. Splitting the
+    // rightmost quarter of the logical compute grid onto swapped NOCs balances concurrent DRAM reads
+    // and writes across both NOC rings rather than saturating a single NOC.
+    constexpr std::uint64_t kDualNocMinDramBytes = 6ULL * 1024 * 1024;
+    constexpr std::uint32_t kDualNocMinGridWidth = 4;
+    constexpr std::uint32_t kDualNocMinCores = 4;
+    constexpr std::uint32_t kDualNocSwappedColumnNumerator = 3;
+    constexpr std::uint32_t kDualNocSwappedColumnDenominator = 4;
+    const bool enable_dual_noc = fp32_sfpu_finalizer && !affine_mcast && !input_is_row_major &&
+                                 (dram_io_bytes >= kDualNocMinDramBytes) && (device->arch() != tt::ARCH::QUASAR) &&
+                                 (grid_size.x >= kDualNocMinGridWidth) && (num_cores >= kDualNocMinCores);
+    const std::uint32_t swapped_noc_start_x =
+        (kDualNocSwappedColumnNumerator * grid_size.x) / kDualNocSwappedColumnDenominator;
+    const auto uses_swapped_noc = [&](CoreCoord core) -> bool { return core.x >= swapped_noc_start_x; };
+
+    auto all_core_coords = corerange_to_cores(all_cores, num_cores, true);
+    std::vector<CoreRange> default_noc_core_ranges;
+    std::vector<CoreRange> swapped_noc_core_ranges;
+    if (enable_dual_noc) {
+        for (const auto& core : all_core_coords) {
+            if (uses_swapped_noc(core)) {
+                swapped_noc_core_ranges.emplace_back(core, core);
+            } else {
+                default_noc_core_ranges.emplace_back(core, core);
+            }
+        }
+    }
+    const bool dual_noc_split_active =
+        enable_dual_noc && !default_noc_core_ranges.empty() && !swapped_noc_core_ranges.empty();
+
     m2::KernelRunArgs reader_run_args{.kernel = READER};
+    m2::KernelRunArgs reader_alt_run_args{.kernel = READER_ALT};
     m2::KernelRunArgs reader_mcast_receiver_run_args{.kernel = READER_MCAST_RECEIVER};
     m2::KernelRunArgs writer_run_args{.kernel = WRITER};
+    m2::KernelRunArgs writer_alt_run_args{.kernel = WRITER_ALT};
     m2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     uint32_t curr_row = 0;
-    auto all_core_coords = corerange_to_cores(all_cores, num_cores, true);
     const CoreCoord affine_mcast_sender_core = all_core_coords.front();
     const CoreRangeSet affine_mcast_sender_cores{CoreRange{affine_mcast_sender_core}};
     const CoreRangeSet affine_mcast_receiver_cores = all_cores.subtract(affine_mcast_sender_cores);
@@ -1283,22 +1350,27 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
             (use_welford_and_not_rms_norm && large_tensor_needed) || (use_row_major_kernel && !input_is_row_major);
         const std::uint32_t reader_start = reader_uses_tile_offset ? tile_offset : curr_row;
 
-        auto& active_reader_run_args =
-            affine_mcast && core != affine_mcast_sender_core ? reader_mcast_receiver_run_args : reader_run_args;
+        const bool core_uses_swapped_noc = dual_noc_split_active && uses_swapped_noc(core);
+        m2::KernelRunArgs* active_reader_run_args = &reader_run_args;
+        if (affine_mcast && core != affine_mcast_sender_core) {
+            active_reader_run_args = &reader_mcast_receiver_run_args;
+        } else if (core_uses_swapped_noc) {
+            active_reader_run_args = &reader_alt_run_args;
+        }
         m2::AddRuntimeArgsForNode(
-            active_reader_run_args.runtime_arg_values,
+            active_reader_run_args->runtime_arg_values,
             core,
             {{"NCHt", num_tile_rows_per_core},
              {"Wt", Wt},
              {"reader_start", reader_start},
              {"eps", std::bit_cast<uint32_t>(eps)}});
         if (input_is_row_major) {
-            m2::AddRuntimeArgsForNode(active_reader_run_args.runtime_arg_values, core, {{"H_logical", H_logical}});
+            m2::AddRuntimeArgsForNode(active_reader_run_args->runtime_arg_values, core, {{"H_logical", H_logical}});
         }
         if (affine_mcast) {
             if (core == affine_mcast_sender_core) {
                 m2::AddRuntimeArgsForNode(
-                    active_reader_run_args.runtime_arg_values,
+                    active_reader_run_args->runtime_arg_values,
                     core,
                     {{"mcast_start_x", affine_mcast_start.x},
                      {"mcast_start_y", affine_mcast_start.y},
@@ -1308,7 +1380,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
                      {"num_receivers", num_cores - 1}});
             } else {
                 m2::AddRuntimeArgsForNode(
-                    active_reader_run_args.runtime_arg_values,
+                    active_reader_run_args->runtime_arg_values,
                     core,
                     {{"sender_noc_x", affine_mcast_sender_noc.x}, {"sender_noc_y", affine_mcast_sender_noc.y}});
             }
@@ -1317,15 +1389,26 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         // For the RM output writer start_tile_row is the starting tile-row index for this core,
         // not the flat tile offset, because the RM writer computes row addresses directly.
         const uint32_t writer_start = input_is_row_major ? curr_row : tile_offset;
+        m2::KernelRunArgs* active_writer_run_args = &writer_run_args;
+        if (core_uses_swapped_noc) {
+            active_writer_run_args = &writer_alt_run_args;
+        }
         m2::AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
+            active_writer_run_args->runtime_arg_values,
             core,
             {{"Wt", Wt}, {"num_tile_rows", num_tile_rows_per_core}, {"writer_start", writer_start}});
         if (input_is_row_major) {
-            m2::AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"H_logical", H_logical}});
+            m2::AddRuntimeArgsForNode(active_writer_run_args->runtime_arg_values, core, {{"H_logical", H_logical}});
         }
 
-        m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+        if (use_welford_and_not_rms_norm) {
+            m2::AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values,
+                core,
+                {{"NCHt", num_tile_rows_per_core}, {"eps", std::bit_cast<uint32_t>(eps)}});
+        } else {
+            m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+        }
 
         curr_row += num_tile_rows_per_core;
     }
@@ -1348,6 +1431,26 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
                 .target_nodes = affine_mcast_receiver_cores,
             },
         };
+    } else if (dual_noc_split_active) {
+        m2::KernelSpec reader_alt = reader;
+        reader_alt.unique_id = READER_ALT;
+        m2::KernelSpec writer_alt = writer;
+        writer_alt.unique_id = WRITER_ALT;
+        auto& reader_alt_dm = std::get<m2::DataMovementHardwareConfig>(reader_alt.hw_config);
+        auto& writer_alt_dm = std::get<m2::DataMovementHardwareConfig>(writer_alt.hw_config);
+        if (reader_alt_dm.config_1xx.has_value() && writer_alt_dm.config_1xx.has_value()) {
+            std::swap(reader_alt_dm.config_1xx->noc, writer_alt_dm.config_1xx->noc);
+        }
+        CoreRangeSet default_noc_cores = CoreRangeSet(default_noc_core_ranges).merge_ranges();
+        CoreRangeSet swapped_noc_cores = CoreRangeSet(swapped_noc_core_ranges).merge_ranges();
+        spec.kernels = {
+            std::move(reader), std::move(writer), std::move(compute), std::move(reader_alt), std::move(writer_alt)};
+        spec.work_units = {
+            m2::WorkUnitSpec{
+                .name = "wu_noc0", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = default_noc_cores},
+            m2::WorkUnitSpec{
+                .name = "wu_noc1", .kernels = {READER_ALT, WRITER_ALT, COMPUTE}, .target_nodes = swapped_noc_cores},
+        };
     } else {
         spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
         spec.work_units = {m2::WorkUnitSpec{
@@ -1363,6 +1466,14 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
             std::move(reader_run_args),
             std::move(reader_mcast_receiver_run_args),
             std::move(writer_run_args),
+            std::move(compute_run_args),
+        };
+    } else if (dual_noc_split_active) {
+        run_args.kernel_run_args = {
+            std::move(reader_run_args),
+            std::move(reader_alt_run_args),
+            std::move(writer_run_args),
+            std::move(writer_alt_run_args),
             std::move(compute_run_args),
         };
     } else {

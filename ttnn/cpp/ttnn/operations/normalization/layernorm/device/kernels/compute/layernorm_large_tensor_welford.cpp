@@ -15,6 +15,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/welford.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
@@ -25,6 +26,7 @@
 #include "ttnn/operations/normalization/kernel_util/generic/bit.h"
 #include "ttnn/operations/normalization/kernel_util/generic/blocked_range.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "layernorm_compute_utils.h"
 
 namespace generic = norm::kernel_util::generic;
 
@@ -418,6 +420,7 @@ void kernel_main() {
     namespace kutil = norm::kernel_util;
 
     const uint32_t NCHt = get_arg(args::NCHt);
+    const uint32_t eps_bits = get_arg(args::eps);
     constexpr auto Wt = get_arg(args::Wt);
     constexpr auto blk = get_arg(args::block_size);
     constexpr auto do_gamma = get_arg(args::do_gamma);
@@ -701,6 +704,18 @@ void kernel_main() {
         transpose_init(dfb_mean_transpose);
         transpose_tile(dfb_mean_transpose, 0, mean_dst);
         transpose_tile(dfb_var_transpose, 0, var_dst);
+        if constexpr (fp32_sfpu_finalizer) {
+            // Compute 1 / sqrt(var + eps) purely in FP32 SFPU and pre-broadcast -mean
+            // and inv_std across all 32 columns, avoiding FPU TF32 truncation from
+            // add_tiles/bfloat16 dfb_eps and unary_bcast<COL>.
+            binop_with_scalar_tile_init();
+            add_unary_tile(var_dst, eps_bits, VectorMode::C);
+            rsqrt_tile_init();
+            rsqrt_tile(var_dst, VectorMode::C);
+            sfpu_bcast_col_init();
+            sfpu_bcast_col_fill<true>(mean_dst);
+            sfpu_bcast_col_fill<false>(var_dst);
+        }
         tile_regs_commit();
         dfb_ex_obj.pop_front(onetile);
         dfb_ex2_obj.pop_front(onetile);
@@ -709,82 +724,85 @@ void kernel_main() {
             dfb_ex2_welford_obj_main.pop_front(onetile);
         }
 
-        dfb_ex_obj.reserve_back(onetile);
-        dfb_ex2_obj.reserve_back(onetile);
-        if constexpr (welford_state_fp32_alias) {
-            dfb_ex_welford_obj_main.reserve_back(onetile);
-            dfb_ex2_welford_obj_main.reserve_back(onetile);
-        }
-        tile_regs_wait();
-        pack_reconfig_data_format(dfb_ex);
-        pack_tile(mean_dst, dfb_ex);
-        pack_reconfig_data_format(dfb_ex2);
-        pack_tile(var_dst, dfb_ex2);
-        tile_regs_release();
-        dfb_ex_obj.push_back(onetile);
-        dfb_ex2_obj.push_back(onetile);
-        if constexpr (welford_state_fp32_alias) {
-            dfb_ex_welford_obj_main.push_back(onetile);
-            dfb_ex2_welford_obj_main.push_back(onetile);
-        }
-
-        // =====================================
-        // Calculate 1/(√(Var(X) + ε))
-        // =====================================
-        reconfig_data_format(dfb_ex2, dfb_eps);
-        add_init(dfb_ex2, dfb_eps);
-
-        dfb_ex2_obj.wait_front(onetile);
-        if constexpr (welford_state_fp32_alias) {
-            dfb_ex2_welford_obj_main.wait_front(onetile);
-        }
-        tile_regs_acquire();
-        add_tiles(dfb_ex2, dfb_eps, 0, 0, dst0);
-        rsqrt_tile_init();
-        rsqrt_tile(dst0);
-        tile_regs_commit();
-        dfb_ex2_obj.pop_front(onetile);
-        if constexpr (welford_state_fp32_alias) {
-            dfb_ex2_welford_obj_main.pop_front(onetile);
-        }
-
-        dfb_ex2pe_obj.reserve_back(onetile);
         if constexpr (fp32_sfpu_finalizer) {
+            dfb_ex_obj.reserve_back(onetile);
+            dfb_ex2pe_obj.reserve_back(onetile);
             dfb_ex2pe_fp32_obj.reserve_back(onetile);
-        }
-        tile_regs_wait();
-        pack_tile(dst0, dfb_ex2pe);
-        tile_regs_release();
-        dfb_ex2pe_obj.push_back(onetile);
-        if constexpr (fp32_sfpu_finalizer) {
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex_welford_obj_main.reserve_back(onetile);
+            }
+            tile_regs_wait();
+            pack_reconfig_data_format(dfb_ex);
+            pack_tile(mean_dst, dfb_ex);
+            pack_reconfig_data_format(dfb_ex2pe);
+            pack_tile(var_dst, dfb_ex2pe);
+            tile_regs_release();
+            dfb_ex_obj.push_back(onetile);
+            dfb_ex2pe_obj.push_back(onetile);
             dfb_ex2pe_fp32_obj.push_back(onetile);
-        }
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex_welford_obj_main.push_back(onetile);
+            }
+        } else {
+            dfb_ex_obj.reserve_back(onetile);
+            dfb_ex2_obj.reserve_back(onetile);
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex_welford_obj_main.reserve_back(onetile);
+                dfb_ex2_welford_obj_main.reserve_back(onetile);
+            }
+            tile_regs_wait();
+            pack_reconfig_data_format(dfb_ex);
+            pack_tile(mean_dst, dfb_ex);
+            pack_reconfig_data_format(dfb_ex2);
+            pack_tile(var_dst, dfb_ex2);
+            tile_regs_release();
+            dfb_ex_obj.push_back(onetile);
+            dfb_ex2_obj.push_back(onetile);
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex_welford_obj_main.push_back(onetile);
+                dfb_ex2_welford_obj_main.push_back(onetile);
+            }
 
-        // broadcasts the tile since dfb_ex2pe is a column vector that contains the important data
-        dfb_ex2pe_obj.wait_front(onetile);
-        if constexpr (fp32_sfpu_finalizer) {
-            dfb_ex2pe_fp32_obj.wait_front(onetile);
-        }
-        tile_regs_acquire();
-        reconfig_data_format(dfb_ex2pe, dfb_ex2pe);
-        unary_bcast_init<BroadcastType::COL>(dfb_ex2pe);
-        unary_bcast<BroadcastType::COL>(dfb_ex2pe, 0, dst0);
-        dfb_ex2pe_obj.pop_front(onetile);
-        if constexpr (fp32_sfpu_finalizer) {
-            dfb_ex2pe_fp32_obj.pop_front(onetile);
-        }
-        tile_regs_commit();
+            // =====================================
+            // Calculate 1/(√(Var(X) + ε))
+            // =====================================
+            reconfig_data_format(dfb_ex2, dfb_eps);
+            add_init(dfb_ex2, dfb_eps);
 
-        dfb_ex2pe_obj.reserve_back(onetile);
-        if constexpr (fp32_sfpu_finalizer) {
-            dfb_ex2pe_fp32_obj.reserve_back(onetile);
-        }
-        tile_regs_wait();
-        pack_tile(dst0, dfb_ex2pe);
-        tile_regs_release();
-        dfb_ex2pe_obj.push_back(onetile);
-        if constexpr (fp32_sfpu_finalizer) {
-            dfb_ex2pe_fp32_obj.push_back(onetile);
+            dfb_ex2_obj.wait_front(onetile);
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex2_welford_obj_main.wait_front(onetile);
+            }
+            tile_regs_acquire();
+            add_tiles(dfb_ex2, dfb_eps, 0, 0, dst0);
+            rsqrt_tile_init();
+            rsqrt_tile(dst0);
+            tile_regs_commit();
+            dfb_ex2_obj.pop_front(onetile);
+            if constexpr (welford_state_fp32_alias) {
+                dfb_ex2_welford_obj_main.pop_front(onetile);
+            }
+
+            dfb_ex2pe_obj.reserve_back(onetile);
+            tile_regs_wait();
+            pack_tile(dst0, dfb_ex2pe);
+            tile_regs_release();
+            dfb_ex2pe_obj.push_back(onetile);
+
+            // broadcasts the tile since dfb_ex2pe is a column vector that contains the important data
+            dfb_ex2pe_obj.wait_front(onetile);
+            tile_regs_acquire();
+            reconfig_data_format(dfb_ex2pe, dfb_ex2pe);
+            unary_bcast_init<BroadcastType::COL>(dfb_ex2pe);
+            unary_bcast<BroadcastType::COL>(dfb_ex2pe, 0, dst0);
+            dfb_ex2pe_obj.pop_front(onetile);
+            tile_regs_commit();
+
+            dfb_ex2pe_obj.reserve_back(onetile);
+            tile_regs_wait();
+            pack_tile(dst0, dfb_ex2pe);
+            tile_regs_release();
+            dfb_ex2pe_obj.push_back(onetile);
         }
 
         // =====================================
@@ -810,6 +828,39 @@ void kernel_main() {
         // with dfb_in so the next NCHt statistics iteration reads from the correct SRAM offset after CB wrap.
 
         const auto apply_affine = [&](const auto& block) __attribute__((always_inline)) {
+#ifdef FP32_SFPU_AFFINE
+            if constexpr (do_gamma == 1 || do_beta == 1) {
+                dfb_xmm_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
+                if constexpr (do_gamma == 1) {
+                    dfb_gamma_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
+                }
+                if constexpr (do_beta == 1) {
+                    dfb_beta_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
+                }
+                pack_reconfig_data_format(dfb_out);
+                dfb_out_obj.reserve_back(static_cast<uint16_t>(block.full_block_size()));
+                const auto param_index = [](uint32_t tile_in_block) { return tile_in_block; };
+                if constexpr (do_gamma == 1 && do_beta == 1) {
+                    apply_fp32_sfpu_gamma_beta_affine_block(
+                        dfb_xmm, dfb_gamma, dfb_beta, dfb_out, block.local().size(), param_index);
+                } else if constexpr (do_gamma == 1) {
+                    apply_fp32_sfpu_single_affine_block<true>(
+                        dfb_xmm, dfb_gamma, dfb_out, block.local().size(), param_index);
+                } else {
+                    apply_fp32_sfpu_single_affine_block<false>(
+                        dfb_xmm, dfb_beta, dfb_out, block.local().size(), param_index);
+                }
+                dfb_xmm_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
+                if constexpr (do_gamma == 1) {
+                    dfb_gamma_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
+                }
+                if constexpr (do_beta == 1) {
+                    dfb_beta_obj.pop_front(static_cast<uint16_t>(block.full_block_size()));
+                }
+                dfb_out_obj.push_back(static_cast<uint16_t>(block.full_block_size()));
+                return;
+            }
+#endif
             if constexpr (do_gamma == 1) {
                 // Multiply by gamma
                 reconfig_data_format(dfb_xmm, dfb_gamma);
@@ -870,8 +921,6 @@ void kernel_main() {
         };
 
         if constexpr (fp32_sfpu_finalizer) {
-            sfpu_bcast_col_init();
-
             for (auto block : generic::blocks(Wt, blk)) {
                 if constexpr (fused_pre_add_replay) {
                     dfb_x_replay_obj.wait_front(static_cast<uint16_t>(block.full_block_size()));
@@ -896,6 +945,7 @@ void kernel_main() {
                 constexpr uint32_t mean_col_dst = 2;
                 constexpr uint32_t inv_std_col_dst = 3;
                 constexpr auto first_input_dfb = fused_pre_add_replay ? dfb_x_replay : dfb_in_fp32;
+                reconfig_data_format_srca(first_input_dfb);
                 copy_init(first_input_dfb);
                 // Reuse each mean/inverse-standard-deviation load for two tiles
                 // whenever the data is already materialised as a single stream.
@@ -914,9 +964,9 @@ void kernel_main() {
                         copy_init(dfb_ex2pe_fp32);
                         copy_tile(dfb_ex2pe_fp32, 0, inv_std_col_dst);
                         if (has_second_tile) {
-                            sfpu_normalize_bcast_col_two_tiles(data_dst, residual_dst, mean_col_dst, inv_std_col_dst);
+                            sfpu_normalize_prebcast_col_two_tiles(data_dst, residual_dst, mean_col_dst, inv_std_col_dst);
                         } else {
-                            sfpu_normalize_bcast_col(data_dst, mean_col_dst, inv_std_col_dst);
+                            sfpu_normalize_prebcast_col(data_dst, mean_col_dst, inv_std_col_dst);
                         }
                         tile_regs_commit();
                         tile_regs_wait();
@@ -947,9 +997,9 @@ void kernel_main() {
                         copy_init(dfb_ex2pe_fp32);
                         copy_tile(dfb_ex2pe_fp32, 0, inv_std_col_dst);
                         if constexpr (fuse_pre_add && !fused_pre_add_replay) {
-                            sfpu_residual_normalize_bcast_col(data_dst, residual_dst, mean_col_dst, inv_std_col_dst);
+                            sfpu_residual_normalize_prebcast_col(data_dst, residual_dst, mean_col_dst, inv_std_col_dst);
                         } else {
-                            sfpu_normalize_bcast_col(data_dst, mean_col_dst, inv_std_col_dst);
+                            sfpu_normalize_prebcast_col(data_dst, mean_col_dst, inv_std_col_dst);
                         }
                         tile_regs_commit();
                         tile_regs_wait();
