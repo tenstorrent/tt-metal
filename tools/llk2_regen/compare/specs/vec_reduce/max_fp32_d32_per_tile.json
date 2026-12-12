@@ -1,0 +1,62 @@
+{
+ "name": "vec_reduce_max_fp32_d32_per_tile",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "normal",
+   "params": {
+    "mean": 0.0,
+    "std": 30.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_reduce.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32"
+  },
+  "defines": {
+   "VEC_PER_TILE": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_reduce_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "VEC_PER_TILE": "1"
+  }
+ },
+ "tolerance_class": "sfpu"
+}
