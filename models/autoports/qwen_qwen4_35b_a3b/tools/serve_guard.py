@@ -18,6 +18,12 @@ vLLM imports this module in the API server for --middleware, which also installs
    completions (reasoning_effort) and Responses (reasoning.effort) alike, by wrapping build_chat_params.
    Also OpenRouter's chat field reasoning {effort, enabled, exclude} (vLLM ignores it): enabled false -> "none",
    effort -> reasoning_effort when that is unset, exclude true -> include_reasoning false.
+4. Client "uuid" on content parts is dropped (I-40 #4, Q3.2). vLLM uses a client uuid on an image/video/audio part as
+   the multimodal cache key instead of hashing the data, so a client could get another request's cached image (same
+   uuid, other data) or send a uuid with no data to reuse one. The part is parsed as if it had no uuid (the data is
+   hashed as usual); the request goes on. A part with a uuid and no data (a pure cache reference) is a 400. Counted
+   in UUID_STRIPPED and logged (vllm logger, so it shows in the server log). Wraps
+   chat_message.parse_chat_message_content_part, which chat completions and Responses both parse parts through.
 """
 
 RETRY_AFTER_S = 2
@@ -121,3 +127,64 @@ def _install_effort_none():
 
 
 _install_effort_none()
+
+
+UUID_STRIPPED = [0]
+"""Content parts whose client uuid was dropped since start (one-element list: a mutable module counter)."""
+UUID_ONLY = "a content part with a uuid must carry its data; uuid references to cached media are not supported"
+_NO_MEDIA_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "thinking", "tool_reference"})
+_MEDIA_KEYS = (
+    "image_url",
+    "image_pil",
+    "image_embeds",
+    "video_url",
+    "video_embeds",
+    "audio_url",
+    "audio_embeds",
+    "input_audio",
+)
+
+
+_URL_KEYS = ("image_url", "video_url", "audio_url")
+
+
+def _has_media(part):
+    for k in _MEDIA_KEYS:
+        v = part.get(k)
+        if isinstance(v, dict) and "url" in v:
+            v = v["url"]
+        if v is not None and v != "":
+            return True
+    return False
+
+
+def _install_uuid_strip():
+    from vllm.exceptions import VLLMValidationError
+    from vllm.logger import init_logger
+    from vllm.renderers.chat_utils import chat_message
+
+    if getattr(chat_message, "_serve_guard_uuid", False):
+        return
+    logger = init_logger("vllm.entrypoints.serve_guard")
+    orig = chat_message.parse_chat_message_content_part
+
+    def parse_chat_message_content_part(part, *args, **kwargs):
+        if isinstance(part, dict) and part.get("uuid") is not None:
+            ptype = part.get("type")
+            if ptype not in _NO_MEDIA_TYPES and not _has_media(part):
+                raise VLLMValidationError(UUID_ONLY, parameter="uuid")
+            part = {k: v for k, v in part.items() if k != "uuid"}
+            for k in _URL_KEYS:  # vLLM's uuid path takes a bare-string URL, its typed path wants {"url": ...}
+                if isinstance(part.get(k), str) and ptype == k:
+                    part[k] = {"url": part[k]}
+            UUID_STRIPPED[0] += 1
+            n = UUID_STRIPPED[0]
+            if n & (n - 1) == 0:  # 1, 2, 4, 8, ...: visible without flooding the log
+                logger.warning("serve_guard: dropped client uuid on a %s content part (%d since start)", ptype, n)
+        return orig(part, *args, **kwargs)
+
+    chat_message.parse_chat_message_content_part = parse_chat_message_content_part
+    chat_message._serve_guard_uuid = True
+
+
+_install_uuid_strip()
