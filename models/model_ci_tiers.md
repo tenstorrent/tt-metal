@@ -116,6 +116,18 @@ it is classified differently on different systems.
 ## Tier 3 Models
 | Model | Systems |
 |-------|---------|
+| Gemma-4-E2B | WH N150, BH P150 |
+| Gemma-4-E4B | BH P300, BH QuietBox 2 |
+| Janus-Pro-7B | BH P150 |
+| Panoptic-DeepLab | BH P150 |
+| BEVFormer | BH P150 |
+| Mochi-1-preview | WH LLMBox, WH Galaxy |
+
+## Deprecated Models
+These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage).
+
+| Model | Systems |
+|-------|---------|
 | Falcon-7B | WH N150 |
 | Falcon-40B | WH LLMBox |
 | Gemma-2-2B | WH N150, WH N300 |
@@ -130,18 +142,12 @@ it is classified differently on different systems.
 | Qwen2.5-VL-7B | WH LLMBox |
 | Qwen3-0.6B | WH N150, BH P150 |
 | Qwen3-1.7B | WH N150, BH P150 |
-| Gemma-4-E2B | WH N150, BH P150 |
-| Gemma-4-E4B | BH P300, BH QuietBox 2 |
 | Mamba-2.8B | WH N150 |
 | Phi-3-mini | WH N150 |
-| Janus-Pro-7B | BH P150 |
 | HunyuanImage-3.0 | BH QuietBox 2 |
-| Panoptic-DeepLab | BH P150 |
-| BEVFormer | BH P150 |
 | DiffusionDrive | WH N300 |
 | Mistral-Small-3.1-24B | WH LLMBox, BH QuietBox 2 |
 | Stable Diffusion 3.5 Large | WH LLMBox |
-| Mochi-1-preview | WH LLMBox, WH Galaxy |
 | XTTS-v2 | BH P150 |
 | VGGNet | WH N150 |
 | BERT-Tiny | WH N150 |
@@ -158,7 +164,8 @@ it is classified differently on different systems.
 | OpenPDN-MNIST | WH N150 |
 | YuNet | WH N150 |
 | VibeVoice-1.5B | BH P150 |
-
+| ESM2-650M | BH P150 |
+| VoxCPM2 | BH P150 |
 
 # Pipelines
 
