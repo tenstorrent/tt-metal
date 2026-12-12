@@ -1,0 +1,73 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): atomic increments on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+Tests:
+  - name: "SaturnMockUnicastAtomicInc"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 2
+
+    defaults:
+      ftype: unicast
+      ntype: atomic_inc
+      size: 0
+      num_packets: 16
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - destination:
+              device: [0, 1]
+      - device: [0, 1]
+        patterns:
+          - atomic_inc_val: 7
+            destination:
+              device: [0, 0]
+
+  - name: "SaturnMockMulticastAtomicInc"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    defaults:
+      ftype: mcast
+      ntype: atomic_inc
+      size: 0
+      num_packets: 16
+
+    senders:
+      - device: [0, 1]
+        patterns:
+          - atomic_inc_val: 2
+            destination:
+              hops:
+                E: 2
+      - device: [0, 3]
+        patterns:
+          - destination:
+              hops: full_mcast
+
+  - name: "SaturnMockAllToAllAtomicInc"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    parametrization_params:
+      ftype: [unicast, mcast]
+
+    defaults:
+      ntype: atomic_inc
+      size: 0
+      num_packets: 8
+
+    patterns:
+      - type: all_to_all

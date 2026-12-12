@@ -151,6 +151,8 @@ set(TEST_TT_FABRIC_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_code_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_telemetry_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_host_rdma.cpp
+    # TODO(saturn-mock): temporary TT-sim-only kludge (Saturn router on mocked modules).
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_saturn_mock.cpp
 )
 
 add_executable(test_tt_fabric ${TEST_TT_FABRIC_SOURCES})
@@ -185,6 +187,7 @@ target_include_directories(
     test_tt_fabric
     PRIVATE
         ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/tests
         ${PROJECT_SOURCE_DIR}/tests/tt_metal/test_utils
         ${PROJECT_SOURCE_DIR}/tt_metal

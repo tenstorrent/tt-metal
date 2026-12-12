@@ -80,6 +80,8 @@ static const StringEnumMapper<NocSendType> noc_send_type_mapper({
     {"atomic_inc", NocSendType::NOC_UNICAST_ATOMIC_INC},
     {"fused_atomic_inc", NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC},
     {"unicast_scatter_write", NocSendType::NOC_UNICAST_SCATTER_WRITE},
+    // TODO(saturn-mock): only with fabric_setup.saturn_mock (temporary TT-sim kludge); the normal sender has none.
+    {"inline_write", NocSendType::NOC_UNICAST_INLINE_WRITE},
 });
 
 // Name used in parametrized test names: the YAML ntype name, plus each non-default option
@@ -106,6 +108,8 @@ static const StringEnumMapper<Topology> topology_mapper({
     {"Mesh", Topology::Mesh},
     {"Torus", Topology::Torus},
     {"NeighborExchange", Topology::NeighborExchange},
+    // TODO(saturn-mock): only with fabric_setup.saturn_mock (temporary TT-sim kludge).
+    {"AllToAll", Topology::AllToAll},
 });
 
 static const StringEnumMapper<FabricTensixConfig> fabric_tensix_type_mapper({

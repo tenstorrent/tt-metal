@@ -1,0 +1,115 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): unicast writes on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+Tests:
+  - name: "SaturnMockSimpleUnicastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 2
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            size: 1024
+            num_packets: 8
+            destination:
+              device: [0, 1]
+
+  # Every module writes to every other module (8 Column / 4 Row modules).
+  - name: "SaturnMockAllToAllUnicastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 4
+
+    patterns:
+      - type: all_to_all
+
+  - name: "SaturnMockOneToAllUnicastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 2048
+      num_packets: 4
+
+    patterns:
+      - type: one_to_all
+
+  # One iteration per destination module.
+  - name: "SaturnMockAllToOneUnicastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Row]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 4
+
+    patterns:
+      - type: all_to_one
+
+  - name: "SaturnMockFullDeviceRandomPairing"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 4
+
+    patterns:
+      - type: full_device_random_pairing
+        iterations: 3
+
+  # Router chunking: up to one chunk (4352 B), one byte past it, exactly three chunks and one byte past that, and sizes
+  # that are not whole 16 B / 4 B words.
+  - name: "SaturnMockUnicastWritePacketSizes"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 3
+
+    parametrization_params:
+      size: [4, 16, 100, 1024, 4096, 4352, 4353, 8704, 13056, 13057, 16384]
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            num_packets: 3
+            destination:
+              device: [0, 2]
+      - device: [0, 2]
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            num_packets: 3
+            destination:
+              device: [0, 1]

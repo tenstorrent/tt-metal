@@ -1,0 +1,368 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): ports of the correctness tests of
+# test_fabric_sanity_common.yaml, test_features.yaml and test_pairwise_validation.yaml that make sense on AllToAll, on
+# the Saturn router over mocked modules of one Quasar TT-sim chip (fabric node = module). Linear and Mesh variants of a
+# test collapse into one AllToAll test; packet counts are cut for the simulator; flow control is off (every receive
+# ring holds all of its packets); sync is ignored. Not a real fabric; delete with the saturn_mock mode. Run serially:
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+Tests:
+  # test_fabric_sanity_common.yaml: SimpleUnicastWriteLinear / SimpleUnicastMesh, test_features.yaml: SimpleUnicast
+  - name: "SimpleUnicastWriteAllToAll"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            size: 1024
+            num_packets: 16
+            destination:
+              device: [0, 1]
+
+  # TestNocSendTypesLinear / TestNocSendTypesMesh (+ inline_write, unicast_scatter_write)
+  - name: "TestNocSendTypesAllToAll"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write, inline_write]
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            size: 1024
+            num_packets: 16
+            destination:
+              device: [0, 1]
+
+  # TestPacketSizesLinear / TestPacketSizesMesh
+  - name: "TestPacketSizesAllToAll"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      size: [1024, 2048, 4096]
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            num_packets: 16
+            destination:
+              device: [0, 1]
+
+  # AllToAllUnicastWriteLinear / AllToAllUnicastMesh, test_pairwise_validation.yaml: PairwiseValidation_HeavyTraffic
+  - name: "AllToAllUnicastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 8
+
+    patterns:
+      - type: all_to_all
+
+  # AllToAllUnicastTestNocSendTypesLinear / ...Mesh
+  - name: "AllToAllUnicastTestNocSendTypes"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 8
+
+    patterns:
+      - type: all_to_all
+
+  # AllToAllMulticastLinear (test_features.yaml Ring_AllToAllMulticast is the same on AllToAll)
+  - name: "AllToAllMulticast"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 8
+
+    patterns:
+      - type: all_to_all
+
+  # FullDevicePairingLinear / FullDevicePairingMesh, test_features.yaml: FullDevicePairing
+  - name: "FullDevicePairing"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 2048
+      num_packets: 8
+
+    patterns:
+      - type: full_device_random_pairing
+        iterations: 5
+
+  # AllToAllTestPacketSizesLinear / AllToAllUnicastTestPacketSizesMesh
+  - name: "AllToAllTestPacketSizes"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      size: [1024, 2048, 4096]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      num_packets: 4
+
+    patterns:
+      - type: all_to_all
+
+  # FlowControlAllToAllLinear / FlowControlAllToAllMesh(LowLatency): the same ftype x ntype x size matrix without flow
+  # control. The scatter + atomic_inc entries are skipped (no Saturn equivalent).
+  - name: "AllToAllNocSendTypeMatrix"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column], num_modules: 4}
+
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype:
+        - unicast_write
+        - atomic_inc
+        - {type: fused_atomic_inc, flush: [false, true]}
+        - {type: unicast_scatter_write, chunks: [2, 3, 4]}
+        - {type: unicast_scatter_write, chunk_weights: [[3, 1], [1, 2, 4, 1]]}
+        - {type: unicast_scatter_write, atomic_inc: true, flush: [false, true]}
+        - {type: unicast_scatter_write, atomic_inc: true, chunk_weights: [1, 3]}
+      size: [1024, 2048, 4096]
+
+    defaults:
+      num_packets: 4
+
+    patterns:
+      - type: all_to_all
+
+  # AllToOneUnicastMesh / AllToOneRandomUnicastMesh (test_fabric_sanity_at_least_2x2_mesh.yaml PacketSizesMeshAllToOne*)
+  - name: "AllToOneUnicast"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Row]}
+
+    parametrization_params:
+      size: [1024, 4096]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      num_packets: 4
+
+    patterns:
+      - type: all_to_one
+
+  - name: "AllToOneRandomUnicast"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column]}
+
+    parametrization_params:
+      size: [1024, 4096]
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      num_packets: 4
+
+    patterns:
+      - type: all_to_one_random
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: SingleSender*UnicastAllDevices, PacketSizesMeshMulticast / MeshMulticast
+  - name: "SingleSenderUnicastAllDevices"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 8
+
+    patterns:
+      - type: one_to_all
+
+  - name: "PacketSizesMulticast"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    parametrization_params:
+      size: [16, 64, 128, 256, 512, 1024, 2048, 4096]
+
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      num_packets: 4
+
+    patterns:
+      - type: all_to_all
+
+  # test_features.yaml: ParametrizedAllToAll (iterations re-seed the pattern)
+  - name: "ParametrizedAllToAll"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column], num_modules: 4}
+
+    parametrization_params:
+      size: [256, 512, 1024]
+      num_packets: [5, 10]
+      ntype: [unicast_write, atomic_inc]
+
+    defaults:
+      ftype: unicast
+
+    patterns:
+      - type: all_to_all
+        iterations: 2
+
+  # test_features.yaml: LogicalDevices_MixedTraffic (explicit cores dropped: the mock places workers)
+  - name: "LogicalDevicesMixedTraffic"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ntype: unicast_write
+            size: 4096
+            num_packets: 20
+            destination:
+              device: [0, 1]
+          - ntype: fused_atomic_inc
+            size: 64
+            num_packets: 50
+            destination:
+              device: [0, 2]
+
+    defaults:
+      ftype: unicast
+
+  # test_features.yaml: MeshCoordinateDevices (mesh shape 1 x nodes)
+  - name: "MeshCoordinateDevices"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 10
+
+    senders:
+      - device: [0, [0, 0]]
+        patterns:
+          - destination:
+              device: [0, [0, 3]]
+
+  # test_features.yaml: RandomizeMissingParams (physical chip ids name nodes). ftype and num_packets are fixed: a random
+  # mcast cannot take a device destination, and the simulator wants few packets.
+  - name: "RandomizeMissingParams"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    on_missing_param_policy: randomize
+
+    senders:
+      - device: 0
+        patterns:
+          - ftype: unicast
+            num_packets: 8
+            destination:
+              device: 1
+      - device: 1
+        patterns:
+          - ftype: unicast
+            size: 333
+            num_packets: 8
+            destination:
+              device: 0
+
+  # test_features.yaml: MulticastHops, as a peer set (E/W name the nodes after / before the sender; no start hops)
+  - name: "MulticastPeerSet"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    defaults:
+      ntype: unicast_write
+      size: 128
+      num_packets: 50
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: mcast
+            destination:
+              hops:
+                E: 1
+                W: 1
+
+  # test_features.yaml: CustomAtomics
+  - name: "CustomAtomics"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    senders:
+      - device: 0
+        patterns:
+          - ftype: unicast
+            ntype: atomic_inc
+            num_packets: 10
+            destination:
+              device: 1
+            atomic_inc_val: 5
+
+  # test_features.yaml: FixedDestinationAndSeed (target_address is ignored: the mock places receive rings)
+  - name: "FixedDestination"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock: {axes: [Column, Row]}
+
+    senders:
+      - device: 0
+        patterns:
+          - ftype: unicast
+            ntype: unicast_write
+            size: 1024
+            num_packets: 10
+            destination:
+              device: 1
+              target_address: 0x40000

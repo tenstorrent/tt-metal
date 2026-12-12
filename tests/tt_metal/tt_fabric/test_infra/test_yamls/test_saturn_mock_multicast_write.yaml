@@ -1,0 +1,82 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): multicast writes on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# Multicast destinations are peer sets: hops E:k = the k nodes after the sender (mod nodes), W:k = the k nodes before
+# it; full_mcast = every other node. One request reaches every peer in the mask; the receiver core sits at the same
+# module-relative core and L1 address in every destination module.
+
+Tests:
+  # Every module multicasts to every other module.
+  - name: "SaturnMockAllToAllMulticastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 4
+
+    patterns:
+      - type: all_to_all
+
+  - name: "SaturnMockOneToAllMulticastWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    parametrization_params:
+      size: [64, 4352, 4353, 13057]
+
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      num_packets: 3
+
+    patterns:
+      - type: one_to_all
+
+  # Peer subsets: the two nodes after the sender, one node on each side, and the full set; the sender and the nodes
+  # outside the set must stay untouched.
+  - name: "SaturnMockMulticastWritePeerSubsets"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: mcast
+            ntype: unicast_write
+            size: 2048
+            num_packets: 4
+            destination:
+              hops:
+                E: 2
+      - device: [0, 2]
+        patterns:
+          - ftype: mcast
+            ntype: unicast_write
+            size: 512
+            num_packets: 6
+            destination:
+              hops:
+                E: 1
+                W: 1
+      - device: [0, 3]
+        patterns:
+          - ftype: mcast
+            ntype: unicast_write
+            size: 4353
+            num_packets: 2
+            destination:
+              hops: full_mcast
