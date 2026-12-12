@@ -28,7 +28,7 @@ struct TilizeWithValPaddingMultiCoreDefaultFactory {
 };
 
 // Returns true when the multi-core interleaved program serves every shape with
-// the same last dims. That needs runtime_shapes, an interleaved input and
+// the same last dims. That needs runtime_rows, an interleaved input and
 // output of the same rank, at most 4D, and padding in the last two dims only.
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor);
