@@ -167,7 +167,7 @@ bool tilize_with_val_padding_interleaved_is_shape_free(
     // only while the padding is in the last two dims.
     const auto& padded = operation_attributes.output_padded_shape;
     const auto& input_shape = input_tensor.padded_shape();
-    if (!operation_attributes.runtime_shapes || input_tensor.is_sharded() ||
+    if (!operation_attributes.runtime_rows || input_tensor.is_sharded() ||
         operation_attributes.output_mem_config.is_sharded() || padded.rank() > 4 ||
         padded.rank() != input_shape.rank()) {
         return false;
