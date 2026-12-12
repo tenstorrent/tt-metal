@@ -1,0 +1,76 @@
+{
+ "name": "eltwise_binary_neg_add_row_as_none",
+ "pattern": "eltwise",
+ "seed": 23,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  },
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true,
+  "defines": {
+   "OP_ADD": "1",
+   "BCAST_ROW": "1"
+  },
+  "named_compile_args": {
+   "rt": 2
+  }
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/eltwise_binary_bcast.cpp"
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/eltwise_binary_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "in1_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "LLK2_MATH_FIDELITY": "4",
+   "NEG_NO_BCAST": "1"
+  }
+ },
+ "golden": "x0 + x1",
+ "tolerance_class": "eltwise_fpu"
+}

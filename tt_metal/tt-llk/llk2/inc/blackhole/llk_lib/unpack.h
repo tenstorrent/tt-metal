@@ -16,6 +16,13 @@
 // Unpacker 1 is configured even with no B stream, with A's formats, as 1.0's hw startup does for a unary op; in
 // the A-only MOP it only sets SrcB valid (zeroed) so math's SrcA+SrcB instructions can run.
 //
+// Broadcast of stream B (1.0's unpack_AB<BroadcastType> MOPs): None reads one B face per A face; Row reads B's top
+// row of faces again for every row of A faces; Col reads B's first face of a face row once per row of A faces;
+// Scalar reads B's first face once per tile. Math picks row 0, column 0 or datum [0, 0] out of SrcB.
+//
+// The walk: runs x tiles_per_run tiles, each stream stepping per_tile tiles per tile and per_run tiles per run
+// (the Resolver's steps, here in L1 bytes); one step (steps > 1 is matmul's, not ported here).
+//
 // Straight to Dest (32-bit formats with a 32-bit Dest): unpacker 0 writes Dest at the row math sends through the
 // mailbox once its Dest section is reserved and math is idle; it posts unpack_to_dest_sync when the tile is in.
 
@@ -44,6 +51,9 @@ struct unpack_stream
     std::uint32_t face_r_dim = 16;
     std::uint32_t num_faces  = 4;
     std::uint32_t tile_bytes = 0;
+    Broadcast broadcast      = Broadcast::None; // stream B only
+    std::uint32_t tile_step  = 0;               // L1 bytes from one tile of a run to the next
+    std::uint32_t run_step   = 0;               // L1 bytes from one run to the next
 };
 
 struct unpack_params
@@ -54,7 +64,7 @@ struct unpack_params
 
 constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
 {
-    return unpack_stream {u.to, u.reads, u.writes, u.face_r_dim, u.num_faces, u.tile_bytes};
+    return unpack_stream {u.to, u.reads, u.writes, u.face_r_dim, u.num_faces, u.tile_bytes, u.broadcast, u.per_tile * u.tile_bytes, u.per_run * u.tile_bytes};
 }
 
 constexpr unpack_params unpack_params_from(const Plan& p)
@@ -114,6 +124,13 @@ constexpr std::uint32_t unpack_srca     = TT_OP_UNPACR(ckernel::p_srcs::SrcA, 0b
 constexpr std::uint32_t unpack_srcb     = TT_OP_UNPACR(ckernel::p_srcs::SrcB, 0b1, 0, 0, 0, 1, 1, ckernel::p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 constexpr std::uint32_t srcb_zero_valid = TT_OP_UNPACR_NOP(
     ckernel::p_srcs::SrcB, 0, 0, ckernel::p_unpacr_nop::SET_DVALID, 0, ckernel::p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, ckernel::p_unpacr_nop::UNP_ZEROSRC);
+
+// Broadcast B: unpacker 1's L1 Z (the face) back to face 0 (Row), or on to the next face row (Col).
+constexpr std::uint32_t srcb_face(const std::uint32_t face)
+{
+    return TT_OP_SETADCZW(ckernel::p_setadc::UNP_B, 0, 0, 0, face, 0b0001);
+}
+
 // One face to Dest: L1 and Dest Z both += 1, no valid bit.
 constexpr std::uint32_t unpack_to_dest_op = TT_OP_UNPACR(ckernel::p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 0, ckernel::p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
@@ -127,6 +144,8 @@ inline void unpack_configure()
     constexpr unpack_stream B = b_side(P);
     static_assert(A.to == Where::SrcA || A.to == Where::Dest, "unpack: stream A goes to SrcA or Dest");
     static_assert(P.b.to == Where::None || P.b.to == Where::SrcB, "unpack: stream B goes to SrcB");
+    static_assert(P.a.broadcast == Broadcast::None, "unpack: only stream B broadcasts");
+    static_assert(P.b.broadcast == Broadcast::None || (P.b.to == Where::SrcB && A.num_faces == 4), "unpack: a broadcast B needs 32x32 tiles");
     static_assert(A.num_faces == 1 || A.num_faces == 2 || A.num_faces == 4, "unpack: 1, 2 or 4 faces");
     static_assert(A.face_r_dim == 16, "unpack: partial faces are not ported");
 
@@ -198,7 +217,23 @@ inline void unpack_configure()
     {
         static_assert(B.num_faces == A.num_faces && B.face_r_dim == A.face_r_dim, "unpack: A and B tiles of one shape");
         platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::UNP_AB, A.face_r_dim * 16 - 1, 0x0)>();
-        hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_srca, unpack_srcb)));
+        constexpr std::uint32_t face_rows = 2; // rows of faces (and faces per row) of a 32x32 tile
+        if constexpr (B.broadcast == Broadcast::Row)
+        {
+            hal::mop::program(hal::mop::loop(face_rows, hal::mop::loop(face_rows, unpack_srcb, unpack_srca), srcb_face(0)));
+        }
+        else if constexpr (B.broadcast == Broadcast::Col)
+        {
+            hal::mop::program(hal::mop::loop(face_rows, unpack_srcb, hal::mop::loop(face_rows, unpack_srca), srcb_face(face_rows)));
+        }
+        else if constexpr (B.broadcast == Broadcast::Scalar)
+        {
+            hal::mop::program(hal::mop::loop(1, unpack_srcb, hal::mop::loop(A.num_faces, unpack_srca)));
+        }
+        else
+        {
+            hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_srca, unpack_srcb)));
+        }
     }
 }
 
@@ -310,17 +345,47 @@ inline __attribute__((always_inline)) void unpack_execute(
     }
 }
 
-// The entry: every tile of the walk (tiles_per_run = rows x cols for the base's one-run walks). a_byte, b_byte:
-// the first tiles' L1 byte addresses; tiles follow tile_bytes apart.
+// How many times a walk loop runs: its Work count, read from the call's counts (ct or rt), or the plan's number.
+template <WorkCount W, std::uint32_t Fixed, class Counts>
+inline __attribute__((always_inline)) auto walk_count(const Counts& counts)
+{
+    if constexpr (W == WorkCount::Rows)
+    {
+        return counts.rows;
+    }
+    else if constexpr (W == WorkCount::Cols)
+    {
+        return counts.cols;
+    }
+    else if constexpr (W == WorkCount::K)
+    {
+        return counts.k;
+    }
+    else if constexpr (W == WorkCount::RowsTimesCols)
+    {
+        return value(counts.rows) * value(counts.cols);
+    }
+    else
+    {
+        return ct<Fixed> {};
+    }
+}
+
+// The entry: every tile of the walk, runs x tiles_per_run. a_byte, b_byte: the first tiles' L1 byte addresses.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t a_byte, const std::uint32_t b_byte = 0)
 {
     if constexpr (runs_on<On>)
     {
-        static_assert(Pl.walk.steps == 1 && Pl.walk.runs == 1, "unpack: only one-run walks are ported");
+        static_assert(Pl.walk.steps == 1 && Pl.walk.held == Where::None, "unpack: only one-step walks with nothing held are ported");
         constexpr unpack_params P = unpack_params_from(Pl);
         unpack_configure<P>();
-        unpack_execute<P>(a_byte, P.a.tile_bytes, b_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+        const auto runs  = walk_count<Pl.walk.runs_of, Pl.walk.runs>(counts);
+        const auto tiles = walk_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts);
+        for (std::uint32_t r = 0; r < value(runs); r++)
+        {
+            unpack_execute<P>(a_byte + r * P.a.run_step, P.a.tile_step, b_byte + r * P.b.run_step, P.b.tile_step, tiles);
+        }
     }
 }
 
