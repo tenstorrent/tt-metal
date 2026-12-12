@@ -111,7 +111,7 @@ def generate_eltwise_unary_datacopy_combinations(
                         tile_shape = construct_tile_shape(tile_dims)
                         dimensions_list = (
                             generate_perf_input_dimensions(
-                                dest_acc, dest_sync, tile_shape
+                                sizing_dest_acc, dest_sync, tile_shape
                             )
                             if is_perf
                             else (dimensions_fn or generate_reduced_input_dimensions)(
@@ -164,13 +164,18 @@ def generate_eltwise_unary_datacopy_combinations(
     return combinations
 
 
+# Float32 reaches SrcA as Tf32 (32-bit Dest) or Float16_b (16-bit Dest). Quasar has no Bfp8_b.
 DATACOPY_FORMATS = (
     input_output_formats(
         [
             DataFormat.Float16_b,
         ]
     )
-    + [InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)]
+    + [
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    ]
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 # Column names of the tuples ``generate_eltwise_unary_datacopy_combinations`` returns.
@@ -190,15 +195,6 @@ PERF_DATACOPY_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     DATACOPY_FORMATS,
     is_perf=True,
     shared_dimensions=True,
-)
-
-# Float32 reaches SrcA as Tf32 (32-bit Dest) or Float16_b (16-bit Dest).
-DATACOPY_FLOAT32_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
-    [
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-    ],
-    tile_sizes=[(32, 32)],
 )
 
 # Identity integer datacopy through SrcA/SrcB. Int32 does not fit the 19-bit source registers, so
@@ -314,6 +310,8 @@ def test_eltwise_unary_datacopy_quasar(
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
+        # The kernel always unpacks into SrcA/SrcB and copies with the FPU, so even a
+        # 32-bit input at dest_acc=Yes (where unpacks_to_dest() says Dest) goes through SrcA.
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
@@ -336,32 +334,6 @@ def test_eltwise_unary_datacopy_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
-
-
-@pytest.mark.quasar
-@parametrize(
-    **flat_axes(DATACOPY_FLAT_NAMES, DATACOPY_FLOAT32_COMBINATIONS),
-)
-def test_eltwise_unary_datacopy_float32_quasar(
-    formats,
-    dest_acc,
-    data_copy_type,
-    input_dimensions,
-    dest_sync,
-    dest_index,
-    tile_dimensions,
-):
-    test_eltwise_unary_datacopy_quasar(
-        formats,
-        dest_acc,
-        data_copy_type,
-        input_dimensions,
-        dest_sync,
-        dest_index,
-        tile_dimensions,
-        [PerfRunType.L1_TO_L1],
-        1,
-    )
 
 
 @pytest.mark.quasar
