@@ -38,13 +38,10 @@ inline void calculate_logit_softcap(std::uint32_t cap_bits) {
 // variants or another SFPU init overwrites the shared vConstFloatPrgm0/1/2 constants.
 template <int ITERATIONS>
 inline void calculate_logit_softcap(std::uint32_t cap_bits, std::uint32_t) {
+    sfpi::vFloat cap = sfpi::as<sfpi::vFloat>(sfpi::vInt(cap_bits));
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        // ponytail: compute tanh first, load cap after -> cap not live across the
-        // register-heavy tanh (was an SFPI reload ICE at -O3). Algebraically identical.
-        // See tenstorrent/tt-metal#67143.
-        sfpi::vFloat t = _sfpu_tanh_fp32_accurate_(sfpi::dst_reg[0]);
-        sfpi::vFloat cap = sfpi::as<sfpi::vFloat>(sfpi::vInt(cap_bits));
-        sfpi::dst_reg[0] = cap * t;
+        sfpi::dst_reg[0] = cap * _sfpu_tanh_fp32_accurate_(sfpi::dst_reg[0]);
         sfpi::dst_reg++;
     }
 }

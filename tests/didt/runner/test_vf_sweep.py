@@ -430,7 +430,7 @@ def test_gtest_step_runs_binary_with_filter_and_json(tmp_path, monkeypatch):
     run_dir.mkdir()
     shell = GtestShell(run_dir)
     rc = run(WEEKLY, run_dir, CHIPS, {"maxutil:all-devices"}, set(), False, shell=shell, shell_all=shell.all)
-    s = json.loads((run_dir / "status.json").read_text())["steps"][-1]
+    (s,) = [s for s in json.loads((run_dir / "status.json").read_text())["steps"] if s["key"] == "maxutil:all-devices"]
     assert rc == 1 and s["status"] == "FAIL"
     assert s["reason"] == "MaxUtilWorkload_AllDevices: Device 3 FPU utilization is outside the tolerance"
     (fb,) = s["fallbacks"]

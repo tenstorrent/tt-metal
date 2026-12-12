@@ -5,6 +5,8 @@ import pytest
 from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_reduce_block_max import (
+    BLOCK_CT_DIMS,
+    BLOCK_CT_DIMS_RUNTIME,
     FORMATS,
     _run_reduce_block_max,
     block_max_tile_dimensions,
@@ -16,7 +18,7 @@ PERF_LOOP_FACTOR = 32
 @pytest.mark.perf
 @parametrize(
     formats=FORMATS,
-    block_ct_dim=[1, 2, 3, 4, 8],
+    block_ct_dim=BLOCK_CT_DIMS,
     tile_dimensions=block_max_tile_dimensions,
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
@@ -45,7 +47,7 @@ def test_perf_reduce_block_max(
 @pytest.mark.perf
 @parametrize(
     formats=FORMATS,
-    block_ct_dim=[1, 2, 4, 8],
+    block_ct_dim=BLOCK_CT_DIMS_RUNTIME,
     tile_dimensions=block_max_tile_dimensions,
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],

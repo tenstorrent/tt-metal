@@ -9,8 +9,6 @@ TRISC3: UNP_S x2 -> SrcS -> add -> PACK1 -> buffer_Res.
 Both outputs verified after a single configuration.run().
 """
 
-from collections import defaultdict
-
 import pytest
 import torch
 from helpers.data_format_inference import data_formats
@@ -69,13 +67,17 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test
+from quasar.test_matmul_quasar import (
+    matmul_transpose_modes,
+    transpose_matmul_b_golden,
+)
 
 # (add_input_dimensions, input_A_dimensions, input_B_dimensions)
 DIMENSION_PROFILES = (
     ([32, 32], [32, 32], [32, 32]),
-    ([32, 256], [64, 64], [64, 128]),
+    ([32, 256], [64, 128], [128, 128]),
 )
-# Perf uses the multi-tile profile; one tile is too short to time.
+# Perf uses the multi-tile profile (rt=2, ct=4, kt=4); one tile is too short to time.
 PERF_DIMENSION_PROFILE = DIMENSION_PROFILES[1]
 
 
@@ -93,21 +95,6 @@ SFPU_ADD_FORMATS = input_output_formats(
 ) + quasar_mx_smoke(DataFormat.MxFp8P, DataFormat.Float16_b)
 
 
-PERF_COMBINATIONS_PER_FORMAT = 1
-
-
-def _sample_perf_combinations(combinations: list[tuple]) -> list[tuple]:
-    by_input_format = defaultdict(list)
-    for combination in combinations:
-        by_input_format[combination[0].input_format].append(combination)
-
-    sampled = []
-    for input_format, group in by_input_format.items():
-        group.sort(key=lambda c: c[0].output_format != input_format)
-        sampled.extend(group[:PERF_COMBINATIONS_PER_FORMAT])
-    return sampled
-
-
 def _matmul_output_fits_dest(
     input_A_dimensions: list[int],
     input_B_dimensions: list[int],
@@ -117,6 +104,14 @@ def _matmul_output_fits_dest(
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
     max_tiles = max_dest_tiles(dest_acc, dest_sync)
     return matmul_dims.output_tile_cnt <= max_tiles
+
+
+def parallel_matmul_transpose_modes(is_dest_depth_profile: bool) -> list[Transpose]:
+    # Face transpose is a B-unpack property, independent of how many Dest sections the
+    # output spans, so the dest-depth profiles keep it off.
+    if is_dest_depth_profile:
+        return [Transpose.No]
+    return matmul_transpose_modes(MathFidelity.LoFi, register_format_hint=None)
 
 
 def generate_parallel_matmul_add_combinations(
@@ -136,26 +131,28 @@ def generate_parallel_matmul_add_combinations(
                 for profile in dimension_profiles
                 if _matmul_output_fits_dest(profile[1], profile[2], dest_acc, dest_sync)
             ]
-            if not is_perf:
-                profiles += generate_parallel_matmul_dest_depth_profiles(
-                    dest_acc, dest_sync
-                )
-            for (
-                add_input_dimensions,
-                input_A_dimensions,
-                input_B_dimensions,
-            ) in profiles:
-                combinations.append(
-                    (
-                        fmt,
-                        dest_acc,
-                        dest_sync,
-                        runtime(add_input_dimensions),
-                        runtime(input_A_dimensions),
-                        runtime(input_B_dimensions),
+            dest_depth_profiles = (
+                []
+                if is_perf
+                else generate_parallel_matmul_dest_depth_profiles(dest_acc, dest_sync)
+            )
+            for profile in profiles + dest_depth_profiles:
+                add_input_dimensions, input_A_dimensions, input_B_dimensions = profile
+                for transpose in parallel_matmul_transpose_modes(
+                    profile in dest_depth_profiles
+                ):
+                    combinations.append(
+                        (
+                            fmt,
+                            dest_acc,
+                            dest_sync,
+                            runtime(add_input_dimensions),
+                            runtime(input_A_dimensions),
+                            runtime(input_B_dimensions),
+                            transpose,
+                        )
                     )
-                )
-    return _sample_perf_combinations(combinations) if is_perf else combinations
+    return combinations
 
 
 # Column names of the tuples ``generate_parallel_matmul_add_combinations`` returns.
@@ -166,6 +163,7 @@ PARALLEL_MATMUL_ADD_FLAT_NAMES = (
     "add_input_dimensions",
     "input_A_dimensions",
     "input_B_dimensions",
+    "unpack_transpose_faces",
 )
 PARALLEL_MATMUL_ADD_COMBINATIONS = generate_parallel_matmul_add_combinations(
     SFPU_ADD_FORMATS
@@ -182,6 +180,7 @@ def _repeated_run_combinations(format_filter):
             runtime(add_input_dimensions),
             runtime([32, 32]),
             runtime([32, 32]),
+            Transpose.No,
         )
         for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
             [fmt for fmt in SFPU_ADD_FORMATS if format_filter(fmt)]
@@ -192,7 +191,8 @@ def _repeated_run_combinations(format_filter):
 
 # Back-to-back run() calls with no idle wait between them: the split read-bank release and the
 # prologue (up to three slices) carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
-# input cover the 16-bit and 32-bit slice layouts.
+# input cover the 16-bit and 32-bit slice layouts. Face transpose stays off (Transpose.No): these ids
+# test the SrcS bank and L1 index state across runs, not the B-unpack transpose.
 CONSECUTIVE_RUNS_COMBINATIONS = _repeated_run_combinations(
     lambda fmt: fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
     and fmt.output_format == fmt.input_format
@@ -223,6 +223,7 @@ def test_sfpu_add_parallel_matmul_quasar(
     add_input_dimensions,
     input_A_dimensions,
     input_B_dimensions,
+    unpack_transpose_faces,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
     is_perf=False,
@@ -313,6 +314,10 @@ def test_sfpu_add_parallel_matmul_quasar(
                 stimuli_format=formats.input_format,
                 dimensions=input_B_dimensions,
             )
+        if unpack_transpose_faces == Transpose.Yes:
+            src_B_golden = transpose_matmul_b_golden(
+                src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+            )
 
         generate_matmul_golden = get_golden_generator(MatmulGolden)
         golden_matmul = generate_matmul_golden(
@@ -379,7 +384,7 @@ def test_sfpu_add_parallel_matmul_quasar(
             ENABLE_2X_FORMAT(False),
             ENABLE_DIRECT_INDEXING(False),
             DEST_SYNC(dest_sync),
-            UNPACK_TRANS_FACES(Transpose.No),
+            UNPACK_TRANS_FACES(unpack_transpose_faces),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
             # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
@@ -431,6 +436,7 @@ def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
     add_input_dimensions,
     input_A_dimensions,
     input_B_dimensions,
+    unpack_transpose_faces,
 ):
     test_sfpu_add_parallel_matmul_quasar(
         formats,
@@ -439,6 +445,7 @@ def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
         add_input_dimensions,
         input_A_dimensions,
         input_B_dimensions,
+        unpack_transpose_faces,
         loop_factor=3,
     )
 
@@ -457,6 +464,7 @@ def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
     add_input_dimensions,
     input_A_dimensions,
     input_B_dimensions,
+    unpack_transpose_faces,
     forced_ahead_nops,
 ):
     test_sfpu_add_parallel_matmul_quasar(
@@ -466,6 +474,7 @@ def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
         add_input_dimensions,
         input_A_dimensions,
         input_B_dimensions,
+        unpack_transpose_faces,
         loop_factor=3,
         extra_templates=[SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops)],
     )

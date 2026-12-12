@@ -60,10 +60,11 @@ from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 
-# `attn_res_block_stats` counts its peers' arrivals on a semaphore of the op's own: it is
-# consumed by subtraction, so it is not one to share. It is the only global semaphore the
-# constructor makes.
-BLOCK_STATS_SEMAPHORES = 1
+# The constructor makes two global semaphores: `attn_res_block_stats` counts its peers'
+# arrivals on one of the op's own (consumed by subtraction, so not one to share), and the
+# read's exchange counts its peers' statistics on the other. Peers increment both by
+# address, so neither may be made (and reset) on first use.
+CONSTRUCTOR_SEMAPHORES = 2
 
 # One full 12-layer block of read sites against the widest sealed set the walk reaches, so
 # the batch axis, the site-major permute and every candidate-axis kernel are all live.
@@ -269,8 +270,8 @@ def test_the_statistics_semaphores_predate_the_first_read(mesh_device, device_pa
     finally:
         monkeypatch.undo()
 
-    assert len(created) == BLOCK_STATS_SEMAPHORES, (
-        "construction has to make the block statistics' arrival semaphore up front, and it is "
-        f"the only one the constructor owns: got {len(created)}"
+    assert len(created) == CONSTRUCTOR_SEMAPHORES, (
+        "construction has to make the block statistics' and the read exchange's arrival "
+        f"semaphores up front, and they are the only ones the constructor owns: got {len(created)}"
     )
     logger.info(f"semaphores at construction: {len(created)}")

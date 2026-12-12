@@ -17,6 +17,7 @@
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include <algorithm>
 #include <bit>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -241,25 +242,46 @@ static inline void append_accessors(
     const std::optional<const ttnn::Tensor>& ternary_b_tensor = std::nullopt,
     bool is_injector_core = false,
     const std::optional<const ttnn::Tensor>& fsdp_local_weight_tensor = std::nullopt) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
     for (const auto& output_tensor : output_tensors) {
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
     }
     if (bias_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*bias_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(bias_tensor.value().mesh_tensor()).append_to(args);
     }
     if (is_injector_core) {
-        tt::tt_metal::TensorAccessorArgs(*ag_input_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ag_input_tensor.mesh_tensor()).append_to(args);
     }
     if (fsdp_local_weight_tensor.has_value()) {
         // FSDP-sharded local weight (for in1 kernel reading its own K-slice from DRAM)
-        tt::tt_metal::TensorAccessorArgs(*fsdp_local_weight_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(fsdp_local_weight_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_a_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_a_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_a_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_b_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_b_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_b_tensor.value().mesh_tensor()).append_to(args);
+    }
+}
+
+// The fused GLU of a (gate, up) tile pair as the MoE experts' kernels take it (moe_block
+// common/kernels/expert_activation.hpp): its kind and constants as named compile-time args of the compute kernel -
+// SiTU-GLU with the caller's betas, else SiLU (swiglu_last_chunk's SwiGLU chunk: always SiLU, as validation refuses the
+// betas without fuse_swiglu)
+static void append_glu_activation_args(
+    tt::tt_metal::KernelDescriptor& compute_kernel,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
+    namespace moe_block = ttnn::operations::experimental::moe_block;
+    const moe_block::ExpertActivation glu =
+        situ_beta.has_value()
+            ? moe_block::
+                  ExpertActivation{.kind = moe_block::ExpertActivationKind::Situ, .beta = situ_beta, .linear_beta = situ_linear_beta}
+            : moe_block::ExpertActivation{.kind = moe_block::ExpertActivationKind::Silu};
+    auto& compute_args = compute_kernel.named_compile_time_args;
+    compute_args.emplace_back(moe_block::kExpertActivationArgName, moe_block::expert_activation_code(glu.kind));
+    for (const auto& [name, bits] : moe_block::expert_activation_constant_args(glu)) {
+        compute_args.emplace_back(name, bits);
     }
 }
 
@@ -302,7 +324,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     bool fuse_swiglu = false,
     const std::optional<ttnn::MeshCoordinate>& linear_far_end_coord = std::nullopt,
     bool gather_in1 = false,
-    bool transpose_b = false) {
+    bool transpose_b = false,
+    bool swiglu_last_chunk = false,
+    std::optional<float> situ_beta = std::nullopt,
+    std::optional<float> situ_linear_beta = std::nullopt) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = input_tensor.device();
 
@@ -470,6 +495,28 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
             N_block_tiles);
     }
 
+    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
+    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
+    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*device));
+    // Grouped N split (swiglu_last_chunk): per core, the N range is virtual, [A part | B part]; the kernels map it to
+    // the physical columns (grp_phys_n).
+    const bool grouped_n = swiglu_last_chunk;
+    ttnn::experimental::prim::AgmmGroupedNSplit grp;
+    if (grouped_n) {
+        grp = ttnn::experimental::prim::agmm_grouped_n_split(
+            chunk_sizes,
+            transpose_core_grid,
+            fabric_2d,
+            mcast,
+            topology == ttnn::ccl::Topology::Linear,
+            M_tiles,
+            M_block_tiles,
+            N_block_tiles,
+            in0_parallel_axis_cores,
+            in1_parallel_axis_cores);
+    }
+    const auto [grp_a_tiles, grp_a_pc, grp_b_pc] = grp;
+
     log_debug(tt::LogOp, "N_tiles_per_core: {}", N_tiles_per_core);
     log_debug(tt::LogOp, "N_blocks_per_core: {}", N_blocks_per_core);
 
@@ -495,22 +542,23 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // SwiGLU writes half the N tiles per block (one per gate/up pair); the intermediate
     // still holds the full (2N) block.
     uint32_t out_cb_num_tiles = fuse_swiglu ? (out_block_num_tiles / 2) : out_block_num_tiles;  // single-buffered
-    // Fabric2D / TorusXY: the kernels route by fabric node (chip, mesh) with HybridMeshPacketHeader instead of
-    // by hop count. get_forward_backward_line_unicast_configuration already returns (mesh, chip) on 2D.
-    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*device));
     // Fabric2D Linear: the 1D path's one-way ring (each rank sends to rank - 1, rank 0 to the last rank), routed by
     // fabric node. The two ends of the line reach each other through it (linear_far_end_coord).
     const bool linear_2d = fabric_2d && topology == ttnn::ccl::Topology::Linear;
     // Direct output: the last K block packs straight to the output over its FP32 partials. Needs a plain output (no
-    // bias, ternary, SwiGLU or activation), 1-tile-high subblocks, whole subblocks per N block.
-    const bool direct_out = !gather_in1 && !fuse_swiglu && !use_bias && !use_fused_ternary &&
+    // bias, ternary or activation, nor swiglu_last_chunk's grouped split; the GLU is the one epilogue it takes, on
+    // whole gate/up pairs: even subblocks), 1-tile-high subblocks, whole subblocks per N block.
+    const bool direct_out = !gather_in1 && (!fuse_swiglu || subblock_w % 2 == 0) && !grouped_n && !use_bias &&
+                            !use_fused_ternary &&
                             !fused_activation.has_value() && subblock_h == 1 && fp32_dest_acc_en && K_blocks > 1 &&
                             N_tiles_per_core % N_block_tiles == 0 && N_block_tiles % subblock_w == 0;
+    // The GLU halves the output along N: a subblock of subblock_w gate/up tiles packs subblock_w / 2 output tiles.
+    const uint32_t out_glu_div = fuse_swiglu ? 2 : 1;
     // With direct output, a core whose only output block is this one has it packed and written a row at a time, so one
     // row of output buffer is enough; frees M_block - 1 rows of L1 for larger K blocks.
     if (direct_out && N_blocks_per_core == 1 &&
         ttnn::experimental::prim::agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores)) {
-        out_cb_num_tiles = N_block_tiles;
+        out_cb_num_tiles = N_block_tiles / out_glu_div;
     }
     uint32_t interm_cb_num_tiles = out_block_num_tiles;                                         // not double buffered
     uint32_t in2_cb_num_tiles = in2_block_num_tiles;                                            // not double buffered
@@ -805,6 +853,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     log_debug(tt::LogOp, "in0_cb_num_tiles: {}", in0_cb_num_tiles);
     log_debug(tt::LogOp, "in1_cb_num_tiles: {}", in1_cb_num_tiles);
     log_debug(tt::LogOp, "out_cb_num_tiles: {}", out_cb_num_tiles);
+    log_debug(tt::LogOp, "direct_out: {}", direct_out);
     log_debug(tt::LogOp, "interm_cb_num_tiles: {}", interm_cb_num_tiles);
 
     std::map<std::string, std::string> defines;
@@ -886,8 +935,32 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
         {"row_mop", row_mop},
         {"direct_out", direct_out},
         {"in1_chunk_w", in1_chunk_w},
-        {"out_piece_w", direct_out ? subblock_w : N_block_tiles},
+        {"out_piece_w", (direct_out ? subblock_w : N_block_tiles) / out_glu_div},
         {"in0_cb_blocks", double_buffer_factor}};
+    if (grouped_n) {
+        defines["GROUPED_N"] = "1";
+        defines["GRP_A_TILES"] = std::to_string(grp_a_tiles);
+        defines["GRP_A_PER_CORE"] = std::to_string(grp_a_pc);
+        defines["GRP_B_PER_CORE"] = std::to_string(grp_b_pc);
+        // Every (M, N) block accumulates K in the forward order, as the separate QKV and MLP-in ops do (each has one
+        // N block per core, so it never reaches the ring's per-N-block K reversal), at the cost of the in0 reuse
+        // between N blocks.
+        defines["K_FORWARD_ONLY"] = "1";
+        // Output-space chunk table for the writers: the SwiGLU chunk is half as wide as its weight columns.
+        std::string w_out, o_out = "0";
+        uint32_t run = 0;
+        for (uint32_t c = 0; c < N_chunks; c++) {
+            uint32_t w = chunk_sizes[c] / tt::constants::TILE_WIDTH;
+            if (c + 1 == N_chunks) {
+                w /= 2;
+            }
+            w_out += (c == 0 ? "" : ",") + std::to_string(w);
+            run += w;
+            o_out += "," + std::to_string(run);
+        }
+        defines["CHUNK_TILE_WIDTHS_OUT"] = w_out;
+        defines["CHUNK_TILE_OFFSETS_OUT"] = o_out;
+    }
 
     in0_defines = defines;
     in0_defines["READ_FROM_LOCAL_INPUT"] = "1";
@@ -1859,6 +1932,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_len", in0_parallel_axis_cores},
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
+    if (fuse_swiglu || grouped_n) {
+        append_glu_activation_args(desc.kernels[kComputeKernelIdx], situ_beta, situ_linear_beta);
+    }
 
     // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
     // rows; the other way round on a transposed grid); without multicast the channels are absent.
@@ -1922,6 +1998,53 @@ std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> default_block_sizes
     return ::detail::determine_default_block_sizes(M, K, N, fp32_dest_acc_en);
 }
 
+AgmmGroupedNSplit agmm_grouped_n_split(
+    const std::vector<uint32_t>& chunk_sizes,
+    bool transpose_core_grid,
+    bool fabric_2d,
+    bool mcast,
+    bool linear,
+    uint32_t M_tiles,
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    uint32_t in0_parallel_axis_cores,
+    uint32_t in1_parallel_axis_cores) {
+    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
+    TT_FATAL(!(fabric_2d || mcast || linear), "swiglu_last_chunk is proven on the 1D fabric Ring unicast path only");
+    AgmmGroupedNSplit split;
+    for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
+        TT_FATAL(
+            (chunk_sizes[c] / tt::constants::TILE_WIDTH) % N_block_tiles == 0,
+            "swiglu_last_chunk: chunk {} width must be a multiple of N_block {}",
+            c,
+            N_block_tiles);
+        split.a_tiles += chunk_sizes[c] / tt::constants::TILE_WIDTH;
+    }
+    const uint32_t b_tiles = chunk_sizes.back() / tt::constants::TILE_WIDTH;
+    TT_FATAL(
+        split.a_tiles % in1_parallel_axis_cores == 0 && b_tiles % in1_parallel_axis_cores == 0,
+        "swiglu_last_chunk: group widths A {} / B {} tiles must split evenly over the {} N cores",
+        split.a_tiles,
+        b_tiles,
+        in1_parallel_axis_cores);
+    split.a_per_core = split.a_tiles / in1_parallel_axis_cores;
+    split.b_per_core = b_tiles / in1_parallel_axis_cores;
+    TT_FATAL(
+        N_block_tiles % 2 == 0 && split.a_per_core % N_block_tiles == 0 && split.b_per_core % N_block_tiles == 0,
+        "swiglu_last_chunk: N_block {} must be even and divide both per-core group widths A {} / B {}",
+        N_block_tiles,
+        split.a_per_core,
+        split.b_per_core);
+    // A SwiGLU (B) block takes half an output block, an A block a whole one read contiguously: an odd B block count
+    // per core leaves the next M block's first A block reading past the end of the one-block output buffer.
+    TT_FATAL(
+        (split.b_per_core / N_block_tiles) % 2 == 0 ||
+            agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores),
+        "swiglu_last_chunk: {} SwiGLU blocks per core (odd) need a single M block per core",
+        split.b_per_core / N_block_tiles);
+    return split;
+}
+
 tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,
@@ -1960,7 +2083,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     bool fuse_swiglu,
     const std::optional<MeshCoordinate>& linear_far_end_coord,
     bool gather_in1,
-    bool transpose_b) {
+    bool transpose_b,
+    bool swiglu_last_chunk,
+    std::optional<float> situ_beta,
+    std::optional<float> situ_linear_beta) {
     return ::detail::all_gather_minimal_matmul_async_factory_helper(
         input_tensor,
         weight_tensor,
@@ -1999,7 +2125,10 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         fuse_swiglu,
         linear_far_end_coord,
         gather_in1,
-        transpose_b);
+        transpose_b,
+        swiglu_last_chunk,
+        situ_beta,
+        situ_linear_beta);
 }
 
 tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
@@ -2097,7 +2226,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         attributes.fuse_swiglu,
         linear_far_end_coord,
         attributes.gather_in1,
-        attributes.transpose_b);
+        attributes.transpose_b,
+        attributes.swiglu_last_chunk,
+        attributes.situ_beta,
+        attributes.situ_linear_beta);
 }
 
 AllGatherMinimalMatmulAsyncProgramFactory::cached_mesh_workload_t
