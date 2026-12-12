@@ -722,17 +722,23 @@ def prepare_inputs_for_operation(
         max_val = 10.0
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
+    elif mathop == MathOperation.I0:
+        # Quasar's i0 is the truncated series, which holds on |x| <= 3.75; sfpu_domains' I0 range
+        # is the Wormhole/Blackhole two-region kernel's and reaches 95.
+        min_val = -3.75
+        max_val = 3.75
+        src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
+        src_A = src_A.to(torch_format)
     elif mathop in (
         MathOperation.Softplus,
         MathOperation.Softsign,
-        MathOperation.I0,
         MathOperation.Erf,
         MathOperation.Erfc,
         MathOperation.Tanhshrink,
         MathOperation.Digamma,
     ):
-        # for_op spans softplus' t < -5 tail and linear threshold, softsign's [-5, 5], i0's
-        # |x| <= 3.75 fit, erf / erfc's [-3, 3], tanhshrink's [-5, 5] and digamma's [0.1, 50].
+        # for_op spans softplus' t < -5 tail and linear threshold, softsign's [-5, 5],
+        # erf / erfc's [-3, 3], tanhshrink's [-5, 5] and digamma's [0.1, 50].
         spec = for_op(mathop, input_format).spec_A
         min_val = spec.low
         max_val = spec.high
