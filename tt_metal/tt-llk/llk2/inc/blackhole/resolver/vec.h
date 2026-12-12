@@ -74,6 +74,8 @@ constexpr VecTraits vec_traits(const VecFunction f)
                 true,
                 static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)),
                 static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
+        case VecFunction::Silu: // Exact only: 1.0's silu has one algorithm per Dest mode (APPROX does not change it)
+            return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
         default:
             return VecTraits {};
     }
