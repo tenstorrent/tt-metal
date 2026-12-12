@@ -337,11 +337,14 @@ __attribute__((noinline, optimize("Os"))) void run_handshakes() {
                 wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(sync, num_local_edms - 1, termination);
                 notify_subordinate_routers(
                     edm_channels_mask, std::numeric_limits<uint32_t>::max(), sync, num_local_edms);
+                // after subordinates check in: host polls only master
+                *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
             } else {
+                // before notify: may otherwise clobber forwarded READY_FOR_TRAFFIC
+                *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
                 notify_master_router(local_handshake_master_eth_chan, sync);
                 wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(sync, num_local_edms, termination);
             }
-            *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
             wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(
                 reinterpret_cast<uint32_t>(edm_status()), tt::tt_fabric::EDMStatus::READY_FOR_TRAFFIC, termination);
             if constexpr (is_local_handshake_master) {
