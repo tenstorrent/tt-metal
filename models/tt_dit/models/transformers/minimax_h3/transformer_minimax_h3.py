@@ -721,12 +721,21 @@ class MiniMaxH3Transformer3DModel(Module):
             ttnn.deallocate(tilerow[1])
         return hidden
 
-    def set_sol_request(self, *, padded_length: int, logical_n: int, sink_tokens: int) -> None:
+    def set_sol_request(
+        self,
+        *,
+        padded_length: int,
+        logical_n: int,
+        sink_tokens: int,
+        sink_ranges: tuple[tuple[int, int], ...] | None = None,
+    ) -> None:
         """Prepare the Sol-Attn pre-pass for the request about to denoise: its padded and packed lengths and its
-        prefix length (rows before the video rows). A no-op while all three are unchanged."""
+        prefix length (rows before the video rows). With `sol_config.sink == "text_audio"` the exact sink is
+        `sink_ranges` (the text and audio rows) when given. A no-op while all of them are unchanged."""
         assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
         geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
-        self.sol_prepass.prepare(geo, sink_tokens, self._sol_scale)
+        use_ranges = self.sol_config.sink == "text_audio" and sink_ranges is not None
+        self.sol_prepass.prepare(geo, sink_ranges if use_ranges else sink_tokens, self._sol_scale)
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""
