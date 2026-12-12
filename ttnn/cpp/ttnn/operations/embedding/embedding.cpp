@@ -11,6 +11,8 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/data_movement/unsqueeze/unsqueeze.hpp"
 #include "ttnn/operations/data_movement/untilize/untilize_force.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 
 namespace ttnn {
@@ -72,14 +74,28 @@ ttnn::Tensor embedding(
         }
     }
 
+    // The tilized-indices writer writes a whole row per page, which only holds for interleaved or
+    // height-sharded outputs. For a width/block-sharded output (a page is one sub-row) compute interleaved,
+    // then reshard. Row-major indices take a different writer that pages sub-rows, so they stay native.
+    const auto requested_mem = optional_output_tensor.has_value()
+                                   ? std::optional<MemoryConfig>(optional_output_tensor->memory_config())
+                                   : memory_config;
+    const bool rm_sharded_detour = requested_mem.has_value() && requested_mem->is_sharded() &&
+                                   requested_mem->memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
+                                   embedding_input_tensor.layout() == ttnn::TILE_LAYOUT;
+    const std::optional<MemoryConfig> prim_mem =
+        rm_sharded_detour
+            ? std::optional<MemoryConfig>(MemoryConfig(TensorMemoryLayout::INTERLEAVED, requested_mem->buffer_type()))
+            : memory_config;
+
     auto embeddings = ttnn::prim::embedding(
         embedding_input_tensor,
         weight,
         fused_tilized,
         embeddings_type,
-        memory_config,
+        prim_mem,
         pad_token,
-        optional_output_tensor,
+        rm_sharded_detour ? std::nullopt : optional_output_tensor,
         runtime_rows);
     // Don't include batch_size if there was none
     if (original_input_rank == 1) {
@@ -90,6 +106,18 @@ ttnn::Tensor embedding(
     embeddings = ttnn::to_layout(embeddings, layout.value_or(weight_arg.layout()));
     if (embeddings.layout() == ttnn::TILE_LAYOUT && embeddings.dtype() != dtype.value_or(weight.dtype())) {
         embeddings = ttnn::typecast(embeddings, dtype.value_or(weight.dtype()));
+    }
+    if (rm_sharded_detour) {
+        if (optional_output_tensor.has_value()) {
+            // interleaved_to_sharded requires the source layout to match the preallocated output's layout.
+            if (embeddings.layout() != optional_output_tensor->layout()) {
+                embeddings = ttnn::to_layout(embeddings, optional_output_tensor->layout());
+            }
+            embeddings = ttnn::interleaved_to_sharded(
+                embeddings, *requested_mem, std::nullopt, std::nullopt, optional_output_tensor);
+        } else {
+            embeddings = ttnn::to_memory_config(embeddings, *requested_mem, std::nullopt);
+        }
     }
     return embeddings;
 }
