@@ -20,8 +20,10 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import helpers.chip_architecture as chip
 import pandas as pd
 import pytest
+from helpers.chip_architecture import ChipArchitecture
 from helpers.counters import LLK_COUNTERS_HEADER, _parse_perf_cfg
 from helpers.llk_params import (
     ApproximationMode,
@@ -55,7 +57,13 @@ from helpers.perf.test_schemas import (
     PERF_TEST_SCHEMAS_QSR,
 )
 from helpers.perf.wide_schema import DB_SCHEMA, DROPPED_COLUMNS, OUTPUT_SCHEMA
-from helpers.profiler import Profiler, ProfilerData, _stats_l1_to_l1
+from helpers.perf.wide_schema_quasar import DB_SCHEMA as QSR_DB_SCHEMA
+from helpers.profiler import (
+    QUASAR_ACCOUNTING_VERSION,
+    Profiler,
+    ProfilerData,
+    _stats_l1_to_l1,
+)
 from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
@@ -64,7 +72,14 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
 )
 
-_SCHEMA_NAMES = {c.name for c in OUTPUT_SCHEMA}
+_WH_BH_NAMES = {c.name for c in OUTPUT_SCHEMA}
+
+
+def _schema_names():
+    # A Quasar run is validated against its own table, which adds the accounting version.
+    if getattr(TestConfig, "CHIP_ARCH", None) == ChipArchitecture.QUASAR:
+        return _WH_BH_NAMES | {c.name for c in QSR_DB_SCHEMA if c.origin == "test"}
+    return _WH_BH_NAMES
 
 
 def _fake_formats():
@@ -123,11 +138,23 @@ def _build(formats_config):
     )
 
 
+def test_only_quasar_reports_carry_the_accounting_version(monkeypatch):
+    monkeypatch.setattr(TestConfig, "CHIP_ARCH", ChipArchitecture.QUASAR, raising=False)
+    assert set(_build(_fake_formats())["accounting_version"]) == {
+        QUASAR_ACCOUNTING_VERSION
+    }
+
+    monkeypatch.setattr(
+        TestConfig, "CHIP_ARCH", ChipArchitecture.BLACKHOLE, raising=False
+    )
+    assert "accounting_version" not in _build(_fake_formats()).columns
+
+
 def test_report_columns_conform_to_output_schema():
     combined = _build(_fake_formats())
 
     # Every produced column must be a known output-schema column.
-    unknown = sorted(set(combined.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(combined.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, (
         f"PerfConfig produced columns not in helpers.perf.wide_schema.OUTPUT_SCHEMA: "
         f"{unknown}. Either the report changed (add them to OUTPUT_SCHEMA as "
@@ -161,7 +188,7 @@ def test_compile_only_template_is_omitted_from_report():
 def test_report_without_formats_still_conforms():
     # formats_config=None → no format columns; the rest must still be schema-clean.
     combined = _build(None)
-    unknown = sorted(set(combined.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(combined.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, f"columns not in OUTPUT_SCHEMA: {unknown}"
     assert not any(c.startswith("formats.") for c in combined.columns)
 
@@ -252,6 +279,121 @@ def test_l1_to_l1_three_trisc_keeps_unpack_to_pack_duration():
     tile_loop = result[result[MARKER] == "TILE_LOOP"].iloc[0]
     assert tile_loop[stat_column(prefix, MEAN)] == 60
     assert stat_column(f"{prefix}[FPU]", MEAN) not in result.columns
+
+
+@pytest.fixture
+def quasar(monkeypatch):
+    monkeypatch.setattr(chip, "_cached_chip_architecture", ChipArchitecture.QUASAR)
+
+
+def test_l1_to_l1_three_trisc_window_ends_at_the_last_thread(quasar):
+    # Math can close a zone after pack (INIT does on hardware); the zone lasts until it does.
+    data = ProfilerData(
+        _parallel_events(
+            [
+                ("unpack", 100, 140),
+                ("math", 102, 190),
+                ("pack", 104, 160),
+            ]
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    assert result.loc[0, stat_column(PerfRunType.L1_TO_L1.name, MEAN)] == 90
+
+
+def test_l1_to_l1_stub_sfpu_zones_stay_out_of_the_window():
+    # sfpu_stub.h opens the zone too (4-TRISC path), but its thread does no work.
+    data = ProfilerData(
+        _parallel_events(
+            [
+                ("unpack", 100, 105),
+                ("math", 101, 165),
+                ("pack", 155, 160),
+                ("sfpu", 90, 170),
+            ]
+        ).assign(file=["perf.cpp"] * 6 + ["helpers/include/sfpu_stub.h"] * 2)
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    assert result.loc[0, stat_column(prefix, MEAN)] == 65
+    assert result.loc[0, stat_column(f"{prefix}[SFPU]", MEAN)] == 80
+
+
+def test_l1_to_l1_four_trisc_window_spans_every_thread():
+    data = ProfilerData(
+        _parallel_events(
+            [
+                ("unpack", 100, 105),
+                ("math", 95, 150),
+                ("pack", 155, 160),
+                ("sfpu", 110, 170),
+            ]
+        )
+    )
+
+    result = _stats_l1_to_l1(data)
+    prefix = PerfRunType.L1_TO_L1.name
+    assert result.loc[0, stat_column(f"{prefix}[FPU]", MEAN)] == 60
+    assert result.loc[0, stat_column(prefix, MEAN)] == 75
+
+
+def test_l1_to_l1_rejects_a_thread_with_unpaired_zones(quasar):
+    data = ProfilerData(
+        _parallel_events(
+            [
+                ("unpack", 100, 105),
+                ("math", 101, 150),
+                ("math", 151, 152),
+                ("pack", 155, 160),
+            ]
+        )
+    )
+
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="as often as unpack"
+    ):
+        _stats_l1_to_l1(data)
+
+
+# perf_bcast unpack_A_bcast Int32 128x32, Blackhole P150b, run 0, timestamps minus 1554088408000.
+RECORDED_BH_ZONES = [
+    ("unpack", "INIT", 217, 518),
+    ("unpack", "TILE_LOOP", 727, 15726),
+    ("unpack", "KERNEL", 75, 16032),
+    ("math", "INIT", 220, 375),
+    ("math", "TILE_LOOP", 731, 15734),
+    ("math", "KERNEL", 74, 16037),
+    ("pack", "INIT", 216, 517),
+    ("pack", "TILE_LOOP", 721, 15918),
+    ("pack", "KERNEL", 59, 16019),
+]
+
+
+@pytest.mark.parametrize(
+    "arch", [ChipArchitecture.BLACKHOLE, ChipArchitecture.WORMHOLE]
+)
+def test_l1_to_l1_blackhole_and_wormhole_keep_unpack_to_pack(monkeypatch, arch):
+    # Pack opens each zone before unpack and math closes KERNEL after pack: the window stays unpack to pack.
+    monkeypatch.setattr(chip, "_cached_chip_architecture", arch)
+    data = ProfilerData(
+        pd.concat(
+            [
+                _parallel_events([(thread, start, end)]).assign(**{MARKER: marker})
+                for thread, marker, start, end in RECORDED_BH_ZONES
+            ],
+            ignore_index=True,
+        )
+    )
+
+    result = _stats_l1_to_l1(data).set_index(MARKER)
+    column = stat_column(PerfRunType.L1_TO_L1.name, MEAN)
+    assert result[column].to_dict() == {
+        "INIT": 300,
+        "KERNEL": 15944,
+        "TILE_LOOP": 15191,
+    }
 
 
 def test_l1_to_l1_four_trisc_rejects_mismatched_zone_counts():
@@ -358,7 +500,7 @@ def test_run_end_to_end_conforms_to_output_schema(monkeypatch):
         run_count=2,
     )
 
-    unknown = sorted(set(frame.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    unknown = sorted(set(frame.columns) - _schema_names() - DROPPED_COLUMNS)
     assert not unknown, f"run() produced columns not in OUTPUT_SCHEMA: {unknown}"
 
     assert_unique_columns(frame.columns, context="hw-free run()")
@@ -862,6 +1004,11 @@ def _frame(**extra):
     return pd.DataFrame(
         {**sweep, MARKER: ["TILE_LOOP"], stat_column(MEAN, "L1_TO_L1"): [100.0]}
     )
+
+
+def test_catalog_check_ignores_accounting_version(monkeypatch):
+    _register(monkeypatch, ["dest_acc", "tile_cnt", MARKER])
+    _assert_matches_catalog(_frame(accounting_version=2), _EXAMPLE, "perf_example.csv")
 
 
 def test_catalog_check_passes_and_ignores_speed_of_light(monkeypatch):

@@ -357,6 +357,33 @@ def test_a_one_sided_loop_factor_of_one_still_matches(tmp_path, side):
     assert not result["new_points"] and not result["missing_points"]
 
 
+def test_runs_with_different_accounting_versions_are_not_compared(tmp_path):
+    # A report without the column is version 1: its timings are defined differently.
+    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
+    current = [
+        _csv(tmp_path, "c.csv", _INIT, _TILE_LOOP, extra={"accounting_version": 2})
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert not result["records"] and not result["regressions"]
+    assert len(result["new_points"]) == 2 and len(result["missing_points"]) == 2
+
+
+def test_runs_with_the_same_accounting_version_are_compared(tmp_path):
+    baseline = [
+        _csv(tmp_path, "b.csv", _INIT, _TILE_LOOP, extra={"accounting_version": 2})
+    ]
+    current = [
+        _csv(tmp_path, "c.csv", _INIT, _TILE_LOOP, extra={"accounting_version": 2})
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["records"]) == 2
+    assert not result["new_points"] and not result["missing_points"]
+
+
 def test_a_column_another_module_has_is_still_one_sided_here(tmp_path):
     baseline = [
         _csv(tmp_path, "b.csv", _INIT, _TILE_LOOP, module="perf_x"),
