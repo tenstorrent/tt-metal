@@ -17,6 +17,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
     DestSync,
+    InitReissue,
     PerfRunType,
     Tilize,
 )
@@ -32,6 +33,8 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
     DEST_INDEX,
+    DEST_SYNC,
+    INIT_REISSUE,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -113,8 +116,11 @@ SUB_BYTE_DATACOPY_FORMATS = [
 ]
 
 
-def get_datacopy_input_dimensions(dest_acc, tile_dimensions):
+def get_datacopy_input_dimensions(dest_acc, dest_sync, tile_dimensions):
     """The sizes shared with Quasar, plus the dest-full blocks for 32x32 tiles.
+
+    The dest-full blocks follow ``dest_sync``: a Full-sync block fills the whole
+    dest, twice the tiles of a Half-sync bank.
 
     16x16 and 16x32 tiles skip them: the block count is in 32x32 tile slots and
     the non-tilize kernel reads only the block counts, so their dest-full blocks
@@ -124,22 +130,47 @@ def get_datacopy_input_dimensions(dest_acc, tile_dimensions):
         return DATACOPY_SHARED_INPUT_DIMENSIONS
     return DATACOPY_SHARED_INPUT_DIMENSIONS + [
         dims
-        for dims in generate_perf_input_dimensions(dest_acc)
+        for dims in generate_perf_input_dimensions(dest_acc, dest_sync)
         if dims not in DATACOPY_SHARED_INPUT_DIMENSIONS
     ]
+
+
+# Production reissues copy_tile_init before every tile when one loop alternates
+# copies with other ops (layernorm welford's per-tile copy_init). One Float16_b
+# and one Float32 copy (unpack-to-dest with 32-bit dest) over a multi-block
+# input carry the per-tile reissue; everything else inits once.
+INIT_REISSUE_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
+
+
+def get_valid_init_reissue_datacopy(
+    formats, dest_sync, tile_dimensions, tilize, input_dimensions
+):
+    if (
+        formats.input_format == formats.output_format
+        and formats.input_format in INIT_REISSUE_FORMATS
+        and dest_sync == DestSync.Half
+        and list(tile_dimensions) == [32, 32]
+        and tilize == Tilize.No
+        and list(input_dimensions) == [128, 256]
+    ):
+        return [InitReissue.Once, InitReissue.PerTile]
+    return [InitReissue.Once]
 
 
 # Shared with perf_eltwise_unary_datacopy.py so the two sweeps stay aligned.
 DATACOPY_SWEEP = dict(
     formats=DATACOPY_FORMATS,
     dest_acc=get_valid_dest_accumulation_modes,
+    dest_sync=[DestSync.Half, DestSync.Full],
     tile_dimensions=get_valid_tile_dimensions_datacopy,
     tilize=get_valid_tilize_datacopy,
     input_dimensions=get_datacopy_input_dimensions,
+    init_reissue=get_valid_init_reissue_datacopy,
 )
 DATACOPY_SUB_BYTE_SWEEP = dict(
     formats=SUB_BYTE_DATACOPY_FORMATS,
     dest_acc=get_valid_dest_accumulation_modes,
+    dest_sync=[DestSync.Half],
     tile_dimensions=get_valid_tile_dimensions_datacopy,
     tilize=Tilize.No,
     input_dimensions=[[32, 32], [64, 64], [32, 256], [128, 256]],
@@ -149,10 +180,12 @@ DATACOPY_SUB_BYTE_SWEEP = dict(
 def _run_unary_datacopy_test(
     formats,
     dest_acc,
+    dest_sync,
     tile_dimensions,
     tilize,
     input_dimensions,
     *,
+    init_reissue: InitReissue = InitReissue.Once,
     quantize_golden_input: bool = False,
     is_perf: bool = False,
     perf_report=None,
@@ -208,7 +241,7 @@ def _run_unary_datacopy_test(
         else BlocksCalculationAlgorithm.Tilize
     )
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
+        dest_sync,
         dest_acc,
         formats,
         input_dimensions,
@@ -228,6 +261,8 @@ def _run_unary_datacopy_test(
         "templates": [
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(tilize),
+            DEST_SYNC(dest_sync),
+            INIT_REISSUE(init_reissue),
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -272,12 +307,20 @@ def _run_unary_datacopy_test(
 def test_eltwise_unary_datacopy(
     formats,
     dest_acc,
+    dest_sync,
     tile_dimensions,
     tilize,
     input_dimensions,
+    init_reissue,
 ):
     _run_unary_datacopy_test(
-        formats, dest_acc, tile_dimensions, tilize, input_dimensions
+        formats,
+        dest_acc,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        init_reissue=init_reissue,
     )
 
 
@@ -285,6 +328,7 @@ def test_eltwise_unary_datacopy(
 def test_eltwise_unary_datacopy_sub_byte_bfp(
     formats,
     dest_acc,
+    dest_sync,
     tile_dimensions,
     tilize,
     input_dimensions,
@@ -292,6 +336,7 @@ def test_eltwise_unary_datacopy_sub_byte_bfp(
     _run_unary_datacopy_test(
         formats,
         dest_acc,
+        dest_sync,
         tile_dimensions,
         tilize,
         input_dimensions,
