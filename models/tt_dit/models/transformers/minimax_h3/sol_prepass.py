@@ -46,6 +46,7 @@ import torch
 import ttnn
 
 from ....layers.module import Module
+from ....utils.generic_op import accessor_args, cb_descriptor, compute_config, core_grid, kernel_descriptor
 
 LOG2E = 1.4426950408889634
 VAR_EPS = 1.0e-6
@@ -353,40 +354,6 @@ class SolPrepass(Module):
         self._held_mask = None
         self._reuse_left = 0
 
-    def _cores(self):
-        grid = self.mesh_device.compute_with_storage_grid_size()
-        ranges = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-        return grid.x, grid.y, ranges
-
-    @staticmethod
-    def _cb(idx: int, pages: int, cores, page_size: int = TILE_BYTES, dtype=ttnn.bfloat16) -> ttnn.CBDescriptor:
-        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page_size)
-        return ttnn.CBDescriptor(total_size=pages * page_size, core_ranges=cores, format_descriptors=[fmt])
-
-    @staticmethod
-    def _kernel(path: str, cores, ct_args: list[int], common: list[int], config) -> ttnn.KernelDescriptor:
-        return ttnn.KernelDescriptor(
-            kernel_source=os.path.join(KERNEL_DIR, path),
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=cores,
-            compile_time_args=list(ct_args),
-            runtime_args=[],
-            common_runtime_args=list(common),
-            config=config,
-        )
-
-    @staticmethod
-    def _compute_config(full_sync: bool):
-        # fp32 DST holds 4 tiles per section in half-sync mode and 8 in full-sync mode
-        # (tests/ttnn/unit_tests/kernel_lib/test_chain_oob.py). The route kernel addresses DST tiles 0..7, so it must
-        # run full-sync; the pool kernel uses head_dim_tiles (<= 4) tiles and keeps the math/pack overlap of half-sync.
-        return ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            dst_full_sync_en=full_sync,
-        )
-
     # ------------------------------------------------------------------ pool program
 
     def _pool_program(
@@ -401,30 +368,47 @@ class SolPrepass(Module):
         q_own_cb = int(q.dtype != k.dtype)  # Q's data goes through its own CB (cb 1) in Q's format
         shard_row_tiles, head_dim_tiles = shard_rows // TILE, head_dim // TILE
         shard_block_tiles = geo.nb_pad // TILE
-        grid_x, grid_y, cores = self._cores()
+        grid_x, grid_y, cores = core_grid(self.mesh_device)
         num_units = 3 * num_heads * shard_block_tiles  # (tensor, head, group) units
         # Compile-time args, named as in sol_pool_units.hpp; kernels derive their unit range per core from the grid.
         ct = [num_heads, shard_row_tiles, head_dim_tiles, shard_block_tiles, shard_rows, grid_x, grid_y, num_units]
         ct.append(q_own_cb)  # 8 Q_OWN_CB
-        acc_in = [a for x in (q, k, v, geo_t) for a in ttnn.TensorAccessorArgs(x).get_compile_time_args()]
-        acc_out = [a for o in outs for a in ttnn.TensorAccessorArgs(o).get_compile_time_args()]
+        acc_in = accessor_args(q, k, v, geo_t)
+        acc_out = accessor_args(*outs)
         # Reader pipeline (sol_pool_reader.cpp): batches of 4 tile rows, three batches resident in cb 0 (data; cb 1 for Q
         # when its dtype differs) and cb 2 (pooling tiles) so two can be in flight on the NoC while compute consumes the
         # third; cb 5 holds the 32 standard pooling tiles built once per core.
         data_pages = 3 * 4 * head_dim_tiles
         cbs = [
-            self._cb(0, data_pages, cores, page_size=DATA_TILE_BYTES[k.dtype], dtype=k.dtype),
-            self._cb(2, 3 * 4, cores),
-            self._cb(3, 1, cores),
-            self._cb(4, 1, cores, page_size=128, dtype=ttnn.uint32),
-            self._cb(5, 32, cores),
-            self._cb(16, 2 * head_dim_tiles, cores),
+            cb_descriptor(0, data_pages, cores, page_size=DATA_TILE_BYTES[k.dtype], dtype=k.dtype),
+            cb_descriptor(2, 3 * 4, cores),
+            cb_descriptor(3, 1, cores),
+            cb_descriptor(4, 1, cores, page_size=128, dtype=ttnn.uint32),
+            cb_descriptor(5, 32, cores),
+            cb_descriptor(16, 2 * head_dim_tiles, cores),
         ]
         if q_own_cb:
-            cbs.append(self._cb(1, data_pages, cores, page_size=DATA_TILE_BYTES[q.dtype], dtype=q.dtype))
-        reader = self._kernel("sol_pool_reader.cpp", cores, ct + acc_in, [0, 0, 0, 0], ttnn.ReaderConfigDescriptor())
-        writer = self._kernel("sol_pool_writer.cpp", cores, ct + acc_out, [0, 0, 0], ttnn.WriterConfigDescriptor())
-        compute = self._kernel("sol_pool_compute.cpp", cores, ct, [], self._compute_config(full_sync=False))
+            cbs.append(cb_descriptor(1, data_pages, cores, page_size=DATA_TILE_BYTES[q.dtype], dtype=q.dtype))
+        reader = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_pool_reader.cpp"),
+            cores,
+            ct + acc_in,
+            [0, 0, 0, 0],
+            ttnn.ReaderConfigDescriptor(),
+        )
+        writer = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_pool_writer.cpp"),
+            cores,
+            ct + acc_out,
+            [0, 0, 0],
+            ttnn.WriterConfigDescriptor(),
+        )
+        # fp32 DST holds 4 tiles per section in half-sync mode and 8 in full-sync mode
+        # (tests/ttnn/unit_tests/kernel_lib/test_chain_oob.py). The pool kernel uses head_dim_tiles (<= 4) tiles and
+        # keeps the math/pack overlap of half-sync.
+        compute = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_pool_compute.cpp"), cores, ct, [], compute_config(full_sync=False)
+        )
         return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
     def _run_pool(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, persistent: bool = True) -> list[ttnn.Tensor]:
@@ -477,7 +461,7 @@ class SolPrepass(Module):
         all_block_tiles = num_shards * shard_block_tiles
         assert shard_block_tiles * head_dim_tiles <= 8 * 32 and head_dim_tiles <= 4, (shard_block_tiles, head_dim_tiles)
         log2_scale = st["scale"] * LOG2E
-        grid_x, grid_y, cores = self._cores()
+        grid_x, grid_y, cores = core_grid(self.mesh_device)
         # Unit = (head, shard): num_heads * num_shards units, which keeps the core grid filled. The partial-moment
         # exchange packs at most 8 shards, so a 32-shard mesh (4x32) uses (head, Q-block tile) units, which read every
         # shard's pooled K.
@@ -501,8 +485,9 @@ class SolPrepass(Module):
             units_per_shard,  # 10 UNITS_PER_SHARD; kernels derive their unit range per core
         ]
         ins = [q_bar, kc, st["const_or"], st["valid_blocks"], st["ones"]]
-        acc_in = [a for t in ins for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
-        acc_out = list(ttnn.TensorAccessorArgs(mask).get_compile_time_args())
+        acc_in = accessor_args(*ins)
+        acc_out = accessor_args(mask)
+        acc_extra = accessor_args(st["shsel"])
         # (head, shard) units read only their shard's pooled K and exchange partial moments between the num_shards
         # cores of a head (sol_route_reader.cpp): the reader needs every logical core's NoC coordinates (common runtime
         # args 6..) and a semaphore; cb 23 receives the peers' partial moments (gather tiles), 24 ships this unit's and
@@ -528,27 +513,31 @@ class SolPrepass(Module):
             sizes.update({14: shard_block_tiles, 23: (num_shards + 3) // 4, 24: 8, 29: 8})
         else:  # 16: mask_out tiles
             sizes[16] = shard_block_tiles
-        cbs = [self._cb(i, n, cores) for i, n in sizes.items()]
+        cbs = [cb_descriptor(i, n, cores) for i, n in sizes.items()]
         total = sum(sizes.values()) * TILE_BYTES
         block_row_bytes = geo.nb_pad * 4  # one shard's words of a mask row
         if units_per_shard:  # 16: two pages of the 32 row-major uint32 mask rows of (Q-block tile, shard)
-            cbs.append(self._cb(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
+            cbs.append(cb_descriptor(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
             total += 2 * 32 * block_row_bytes
         else:  # 22: the writer's ring of row buffers
-            cbs.append(self._cb(22, SCRATCH_PAGES, cores, page_size=block_row_bytes, dtype=ttnn.uint32))
+            cbs.append(cb_descriptor(22, SCRATCH_PAGES, cores, page_size=block_row_bytes, dtype=ttnn.uint32))
             total += SCRATCH_PAGES * block_row_bytes
         if total > L1_CB_BUDGET:
             raise ValueError(f"sol_route circular buffers need {total} B of L1 (> {L1_CB_BUDGET}); geometry too large")
-        acc_extra = list(ttnn.TensorAccessorArgs(st["shsel"]).get_compile_time_args())
-        reader = self._kernel(
-            "sol_route_reader.cpp",
+        reader = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_route_reader.cpp"),
             cores,
             ct + acc_in + acc_extra + [units_per_shard],  # last arg: pooled Q shared over the head's cores
             [0] * 6 + core_xy,
             ttnn.ReaderConfigDescriptor(),
         )
-        writer = self._kernel("sol_route_writer.cpp", cores, ct + acc_out, [0], ttnn.WriterConfigDescriptor())
-        compute = self._kernel("sol_route_compute.cpp", cores, ct, [], self._compute_config(full_sync=True))
+        writer = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_route_writer.cpp"), cores, ct + acc_out, [0], ttnn.WriterConfigDescriptor()
+        )
+        # The route kernel addresses DST tiles 0..7, so it must run full-sync.
+        compute = kernel_descriptor(
+            os.path.join(KERNEL_DIR, "sol_route_compute.cpp"), cores, ct, [], compute_config(full_sync=True)
+        )
         sems = (
             [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
             if units_per_shard

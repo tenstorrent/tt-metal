@@ -34,6 +34,7 @@ from ....models.transformers.minimax_h3.sol_prepass import (
     build_constants,
 )
 from ....parallel.manager import CCLManager
+from ....utils.generic_op import accessor_args, cb_descriptor, compute_config, kernel_descriptor
 from ....utils.tensor import from_torch
 from .common import GALAXY_RING
 
@@ -414,35 +415,29 @@ def _prim_run(mesh_device, op, a, b, s1=1.0, s2=0.0):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
     )
-    fmt = lambda i: ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)
-    cbs = [ttnn.CBDescriptor(total_size=4096, core_ranges=grid, format_descriptors=[fmt(i)]) for i in (0, 1, 16)]
-    rd_ct = [2]
-    for t in (ta, tb, ta, ta):  # reader_inputs.cpp declares four accessors; pad with ta
-        rd_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    reader = ttnn.KernelDescriptor(
-        kernel_source="ttnn/cpp/ttnn/kernel_lib/tests/eltwise/chain/reconfig/reader_inputs.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        core_ranges=grid,
-        compile_time_args=rd_ct,
+    cbs = [cb_descriptor(i, 2, grid) for i in (0, 1, 16)]
+    reader = kernel_descriptor(
+        "ttnn/cpp/ttnn/kernel_lib/tests/eltwise/chain/reconfig/reader_inputs.cpp",
+        grid,
+        [2] + accessor_args(ta, tb, ta, ta),  # reader_inputs.cpp declares four accessors; pad with ta
+        [],
+        ttnn.ReaderConfigDescriptor(),
         runtime_args=[(core, [ta.buffer_address(), tb.buffer_address(), 1, 0])],
-        config=ttnn.ReaderConfigDescriptor(),
     )
-    writer = ttnn.KernelDescriptor(
-        kernel_source="ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        core_ranges=grid,
-        compile_time_args=[16] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
+    writer = kernel_descriptor(
+        "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id.cpp",
+        grid,
+        [16] + accessor_args(out),
+        [],
+        ttnn.WriterConfigDescriptor(),
         runtime_args=[(core, [out.buffer_address(), 1, 0])],
-        config=ttnn.WriterConfigDescriptor(),
     )
-    compute = ttnn.KernelDescriptor(
-        kernel_source=os.path.join(KERNEL_DIR, "sol_prim_compute.cpp"),
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        core_ranges=grid,
-        compile_time_args=[op, _f32_bits(s1), _f32_bits(s2)],
-        config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True
-        ),
+    compute = kernel_descriptor(
+        os.path.join(KERNEL_DIR, "sol_prim_compute.cpp"),
+        grid,
+        [op, _f32_bits(s1), _f32_bits(s2)],
+        [],
+        compute_config(full_sync=True),
     )
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
     ttnn.generic_op([ta, tb, out], prog)
