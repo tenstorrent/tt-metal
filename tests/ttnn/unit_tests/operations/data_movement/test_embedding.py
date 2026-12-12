@@ -6,7 +6,7 @@ import pytest
 import torch
 import ttnn
 from tt_py_test_utils_common.utility_functions import torch_random, run_for_wormhole_b0, skip_for_blackhole
-from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 
 
 def test_embedding_rm_oversized_weight_double_buffer(device):
@@ -1166,6 +1166,58 @@ def test_embedding_fused_rank2_preallocated_output_cache_hit(device):
     assert device.num_program_cache_entries() == 1
 
 
+# A block-float TILE weight is untilized as bfloat16 (block-float has no row-major form), so the
+# output must come back in the caller's dtype rather than silently becoming bfloat16. The aligned
+# control keeps the weight's hidden dim a tile multiple.
+@pytest.mark.parametrize(
+    "hidden_embedding_dim",
+    [1024, 1000],
+    ids=["aligned", "unaligned"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_embedding_block_float_weight(device, hidden_embedding_dim, dtype):
+    torch.manual_seed(0)
+    vocabulary_size = 16
+    torch_indices = torch.randint(0, vocabulary_size, (1, 5))
+    torch_weights = torch.rand((vocabulary_size, hidden_embedding_dim), dtype=torch.bfloat16)
+
+    weights = ttnn.from_torch(
+        torch_weights, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    indices = ttnn.from_torch(torch_indices, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.embedding(indices, weights)
+    assert output.dtype == dtype
+
+    golden_weights = ttnn.to_torch(weights).float()
+    torch_expected = golden_weights[torch_indices]
+    assert list(output.shape) == list(torch_expected.shape)
+    pcc_threshold = 0.99 if dtype == ttnn.bfloat8_b else 0.95
+    assert_with_pcc(torch_expected, ttnn.to_torch(output).float(), pcc_threshold)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_embedding_block_float_weight_tile_layout(device, dtype):
+    torch.manual_seed(0)
+    vocabulary_size = 16
+    hidden_embedding_dim = 1000
+    torch_indices = torch.randint(0, vocabulary_size, (1, 5))
+    torch_weights = torch.rand((vocabulary_size, hidden_embedding_dim), dtype=torch.bfloat16)
+
+    weights = ttnn.from_torch(
+        torch_weights, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    indices = ttnn.from_torch(torch_indices, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.embedding(indices, weights, layout=ttnn.TILE_LAYOUT)
+    assert output.dtype == dtype
+
+    torch_expected = ttnn.to_torch(weights).float()[torch_indices]
+    assert list(output.shape) == list(torch_expected.shape)
+    pcc_threshold = 0.99 if dtype == ttnn.bfloat8_b else 0.95
+    assert_with_pcc(torch_expected, ttnn.to_torch(output).float(), pcc_threshold)
+
+
 def _repeated_token_indices(pattern, batch_size, sentence_size, vocabulary_size):
     positions = torch.arange(batch_size * sentence_size)
     if pattern == "all_zeros":
@@ -1264,12 +1316,13 @@ def test_embedding_row_major_output_allows_same_dtype(device, sentence_size, lay
 
 # A BFLOAT8_B TILE weight is untilized to BFLOAT16 before the lookup, so a row-major output is BFLOAT16.
 @pytest.mark.parametrize("sentence_size", [32, 10], ids=["aligned", "unaligned"])
-def test_embedding_row_major_output_from_bf8_tile_weight(device, sentence_size):
+@pytest.mark.parametrize("weight_dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_embedding_row_major_output_from_block_float_tile_weight(device, sentence_size, weight_dtype):
     torch.manual_seed(0)
     torch_indices = torch.randint(0, 64, (1, sentence_size))
     torch_weights = torch.rand(64, 128)
     indices = ttnn.from_torch(torch_indices, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    weights = ttnn.from_torch(torch_weights, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
     # The untilized (bf16 rounded) table is what the lookup reads, so it is the reference.
     torch_untilized_weights = ttnn.to_torch(weights)
@@ -1279,9 +1332,10 @@ def test_embedding_row_major_output_from_bf8_tile_weight(device, sentence_size):
     assert_equal(expected, ttnn.to_torch(output).reshape(expected.shape))
 
 
-def test_embedding_bf8_tile_weight_rejects_bf8_row_major_output(device, expect_error):
+@pytest.mark.parametrize("weight_dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_embedding_block_float_tile_weight_rejects_block_float_row_major_output(device, expect_error, weight_dtype):
     indices, _, _ = _embedding_rm_case(device, 32)
     torch_weights = torch.rand(64, 128)
-    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    weights = ttnn.from_torch(torch_weights, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Can only typecast output embeddings when producing TILE_LAYOUT output"):
-        ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat8_b)
+        ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=weight_dtype)

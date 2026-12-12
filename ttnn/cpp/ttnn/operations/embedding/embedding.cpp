@@ -28,9 +28,10 @@ ttnn::Tensor embedding(
     if (pad_token.has_value()) {
         embeddings_type = ttnn::prim::EmbeddingsType::PADDED;
     }
-    // A TILE weight is untilized before the lookup, which turns BFLOAT8_B into BFLOAT16: that is the dtype a
-    // ROW_MAJOR output will actually have.
-    const auto row_major_output_dtype = weight_arg.layout() == ttnn::TILE_LAYOUT
+    const bool block_float_weight = tt::tt_metal::is_block_float(weight_arg.dtype());
+    // Tiled block-float weights are expanded before the lookup.
+    const auto row_major_output_dtype = block_float_weight ? DataType::BFLOAT16
+                                        : weight_arg.layout() == ttnn::TILE_LAYOUT
                                             ? operations::data_movement::untilize_output_dtype(weight_arg.dtype())
                                             : weight_arg.dtype();
     TT_FATAL(
@@ -39,7 +40,12 @@ ttnn::Tensor embedding(
         "Can only typecast output embeddings when producing TILE_LAYOUT output");
     Tensor mutable_weight = weight_arg;
 
+    // Block-float has no row-major form: untilize as bfloat16 and restore the caller's dtype at
+    // the end (the restore below compares against weight_arg's dtype, not the untilized one).
     if (mutable_weight.layout() == ttnn::TILE_LAYOUT) {
+        if (block_float_weight) {
+            mutable_weight = ttnn::typecast(mutable_weight, DataType::BFLOAT16);
+        }
         // runtime_rows: untilize the interleaved table with the native multi-core program, which takes its
         // row count at runtime (the routed untilize may pick the shape-specific codegen program).
         mutable_weight = runtime_rows && !mutable_weight.is_sharded()
@@ -87,9 +93,19 @@ ttnn::Tensor embedding(
     } else {
         embeddings = ttnn::reshape(embeddings, Shape({batch_size, sentence_size, hidden_embedding_dim}));
     }
-    embeddings = ttnn::to_layout(embeddings, layout.value_or(weight_arg.layout()));
-    if (embeddings.layout() == ttnn::TILE_LAYOUT && embeddings.dtype() != dtype.value_or(weight.dtype())) {
-        embeddings = ttnn::typecast(embeddings, dtype.value_or(weight.dtype()));
+    // The restore must compare against the caller's weight_arg dtype: block-float weights reach
+    // RM as bfloat16, and weight (the untilized copy) reports bfloat16 for them.
+    const auto output_layout = layout.value_or(weight_arg.layout());
+    const auto output_dtype =
+        dtype.value_or(output_layout == ttnn::TILE_LAYOUT && block_float_weight ? weight_arg.dtype() : weight.dtype());
+    embeddings = ttnn::to_layout(
+        embeddings,
+        output_layout,
+        output_layout == ttnn::TILE_LAYOUT && tt::tt_metal::is_block_float(output_dtype)
+            ? std::optional<ttnn::DataType>(output_dtype)
+            : std::nullopt);
+    if (embeddings.layout() == ttnn::TILE_LAYOUT && embeddings.dtype() != output_dtype) {
+        embeddings = ttnn::typecast(embeddings, output_dtype);
     }
     return embeddings;
 }
