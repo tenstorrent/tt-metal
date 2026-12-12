@@ -83,6 +83,60 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(std::uint32_t reciprocal_
     ckernel::sfpu::_two_pass_finish_shifted_mean_<dual_sum, retain_anchor>(reciprocal_bits);
 }
 
+/**
+ * @brief Finish a dual-accumulator shifted sum as a mean offset and retain the anchor for pass two.
+ * @note Use dual accumulators for all shifted updates, including anchor initialisation.
+ * @param reciprocal_bits FP32 bit pattern for the reciprocal shard population.
+ */
+inline void llk_math_two_pass_sfpu_finish_mean_offset(std::uint32_t reciprocal_bits) {
+    SAN_HOOK(unsupported());
+    ckernel::sfpu::_two_pass_finish_mean_offset_(reciprocal_bits);
+}
+
+/**
+ * @brief Accumulate squared residuals using the retained anchor and mean offset.
+ * @note Call @ref llk_math_two_pass_sfpu_finish_mean_offset before this pass.
+ *       @ref llk_math_two_pass_sfpu_finish_shifted_mean produces a full mean even when retaining the anchor.
+ * @param input_dst_idx DST tile containing a full transposed input tile.
+ */
+inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_accumulate_anchored_m2_tile_, input_dst_idx);
+}
+
+/**
+ * @brief Fold both accumulators into the running sum or M2 for this pass.
+ * @note Use dual accumulators and call once per block in order, from first to last.
+ * @param scratch_dst_idx DST tile reserved for the running total throughout this pass.
+ * @param first Skip the scratch read for the first block.
+ * @param last Leave the total in LREG5 instead of writing scratch for the last block.
+ */
+inline void llk_math_two_pass_sfpu_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_fold_accumulator_block_, scratch_dst_idx, first, last);
+}
+
+/**
+ * @brief Store a shard's mean offset and M2 in a single DST tile after pass two.
+ * @tparam dual_m2 Fold the secondary M2 accumulator before storing.
+ * @param state_dst_idx Destination tile for the two vectors.
+ */
+template <bool dual_m2>
+inline void llk_math_two_pass_sfpu_store_compact_state(std::uint32_t state_dst_idx) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(
+        ckernel::sfpu::_two_pass_store_mean_m2_to_dst_<dual_m2, true /*compact*/>, state_dst_idx);
+}
+
+/**
+ * @brief Restore a shard's mean offset and folded M2 for merging.
+ * @param state_dst_idx Source tile written by llk_math_two_pass_sfpu_store_compact_state.
+ */
+inline void llk_math_two_pass_sfpu_load_compact_state(std::uint32_t state_dst_idx) {
+    SAN_HOOK(unsupported());
+    _llk_math_welfords_sfpu_params_(ckernel::sfpu::_two_pass_load_compact_state_, state_dst_idx);
+}
+
 /** @brief Clear the active mean, shifted-sum, and M2 register state. */
 inline void llk_math_two_pass_sfpu_clear_stats() {
     SAN_HOOK(unsupported());

@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
+
+void kernel_main() {
+    constexpr auto tiles = get_arg(args::tiles);
+    const auto src = TensorAccessor(tensor::src);
+    const Noc noc;
+    DataflowBuffer in(dfb::in);
+    const auto bytes = in.get_tile_size();
+    // Every shard uses the first column of the same tile as its per-row origin.
+    in.reserve_back(1);
+    noc.async_read(src, in, bytes, {.page_id = get_arg(args::row_start)}, {});
+    noc.async_read_barrier();
+    in.push_back(1);
+    for (uint32_t i = 0; i < tiles;) {
+        const auto n = std::min<uint32_t>(8, tiles - i);
+        in.reserve_back(n);
+        for (uint32_t j = 0; j < n; ++j) {
+            noc.async_read(
+                src, in, bytes, {.page_id = get_arg(args::shard_start) + i + j}, {.offset_bytes = j * bytes});
+        }
+        noc.async_read_barrier();
+        in.push_back(n);
+        i += n;
+    }
+}

@@ -691,6 +691,8 @@ inline void _two_pass_store_mean_m2_to_dst_() {
 /**
  * @brief Chan-combine the block state in LREG4/LREG5 with the spill at this tile, in place and in LREG4/5.
  * @note Takes fp32 bits of 1 / (n_a + n_b) and of n_b, so the RISC-V never divides.
+ * @note Quasar still squares delta before weighting. Wormhole and Blackhole weight it first to avoid
+ *       underflow for small deltas. Check this case on Quasar before aligning the multiplication order.
  */
 template <bool dual_m2>
 inline void _two_pass_combine_block_to_dst_(

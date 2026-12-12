@@ -119,7 +119,8 @@ ALWI void two_pass_stats_update_shifted_rows(
 /**
  * @brief Converts the shifted sum into a mean and clears the accumulators for the centred-M2 pass.
  * @tparam dual_sum If true, combines the two shifted-sum accumulators before scaling.
- * @tparam retain_anchor If true, retains the anchor for the subsequent centred-M2 pass; requires `dual_sum`.
+ * @tparam retain_anchor If true, also preserve the anchor for compensated finalisation. Requires `dual_sum`.
+ * @note Use @ref two_pass_stats_update_rows for pass two. The mean already includes the anchor.
  * @param reciprocal_bits Bit representation of the FP32 reciprocal population count.
  */
 template <bool dual_sum = true, bool retain_anchor = false>
@@ -127,6 +128,58 @@ ALWI void two_pass_stats_finish_shifted_mean(std::uint32_t reciprocal_bits) {
     static_assert(!retain_anchor || dual_sum, "anchor retention requires the dual-accumulator statistics path");
     MATH((llk_math_two_pass_sfpu_finish_shifted_mean<dual_sum, retain_anchor>(reciprocal_bits)));
 }
+
+#ifndef ARCH_QUASAR
+/**
+ * @brief Finish the shifted sum as a mean offset and retain its anchor for anchored M2 accumulation.
+ * @note Use `dual_accumulator = true` for all shifted updates, including anchor initialisation.
+ *       Follow this finish with @ref two_pass_stats_accumulate_anchored_m2_tile. A plain
+ *       `CentredM2` update would treat the offset as the full mean.
+ * @param reciprocal_bits Bit representation of the FP32 reciprocal shard population.
+ */
+ALWI void two_pass_stats_finish_mean_offset(std::uint32_t reciprocal_bits) {
+    MATH((llk_math_two_pass_sfpu_finish_mean_offset(reciprocal_bits)));
+}
+
+/**
+ * @brief Accumulate (input - anchor - mean_offset)^2 using two accumulators.
+ * @note Call @ref two_pass_stats_finish_mean_offset before this pass. Do not pair this helper with
+ *       `two_pass_stats_finish_shifted_mean<true, true>`, which already includes the anchor in the mean.
+ * @param input_dst_idx Index of a full transposed input tile in DST.
+ */
+ALWI void two_pass_stats_accumulate_anchored_m2_tile(std::uint32_t input_dst_idx) {
+    MATH((llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(input_dst_idx)));
+}
+
+/**
+ * @brief Fold both accumulators into a running total using one scratch DST tile.
+ * @note Use dual accumulators and call once per block in order, from first to last, for each pass.
+ * @param scratch_dst_idx Index of the DST tile reserved for the running total throughout the pass.
+ * @param first Skip the scratch read for the first block.
+ * @param last Leave the total in the primary accumulator for the last block.
+ */
+ALWI void two_pass_stats_fold_accumulator_block(std::uint32_t scratch_dst_idx, bool first, bool last) {
+    MATH((llk_math_two_pass_sfpu_fold_accumulator_block(scratch_dst_idx, first, last)));
+}
+
+/**
+ * @brief Save a shard's mean offset and M2 in one tile for transfer after the anchor is no longer needed.
+ * @tparam dual_m2 If true, fold the secondary M2 accumulator before storing.
+ * @param state_dst_idx Index of the destination tile in DST.
+ */
+template <bool dual_m2>
+ALWI void two_pass_stats_save_compact_state(std::uint32_t state_dst_idx) {
+    MATH((llk_math_two_pass_sfpu_store_compact_state<dual_m2>(state_dst_idx)));
+}
+
+/**
+ * @brief Restore a shard's mean offset and folded M2 for merging with `two_pass_stats_combine_block<false>`.
+ * @param state_dst_idx Index of the DST tile written by two_pass_stats_save_compact_state.
+ */
+ALWI void two_pass_stats_restore_compact_state(std::uint32_t state_dst_idx) {
+    MATH((llk_math_two_pass_sfpu_load_compact_state(state_dst_idx)));
+}
+#endif
 
 /** @brief Clears the two-pass mean, sum, and M2 accumulator registers. */
 ALWI void two_pass_stats_clear() { MATH((llk_math_two_pass_sfpu_clear_stats())); }
