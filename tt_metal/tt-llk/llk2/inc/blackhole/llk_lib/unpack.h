@@ -29,7 +29,15 @@
 // broadcast) configures unpacker 0 with B's formats likewise.
 //
 // A transposed SrcA stream: haloize transposes inside each face, and the Z walk reads faces 0, 2, 1, 3 (1.0's
-// transpose_of_faces). A SrcB broadcast reads only the faces math spreads (1.0's unpack_A with a BroadcastType).
+// transpose_of_faces). A lone SrcB broadcast reads only the faces math spreads (1.0's unpack_A with a BroadcastType).
+//
+// Broadcast of stream B next to a SrcA stream (1.0's unpack_AB<BroadcastType> MOPs): None reads one B face per A
+// face; Row reads B's top row of faces again for every row of A faces; Col reads B's first face of a face row once
+// per row of A faces; Scalar reads B's first face once per tile. Math picks row 0, column 0 or datum [0, 0] out of
+// SrcB.
+//
+// Walks without a held stream (eltwise binary): runs x tiles_per_run tiles, each stream stepping per_tile per tile
+// and per_run per run (in0 and in1 differ under a broadcast); one step.
 //
 // Straight to Dest (32-bit formats with a 32-bit Dest): unpacker 0 writes Dest at the row math sends through the
 // mailbox once its Dest section is reserved and math is idle; it posts unpack_to_dest_sync when the tile is in.
@@ -223,7 +231,9 @@ inline void unpack_configure()
         P.a.to == Where::SrcA || P.a.to == Where::Dest || (b_only && P.b.broadcast != Broadcast::None),
         "unpack: stream A goes to SrcA or Dest (none only for a lone broadcast)");
     static_assert(P.b.to == Where::None || P.b.to == Where::SrcB, "unpack: stream B goes to SrcB");
-    static_assert(P.b.broadcast == Broadcast::None || b_only, "unpack: a SrcB broadcast next to a SrcA stream is not ported");
+    static_assert(P.a.broadcast == Broadcast::None, "unpack: only stream B broadcasts");
+    static_assert(P.b.broadcast == Broadcast::None || (P.b.to == Where::SrcB && B.num_faces == 4), "unpack: a broadcast B needs 32x32 tiles");
+    static_assert(P.b.broadcast == Broadcast::None || !held_walk(P), "unpack: a broadcast in a held walk is not ported");
     static_assert(!A.swap_faces || (A.to == Where::SrcA && P.b.to == Where::None), "unpack: a face swap is a lone SrcA stream");
     static_assert(
         !A.transpose_faces || (A.to == Where::SrcA && (P.b.to == Where::None || held_walk(P))),
@@ -341,7 +351,23 @@ inline void unpack_configure()
     {
         static_assert(B.num_faces == A.num_faces && B.face_r_dim == A.face_r_dim, "unpack: A and B tiles of one shape");
         platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::UNP_AB, A.face_r_dim * 16 - 1, 0x0)>();
-        hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_srca, unpack_srcb)));
+        constexpr std::uint32_t face_rows = 2; // rows of faces (and faces per row) of a 32x32 tile
+        if constexpr (B.broadcast == Broadcast::Row)
+        {
+            hal::mop::program(hal::mop::loop(face_rows, hal::mop::loop(face_rows, unpack_srcb, unpack_srca), srcb_clear_z));
+        }
+        else if constexpr (B.broadcast == Broadcast::Col)
+        {
+            hal::mop::program(hal::mop::loop(face_rows, unpack_srcb, hal::mop::loop(face_rows, unpack_srca), srcb_set_z_2));
+        }
+        else if constexpr (B.broadcast == Broadcast::Scalar)
+        {
+            hal::mop::program(hal::mop::loop(1, unpack_srcb, hal::mop::loop(A.num_faces, unpack_srca)));
+        }
+        else
+        {
+            hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_srca, unpack_srcb)));
+        }
     }
 }
 
@@ -534,8 +560,8 @@ inline __attribute__((always_inline)) void unpack_walk(
 }
 
 // The entry: every tile of the walk. in0_byte, in1_byte: the Plan's in0's and in1's first tiles (L1 byte
-// addresses); each goes to the unpacker its stream writes through. One-run walks (tiles_per_run = rows x cols):
-// tiles follow tile_bytes apart. Held walks: steps x runs x tiles, per the streams' steps.
+// addresses); each goes to the unpacker its stream writes through. Walks without a held stream: runs x tiles, per
+// the streams' per_tile and per_run. Held walks: steps x runs x tiles, per the streams' steps.
 template <Thread On, Plan Pl, class Counts>
 inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t in0_byte, const std::uint32_t in1_byte = 0)
 {
@@ -563,8 +589,13 @@ inline __attribute__((always_inline)) void unpack(const Counts& counts, const st
             }
             else
             {
-                static_assert(Pl.walk.steps == 1 && Pl.walk.runs == 1, "unpack: walks with more than one run need a held stream");
-                unpack_execute<P>(a_byte, P.a.tile_bytes, b_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+                static_assert(Pl.walk.steps == 1, "unpack: walks of more than one step need a held stream");
+                const auto runs  = walk_count<Pl.walk.runs_of, Pl.walk.runs>(counts);
+                const auto tiles = walk_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts);
+                for (std::uint32_t r = 0; r < value(runs); r++)
+                {
+                    unpack_execute<P>(a_byte + r * P.a.per_run, P.a.per_tile, b_byte + r * P.b.per_run, P.b.per_tile, tiles);
+                }
             }
         }
     }

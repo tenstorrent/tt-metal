@@ -30,9 +30,10 @@ struct counter_step
 
 struct dest_step
 {
-    std::int16_t incr = 0;
-    std::uint8_t clr  = 0;
-    std::uint8_t cr   = 0;
+    std::int16_t incr    = 0;
+    std::uint8_t clr     = 0;
+    std::uint8_t cr      = 0;
+    std::uint8_t c_to_cr = 0; // the carriage return takes the new value (eltwise binary's end of a face)
 };
 
 // The full math address modifier: SrcA, SrcB, Dest and the fidelity phase counter.
@@ -52,7 +53,7 @@ inline __attribute__((always_inline)) void set_math_addr_mod()
     constexpr auto mod = ckernel::addr_mod_t {
         .srca     = {.incr = M.srca.incr, .clr = M.srca.clr, .cr = M.srca.cr},
         .srcb     = {.incr = M.srcb.incr, .clr = M.srcb.clr, .cr = M.srcb.cr},
-        .dest     = {.incr = M.dest.incr, .clr = M.dest.clr, .cr = M.dest.cr},
+        .dest     = {.incr = M.dest.incr, .clr = M.dest.clr, .cr = M.dest.cr, .c_to_cr = M.dest.c_to_cr},
         .fidelity = {.incr = M.fidelity_incr, .clr = M.fidelity_clr},
     };
     mod.set(Index);

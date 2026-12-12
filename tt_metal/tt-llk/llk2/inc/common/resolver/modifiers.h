@@ -46,6 +46,17 @@ struct pack_modifiers
     bool sum_tiles               = false; // add every Dest tile into the one L1 tile of dst
 };
 
+// add, sub and mul: one family, one modifier struct (compute_api/eltwise_binary.h).
+struct eltwise_binary_modifiers
+{
+    Broadcast bcast = Broadcast::None; // how in1 spreads over in0: Row (its row 0), Col (its column 0), Scalar ([0, 0])
+    bool accumulate = false;           // mul only: acc += in0 * in1 (acc keeps what an earlier op wrote there)
+};
+
+using add_modifiers = eltwise_binary_modifiers;
+using sub_modifiers = eltwise_binary_modifiers;
+using mul_modifiers = eltwise_binary_modifiers;
+
 // matmul: y = acc + in0 * in1, every K step.
 struct matmul_modifiers
 {
