@@ -38,9 +38,12 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import get_tile_params
 from helpers.utils import passed_test, result_tensor
 
-# Tile shapes the unpack_tilize tests sweep: full 32x32 tiles and two-face 16x32 tiles. Shared with
-# the perf module so the two sweeps stay aligned.
-UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32]]
+# Tile shapes the unpack_tilize tests sweep: full 32x32 tiles, two-face 16x32 tiles and the
+# two-face 8x32 tiny tile (8-row faces). Shared with the perf module so the two sweeps stay aligned.
+UNPACK_TILIZE_TILE_DIMENSIONS = [[32, 32], [16, 32], [8, 32]]
+
+# Tiles shorter than one 16-row face are laid out densely in L1 (see unpack_tilize).
+_FULL_FACE_R_DIM = 16
 
 
 def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
@@ -49,6 +52,19 @@ def unpack_tilize_input_dimensions(max_rt_dim, max_ct_dim):
         [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
         for rt_dim in range(1, max_rt_dim + 1)
         for ct_dim in range(1, max_ct_dim + 1)
+    ]
+
+
+def unpack_tilize_one_row_tiny_tile_dimensions(input_dimensions):
+    """Tile shapes for one input: every shape for a single tile row, no 8x32 tile otherwise.
+
+    The perf float sweep is a documented subset: it sweeps the 8x32 tiny tile only at one tile row,
+    the [8, N*32] shape of the tiny-tile tilize call sites.
+    """
+    if input_dimensions[0] == TILE_DIMENSIONS[0]:
+        return UNPACK_TILIZE_TILE_DIMENSIONS
+    return [
+        dims for dims in UNPACK_TILIZE_TILE_DIMENSIONS if dims[0] >= _FULL_FACE_R_DIM
     ]
 
 
@@ -234,15 +250,25 @@ def unpack_tilize(
     loop_factor=1,
 ):
     input_dimensions = input_dimensions or [64, 64]
-    # 32x32 is four faces; 16x32 is two (face_r_dim stays 16). num_faces follows the tile shape.
+    # 32x32 is four faces; 16x32 and 8x32 are two. num_faces and face_r_dim follow the tile shape.
     tile_dimensions = list(tile_dimensions or [32, 32])
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
-    assert face_r_dim == 16, "unpack_tilize runs full-face tiles only"
     num_faces = num_faces_r_dim * num_faces_c_dim
+    # A 16x32 tile keeps the 32x32 layout: the kernel tilizes the top 16 rows of every 32-row band
+    # and the result keeps 32x32 tile slots. A tiny tile (face_r_dim < 16) is dense, as the
+    # tiny-tile tilize call sites use it: input_dimensions counts 32-row tile rows and each one
+    # becomes a single tile row of tile_dimensions[0] rows.
+    dense_tiles = face_r_dim < _FULL_FACE_R_DIM
+    if dense_tiles:
+        input_dimensions = [
+            input_dimensions[0] // TILE_DIMENSIONS[0] * tile_dimensions[0],
+            input_dimensions[1],
+        ]
+    layout_tile_dimensions = tile_dimensions if dense_tiles else TILE_DIMENSIONS
     if is_perf:
         src_A = src_B = None
         tile_cnt_A = tile_cnt_B = (input_dimensions[0] * input_dimensions[1]) // (
-            TILE_DIMENSIONS[0] * TILE_DIMENSIONS[1]
+            layout_tile_dimensions[0] * layout_tile_dimensions[1]
         )
         golden_tensor = None
     else:
@@ -251,10 +277,15 @@ def unpack_tilize(
             input_dimensions_A=input_dimensions,
             stimuli_format_B=formats.input_format,
             input_dimensions_B=input_dimensions,
+            **({"tile_dimensions": tile_dimensions} if dense_tiles else {}),
         )
         generate_golden = get_golden_generator(TilizeGolden)
         golden_tensor = generate_golden(
-            src_A, input_dimensions, formats.output_format, num_faces=num_faces
+            src_A,
+            input_dimensions,
+            formats.output_format,
+            num_faces=num_faces,
+            tile_dimensions=tile_dimensions if dense_tiles else None,
         )
 
     num_blocks, num_tiles_in_block = _get_block_config(
@@ -279,7 +310,11 @@ def unpack_tilize(
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
         ],
         "runtimes": [
-            generate_input_dim(input_dimensions, input_dimensions),
+            generate_input_dim(
+                input_dimensions,
+                input_dimensions,
+                tile_dimensions=tuple(layout_tile_dimensions),
+            ),
             TEST_FACE_DIMS(face_r_dim=face_r_dim),
             NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
             NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim),
@@ -293,6 +328,16 @@ def unpack_tilize(
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
             tile_count_res=tile_cnt_A,
+            **(
+                {
+                    "num_faces": num_faces,
+                    "face_r_dim": face_r_dim,
+                    "tile_dimensions": tile_dimensions,
+                    "use_dense_tile_dimensions": True,
+                }
+                if dense_tiles
+                else {}
+            ),
         ),
         "unpack_to_dest": unpack_to_dest,
         **({"dest_acc": dest_acc} if dest_acc is not None else {}),
