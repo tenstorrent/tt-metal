@@ -11,12 +11,11 @@ Three tests, all driving `sources/sfpu_ema_test.cpp` through `_run_sfpu_ema`:
 
 `perf_sfpu_ema.py` reuses `_run_sfpu_ema` with `is_perf=True`.
 
-The sweep exists because the value the functional test pins, alpha = 0.25, is the
-least informative one available for this kernel: 0.25 is an exact power of two, so
-`alpha * EMA_old` is a pure exponent shift with no rounding, and any reassociation
-of the recurrence is invisible at that alpha. Every other alpha rounds, and
-`ttnn.ema` takes an arbitrary float alpha with no default, so the documented input
-range is the whole interval.
+The functional tests pin the alpha Quasar's EMA test uses (EMA_ALPHA in
+helpers/sfpu_dispatch_constants.py, 0.6f): it is not a power of two, so
+`alpha * EMA_old` rounds and a reassociated recurrence shows up. The sweep exists
+because one alpha is one point: `ttnn.ema` takes an arbitrary float alpha with no
+default, so the documented input range is the whole interval.
 """
 
 import os
@@ -35,6 +34,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import PerfRunType, create_test_or_perf_config
+from helpers.sfpu_dispatch_constants import EMA_ALPHA, EMA_BETA
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import calculate_tile_and_face_counts
 from helpers.test_variant_parameters import (
@@ -51,11 +51,6 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
-
-# EMA smoothing factor chosen for the functional test (ttnn.ema has no default alpha;
-# it is a required argument). beta is derived as 1 - alpha.
-EMA_ALPHA = 0.25
-EMA_BETA = 1.0 - EMA_ALPHA
 
 _FUNCTIONAL_FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
 
