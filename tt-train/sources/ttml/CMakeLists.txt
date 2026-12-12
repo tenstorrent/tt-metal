@@ -52,6 +52,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/mla_kv_assemble_op.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/multi_head_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/polynorm_op.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/grouped_dynamic_causal_conv_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/qkv_causal_conv1d_silu_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/reshape_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/rmsnorm_op.cpp
@@ -208,6 +209,10 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_program_factory.cpp
     # QKV causal conv1d + SiLU backward
+    # Grouped Dynamic Conv (DFlash 2 fused forward & backward)
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/grouped_dynamic_conv.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/qkv_causal_conv1d_silu_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/device/qkv_causal_conv1d_silu_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/qkv_causal_conv1d_silu_bw/device/qkv_causal_conv1d_silu_bw_program_factory.cpp

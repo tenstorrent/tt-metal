@@ -34,6 +34,7 @@
 #include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
+#include "ops/grouped_dynamic_causal_conv_op.hpp"
 #include "ops/layernorm_op.hpp"
 #include "ops/linear_op.hpp"
 #include "ops/losses.hpp"
@@ -164,6 +165,22 @@ void py_module(nb::module_& m) {
             "history: [1, 3, Q+K+V] or [1, 1, 3, Q+K+V], the three rows before the sequence; no gradient.\n"
             "tap0..3: logical volume Q+K+V each (autograd; frozen taps skip the tap-gradient work).\n"
             "Returns (q, k, v) with widths Q, K, V and the input's rank.");
+        py_conv.def(
+            "grouped_dynamic_causal_conv",
+            &ttml::ops::grouped_dynamic_causal_conv,
+            nb::arg("input"),
+            nb::arg("dynamic_kernel"),
+            nb::arg("base_kernel"),
+            nb::arg("block_size"),
+            nb::arg("group_size"),
+            "DFlash 2 grouped dynamic causal convolution (z-lab `_grouped_dynamic_convolve`) with autograd for all\n"
+            "inputs, causal inside independent blocks of block_size rows.\n"
+            "input:   [B, 1, S, C] TILE, S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
+            "padding).\n"
+            "dynamic_kernel: [B, 1, S, K * G], G = C / group_size a multiple of 32; column o * G + g is offset o, "
+            "group g.\n"
+            "base_kernel: [1, 1, K, C], K <= block_size.\n"
+            "Returns [B, 1, S, C].");
         py_conv.def(
             "conv3d",
             [](const autograd::TensorPtr& input,

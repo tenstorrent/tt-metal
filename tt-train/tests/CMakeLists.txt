@@ -83,6 +83,7 @@ set(SOURCES
     ops/softmax_test.cpp
     ops/softmax_backward_op_test.cpp
     ops/silu_op_test.cpp
+    ops/grouped_dynamic_causal_conv_op_test.cpp
     ops/qkv_causal_conv1d_silu_op_test.cpp
     ops/chunk_gated_delta_rule_fw_composite_test.cpp
     ops/sdpa_fw_op_test.cpp
