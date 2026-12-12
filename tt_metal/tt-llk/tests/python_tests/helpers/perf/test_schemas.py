@@ -560,7 +560,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_sfpu": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "approx_mode",
             "clamp_negative",
@@ -582,6 +582,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "scan_chain",
             "stable_sort",
             "tile_cnt",
             "unpack_to_dest",

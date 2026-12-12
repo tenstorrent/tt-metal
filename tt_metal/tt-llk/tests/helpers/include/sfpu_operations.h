@@ -37,6 +37,7 @@
 #include "llk_sfpu/ckernel_sfpu_clamp.h"
 #include "llk_sfpu/ckernel_sfpu_comp.h"
 #include "llk_sfpu/ckernel_sfpu_copy_dest_values.h"
+#include "llk_sfpu/ckernel_sfpu_cumprod.h"
 #include "llk_sfpu/ckernel_sfpu_cumsum.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
 #include "llk_sfpu/ckernel_sfpu_div_int32.h"
@@ -143,6 +144,14 @@
 #endif
 #ifndef RAND_SEED
 #define RAND_SEED 0x12345678u
+#endif
+
+// cumsum / cumprod chain mode, from the SFPU_SCAN_CHAIN template parameter. 0: every tile starts its
+// own column chain (first = true). 1: the tiles of a Dest block form one chain, each continuing the
+// one above it, as ttnn's accumulation kernel passes first = (row == 0) down a column of tiles; only
+// block tile 0 runs first = true.
+#ifndef SFPU_SCAN_CHAIN
+#define SFPU_SCAN_CHAIN 0
 #endif
 
 // Test-only SFPU loop/adapter wrappers (calculate_sqrt_custom, calculate_expm1_cw,
@@ -478,6 +487,11 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         // cumsum_tile_init: records the column-scan add chain in the replay buffer.
         llk_math_eltwise_unary_sfpu_init<OPERATION>(cumsum_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::cumprod)
+    {
+        // cumprod_tile_init: records the column-scan multiply chain in the replay buffer.
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(cumprod_init<APPROX_MODE>);
     }
     else if constexpr (OPERATION == SfpuType::rand)
     {
@@ -908,9 +922,15 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::cumsum)
     {
-        // As cumsum_tile: one whole-tile column scan (RC_custom). first = true clears the carried
-        // column sums, so every tile starts its own chain, as the golden assumes.
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, true /* first */);
+        // As cumsum_tile: one whole-tile column scan (RC_custom). first clears the carried column sums.
+        const bool first = !SFPU_SCAN_CHAIN || dst_index == 0;
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
+    }
+    else if constexpr (OPERATION == SfpuType::cumprod)
+    {
+        // As cumprod_tile: the cumsum tile walk over a multiply chain. first sets the carried products to 1.
+        const bool first = !SFPU_SCAN_CHAIN || dst_index == 0;
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumprod, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
     }
     else if constexpr (OPERATION == SfpuType::rand)
     {
