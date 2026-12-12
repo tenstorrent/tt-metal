@@ -86,6 +86,7 @@ inline constexpr bool PROFILER_VALIDATES_ZONE = false;
 
 constexpr int WALL_CLOCK_HIGH_INDEX = 2;  // WALL_CLOCK_H, the snapshot; 1 is the live half
 constexpr int WALL_CLOCK_LOW_INDEX = 0;
+constexpr int WALL_CLOCK_LIVE_HIGH_INDEX = 1;
 
 volatile tt_l1_ptr uint32_t* profiler_control_buffer =
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(GET_MAILBOX_ADDRESS_DEV(profiler.control_vector));
@@ -152,14 +153,14 @@ static constexpr uint32_t SPSC_MARKER_WORDS = 2;
 // against this word and reaches L1 once per drained batch. 0 is the safe floor.
 [[maybe_unused]] static uint32_t g_head_cache = 0;
 
-// Reading L snapshots the high half into WALL_CLOCK_H and H returns it, so the order is the protocol. Measured on
-// Blackhole (Tensix and DRISC): the snapshot holds only while the H load follows the L load immediately, so these two
-// loads must stay adjacent. Another RISC's L read landing in that gap across a 2^32 boundary puts a marker ~3.2 s in
-// the future, at ~1e-9 per read, which is cheaper than a retry branch here.
+// HIGH then LOW tears when LOW wraps in between. Read HIGH, LOW, HIGH; if HIGH moved, LOW's top bit picks its HIGH.
+// Not the latched WALL_CLOCK_H: it is shared by the RISCs of a core and is not a snapshot of this RISC's LOW read.
 FORCE_INLINE void read_wall_clock(uint32_t& hi, uint32_t& lo) {
     volatile tt_reg_ptr uint32_t* p_reg = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    const uint32_t high = p_reg[WALL_CLOCK_LIVE_HIGH_INDEX];
     lo = p_reg[WALL_CLOCK_LOW_INDEX];
-    hi = p_reg[WALL_CLOCK_HIGH_INDEX];
+    hi = p_reg[WALL_CLOCK_LIVE_HIGH_INDEX];
+    hi -= (hi - high) & (lo >> 31);
 }
 
 FORCE_INLINE void publish_tail() {

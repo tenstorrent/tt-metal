@@ -22,9 +22,8 @@ inline __attribute__((always_inline)) TsDataStamp ts_data_stamp() {
     const uint64_t now = quasar_read_wall_clock_64();
     return {static_cast<uint32_t>(now >> 32) & PROFILER_MARKER_TS_HIGH_MASK, static_cast<uint32_t>(now)};
 #else
-    volatile tt_reg_ptr uint32_t* p_reg = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-    const uint32_t high = p_reg[WALL_CLOCK_HIGH_INDEX];
-    const uint32_t low = p_reg[WALL_CLOCK_LOW_INDEX];
+    uint32_t high, low;
+    read_wall_clock(high, low);
     return {high & PROFILER_MARKER_TS_HIGH_MASK, low};
 #endif
 }
