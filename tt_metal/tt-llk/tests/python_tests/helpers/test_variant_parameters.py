@@ -213,6 +213,18 @@ class ACC_TO_DEST(TemplateParameter):
 
 
 @dataclass
+class RUN_TWICE(TemplateParameter):
+    """``#define RUN_TWICE``: the plain eltwise binary kernel unpacks and runs every multiply twice onto the same Dest tile.
+
+    Without acc_to_dest the second run starts from the product of the first, so only a non-accumulating phase 0 gives
+    the plain product again; a phase 0 that is skipped accumulates onto it.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define RUN_TWICE"
+
+
+@dataclass
 class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
     """``#define ELTWISE_BCAST_HIFI_INIT <broadcast type>``: the binary SFPU kernel runs a Float32 HiFi3 Elwmul broadcast init after its SFPU init.
 

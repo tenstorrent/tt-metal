@@ -501,3 +501,46 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
         1,
         dest_acc=dest_acc,
     )
+
+
+# The kernel runs datacopy, binary init and the multiplies once per loop, so with loop_factor 2 the second pass starts from the
+# Dest the first pass left, with init format equal to the data format.
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=[DestSync.Half],
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_run_twice_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        2,
+        dest_acc=dest_acc,
+    )

@@ -30,6 +30,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -53,6 +54,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
     REUSE_DEST_TYPE,
+    RUN_TWICE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -255,6 +257,7 @@ def test_eltwise_binary(
     *,
     is_perf=False,
     perf_report=None,
+    run_twice=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
@@ -336,7 +339,8 @@ def test_eltwise_binary(
             # the perf CSV carries the same columns as the other eltwise binary families.
             BROADCAST_TYPE(BroadcastType.None_),
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-        ],
+        ]
+        + ([compile_only(RUN_TWICE())] if run_twice else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
@@ -485,4 +489,45 @@ def test_eltwise_binary_dest_depth_quasar(
         False,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# The packer clears Dest after every pack, so a multiply that starts from Dest the previous run left is not reached by the
+# other ids. With RUN_TWICE every multiply runs twice onto the same Dest tile, init format equal to the data format, so the
+# second run starts from the product of the first and only a non-accumulating phase 0 gives the plain product again. The
+# phase 0 of a HiFi multiply is issued by the execute only when init chose so, which is what this checks.
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    ],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    input_dimensions=runtime(
+        lambda dest_sync: generate_reduced_input_dimensions(
+            DestAccumulation.Yes, dest_sync
+        )
+    ),
+)
+def test_eltwise_binary_run_twice_quasar(
+    formats,
+    math_fidelity,
+    dest_sync,
+    input_dimensions,
+):
+    """Elwmul with a 32-bit Dest, each multiply run twice onto the same Dest tile, acc_to_dest false."""
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwmul,
+        math_fidelity,
+        dest_sync,
+        DestAccumulation.Yes,
+        input_dimensions,
+        False,
+        (32, 32),
+        False,
+        [PerfRunType.L1_TO_L1],
+        1,
+        run_twice=True,
     )
