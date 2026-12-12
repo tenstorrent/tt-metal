@@ -30,6 +30,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -52,7 +53,9 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
+    REINIT_DECOY_FORMAT,
     REUSE_DEST_TYPE,
+    RUN_TWICE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -260,6 +263,8 @@ def test_eltwise_binary(
     *,
     is_perf=False,
     perf_report=None,
+    run_twice=False,
+    decoy_format=None,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
@@ -341,7 +346,9 @@ def test_eltwise_binary(
             # the perf CSV carries the same columns as the other eltwise binary families.
             BROADCAST_TYPE(BroadcastType.None_),
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-        ],
+        ]
+        + ([compile_only(RUN_TWICE())] if run_twice else [])
+        + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
@@ -422,7 +429,7 @@ ELTWISE_BINARY_LOFI_HIFI4 = [MathFidelity.LoFi, MathFidelity.HiFi4]
     math_fidelity=lambda formats, mathop: [
         fidelity
         for fidelity in get_valid_math_fidelities(formats, mathop)
-        if fidelity in ELTWISE_BINARY_LOFI_HIFI4
+        if fidelity in ELTWISE_BINARY_LOFI_HIFI4 or mathop == MathOperation.Elwmul
     ],
     dest_sync=lambda: quasar_dest_sync_modes(),
     dest_acc=eltwise_binary_dest_acc,
@@ -490,4 +497,94 @@ def test_eltwise_binary_dest_depth_quasar(
         False,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# The packer clears Dest after every pack, so a multiply that starts from Dest the previous run left is not reached by the
+# other ids. With RUN_TWICE every multiply runs twice onto the same Dest tile, init format equal to the data format, so the
+# second run starts from the product of the first and only a non-accumulating phase 0 gives the plain product again. The
+# phase 0 of a HiFi multiply is issued by the execute only when init chose so, which is what this checks.
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    ],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    input_dimensions=runtime(
+        lambda dest_sync: generate_reduced_input_dimensions(
+            DestAccumulation.Yes, dest_sync
+        )
+    ),
+)
+def test_eltwise_binary_run_twice_quasar(
+    formats,
+    math_fidelity,
+    dest_sync,
+    input_dimensions,
+):
+    """Elwmul with a 32-bit Dest, each multiply run twice onto the same Dest tile, acc_to_dest false."""
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwmul,
+        math_fidelity,
+        dest_sync,
+        DestAccumulation.Yes,
+        input_dimensions,
+        False,
+        (32, 32),
+        False,
+        [PerfRunType.L1_TO_L1],
+        1,
+        run_twice=True,
+    )
+
+
+# A re-init after a format change: an init for one format, then the init for the data format, the ALU declared the same way at
+# each (no data goes through the first). The second init has to rewrite the decision the first one stored: Float16_b data after a
+# Float32 init must not issue a phase 0 for a schedule it did not program, and Float32 data after a Float16_b init must.
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    decoy_format=lambda formats: [
+        (
+            DataFormat.Float32
+            if formats.input_format == DataFormat.Float16_b
+            else DataFormat.Float16_b
+        )
+    ],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    input_dimensions=runtime(
+        lambda dest_sync: generate_reduced_input_dimensions(
+            DestAccumulation.Yes, dest_sync
+        )
+    ),
+)
+def test_eltwise_binary_reinit_quasar(
+    formats,
+    decoy_format,
+    math_fidelity,
+    dest_sync,
+    input_dimensions,
+):
+    """Elwmul with a 32-bit Dest, an init for another format before the init of the data format, each multiply run twice."""
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwmul,
+        math_fidelity,
+        dest_sync,
+        DestAccumulation.Yes,
+        input_dimensions,
+        False,
+        (32, 32),
+        False,
+        [PerfRunType.L1_TO_L1],
+        1,
+        run_twice=True,
+        decoy_format=decoy_format,
     )

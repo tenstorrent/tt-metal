@@ -1,0 +1,26 @@
+# One HiFi4 Elwmul init, then for each of two tiles the multiply followed by tanh or gelu. tanh and the approximate gelu record their code into
+# bank-0 replay slots 0 to 2 (gelu 0 to 3) on the math thread on every call, so a multiply schedule that replays phase 0 from
+# those slots computes the second tile from stale Dest. Float32 on both operands gives the full HiFi schedule on
+# the 32-bit Dest; acc_to_dest false makes the multiply issue a non-accumulating first phase.
+# Tolerance 0.05 (the default, as in sfpu_unary_sweep.yaml), not the 0.02 of the exact-Gelu and tanh files: the Quasar approximate Gelu
+# (ckernel_sfpu_gelu.h) is a 6-segment piecewise-linear table, 0.5 * x + LUT(|x|), and its own error against exact gelu reaches about 0.023
+# near x = 0.25, above 0.02 + 0.02 * |y|. The golden models exact gelu. Errors from the stale-Dest bug this file guards are O(1), far above 0.05.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 32], format: Float32}
+  - {name: b, dims: [64, 32], format: Float32}
+  - {name: out, dims: [64, 32], format: Float32, atol: 0.05, rtol: 0.05}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerAB, in0: a, in1: b, math_fidelity: HiFi4, acc_to_dest: false, block_size: [32, 32]}
+      - type: UnarySfpu
+        operation: [Gelu]
+        approximation_mode: [true]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}

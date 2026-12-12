@@ -1,0 +1,24 @@
+# One HiFi3 ROW broadcast Elwmul init and one tanh init, then for each of two tiles the multiply followed by tanh. The
+# broadcast schedule replays its non-accumulating first phase from replay slots and tanh records its code into bank-0 slots
+# 0 to 2 on the math thread, so a schedule that replays from the low slots has its own slots overwritten by tanh's init and
+# computes both tiles from the tanh body. Float32 on both operands gives the full HiFi schedule on the 32-bit Dest;
+# acc_to_dest false makes the multiply replay a non-accumulating first phase.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 32], format: Float32}
+  - {name: b, dims: [64, 32], format: Float32}
+  - {name: out, dims: [64, 32], format: Float32, atol: 0.02, rtol: 0.02}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerAB, in0: a, in1: b, broadcast_type: ROW, math_fidelity: HiFi3, acc_to_dest: false, block_size: [32, 32]}
+      - type: UnarySfpu
+        operation: [Tanh]
+        approximation_mode: [false, true]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}

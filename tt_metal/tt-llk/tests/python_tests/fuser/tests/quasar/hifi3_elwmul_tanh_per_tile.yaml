@@ -1,0 +1,23 @@
+# One HiFi3 Elwmul init, then for each of two tiles the multiply followed by tanh or gelu. tanh and the approximate gelu record their code into
+# bank-0 replay slots 0 to 2 (gelu 0 to 3) on the math thread on every call, so a multiply schedule that replays phase 0 from
+# those slots computes the second tile from stale Dest. Float32 on both operands gives the full HiFi schedule on
+# the 32-bit Dest; acc_to_dest false makes the multiply issue a non-accumulating first phase.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 32], format: Float32}
+  - {name: b, dims: [64, 32], format: Float32}
+  - {name: out, dims: [64, 32], format: Float32, atol: 0.02, rtol: 0.02}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerAB, in0: a, in1: b, math_fidelity: HiFi3, acc_to_dest: false, block_size: [32, 32]}
+      - type: UnarySfpu
+        operation: [Tanh]
+        approximation_mode: [false, true]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}

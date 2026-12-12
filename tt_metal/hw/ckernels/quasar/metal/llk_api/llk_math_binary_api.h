@@ -70,7 +70,7 @@ inline void llk_math_eltwise_binary_init(
  * @tparam src_b_bcast_type: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @tparam is_fp32_dest_acc_en: Unused tparam; only for API compatibility.
  * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls precision of multiplication
- *     when input is Tf32 format. Unused tparam; only for API compatibility.
+ *     when input is Tf32 format. Used only for HiFi, where it must match the value passed to init.
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB.
  *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run.
  * @param dst_index: Tile index into the destination register
@@ -92,7 +92,8 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
 
     WAYPOINT("MBIW");
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        _llk_math_eltwise_binary_<eltwise_binary_type, binary_reuse_dest>(dst_index, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
+            dst_index, ckernel::DEFAULT_TENSOR_SHAPE);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
@@ -106,13 +107,13 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
  * @brief Perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB.
  * SrcA/SrcB contain 1 tile each, and output is 1 tile in the destination register.
  * Derives num_faces from operand_A to support non-default tile dimensions.
- * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>. Unused tparam; only for API
- * compatibility.
+ * @tparam eltwise_binary_type: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>. Used only for HiFi
+ * multiplies.
  * @tparam src_b_bcast_type: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @tparam is_fp32_dest_acc_en: Unused tparam; only for API compatibility.
  * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls precision of multiplication
- *     when input is Tf32 format. Unused tparam; only for API compatibility. Fidelity is programmed by
- *     @ref llk_math_eltwise_binary_init, which runs ELWADD/ELWSUB at LoFi regardless of this value.
+ *     when input is Tf32 format. Fidelity is programmed by @ref llk_math_eltwise_binary_init, which runs ELWADD/ELWSUB
+ *     at LoFi regardless of this value. Used only for HiFi, where it must match the value passed to init.
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB.
  *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run.
  * @param operand_A: Logical dataflow buffer id for input A, used to derive the number of faces
@@ -126,7 +127,7 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     bool is_fp32_dest_acc_en,
-    MathFidelity math_fidelity /*maybe_unused*/,
+    MathFidelity math_fidelity,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void llk_math_eltwise_binary(
     const std::uint32_t operand_A,
@@ -141,7 +142,8 @@ inline void llk_math_eltwise_binary(
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
         const std::uint32_t operand_id = get_operand_id(operand_A);
         const ckernel::TensorShape tensor_shape_A = get_operand_tensor_shape(operand_id);
-        _llk_math_eltwise_binary_<eltwise_binary_type, binary_reuse_dest>(dst_index, tensor_shape_A);
+        constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
+        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(dst_index, tensor_shape_A);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,

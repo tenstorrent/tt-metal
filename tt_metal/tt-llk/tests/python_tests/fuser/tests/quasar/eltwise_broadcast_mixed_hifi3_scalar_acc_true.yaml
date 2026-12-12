@@ -1,0 +1,26 @@
+# Elwmul with SrcA Float16_b and SrcB Float32 at HiFi3, SCALAR broadcast, acc_to_dest true. A narrow SrcA has no phase 1,
+# so the schedule is two phases with the fidelity counter stepped by 2, which the single-format broadcast sweeps never
+# reach. Float16_b x Float32 at HiFi3 is the narrowest pair the parser accepts above LoFi.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16_b}
+  - {name: b, dims: [32, 32], format: Float32}
+  - {name: out, dims: [32, 32], format: Float32}
+
+operations:
+  - dest_sync: SyncFull
+    math:
+      - type: Fpu
+        block_size: [32, 32]
+        in0: a
+        in1: b
+        operation: Elwmul
+        unpacker: UnpackerAB
+        broadcast_type: SCALAR
+        math_fidelity: HiFi3
+        acc_to_dest: true
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}
