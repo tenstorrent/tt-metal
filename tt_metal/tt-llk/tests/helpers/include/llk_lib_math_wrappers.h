@@ -53,11 +53,11 @@ inline void _llk_math_eltwise_binary_init_custom_wrapper_(const std::uint32_t nu
 }
 
 template <EltwiseBinaryType type, MathFidelity math_fidelity>
-inline void _llk_math_bcast_cols_reuse_custom_wrapper_(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape)
+inline void _llk_math_bcast_cols_reuse_custom_wrapper_(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape, const std::uint32_t dst_index = 0)
 {
     static_assert(type == EltwiseBinaryType::ELWSUB, "Wormhole blocked bcast-col reuse supports ELWSUB only");
     static_assert(math_fidelity == MathFidelity::LoFi, "Wormhole ELWSUB supports LoFi only");
-    _llk_math_sub_bcast_cols_reuse_custom_(ct_dim, tensor_shape);
+    _llk_math_sub_bcast_cols_reuse_custom_(ct_dim, tensor_shape, dst_index);
 }
 
 template <
@@ -102,9 +102,9 @@ inline void _llk_math_eltwise_binary_init_custom_wrapper_(const std::uint32_t nu
 }
 
 template <EltwiseBinaryType type, MathFidelity math_fidelity>
-inline void _llk_math_bcast_cols_reuse_custom_wrapper_(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape)
+inline void _llk_math_bcast_cols_reuse_custom_wrapper_(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape, const std::uint32_t dst_index = 0)
 {
-    _llk_math_bcast_cols_reuse_custom_<type, math_fidelity>(ct_dim, tensor_shape);
+    _llk_math_bcast_cols_reuse_custom_<type, math_fidelity>(ct_dim, tensor_shape, dst_index);
 }
 
 template <
