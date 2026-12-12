@@ -227,6 +227,19 @@ class EN_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
+class RESHUFFLE_MASK(TemplateParameter):
+    """The reshuffle_rows row mask, recorded as a perf CSV column.
+
+    The mask is L1 stimulus, so it changes the kernel's cost without changing the build; it emits no code.
+    """
+
+    reshuffle_mask: str = ""
+
+    def convert_to_cpp(self) -> str:
+        return ""
+
+
+@dataclass
 class INP_FLOAT32(TemplateParameter):
     """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
 
