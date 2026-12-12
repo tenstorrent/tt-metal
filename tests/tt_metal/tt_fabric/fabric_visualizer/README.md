@@ -1,7 +1,8 @@
 # Fabric visualizer tests
 
 The tests for the fabric visualizer's components: `common` (code the components share), `manifest` (the file that
-describes a run's fabric) and `capture` (reading a run's router cores into a capture). Each component has two kinds of
+describes a run's fabric), `capture` (reading a run's router cores into a capture) and `decode` (turning a capture
+into typed values). Each component has two kinds of
 tests:
 
 - **Unit tests** need no device. Each component builds its own unit test binary.
@@ -26,6 +27,8 @@ fabric_visualizer/
   capture/
     unit/                      capture's unit tests
     device/                    capture's checks for the device fixtures
+  decode/
+    unit/                      decode's unit tests
 ```
 
 ## Unit tests
@@ -35,6 +38,7 @@ fabric_visualizer/
 | `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
 | `fabric_capture_unit_tests` | `capture/unit/` | Matching a plan to the chips, the capture's files, and its record. |
+| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission, stream registers and `uncredited_at_peer`, and mesh geometry. |
 
 ## Device tests
 
