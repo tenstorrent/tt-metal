@@ -43,7 +43,7 @@ struct NeighborPadAsyncParams {
     // neighbor_pad_async_is_shape_free), and a cache hit then rewrites the
     // size-dependent runtime args. The flag is not an attribute, since where it has no effect
     // the program is the same either way.
-    bool runtime_shapes = false;
+    bool runtime_shape = false;
 
     // Constructor required because GlobalSemaphore is not default constructible
     NeighborPadAsyncParams(
@@ -67,7 +67,7 @@ struct NeighborPadAsyncParams {
         bool using_persistent_buffers = false,
         uint32_t logical_h = 0,
         uint32_t t_front_pad = 0,
-        bool runtime_shapes = false) :
+        bool runtime_shape = false) :
         dim(dim),
         padding_left(padding_left),
         padding_right(padding_right),
@@ -88,7 +88,7 @@ struct NeighborPadAsyncParams {
         using_persistent_buffers(using_persistent_buffers),
         logical_h(logical_h),
         t_front_pad(t_front_pad),
-        runtime_shapes(runtime_shapes) {}
+        runtime_shape(runtime_shape) {}
 
     // Program-cache hash / canonical-key fields
     static constexpr auto attribute_names = std::make_tuple(
