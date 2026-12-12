@@ -37,3 +37,23 @@ No code change, no device job, no FIRST table yet.
 1. CPU: tt-project/t1717/tilerow1717.py: mixed tiles a device by reference length (ref2va layout, both ladders).
 2. Cut in `_denoise`: bounded per-rung cache of host tables by shape_key; tile-row path that does not fall back.
 3. Device job on the first usable box with a ref2va lane (d30u08 once its chips read; else stage c21u08).
+
+## 14:55 PST: hypotheses from the code read (not yet proven), and the 14:50 PST update
+
+- 14:50 PST update (acked): yyz2-d30u08 off (no job, no lock call); ltx-rt tip is 2714361fe8e8 (rebase at
+  landing, no device re-run for that); a one-job before/after pair on a usable box counts, load named;
+  after a landing move the `serve:` line in /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (a
+  .bak-1212<letter> copy first); chain jobs carry CHAIN_BOX/CHAIN_TASK=1717.
+- (a) First step at a new length is about 2x a steady step (5.9 against 2.6 s): looks like one untraced
+  forward, a trace recapture. Places: `warm` false in `_denoise` (P:4855-4864), the block-stack trace key
+  (transformer_minimax_h3.py:712-719: pad_to, tile map used, step selector, sol dense step, rows pins, sdpa
+  fidelity), or `StateTensor.update(..., traced=traced)` on a rebuilt table (utils/tracing.py:28-87).
+  Host table rebuilds are counted in the preamble, not in the first step.
+- (b) The tile-row AdaLN fallback is unlikely to cause 421 -> 714 ms: mixed tiles come only from run
+  boundaries (about ten in a ref2va layout), not from the audio length. Confirm on CPU.
+- (c) 421 -> 714 ms (x1.70; serving's "full H3" request, shape unknown) is most likely a rung crossing
+  (ref2va ladders P:416-433; reference audio adds 80 rows a second). The 10 s 1344x768 first+last+audio
+  request stays on rung 90368 (4x8) from 4.46 to 8.0 s. To settle: ask sulphur which request it was; a CPU
+  table of rungs by reference length and clip shape.
+- Next: read P:4973-5011, the step loop to P:5210, tracing.py:28-87; CPU script tt-project/t1717/tilerow1717.py;
+  rows file in /home/smarton/fasth3/data/t1717/ before 16:10 PST; obligation progress o671.
