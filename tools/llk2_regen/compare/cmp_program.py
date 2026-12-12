@@ -36,7 +36,8 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
                 tile row (e.g. Welford's mean and variance tiles), rows 0 .. valid_rows - 1 of each tile valid (the
                 rest is whatever Dest held); every other input is preloaded whole (all its tiles, the same on every
                 core, never popped): tables, initial states.
-- the caller adds its own compile_args, named_compile_args and defines; the compute config comes from the side.
+- the caller adds its own compile_args, named_compile_args and defines; the compute config comes from the side; a side
+  "compute_rt" list replaces the compute runtime args (ints or plan named-arg names; a real op kernel's own layout).
 """
 from __future__ import annotations
 
@@ -500,6 +501,16 @@ def resolve_kernel(path: str, tt_root: str | None) -> str:
     return path  # let tt-metal resolve it (TT_METAL_KERNEL_PATH / root dir)
 
 
+def compute_rt_args(plan: Plan, side: dict) -> list[int]:
+    """The compute kernel's per-core runtime args: the pattern's, or the side's "compute_rt" list when given (for a
+    real op kernel with its own runtime-arg layout). Its entries are integers or names of the plan's named args
+    (num_blocks, block, num_tiles, ...), e.g. line_reduction's [1, 0, "num_tiles", 0, 1]."""
+    rt = side.get("compute_rt")
+    if rt is None:
+        return list(plan.compute_rt)
+    return [int(plan.named[v]) if isinstance(v, str) else int(v) for v in rt]
+
+
 def build_program(plan: Plan, ins: list, out, side: dict, tt_root: str | None):
     cores = core_list(out.device(), plan.n_cores)
     crs = core_range_set(cores)
@@ -523,7 +534,7 @@ def build_program(plan: Plan, ins: list, out, side: dict, tt_root: str | None):
             args += [t.buffer_address()] + w.words()
         rd[x][y] = args
         wr[x][y] = [out.buffer_address()] + ow.words()[:7]
-        cp[x][y] = list(plan.compute_rt)
+        cp[x][y] = compute_rt_args(plan, side)
 
     reader = ttnn.KernelDescriptor(
         kernel_source=READER,
