@@ -1,25 +1,39 @@
 # Task 1717 notes (audio ref cut 3)
 
-State at 14:40 PST 12-12 (run 6690, after the 3rd compaction): nothing measured, no code change yet.
+State at 15:00 PST 12-12 (run 6690, ends about 16:17 PST). Head: notes only on top of d9649bb06011 (ltx-rt at dispatch).
+No code change, no device job, no FIRST table yet.
 
-## Decided
-- Route to every other FastH3 box is down since 14:16 PST: device jobs go to blx04's galaxy through its broker,
-  in turn after tasks 1709, 1707, 1716 (coordinator update 14:28 PST). One route test before each job:
-  `timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=12 om-f3-gbh02 true`.
-- Driver: tt-project/t1717/drive1717.py = task 1707's driver (/home/smarton/fasth3/private/audio-ref/t1707/drive1707.py)
-  with a third length arm (a65, 6.5 s) and more timers (StateTensor.update, _device_metadata, _row_indices,
-  _assembly_indices, _output_indices, _adaln_segment, transformer forward / prepare_static_sources / release_traces,
-  tilerow_remap fallback).
-- Run script: tt-project/t1717/run1717.sh = /home/smarton/fasth3/data/t1707/run1707b.sh with names changed.
-  Build /home/smarton/fasth3/data/builds/a29b7b89691c, tree /home/smarton/fasth3/data/t1717/tree-<sha>.
-- Measure-first plan (mode ref, one process): a5-s42,a8-s42,a5-s42,a65-s42,a8-s42,a65-s42,anc-s42,anc-s42.
-- Data folder: /home/smarton/fasth3/data/t1717/ (rows file due 16:30 PST).
+## Box finding (why no measure-first job ran yet)
+- Update 14:38 PST: jobs go to om-f3-gbh02 through its broker; blx04 takes no new job.
+- om-f3-gbh02 lane /mnt/sulphur/fasth3 (read 14:52 PST): only `job1599.sh flash` (Flash proof plan), no transformer_ref,
+  no lightx2v-h3-turbo adapters, tree-ba296b215de6 + build-f1d42f712847 only (not d9649bb06011 / build a29b7b89691c),
+  no ref2va cache leaves. A ref2va job there needs: staging (weights, adapter, tree, build, leaves) and a ref mode in the
+  lane's job script (task 1599's files).
+- yyz2-d30u08 lane /mnt/raid/smarton/fasth3-d30u08: complete for ref2va (t1707/job1707.sh, drive1707.py, t1700/tree-d9649bb06011,
+  build-a29b7b89691c, transformer_ref, ref2v adapter). But device open fails: Device 5 eth core 27-25 timeout
+  (task 1707 13:44 PST, task 1712 14:30 and 14:32 PST). Quad told by 1707 (note 04c4368b64789043). Not usable until fixed.
+- yyz2-c21u08 lane /mnt/raid/smarton/fasth3-c21u08: has t1700/tree-d9649bb06011, build-a29b7b89691c, transformer_ref; lacks
+  the ref2v adapter (minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors), the t1707 driver and job script. Held
+  exclusively by Quad task 15765 since 14:29 PST.
+- f201 lane: lacks tree, ref2v adapter, leaves (task 1707's notes, 14:43 PST); its gate said BUSY.
 
-## Where the cost is expected (from the code read so far)
-- pipeline_minimax_h3.py `_denoise` 4708-5252: `shape_key` holds layout.digest(); `_BucketState.holds` keeps one shape
-  per rung, so a new reference length (and a return to an earlier one) rebuilds RoPE tables, AdaLN indices, tile map,
-  assembly and output indices; a rung that is not warm releases the denoise traces and runs untraced first.
+## Code read (subagent report, pipeline_minimax_h3.py = P; verify before building on it)
+- Reference audio = 80 packed rows a second; 4.46-8.0 s all on one rung (86016 quad, 90368 4x8): no rung crossing.
+- `_BucketState` holds one shape_key; `_denoise` rebuilds RoPE tables (P:4893), prepare_static_sources (P:4932), AdaLN
+  indices + tilerow_remap + tsi + assembly_idx (P:4954-4978), `_index_shape_key` block (P:4985) when the key differs.
+  A return to an earlier length rebuilds everything. Traces are kept (warm rung) unless the block-stack trace key changes
+  (transformer_minimax_h3.py:712-719), e.g. tile-row map present or not.
+- tilerow_remap (models/tt_dit/models/transformers/minimax_h3/adaln_tilerow.py) raises above 16 mixed tiles a device:
+  then per-token gather, other trace key. Candidate cause of 421 -> 714 ms. To check on CPU by reference length.
+
+## Driver plan
+- drive1717.py = /home/smarton/fasth3/private/audio-ref/t1707/drive1707.py + arm a65 (6.5 s wav) + timers on
+  _device_metadata, _row_indices, _assembly_indices, _output_indices, _adaln_segment, StateTensor.update,
+  tx.prepare_static_sources, tx.release_traces, forward (seconds, traced, program cache entries before/after),
+  tilerow_remap (with fallback spy); keep log lines with "adaLN tile-row".
+- Plan, mode ref: a5-s42,a8-s42,a5-s42,a65-s42,a8-s42,a65-s42,anc-s42,anc-s42.
 
 ## Next step
-Write the job files, CPU collect check, submit job m1 to blx04's broker in turn, then `ttp note "FIRST: ..."`.
-Obligation o671: progress due by 16:15 PST.
+1. CPU: tt-project/t1717/tilerow1717.py: mixed tiles a device by reference length (ref2va layout, both ladders).
+2. Cut in `_denoise`: bounded per-rung cache of host tables by shape_key; tile-row path that does not fall back.
+3. Device job on the first usable box with a ref2va lane (d30u08 once its chips read; else stage c21u08).
