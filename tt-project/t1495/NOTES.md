@@ -786,3 +786,27 @@ folder (the undo of ledger entry 8478), check it is gone, `ttp machines change c
   close machine change 8478; the end note to Quad; note 3/3; the receipt of o569; `result.json` (done, outcome (1)).
 - yyz2-d30u08: the staged folder of the first attempt (94 G, machine change 8178) stays while Quad's row for the box reads
   busy; a `continue:` follow-up removes it with `bean/clean1495.sh W yyz2-d30u08`.
+
+### End state at 19:10 EST 12-11 (run 6645): the task is done, outcome (1) of Addendum 18
+
+- Answer: arm W (the card's workflow as written, reference feed on, authors' code on CPU, seed 43) dips (D 6 px) and loses
+  the background (sign-window flicker 2.70; the camera pushes in and cuts the shop sign off): it reads 'as ours', so the
+  behaviour is the recipe's own on this draw. Arm N is not rendered; whether the authors' code without the feed dips is not
+  known. No product change, no compare job, no device job. The full answer is run 6645's hand-off message
+  (drafted in `/home/smarton/fasth3/data/t1495/tmp/end6645/msg.md`).
+- Kept on blx04: `/home/smarton/fasth3/data/t1495/W/out` (all 243 final frames and the records, equal to the box's by
+  sha256; `W/KEPT.txt` lists them, `W/CLIP` is written), and the clips, rows and crops in
+  `/home/smarton/fasth3/private/head-dip/t1495/`. Not fetched and gone with the box folder: the saved forward states, the
+  pass-1 result, the upscaler output and the final latent (about 0.9 GB; `fetch1495k2` was stopped with none of the three
+  latents complete, the partial files deleted).
+- yyz2-d26u08: `bean/end-d26u08.sh` (commit b9a8e6a901c7) ran at 19:04 EST: Quad's row free, no tray soak, no process of
+  ours; `/home/smarton/fasth3-d26u08/cpu1495` removed (STATE gone), machine change 8478 closed, Quad told (note
+  3244dec6464912d6). Marker: `W/clean-yyz2-d26u08.done`. The first two tries got ssh rc 255 (route down for about a minute).
+- yyz2-d30u08: the idle staged folder of the first attempt (`/mnt/raid/smarton/fasth3-t1495`, 94 G, machine change 8178,
+  ends 12-17 13:42 EST) is NOT removed: Quad's row for the box reads busy (#11663 tray-test). Follow-up in the hand-off:
+  once the row reads free, `tt-project/t1495/bean/clean1495.sh W yyz2-d30u08`.
+- Notes 1/3 to 3/3 headed 'ROWS head-dip authors-cpu' are sent; the receipt of o569 is recorded.
+- Scratch removed: `W/rows/W-s43.yuv`, `tmp/look6645`, two rate files in /tmp. Stale markers kept as history: `W/FAILED`,
+  `W/EXIT`, `N/FAILED`, `N/EXIT` (arm N never started a render).
+- Proposal left to the coordinator (not ordered by the rule): arm N at seed 43 and the feed at a second seed, each about
+  28 h on 24 CPU cores.
