@@ -31,6 +31,7 @@ import { CaptureLoadError, loadCapture } from "../../../../../tt_metal/fabric/de
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").Router} Router
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").RouterActivity} RouterActivity
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").RouterReadStatus} RouterReadStatus
+ * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").RouterVc} RouterVc
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").SenderChannel} SenderChannel
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").StreamReg} StreamReg
  * @typedef {import("../../../../../tt_metal/fabric/debug/visualizer/ui/js/decoded_types.js").StreamRole} StreamRole
@@ -91,7 +92,7 @@ function makeActiveRead(value, at = 0x100, tNs = 1000) {
  *   peerPath?: string | null;
  *   crossHost?: boolean;
  *   withChannels?: boolean;
- *   liveDownstreams?: { vc0: EthChanDirections[]; vc1: EthChanDirections[] } | null;
+ *   liveDownstreams?: (EthChanDirections[] | null)[] | null;
  * }} options
  * @returns {Router}
  */
@@ -102,91 +103,112 @@ function makeRouterManifest({
     peerPath = null,
     crossHost = false,
     withChannels = true,
-    liveDownstreams = { vc0: ["east"], vc1: [] },
+    liveDownstreams = [["east"], []],
 }) {
-    /** @type {SenderChannel[][]} */
-    const senders = withChannels
-        ? [[
-            {
-                status: "active",
-                serviced_by_eriscs: [0],
-                producer: "worker",
-                ring_buffer: makeL1Def(0x4000, 2, 64, "LowLatencyPacketHeaderT<0>"),
-                fields: [{
-                    is_injection_channel: true,
-                    first_level_ack: true,
-                    injection_min_free_slots: null,
-                    free_slots: makeStreamRegDef(0, "sender_free_slots"),
-                    producer_credit_return_noc: 0,
-                    producer_credit_return_cmd_buf: "wr_cmd_buf",
-                    connection: makeL1Def(0x4100, 1, 4, "ConnectionValue"),
-                    conn_info: makeL1Def(0x4200, 1, 32, "EDMChannelWorkerLocationInfo"),
-                    buffer_index_sem: makeL1Def(0x4300, 1, 16, "SenderChannelProducerCursor"),
-                    static_connection: false,
-                    live_check_skip: false,
-                }],
-            },
-            {
-                status: "active",
-                serviced_by_eriscs: [0],
-                producer: { kind: "sibling_router", router: "M0/C0/N0" },
-                ring_buffer: null,
-                fields: [{
-                    is_injection_channel: false,
-                    first_level_ack: false,
-                    injection_min_free_slots: null,
-                    free_slots: null,
-                    producer_credit_return_noc: 0,
-                    producer_credit_return_cmd_buf: "wr_cmd_buf",
-                    connection: null,
-                    conn_info: null,
-                    buffer_index_sem: null,
-                    static_connection: true,
-                    live_check_skip: false,
-                }],
-            },
-        ]]
-        : [];
-    /** @type {ReceiverChannel[][]} */
-    const receivers = withChannels
-        ? [[{
+    /** @type {SenderChannel[]} */
+    const vc0Senders = [
+        {
             status: "active",
             serviced_by_eriscs: [0],
-            forwards_on_vc: [0, null, 1],
-            ring_buffer: makeL1Def(0x5000, 2, 64, "LowLatencyPacketHeaderT<0>"),
-            peer_receiver_slots: [{ base_address: 0x5000, num_slots: 2 }],
+            producer: "worker",
+            ring_buffer: makeL1Def(0x4000, 2, 64, "LowLatencyPacketHeaderT<0>"),
             fields: [{
-                forwarding_disabled: false,
-                intermesh_ingress: null,
-                forward_noc: 0,
-                forward_data_cmd_buf: "wr_cmd_buf",
-                forward_sync_cmd_buf: "wr_reg_cmd_buf",
-                downstream_sender_num_slots: 8,
-                local_write_noc: 1,
-                local_write_cmd_buf: "wr_cmd_buf",
-                pkts_sent: makeStreamRegDef(1, "receiver_pkts_sent"),
-                completion_group_size: 4,
-                num_trids: 8,
-                trid_start: 1,
+                is_injection_channel: true,
+                free_slots: makeStreamRegDef(0, "sender_free_slots"),
+                producer_credit_return_noc: 0,
+                producer_credit_return_cmd_buf: "wr_cmd_buf",
+                connection: makeL1Def(0x4100, 1, 4, "ConnectionValue"),
+                conn_info: makeL1Def(0x4200, 1, 32, "EDMChannelWorkerLocationInfo"),
+                buffer_index_sem: makeL1Def(0x4300, 1, 16, "SenderChannelProducerCursor"),
+                static_connection: false,
+                live_check_skip: false,
             }],
-        }]]
-        : [];
-    /** @type {DownstreamEdge[][]} */
-    const edges = withChannels
-        ? [[{
-            number: 0,
-            downstream_channel: "M0/C0/E0/channels/senders/vc0/ch0",
-            through_tensix_mux: true,
+        },
+        {
+            status: "active",
+            serviced_by_eriscs: [0],
+            producer: { kind: "sibling_router", router: "M0/C0/N0" },
+            ring_buffer: null,
             fields: [{
-                free_slots: makeStreamRegDef(2, "downstream_free_slots"),
-                teardown_sem: null,
-                landing_ring_buffer_base: 0x4000,
-                landing_noc_x: 9,
-                landing_noc_y: 4,
-                landing_connection: 0x4100,
-                landing_conn_info: 0x4200,
+                is_injection_channel: false,
+                free_slots: null,
+                producer_credit_return_noc: 0,
+                producer_credit_return_cmd_buf: "wr_cmd_buf",
+                connection: null,
+                conn_info: null,
+                buffer_index_sem: null,
+                static_connection: true,
+                live_check_skip: false,
             }],
-        }]]
+        },
+    ];
+    /** @type {ReceiverChannel[]} */
+    const vc0Receivers = [{
+        status: "active",
+        serviced_by_eriscs: [0],
+        forwards_on_vc: [0, null, 1],
+        ring_buffer: makeL1Def(0x5000, 2, 64, "LowLatencyPacketHeaderT<0>"),
+        peer_receiver_slots: [{ base_address: 0x5000, num_slots: 2 }],
+        fields: [{
+            intermesh_ingress: null,
+            forward_noc: 0,
+            forward_data_cmd_buf: "wr_cmd_buf",
+            forward_sync_cmd_buf: "wr_reg_cmd_buf",
+            local_write_noc: 1,
+            local_write_cmd_buf: "wr_cmd_buf",
+            pkts_sent: makeStreamRegDef(1, "receiver_pkts_sent"),
+            completion_group_size: 4,
+            num_trids: 8,
+            trid_start: 1,
+        }],
+    }];
+    /** @type {DownstreamEdge[]} */
+    const vc0Edges = [{
+        number: 0,
+        downstream_channel: "M0/C0/E0/vcs/vc0/senders/ch0",
+        through_tensix_mux: true,
+        fields: [{
+            free_slots: makeStreamRegDef(2, "downstream_free_slots"),
+            teardown_sem: null,
+            landing_ring_buffer_base: 0x4000,
+            landing_noc_x: 9,
+            landing_noc_y: 4,
+            landing_connection: 0x4100,
+            landing_conn_info: 0x4200,
+        }],
+    }];
+    /** @type {RouterVc[]} */
+    const vcs = withChannels
+        ? [
+            {
+                senders: vc0Senders,
+                receivers: vc0Receivers,
+                intra_chip_downstream_edges: vc0Edges,
+                live_downstreams: liveDownstreams?.[0] ?? null,
+                fields: [{
+                    first_level_ack: true,
+                    injection_min_free_slots: null,
+                    forwarding_disabled: false,
+                    downstream_sender_num_slots: 8,
+                    opens_downstream_connections: true,
+                    downstream_edm_size: 8,
+                }],
+            },
+            {
+                senders: [],
+                receivers: [],
+                intra_chip_downstream_edges: [],
+                live_downstreams: liveDownstreams?.[1] ?? null,
+                fields: [{
+                    first_level_ack: false,
+                    injection_min_free_slots: null,
+                    forwarding_disabled: false,
+                    downstream_sender_num_slots: 8,
+                    opens_downstream_connections: false,
+                    downstream_edm_size: 0,
+                }],
+            },
+        ]
         : [];
     return {
         key: { direction, routing_plane: routingPlane },
@@ -202,25 +224,19 @@ function makeRouterManifest({
             edge_capability: "intramesh_cardinal",
             dispatch_link: false,
         },
-        shape: {
-            num_active_eriscs: 1,
-            channel_trimming_overrides_applied: false,
-            has_tensix_extension: false,
-        },
+        channel_trimming_overrides_applied: false,
         eriscs: [{
             processor: "riscv_0",
             physical_erisc: 0,
             opt_level: "o3",
         }],
-        live_downstreams: liveDownstreams,
         credit_counters: {
             to_sender_ack: makeL1Def(0x6000, 1, 4, "uint32_t", true),
             to_sender_completion: makeL1Def(0x6100, 1, 4, "uint32_t", true),
             receiver_ack: makeL1Def(0x6200, 1, 4, "uint32_t", false),
             receiver_completion: makeL1Def(0x6300, 1, 4, "uint32_t", false),
         },
-        channels: { senders, receivers },
-        intra_chip_downstream_edges: edges,
+        vcs,
         leftover_l1: null,
         fields: [{
             edm_status: null,
@@ -233,6 +249,7 @@ function makeRouterManifest({
             retrain_sync: null,
             notify_worker_src: null,
             my_direction: direction,
+            has_tensix_extension: false,
             wait_for_host_signal: false,
             idle_context_switching: false,
             context_switch_interval: 0,
@@ -253,8 +270,6 @@ function makeRouterManifest({
             local_handshake_master: true,
             handshake_enabled: true,
             context_switch_enabled: false,
-            opens_vc0_downstream_connections: true,
-            opens_vc1_downstream_connections: false,
             teardown_check_iterations: 16,
             telemetry_stats_mask: 0,
             telemetry_enabled: false,
@@ -265,8 +280,6 @@ function makeRouterManifest({
             intermesh_router: false,
             intermesh_edge: false,
             intramesh_edge: true,
-            vc0_downstream_edm_size: 8,
-            vc1_downstream_edm_size: 0,
             mesh_x_size: 2,
             mesh_y_size: 1,
         }],
@@ -335,7 +348,7 @@ function makeDecodedFile({
     /** @type {Record<string, DecodedRegion>} */
     const regions = localChipId === 0
         ? {
-            "channels/senders/vc0/ch0/fields/erisc0/free_slots": makeActiveRead({
+            "vcs/vc0/senders/ch0/fields/erisc0/free_slots": makeActiveRead({
                 kind: "stream_count",
                 raw: 0x8006,
                 count: 6,
@@ -343,11 +356,11 @@ function makeDecodedFile({
                 depth: 8,
                 detail: { kind: "sender_free_slots_detail", unsent: 2 },
             }),
-            "channels/senders/vc0/ch0/fields/erisc0/connection": makeActiveRead({
+            "vcs/vc0/senders/ch0/fields/erisc0/connection": makeActiveRead({
                 kind: "l1_elements",
                 elements: ["open_connection_value"],
             }),
-            "channels/senders/vc0/ch0/fields/erisc0/conn_info": makeActiveRead({
+            "vcs/vc0/senders/ch0/fields/erisc0/conn_info": makeActiveRead({
                 kind: "l1_elements",
                 elements: [{
                     kind: "edm_channel_worker_location_info",
@@ -369,7 +382,7 @@ function makeDecodedFile({
                     align_pad_11: 0,
                 }],
             }),
-            "channels/senders/vc0/ch0/fields/erisc0/buffer_index_sem": makeActiveRead({
+            "vcs/vc0/senders/ch0/fields/erisc0/buffer_index_sem": makeActiveRead({
                 kind: "l1_elements",
                 elements: [{
                     kind: "sender_channel_producer_cursor",
@@ -379,7 +392,7 @@ function makeDecodedFile({
                     align_pad_1: 0,
                 }],
             }),
-            "channels/senders/vc0/ch0/ring_buffer": makeActiveRead({
+            "vcs/vc0/senders/ch0/ring_buffer": makeActiveRead({
                 kind: "l1_elements",
                 elements: [
                     {
@@ -400,7 +413,7 @@ function makeDecodedFile({
                     },
                 ],
             }),
-            "channels/receivers/vc0/ch0/fields/erisc0/pkts_sent": makeActiveRead({
+            "vcs/vc0/receivers/ch0/fields/erisc0/pkts_sent": makeActiveRead({
                 kind: "stream_count",
                 raw: 7,
                 count: 7,
@@ -408,7 +421,7 @@ function makeDecodedFile({
                 depth: 8,
                 detail: { kind: "receiver_pkts_sent_detail", credit_mode: "completion" },
             }),
-            "intra_chip_downstream_edges/vc0/edge0/fields/erisc0/free_slots": makeActiveRead({
+            "vcs/vc0/intra_chip_downstream_edges/edge0/fields/erisc0/free_slots": makeActiveRead({
                 kind: "stream_count",
                 raw: 5,
                 count: 5,
@@ -466,9 +479,12 @@ function makeDecodedFile({
         },
         field_categories: {
             router: { handshake: "lifecycle", code_profiling: "diagnostics" },
+            vc: {
+                first_level_ack: "kernel_params",
+                forwarding_disabled: "kernel_params",
+            },
             sender_channel: {
                 is_injection_channel: "kernel_params",
-                first_level_ack: "kernel_params",
                 free_slots: "flow_control",
                 connection: "control_info",
                 conn_info: "control_info",
@@ -477,7 +493,6 @@ function makeDecodedFile({
             receiver_channel: {
                 pkts_sent: "flow_control",
                 completion_group_size: "kernel_params",
-                forwarding_disabled: "kernel_params",
             },
             downstream_edge: { free_slots: "flow_control" },
         },
@@ -502,28 +517,37 @@ function makeDecodedFile({
                     fabric_config: "fabric_2d",
                     reliability_mode: "strict_system_health_setup_mode",
                     num_routing_planes: 1,
-                    tensix_config: "disabled",
-                    udm_mode: "disabled",
+                    fabric_tensix_config: "disabled",
+                    fabric_udm_mode: "disabled",
                     fabric_manager: "default",
                     router_config: {
                         max_packet_payload_size_bytes: 4064,
                     },
+                    mesh_id: 0,
+                    host_rank: mpiRank,
                 },
                 topology: "mesh",
-                is_2d_routing: true,
+                routing: { kind: "routing2d", route_buffer_size: 32 },
                 packet_header: "LowLatencyPacketHeaderT<0>",
                 packet_header_size_bytes: 32,
                 max_payload_size_bytes: 4064,
                 channel_buffer_size_bytes: 4096,
-                routing_2d_route_buffer_size: null,
-                routing_1d_extension_words: null,
                 multi_txq: false,
                 host_clears: [],
                 intermesh_vc: {
                     mode: "disabled",
                     requires_vc1: false,
+                    requires_vc1_full_mesh: false,
+                    requires_vc1_mesh_pass_through: false,
                     requires_vc2: false,
+                    requires_host_rdma: false,
+                    vc2_forwards: false,
                     intermesh_vc_disabled: true,
+                },
+                credit_transport: {
+                    vc0_uses_counters: true,
+                    vc1_uses_counters: false,
+                    vc2_uses_counters: false,
                 },
             },
             arch: {
@@ -553,9 +577,7 @@ function makeDecodedFile({
                 mesh_id: 0,
                 shape: [1, 2],
                 torus: { x: false, y: false },
-                express_routing: false,
-                express_axis: null,
-                credit_transport: [{ vc: 0, backing: "l1_counter" }],
+                express_axis: "none",
                 chips: [
                     { chip_id: 0, mesh_coord: [0, 0], host_rank: 0, local: localChip0 },
                     { chip_id: 1, mesh_coord: [0, 1], host_rank: 1, local: localChip1 },
@@ -596,7 +618,7 @@ function makeDecodedFile({
                             {
                                 uncredited_at_peer: {
                                     value: 1,
-                                    producer_edge: "M0/C0/N0/intra_chip_downstream_edges/vc0/edge0",
+                                    producer_edge: "M0/C0/N0/vcs/vc0/intra_chip_downstream_edges/edge0",
                                     producer_uncredited: 3,
                                     unsent: 2,
                                     read_apart_ns: 450,
@@ -610,7 +632,7 @@ function makeDecodedFile({
                     telemetry: { written: { bandwidth: false, erisc: [] } },
                     header_slots: localChipId === 0
                         ? {
-                            "channels/senders/vc0/ch0/ring_buffer": {
+                            "vcs/vc0/senders/ch0/ring_buffer": {
                                 slots: [
                                     { written: false, path: null },
                                     {
@@ -797,7 +819,7 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     assert.equal(sender.producerCursor?.write_counter, 12);
     assert.deepEqual(sender.uncreditedAtPeer, {
         value: 1,
-        producer_edge: "M0/C0/N0/intra_chip_downstream_edges/vc0/edge0",
+        producer_edge: "M0/C0/N0/vcs/vc0/intra_chip_downstream_edges/edge0",
         producer_uncredited: 3,
         unsent: 2,
         read_apart_ns: 450,
@@ -822,12 +844,25 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     assert.ok(receiver.packetsSent && typeof receiver.packetsSent.detail !== "string" && receiver.packetsSent.detail.kind === "receiver_pkts_sent_detail");
     assert.equal(receiver.packetsSent.detail.credit_mode, "completion");
 
-    // Edge preserves throughTensixMux and freeSlots StreamCount.
+    // Edge preserves throughTensixMux, parsed downstream channel path, and freeSlots StreamCount.
     assert.equal(routerE0.edges.length, 1);
+    assert.deepEqual(routerE0.edges[0].downstream, {
+        routerPath: "M0/C0/E0",
+        vc: "vc0",
+        name: "ch0",
+        path: "M0/C0/E0/vcs/vc0/senders/ch0",
+    });
     assert.equal(routerE0.edges[0].throughTensixMux, true);
     assert.equal(routerE0.edges[0].freeSlots?.count, 5);
     assert.ok(routerE0.edges[0].freeSlots && typeof routerE0.edges[0].freeSlots.detail !== "string" && routerE0.edges[0].freeSlots.detail.kind === "downstream_free_slots_detail");
     assert.equal(routerE0.edges[0].freeSlots.detail.uncredited, 3);
+    // VC fields are categorized and exposed per VC.
+    assert.deepEqual(routerE0.vcFields.vc0.erisc0.first_level_ack, {
+        name: "first_level_ack",
+        category: "kernel_params",
+        kind: "flag",
+        value: true,
+    });
 
     // Coverage, findings, and discovery skipped cores matched to routers.
     assert.deepEqual(model.coverage, {

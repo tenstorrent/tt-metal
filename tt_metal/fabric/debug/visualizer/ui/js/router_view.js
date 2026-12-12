@@ -247,6 +247,7 @@ function renderVcs(model, router, callbacks) {
         return element("section", { className: "router-section vc-block" },
             element("div", { className: "vc-head" }, element("h3", {}, vc.toUpperCase()),
                 element("span", {}, `${formatCount(senders.length, "sender")}, ${formatCount(receivers.length, "receiver")}`)),
+            router.vcFields[vc] ? renderChannelFields(router.vcFields[vc], "VC fields") : null,
             element("div", { className: "vc-columns" },
                 element("div", { className: "vc-column" }, element("p", { className: "column-title" }, `Senders · out to ${peerPath}`),
                     senders.length ? senders.map((channel) => renderSender(model, router, channel, callbacks))
@@ -608,11 +609,11 @@ function describeSlotHeader(slotHeader) {
     return `last header: ${header.noc_send_type}, ${header.payload_size_bytes.toLocaleString("en-US")} B payload${destination ? `, to ${destination}` : ""}`;
 }
 
-/** @param {FieldsByErisc} fieldsByErisc @returns {HTMLDetailsElement | null} */
-function renderChannelFields(fieldsByErisc) {
+/** @param {FieldsByErisc} fieldsByErisc @param {string} [label] @returns {HTMLDetailsElement | null} */
+function renderChannelFields(fieldsByErisc, label = "All fields") {
     const count = new Set(Object.values(fieldsByErisc).flatMap((fields) => Object.keys(fields))).size;
     if (!count) return null;
-    return element("details", { className: "field-group" }, element("summary", {}, "All fields", element("span", { className: "faint" }, ` · ${count}`)),
+    return element("details", { className: "field-group" }, element("summary", {}, label, element("span", { className: "faint" }, ` · ${count}`)),
         renderFieldTable(fieldsByErisc));
 }
 

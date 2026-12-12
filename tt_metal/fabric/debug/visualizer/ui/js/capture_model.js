@@ -14,10 +14,9 @@
  * @typedef {import("./decoded_types.js").Chip} Chip
  * @typedef {import("./decoded_types.js").ChipAnalysis} ChipAnalysis
  * @typedef {import("./decoded_types.js").CreditCounterArray} CreditCounterArray
+ * @typedef {import("./decoded_types.js").CreditTransportPlan} CreditTransportPlan
  * @typedef {import("./decoded_types.js").DecodedFile} DecodedFile
  * @typedef {import("./decoded_types.js").DecodedRouterData} DecodedRouterData
- * @typedef {import("./decoded_types.js").DownstreamArrayVc} DownstreamArrayVc
- * @typedef {import("./decoded_types.js").DownstreamEdge} DownstreamEdge
  * @typedef {import("./decoded_types.js").EthChanDirections} EthChanDirections
  * @typedef {import("./decoded_types.js").FieldCategory} FieldCategory
  * @typedef {import("./decoded_types.js").FieldsOwner} FieldsOwner
@@ -25,9 +24,9 @@
  * @typedef {import("./decoded_types.js").L1} L1
  * @typedef {import("./decoded_types.js").LocalChip} LocalChip
  * @typedef {import("./decoded_types.js").Mesh} Mesh
- * @typedef {import("./decoded_types.js").ReceiverChannel} ReceiverChannel
  * @typedef {import("./decoded_types.js").Router} Router
  * @typedef {import("./decoded_types.js").RouterActivity} RouterActivity
+ * @typedef {import("./decoded_types.js").RouterVc} RouterVc
  * @typedef {import("./decoded_types.js").SenderChannel} SenderChannel
  * @typedef {import("./decoded_types.js").StreamReg} StreamReg
  *
@@ -153,7 +152,6 @@ function readFirstL1String(region) {
 
 /**
  * Live downstream directions on `vc`, or null in 1D where `liveDirectionsByVc` is null.
- * Uses `Object.hasOwn` rather than hardcoding `DownstreamArrayVc` members so adding another VC in C++ works automatically.
  * @param {RouterModel} router
  * @param {string} vc
  * @returns {EthChanDirections[] | null}
@@ -161,7 +159,7 @@ function readFirstL1String(region) {
 export function liveDirectionsOnVc(router, vc) {
     if (router.liveDirectionsByVc === null) return null;
     if (!Object.hasOwn(router.liveDirectionsByVc, vc)) return [];
-    return router.liveDirectionsByVc[/** @type {DownstreamArrayVc} */ (vc)];
+    return router.liveDirectionsByVc[vc];
 }
 
 // ---------- Model construction ----------
@@ -185,7 +183,7 @@ export function buildCaptureModel(loadedCapture) {
         const { manifest, decoded, field_categories: fieldCategories } = rank.decoded;
         for (const meshData of manifest.meshes) {
             const meshId = `M${meshData.mesh_id}`;
-            if (!meshes.has(meshId)) meshes.set(meshId, createMesh(meshId, meshData));
+            if (!meshes.has(meshId)) meshes.set(meshId, createMesh(meshId, meshData, manifest.fabric.credit_transport));
             const mesh = /** @type {MeshModel} */ (meshes.get(meshId));
             for (const chipData of meshData.chips) {
                 const chipId = `C${chipData.chip_id}`;
@@ -335,11 +333,25 @@ function findFirstStreamRegRegion(fieldsByErisc, name) {
 // ---------- Meshes and chips ----------
 
 /**
+ * @param {CreditTransportPlan} creditTransport
+ * @returns {Set<string>}
+ */
+function counterCreditVcsFromPlan(creditTransport) {
+    /** @type {Set<string>} */
+    const vcs = new Set();
+    if (creditTransport.vc0_uses_counters) vcs.add("vc0");
+    if (creditTransport.vc1_uses_counters) vcs.add("vc1");
+    if (creditTransport.vc2_uses_counters) vcs.add("vc2");
+    return vcs;
+}
+
+/**
  * @param {string} meshId
  * @param {Mesh} meshData
+ * @param {CreditTransportPlan} creditTransport
  * @returns {MeshModel}
  */
-function createMesh(meshId, meshData) {
+function createMesh(meshId, meshData, creditTransport) {
     const [rows = 0, columns = 0] = meshData.shape;
     return {
         id: meshId,
@@ -349,11 +361,7 @@ function createMesh(meshId, meshData) {
         columns,
         torus: meshData.torus,
         // Which VCs carry their sender credits in L1 counters, rather than stream registers.
-        counterCreditVcs: new Set(
-            (meshData.credit_transport ?? [])
-                .filter((transport) => transport.backing === "l1_counter")
-                .map((transport) => `vc${transport.vc}`),
-        ),
+        counterCreditVcs: counterCreditVcsFromPlan(creditTransport),
         chips: [],
         chipGrid: [],
     };
@@ -445,9 +453,10 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
     }
 
     const creditCounters = describeCreditCounters(data.credit_counters, decodedRouter);
-    const senders = describeSenderChannels(data.channels.senders, fieldCategories.sender_channel, decodedRouter, regionAnalyses);
-    const receivers = describeReceiverChannels(data.channels.receivers, fieldCategories.receiver_channel, decodedRouter, regionAnalyses);
-    const edges = describeEdges(data.intra_chip_downstream_edges, fieldCategories.downstream_edge, decodedRouter, regionAnalyses);
+    const senders = describeSenderChannels(data.vcs, fieldCategories.sender_channel, decodedRouter, regionAnalyses);
+    const receivers = describeReceiverChannels(data.vcs, fieldCategories.receiver_channel, decodedRouter, regionAnalyses);
+    const edges = describeEdges(data.vcs, fieldCategories.downstream_edge, decodedRouter, regionAnalyses);
+    const vcFields = describeVcFields(data.vcs, fieldCategories.vc, decodedRouter, regionAnalyses);
     const vcs = [...new Set([...senders, ...receivers].map((channel) => channel.vc))].sort(compareNumbered);
 
     /** @type {RouterModel} */
@@ -472,9 +481,10 @@ function createRouter(chip, routerName, routerPath, direction, data, decodedRout
                 dispatchLink: data.link.dispatch_link,
             }
             : null,
-        numActiveEriscs: data.shape.num_active_eriscs,
+        numActiveEriscs: data.eriscs.length,
         eriscs: data.eriscs.map((facts, index) => ({ name: `erisc${index}`, facts })),
-        liveDirectionsByVc: data.live_downstreams,
+        liveDirectionsByVc: describeLiveDirectionsByVc(data.vcs),
+        vcFields,
         fields: describeFieldsByErisc(data.fields, fieldCategories.router, "", decodedRouter, regionAnalyses),
         l1Areas,
         capture: analysis?.capture ?? null,
@@ -519,24 +529,61 @@ function describeCreditCounters(counters, decodedRouter) {
 
 // ---------- Channels and edges ----------
 
+/**
+ * Per-VC live downstream directions keyed by `vcN`, or null when no VC carries a downstream array (1D).
+ * @param {RouterVc[]} vcs
+ * @returns {Record<string, EthChanDirections[]> | null}
+ */
+function describeLiveDirectionsByVc(vcs) {
+    /** @type {Record<string, EthChanDirections[]>} */
+    const byVc = {};
+    let any = false;
+    for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
+        const directions = vcs[vcIndex].live_downstreams;
+        if (directions === null) continue;
+        byVc[`vc${vcIndex}`] = directions;
+        any = true;
+    }
+    return any ? byVc : null;
+}
+
+/**
+ * Per-VC fields keyed by `vcN`.
+ * @param {RouterVc[]} vcs
+ * @param {Record<string, FieldCategory>} categories
+ * @param {DecodedRouterData | null} decodedRouter
+ * @param {Map<string, RegionAnalysis>} regionAnalyses
+ * @returns {Record<string, FieldsByErisc>}
+ */
+function describeVcFields(vcs, categories, decodedRouter, regionAnalyses) {
+    /** @type {Record<string, FieldsByErisc>} */
+    const byVc = {};
+    for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
+        const vc = `vc${vcIndex}`;
+        byVc[vc] = describeFieldsByErisc(vcs[vcIndex].fields, categories, `vcs/${vc}`, decodedRouter, regionAnalyses);
+    }
+    return byVc;
+}
+
 // Every sender channel, in VC then channel order: the order of the router's compact index.
 /**
- * @param {SenderChannel[][]} sendersByVc
+ * @param {RouterVc[]} vcs
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
  * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {SenderChannelModel[]}
  */
-function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAnalyses) {
+function describeSenderChannels(vcs, categories, decodedRouter, regionAnalyses) {
     /** @type {SenderChannelModel[]} */
     const channels = [];
-    for (let vcIndex = 0; vcIndex < sendersByVc.length; vcIndex++) {
+    for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
         const vc = `vc${vcIndex}`;
-        const vcSenders = sendersByVc[vcIndex];
-        for (let chIndex = 0; chIndex < vcSenders.length; chIndex++) {
-            const data = vcSenders[chIndex];
+        const vcData = vcs[vcIndex];
+        const vcFirstLevelAck = vcData.fields.some((eriscFields) => eriscFields.first_level_ack === true);
+        for (let chIndex = 0; chIndex < vcData.senders.length; chIndex++) {
+            const data = vcData.senders[chIndex];
             const name = `ch${chIndex}`;
-            const channelPath = `channels/senders/${vc}/${name}`;
+            const channelPath = `vcs/${vc}/senders/${name}`;
             const ringBufferPath = `${channelPath}/ring_buffer`;
             const ringBuffer = data.ring_buffer
                 ? { def: data.ring_buffer, decoded: decodedRouter?.regions[ringBufferPath] ?? null, analysis: null }
@@ -555,10 +602,7 @@ function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAn
                 fields,
                 producer: describeProducer(data.producer),
                 isInjection: isInjectionField?.kind === "flag" && isInjectionField.value === true,
-                firstLevelAck: Object.values(fields).some((byName) => {
-                    const field = byName.first_level_ack;
-                    return field?.kind === "flag" && field.value === true;
-                }),
+                firstLevelAck: vcFirstLevelAck,
                 freeSlots: readStreamCount(findFirstStreamRegRegion(fields, "free_slots")?.decoded),
                 connection: readFirstL1String(findFirstL1Region(fields, "connection")?.decoded),
                 connectionInfo: readFirstL1Struct(findFirstL1Region(fields, "conn_info")?.decoded, "edm_channel_worker_location_info"),
@@ -572,22 +616,23 @@ function describeSenderChannels(sendersByVc, categories, decodedRouter, regionAn
 }
 
 /**
- * @param {ReceiverChannel[][]} receiversByVc
+ * @param {RouterVc[]} vcs
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
  * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {ReceiverChannelModel[]}
  */
-function describeReceiverChannels(receiversByVc, categories, decodedRouter, regionAnalyses) {
+function describeReceiverChannels(vcs, categories, decodedRouter, regionAnalyses) {
     /** @type {ReceiverChannelModel[]} */
     const channels = [];
-    for (let vcIndex = 0; vcIndex < receiversByVc.length; vcIndex++) {
+    for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
         const vc = `vc${vcIndex}`;
-        const vcReceivers = receiversByVc[vcIndex];
-        for (let chIndex = 0; chIndex < vcReceivers.length; chIndex++) {
-            const data = vcReceivers[chIndex];
+        const vcData = vcs[vcIndex];
+        const vcForwardingDisabled = vcData.fields.some((eriscFields) => eriscFields.forwarding_disabled === true);
+        for (let chIndex = 0; chIndex < vcData.receivers.length; chIndex++) {
+            const data = vcData.receivers[chIndex];
             const name = `ch${chIndex}`;
-            const channelPath = `channels/receivers/${vc}/${name}`;
+            const channelPath = `vcs/${vc}/receivers/${name}`;
             const ringBufferPath = `${channelPath}/ring_buffer`;
             const ringBuffer = data.ring_buffer
                 ? { def: data.ring_buffer, decoded: decodedRouter?.regions[ringBufferPath] ?? null, analysis: null }
@@ -607,10 +652,7 @@ function describeReceiverChannels(receiversByVc, categories, decodedRouter, regi
                 forwardsOnVcs: [...new Set(data.forwards_on_vc.filter(/** @returns {v is number} */ (v) => v !== null))].map((v) => `vc${v}`),
                 packetsSent: readStreamCount(findFirstStreamRegRegion(fields, "pkts_sent")?.decoded),
                 completionGroupSize: groupSizeField?.kind === "number" ? groupSizeField.value : null,
-                forwardingDisabled: Object.values(fields).some((byName) => {
-                    const field = byName.forwarding_disabled;
-                    return field?.kind === "flag" && field.value === true;
-                }),
+                forwardingDisabled: vcForwardingDisabled,
             });
         }
     }
@@ -669,20 +711,20 @@ function assignCredits(router, mesh) {
 
 // Each downstream edge, by VC then edge: the sibling sender channel it forwards into, and its fields.
 /**
- * @param {DownstreamEdge[][]} edgesByVc
+ * @param {RouterVc[]} vcs
  * @param {Record<string, FieldCategory>} categories
  * @param {DecodedRouterData | null} decodedRouter
  * @param {Map<string, RegionAnalysis>} regionAnalyses
  * @returns {EdgeModel[]}
  */
-function describeEdges(edgesByVc, categories, decodedRouter, regionAnalyses) {
+function describeEdges(vcs, categories, decodedRouter, regionAnalyses) {
     /** @type {EdgeModel[]} */
     const edges = [];
-    for (let vcIndex = 0; vcIndex < edgesByVc.length; vcIndex++) {
+    for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
         const vc = `vc${vcIndex}`;
-        for (const data of edgesByVc[vcIndex]) {
+        for (const data of vcs[vcIndex].intra_chip_downstream_edges) {
             const name = `edge${data.number}`;
-            const edgePath = `intra_chip_downstream_edges/${vc}/${name}`;
+            const edgePath = `vcs/${vc}/intra_chip_downstream_edges/${name}`;
             const fields = describeFieldsByErisc(data.fields, categories, edgePath, decodedRouter, regionAnalyses);
             edges.push({
                 name,
@@ -697,14 +739,14 @@ function describeEdges(edgesByVc, categories, decodedRouter, regionAnalyses) {
     return edges;
 }
 
-// A channel path such as "M0/C0/S1/channels/senders/vc0/ch1": its router's path, its VC and its channel.
+// A channel path such as "M0/C0/S1/vcs/vc0/senders/ch1": its router's path, its VC and its channel.
 /**
  * @param {string} channelPath
  * @returns {ChannelPathRef}
  */
 function describeChannelPath(channelPath) {
-    const [routerPath, rest = ""] = channelPath.split("/channels/");
-    const [, vc = null, name = null] = rest.split("/");
+    const [routerPath, rest = ""] = channelPath.split("/vcs/");
+    const [vc = null, , name = null] = rest.split("/");
     return { routerPath: routerPath || null, vc, name, path: channelPath };
 }
 

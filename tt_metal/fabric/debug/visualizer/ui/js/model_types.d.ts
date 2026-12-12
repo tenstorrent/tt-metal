@@ -14,7 +14,6 @@ import type {
     DecodedFile,
     DecodedRead,
     DecodedRouterData,
-    DownstreamArrayVc,
     EdgeCapability,
     Erisc,
     EthChanDirections,
@@ -273,7 +272,8 @@ export interface RouterModel {
     link: RouterLinkModel | null;
     numActiveEriscs: number;
     eriscs: { name: string; facts: Erisc }[];
-    liveDirectionsByVc: Record<DownstreamArrayVc, EthChanDirections[]> | null;
+    liveDirectionsByVc: Record<string, EthChanDirections[]> | null;
+    vcFields: Record<string, FieldsByErisc>;
     fields: FieldsByErisc;
     l1Areas: Record<string, L1RegionModel>;
     capture: CaptureCoverage | null;

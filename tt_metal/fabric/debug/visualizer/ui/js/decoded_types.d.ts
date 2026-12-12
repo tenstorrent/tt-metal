@@ -70,7 +70,7 @@ export interface RankCoverage {
     num_regions_unread: number;
 }
 
-export type FieldsOwner = "router" | "sender_channel" | "receiver_channel" | "downstream_edge";
+export type FieldsOwner = "router" | "vc" | "sender_channel" | "receiver_channel" | "downstream_edge";
 
 export type FieldCategory = "lifecycle" | "kernel_params" | "flow_control" | "control_info" | "diagnostics";
 
@@ -108,26 +108,27 @@ export interface BuildIdentity {
 export interface FabricInfo {
     config: FabricSettings;
     topology: Topology;
-    is_2d_routing: boolean;
+    routing: { kind: "routing1d"; extension_words: number; } | { kind: "routing2d"; route_buffer_size: number; };
     packet_header: string;
     packet_header_size_bytes: number;
     max_payload_size_bytes: number;
     channel_buffer_size_bytes: number;
-    routing_2d_route_buffer_size: number | null;
-    routing_1d_extension_words: number | null;
     multi_txq: boolean;
-    host_clears: HostClear[];
-    intermesh_vc: IntermeshVc;
+    host_clears: L1Range[];
+    intermesh_vc: IntermeshVCConfig;
+    credit_transport: CreditTransportPlan;
 }
 
 export interface FabricSettings {
     fabric_config: FabricConfig;
     reliability_mode: FabricReliabilityMode;
     num_routing_planes: number | null;
-    tensix_config: FabricTensixConfig;
-    udm_mode: FabricUDMMode;
+    fabric_tensix_config: FabricTensixConfig;
+    fabric_udm_mode: FabricUDMMode;
     fabric_manager: FabricManagerMode;
     router_config: FabricRouterConfig;
+    mesh_id: number;
+    host_rank: number | null;
 }
 
 export type FabricConfig = "disabled" | "fabric_1d_neighbor_exchange" | "fabric_1d" | "fabric_1d_ring" | "fabric_2d" | "fabric_2d_torus_x" | "fabric_2d_torus_y" | "fabric_2d_torus_xy" | "custom" | "mgd_default";
@@ -146,23 +147,33 @@ export interface FabricRouterConfig {
 
 export type Topology = "neighborexchange" | "linear" | "ring" | "mesh" | "torus";
 
-export interface HostClear {
+export interface L1Range {
     address: number;
     size_bytes: number;
 }
 
-export interface IntermeshVc {
+export interface IntermeshVCConfig {
     mode: IntermeshVCMode;
     requires_vc1: boolean;
+    requires_vc1_full_mesh: boolean;
+    requires_vc1_mesh_pass_through: boolean;
     requires_vc2: boolean;
+    requires_host_rdma: boolean;
+    vc2_forwards: boolean;
     intermesh_vc_disabled: boolean;
 }
 
 export type IntermeshVCMode = "disabled" | "edge_only" | "full_mesh" | "full_mesh_with_pass_through";
 
+export interface CreditTransportPlan {
+    vc0_uses_counters: boolean;
+    vc1_uses_counters: boolean;
+    vc2_uses_counters: boolean;
+}
+
 export interface Arch {
     name: ARCH;
-    l1: EthCoreL1;
+    l1: L1Range;
     l1_areas: ArchAreas;
     heartbeat_protocol: HeartbeatProtocol;
     core_registers: CoreRegisters;
@@ -171,11 +182,6 @@ export interface Arch {
 }
 
 export type ARCH = "wormhole_b0" | "blackhole" | "quasar" | "invalid";
-
-export interface EthCoreL1 {
-    address: number;
-    size_bytes: number;
-}
 
 export interface ArchAreas {
     heartbeat: L1;
@@ -230,9 +236,7 @@ export interface Mesh {
     mesh_id: number;
     shape: number[];
     torus: MeshTorus;
-    express_routing: boolean;
-    express_axis: Fabric2DAxis | null;
-    credit_transport: VcCreditTransport[] | null;
+    express_axis: ExpressAxis;
     chips: Chip[];
 }
 
@@ -241,14 +245,7 @@ export interface MeshTorus {
     x: boolean;
 }
 
-export type Fabric2DAxis = "y" | "x";
-
-export interface VcCreditTransport {
-    vc: number;
-    backing: CreditBacking;
-}
-
-export type CreditBacking = "stream_register" | "l1_counter";
+export type ExpressAxis = "none" | "y" | "x";
 
 export interface Chip {
     chip_id: number;
@@ -277,11 +274,9 @@ export interface Router {
     key: RouterKey;
     placement: RouterPlacement;
     link: EthLink;
-    shape: RouterStructure;
+    channel_trimming_overrides_applied: boolean;
     credit_counters: Record<CreditCounterArray, L1>;
-    channels: RouterChannels;
-    intra_chip_downstream_edges: DownstreamEdge[][];
-    live_downstreams: Record<DownstreamArrayVc, EthChanDirections[]> | null;
+    vcs: RouterVc[];
     fields: RouterFields[];
     eriscs: Erisc[];
     leftover_l1: L1 | null;
@@ -310,17 +305,14 @@ export interface EthLink {
 
 export type EdgeCapability = "intramesh_cardinal" | "intramesh_express" | "intermesh" | "interdomain" | "intradomain";
 
-export interface RouterStructure {
-    num_active_eriscs: number;
-    channel_trimming_overrides_applied: boolean;
-    has_tensix_extension: boolean;
-}
-
 export type CreditCounterArray = "to_sender_ack" | "to_sender_completion" | "receiver_ack" | "receiver_completion";
 
-export interface RouterChannels {
-    senders: SenderChannel[][];
-    receivers: ReceiverChannel[][];
+export interface RouterVc {
+    senders: SenderChannel[];
+    receivers: ReceiverChannel[];
+    intra_chip_downstream_edges: DownstreamEdge[];
+    live_downstreams: EthChanDirections[] | null;
+    fields: RouterVcFields[];
 }
 
 export interface SenderChannel {
@@ -334,9 +326,7 @@ export interface SenderChannel {
 export type ChannelStatus = "active" | "vc_not_serviced" | "mux" | "trimmed";
 
 export interface SenderChannelFields {
-    first_level_ack: boolean;
     is_injection_channel: boolean;
-    injection_min_free_slots: number | null;
     free_slots: StreamReg | null;
     producer_credit_return_noc: number;
     producer_credit_return_cmd_buf: NocCmdBuf;
@@ -368,22 +358,20 @@ export interface ReceiverChannel {
     serviced_by_eriscs: number[];
     forwards_on_vc: (number | null)[];
     ring_buffer: L1 | null;
-    peer_receiver_slots: PeerReceiverSlots[];
+    peer_receiver_slots: RouterChannelSlots[];
     fields: ReceiverChannelFields[];
 }
 
-export interface PeerReceiverSlots {
+export interface RouterChannelSlots {
     base_address: number;
     num_slots: number;
 }
 
 export interface ReceiverChannelFields {
-    forwarding_disabled: boolean;
     intermesh_ingress: boolean | null;
     forward_noc: number;
     forward_data_cmd_buf: NocCmdBuf;
     forward_sync_cmd_buf: NocCmdBuf;
-    downstream_sender_num_slots: number;
     local_write_noc: number;
     local_write_cmd_buf: NocCmdBuf;
     pkts_sent: StreamReg | null;
@@ -402,14 +390,21 @@ export interface DownstreamEdge {
 export interface DownstreamEdgeFields {
     free_slots: StreamReg | null;
     teardown_sem: L1 | null;
-    landing_ring_buffer_base: number;
-    landing_noc_x: number;
-    landing_noc_y: number;
-    landing_connection: number;
-    landing_conn_info: number;
+    landing_ring_buffer_base: number | null;
+    landing_noc_x: number | null;
+    landing_noc_y: number | null;
+    landing_connection: number | null;
+    landing_conn_info: number | null;
 }
 
-export type DownstreamArrayVc = "vc0" | "vc1";
+export interface RouterVcFields {
+    first_level_ack: boolean;
+    injection_min_free_slots: number | null;
+    forwarding_disabled: boolean;
+    downstream_sender_num_slots: number;
+    opens_downstream_connections: boolean | null;
+    downstream_edm_size: number | null;
+}
 
 export interface RouterFields {
     edm_status: L1 | null;
@@ -422,6 +417,7 @@ export interface RouterFields {
     retrain_sync: StreamReg | null;
     notify_worker_src: L1 | null;
     my_direction: EthChanDirections;
+    has_tensix_extension: boolean;
     wait_for_host_signal: boolean;
     idle_context_switching: boolean;
     context_switch_interval: number;
@@ -442,8 +438,6 @@ export interface RouterFields {
     local_handshake_master: boolean;
     handshake_enabled: boolean;
     context_switch_enabled: boolean;
-    opens_vc0_downstream_connections: boolean;
-    opens_vc1_downstream_connections: boolean;
     teardown_check_iterations: number;
     telemetry_stats_mask: number;
     telemetry_enabled: boolean;
@@ -454,8 +448,6 @@ export interface RouterFields {
     intermesh_router: boolean;
     intermesh_edge: boolean;
     intramesh_edge: boolean;
-    vc0_downstream_edm_size: number;
-    vc1_downstream_edm_size: number;
     mesh_x_size: number | null;
     mesh_y_size: number | null;
 }
