@@ -249,7 +249,9 @@ def run_mtp_v2(a, mesh, prompts, ms=None, hooks=None, sp4=False):
     stamps = []
     pf = None
     if sp4:
-        driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+        driver, io = entry.attach(
+            model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk, max_ctx=a.context
+        )  # the SlotTable context = the model's (the default 8192 refused every prompt above it: 'padded end exceeds the slot')
         if a.ttft_sweep:
             ttft_sweep(a, model, driver, io)
             model.close()
@@ -529,7 +531,9 @@ def main():
               f"{a.new_tokens} new tokens each, {model.variant_count()} trace variants", flush=True)  # fmt: skip
         pf = None
         if sp4:
-            driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk)
+            driver, io = entry.attach(
+                model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=a.prefill_chunk, max_ctx=a.context
+            )  # the SlotTable context = the model's (the default 8192 refused every prompt above it: 'padded end exceeds the slot')
             if a.ttft_sweep:
                 ttft_sweep(a, model, driver, io)
                 model.close()

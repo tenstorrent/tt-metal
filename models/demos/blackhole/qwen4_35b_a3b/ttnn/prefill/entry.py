@@ -138,8 +138,12 @@ def prefill_batch(
         return _old_feed(model, prompts, v2, t0, policy)
     for r in list(driver.slots.bound.values()):  # the lanes of the previous batch (its decode is over)
         driver.release(r)
+    t_reset = time.perf_counter()
     model.reset_state()
     _sync(io)
+    rec(
+        ev="reset_state", s=round(time.perf_counter() - t_reset, 3)
+    )  # the fp8 pool is zeroed in host-driven 4096-row blocks: priced here, not in a lane
     tags = [f"{rid}{u}" for u in range(len(prompts))]
 
     def reserve(
@@ -155,16 +159,32 @@ def prefill_batch(
         return min(-(-end // 128) * 128, driver.slots.slot_rows)
 
     try:
-        first = [
-            driver.prefill_forward(
-                list(x) if v2 else list(x[:p]),
-                tags[u],
-                user=u,
-                reserve_rows=reserve(lens[u]),
-                **({"vision": vision[u]} if vision and vision[u] is not None else {}),
-            ).first_token
-            for u, x in enumerate(prompts)
-        ]
+        first = []
+        for u, x in enumerate(prompts):
+            t_lane = time.perf_counter()
+            marks = [
+                (0, t_lane)
+            ]  # (chunk end position, time): prefill tok/s by position (the rate falls with depth: the indexer scores the whole history)
+            first.append(
+                driver.prefill_forward(
+                    list(x) if v2 else list(x[:p]),
+                    tags[u],
+                    user=u,
+                    reserve_rows=reserve(lens[u]),
+                    on_chunk=lambda b, end, marks=marks: marks.append((end, time.perf_counter())),
+                    **({"vision": vision[u]} if vision and vision[u] is not None else {}),
+                ).first_token
+            )
+            _sync(io)
+            rec(ev="lane_prefill", user=u, n=lens[u], s=round(time.perf_counter() - t_lane, 3), first=first[-1])
+            if len(marks) > 8:  # rate per ~8 position windows
+                cuts = [marks[round(i * (len(marks) - 1) / 8)] for i in range(9)]
+                rec(
+                    ev="lane_rate",
+                    user=u,
+                    n=lens[u],
+                    windows=[[a[0], b[0], round((b[0] - a[0]) / (b[1] - a[1]))] for a, b in zip(cuts, cuts[1:])],
+                )
         _sync(io)
     except Exception as e:  # noqa: BLE001  host-side failure; a device hang / numerics failure is for the gates
         rec(

@@ -24,6 +24,7 @@ Seam kinds (payload -> result):
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Protocol, Sequence
@@ -373,6 +374,16 @@ class Sp4Backend:
             ):  # P0: per-chunk tensors of the view that are dead once every layer has run the chunk (views without the hook: nothing)
                 v.end_chunk(inputs)
         self._n = inputs.chunk.end
+        t_enq = time.perf_counter() - t0
+        if os.environ.get("QWEN4_PF_HOST_PROBE") == "1" and hasattr(self.views[0], "io"):
+            # host-bound probe: t_enq = host time to issue the chunk (until the last op is enqueued), t_all = until the device is idle; wait = t_all - t_enq is device time the host was NOT hiding
+            self.views[0].io.sync()
+            t_all = time.perf_counter() - t0
+            c = inputs.chunk
+            print(
+                f"pf_probe chunk={c.index} start={c.start} n_real={c.n_real} enq_s={t_enq:.3f} all_s={t_all:.3f} wait_s={t_all - t_enq:.3f}",
+                flush=True,
+            )
         self.timings[f"chunk{inputs.chunk.index}_s"] = time.perf_counter() - t0
 
     def finish(self, binding: Binding, n_tokens: int) -> tuple[int, dict]:

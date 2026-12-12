@@ -38,6 +38,7 @@ DENSE_CTX = 2051  # last context length whose selection is "everything"
 MASK_NEG = -1.0e9
 BIG = float(2**30)  # exactly representable in bf16
 BLK_COLS = 4096  # block-mask width: valid block ids < 4096 (ctx <= 16384); the sentinel 0xFFFFFFFF & 4095 lands on the unused column 4095
+W2_MAX_TP = 4096  # kv_quant_rows_plan.MAX_TP: rows per W2 call
 ROWS_ENV = "QWEN4_PF_QSA_ROWS"  # P4: 1 = the sparse regime attends through ``sparse_sdpa`` index ROWS (ttnn/qsa_rows.py) instead of the composite mask (default 0 = the shipped composite)
 ROWS_SUB_ENV = "QWEN4_PF_ROWS_SUB"  # rows per score / top-k / sparse_sdpa call of the rows path (multiple of 32; default qsa_rows.choose_sub_rows)
 
@@ -609,12 +610,24 @@ class QsaPrefill:
         pd = mesh_slices.PerDevice(self.dev)
         own = self.own_flags if self.own_flags is not None else [1] * pd.n
         ids = kv_ids.write_ids(self.rm, own, user, p0, t, tp, int(ch.kv_flat.shape[-2]))
-        pages = np.zeros((pd.n, 1, -(-tp // 256), 256), dtype=np.int64)  # the tail stays row 0: a VALID id
-        for d, v in enumerate(ids):
-            pages[d].reshape(-1)[:tp] = v
-        ids_t = pd.upload([torch.from_numpy(pages[d]) for d in range(pd.n)], ttnn.uint32, rm, mc)
-        kqr.kv_quant_rows(src_rm, ids_t, ch.kv_flat, t_real=t)
-        ttnn.deallocate(ids_t)
+        for j in range(
+            0, tp, W2_MAX_TP
+        ):  # the W2 writer takes at most W2_MAX_TP rows per call: a wider chunk is written piece by piece (the same program as a 4096 chunk)
+            n = min(W2_MAX_TP, tp - j)
+            t_piece = min(t - j, n)
+            if t_piece <= 0:  # a piece of pad only: nothing to write
+                break
+            pages = np.zeros((pd.n, 1, -(-n // 256), 256), dtype=np.int64)  # the tail stays row 0: a VALID id
+            for d, v in enumerate(ids):
+                pages[d].reshape(-1)[:n] = v[j : j + n]
+            ids_t = pd.upload(
+                [torch.from_numpy(pages[d]).reshape(1, 1, -1, 256) for d in range(pd.n)], ttnn.uint32, rm, mc
+            )
+            piece = src_rm if n == tp else ttnn.slice(src_rm, (0, 0, j, 0), (1, 1, j + n, 512), memory_config=mc)
+            kqr.kv_quant_rows(piece, ids_t, ch.kv_flat, t_real=t_piece)
+            ttnn.deallocate(ids_t)
+            if piece is not src_rm:
+                ttnn.deallocate(piece)
         ttnn.deallocate(src_rm)
 
     def _gather_rows(self, pool, rows, wd):
