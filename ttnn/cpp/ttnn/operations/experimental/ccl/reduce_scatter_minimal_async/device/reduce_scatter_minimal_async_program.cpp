@@ -2034,7 +2034,11 @@ void select_llk2_line_reduction(
         return;
     }
     namespace llk2 = tt::tt_metal::experimental::llk2;
-    auto& compute = desc.kernels.at(kernels.reduce_kernel_index);
+    TT_FATAL(
+        kernels.reduce_kernel_index < desc.kernels.size(),
+        "reduce_scatter_minimal_async: no reduce kernel at {}",
+        kernels.reduce_kernel_index);
+    auto& compute = desc.kernels[kernels.reduce_kernel_index];
     if (compute.kernel_source != kLineReductionKernel1) {
         return;
     }
