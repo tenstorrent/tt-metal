@@ -351,3 +351,21 @@ def test_repeat_tile_into_specless_dram_block_shards(device):
 
     assert_dram_sharded_on_banks(out, device)
     assert_exact(x.repeat(*repeats), ttnn.to_torch(out))
+
+
+def test_repeat_nd_sharded_memory_config_matches_preallocated_output(device):
+    x = ((torch.arange(32 * 32) % 97 - 48) / 8).reshape(1, 1, 32, 32).to(torch.bfloat16)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 1, 32, 32]), grid, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    prealloc = ttnn.empty([1, 1, 64, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config)
+    # The preallocated output's config derives HEIGHT_SHARDED from the ND spec it was created with; the requested
+    # config is ND_SHARDED, and still matches.
+    assert prealloc.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+
+    output = ttnn.repeat(t, ttnn.Shape([1, 1, 2, 1]), memory_config=memory_config, optional_output_tensor=prealloc)
+
+    assert output.buffer_address() == prealloc.buffer_address()
+    assert_equal(x.repeat(1, 1, 2, 1), ttnn.to_torch(output))

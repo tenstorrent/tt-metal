@@ -15,7 +15,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <hostdevcommon/fabric_common.h>
 
 #include "impl/context/metal_context.hpp"
@@ -59,7 +59,7 @@ std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::SetRuntimeArgs(program, kernel, logical_core, {layout_addr});
     auto workload = std::make_unique<tt_metal::distributed::MeshWorkload>();
     workload->add_program(tt_metal::distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
-    tt_metal::distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), *workload, /*blocking=*/false);
+    tt_metal::distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), *workload, /*blocking=*/false);
     return workload;
 }
 
@@ -107,7 +107,7 @@ void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const
     if (kernel.core == ServiceCore::Dram) {
         tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.get_devices().front(), *kernel.program);
     } else {
-        tt_metal::distributed::Finish(mesh_device.mesh_command_queue());
+        tt_metal::distributed::Finish(mesh_device.mesh_command_queue(0));
     }
 }
 

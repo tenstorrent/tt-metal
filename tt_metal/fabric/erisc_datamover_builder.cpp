@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -1124,19 +1125,7 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
     };
 }
 
-/*
- * Channel allocations CT args schema (ChannelAllocations format):
- * 1) Alignment tag (0xabcd1234)
- * 2) num_entries: total channel data entries (sender + receiver)
- * 3) Per-entry data: [base_addr, num_slots] × num_entries
- * 4) Sender channel-to-entry index mapping (NUM_SENDER_CHANNELS entries)
- * 5) Receiver channel-to-entry index mapping (NUM_RECEIVER_CHANNELS entries)
- *
- * Then remote channel allocations block (same format, receiver-only), then downstream sender data.
- */
-
-FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
-    uint32_t risc_id) const {
+std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compile_time_args(uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
     // The router's shape, which the kernel reads back from these args (read_router_shape) and walks its runtime args by
     const RouterShape router_shape = this->get_router_shape();
@@ -1448,6 +1437,20 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["NUM_SENDER_CHANNELS"] = static_cast<uint32_t>(num_sender_channels);
     named_args["NUM_RECEIVER_CHANNELS"] = static_cast<uint32_t>(num_receiver_channels);
     named_args["NUM_DOWNSTREAM_CHANNELS"] = static_cast<uint32_t>(config.num_fwd_paths);
+    // Each downstream takes a teardown semaphore from one dense table; one past its end is sent as -1, which the
+    // router would zero at init.
+    const uint32_t num_teardown_sems = builder_config::get_downstream_edm_count(
+        fabric_context.is_2D_routing_enabled(), builder_context.get_intermesh_vc_config().vc2_forwards);
+    TT_FATAL(
+        num_vc0_downstream_edms + num_vc1_downstream_edms + num_vc2_downstream_edms <= num_teardown_sems,
+        "Router at M={},D={} chan {} has {}+{}+{} VC0/VC1/VC2 downstreams, more than its {} teardown semaphores",
+        local_fabric_node_id.mesh_id,
+        local_fabric_node_id.chip_id,
+        this->my_eth_channel,
+        num_vc0_downstream_edms,
+        num_vc1_downstream_edms,
+        num_vc2_downstream_edms,
+        num_teardown_sems);
     named_args["NUM_DOWNSTREAM_SENDERS_VC0"] = num_vc0_downstream_edms;
     named_args["NUM_DOWNSTREAM_SENDERS_VC1"] = num_vc1_downstream_edms;
     if (vc2_forwards) {
@@ -1904,26 +1907,21 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["SENDER_CREDIT_AMORTIZATION_FREQUENCY"] = sender_amort_freq;
     named_args["RECEIVER_CREDIT_AMORTIZATION_FREQUENCY"] = receiver_amort_freq;
 
-    // ===== Build positional args (channel allocations + downstream data) =====
-    std::vector<uint32_t> ct_args;
-
-    // Emit local channel allocations
+    // Channel allocations: this router's channels, then the link peer's receivers its senders write into
     auto* static_alloc_ptr = dynamic_cast<FabricStaticSizedChannelsAllocator*>(config.channel_allocator.get());
     TT_FATAL(static_alloc_ptr != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator");
-    static_alloc_ptr->emit_channel_allocations_ct_args(ct_args, num_sender_channels, num_receiver_channels);
+    const std::array<size_t, builder_config::MAX_NUM_VCS> kernel_sender_channels_per_vc = {
+        actual_sender_channels_vc0, actual_sender_channels_vc1, actual_sender_channels_vc2};
+    static_alloc_ptr->emit_channel_allocations_ct_args(
+        named_args, kernel_sender_channels_per_vc, num_sender_channels, num_receiver_channels);
+    emit_peer_receiver_allocations_ct_args(named_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
 
-    // Emit remote channel allocations
-    ct_args.push_back(0xabaddad6);
-    emit_peer_receiver_allocations_ct_args(ct_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
-
-    // Downstream sender data
-    ct_args.push_back(0xabaddad7);
-    receiver_channel_to_downstream_adapter->emit_ct_args(ct_args, config.num_fwd_paths);
-    ct_args.push_back(0xabaddad9);
+    // Downstream sender channel slot counts
+    receiver_channel_to_downstream_adapter->emit_ct_args(named_args);
 
     validate_router_config(config.arch, named_args);
     validate_router_resources(named_args, peer_layout, config, local_fabric_node_id, my_eth_channel);
-    return {std::move(ct_args), std::move(named_args)};
+    return named_args;
 }
 
 FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_metadata_buffer_map() const {
@@ -2023,8 +2021,21 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
     return values;
 }
 
-std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
+RouterRoles FabricEriscDatamoverBuilder::get_router_roles(uint32_t risc_id) const {
+    const auto& sender_serviced = this->is_sender_channel_serviced_.at(risc_id);
+    const auto& receiver_serviced = this->is_receiver_channel_serviced_.at(risc_id);
+    return RouterRoles{
+        .sender = std::any_of(
+            sender_serviced.begin(),
+            sender_serviced.begin() + this->get_router_shape().max_sender_channels,
+            std::identity{}),
+        .receiver = std::ranges::any_of(receiver_serviced, std::identity{}),
+    };
+}
+
+std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args(uint32_t risc_id) const {
     const RouterShape shape = this->get_router_shape();
+    const RouterRoles roles = this->get_router_roles(risc_id);
     const RouterRuntimeArgValues values = this->get_runtime_arg_values();
     // The kernel reads N entries of each downstream block, one per connected downstream: the mask must have as many.
     const auto check_downstream_block = [](const RouterDownstreamBlockValues& block, uint32_t n, uint32_t vc) {
@@ -2043,7 +2054,7 @@ std::vector<uint32_t> FabricEriscDatamoverBuilder::get_runtime_args() const {
     if (shape.vc2_forwards) {
         check_downstream_block(values.vc2_args, shape.downstreams_vc2, 2);
     }
-    return pack_router_runtime_args(values, shape);
+    return pack_router_runtime_args(values, shape, roles);
 }
 
 FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(

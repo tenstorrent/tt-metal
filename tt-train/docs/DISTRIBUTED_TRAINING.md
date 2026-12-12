@@ -378,11 +378,11 @@ The default MGD directory used by the training scripts is:
 $TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/
 ```
 
-Common examples in that directory include `t3k_mesh_graph_descriptor.textproto` (8-device T3K, 2×4 mesh) and `single_galaxy_mesh_graph_descriptor.textproto` (32-device Galaxy, 8×4 mesh).
+Common Blackhole examples in that directory include `p150_x8_mesh_graph_descriptor.textproto` (8 devices, 2×4 mesh) and `single_bh_galaxy_mesh_graph_descriptor.textproto` (32-device Galaxy, 8×4 mesh).
 
-The 1D descriptors used by several training examples are in `$TT_METAL_HOME/tests/tt_metal/tt_fabric/custom_mesh_descriptors/`:
-- `galaxy_1x32_mesh_graph_descriptor.textproto` - For 32-device Galaxy setups (1×32 mesh)
-- `t3k_1x8_mesh_graph_descriptor.textproto` - For 8-device T3K setups (1×8 mesh)
+The 1D descriptors used by several training examples are in `$TT_METAL_HOME/tt-train/configs/mgd/`:
+- `bh_galaxy_32_1_ring_ring.textproto` - For 32-device Galaxy setups (32×1 ring)
+- `bh_1_8_line_line.textproto` - For 8-device setups such as a LoudBox (1×8 mesh)
 
 You can also find additional MGD files in:
 - `$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/` - Standard mesh descriptors
@@ -396,28 +396,30 @@ If `TT_MESH_GRAPH_DESC_PATH` is not set, the training binary (via `get_mgd_path`
 - **32 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/single_galaxy_mesh_graph_descriptor.textproto`
 - Anything else: no default — you must set `TT_MESH_GRAPH_DESC_PATH` explicitly.
 
+Both defaults are Wormhole descriptors, so on Blackhole set `TT_MESH_GRAPH_DESC_PATH` explicitly.
+
 This automatic selection requires `TT_METAL_RUNTIME_ROOT` to be set.
 
 ### MGD File Format
 
-MGD files use Protocol Buffer text format. Here's an example for a 1×32 Galaxy mesh:
+MGD files use Protocol Buffer text format. Here's `tt-train/configs/mgd/bh_1_8_line_line.textproto`, a 1×8 mesh of eight Blackhole devices on one host:
 
 ```proto
 mesh_descriptors {
   name: "M0"
-  arch: WORMHOLE_B0
-  device_topology { dims: [ 1, 32 ] }
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 8 ], dim_types: [ LINE, LINE ] }
   host_topology   { dims: [ 1, 1 ] }
-  channels { count: 4 policy: RELAXED }
+  channels { count: 2 policy: STRICT }
 }
 
 top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 ```
 
-You can also specify if you want wrap around connections to be visible to ccls like this:
+You can also specify if you want wrap around connections to be visible to ccls like this (from `bh_galaxy_32_1_ring_ring.textproto`):
 
 ```
-device_topology { dims: [ 1, 32 ], dim_types: [RING, LINE] }
+device_topology { dims: [ 32, 1 ], dim_types: [ RING, RING ] }
 ```
 
 **Important**: The `device_topology` dimensions in the MGD file define the physical device arrangement, which must be compatible with your logical mesh shape specified in the device config.
@@ -642,7 +644,7 @@ python tt-train/sources/examples/train/train.py \
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., `DistributedLlama`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
@@ -702,10 +704,10 @@ Check that your mesh graph descriptor specifies the correct topology
    - If using 8 chips with `mesh_shape: [1, 8]`, ensure all 8 chips are configured
    - If using 32 chips with `mesh_shape: [4, 8]`, ensure all 32 chips are configured
 
-3. **Check device configuration**: Some device configurations (e.g., n300) may default to using fewer chips than available. If you want to use all chips:
+3. **Check device configuration**: A device config may use fewer chips than the machine has (e.g., a 2-device config on a LoudBox). If you want to use all chips:
    - Check your device config YAML file
    - Update `mesh_shape` to match the number of chips you want to use
-   - Example: Change `mesh_shape: [1, 2]` to `mesh_shape: [1, 8]` to use all 8 chips on an n300 configuration
+   - Example: Change `mesh_shape: [1, 2]` to `mesh_shape: [1, 8]` to use all 8 chips of a LoudBox
 
 **Important Notes**:
 - **Graceful shutdown**: When terminating a training process (e.g., with Ctrl+C), the fabric may not exit gracefully. If you encounter errors on subsequent runs, reset the cards:

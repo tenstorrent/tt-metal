@@ -69,10 +69,11 @@ void kernel_main() {
             if (q_x == num_x) {
                 q_x = 0;
                 q_y++;
-                q_src_noc_x = in0_mcast_noc_x(q_x);
-                q_src_noc_y = in0_mcast_noc_y(q_y);
-                q_src_addr = q_base_addr;
             }
+            // Every source-core change, not just a row wrap, moves to that core's shard base.
+            q_src_noc_x = in0_mcast_noc_x(q_x);
+            q_src_noc_y = in0_mcast_noc_y(q_y);
+            q_src_addr = q_base_addr;
         }
         noc.async_read_barrier();
     }

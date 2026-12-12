@@ -20,6 +20,8 @@ mkdir -p "$DIR"
 rm -f "$DIR"/d[12].*
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 MPIRUN=$(command -v mpirun-ulfm || command -v mpirun)
+# VC1 pass-through is selected by the fabric builder when the MGD's meshes are more than one inter-mesh hop
+# apart (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
 export TT_METAL_FABRIC_GRAPH_BUILDER=1 TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1} TT_INTER_DOMAIN_DIR=$DIR TT_MESH_GRAPH_DESC_PATH=$MGD
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D} TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2} TT_METAL_FABRIC_TELEMETRY=${TT_METAL_FABRIC_TELEMETRY:-0} TT_METAL_OPERATION_TIMEOUT_SECONDS=${TT_METAL_OPERATION_TIMEOUT_SECONDS:-0}
 TEST=${TEST:-Sanity}  # or AllAtOnce, with TT_METAL_FABRIC_TELEMETRY=1 to check VC2's routes
@@ -40,10 +42,14 @@ side() {  # devices id peer; MGD_1 / MGD_2 override the MGD per domain (e.g. one
         # a JIT cache per process: two processes building into one race on its generated files
         apps+=(-np 1 -x TT_MESH_ID=$m -x TT_VISIBLE_DEVICES=${meshes[$m]} -x TT_METAL_CACHE=$DIR/cache$2.m$m "$BIN" --gtest_filter=InterDomain.$TEST)
     done
+    local pass_x=()
+    if [[ -n "${TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH+x}" ]]; then
+        pass_x=(-x TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH)
+    fi
     timeout "${TIMEOUT:-600}" "$MPIRUN" --allow-run-as-root --oversubscribe --tag-output -x TT_METAL_HOME -x TT_METAL_RUNTIME_ROOT \
         -x TT_METAL_FABRIC_GRAPH_BUILDER -x TT_METAL_FABRIC_INTER_DOMAIN -x TT_INTER_DOMAIN_DIR -x TT_MESH_GRAPH_DESC_PATH \
         -x TT_INTER_DOMAIN_ID -x TT_INTER_DOMAIN_PEER_ID -x TT_INTER_DOMAIN_FABRIC -x TT_INTER_DOMAIN_ROUNDS -x TT_METAL_FABRIC_TELEMETRY -x TT_METAL_OPERATION_TIMEOUT_SECONDS -x TT_INTER_DOMAIN_DEADLINE_S -x TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES \
-        -x TT_INTER_DOMAIN_ROUTING_PLANES_1 -x TT_INTER_DOMAIN_ROUTING_PLANES_2 -x TT_INTER_DOMAIN_AS_FOUND -x TT_INTER_DOMAIN_EXPECT_Z_AUX "${apps[@]}" \
+        -x TT_INTER_DOMAIN_ROUTING_PLANES_1 -x TT_INTER_DOMAIN_ROUTING_PLANES_2 -x TT_INTER_DOMAIN_AS_FOUND -x TT_INTER_DOMAIN_EXPECT_Z_AUX "${pass_x[@]}" "${apps[@]}" \
         > "$DIR/d$2.log" 2>&1
 }
 side "$A" 1 2 &

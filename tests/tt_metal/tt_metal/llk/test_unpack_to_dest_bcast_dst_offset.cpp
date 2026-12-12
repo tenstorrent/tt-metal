@@ -206,7 +206,7 @@ std::map<std::string, std::string> compute_defines(BcastDim dim) {
 
 // Wormhole B0 / Blackhole: legacy circular buffers and ComputeConfig::unpack_to_dest_mode.
 bool run_unpack_to_dest_bcast_dst_offset(const std::shared_ptr<distributed::MeshDevice>& mesh_device, BcastDim dim) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
 
@@ -302,7 +302,7 @@ bool run_unpack_to_dest_bcast_dst_offset(const std::shared_ptr<distributed::Mesh
 // Float16_b copy operand on SrcA and Float32 broadcast operand marked UnpackToDest
 bool run_unpack_to_dest_bcast_dst_offset_quasar(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, BcastDim dim) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     const NodeCoord node{0, 0};

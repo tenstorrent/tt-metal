@@ -42,6 +42,17 @@ if(ENABLE_DISTRIBUTED)
                 ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
     )
 
+    # The rank program of test_rank_cpu_affinity.py: reports the CPUs tt-run binds it to.
+    find_package(Threads REQUIRED)
+    add_executable(rank_cpu_affinity_probe multiprocess/rank_cpu_affinity_probe.cpp)
+    target_link_libraries(rank_cpu_affinity_probe PRIVATE Threads::Threads)
+    set_target_properties(
+        rank_cpu_affinity_probe
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+
     # Kept out of distributed_unit_tests: its children re-exec this binary, and must not open devices or start MPI
     # during test registration.
     add_executable(distributed_mpi_cleanup_tests test_mpi_resource_cleanup.cpp)

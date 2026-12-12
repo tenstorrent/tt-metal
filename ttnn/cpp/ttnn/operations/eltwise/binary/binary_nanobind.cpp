@@ -61,6 +61,9 @@ constexpr auto kRelationalDtypes =
 constexpr auto kSubtractDtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
     "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
+constexpr auto kMultiplyDtypes =
+    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
+    "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
 constexpr auto kFloatAndInt32Dtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32";
 constexpr auto kFloatAndInt32UInt32Dtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295])";
@@ -71,7 +74,8 @@ constexpr auto kUlpStepFloatDtypes = "BFLOAT16, FLOAT32";
 constexpr auto kBitwiseShiftDtypes = "INT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295])";
 constexpr auto kLogicalRightShiftDtypes = "INT32, UINT32 (range: [0, 4294967295])";
 constexpr auto kMultiplyInplaceDtypes =
-    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295])";
+    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295]), "
+    "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
 // DIV policy is float_and_int32 (no UINT16); INT32 is omitted because in-place output keeps the
 // input dtype and INT32 division yields FLOAT32, so only the float-family dtypes are writable in place.
 constexpr auto kDivideInplaceDtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32";
@@ -81,7 +85,7 @@ constexpr auto kMixedFloatFamilyFootnote =
 constexpr auto kSubtractDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result. Input activations are not supported for these dtypes.)doc";
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kSameDtypeRequiredFootnote = R"doc(Operands must have the same dtype.)doc";
 constexpr auto kBitwiseScalarFootnote = R"doc(Operands must have the same dtype.
 
@@ -96,7 +100,9 @@ constexpr auto kRelationalDtypeFootnote =
 constexpr auto kMulDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            When one operand is float-family and the other is INT32 or UINT32 (range: [0, 4294967295]), the integer operand is automatically typecast to the float operand's dtype before device execution; output dtype follows the promoted float dtype.)doc";
+            When one operand is float-family and the other is INT32 or UINT32 (range: [0, 4294967295]), the integer operand is automatically typecast to the float operand's dtype before device execution; output dtype follows the promoted float dtype.
+
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kDivideDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
@@ -2381,7 +2387,7 @@ void py_module(nb::module_& mod) {
         &detail::multiply_fast_approx_tensor_scalar,
         &detail::multiply_fast_approx_tensor_tensor,
         &detail::multiply_fast_approx_scalar_tensor,
-        detail::kArithmeticFpuDtypes,
+        detail::kMultiplyDtypes,
         detail::kMulDtypeFootnote,
         detail::kMultiplyFastApproxPostNote);
     detail::bind_binary_operation_with_fast_approx<"divide">(
