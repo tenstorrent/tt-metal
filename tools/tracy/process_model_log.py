@@ -106,8 +106,14 @@ def merge_pass_csv(pass1_csv_path, pass2_csv_path):
         logger.warning("No L1 bank 1 columns found in pass 2 CSV to merge")
         return
 
-    merge_keys = ["GLOBAL CALL COUNT", "METAL TRACE ID", "METAL TRACE REPLAY SESSION ID"]
-    merged = df1.merge(df2[merge_keys + l1_1_cols], on=merge_keys, how="left")
+    merge_keys = [
+        key
+        for key in ("GLOBAL CALL COUNT", "METAL TRACE ID", "METAL TRACE REPLAY SESSION ID", "DEVICE ID")
+        if key in df1.columns and key in df2.columns
+    ]
+    # Signposts have no operation key. Keep pass-1 markers and join only pass-2 operations.
+    pass2_ops = df2.dropna(subset=merge_keys, how="all")
+    merged = df1.merge(pass2_ops[merge_keys + l1_1_cols], on=merge_keys, how="left", validate="many_to_one")
     merged.to_csv(pass1_csv_path, index=False)
     logger.info(f"Merged {len(l1_1_cols)} L1 bank 1 columns from pass 2 into {pass1_csv_path}")
 
