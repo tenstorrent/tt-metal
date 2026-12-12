@@ -10,8 +10,8 @@
 //
 // Arithmetic as 1.0's calculate_addcmul, so it is bit-exact: p = v * b (SFPMUL), then p * c + a (one SFPMAD: no
 // rounding between the second product and the sum); with a 16-bit Dest the sum is rounded to bf16 by SFP_STOCH_RND
-// (sfpi convert, RoundMode::Nearest) before the store. Two rows per iteration, both products before both MADs (1.0's
-// order, which keeps the SFPU pipeline free of NOPs).
+// (sfpi convert, RoundMode::Nearest: on Blackhole ties go away from zero, per sfpi_constants.h) before the store.
+// Two rows per iteration, both products before both MADs (1.0's order, which keeps the SFPU pipeline free of NOPs).
 
 #include <cstdint>
 

@@ -20,7 +20,8 @@
 //                             the sum are one multiply-add (rounded once)
 //   vec_lerp(a, b, w)         a + w * (b - a), evaluated at half scale (1.0's lerp_tile without fast_interpolate):
 //                             no intermediate overflows for w in [0, 1]
-// With a 16-bit Dest both round the result to bf16 nearest-even before the store, as 1.0. Their inits
+// With a 16-bit Dest both round the result to bf16 before the store, as 1.0: addcmul to nearest with ties away from
+// zero (SFP_STOCH_RND on Blackhole), lerp to nearest-even (an integer add). Their inits
 // (addcmul_tile_init, lerp_tile_init) have no 2.0 call: every call configures the SFPU itself.
 //
 // a, b, c: Dest tensors of one tile grid (ring tensors or views of them: tile(d, i), cols<N>(d, c0)), contiguous, in
