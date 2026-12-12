@@ -230,6 +230,7 @@ DB_SCHEMA = [
     Column("num_rows", "int64", True, "configuration"),
     Column("reinit_after_copy", "bool", True, "configuration"),
     Column("scale_flags", "string", True, "configuration"),
+    Column("scan_chain", "bool", True, "configuration"),
     Column("seg_base", "int64", True, "configuration"),
     Column("sort_direction", "string", True, "configuration"),
     Column("sort_mode", "string", True, "configuration"),

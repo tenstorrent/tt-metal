@@ -687,6 +687,22 @@ class SFPU_SHIFT_AMOUNT(TemplateParameter):
 
 
 @dataclass
+class SFPU_SCAN_CHAIN(TemplateParameter):
+    """cumsum / cumprod chain mode for the unary harness.
+
+    False: every tile starts its own column chain (first = true). True: the tiles of a Dest
+    block form one chain, each continuing the one above it, so every tile but block tile 0
+    runs first = false. A macro because sfpu_operations.h, which every unary test includes,
+    defaults it with ``#ifndef``.
+    """
+
+    scan_chain: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_SCAN_CHAIN {int(self.scan_chain)}"
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 

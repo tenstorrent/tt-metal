@@ -21,7 +21,12 @@ from helpers.llk_params import (
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
-from test_eltwise_unary_sfpu import eltwise_unary_sfpu
+from test_eltwise_unary_sfpu import (
+    RAND_SWEEP,
+    SCAN_SWEEP,
+    UNARY_VECTOR_MODE_SWEEP,
+    eltwise_unary_sfpu,
+)
 
 _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Abs,
@@ -280,6 +285,40 @@ def test_perf_eltwise_unary_sfpu(
     )
 
 
+# The per-face dispatch production uses (VectorMode RC, C, R at 8 iterations per face), on
+# test_eltwise_unary_sfpu_vector_mode's sweep. The main sweep above measures the single
+# 32-iteration call (VectorMode::None).
+@pytest.mark.perf
+@parametrize(**UNARY_VECTOR_MODE_SWEEP, loop_factor=[16])
+def test_perf_eltwise_unary_sfpu_vector_mode(
+    perf_report,
+    formats,
+    approx_mode,
+    mathop,
+    fast_mode,
+    dest_acc,
+    vector_mode,
+    iterations,
+    input_dimensions,
+    loop_factor,
+):
+    eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=approx_mode,
+        mathop=mathop,
+        fast_mode=fast_mode,
+        input_dimensions=input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        loop_factor=loop_factor,
+        is_perf=True,
+        perf_report=perf_report,
+        run_types=ALL_PERF_RUN_TYPES,
+        check_golden=False,
+    )
+
+
 # Extra slices for formats the main sweep does not cover. They must use
 # ALL_PERF_RUN_TYPES so this module's single CSV has one column schema.
 _EXTRA_SLICE_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, as the main sweep
@@ -444,6 +483,51 @@ def test_perf_eltwise_unary_sfpu_quick_gelu(
     perf_report, formats, mathop, dest_acc, input_dimensions
 ):
     _extra_slice_run(perf_report, formats, mathop, dest_acc, False, input_dimensions)
+
+
+# Cumsum / Cumprod (cumsum_tile / cumprod_tile: a whole-tile column scan, RC_custom) and Rand
+# (rand_tile_init's seed, then rand_tile per face) are outside the registry-driven main sweep;
+# these slices measure their functional sweeps. scan_chain=True runs first = false on every tile
+# but the first of each Dest block, as a column of tiles does in production.
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(**SCAN_SWEEP)
+def test_perf_eltwise_unary_sfpu_column_scan(
+    perf_report, formats, mathop, dest_acc, scan_chain, input_dimensions
+):
+    eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        dest_sync=DestSync.Half,
+        clamp_negative=False,
+        unpack_to_dest=unpacks_to_dest(formats.input_format, dest_acc),
+        is_perf=True,
+        perf_report=perf_report,
+        run_types=ALL_PERF_RUN_TYPES,
+        check_golden=False,
+        loop_factor=16,
+        scan_chain=scan_chain,
+    )
+
+
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(**RAND_SWEEP)
+def test_perf_eltwise_unary_sfpu_rand(
+    perf_report, formats, mathop, dest_acc, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        unpacks_to_dest(formats.input_format, dest_acc),
+        input_dimensions,
+    )
 
 
 # clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:

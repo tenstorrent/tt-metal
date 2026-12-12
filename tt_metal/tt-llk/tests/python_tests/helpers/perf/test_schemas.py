@@ -560,7 +560,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_sfpu": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "approx_mode",
             "clamp_negative",
@@ -582,11 +582,13 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "scan_chain",
             "stable_sort",
             "tile_cnt",
             "unpack_to_dest",
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
+            "vector_mode",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
@@ -594,6 +596,7 @@ PERF_TEST_SCHEMAS = {
             "perf_vif_equiv_sweep": "perf_eltwise_unary_sfpu",
             "perf_vif_targets": "perf_eltwise_unary_sfpu",
         },
+        "column_defaults": {"scan_chain": False, "vector_mode": "VectorMode.None_"},
     },
     "perf_fast_tilize": {
         "version": 4,
