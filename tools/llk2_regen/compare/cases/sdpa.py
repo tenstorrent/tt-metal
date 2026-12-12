@@ -23,11 +23,20 @@ Cases (FUNC(device, seed)):
                     the writer's padded mask added
   vae_small         the same config on 2 heads x 2016 tokens (63 tiles: last K chunk 7 live tiles): ttsim
   vae_partial       2 heads x 2000 tokens: the last key tile partial (the mask's vertical tile)
+  vae_sq4_pad       fp32 Dest, Sq_chunk_t 4 / Sk_chunk_t 4 (STATS_GRANULARITY > 1, multi-row QK / P V subblocks), padded
+                    mask with a partial key tile: 2 heads x 1000 tokens x 64, q / k chunk 128 (the second review's
+                    rv_sq4_pad)
+  vae_sq2_nomask    fp32 Dest, Sq_chunk_t 2, Sk_chunk_t 8 (two SUB_EXP blocks per row), no mask (ct[19] = 0), scale
+                    0.1: 2 x 1024 x 128, q 64 / k 256 (rv_sq2_nomask)
+  vae_bfp8          fp32 Dest, Q / K / V / out Bfp8_b, Sq_chunk_t 2, padded: 2 x 1000 x 64, q 64 / k 128 (rv_bfp8)
+  vae_hifi4         vae_small at HiFi4: the factory keeps 1.0 (LLK2_SWITCH_MISS; only HiFi2 is tested on the fp32
+                    path)
   cross_attn_approx cross_attn_small with math_approx_mode = True: 1.0's normalization runs the approximate
                     reciprocal, which the 2.0 kernel does not: the factory keeps 1.0 (LLK2_SWITCH_MISS)
 Negative control: REGEN_SDPA_NEGCTL=1 at launch (--b-env REGEN_SDPA_NEGCTL=1) scales the attention by 1.01, standing
 in for a kernel with a wrong scale: the comparison must fail.
 """
+
 from __future__ import annotations
 
 import os
@@ -42,10 +51,29 @@ import ttnn  # noqa: E402
 from cmp_inputs import generate  # noqa: E402
 
 
-def _sdpa_case(device, seed, q_shape, kv_shape, qc, kc, fp32, meta, min_blocked=2, grid=None, scale=None, approx=False):
+def _sdpa_case(
+    device,
+    seed,
+    q_shape,
+    kv_shape,
+    qc,
+    kc,
+    fp32,
+    meta,
+    min_blocked=2,
+    grid=None,
+    scale=None,
+    approx=False,
+    dtype=None,
+    fidelity=None,
+):
     def dev(t):
         return ttnn.from_torch(
-            t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            t,
+            dtype=dtype or ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
     q = dev(generate({"shape": q_shape, "dist": "activation"}, seed, 0))
@@ -61,7 +89,7 @@ def _sdpa_case(device, seed, q_shape, kv_shape, qc, kc, fp32, meta, min_blocked=
         **kwargs,
     )
     ck = ttnn.init_device_compute_kernel_config(
-        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=approx, fp32_dest_acc_en=fp32
+        device.arch(), math_fidelity=fidelity or ttnn.MathFidelity.HiFi2, math_approx_mode=approx, fp32_dest_acc_en=fp32
     )
     if scale is None:
         scale = q_shape[-1] ** -0.5
@@ -156,6 +184,42 @@ def vae_small(device, seed):
 
 def vae_partial(device, seed):
     return _vae(device, seed, 2000, 2, "14e23a4c-partial")
+
+
+def vae_sq4_pad(device, seed):
+    shape = [1, 2, 1000, 64]
+    return _sdpa_case(device, seed, shape, shape, 128, 128, True, {"item": "14e23a4c-sq4-pad"}, min_blocked=None)
+
+
+def vae_sq2_nomask(device, seed):
+    shape = [1, 2, 1024, 128]
+    return _sdpa_case(
+        device, seed, shape, shape, 64, 256, True, {"item": "14e23a4c-sq2-nomask"}, min_blocked=None, scale=0.1
+    )
+
+
+def vae_bfp8(device, seed):
+    shape = [1, 2, 1000, 64]
+    return _sdpa_case(
+        device, seed, shape, shape, 64, 128, True, {"item": "14e23a4c-bfp8"}, min_blocked=None, dtype=ttnn.bfloat8_b
+    )
+
+
+def vae_hifi4(device, seed):
+    shape = [1, 2, 2016, 384]
+    return _sdpa_case(
+        device,
+        seed,
+        shape,
+        shape,
+        32,
+        256,
+        True,
+        {"item": "14e23a4c-hifi4"},
+        min_blocked=None,
+        scale=VAE_SCALE,
+        fidelity=ttnn.MathFidelity.HiFi4,
+    )
 
 
 def cross_attn_approx(device, seed):

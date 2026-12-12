@@ -2078,8 +2078,14 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
                 return f == tt::DataFormat::Float32 || f == tt::DataFormat::Float16_b || f == tt::DataFormat::Bfp8_b ||
                        f == tt::DataFormat::Bfp4_b;
             };
+            // Q / K / V and the output: the formats the bit-exact cases cover (Float16_b, Bfp8_b); Float32 or Bfp4_b
+            // inputs and fidelities other than HiFi2 keep 1.0 (untested there).
+            auto is_tested_io = [](tt::DataFormat f) {
+                return f == tt::DataFormat::Float16_b || f == tt::DataFormat::Bfp8_b;
+            };
             bool supported_fp32 = false;
-            if (ct.size() > 48 && fp32_dest_acc_en && !dst_full_sync_en && !math_approx_mode && ct[24] == 0) {
+            if (ct.size() > 48 && fp32_dest_acc_en && !dst_full_sync_en && !math_approx_mode && ct[24] == 0 &&
+                math_fidelity == MathFidelity::HiFi2 && is_tested_io(q_df) && is_tested_io(out_df)) {
                 const uint32_t dht = ct[1], vdht = ct[2], sq = ct[3], sk = ct[5];
                 const uint32_t sew = std::min(sk, define_u32("SUB_EXP_GRANULARITY", sk));
                 const uint32_t dgw =
