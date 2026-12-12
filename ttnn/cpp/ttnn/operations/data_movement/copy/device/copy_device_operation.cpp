@@ -157,6 +157,23 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
+ttsl::hash::hash_t CopyDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // On Quasar the row-major program picks its kernels by the L1 that is free when it is built, so two calls with
+    // the same specs can need different programs. A preallocated output has the memory config and data type of
+    // the attributes (validate_on_program_cache_miss), so the attributes describe the output in both cases.
+    std::uint32_t whole_rows_per_batch = 0;
+    if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR &&
+        std::holds_alternative<DefaultRowMajor>(select_program_factory(operation_attributes, tensor_args))) {
+        whole_rows_per_batch =
+            DefaultRowMajor::whole_row_plan(
+                tensor_args.input, operation_attributes.output_mem_config, operation_attributes.output_dtype)
+                .rows_per_batch;
+    }
+    return tt::tt_metal::operation::hash_operation<CopyDeviceOperation>(
+        operation_attributes, tensor_args, whole_rows_per_batch);
+}
+
 CopyDeviceOperation::spec_return_value_t CopyDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
