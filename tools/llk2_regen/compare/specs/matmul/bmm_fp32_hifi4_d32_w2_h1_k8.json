@@ -1,0 +1,56 @@
+{
+ "name": "matmul_bmm_fp32_hifi4_d32_w2_h1_k8",
+ "pattern": "matmul_block",
+ "pattern_args": {
+  "Mb": 1,
+  "Nb": 2,
+  "Kb": 8,
+  "sub_h": 1,
+  "sub_w": 2
+ },
+ "seed": 23,
+ "cores": 4,
+ "inputs": [
+  {
+   "shape": [
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "activation"
+  },
+  {
+   "shape": [
+    256,
+    64
+   ],
+   "dtype": "float32",
+   "dist": "activation"
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/matmul_block.cpp",
+  "defines": {}
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/matmul_block_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "in1_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "LLK2_MATH_FIDELITY": "4"
+  }
+ },
+ "golden": "x0 @ x1",
+ "tolerance_class": "matmul"
+}

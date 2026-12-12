@@ -13,6 +13,16 @@
 //   unpack_execute<P>(...)     per tile: an L1 address per stream, one config context per tile (two in flight)
 //   unpack<On, Pl>(...)        the entry: on the unpack thread, configure then execute
 //
+// Streams go by where they write, not by their in0/in1 slot: unpacker 0 (A) takes the operand going to SrcA or
+// Dest, unpacker 1 (B) the one going to SrcB (matmul: in1 -> A, in0 -> B).
+//
+// Held walks (walk.held, matmul): steps { runs { the held tile once; tiles_per_run streamed tiles } }. Every tile
+// is unpacked whole (one UNPACR, one Src bank per tile); a run uses one config context: the held stream's address
+// and the first streamed address are written per run, and a replay steps the streamed address by its per_tile
+// after each tile (RDCFG / ADDDMAREG / WRCFG in the unpacker's instruction order), one replay per context, run by
+// a Template 0 MOP whose mask picks the context. The A stream's within-face transpose (transpose_faces) is the
+// unpacker's Haloize mode.
+//
 // Unpacker 1 is configured even with no B stream, with A's formats, as 1.0's hw startup does for a unary op; in
 // the A-only MOP it only sets SrcB valid (zeroed) so math's SrcA+SrcB instructions can run.
 //
@@ -22,6 +32,7 @@
 #include <cstdint>
 
 #include "hal/mop.h"
+#include "hal/replay.h"
 #include "hal/sync.h"
 #include "llk_lib/platform/cfg.h"
 #include "llk_lib/platform/format.h"
@@ -31,6 +42,7 @@
 #include "llk_lib/semaphores.h"
 #include "llk_lib/thread.h"
 #include "resolver/plan.h"
+#include "resolver/work_counts.h"
 #include "wrapper/wrapper.h"
 
 namespace llk::llk_lib
@@ -44,22 +56,44 @@ struct unpack_stream
     std::uint32_t face_r_dim = 16;
     std::uint32_t num_faces  = 4;
     std::uint32_t tile_bytes = 0;
+    bool transpose_faces     = false; // within each face (unpacker 0 only)
+    std::uint32_t per_tile   = 0;     // L1 bytes from one tile of a run to the next
+    std::uint32_t per_run    = 0;     // ... from one run to the next
+    std::uint32_t per_step   = 0;     // ... from one step to the next
 };
 
 struct unpack_params
 {
     unpack_stream a;
     unpack_stream b;
+    Where held = Where::None; // a held walk: the Src the held stream writes
 };
 
 constexpr unpack_stream unpack_stream_from(const UnpackPlan& u)
 {
-    return unpack_stream {u.to, u.reads, u.writes, u.face_r_dim, u.num_faces, u.tile_bytes};
+    return unpack_stream {
+        u.to,
+        u.reads,
+        u.writes,
+        u.face_r_dim,
+        u.num_faces,
+        u.tile_bytes,
+        u.transpose_faces,
+        u.per_tile * u.tile_bytes,
+        u.per_run * u.tile_bytes,
+        u.per_step * u.tile_bytes};
+}
+
+// Whether the Plan's in1 is the stream unpacker 0 takes (it goes to SrcA or Dest).
+constexpr bool unpack_in1_on_a(const Plan& p)
+{
+    return p.in1.to == Where::SrcA || p.in1.to == Where::Dest;
 }
 
 constexpr unpack_params unpack_params_from(const Plan& p)
 {
-    return unpack_params {unpack_stream_from(p.in0), unpack_stream_from(p.in1)};
+    const bool swap = unpack_in1_on_a(p);
+    return unpack_params {unpack_stream_from(swap ? p.in1 : p.in0), unpack_stream_from(swap ? p.in0 : p.in1), p.walk.held};
 }
 
 // The config context the next tile uses (0 or 1); per thread, reset by every configure.
@@ -108,6 +142,42 @@ constexpr bool to_dest(const unpack_params& p)
 {
     return p.a.to == Where::Dest;
 }
+
+constexpr bool held_walk(const unpack_params& p)
+{
+    return p.held != Where::None;
+}
+
+// A held walk's streamed operand: the one not held.
+constexpr unpack_stream streamed(const unpack_params& p)
+{
+    return p.held == Where::SrcB ? p.a : p.b;
+}
+
+// A whole tile into one Src bank: no address-counter step, set valid (1.0's matmul UNPACR).
+constexpr std::uint32_t unpack_tile_op(const std::uint32_t src)
+{
+    return TT_OP_UNPACR(src, 0, 0, 0, 0, 1, 1, ckernel::p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+}
+
+// The replay that unpacks one streamed tile of a held walk and steps that unpacker's base address (context
+// register Addr) by gpr stream_step: in instruction order with the unpacker, so no RISC write races it.
+template <std::uint32_t Src, std::uint32_t Addr>
+inline __attribute__((always_inline)) void record_stream_step()
+{
+    platform::issue<unpack_tile_op(Src)>();
+    platform::issue<TT_OP_RDCFG(gpr::unpack::tmp0, Addr)>();
+    platform::issue<TT_OP_ADDDMAREG(0, gpr::unpack::tmp0, gpr::unpack::tmp0, gpr::unpack::stream_step)>();
+    platform::issue<TT_OP_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::THCON)>();
+    platform::issue<TT_OP_WRCFG(gpr::unpack::tmp0, 0, Addr)>();
+    platform::issue<TT_OP_NOP>(); // WRCFG takes two cycles
+}
+
+inline constexpr std::uint32_t stream_step_len = 6;
+inline constexpr hal::replay::BufferRange stream_step_ctx0 {0, stream_step_len};
+inline constexpr hal::replay::BufferRange stream_step_ctx1 {stream_step_len, stream_step_len};
+// The Template 0 MOP masks at most 16 iterations without its high mask word.
+inline constexpr std::uint32_t max_streamed_tiles = 16;
 
 // One face to SrcA (Z += 1, context from the thread, set valid), then SrcB set valid and zeroed.
 constexpr std::uint32_t unpack_srca     = TT_OP_UNPACR(ckernel::p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, ckernel::p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
@@ -182,9 +252,26 @@ inline void unpack_configure()
     unpack_context = 0;
     platform::setc16<UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32>(0);
 
-    // No face transpose; the X end of a face row.
-    platform::rmw<LLK2_FIELD(THCON_SEC0_REG2_Haloize_mode)>(0);
-    if constexpr (to_dest(P))
+    // Unpacker 0's within-face transpose; the X end of a face row (a whole tile for a held walk).
+    platform::rmw<LLK2_FIELD(THCON_SEC0_REG2_Haloize_mode)>(A.transpose_faces ? 1 : 0);
+    if constexpr (held_walk(P))
+    {
+        static_assert(P.b.to == Where::SrcB && (P.held == Where::SrcA || P.held == Where::SrcB), "unpack: a held walk streams SrcA and SrcB");
+        static_assert(B.num_faces == A.num_faces && B.face_r_dim == A.face_r_dim, "unpack: A and B tiles of one shape");
+        constexpr unpack_stream S = streamed(P);
+        static_assert(S.per_tile % l1_word_bytes == 0, "unpack: a streamed step is whole 16-byte words");
+        platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::UNP_AB, A.num_faces * A.face_r_dim * 16 - 1, 0x0)>();
+        gpr::set<gpr::unpack::stream_step>(S.per_tile / l1_word_bytes);
+        constexpr std::uint32_t src   = P.held == Where::SrcB ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
+        constexpr std::uint32_t base0 = P.held == Where::SrcB ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_address_ADDR32;
+        constexpr std::uint32_t base1 = P.held == Where::SrcB ? THCON_SEC0_REG3_Base_cntx1_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32;
+        hal::replay::record<stream_step_ctx0>([] __attribute__((always_inline)) { record_stream_step<src, base0>(); });
+        hal::replay::record<stream_step_ctx1>([] __attribute__((always_inline)) { record_stream_step<src, base1>(); });
+        hal::mop::program(hal::mop::foreach_mask_bit(
+            hal::mop::if_clear(TT_OP_REPLAY(stream_step_ctx0.start, stream_step_ctx0.count, 0, 0)),
+            hal::mop::otherwise(TT_OP_REPLAY(stream_step_ctx1.start, stream_step_ctx1.count, 0, 0))));
+    }
+    else if constexpr (to_dest(P))
     {
         platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::UNP_A, A.face_r_dim * 16 - 1, 0x0)>();
         hal::mop::program(hal::mop::loop(A.num_faces, hal::mop::loop(1, unpack_to_dest_op)));
@@ -310,17 +397,89 @@ inline __attribute__((always_inline)) void unpack_execute(
     }
 }
 
-// The entry: every tile of the walk (tiles_per_run = rows x cols for the base's one-run walks). a_byte, b_byte:
-// the first tiles' L1 byte addresses; tiles follow tile_bytes apart.
+// One run of a held walk: the held tile, then n streamed tiles, in one config context. a_byte, b_byte: unpacker
+// 0's and unpacker 1's first tile (the held one and the first streamed one).
+template <unpack_params P, class Tiles>
+inline __attribute__((always_inline)) void unpack_run(const std::uint32_t a_byte, const std::uint32_t b_byte, const Tiles n)
+{
+    using namespace unpack_detail;
+    using T0 = hal::mop::Runner<hal::mop::MopTemplate::Template0>;
+
+    while (hal::sync::semaphore::read<sem::unpack_sync>() >= 2)
+    {
+    }
+    const std::uint32_t a_word = platform::l1_word_address(a_byte);
+    const std::uint32_t b_word = platform::l1_word_address(b_byte);
+    if (unpack_context == 0)
+    {
+        platform::store_word<THCON_SEC0_REG3_Base_address_ADDR32>(a_word);
+        platform::store_word<THCON_SEC1_REG3_Base_address_ADDR32>(b_word);
+    }
+    else
+    {
+        platform::store_word<THCON_SEC0_REG3_Base_cntx1_address_ADDR32>(a_word);
+        platform::store_word<THCON_SEC1_REG3_Base_cntx1_address_ADDR32>(b_word);
+    }
+    hal::sync::semaphore::post<hal::sync::Access::MMIO, sem::unpack_sync>();
+    hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
+
+    platform::issue<unpack_tile_op(P.held == Where::SrcB ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA)>();
+    const std::uint32_t mask = unpack_context == 0 ? 0x0000 : 0xffff;
+    if constexpr (is_ct_v<Tiles>)
+    {
+        T0::run_with_runtime_mask<Tiles::value>(mask);
+    }
+    else
+    {
+        LLK2_ASSERT(value(n) >= 1 && value(n) <= max_streamed_tiles, "unpack: 1 .. 16 streamed tiles per run");
+        T0::run<hal::mop::MaskHigh::Preset>(value(n), mask);
+    }
+
+    hal::sync::semaphore::get<sem::unpack_sync>();
+    unpack_context ^= 1;
+    platform::setc16<UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32>(unpack_context == 0 ? 0x0000 : 0x0101);
+}
+
+// Every run of a held walk. a_byte, b_byte: unpacker 0's and unpacker 1's first tiles.
+template <unpack_params P, class Steps, class Runs, class Tiles>
+inline __attribute__((always_inline)) void unpack_walk(
+    const std::uint32_t a_byte, const std::uint32_t b_byte, const Steps steps, const Runs runs, const Tiles tiles)
+{
+    for (std::uint32_t s = 0; s < value(steps); s++)
+    {
+        for (std::uint32_t r = 0; r < value(runs); r++)
+        {
+            unpack_run<P>(a_byte + s * P.a.per_step + r * P.a.per_run, b_byte + s * P.b.per_step + r * P.b.per_run, tiles);
+        }
+    }
+}
+
+// The entry. in0_byte, in1_byte: the Plan's in0's and in1's first tiles (L1 byte addresses); each goes to the
+// unpacker its stream writes through. One-run walks: rows x cols tiles, tile_bytes apart. Held walks: the walk.
 template <Thread On, Plan Pl, class Counts>
-inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t a_byte, const std::uint32_t b_byte = 0)
+inline __attribute__((always_inline)) void unpack(const Counts& counts, const std::uint32_t in0_byte, const std::uint32_t in1_byte = 0)
 {
     if constexpr (runs_on<On>)
     {
-        static_assert(Pl.walk.steps == 1 && Pl.walk.runs == 1, "unpack: only one-run walks are ported");
         constexpr unpack_params P = unpack_params_from(Pl);
+        const std::uint32_t a_byte = unpack_in1_on_a(Pl) ? in1_byte : in0_byte;
+        const std::uint32_t b_byte = unpack_in1_on_a(Pl) ? in0_byte : in1_byte;
         unpack_configure<P>();
-        unpack_execute<P>(a_byte, P.a.tile_bytes, b_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+        if constexpr (unpack_detail::held_walk(P))
+        {
+            static_assert(Pl.walk.tiles_per_run <= unpack_detail::max_streamed_tiles, "unpack: at most 16 streamed tiles per run");
+            unpack_walk<P>(
+                a_byte,
+                b_byte,
+                walk_count<Pl.walk.steps_of, Pl.walk.steps>(counts),
+                walk_count<Pl.walk.runs_of, Pl.walk.runs>(counts),
+                walk_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts));
+        }
+        else
+        {
+            static_assert(Pl.walk.steps == 1 && Pl.walk.runs == 1, "unpack: walks with more than one run need a held stream");
+            unpack_execute<P>(a_byte, P.a.tile_bytes, b_byte, P.b.tile_bytes, value(counts.rows) * value(counts.cols));
+        }
     }
 }
 
