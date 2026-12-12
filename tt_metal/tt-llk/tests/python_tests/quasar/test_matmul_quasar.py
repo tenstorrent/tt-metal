@@ -285,17 +285,15 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 def heavyweight_golden_applies(
     *,
     formats,
-    transpose,
     input_A_tile_dimensions,
     input_B_tile_dimensions,
 ):
-    """Full 32x32 tiles, no transpose, no MX or 2x formats, A and B formats equal.
+    """Full 32x32 tiles, no MX or 2x formats, A and B formats equal.
 
     Only the single-tile case was checked against hardware, by hand.
     """
     return (
-        transpose == Transpose.No
-        and formats.input_format == formats.input_format_B
+        formats.input_format == formats.input_format_B
         and not formats.input_format.is_mx_format()
         and not formats.output_format.is_mx_format()
         and formats.register_format_hint is None
@@ -462,7 +460,6 @@ def test_matmul(
 
         use_heavyweight = heavyweight_golden_applies(
             formats=formats,
-            transpose=unpack_transpose_faces,
             input_A_tile_dimensions=input_A_tile_dimensions,
             input_B_tile_dimensions=input_B_tile_dimensions,
         )
@@ -480,7 +477,9 @@ def test_matmul(
             # L1-layout in and out, so no tilize afterwards.
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
-                generate_golden = get_golden(MatmulSpec(math_fidelity), QUASAR)
+                generate_golden = get_golden(
+                    MatmulSpec(math_fidelity, unpack_transpose_faces), QUASAR
+                )
                 # Packed once and shared, so the StimuliConfig writes the same
                 # bytes the golden read. One format list for both calls, so the
                 # pack and the decode cannot disagree about an operand.

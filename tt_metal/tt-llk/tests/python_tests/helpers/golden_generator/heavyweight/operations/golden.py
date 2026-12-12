@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Callable,
-    Dict,
     List,
     Mapping,
     Optional,
@@ -27,10 +26,15 @@ from typing import (
 import torch
 from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
-from helpers.llk_params import DestAccumulation, PackerReluType, StochasticRounding
+from helpers.llk_params import (
+    DestAccumulation,
+    PackerReluType,
+    StochasticRounding,
+    Transpose,
+)
 from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES, MAX_TILE_ELEMENTS
 
-from ..data_transfer_blocks import PackEdgeMask
+from ..data_transfer_blocks import Geometry, PackEdgeMask
 from ..data_transfer_blocks.data_transfer_blocks import (
     DEST_32_BIT_FORMATS,
     DataTransferBlocks,
@@ -71,7 +75,7 @@ class OpConfig:
     in_formats: Sequence[DataFormat]
     out_format: DataFormat
     dest_format: DataFormat
-    geometry: Dict = field(default_factory=dict)
+    geometry: Geometry = field(default_factory=Geometry)
     #: Input tiles folded into each output tile.
     tiles_per_output: int = 1
     #: Output tiles, one ``Out`` slot each.
@@ -82,14 +86,14 @@ class OpConfig:
 
 
 def check_source_layout(
-    tile_count: int, geometry: Dict, dense_layout: bool = False
+    tile_count: int, geometry: Geometry, dense_layout: bool = False
 ) -> None:
     """Refuse several partial tiles unless the caller says they are dense.
 
     ``write_matrix`` strides tiles by ``MAX_TILE_ELEMENTS``, ``pack_to_l1`` by
     their own size.
     """
-    per_tile = datums_per_tile(**geometry)
+    per_tile = datums_per_tile(geometry.num_faces, geometry.face_r_dim)
     if not dense_layout and tile_count > 1 and per_tile != MAX_TILE_ELEMENTS:
         raise ValueError(
             f"{tile_count} tiles of {per_tile} datums is ambiguous: this packs "
@@ -220,6 +224,7 @@ class Golden:
         into: Slot,
         index: int,
         src_format: Optional[DataFormat],
+        transpose: Transpose,
     ) -> Step:
         """One unpack step, L1 -> `register`."""
         l1_format = cfg.in_formats[index]
@@ -231,9 +236,14 @@ class Golden:
         }[register]
 
         def run(regs: Registers) -> None:
-            regs[into] = unpack(regs[source], l1_format, fmt, **cfg.geometry)
+            regs[into] = unpack(
+                regs[source], l1_format, fmt, transpose=transpose, geometry=cfg.geometry
+            )
 
-        return Step(f"l1_to_{register}({source})", run, reads=(source,), writes=(into,))
+        name = f"l1_to_{register}({source})"
+        if transpose == Transpose.Yes:
+            name += ".T"
+        return Step(name, run, reads=(source,), writes=(into,))
 
     def _dest_to_register(
         self,
@@ -265,9 +275,12 @@ class Golden:
         into: Slot = Reg.SRC_A,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
+        transpose: Transpose = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcA."""
-        return self._l1_to_register(cfg, Reg.SRC_A, source, into, index, src_format)
+        return self._l1_to_register(
+            cfg, Reg.SRC_A, source, into, index, src_format, transpose
+        )
 
     def l1_to_srcB(
         self,
@@ -276,9 +289,12 @@ class Golden:
         into: Slot = Reg.SRC_B,
         index: int = 1,
         src_format: Optional[DataFormat] = None,
+        transpose: Transpose = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcB."""
-        return self._l1_to_register(cfg, Reg.SRC_B, source, into, index, src_format)
+        return self._l1_to_register(
+            cfg, Reg.SRC_B, source, into, index, src_format, transpose
+        )
 
     def l1_to_srcS(
         self,
@@ -294,7 +310,11 @@ class Golden:
 
         def run(regs: Registers) -> None:
             regs[into] = self.blocks.l1_to_srcS(
-                regs[source], l1_format, src_format, dest_acc=dest_acc, **cfg.geometry
+                regs[source],
+                l1_format,
+                src_format,
+                dest_acc=dest_acc,
+                geometry=cfg.geometry,
             )
 
         return Step(f"l1_to_srcS({source})", run, reads=(source,), writes=(into,))
@@ -317,7 +337,7 @@ class Golden:
                 l1_format,
                 cfg.dest_format,
                 dest_acc=dest_acc,
-                **cfg.geometry,
+                geometry=cfg.geometry,
             )
 
         return Step(f"l1_to_dest({source})", run, reads=(source,), writes=(into,))
@@ -356,7 +376,7 @@ class Golden:
                 relu_threshold=cfg.pack.relu_threshold,
                 edge_mask=cfg.pack.edge_mask,
                 stoch_rnd=cfg.pack.stoch_rnd,
-                **cfg.geometry,
+                geometry=cfg.geometry,
             )
 
         return Step(f"dest_to_l1({into})", run, reads=(source,), writes=(into,))
@@ -448,7 +468,7 @@ class Golden:
         out_format: DataFormat,
         *,
         operands: int,
-        geometry: Dict,
+        geometry: Geometry,
         tiles_per_output: int,
         dest_format: Optional[DataFormat],
         dest_acc: Union[bool, DestAccumulation],
@@ -486,12 +506,12 @@ class Golden:
         return in_formats, cfg
 
     def _operand_tiles(
-        self, operand: int, values, fmt: DataFormat, geometry: Dict
+        self, operand: int, values, fmt: DataFormat, geometry: Geometry
     ) -> int:
         """Whole tiles in one operand, tensor or L1 image."""
         if is_l1_image(values):
             return self._image_tiles(operand, values, fmt, geometry)
-        per_tile = datums_per_tile(**geometry)
+        per_tile = datums_per_tile(geometry.num_faces, geometry.face_r_dim)
         tiles, remainder = divmod(values.reshape(-1).numel(), per_tile)
         if remainder or not tiles:
             raise ValueError(
@@ -513,16 +533,16 @@ class Golden:
             stimuli = [stimuli]
         if isinstance(in_formats, DataFormat):
             in_formats = [in_formats] * len(stimuli)
-        geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
+        geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
         return [
-            bytes(self.blocks.pack_to_l1(tensor, fmt, **geometry))
+            bytes(self.blocks.pack_to_l1(tensor, fmt, geometry=geometry))
             for tensor, fmt in zip(stimuli, in_formats)
         ]
 
     @staticmethod
-    def _image_tiles(operand: int, image, fmt: DataFormat, geometry: Dict) -> int:
+    def _image_tiles(operand: int, image, fmt: DataFormat, geometry: Geometry) -> int:
         """Whole tiles in an operand handed over as an L1 image."""
-        tile_bytes = tile_bytes_for(fmt, **geometry)
+        tile_bytes = tile_bytes_for(fmt, geometry.num_faces, geometry.face_r_dim)
         tiles, remainder = divmod(len(image), tile_bytes)
         if remainder or not tiles:
             raise ValueError(
@@ -557,7 +577,7 @@ class Golden:
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
         layout = self._resolve_layout(layout)
-        geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
+        geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
         formats = self._expand_formats(in_formats, len(stimuli))
         operand_tiles = [
             self._operand_tiles(i, values, fmt, geometry)
@@ -589,9 +609,9 @@ class Golden:
             image = (
                 values
                 if is_l1_image(values)
-                else self.blocks.pack_to_l1(values, fmt, **geometry)
+                else self.blocks.pack_to_l1(values, fmt, geometry=geometry)
             )
-            tile_bytes = tile_bytes_for(fmt, **geometry)
+            tile_bytes = tile_bytes_for(fmt, geometry.num_faces, geometry.face_r_dim)
             for tile in range(count):
                 regs[self.source(operand, tile)] = image[
                     tile * tile_bytes : (tile + 1) * tile_bytes
@@ -619,7 +639,8 @@ class Golden:
             if dest_out is not None:
                 dest_out.append(regs[Dest(tile)].flatten().float())
         return flush_output_subnormals(
-            self.blocks.unpack_from_l1(packed, out_format, **geometry), out_format
+            self.blocks.unpack_from_l1(packed, out_format, geometry=geometry),
+            out_format,
         )
 
     def run_l1(

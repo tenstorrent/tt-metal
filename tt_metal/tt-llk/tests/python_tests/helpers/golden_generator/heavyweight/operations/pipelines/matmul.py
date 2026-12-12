@@ -5,11 +5,11 @@
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Dict, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import MathFidelity
+from helpers.llk_params import MathFidelity, Transpose
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
@@ -17,6 +17,7 @@ from helpers.tile_constants import (
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 
+from ...data_transfer_blocks import Geometry
 from ...data_transfer_blocks.l1_codec import datums_per_tile
 from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
@@ -113,11 +114,14 @@ class MatmulGolden(Golden):
     def __init__(
         self,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
+        transpose_srcA: Transpose = Transpose.No,
         arch: Optional["Arch"] = None,
         blocks=None,
     ):
+        """`transpose_srcA` transposes every tile unpacked into SrcA, so B."""
         super().__init__(arch, blocks)
         self.math_fidelity = math_fidelity
+        self.transpose_srcA = transpose_srcA
 
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each register holds, as ``(srcA, srcB)``.
@@ -170,6 +174,8 @@ class MatmulGolden(Golden):
         """
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
+        # The kernel can transpose only SrcA.
+        transpose = {Reg.SRC_A: self.transpose_srcA, Reg.SRC_B: Transpose.No}
         chain = Chain()
         for out in range(cfg.output_tiles):
             r, c = divmod(out, ct)
@@ -182,6 +188,7 @@ class MatmulGolden(Golden):
                             source=self.source(operand, tile_of[operand]),
                             into=register,
                             index=operand,
+                            transpose=transpose[register],
                         )
                         for operand, register in enumerate(self.OPERAND_REGISTERS)
                     )
@@ -237,7 +244,7 @@ class MatmulGolden(Golden):
 
     @staticmethod
     def _face_slice(
-        values: torch.Tensor, index: torch.Tensor, geometry: Dict
+        values: torch.Tensor, index: torch.Tensor, geometry: Geometry
     ) -> torch.Tensor:
         """One operand's window of a K face, as the logical matrix to multiply.
 
@@ -248,14 +255,15 @@ class MatmulGolden(Golden):
         :func:`k_face_indices` and carries both the rearrangement and the
         window, converting nothing, so an integer register stays integer.
         """
-        # Against the full tile, not datums_per_tile(**geometry). The product
+        # Against the full tile, not the geometry's datum count. The product
         # is 32x32 whatever geometry says, so a partial-face tile fails here
         # rather than deeper inside untilize_block.
         if values.numel() != TILE_DATUMS:
             raise ValueError(
                 f"matmul handles one {TILE_DIM}x{TILE_DIM} tile at a time; got "
                 f"{values.numel()} datums where {TILE_DATUMS} were expected "
-                f"(geometry {geometry} gives {datums_per_tile(**geometry)}). "
+                f"(geometry {geometry} gives "
+                f"{datums_per_tile(geometry.num_faces, geometry.face_r_dim)}). "
                 f"A partial-face tile is not modelled yet. Multi-tile operands "
                 f"go through layout=MatmulLayout(...)."
             )
@@ -274,7 +282,7 @@ class MatmulGolden(Golden):
         return matrix.reshape(-1)[to_face_order]
 
     def _product(
-        self, srcA: torch.Tensor, srcB: torch.Tensor, geometry: Dict, k_face: int
+        self, srcA: torch.Tensor, srcB: torch.Tensor, geometry: Geometry, k_face: int
     ) -> torch.Tensor:
         """The matrix product, in this architecture's operand order.
 
@@ -295,12 +303,14 @@ class MatmulGolden(Golden):
         )
         return self._from_tile(product)
 
-    def apply(self, regs: Registers, *, geometry: Dict, k_face: int) -> torch.Tensor:
+    def apply(
+        self, regs: Registers, *, geometry: Geometry, k_face: int
+    ) -> torch.Tensor:
         """One K face's exact product, where the split is not modelled."""
         return self._product(regs[Reg.SRC_A], regs[Reg.SRC_B], geometry, k_face)
 
     def partial_product(
-        self, regs: Registers, *, phase: int, k_face: int, geometry: Dict
+        self, regs: Registers, *, phase: int, k_face: int, geometry: Geometry
     ) -> torch.Tensor:
         """One fidelity phase, the matrix product of the chosen operand halves.
 
