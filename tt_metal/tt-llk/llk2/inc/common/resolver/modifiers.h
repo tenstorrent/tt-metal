@@ -57,6 +57,14 @@ struct copy_modifiers
     bool straight = true;
 };
 
+// tilize(src_rows, acc): row-major L1 rows -> Dest tiles. The plan follows the formats as 1.0's kernel_lib picks
+// it (Float16_b, 2..4 tiles: the fast plan; otherwise the exact one); .exact keeps the exact plan for a kernel that
+// calls 1.0's tilize_block itself (the VAE layernorm, permute).
+struct tilize_modifiers
+{
+    bool exact = false;
+};
+
 // The base's name for the plain copy (compute_api/datacopy.h): datacopy<M> is copy<{.straight = M.straight}>.
 struct datacopy_modifiers
 {

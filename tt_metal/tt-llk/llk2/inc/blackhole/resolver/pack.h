@@ -11,6 +11,8 @@
 //   options  in0: Dest at pack_in_format; in1: written, not read; no fidelity phases; result: dst under Pack·Packer
 //   work     the Dest tensor's tile rows and columns; a run-time size of in0 is the count
 //   plan     PackPlan: formats, relu, l1_acc, sum_tiles, the dst tile-row step
+// Tilize's results (extension): a DestRowPairs src packs with 1.0's tilize MOP; a DestStrided src (fast tilize,
+// 2..4 tiles, Float16_b in a 16-bit view of Dest whatever the Dest mode) packs strided, as 1.0's fast tilize pack.
 // Not ported: untilize; a row-major dst.
 
 #include "kernel_settings.h"
@@ -27,13 +29,34 @@ constexpr bool l1_acc_format(const DataFormat f)
     return f == DataFormat::Float32 || f == DataFormat::Float16_b || f == DataFormat::Float16;
 }
 
+// Tiled, or a tilize result packed plainly (no sum_tiles, no L1 accumulation; a strided one of 2..4 tiles).
+constexpr bool pack_detail_src_layout_ok(const Spec& in0, const pack_modifiers& m)
+{
+    if (in0.layout == Layout::Tiled)
+    {
+        return true;
+    }
+    const bool plain = !m.sum_tiles && m.l1_acc == Toggle::Off && in0.shape.sizes[TileY] == 1;
+    if (in0.layout == Layout::DestRowPairs)
+    {
+        return plain;
+    }
+    return in0.layout == Layout::DestStrided && plain && in0.shape.sizes[TileX] >= 2 && in0.shape.sizes[TileX] <= 4;
+}
+
+// A strided (fast tilize) src is read as a 16-bit Dest in either Dest mode.
+constexpr bool pack_reads_dest_fp32(const Spec& in0, const KernelSettings& k)
+{
+    return k.dest_fp32 && in0.layout != Layout::DestStrided;
+}
+
 constexpr Accepts pack_accepts(const Spec& in0, const Spec& in1, const pack_modifiers& m, const KernelSettings& k)
 {
     Accepts a;
     a.storage = is_dest(in0) && is_l1(in1);
     a.tiles   = has_default_tiles(in0.shape) && has_default_tiles(in1.shape);
     a.shapes  = m.sum_tiles ? tile_count(in1.shape) == 1 : in0.shape.sizes[TileY] == in1.shape.sizes[TileY] && in0.shape.sizes[TileX] == in1.shape.sizes[TileX];
-    a.layout  = is_contiguous(in0) && in1.layout == Layout::Tiled && has_dense_tile_rows(in1);
+    a.layout  = is_contiguous(in0) && in1.layout == Layout::Tiled && has_dense_tile_rows(in1) && pack_detail_src_layout_ok(in0, m);
     a.formats =
         packer_converts(in0.format, in1.format) && (m.l1_acc == Toggle::Off || l1_acc_format(in1.format)) && (!m.sum_tiles || l1_acc_format(in1.format));
     a.modifiers = !m.untilize;
@@ -45,7 +68,7 @@ constexpr Accepts pack_accepts(const Spec& in0, const Spec& in1, const pack_modi
 constexpr OpConfig pack_options(const Spec& in0, const Spec& in1, const pack_modifiers&, const KernelSettings& k)
 {
     OpConfig c {};
-    c.in0           = OperandRep {Where::Dest, pack_in_format(in0.format, in1.format, k.dest_fp32)};
+    c.in0           = OperandRep {Where::Dest, pack_in_format(in0.format, in1.format, pack_reads_dest_fp32(in0, k))};
     c.in1           = OperandRep {Where::None, in1.format};
     c.math_fidelity = 0;
     c.result        = with_owner(in1, Thread::Pack, Exu::Packer);
@@ -78,7 +101,8 @@ constexpr Plan pack_plan(const Spec& in0, const Spec& in1, const pack_modifiers&
     p.pack.l1_acc         = m.l1_acc;
     p.pack.untilize       = m.untilize;
     p.pack.in_format      = c.in0.format;
-    p.pack.dest_fp32      = kernel_settings.dest_fp32;
+    p.pack.dest_fp32      = pack_reads_dest_fp32(in0, kernel_settings);
+    p.pack.src_layout     = in0.layout;
     p.pack.sum_tiles      = m.sum_tiles;
     p.pack.dst_row_step   = m.sum_tiles ? 0 : tile_row_step(in1);
     p.pack.src_tile_rows  = in0.shape.strides[TileX] / dest_row_datums;

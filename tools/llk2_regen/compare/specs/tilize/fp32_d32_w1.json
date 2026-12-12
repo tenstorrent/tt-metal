@@ -1,0 +1,54 @@
+{
+ "name": "tilize_op_fp32_d32_w1",
+ "pattern": "eltwise",
+ "seed": 29,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    1,
+    128,
+    32
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "block": 1,
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/tilize_op.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32"
+  },
+  "defines": {}
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/tilize_op_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1"
+  }
+ },
+ "golden": "x0.reshape(4, 2, 16, 1, 2, 16).permute(0, 3, 1, 4, 2, 5).reshape(1, 1, 128, 32)",
+ "tolerance_class": "data_movement"
+}
