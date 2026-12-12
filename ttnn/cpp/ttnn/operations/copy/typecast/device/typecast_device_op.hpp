@@ -56,5 +56,5 @@ Tensor typecast(
     const std::optional<Tensor>& preallocated_output,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<Layout>& output_layout = std::nullopt,
-    bool runtime_shapes = false);
+    bool runtime_rows = false);
 }  // namespace ttnn::prim
