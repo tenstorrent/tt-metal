@@ -15,6 +15,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -488,6 +489,9 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreBlockProgramFactory::cre
         {OUTPUT, TensorArgument{output.mesh_tensor()}},
     };
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TilizeDeviceOperation", operation_attributes.llk2, tensor_args.input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 

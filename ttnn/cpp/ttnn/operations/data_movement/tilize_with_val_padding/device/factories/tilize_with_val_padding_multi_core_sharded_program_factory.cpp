@@ -12,6 +12,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -236,6 +237,9 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreShardedFac
         run_args.tensor_args.emplace(OUTPUT, TensorArgument{output.mesh_tensor()});
     }
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TilizeWithValPaddingDeviceOperation", operation_attributes.llk2, input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
