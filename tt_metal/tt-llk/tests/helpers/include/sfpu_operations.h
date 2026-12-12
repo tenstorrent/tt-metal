@@ -37,6 +37,7 @@
 #include "llk_sfpu/ckernel_sfpu_clamp.h"
 #include "llk_sfpu/ckernel_sfpu_comp.h"
 #include "llk_sfpu/ckernel_sfpu_copy_dest_values.h"
+#include "llk_sfpu/ckernel_sfpu_cumsum.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
 #include "llk_sfpu/ckernel_sfpu_div_int32.h"
 #include "llk_sfpu/ckernel_sfpu_div_int32_floor.h"
@@ -80,6 +81,7 @@
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
 #include "llk_sfpu/ckernel_sfpu_prelu.h"
 #include "llk_sfpu/ckernel_sfpu_quant.h"
+#include "llk_sfpu/ckernel_sfpu_rand.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_quick_gelu.h"
 #endif
@@ -129,6 +131,19 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+
+// rand's interval [from, from + scale] and seed as fp32 / uint32 bits; the RAND_RANGE / RAND_SEED
+// template parameters override them. RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror
+// the interval.
+#ifndef RAND_FROM_BITS
+#define RAND_FROM_BITS 0x3F800000u // 1.0f
+#endif
+#ifndef RAND_SCALE_BITS
+#define RAND_SCALE_BITS 0x40000000u // 2.0f
+#endif
+#ifndef RAND_SEED
+#define RAND_SEED 0x12345678u
+#endif
 
 // Test-only SFPU loop/adapter wrappers (calculate_sqrt_custom, calculate_expm1_cw,
 // calculate_mask_binary) used by the dispatch below.
@@ -458,6 +473,16 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::cosine)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(cosine_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::cumsum)
+    {
+        // cumsum_tile_init: records the column-scan add chain in the replay buffer.
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(cumsum_init<APPROX_MODE>);
+    }
+    else if constexpr (OPERATION == SfpuType::rand)
+    {
+        // rand_tile_init: seeds the PRNG once, under SfpuType::unused as production does.
+        llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(rand_init<APPROX_MODE>, static_cast<std::uint32_t>(RAND_SEED));
     }
     else if constexpr (OPERATION == SfpuType::tan)
     {
@@ -880,6 +905,25 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::cosine)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cosine, (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::cumsum)
+    {
+        // As cumsum_tile: one whole-tile column scan (RC_custom). first = true clears the carried
+        // column sums, so every tile starts its own chain, as the golden assumes.
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, true /* first */);
+    }
+    else if constexpr (OPERATION == SfpuType::rand)
+    {
+        // As rand_tile: per face (RC), overwriting Dest with draws from [from, from + scale].
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            rand,
+            (APPROX_MODE),
+            dst_index,
+            VectorMode::RC,
+            static_cast<std::uint32_t>(RAND_FROM_BITS),
+            static_cast<std::uint32_t>(RAND_SCALE_BITS));
     }
     else if constexpr (OPERATION == SfpuType::tan)
     {
