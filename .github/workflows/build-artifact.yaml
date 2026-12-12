@@ -496,6 +496,19 @@ jobs:
         working-directory: /work # https://github.com/actions/runner/issues/878
 
     steps:
+      # Checkout runs first on purpose: the steps below export AWS_*, CCACHE_REMOTE_STORAGE and
+      # ARTIFACT_NAME through GITHUB_ENV, and the runner echoes the whole job environment into every
+      # internal step of the checkout action. Running it earlier keeps those out of its log.
+      - name: ⬇️ Checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@0d2e4d5086d9c51fe10f9aee600bad0b7e5078f4 # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: ${{ inputs.fetch-depth }}
+          fetch-tags: true # Need tags for `git describe`
+          filter: ${{ inputs.checkout-filter }}
+
       - name: Configure S3 ccache storage
         # Failing internal jobs draws attention immediately so we can fix them and make them fast.
         # Forks will never have secrets; don't fail the job for them, they'll just run slower
@@ -582,16 +595,6 @@ jobs:
 
           echo "name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
           echo "ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
-
-      - name: ⬇️ Checkout
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
-        timeout-minutes: 20
-        with:
-          submodules: recursive
-          ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: ${{ inputs.fetch-depth }}
-          fetch-tags: true # Need tags for `git describe`
-          filter: ${{ inputs.checkout-filter }}
 
       - name: Create ccache tmpdir
         run: |

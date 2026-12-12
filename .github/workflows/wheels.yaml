@@ -71,6 +71,19 @@ jobs:
           echo "python_version_nodot=${PYTHON_VERSION_NODOT}" >> $GITHUB_OUTPUT
           echo "Selected Python ${{ inputs.python-version }} (${PYTHON_VERSION_NODOT})"
 
+      # Checkout runs before the S3 step on purpose: that step exports AWS_* and CCACHE_REMOTE_STORAGE
+      # through GITHUB_ENV, and the runner echoes the whole job environment into every internal step of
+      # the checkout action. Running it earlier keeps those out of its log.
+      - name: ⬇️ Checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@0d2e4d5086d9c51fe10f9aee600bad0b7e5078f4 # cachew checkout
+        timeout-minutes: 20
+        with:
+          submodules: recursive
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: ${{ (startsWith(inputs.ref, 'refs/tags/') || startsWith(github.ref, 'refs/tags/')) && 1 || 500 }}
+          fetch-tags: true # Need tags for `git describe`
+          filter: ${{ inputs.checkout-filter }}
+
       - name: Configure S3 ccache storage
         # Failing internal jobs draws attention immediately so we can fix them and make them fast.
         # Forks will never have secrets; don't fail the job for them, they'll just run slower
@@ -102,17 +115,6 @@ jobs:
           # Explicit Garage endpoint as an AWS SDK env var fallback. The helper reads this
           # if ccache does not forward |endpoint_url=... as CRSH_ATTR_* (defensive belt-and-suspenders).
           echo "AWS_ENDPOINT_URL_S3=http://garage.garage.svc.cluster.local:3900" >> $GITHUB_ENV
-
-
-      - name: ⬇️ Checkout
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
-        timeout-minutes: 20
-        with:
-          submodules: recursive
-          ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: ${{ (startsWith(inputs.ref, 'refs/tags/') || startsWith(github.ref, 'refs/tags/')) && 1 || 500 }}
-          fetch-tags: true # Need tags for `git describe`
-          filter: ${{ inputs.checkout-filter }}
 
       - name: 📦 Restore CPM source cache
         id: cpm-cache

@@ -378,7 +378,7 @@ jobs:
         working-directory: /work # https://github.com/actions/runner/issues/878
     steps:
       - name: 🧬 Checkout Repository
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@0d2e4d5086d9c51fe10f9aee600bad0b7e5078f4 # cachew checkout
         timeout-minutes: 20
         with:
           # Package tests use installed binaries and runtime files. Their minimal
