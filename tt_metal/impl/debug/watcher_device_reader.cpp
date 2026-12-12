@@ -300,8 +300,9 @@ string get_l1_target_str(
 constexpr uint64_t watcher_ring_buf_sem_peek_addr =
     TENSIX_GLOBAL_REGS_SEMAPHORE_REGS_SEMAPHORE_31__REG_ADDR + 4 * (0 + 8);
 
-// A NOC sanitize record still partially written after this many consecutive polls is reported as corruption.
-constexpr uint32_t max_partial_sanitize_polls = 3;
+// A NOC sanitize or assert record still partially written after this many consecutive polls is reported as
+// corruption.
+constexpr uint32_t max_partial_record_polls = 3;
 
 dev_msgs::launch_msg_t::ConstView get_valid_launch_message(dev_msgs::mailboxes_t::ConstView mbox_data) {
     uint32_t launch_msg_read_ptr = mbox_data.launch_msg_rd_ptr();
@@ -836,7 +837,7 @@ void WatcherDeviceReader::Core::DumpNocSanitizeStatus(int noc) const {
     const bool complete = san.return_code() == dev_msgs::DebugSanitizeOK ? all_sentinel : no_sentinel;
     const std::pair<CoreCoord, int> record_key{virtual_coord_, noc};
     if (!complete) {
-        if (++reader_.partial_sanitize_polls_[record_key] < max_partial_sanitize_polls) {
+        if (++reader_.partial_sanitize_polls_[record_key] < max_partial_record_polls) {
             return;
         }
         error_msg = fmt::format(
@@ -993,16 +994,22 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
                     assert_status.line_num());
                 return;
             }
+            // The firmware writes tripped last, so a poll can see the other fields before it.
+            if (++reader_.partial_assert_polls_[virtual_coord_] < max_partial_record_polls) {
+                return;
+            }
             TT_THROW(
                 "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
                 virtual_coord_.str(),
                 assert_status.which(),
                 assert_status.line_num());
         }
+        reader_.partial_assert_polls_.erase(virtual_coord_);
         return;  // no assert tripped, nothing to do
     }
+    reader_.partial_assert_polls_.erase(virtual_coord_);
     if (tolerant_record) {
-        // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record
+        // The firmware claims the record (claim == DEBUG_ASSERT_CLAIMED) before filling it, so a tripped record
         // without the claim was not written by assert_and_hang().
         log_warning(
             tt::LogMetal,
@@ -1045,7 +1052,7 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     DumpWaypoints(true);
     DumpRingBuffer(true);
     LogRunningKernels();
-    if (qsr_s1 && assert_status.claim() != 0xDEADBEEF) {
+    if (qsr_s1 && assert_status.claim() != dev_msgs::DEBUG_ASSERT_CLAIMED) {
         log_warning(
             tt::LogMetal,
             "Watcher assert record on {} noted; continuing to poll (qsr.s1 simulator, partial record)",

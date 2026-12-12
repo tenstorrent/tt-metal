@@ -29,12 +29,14 @@
 #include "impl/kernels/kernel.hpp"
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "internal/tt-2xx/quasar/error_handling.h"
 #include "impl/debug/debug_helpers.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "host_api/temp_quasar_api.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // A test for checking watcher asserts.
@@ -731,3 +733,72 @@ TEST(WatcherHwFaultMessage, NeverEmptyForAnyErrorCode) {
 }
 
 }  // namespace
+
+namespace {
+
+// A DM and a TRISC claim the same word many times, as two asserting cores would. Exactly one must win each round.
+void RunAssertClaimRaceTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    constexpr uint32_t scratch_bytes = 256;
+    constexpr uint32_t iterations = 1000;
+    const NodeCoord node{0, 0};
+
+    distributed::DeviceLocalBufferConfig local_cfg{.page_size = scratch_bytes, .buffer_type = BufferType::L1};
+    distributed::ReplicatedBufferConfig global_cfg{.size = scratch_bytes};
+    auto buffer = distributed::MeshBuffer::create(global_cfg, local_cfg, mesh_device.get());
+    const uint32_t scratch = buffer->address();
+    ASSERT_EQ(scratch % 64, 0u);
+    std::vector<uint32_t> zeros(scratch_bytes / sizeof(uint32_t), 0);
+    slow_dispatch::WriteToL1(*mesh_device, node, scratch, zeros);
+
+    const std::filesystem::path source = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_assert_claim_race.cpp";
+    const KernelSpecName dm{"dm"};
+    const KernelSpecName trisc{"trisc"};
+    const KernelSpec::RuntimeArgSchema schema{.runtime_arg_names = {"scratch", "iterations"}};
+    KernelSpec dm_spec{
+        .unique_id = dm,
+        .source = source,
+        .num_threads = 1,
+        .runtime_arg_schema = schema,
+        .hw_config = DataMovementHardwareConfig{}};
+    KernelSpec trisc_spec{
+        .unique_id = trisc,
+        .source = source,
+        .num_threads = 1,
+        .runtime_arg_schema = schema,
+        .hw_config = ComputeHardwareConfig{}};
+    WorkUnitSpec work_unit{.name = "main", .kernels = {dm, trisc}, .target_nodes = node};
+    ProgramSpec spec{.name = "assert_claim_race", .kernels = {dm_spec, trisc_spec}, .work_units = {work_unit}};
+    Program program(*mesh_device, spec);
+    ProgramRunArgs params;
+    for (const auto& kernel : {dm, trisc}) {
+        params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+            .kernel = kernel,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"scratch", scratch}, {"iterations", iterations}}),
+        });
+    }
+    program.set_program_run_args(params);
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    fixture->RunProgram(mesh_device, workload);
+
+    std::vector<uint32_t> results;
+    slow_dispatch::ReadFromL1(*mesh_device, node, scratch, 3 * sizeof(uint32_t), results);
+    log_info(LogTest, "assert claim race: {} rounds, both won {}, none won {}", results[2], results[0], results[1]);
+    EXPECT_EQ(results[2], iterations);
+    EXPECT_EQ(results[0], 0u) << "rounds in which both the DM and the TRISC won the claim";
+    EXPECT_EQ(results[1], 0u) << "rounds in which neither won the claim";
+}
+
+}  // namespace
+
+TEST_F(MeshWatcherFixture, QuasarAssertClaimDmTriscRace) {
+    if (MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar only";
+    }
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (!rtoptions.get_noc_att_map().has_value() && rtoptions.get_quasar_noc_api_version() < 2) {
+        GTEST_SKIP() << "The DM claim needs the NoC CAS, which NoC API v1 lacks";
+    }
+    this->RunTestOnDevice(RunAssertClaimRaceTest, this->devices_[0]);
+}
