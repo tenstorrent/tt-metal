@@ -21,7 +21,6 @@
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <algorithm>
-#include <ranges>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -108,11 +107,6 @@ int generate_unique_mesh_id() {
 }
 
 std::atomic<uint64_t> mesh_device_close_count{0};
-
-// std::terminate may leave automatic mesh owners on the stack. Keep weak references for
-// MetalContext's process-exit hook, without extending the ordinary mesh lifetime.
-std::mutex rank_meshes_mutex;
-std::vector<std::weak_ptr<MeshDevice>> rank_meshes;
 
 // All physical devices must belong to the same context ID.
 std::shared_ptr<ThreadPool> create_default_thread_pool(
@@ -1202,23 +1196,6 @@ bool MeshDeviceImpl::close() {
     return false;
 }
 
-void MeshDeviceImpl::close_remaining_rank_meshes() {
-    if (!multihost::job_stop::is_terminating()) {
-        return;
-    }
-    std::vector<std::weak_ptr<MeshDevice>> remaining;
-    {
-        std::lock_guard lock(rank_meshes_mutex);
-        remaining.swap(rank_meshes);
-    }
-    // Children close before the parents whose devices and context they share.
-    for (const auto& weak : remaining | std::views::reverse) {
-        if (auto mesh = weak.lock(); mesh && mesh->is_initialized()) {
-            mesh->close();
-        }
-    }
-}
-
 uint64_t MeshDeviceImpl::close_count() { return mesh_device_close_count.load(std::memory_order_acquire); }
 
 bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper, bool wait_for_peers) {
@@ -1939,11 +1916,7 @@ bool MeshDeviceImpl::initialize_impl(
     ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
     bool /*minimal*/) {
     TT_FATAL(!this->is_initialized(), "MeshDevice is already initialized!");
-    if (multihost::job_stop::in_rank_wrapper()) {
-        std::lock_guard lock(rank_meshes_mutex);
-        std::erase_if(rank_meshes, [](const auto& mesh) { return mesh.expired(); });
-        rank_meshes.push_back(pimpl_wrapper->weak_from_this());
-    }
+    metal_context().track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
 
     // If the mesh device has no local devices, do not attempt to initialize it.
     if (local_devices_.empty()) {

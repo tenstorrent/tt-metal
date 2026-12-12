@@ -111,7 +111,8 @@ except ttnn.PeerExitError:
 
 To end the workload, let the exception escape. TTNN unwinds its `create_mesh_device` context
 manager and closes the mesh locally. A C++ exception escaping `main` can leave the mesh owner on
-the stack, so the MetalContext exit hook closes remaining live rank meshes. Both paths use the
+the stack. At process exit each MetalContext closes its remaining mesh handles locally, children first,
+without waiting for other ranks. A remote-only child still releases its local reference to the parent. Both paths use the
 ordinary mesh close and skip `MPI_Finalize` on the failing survivor. The top-level exception hook requests
 job-wide STOP, including for a peer already in shrink. A native workload outside a polling wait may
 never raise the pending notification. Use launcher cancellation or a job deadline to bound that case.

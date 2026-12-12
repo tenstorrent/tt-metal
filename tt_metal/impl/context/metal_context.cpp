@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -20,7 +22,9 @@
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
-#include "distributed/mesh_device_impl.hpp"
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "tools/scaleout/tt_run/mpi_rank_control.hpp"
 #include "metal_env_impl.hpp"
 #include "context_descriptor.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -501,6 +505,19 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
     }
 }
 
+void MetalContext::track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh) {
+    if (distributed::multihost::job_stop::in_rank_wrapper()) {
+        std::lock_guard lock(rank_exit_mutex_);
+        std::erase_if(meshes_for_rank_exit_, [](const auto& entry) { return entry.expired(); });
+        meshes_for_rank_exit_.push_back(std::move(mesh));
+    }
+}
+
+std::vector<std::weak_ptr<distributed::MeshDevice>> MetalContext::take_meshes_for_rank_exit() {
+    std::lock_guard lock(rank_exit_mutex_);
+    return std::exchange(meshes_for_rank_exit_, {});
+}
+
 void MetalContext::register_handlers_locked() {
     if (!registered_handlers) {
         // Registered first so it runs after destroy_all_instances.
@@ -508,7 +525,22 @@ void MetalContext::register_handlers_locked() {
         std::atexit([]() {
             // Don't check device count because the destruction order is complicated and we can't guarantee that the
             // client isn't holding onto devices on process exit.
-            distributed::MeshDeviceImpl::close_remaining_rank_meshes();
+            if (distributed::multihost::job_stop::is_terminating()) {
+                for (const auto& slot : g_instances) {
+                    auto* context = slot.load(std::memory_order_acquire);
+                    if (!context) {
+                        continue;
+                    }
+                    // Children (including remote-only views) can hold the parent's local storage.
+                    // Detach the list before close: the last mesh can destroy its MetalContext.
+                    const auto meshes = context->take_meshes_for_rank_exit();
+                    for (const auto& entry : meshes | std::views::reverse) {
+                        if (auto mesh = entry.lock(); mesh && mesh->is_initialized()) {
+                            internal::close_mesh_device(*mesh, /*wait_for_peers=*/false);
+                        }
+                    }
+                }
+            }
             MetalContext::destroy_all_instances(false);
         });
         // Registered last so it runs before destroy_all_instances, and a signal arriving during that

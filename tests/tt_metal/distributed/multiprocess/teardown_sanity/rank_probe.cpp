@@ -49,11 +49,13 @@ const auto T0 = std::chrono::steady_clock::now();
 int g_rank = -1;  // the launch rank until the context exists, then the context's
 int g_size = 0;
 std::weak_ptr<tt::tt_metal::distributed::MeshDevice> observed_mesh;
+std::weak_ptr<tt::tt_metal::distributed::MeshDevice> observed_remote_child;
 int g_file_rank = -1;  // the launch rank, for the marker files
 
 struct ProbeOptions {
     OperationTimeout operation_timeout;
     bool open_mesh = false;
+    bool open_submeshes = false;
     double open_delay = 0.0;
 };
 
@@ -61,6 +63,11 @@ ProbeOptions parse_options(int argc, char** argv) {
     ProbeOptions options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option = argv[i];
+        if (option == "--submeshes") {
+            options.open_mesh = true;
+            options.open_submeshes = true;
+            continue;
+        }
         if (option == "--mesh") {
             options.open_mesh = true;
             continue;
@@ -452,9 +459,10 @@ int main(int argc, char** argv) {
 
     // ---- open: the control plane's distributed init (the mesh probe only) ----
     const int rows = std::stoi(env("PROBE_MESH_ROWS", "8"));
-    const int cols = std::stoi(env("PROBE_MESH_COLS", "4"));
+    const int cols = std::stoi(env("PROBE_MESH_COLS", options.open_submeshes ? "8" : "4"));
     using namespace tt::tt_metal::distributed;
     std::shared_ptr<MeshDevice> mesh;
+    std::vector<std::shared_ptr<MeshDevice>> submeshes;
     const bool fabric_on = options.open_mesh && FABRIC_RANK != "-1" && g_rank == std::stoi(FABRIC_RANK);
     if (options.open_mesh) {
         if (fabric_on) {
@@ -474,6 +482,9 @@ int main(int argc, char** argv) {
         std::atexit([] {
             if (auto retained = observed_mesh.lock(); retained && retained->impl().is_closed()) {
                 mark("retained_mesh_closed_at_exit");
+                if (auto child = observed_remote_child.lock(); child && child->impl().is_closed()) {
+                    mark("remote_child_and_parent_closed_locally");
+                }
             }
         });
         auto t_open = std::chrono::steady_clock::now();
@@ -481,6 +492,14 @@ int main(int argc, char** argv) {
         touch("open_enter");
         mesh = MeshDevice::create(MeshDeviceConfig(MeshShape(rows, cols)));
         observed_mesh = mesh;
+        if (options.open_submeshes) {
+            submeshes = mesh->create_submeshes(MeshShape(rows, cols / 2));
+            for (const auto& child : submeshes) {
+                if (child->is_remote_only()) {
+                    observed_remote_child = child;
+                }
+            }
+        }
         mark(
             "open_done dt=" +
             std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count()));
@@ -505,6 +524,7 @@ int main(int argc, char** argv) {
     auto t_close = std::chrono::steady_clock::now();
     mark("close_enter");
     if (mesh) {
+        submeshes.clear();
         mesh->close();
         mesh.reset();
         if (fabric_on) {

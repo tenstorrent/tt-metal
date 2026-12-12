@@ -6,6 +6,7 @@
 
 #include <tt_stl/indestructible.hpp>
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
@@ -23,6 +24,10 @@ class ControlPlane;
 namespace tt {
 class Cluster;
 }  // namespace tt
+
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}
 
 namespace tt::tt_metal::distributed::multihost {
 class DistributedContext;
@@ -73,6 +78,9 @@ public:
 
     // Destroy the MetalContext for a given context id.
     static void destroy_instance(bool check_device_count = true, ContextId context_id = DEFAULT_CONTEXT_ID);
+
+    // An uncaught exception can leave a mesh owner on the stack when a wrapped rank exits.
+    void track_mesh_for_rank_exit(std::weak_ptr<distributed::MeshDevice> mesh);
 
     // Destroy all MetalContext instances.
     static void destroy_all_instances(bool check_device_count = true);
@@ -255,6 +263,7 @@ private:
 
     // Register handlers -- caller already holds the instance lock
     static void register_handlers_locked();
+    std::vector<std::weak_ptr<distributed::MeshDevice>> take_meshes_for_rank_exit();
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
@@ -314,6 +323,9 @@ private:
     std::unordered_set<InitializerKey> risc_fw_init_done_;
 
     std::unique_ptr<DispatchMemMap> dispatch_mem_map_;
+
+    std::mutex rank_exit_mutex_;
+    std::vector<std::weak_ptr<distributed::MeshDevice>> meshes_for_rank_exit_;
 
     // We are using a thread_local to allow each thread to have its own command queue id stack.
     // This not only allows consumers to set active command queue for a thread

@@ -411,12 +411,13 @@ def test_uncaught_peer_exit_stops_survivor_in_shrink():
     clean(r)
 
 
-def test_uncaught_peer_exit_closes_mesh():
+@pytest.mark.parametrize("remote_child", [False, True], ids=["mesh", "with_remote_submesh"])
+def test_uncaught_peer_exit_closes_mesh(remote_child):
     check_uncaught_peer_exit(
-        mesh_cmd(),
+        [*mesh_cmd(), "--submeshes"] if remote_child else mesh_cmd(),
         survivors=(0,),
         reason="uncaught C++ exception",
-        mesh_marker="retained_mesh_closed_at_exit",
+        mesh_marker="remote_child_and_parent_closed_locally" if remote_child else "retained_mesh_closed_at_exit",
     )
 
 
