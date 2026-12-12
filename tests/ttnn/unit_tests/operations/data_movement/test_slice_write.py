@@ -2,11 +2,13 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+import os
+
+import numpy as np
 import pytest
 
 import torch
-
-import random
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
@@ -20,15 +22,24 @@ def random_torch_tensor(dtype, shape):
     return torch.rand(shape).bfloat16().float()
 
 
-def _rand_shape(dim_size, choices=(8, 16, 32, 64, 128, 256)):
-    # Choose a reasonable size per dim (keeps DRAM/L1 happy)
-    ret = [random.choice(choices) for _ in range(dim_size)]
-    if dim_size > 5:
-        ret[: dim_size - 5] = [1 for _ in range(dim_size - 5)]  # rank 6+ tensors are too big
-    return ret
+def _rand_shape(rng, dim_size, choices=(8, 16, 32, 64, 128, 256), max_numel=1 << 22):
+    # Choose a reasonable size per dim (keeps DRAM/L1 happy), at most max_numel elements in all.
+    # Rank 6+ tensors are too big, so the leading rank - 5 dims are 1.
+    shape = [1] * max(dim_size - 5, 0)
+    prod = 1
+    for i in range(len(shape), dim_size):
+        # Only allow sizes that still leave room for the smallest size in every remaining dim
+        room = max_numel // (prod * min(choices) ** (dim_size - i - 1))
+        allowed = [c for c in choices if c <= room]
+        size = int(rng.choice(allowed))
+        shape.append(size)
+        prod *= size
+    assert math.prod(shape) <= max_numel
+    return shape
 
 
 def _rand_slice_params(
+    rng,
     shape,
     *,
     max_stride_per_dim=None,  # e.g. [8, 4, 4, 1] or None -> clamp to dim size
@@ -43,24 +54,24 @@ def _rand_slice_params(
 
         # ----- begin & end (positive stride case) -----
         # choose a start < size
-        b = random.randint(0, size - 1)
+        b = int(rng.integers(0, size))
 
         if always_nonempty:
             # ensure at least one element: need e > b
-            e = random.randint(b + 1, size)
+            e = int(rng.integers(b + 1, size + 1))
         else:
             # allow empty slices too (rare); still keep e in [0..size]
             # bias toward non-empty
-            if random.random() < 0.9 and b + 1 <= size:
-                e = random.randint(b + 1, size)
+            if rng.random() < 0.9 and b + 1 <= size:
+                e = int(rng.integers(b + 1, size + 1))
             else:
-                e = random.randint(0, size)
+                e = int(rng.integers(0, size + 1))
 
         # ----- stride -----
         if (dim == ndim - 1) and not allow_last_dim_stride:
             s = 1
         else:
-            s = random.randint(1, e - b)
+            s = int(rng.integers(1, e - b + 1))
 
         begins.append(b)
         ends.append(e)
@@ -94,12 +105,14 @@ def offset_increment_tensor(shape, offset=0, dtype=torch.int32, step=1):
 @pytest.mark.parametrize("rank", range(1, 9))  # 1D … 8D
 @pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
 def test_slice_write_nd(rank, layout, device):
-    base_seed = 2005
-    random.seed(base_seed)
-    torch.manual_seed(base_seed)
+    torch.manual_seed(2005)
 
-    shape = _rand_shape(rank)
-    begins, ends, strides = _rand_slice_params(shape)
+    # Deterministic by default; set SLICE_WRITE_ND_SEED=<seed> to explore other shapes and slices locally.
+    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", 2005))
+    rng = np.random.default_rng([seed, rank])  # per-rank stream, so each rank gets its own shape and slice
+    shape = _rand_shape(rng, rank)
+    begins, ends, strides = _rand_slice_params(rng, shape)
+    print(f"SLICE_WRITE_ND_SEED={seed} shape={shape} begins={begins} ends={ends} strides={strides}")
     # Build PyTorch reference slice
     slices = tuple(slice(b, e, s) for b, e, s in zip(begins, ends, strides))
 
