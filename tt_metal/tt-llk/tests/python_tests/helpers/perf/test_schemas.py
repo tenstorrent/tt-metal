@@ -3308,7 +3308,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "approx_mode",
             "data_copy_type",
