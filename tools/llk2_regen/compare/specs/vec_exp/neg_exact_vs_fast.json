@@ -1,0 +1,68 @@
+{
+ "name": "vec_exp_neg_exact_vs_fast",
+ "pattern": "eltwise",
+ "seed": 29,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "uniform",
+   "params": {
+    "lo": -100.0,
+    "hi": 100.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_exp.cpp",
+  "named_compile_args": {
+   "s": 1065353216
+  },
+  "defines": {
+   "EXP_EXACT": "1",
+   "EXP_ITER": "32",
+   "EXP_VMODE": "0"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_exp_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5,
+   "s": 1065353216
+  },
+  "defines": {
+   "EXP_FAST": "1",
+   "LLK2_DEST_FP32": "0",
+   "EXP_ITER": "32",
+   "EXP_VMODE": "0"
+  }
+ },
+ "golden": "torch.exp(x0 * 1.0)",
+ "tolerance_class": "sfpu"
+}

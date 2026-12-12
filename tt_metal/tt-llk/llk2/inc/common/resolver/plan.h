@@ -124,6 +124,7 @@ struct MathPlan
     VecFunction vec             = VecFunction::None;
     VecForm vec_form            = VecForm::Exact;
     VecRegion vec_region        = VecRegion::All;
+    bool vec_table              = false; // the function reads a table in L1 on its thread (vec_welford's reciprocals)
     std::uint32_t scale         = 0;
     ReduceOp reduce             = ReduceOp::None;
     bool by_product             = false;
@@ -147,6 +148,8 @@ struct PackPlan
     bool sum_tiles               = false;
     std::uint32_t dst_row_step   = 0;  // tiles from one dst tile row to the next (a window keeps its parent's)
     std::uint32_t src_tile_rows  = 64; // Dest rows from one source tile to the next
+    std::uint32_t dst_row_bytes  = 0;  // untilize: L1 bytes from one row-major dst row to the next
+    std::uint32_t untilize_chunk = 0;  // untilize: 0 one pack per tile row (plain), else fast chunks of up to this many tiles
 };
 
 struct Plan

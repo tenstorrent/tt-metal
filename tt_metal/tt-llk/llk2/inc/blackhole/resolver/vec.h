@@ -7,11 +7,13 @@
 // vec: an SFPU function on every tile of a Dest tensor, in place. The vec_ calls are one family with one OpApi;
 // Mods is a vec_call {function, vec_modifiers}, so the function reaches the Plan as data. in1 is in0 again, not read.
 //   accepts  in0 in Dest, contiguous, 32x32 tiles, in the kernel's Dest format (Float16_b, or Float32 with a 32-bit
-//            Dest); a known function, in a form and on a region it has (vec_traits), driven from Math or Pack; a
-//            run-time size as tile rows, or as the tile columns of one tile row
+//            Dest); a known function, in a form and on a region it has (vec_traits, vec_combination_ok: exp's clamp
+//            and scale), driven from Math or Pack; a run-time size as tile rows, or as the tile columns of one
+//            tile row
 //   options  in0 stays in Dest in its format; Sfpu; no fidelity phases; the result is in0 itself
 //   work     in0's tile rows and columns; a run-time size of in0 is the count
-//   plan     no unpack (the walk is empty); MathPlan: the function, form, region, the Dest mode and format
+//   plan     no unpack (the walk is empty); MathPlan: the function, form, region, exp's input scale, the Dest mode
+//            and format
 //
 // Each function's row of vec_traits says which forms and regions it has; llk-lib's vec/<function>.h has its code.
 //
@@ -58,6 +60,13 @@ constexpr VecTraits vec_traits(const VecFunction f)
         case VecFunction::AddScalar:
         case VecFunction::MulScalar:
             return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
+        case VecFunction::Exp:
+            return VecTraits {
+                true,
+                static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast) | vec_bit(VecForm::Polynomial)),
+                static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
+        case VecFunction::Rsqrt: // Fast: 1.0's APPROX (math_approx_mode) rsqrt
+            return VecTraits {true, static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)), all_and_left_faces};
         case VecFunction::Reciprocal: // Exact: 1.0's recip_tile (All, LeftFaces), first-column helper (EvenColumns)
             return VecTraits {
                 true,
@@ -73,6 +82,31 @@ constexpr bool vec_thread_ok(const Thread t)
     return t == Thread::Math || t == Thread::Pack;
 }
 
+// The rows of vec_traits are per form and per region; a few functions have only some of their pairs, and only exp
+// takes the clamp and the scale.
+//   exp Exact       All, LeftFaces; clamp_input (1.0 exp_tile<false>; both Dest modes)
+//   exp Fast        All, without clamp_input, 16-bit Dest (1.0 exp_tile<true, false, InputClamping::None, 32> on the
+//                   whole tile, its scale in exp_tile_init). Not ported: with clamp, on a region, 32-bit Dest
+//   exp Polynomial  LeftFacesEvenColumns, clamp_input (SDPA's exp_tile_first_column<false, scale>)
+constexpr bool vec_combination_ok(const vec_call& c, const KernelSettings& k)
+{
+    const vec_modifiers& m = c.mods;
+    if (c.function != VecFunction::Exp)
+    {
+        return m.clamp_input && m.input_scale == vec_fp32_one;
+    }
+    switch (m.form)
+    {
+        case VecForm::Exact:
+            return m.clamp_input && (m.region == VecRegion::All || m.region == VecRegion::LeftFaces);
+        case VecForm::Fast:
+            return !m.clamp_input && m.region == VecRegion::All && !k.dest_fp32;
+        case VecForm::Polynomial:
+            return m.clamp_input && m.region == VecRegion::LeftFacesEvenColumns;
+    }
+    return false;
+}
+
 constexpr Accepts vec_accepts(const Spec& in0, const Spec&, const vec_call& c, const KernelSettings& k)
 {
     const VecTraits t = vec_traits(c.function);
@@ -81,7 +115,8 @@ constexpr Accepts vec_accepts(const Spec& in0, const Spec&, const vec_call& c, c
     a.tiles     = has_default_tiles(in0.shape);
     a.layout    = is_contiguous(in0) && in0.layout == Layout::Tiled;
     a.formats   = in0.format == DataFormat::Float16_b || in0.format == DataFormat::Float32;
-    a.modifiers = t.known && (t.forms & vec_bit(c.mods.form)) != 0 && (t.regions & vec_bit(c.mods.region)) != 0 && vec_thread_ok(c.mods.thread);
+    a.modifiers = t.known && (t.forms & vec_bit(c.mods.form)) != 0 && (t.regions & vec_bit(c.mods.region)) != 0 && vec_thread_ok(c.mods.thread) &&
+                  vec_combination_ok(c, k);
     a.dest_mode = in0.format == dest_format_for(k);
     a.runtime   = !is_runtime_size(in0, TileX) || in0.shape.sizes[TileY] == 1;
     return a;
@@ -119,6 +154,7 @@ constexpr Plan vec_plan(const Spec& in0, const Spec&, const vec_call& c, const O
     p.math.vec        = c.function;
     p.math.vec_form   = c.mods.form;
     p.math.vec_region = c.mods.region;
+    p.math.scale      = c.mods.input_scale;
     return p;
 }
 

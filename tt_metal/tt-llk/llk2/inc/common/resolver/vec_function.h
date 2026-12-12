@@ -29,6 +29,11 @@ enum class VecFunction : std::uint16_t
     Hardtanh,  // min(max(x, lo), hi) (1.0's clamp_tile)
     AddScalar, // x + s
     MulScalar, // x * s
+    Exp,       // e^(input_scale x) (vec_modifiers: form, clamp_input, input_scale)
+    Rsqrt,     // 1 / sqrt(x)
+    // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
+    Welford,         // fold each row of tiles into a running mean / M2 per column
+    WelfordFinalize, // mean and M2 / n into row 0
     Reciprocal, // 1 / x
 };
 
@@ -48,12 +53,20 @@ enum class VecRegion : std::uint8_t
     LeftFacesEvenColumns // the even columns of faces 0 and 2: half the iterations of LeftFaces
 };
 
+inline constexpr std::uint32_t vec_fp32_one = 0x3F800000; // 1.0f
+
 // The form of a vec_ call. One struct for every function; what a function does not have is refused by accepts.
 struct vec_modifiers
 {
     VecForm form     = VecForm::Exact;
     VecRegion region = VecRegion::All;
     Thread thread    = Thread::Math; // the thread that drives the SFPU: Math or Pack
+    // true: the result is right for every input. false: the caller keeps the input in the form's range (exp's Fast
+    // form has only false: 1.0's InputClamping::None, right for input_scale x in [-88, 0.72], negative below).
+    bool clamp_input = true;
+    // exp only: e^(input_scale x), FP32 bits known at compile time. Fast folds it into its constants as an FP32;
+    // Exact and Polynomial multiply by its bf16 (the high half, as 1.0's callers pass `scale_fp32 >> 16`).
+    std::uint32_t input_scale = vec_fp32_one;
 };
 
 // What a vec_ call hands the Resolver as its Mods: the function it names, and its modifiers.

@@ -1,0 +1,71 @@
+{
+ "name": "vec_exp_exact_fp32_d32_rc8",
+ "pattern": "eltwise",
+ "seed": 29,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "uniform",
+   "params": {
+    "lo": -100.0,
+    "hi": 100.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_exp.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32"
+  },
+  "named_compile_args": {
+   "s": 1065353216
+  },
+  "defines": {
+   "EXP_EXACT": "1",
+   "EXP_ITER": "8",
+   "EXP_VMODE": "4"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_exp_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0,
+   "s": 1065353216
+  },
+  "defines": {
+   "EXP_EXACT": "1",
+   "LLK2_DEST_FP32": "1",
+   "EXP_ITER": "8",
+   "EXP_VMODE": "4"
+  }
+ },
+ "golden": "torch.exp(x0 * 1.0)",
+ "tolerance_class": "sfpu"
+}

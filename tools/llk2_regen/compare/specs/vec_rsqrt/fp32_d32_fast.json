@@ -1,0 +1,61 @@
+{
+ "name": "vec_rsqrt_fp32_d32_fast",
+ "pattern": "eltwise",
+ "seed": 31,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "lognormal",
+   "params": {
+    "mu": -2.0,
+    "sigma": 4.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm",
+     "nan"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true,
+  "math_approx_mode": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_rsqrt.cpp",
+  "defines": {}
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_rsqrt_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "VEC_FAST": "1",
+   "COPY_VIA_SRCA": "1"
+  }
+ },
+ "golden": "torch.rsqrt(x0)",
+ "tolerance_class": "sfpu"
+}

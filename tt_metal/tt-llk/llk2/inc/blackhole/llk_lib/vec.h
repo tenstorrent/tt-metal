@@ -29,7 +29,10 @@
 // apart (the even columns). After each face the Dest counter moves to the next face from the face base, whatever
 // the function left it at; after each tile counter and base go back to 0.
 //
-// Adding a function (a later item, e.g. vec_exp):
+// A function may walk a whole tile in one face call (vec_function<F>::whole_tile<P>(), llk_lib/vec/common.h): the
+// driver then calls it once per tile with 32 iterations, as 1.0's VectorMode::None (the exp's hand-scheduled forms).
+//
+// Adding a function:
 //   1. resolver/vec_function.h      one VecFunction entry
 //   2. resolver/vec.h               its row in vec_traits (forms, regions)
 //   3. llk_lib/vec/<function>.h     vec_function<VecFunction::X> {init, face} (shape: llk_lib/vec/common.h), and
@@ -53,10 +56,12 @@
 
 // The functions (one file each).
 #include "llk_lib/vec/add_scalar.h"
+#include "llk_lib/vec/exp.h"
 #include "llk_lib/vec/fill.h"
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/recip.h"
+#include "llk_lib/vec/rsqrt.h"
 #include "llk_lib/vec/square.h"
 
 namespace llk::llk_lib
@@ -64,7 +69,7 @@ namespace llk::llk_lib
 
 constexpr vec_params vec_params_from(const Plan& p)
 {
-    return vec_params {p.math.vec, p.math.vec_form, p.math.vec_region, p.math.dest_fp32, p.work.num_faces};
+    return vec_params {p.math.vec, p.math.vec_form, p.math.vec_region, p.math.dest_fp32, p.work.num_faces, p.math.scale};
 }
 
 inline constexpr std::uint32_t vec_tile_rows = 64; // a 32x32 tile in Dest rows, either Dest mode
@@ -72,13 +77,15 @@ inline constexpr std::uint32_t vec_tile_rows = 64; // a 32x32 tile in Dest rows,
 namespace vec_detail
 {
 
-// The region's faces: which, how many iterations each, how many vectors apart.
-template <VecRegion R>
+// The region's faces: which, how many iterations each, how many vectors apart. WholeTile (All only): one call of
+// 32 iterations for the whole tile, the function stepping Dest itself across the faces.
+template <VecRegion R, bool WholeTile = false>
 struct region_walk
 {
-    static constexpr std::uint32_t faces      = R == VecRegion::All ? 4 : 2;
+    static_assert(!WholeTile || R == VecRegion::All, "vec: a whole-tile walk is the All region");
+    static constexpr std::uint32_t faces      = WholeTile ? 1 : R == VecRegion::All ? 4 : 2;
     static constexpr std::uint32_t face_step  = R == VecRegion::All ? 1 : 2; // faces from one walked face to the next
-    static constexpr std::uint32_t iterations = R == VecRegion::LeftFacesEvenColumns ? 4 : 8;
+    static constexpr std::uint32_t iterations = WholeTile ? 32 : R == VecRegion::LeftFacesEvenColumns ? 4 : 8;
     static constexpr std::uint32_t step       = R == VecRegion::LeftFacesEvenColumns ? 2 : 1;
 };
 
@@ -105,7 +112,7 @@ inline __attribute__((always_inline)) void vec_configure()
 template <vec_params P, class Count, class... Scalars>
 inline __attribute__((always_inline)) void vec_execute(const std::uint32_t row, const Count n, const Scalars... scalars)
 {
-    using W = vec_detail::region_walk<P.region>;
+    using W = vec_detail::region_walk<P.region, vec_walks_whole_tile<P.function, P>::value>;
     using F = vec_function<P.function>;
     for (std::uint32_t t = 0; t < value(n); t++)
     {

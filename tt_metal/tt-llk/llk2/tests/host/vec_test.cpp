@@ -8,6 +8,8 @@
 
 #include "resolver/vec.h"
 
+#include <cstdint>
+
 namespace
 {
 
@@ -31,6 +33,21 @@ constexpr vec_call square_fast {VecFunction::Square, {VecForm::Fast, VecRegion::
 constexpr vec_call square_even {VecFunction::Square, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
 constexpr vec_call square_unpack {VecFunction::Square, {VecForm::Exact, VecRegion::All, Thread::Unpack}};
 constexpr vec_call none {VecFunction::None, {}};
+
+// exp: 1.0's forms (the scale 1/sqrt(128), SDPA's).
+constexpr std::uint32_t sdpa_scale = 0x3DB504F3;
+constexpr vec_call exp_exact {VecFunction::Exp, {}};
+constexpr vec_call exp_scaled {VecFunction::Exp, {VecForm::Exact, VecRegion::All, Thread::Math, true, sdpa_scale}};
+constexpr vec_call exp_left {VecFunction::Exp, {VecForm::Exact, VecRegion::LeftFaces, Thread::Math}};
+constexpr vec_call exp_fast {VecFunction::Exp, {VecForm::Fast, VecRegion::All, Thread::Pack, false, sdpa_scale}};
+constexpr vec_call exp_poly {VecFunction::Exp, {VecForm::Polynomial, VecRegion::LeftFacesEvenColumns, Thread::Pack, true, sdpa_scale}};
+constexpr vec_call exp_fast_clamped {VecFunction::Exp, {VecForm::Fast, VecRegion::All, Thread::Pack, true, sdpa_scale}};
+constexpr vec_call exp_fast_left {VecFunction::Exp, {VecForm::Fast, VecRegion::LeftFaces, Thread::Pack, false, sdpa_scale}};
+constexpr vec_call exp_poly_all {VecFunction::Exp, {VecForm::Polynomial, VecRegion::All, Thread::Math}};
+constexpr vec_call exp_exact_even {VecFunction::Exp, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call exp_exact_unclamped {VecFunction::Exp, {VecForm::Exact, VecRegion::All, Thread::Math, false}};
+constexpr vec_call square_scaled {VecFunction::Square, {VecForm::Exact, VecRegion::All, Thread::Math, true, sdpa_scale}};
+constexpr vec_call square_unclamped {VecFunction::Square, {VecForm::Exact, VecRegion::All, Thread::Math, false}};
 
 // Every function of the item, on a block, a 2x2 grid and one tile.
 static_assert(accepted<vec_op, acc, acc, square>);
@@ -67,6 +84,39 @@ static_assert(!accepted_parts<vec_op, acc, acc, square_even>.modifiers);   // no
 static_assert(!accepted_parts<vec_op, acc, acc, square_unpack>.modifiers); // the unpacker has no SFPU
 static_assert(!accepted_parts<vec_op, acc, acc, none>.modifiers);
 
+// exp: Exact (All, LeftFaces, either Dest mode), Fast (All, 16-bit Dest, no clamp), Polynomial (the even columns).
+static_assert(accepted<vec_op, acc, acc, exp_exact>);
+static_assert(accepted<vec_op, acc, acc, exp_scaled>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, exp_left>);
+static_assert(accepted<vec_op, one_tile, one_tile, exp_poly>);
+static_assert(accepted_parts<vec_op, acc, acc, exp_fast>.modifiers == !kernel_settings.dest_fp32);
+static_assert(resolved<vec_op, acc, acc, exp_scaled>.plan.math.scale == sdpa_scale);
+static_assert(resolved<vec_op, acc, acc, exp_exact>.plan.math.scale == vec_fp32_one);
+static_assert(resolved<vec_op, one_tile, one_tile, exp_poly>.plan.math.vec_form == VecForm::Polynomial);
+static_assert(resolved<vec_op, one_tile, one_tile, exp_poly>.plan.math.vec_region == VecRegion::LeftFacesEvenColumns);
+static_assert(!accepted_parts<vec_op, acc, acc, exp_fast_clamped>.modifiers);    // not ported: the clamped fast exp
+static_assert(!accepted_parts<vec_op, acc, acc, exp_fast_left>.modifiers);       // not ported: the fast exp on a region
+static_assert(!accepted_parts<vec_op, acc, acc, exp_poly_all>.modifiers);        // Polynomial: the even columns only
+static_assert(!accepted_parts<vec_op, acc, acc, exp_exact_even>.modifiers);      // not ported: Exact on the even columns
+static_assert(!accepted_parts<vec_op, acc, acc, exp_exact_unclamped>.modifiers); // Exact is right for every input
+static_assert(!accepted_parts<vec_op, acc, acc, square_scaled>.modifiers);       // a scale only for exp
+static_assert(!accepted_parts<vec_op, acc, acc, square_unclamped>.modifiers);
+
+// rsqrt: Exact and Fast (1.0's APPROX), All and LeftFaces, math or pack; the form reaches the Plan.
+constexpr vec_call rsqrt {VecFunction::Rsqrt, {}};
+constexpr vec_call rsqrt_fast {VecFunction::Rsqrt, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call rsqrt_left_pack {VecFunction::Rsqrt, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call rsqrt_poly {VecFunction::Rsqrt, {VecForm::Polynomial, VecRegion::All, Thread::Math}};
+constexpr vec_call rsqrt_even {VecFunction::Rsqrt, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+static_assert(accepted<vec_op, acc, acc, rsqrt>);
+static_assert(accepted<vec_op, one_tile, one_tile, rsqrt_fast>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, rsqrt_left_pack>);
+static_assert(resolved<vec_op, acc, acc, rsqrt>.plan.math.vec == VecFunction::Rsqrt);
+static_assert(resolved<vec_op, acc, acc, rsqrt>.plan.math.vec_form == VecForm::Exact);
+static_assert(resolved<vec_op, one_tile, one_tile, rsqrt_fast>.plan.math.vec_form == VecForm::Fast);
+static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_poly>.modifiers);
+static_assert(!accepted_parts<vec_op, acc, acc, rsqrt_even>.modifiers);
+static_assert(!accepted_parts<vec_op, other, other, rsqrt>.dest_mode);
 // vec_recip (llk2::vec_recip): Exact and Fast, on All, LeftFaces and LeftFacesEvenColumns, Math or Pack.
 constexpr vec_call recip {VecFunction::Reciprocal, {}};
 constexpr vec_call recip_left {VecFunction::Reciprocal, {VecForm::Exact, VecRegion::LeftFaces, Thread::Math}};
