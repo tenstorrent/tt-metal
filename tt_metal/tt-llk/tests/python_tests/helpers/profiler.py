@@ -414,8 +414,11 @@ class Profiler:
 
     @staticmethod
     def _assert_no_collision(messages, message):
+        # Same-name zones in one file (a fused pipeline's per-stage TILE_LOOP) are one stat, so sharing an id is harmless.
         existing = messages.get(message.id)
-        if existing is not None and existing != message:
+        if existing is not None and (
+            existing.marker != message.marker or existing.file != message.file
+        ):
             raise AssertionError(f'Hash collision between "{message}" and "{existing}"')
 
     @staticmethod
