@@ -238,6 +238,7 @@ Tensor embedding(
         .embeddings_type = embeddings_type,
         .pad_token = pad_token,
         .runtime_rows = runtime_rows,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor_arg = input_tensor_arg,

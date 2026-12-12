@@ -11,6 +11,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 namespace ttnn::operations::data_movement {
 
@@ -157,6 +158,9 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreRowInv
     run_args.tensor_args.insert({INPUT, input_mesh_tensor});
     run_args.tensor_args.insert({OUTPUT, output_mesh_tensor});
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "PermuteDeviceOperation", operation_attributes.llk2, tensor_args.input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
@@ -411,6 +415,9 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
     run_args.tensor_args.insert({INPUT, input_mesh_tensor});
     run_args.tensor_args.insert({OUTPUT, output_mesh_tensor});
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "PermuteDeviceOperation", operation_attributes.llk2, tensor_args.input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
