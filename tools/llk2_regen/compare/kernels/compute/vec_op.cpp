@@ -5,8 +5,11 @@
 // LLK 1.0 vec-op kernel for the llk2::vec tests (pattern "eltwise", 1 input): each tile of in0 copied into Dest, an
 // SFPU function on it, then packed. Its 2.0 twin is vec_op_llk2.cpp.
 // Defines (one of): VEC_SQUARE (square_tile), VEC_FILL (fill_tile, the float of s0's bits), VEC_FILL_BITCAST
-// (fill_tile_bitcast), VEC_CLAMP (clamp_tile, s0 and s1), VEC_ADD (add_unary_tile), VEC_MUL (mul_unary_tile); each
-// after its *_init. VEC_LEFT_FACES: VectorMode::C (VEC_ADD and VEC_MUL only).
+// (fill_tile_bitcast), VEC_CLAMP (clamp_tile, s0 and s1), VEC_ADD (add_unary_tile), VEC_MUL (mul_unary_tile),
+// VEC_RECIP (recip_tile; with VEC_RECIP_FAST its Approximate mode), VEC_RECIP_FIRST_COLUMN (SDPA's
+// recip_tile_first_column: llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init<APPROX>, then
+// calculate_recip_first_column over VectorMode::C, as compute_common.hpp recip_block_inplace); each after its *_init.
+// VEC_LEFT_FACES: VectorMode::C (VEC_ADD, VEC_MUL and VEC_RECIP only).
 // Named args: s0, s1 (FP32 bit patterns). Runtime args: [num_blocks, block]; CBs: in0 = c_0, out = c_16.
 
 #include <cstdint>
@@ -18,10 +21,21 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/clamp.h"
 #include "api/compute/eltwise_unary/fill.h"
+#include "api/compute/eltwise_unary/recip.h"
+#ifdef TRISC_MATH
+#include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
+
+#ifdef VEC_RECIP_FAST
+#define VEC_RECIP_MODE ReciprocalApproxMode::Approximate
+#else
+#define VEC_RECIP_MODE ReciprocalApproxMode::Default
+#endif
+#define VEC_RECIP_ACC (DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16)
 
 #ifdef VEC_LEFT_FACES
 #define VEC_MODE VectorMode::C
@@ -48,6 +62,10 @@ void kernel_main() {
     fill_tile_init();
 #elif defined(VEC_CLAMP)
     clamp_tile_init();
+#elif defined(VEC_RECIP)
+    recip_tile_init<VEC_RECIP_ACC, VEC_RECIP_MODE>();
+#elif defined(VEC_RECIP_FIRST_COLUMN)
+    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
 #else
     binop_with_scalar_tile_init();
 #endif
@@ -70,6 +88,11 @@ void kernel_main() {
             add_unary_tile(i, s0, VEC_MODE);
 #elif defined(VEC_MUL)
             mul_unary_tile(i, s0, VEC_MODE);
+#elif defined(VEC_RECIP)
+            recip_tile<VEC_RECIP_ACC, VEC_RECIP_MODE>(i, VEC_MODE);
+#elif defined(VEC_RECIP_FIRST_COLUMN)
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_recip_first_column, (DST_ACCUM_MODE), i, VectorMode::C));
 #endif
         }
         tile_regs_commit();

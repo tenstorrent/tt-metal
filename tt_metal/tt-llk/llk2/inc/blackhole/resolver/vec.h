@@ -67,6 +67,11 @@ constexpr VecTraits vec_traits(const VecFunction f)
                 static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
         case VecFunction::Rsqrt: // Fast: 1.0's APPROX (math_approx_mode) rsqrt
             return VecTraits {true, static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)), all_and_left_faces};
+        case VecFunction::Reciprocal: // Exact: 1.0's recip_tile (All, LeftFaces), first-column helper (EvenColumns)
+            return VecTraits {
+                true,
+                static_cast<std::uint8_t>(vec_bit(VecForm::Exact) | vec_bit(VecForm::Fast)),
+                static_cast<std::uint8_t>(all_and_left_faces | vec_bit(VecRegion::LeftFacesEvenColumns))};
         default:
             return VecTraits {};
     }

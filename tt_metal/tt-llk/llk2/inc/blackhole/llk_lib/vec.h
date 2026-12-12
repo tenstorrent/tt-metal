@@ -60,6 +60,7 @@
 #include "llk_lib/vec/fill.h"
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
+#include "llk_lib/vec/recip.h"
 #include "llk_lib/vec/rsqrt.h"
 #include "llk_lib/vec/square.h"
 
