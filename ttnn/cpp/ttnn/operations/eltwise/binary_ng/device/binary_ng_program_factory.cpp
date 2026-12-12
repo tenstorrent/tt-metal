@@ -404,9 +404,9 @@ bool is_llk_bcast(
 // were tested with: Blackhole, half-sync Dest, one tile per cycle, no activations, no ReLU / isclose / quant /
 // scalar-first; FPU add / sub / mul with every CB Float16_b and a 16-bit Dest; SFPU add / sub (NearestEven) / mul with
 // every CB Float32 and a 32-bit Dest (UnpackToDestFp32 on the inputs) or every CB Float16_b and a 16-bit Dest; the LLK
-// column broadcast only the latter, without BCAST_FLUSH_ZEROS. It adds the Dest mode, fidelity and op as defines and
-// the CB formats as named compile-time args. Anything else keeps the 1.0 kernel, which the detection hook reports as
-// LLK2_SWITCH_MISS.
+// column broadcast only the latter, without BCAST_FLUSH_ZEROS; eltwise_binary_sfpu.cpp only the former. It adds the
+// Dest mode, fidelity and op as defines and the CB formats as named compile-time args. Anything else keeps the 1.0
+// kernel, which the detection hook reports as LLK2_SWITCH_MISS.
 enum class Llk2BcastDefines {
     None,       // BCAST_INPUT ""
     Input,      // BCAST_INPUT "0" or "1" (eltwise_binary_sfpu.cpp)
@@ -542,7 +542,10 @@ void select_llk2_compute(
     if (twin->sfpu) {
         const bool fp32 = *a_format == tt::DataFormat::Float32 && fp32_dest;
         const bool bf16 = *a_format == tt::DataFormat::Float16_b && !fp32_dest;
-        if ((!fp32 && !bf16) || (llk_source && !bf16)) {
+        // The LLK column broadcast twin is tested with bf16 only. eltwise_binary_sfpu.cpp is tested with Float32
+        // only: on Blackhole a bf16 (16-bit Dest) scalar or column broadcast takes the kernels_ng LLK path, so its
+        // bf16 form is not reached by add / sub / mul and stays 1.0.
+        if ((!fp32 && !bf16) || (llk_source && !bf16) || (twin->bcast == Llk2BcastDefines::Input && !fp32)) {
             return;
         }
         // Float32 goes straight to Dest in the twins (2.0 copy's default), as 1.0's UnpackToDestFp32.

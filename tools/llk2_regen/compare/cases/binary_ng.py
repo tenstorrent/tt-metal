@@ -337,9 +337,10 @@ CASES = [
     ("sfpu_bcast_mul_f32_t1x128", "sfpu_bcast_mul_f32", "mul", "fp32", [1, 1, 1, 1], [1, 1, 1, 128], None, {}, "both"),
     ("sfpu_bcast_mul_f32_wide", "sfpu_bcast_mul_f32", "mul", "fp32", [1, 1, 1, 1], [1, 1, 1, 4096], None, {}, "both"),
     # eltwise_binary_sfpu.cpp's multi-group path (review): a held operand per batch, tile_freq = tiles per batch, so a
-    # core's range crosses group boundaries (wait / pop the held tile per group, remainder, tile_start != 0).
+    # core's range crosses group boundaries (wait / pop the held tile per group, remainder, tile_start != 0). Float32
+    # only: a bf16 scalar / column broadcast takes the kernels_ng LLK path on Blackhole (sfpu_scalar_bcast, not
+    # ported: LLK2_SWITCH_MISS), so the factory selects this twin for Float32 only.
     ("sfpu_bcast_mul_f32_g4", "sfpu_bcast_mul_f32", "mul", "fp32", [4, 1, 1, 1], [4, 1, 32, 4096], None, {}, "both"),
-    ("sfpu_bcast_mul_bf16_g4", None, "mul", "bf16", [4, 1, 1, 1], [4, 1, 32, 4096], None, {}, "both"),
     # tile_freq 2, ~9 tiles per core: several complete groups per core plus partial first / last groups
     (
         "sfpu_bcast_mul_f32_g512",
@@ -353,10 +354,10 @@ CASES = [
         "both",
     ),
     (
-        "sfpu_bcast_mul_bf16_g512",
-        None,
+        "sfpu_bcast_mul_f32_g512_specials",
+        "sfpu_bcast_mul_f32",
         "mul",
-        "bf16",
+        "fp32",
         [512, 1, 1, 1],
         [512, 1, 32, 64],
         None,
