@@ -20,7 +20,6 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass, field
-from math import prod
 from typing import Any
 
 import numpy as np
@@ -55,7 +54,11 @@ from ._state_dict import (
     check_threads,
     collect_model,
     collect_optimizer,
+    filter_trainable_scalars,
+    frozen_param_names,
     is_structural_scalar,
+    logical_bytes,
+    only_trainable,
     rank_record,
     reshard_fsdp_modules,
 )
@@ -92,21 +95,6 @@ class _ByteBudget:
             self.cv.notify_all()
 
 
-def _logical_bytes(view: np.ndarray, sizes: tuple[int, ...], itemsize: int) -> np.ndarray:
-    """The row-major logical bytes of a shard from its host buffer.
-
-    A row-major host tensor holds exactly its logical bytes: converting to row-major on the host strips the tile
-    padding. A buffer of any other size has a padding or sharding this code does not know the layout of, so it is
-    refused rather than sliced by a guessed stride."""
-    expected = prod(sizes) * itemsize
-    if view.nbytes != expected:
-        raise CheckpointError(
-            f"host buffer of {view.nbytes} bytes is not the {expected} bytes of a {list(sizes)} shard of itemsize "
-            f"{itemsize}; its host layout is padded or sharded in a way save does not handle"
-        )
-    return view
-
-
 def _writer(
     jobs: queue.SimpleQueue, fds: list[int], crcs: dict, failed: list, stop: threading.Event, budget: _ByteBudget
 ) -> None:
@@ -126,7 +114,7 @@ def _writer(
                     row_major = shard.to(ttnn.ROW_MAJOR_LAYOUT)
                     shard = None
                     data = row_major.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0))  # its one shard
-                    view = _logical_bytes(np.from_dlpack(data), sizes, itemsize)
+                    view = logical_bytes(np.from_dlpack(data), sizes, itemsize)
                     pwrite_all(fd, view, offset)
                     crcs[(key, file_index)] = zlib.crc32(view)
             except BaseException as err:
@@ -299,8 +287,13 @@ def save(
     threads: int | None = None,
     max_inflight_bytes: int = 4 << 30,
     overwrite: bool = False,
+    trainable_only: bool = False,
 ) -> SaveResult:
     """Write ``model`` and ``optimizer`` to the directory ``ckpt_dir``.
+
+    With ``trainable_only``, the model's parameters that do not require a gradient are left out: a LoRA run saves its
+    adapters (and their optimizer state) instead of rewriting the frozen base it loads from elsewhere. ``load`` restores
+    such a checkpoint with ``trainable_only`` too.
 
     ``header`` is any JSON-encodable dict (the step, the config, ...), returned by ``load``. ``scheduler`` and
     ``dataloader`` are saved through their ``get_state_dict`` (JSON only; ``load`` hands their ``set_state_dict`` the
@@ -351,14 +344,20 @@ def save(
     # every rank before any rank reshards, or the ranks would go on with different modules gathered and, on a mesh
     # they share, different device allocations.
     ckpt_dir, user_header, train_state = group.phase("checking the arguments", check)
+    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
 
     def collect():
         reshard_fsdp_modules(model)
-        live: list[LiveTensor] = collect_model(model)
+        live_model = collect_model(model)
+        live: list[LiveTensor] = list(live_model)
         scalars: dict = {}
         if optimizer is not None:
-            state_live, scalars = collect_optimizer(optimizer, live)
+            state_live, scalars = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
+        if trainable_only:
+            excluded = frozen_param_names(live_model)
+            live = only_trainable(live)
+            scalars = filter_trainable_scalars(scalars, excluded)
         record = RankRecord.from_json(rank_record(rank, world_rank))
         hashes = [
             state_hash({k: v for k, v in train_state.items() if k == name}) for name in ("scheduler", "dataloader")
@@ -420,6 +419,8 @@ def save(
             if not group.is_coordinator:
                 return None
             parts = [group.incoming(p, PlanPart) for p in gathered]
+            if trainable_only and not any(info.role == "param" for part in parts for info in part.infos):
+                raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
             return group.outgoing(merge_plan_parts(parts), "the owner election")
 
         election = group.incoming(group.broadcast(group.phase("merging the plan parts", merge_parts)), Election)
@@ -466,7 +467,7 @@ def save(
             if not group.is_coordinator:
                 return
             results = [group.incoming(p, ResultPart) for p in gathered]
-            index, header_json = merge_results(results, election, name)
+            index, header_json = merge_results(results, election, name, trainable_only=trainable_only)
             write_header(staging, header_json)
             write_index(staging, index)
             finalize_staging(staging, ckpt_dir, overwrite=overwrite)

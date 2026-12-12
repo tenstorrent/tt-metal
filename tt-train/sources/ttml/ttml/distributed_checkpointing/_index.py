@@ -30,15 +30,34 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
 from ._layouts import Transform, transform_from_json
+from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
+
+_T = TypeVar("_T")
+
+
+def alias_map(items: Iterable[tuple[str, Iterable[str], _T]], prefix: str = "") -> dict[str, _T]:
+    """Map every primary key and any tied alias from ``live_keys`` (matching and stripped of ``prefix``) to its value.
+    A primary key wins over an alias; among aliases, the first seen wins."""
+    mapping: dict[str, _T] = {}
+    cut = len(prefix)
+    for key, live_keys, value in items:
+        if key.startswith(prefix):
+            mapping[key[cut:]] = value
+        for alias in live_keys:
+            if alias.startswith(prefix):
+                mapping.setdefault(alias[cut:], value)
+    return mapping
+
 
 FORMAT = "ttml-dcp"
 VERSION = 1
@@ -99,15 +118,11 @@ class Index:
     writer_software: dict = field(default_factory=dict)
     format: str = FORMAT
     version: int = VERSION
+    trainable_only: bool = False
 
     def live_key_map(self) -> dict[str, str]:
         """Every live name any entry was seen under, mapped to its entry key."""
-        mapping: dict[str, str] = {}
-        for key, entry in self.entries.items():
-            mapping[key] = key
-            for live in entry.live_keys:
-                mapping.setdefault(live, key)
-        return mapping
+        return alias_map((key, entry.live_keys, key) for key, entry in self.entries.items())
 
     def to_json(self) -> dict:
         label_ids: dict[Label, int] = {}
@@ -121,6 +136,7 @@ class Index:
             "checkpoint_id": self.checkpoint_id,
             "created": self.created,
             "writer_software": self.writer_software,
+            "trainable_only": bool(self.trainable_only),
             "world": self.world,
             "files": [
                 {
@@ -160,6 +176,9 @@ class Index:
                     raise CheckpointError(
                         f"index entry {key!r}: chunk file {chunk.file} is not one of the index's {len(files)} files"
                     )
+        trainable_only = value.get("trainable_only", False)
+        if type(trainable_only) is not bool:
+            raise TypeError(f"index trainable_only {trainable_only!r} is not a bool")
         scalars = {key: _scalar_from_json(v) for key, v in value["scalars"].items()}
         return Index(
             checkpoint_id=str(value["checkpoint_id"]),
@@ -171,6 +190,7 @@ class Index:
             writer_software=dict(value["writer_software"]),
             format=FORMAT,
             version=version,
+            trainable_only=trainable_only,
         )
 
 
@@ -269,16 +289,33 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         crc_values = [int(c, 16) for c in crcs]
     except (TypeError, ValueError):
         raise CheckpointError(f"index entry {key!r}: malformed crc32 column") from None
-    chunks = [
-        ChunkRecord(
-            box=Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i]),
-            file=files[i],
-            data_offset=int(data_offsets[i]),
-            nbytes=int(nbytes[i]),
-            crc32=crc_values[i],
+    dtype = str(value["dtype"])
+    itemsize = ITEMSIZE.get(dtype)
+    chunks = []
+    for i in range(n):
+        box = Box(_shape(key, "chunk offsets", offsets[i], ndim), sizes[i])
+        offset = int(data_offsets[i])
+        if offset < 0:
+            raise IncompleteCheckpointError(
+                f"index entry {key!r}: chunk at {list(box.offsets)} has negative data_offset {offset}"
+            )
+        chunk_nbytes = int(nbytes[i])
+        if itemsize is not None:
+            expected_nbytes = box.volume * itemsize
+            if chunk_nbytes != expected_nbytes:
+                raise CheckpointError(
+                    f"index entry {key!r}: chunk at {list(box.offsets)} records {chunk_nbytes} bytes, expected "
+                    f"{expected_nbytes} for shape {list(box.sizes)} of {dtype}"
+                )
+        chunks.append(
+            ChunkRecord(
+                box=box,
+                file=files[i],
+                data_offset=offset,
+                nbytes=chunk_nbytes,
+                crc32=crc_values[i],
+            )
         )
-        for i in range(n)
-    ]
     tp_split = value["tp_split"]
     if (
         not isinstance(tp_split, list)
@@ -296,7 +333,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
     return Entry(
         key=key,
         role=str(value["role"]),
-        dtype=str(value["dtype"]),
+        dtype=dtype,
         layout=str(value["layout"]),
         global_shape=global_shape,
         canonical_shape=canonical_shape,
@@ -637,3 +674,30 @@ def read_user_header(directory: str) -> dict:
 def data_file_name(world_rank: int, mesh_id: int, coord: Sequence[int]) -> str:
     """``data/w000_m0_d1-2.safetensors`` for world rank 0, mesh 0, coordinate (1, 2)."""
     return f"{DATA_DIR}/w{int(world_rank):03d}_m{int(mesh_id)}_d{'-'.join(str(int(c)) for c in coord)}.safetensors"
+
+
+def open_data_file(ckpt_dir: str, record: FileRecord) -> tuple[int, int, str]:
+    """Open one safetensors data file, verify its size and header length, and return ``(fd, data_start, path)``."""
+    path = os.path.join(ckpt_dir, record.path)
+    if not os.path.isfile(path):
+        raise CheckpointError(f"data file {path} listed in the index is missing")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
+        if size != record.nbytes:
+            raise IncompleteCheckpointError(
+                f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
+                "truncated or corrupt"
+            )
+        if size < 8:
+            raise IncompleteCheckpointError(f"data file {path} is {size} bytes; too short for a safetensors header")
+        # The data section starts after the 8-byte header length and the header, which readers do not need to parse.
+        (length,) = struct.unpack("<Q", pread_all(fd, 8, 0))
+        if 8 + length > size:
+            raise IncompleteCheckpointError(
+                f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
+            )
+        return fd, 8 + length, path
+    except BaseException:
+        os.close(fd)
+        raise

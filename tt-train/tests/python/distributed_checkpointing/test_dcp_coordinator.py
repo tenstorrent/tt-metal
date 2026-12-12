@@ -13,15 +13,18 @@ import json
 import os
 import re
 import threading
+import zlib
 from types import SimpleNamespace
 
+import ml_dtypes
+import numpy as np
 import pytest
 import ttnn
 from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
-from ttml.distributed_checkpointing import _coordinator, _load, _save, _state_dict
+from ttml.distributed_checkpointing import _canonical, _coordinator, _load, _save, _state_dict
 from ttml.distributed_checkpointing._coordinator import (
     Election,
     Group,
@@ -36,10 +39,12 @@ from ttml.distributed_checkpointing._coordinator import (
 from ttml.distributed_checkpointing._errors import (
     CheckpointError,
     CheckpointFatalError,
+    DtypeMismatchError,
     IncompleteCheckpointError,
     MissingKeyError,
+    UnexpectedKeyError,
 )
-from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name
+from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name, read_index
 from ttml.distributed_checkpointing._layouts import Identity, Pad
 from ttml.distributed_checkpointing._planner import TensorInfo, create_save_plan
 from ttml.distributed_checkpointing._state_dict import (
@@ -65,6 +70,10 @@ def _info(key, placements, mesh_shape, local_shape, role="param"):
 
 def _record(rank, local_coords, mesh_id=0, shape=(1, 4)):
     return RankRecord(rank, rank, mesh_id, list(shape), ["dp", "tp"], [tuple(c) for c in local_coords])
+
+
+def _own_mesh_record(rank, world_rank):
+    return RankRecord(rank, world_rank, rank, [1, 1], ["r", "c"], [(0, 0)]).to_json()
 
 
 R, S = Placement.replicate(), Placement.shard
@@ -998,3 +1007,469 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
         assert re.search(r"failed on rank\(s\) \[1\] of 4: rank 1: .*header at /step", str(err)), (rank, err)
     assert resharded == [], "a rank resharded its FSDP modules in a save although another rank's check had failed"
     assert not os.path.exists(target)
+
+
+def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, monkeypatch):
+    """Ranks that disagree on ``trainable_only`` fail together on both ``save`` and ``load`` before any work."""
+    _, _, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    resharded: list[int] = []
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: (resharded.append(1), [])[1])
+    _, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, trainable_only=group.rank == 0))
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
+    assert shards == {}, "no rank read or placed anything"
+    assert resharded == [], "no rank resharded FSDP modules on load"
+
+    this = threading.local()
+    monkeypatch.setattr(_save, "current_group", lambda: this.group)
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
+    monkeypatch.setattr(_save, "collect_model", lambda model: [])
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+    target = str(tmp_path / "step_0000003")
+
+    def save_body(group, fake):
+        this.group = group
+        return _save.save(target, model=object(), trainable_only=group.rank == 0, rng=False)
+
+    _, errors = _run_ranks(4, save_body)
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded FSDP modules on save"
+    assert not os.path.exists(target)
+
+
+def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, monkeypatch):
+    """When one rank holds only frozen parameters (e.g. a frozen pipeline stage) and another rank trains, the
+    merged-plan check passes on both ``save`` and ``load``."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    src = arange(shape)
+
+    this = threading.local()
+    monkeypatch.setattr(_save, "current_group", lambda: this.group)
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+
+    def _live_for_rank(rank: int):
+        if rank == 0:
+            return [
+                LiveTensor(
+                    "w_train",
+                    SimpleNamespace(get_requires_grad=lambda: True),
+                    info("w_train", single, shape, Identity()),
+                )
+            ]
+        return [
+            LiveTensor(
+                "w_frozen",
+                SimpleNamespace(get_requires_grad=lambda: False),
+                info("w_frozen", single, shape, Identity()),
+            )
+        ]
+
+    monkeypatch.setattr(_save, "collect_model", lambda model: _live_for_rank(this.group.rank))
+
+    def fake_write_plan(staging, plan, by_key, threads, max_inflight, stats):
+        if plan.files:
+            assert [(i.key, i.data_offset, i.nbytes) for f in plan.files for i in f.items] == [
+                ("w_train", 0, src.nbytes)
+            ]
+        crcs = {}
+        for f in plan.files:
+            full = os.path.join(staging, f.path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            raw = src.tobytes()
+            with open(full, "wb") as out:
+                out.write(f.header)
+                out.write(raw)
+            for item in f.items:
+                crcs[(item.key, f.index)] = zlib.crc32(raw)
+        return crcs
+
+    monkeypatch.setattr(_save, "_write_plan", fake_write_plan)
+    ckpt = str(tmp_path / "step_0000004")
+
+    def save_body(group, fake):
+        this.group = group
+        return _save.save(ckpt, model=object(), trainable_only=True, rng=False)
+
+    _, errors = _run_ranks(2, save_body)
+    assert errors == {}, errors
+    assert read_index(ckpt).trainable_only is True
+    assert set(read_index(ckpt).entries) == {"w_train"}
+
+    shards = {}
+    monkeypatch.setattr(_load, "current_group", lambda: this.group)
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_load, "collect_model", lambda model: _live_for_rank(this.group.rank))
+    monkeypatch.setattr(
+        _load, "_place", lambda live, arrays, device, local: shards.__setitem__(this.group.rank, arrays)
+    )
+    monkeypatch.setattr(_load, "check_label_unchanged", lambda live, when: None)
+
+    def load_body(group, fake):
+        this.group = group
+        return _load.load(ckpt, model=object(), trainable_only=True, rng=False)
+
+    _, errors = _run_ranks(2, load_body)
+    assert errors == {}, errors
+    assert 0 in shards and 1 not in shards
+    assert_shards_equal(shards[0], expected_shards(src, single))
+
+
+def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
+    """Ranks passing different (name, shape, dtype, value) arrays to ``assign_canonical`` fail together before any
+    write."""
+    this = threading.local()
+    resharded = []
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
+
+    def shape_mismatch(group, fake):
+        this.group = group
+        arr = (
+            np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.zeros((1, 1, 8, 32), dtype=np.float32)
+        )
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, shape_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def value_mismatch(group, fake):
+        this.group = group
+        arr = np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.ones((1, 1, 8, 16), dtype=np.float32)
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, value_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def dtype_mismatch(group, fake):
+        this.group = group
+        arr = (
+            np.zeros((1, 1, 8, 16), dtype=np.float32)
+            if group.rank == 0
+            else np.zeros((1, 1, 8, 16), dtype=ml_dtypes.bfloat16)
+        )
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, dtype_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def order_mismatch(group, fake):
+        this.group = group
+        a = np.zeros((1, 1, 8, 16), dtype=np.float32)
+        b = np.ones((1, 1, 8, 16), dtype=np.float32)
+        _canonical.assign_canonical(object(), {"a": a, "b": b} if group.rank == 0 else {"b": b, "a": a})
+
+    _, errors = _run_ranks(2, order_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    # Non-contiguous bfloat16 arrays go through the multi-rank CRC32 path cleanly, and object / structured-object
+    # arrays skip .view(np.uint8) and fail cleanly with DtypeMismatchError rather than crashing in check_arrays.
+    single = world([R, R], (1, 1))
+    shape = (1, 1, 8, 16)
+    bf16_placed: dict[int, np.ndarray] = {}
+    monkeypatch.setattr(
+        _canonical,
+        "collect_model",
+        lambda model: [
+            LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="BF16"))
+        ],
+    )
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical, "_place", lambda lt, shards, device, local: bf16_placed.__setitem__(this.group.rank, shards[()])
+    )
+    bf16_non_contig = np.arange(8 * 16, dtype=np.float32).astype(ml_dtypes.bfloat16).reshape(1, 1, 16, 8).swapaxes(2, 3)
+    assert not bf16_non_contig.flags.c_contiguous
+
+    def bf16_ok(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"w": bf16_non_contig})
+
+    _, errors = _run_ranks(2, bf16_ok)
+    assert errors == {}, errors
+    for r in (0, 1):
+        np.testing.assert_array_equal(bf16_placed[r].view(ml_dtypes.bfloat16), bf16_non_contig)
+
+    for bad_arr in (
+        np.empty(shape, dtype=object),
+        np.empty(shape, dtype=np.dtype([("x", object)])),
+    ):
+
+        def obj_body(group, fake, bad=bad_arr):
+            this.group = group
+            _canonical.assign_canonical(object(), {"w": bad})
+
+        _, errors = _run_ranks(2, obj_body)
+        assert set(errors) == {0, 1}, errors
+        for rank, err in errors.items():
+            assert type(err) is DtypeMismatchError and "cannot convert" in str(err), (rank, str(err))
+
+
+def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
+    """On a multi-mesh or pipeline world where ranks hold different parameters, ``assign_canonical`` judges unknown
+    names over the union of ranks and each rank places only the parameters it holds."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+    placed: dict[int, dict[str, dict]] = {0: {}, 1: {}}
+
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "_place",
+        lambda lt, shards, device, local: placed[this.group.rank].__setitem__(lt.key, dict(shards)),
+    )
+
+    def _live_for_rank(rank: int):
+        key = f"model/stage{rank}/w"
+        return [LiveTensor(key, SimpleNamespace(), info(key, single, shape, Identity()))]
+
+    monkeypatch.setattr(_canonical, "collect_model", lambda model: _live_for_rank(this.group.rank))
+
+    def ok_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1})
+
+    _, errors = _run_ranks(2, ok_body)
+    assert errors == {}, errors
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: ["model/stage1/w"]}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
+    assert_shards_equal(placed[1]["model/stage1/w"], expected_shards(a1, single))
+
+    placed[0].clear()
+    placed[1].clear()
+
+    def bad_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1, "nope": a0})
+
+    _, errors = _run_ranks(2, bad_body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
+    assert placed == {0: {}, 1: {}}, "no rank placed anything when an unknown name was present"
+
+
+def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):
+    """When one rank of a shared mesh fails mid-placement in ``assign_canonical``, every rank's error reports the
+    partial update and advises restarting the job, including notes from ranks that already updated parameters."""
+    shape = (1, 1, 8, 16)
+    shared = world([R, S(2)], (1, 2))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+    placed_shards: dict[int, dict[str, dict]] = {0: {}, 1: {}}
+
+    monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, this.group.rank)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "collect_model",
+        lambda model: [
+            LiveTensor("model/w0", SimpleNamespace(), info("model/w0", shared, shape, Identity())),
+            LiveTensor("model/w1", SimpleNamespace(), info("model/w1", shared, shape, Identity())),
+        ],
+    )
+
+    def fail_rank1_on_w1(lt, shards, device, local):
+        if this.group.rank == 1 and lt.key == "model/w1":
+            raise RuntimeError("simulated device fault")
+        placed_shards[this.group.rank][lt.key] = dict(shards)
+
+    monkeypatch.setattr(_canonical, "_place", fail_rank1_on_w1)
+
+    def body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"w0": a0, "w1": a1})
+
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        msg = str(err)
+        assert type(err) is CheckpointError, (rank, msg)
+        assert "the model is partly updated" in msg, (rank, msg)
+        assert "end the job and restart it" in msg, (rank, msg)
+        assert "rank 0 had updated 2 of 2 parameters" in msg, (rank, msg)
+    # Each rank placed only the shard belonging to its own mesh coordinate.
+    all_w0 = expected_shards(a0, shared)
+    all_w1 = expected_shards(a1, shared)
+    assert_shards_equal(placed_shards[0]["model/w0"], {(0,): all_w0[(0,)]})
+    assert_shards_equal(placed_shards[0]["model/w1"], {(0,): all_w1[(0,)]})
+    assert_shards_equal(placed_shards[1]["model/w0"], {(1,): all_w0[(1,)]})
+    assert "model/w1" not in placed_shards[1]
+
+    # Failing during placement of the first parameter on a shared mesh advises restarting without claiming a partial
+    # update when no rank completed a placement.
+    def fail_on_first(lt, shards, device, local):
+        if lt.key == "model/w0":
+            raise RuntimeError("first-tensor device fault")
+
+    monkeypatch.setattr(_canonical, "_place", fail_on_first)
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        msg = str(err)
+        assert "after 0 of 2 parameters were updated" in msg, (rank, msg)
+        assert "end the job and restart it instead of assigning again" in msg, (rank, msg)
+        assert "the model is partly updated" not in msg, (rank, msg)
+
+
+def test_trainable_only_optimizer_param_groups_save_and_load_across_optimizer_setups(
+    tmp_path, monkeypatch, expect_error
+):
+    """``save(..., trainable_only=True)`` strips frozen params from ``optimizer/param_groups.<g>.params``, so
+    resuming with a trainable-only optimizer or a built-before-freezing optimizer both work, and loading a full
+    checkpoint with ``trainable_only=True, strict=True`` still surfaces ``UnexpectedKeyError``."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    w_train = arange(shape)
+    w_frozen = arange(shape) + 1
+    opt_train = arange(shape) + 2
+    opt_frozen = arange(shape) + 3
+
+    def _make_model_live():
+        return [
+            LiveTensor(
+                "model/train_w",
+                SimpleNamespace(get_requires_grad=lambda: True),
+                info("model/train_w", single, shape, Identity()),
+            ),
+            LiveTensor(
+                "model/frozen_w",
+                SimpleNamespace(get_requires_grad=lambda: False),
+                info("model/frozen_w", single, shape, Identity()),
+            ),
+        ]
+
+    def _make_opt_live(include_frozen: bool):
+        items = [
+            LiveTensor(
+                "optimizer/exp_avg/train_w",
+                SimpleNamespace(),
+                dataclasses.replace(
+                    info("optimizer/exp_avg/train_w", single, shape, Identity(), role="optimizer_state"),
+                    param_ref="model/train_w",
+                ),
+            )
+        ]
+        members = "train_w\nfrozen_w" if include_frozen else "train_w"
+        if include_frozen:
+            items.append(
+                LiveTensor(
+                    "optimizer/exp_avg/frozen_w",
+                    SimpleNamespace(),
+                    dataclasses.replace(
+                        info("optimizer/exp_avg/frozen_w", single, shape, Identity(), role="optimizer_state"),
+                        param_ref="model/frozen_w",
+                    ),
+                )
+            )
+        scalars = {
+            "optimizer/num_param_groups": 1,
+            "optimizer/param_groups.0.params": members,
+            "optimizer/steps": 3,
+        }
+        return items, scalars
+
+    class _FakeOpt:
+        def __init__(self, include_frozen: bool):
+            self.include_frozen = include_frozen
+            self.state = {
+                "num_param_groups": 1,
+                "param_groups.0.params": "train_w\nfrozen_w" if include_frozen else "train_w",
+                "steps": 0,
+            }
+
+        def get_state_dict(self):
+            return dict(self.state)
+
+        def set_state_dict(self, state):
+            self.state = dict(state)
+
+    data_by_key = {
+        "model/train_w": w_train,
+        "model/frozen_w": w_frozen,
+        "optimizer/exp_avg/train_w": opt_train,
+        "optimizer/exp_avg/frozen_w": opt_frozen,
+    }
+
+    def fake_write_plan(staging, plan, by_key, threads, max_inflight, stats):
+        crcs = {}
+        for f in plan.files:
+            path = os.path.join(staging, f.path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fp:
+                fp.write(f.header)
+                for it in f.items:
+                    raw = data_by_key[it.key].tobytes()
+                    fp.write(raw)
+                    crcs[(it.key, f.index)] = zlib.crc32(raw)
+        return crcs
+
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_save, "collect_model", lambda model: _make_model_live())
+    monkeypatch.setattr(_save, "collect_optimizer", lambda opt, live_model: _make_opt_live(opt.include_frozen))
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+    monkeypatch.setattr(_save, "_write_plan", fake_write_plan)
+
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_load, "collect_model", lambda model: _make_model_live())
+    monkeypatch.setattr(_load, "collect_optimizer", lambda opt, live_model: _make_opt_live(opt.include_frozen))
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "_place", lambda live, arrays, device, local: None)
+    monkeypatch.setattr(_load, "check_label_unchanged", lambda live, when: None)
+
+    # Save with built-before-freezing optimizer (trainable_only=True); index strips frozen_w from param_groups.
+    ckpt_a = str(tmp_path / "ckpt_a")
+    _save.save(ckpt_a, model=object(), optimizer=_FakeOpt(include_frozen=True), trainable_only=True, rng=False)
+    assert read_index(ckpt_a).scalars["optimizer/param_groups.0.params"] == "train_w"
+
+    # Scenario A: resume into a trainable-only optimizer (strict=True).
+    opt_trainable = _FakeOpt(include_frozen=False)
+    _load.load(ckpt_a, model=object(), optimizer=opt_trainable, trainable_only=True, rng=False)
+    assert opt_trainable.state["steps"] == 3
+
+    # Scenario B: save with trainable-only optimizer, load into a built-before-freezing optimizer (strict & non-strict).
+    ckpt_b = str(tmp_path / "ckpt_b")
+    _save.save(ckpt_b, model=object(), optimizer=_FakeOpt(include_frozen=False), trainable_only=True, rng=False)
+    for strict in (True, False):
+        opt_full = _FakeOpt(include_frozen=True)
+        _load.load(ckpt_b, model=object(), optimizer=opt_full, trainable_only=True, strict=strict, rng=False)
+        assert opt_full.state["steps"] == 3
+
+    # Full checkpoint loaded with trainable_only=True, strict=True and a trainable-only optimizer raises
+    # UnexpectedKeyError with the trainable_only hint (not shadowed by check_member_union).
+    full_ckpt = str(tmp_path / "full_ckpt")
+    _save.save(full_ckpt, model=object(), optimizer=_FakeOpt(include_frozen=True), trainable_only=False, rng=False)
+    with expect_error(UnexpectedKeyError, "full checkpoint saved with trainable_only=False"):
+        _load.load(full_ckpt, model=object(), optimizer=_FakeOpt(include_frozen=False), trainable_only=True, rng=False)
