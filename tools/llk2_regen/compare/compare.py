@@ -13,7 +13,7 @@ Usage:
 Exit status: 0 pass, 1 fail, 2 error (the JSON is written in every case, with "verdict").
 
 op: SPEC is JSON/YAML (or an inline JSON string) with keys
-  name, pattern (eltwise | matmul | reduce_row | reduce_col), seed, cores (max cores), inputs [input specs, see
+  name, pattern (eltwise | matmul | matmul_block | reduce_row | reduce_col), pattern_args {}, seed, cores (max cores), inputs [input specs, see
   cmp_inputs.py], output {dtype}, common {side config}, a {side config}, b {side config}, golden ("x0 - x1": torch
   expression on the quantized inputs x0..x3, informational), tolerance {...}, tolerance_class.
   Side config: kernel (path, absolute or relative to cwd / TT_METAL_HOME), defines {}, compile_args [],
@@ -143,7 +143,7 @@ def cmd_op(a) -> int:
         res["device"] = {"id": a.device, **device_info(dev)}
         ncores = min(int(spec.get("cores") or 10**9), P.max_cores(dev))
         fp32 = bool(side_a.get("fp32_dest_acc_en")) or bool(side_b.get("fp32_dest_acc_en"))
-        plan = P.make_plan(spec["pattern"], in_specs, out_dtype, ncores, fp32)
+        plan = P.make_plan(spec["pattern"], in_specs, out_dtype, ncores, fp32, spec.get("pattern_args"))
         res["plan"] = {
             "pattern": plan.pattern,
             "cores": plan.n_cores,
