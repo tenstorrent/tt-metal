@@ -210,7 +210,7 @@ Tensor layer_norm_post_all_gather(
             .norm_type = norm_type,
             .eps = eps,
             .memory_config = memory_config,
-            .compute_kernel_config = compute_kernel_config,
+            .compute_kernel_config = without_unsupported_compute_config_fields(compute_kernel_config),
             .dtype = dtype,
             .use_2d_core_grid = use_2d_core_grid,
             .program_config = program_config,
