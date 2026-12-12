@@ -47,7 +47,6 @@
 | Function | Scope | What it does | Verified |
 |----------|-------|--------------|----------|
 | `flush_l1_dcache(addr)` | Single line or full | L1 D$ → L2 (writeback + invalidate) | Tested |
-| `invalidate_l1_dcache(addr)` | Single line or full | Discard L1 D$ line (no writeback) | Tested |
 | `invalidate_l1_icache()` | Full only | Discard L1 I$ (for code changes) | Not tested |
 | `flush_l2_cache_line(addr)` | Single 64B line | L2 → TL1 (probes L1 D$ first) | Tested |
 | `flush_l2_cache_range(addr, size)` | Address range | L2 → TL1 (loops over lines) | Tested |
@@ -92,14 +91,12 @@
 ```cpp
 // Flush single line (addr != 0) or entire cache (addr == 0)
 void flush_l1_dcache(uintptr_t addr);
-
-// Invalidate single line (addr != 0) or entire cache (addr == 0)
-void invalidate_l1_dcache(uintptr_t addr);
 ```
 
-**Implementation:** Custom RISC-V instructions (SiFive/rocket-chip heritage — per code comments)
+**Implementation:** Custom RISC-V instruction (SiFive/rocket-chip heritage — per code comments)
 - `CFLUSH.D.L1` (simm12 = -0x40): flush + invalidate
-- `CDISCARD.D.L1` (simm12 = -0x3E): invalidate only
+
+tt-metal has no L1 D$ discard (`CDISCARD.D.L1`): nothing needs to drop dirty lines, so use `flush_l1_dcache`.
 
 **L1 D$ size:** 4 KB — sourced from SiFive X280 documentation, not directly verified on Quasar
 
@@ -177,19 +174,6 @@ invalidate_l1_icache();  // Clear stale instructions
 
 ## Bad Usage Examples
 
-### BAD: Invalidate when you meant flush
-
-```cpp
-volatile uint32_t* ptr = (volatile uint32_t*)0x20000;
-*ptr = 0xDEADBEEF;
-
-invalidate_l1_dcache(0x20000);  // WRONG: Data is LOST!
-flush_l2_cache_line(0x20000);
-// 0xDEADBEEF never reaches TL1
-```
-
-**Fix:** Use `flush_l1_dcache` to preserve data.
-
 ### BAD: Unaligned range assumption
 
 ```cpp
@@ -236,8 +220,6 @@ L1 D$ size: 4 KB — per SiFive X280 documentation (?)
 |-----------|--------|-----------|
 | `flush_l1_dcache(addr)` | Yes | `QuasarL1DCacheOps.FlushLine` |
 | `flush_l1_dcache(0)` | Yes | `QuasarL1DCacheOps.FlushFull` |
-| `invalidate_l1_dcache(addr)` | Yes | `QuasarL1DCacheOps.InvalidateLine` |
-| `invalidate_l1_dcache(0)` | Yes | `QuasarL1DCacheOps.InvalidateFull` |
 | `invalidate_l1_icache()` | No | — |
 | `flush_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.FlushLine` |
 | `flush_l2_cache_range(...)` | Yes | `QuasarL2CacheFlush.FlushRange` |
