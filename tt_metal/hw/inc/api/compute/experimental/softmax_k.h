@@ -21,7 +21,10 @@ namespace ckernel {
 /**
  * @brief Initialize SFPU state for `softmax_k_tile` (pure SFPI exp needs no `exp_init`).
  */
-ALWI void softmax_k_tile_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void softmax_k_tile_init() {
+    PACK_MATH_CONTEXT(false /*matmul*/);
+    MATH(SFPU_UNARY_INIT(unused));
+}
 
 /**
  * @brief In-place per-row softmax over columns `[0, k)` of DST tile `idst`; `[k, 16)` are zeroed.

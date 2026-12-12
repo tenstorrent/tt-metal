@@ -48,7 +48,10 @@ ALWI void block_max8(uint32_t dst_index, uint32_t valid_scores = TILE_R_DIM * TI
  *
  * Call before block_max8_fpu. Same requirements as block_max8_init.
  */
-ALWI void block_max8_fpu_init() { MATH((llk_math_block_max8_fpu_init<DST_ACCUM_MODE>())); }
+ALWI void block_max8_fpu_init() {
+    PACK_MATH_CONTEXT(false /*matmul*/);
+    MATH((llk_math_block_max8_fpu_init<DST_ACCUM_MODE>()));
+}
 
 /**
  * @brief FPU (GMPOOL) variant of block_max8, with the same arguments and result layout.
