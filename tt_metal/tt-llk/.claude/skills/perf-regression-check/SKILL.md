@@ -150,6 +150,10 @@ If the measured code is identical and steps 4–5 reproduce the pattern, report 
 sensitivity, with the level values and the aggregate delta, not as a regression. If the
 measured code differs, the delta may be real: look at the differing instructions.
 
+`perf-regression-rca` automates steps 1–3 for one node (`scripts/elfcmp.sh`, `scripts/fdiff.py`).
+Hand off to it when the gate flagged the delta and a verdict is needed: is it justified, or what
+fixes it.
+
 These experiments measure uncommitted working-tree variants, which this script cannot do
 (it measures commits only). Run each variant through `run-test` with a distinct run tag,
 and raise the retention above its default of 10 so earlier runs are not pruned:
