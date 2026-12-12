@@ -70,7 +70,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Outputs: DETECTED_PYTHON_VERSION environment variable persisted for child stages
 RUN if [ -n "${PYTHON_VERSION}" ]; then \
     DETECTED_PYTHON_VERSION="${PYTHON_VERSION}"; \
-    elif [ "${UBUNTU_VERSION}" = "24.04" ]; then \
+    elif [ "${UBUNTU_VERSION}" = "24.04" ] || [ "${UBUNTU_VERSION}" = "26.04" ]; then \
     DETECTED_PYTHON_VERSION="3.12"; \
     else \
     DETECTED_PYTHON_VERSION="3.10"; \

@@ -12,7 +12,7 @@ installs all required dependencies including dev dependencies and tt-metal itsel
 
 OPTIONS:
     --python-version VER  Python version for the virtual environment (e.g., 3.10, 3.11)
-                          Default: 3.10
+                          Default: 3.12 on Ubuntu 24.04 and 26.04, otherwise 3.10
     --env-dir DIR         Directory where the virtual environment will be created.
                           Parent directories are created automatically if needed.
                           Default: ./python_env
@@ -230,7 +230,9 @@ detect_os
 # Python version
 if [ -n "$ARG_PYTHON_VERSION" ]; then
     VENV_PYTHON_VERSION="$ARG_PYTHON_VERSION"
-elif [ "$OS_ID" = "ubuntu" ] && [ "$OS_VERSION" = "24.04" ]; then
+elif [ "$OS_ID" = "ubuntu" ] && { [ "$OS_VERSION" = "24.04" ] || [ "$OS_VERSION" = "26.04" ]; }; then
+    # 26.04 ships only Python 3.14, but numpy<2 (a ttnn dependency) has no wheels past 3.12.
+    # uv installs its own 3.12 for the venv; the system Python is not touched.
     VENV_PYTHON_VERSION="3.12"
 elif [ "$OS_ID" = "ubuntu" ] && [ "$OS_VERSION" = "22.04" ]; then
     VENV_PYTHON_VERSION="3.10"

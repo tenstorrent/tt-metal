@@ -455,10 +455,18 @@ else
 fi
 
 if [ "$with_python_bindings" = "ON" ]; then
+    # The bindings load only in the Python minor version they were built for. Without an
+    # active environment, build for the create_venv.sh venv, not the system Python:
+    # on Ubuntu 26.04 they differ (3.14 against 3.12).
+    python_for_bindings=$(command -v python3)
+    if [ -z "$VIRTUAL_ENV" ] && [ -z "$CONDA_PREFIX" ] && [ -x "$PYTHON_ENV_DIR/bin/python3" ]; then
+        python_for_bindings="$PYTHON_ENV_DIR/bin/python3"
+    fi
+    echo "INFO: Python for bindings: $python_for_bindings ($("$python_for_bindings" --version 2>&1))"
     cmake_args+=("-DWITH_PYTHON_BINDINGS=ON")
-    cmake_args+=("-DPython3_EXECUTABLE=$(command -v python3)")
-    cmake_args+=("-DPython3_INCLUDE_DIR=$(python3 -c "from sysconfig import get_paths as gp; print(gp()['include'])")")
-    cmake_args+=("-DPython3_LIBRARY=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') + '/libpython' + sysconfig.get_config_var('LDVERSION') + '.so')")")
+    cmake_args+=("-DPython3_EXECUTABLE=$python_for_bindings")
+    cmake_args+=("-DPython3_INCLUDE_DIR=$("$python_for_bindings" -c "from sysconfig import get_paths as gp; print(gp()['include'])")")
+    cmake_args+=("-DPython3_LIBRARY=$("$python_for_bindings" -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR') + '/libpython' + sysconfig.get_config_var('LDVERSION') + '.so')")")
 else
     cmake_args+=("-DWITH_PYTHON_BINDINGS=OFF")
 fi
