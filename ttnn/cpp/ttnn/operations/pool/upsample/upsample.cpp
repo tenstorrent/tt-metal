@@ -88,7 +88,7 @@ ttnn::Tensor upsample(
     const std::string& mode,
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     tt::tt_metal::MemoryConfig mem_config = output_mem_config.value_or(input_tensor.memory_config());
 
     // Parse scale factors from variant - extract as floats
@@ -164,6 +164,6 @@ ttnn::Tensor upsample(
     }
 
     // For nearest mode, pass to unified prim (device op handles factory selection)
-    return ttnn::prim::upsample(input_tensor, scale_h, scale_w, mode, mem_config, config, std::nullopt, runtime_shapes);
+    return ttnn::prim::upsample(input_tensor, scale_h, scale_w, mode, mem_config, config, std::nullopt, runtime_shape);
 }
 }  // namespace ttnn::operations::upsample
