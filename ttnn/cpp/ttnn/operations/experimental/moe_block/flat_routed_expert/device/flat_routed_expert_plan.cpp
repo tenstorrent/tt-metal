@@ -445,14 +445,9 @@ FlatRoutedExpertPlan make_plan(
                 // M4 and MT=2 row passes on 16-column units like DeepSeek-V4-Pro (-24.3% at 4x4-10240), while K2.7
                 // (pairs) stays unchanged on x_ring=24 MT=2.
                 std::vector<uint32_t> x_rings(kXRingBlocks.begin(), kXRingBlocks.end());
-                // Allow an x ring of k_blocks when wider than kXRingBlocks (H=7168 -> 28): enables column passes on
-                // M4 and MT=2 row passes on 16-column units like DeepSeek-V4-Pro (-24.3% at 4x4-10240), while K2.7
-                // (pairs) stays unchanged on x_ring=24 MT=2.
-                std::vector<uint32_t> x_rings(kXRingBlocks.begin(), kXRingBlocks.end());
                 if (std::find(x_rings.begin(), x_rings.end(), k_blocks) == x_rings.end()) {
                     x_rings.push_back(k_blocks);
                     std::sort(x_rings.begin(), x_rings.end(), std::greater<uint32_t>());
-                }
                 }
                 for (uint32_t xs : x_rings) {
                     const uint32_t dst = pairs ? gu_dst(np, p.hidden_tiles, xs).first
