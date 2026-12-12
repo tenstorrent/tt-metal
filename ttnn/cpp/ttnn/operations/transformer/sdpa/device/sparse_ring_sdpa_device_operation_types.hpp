@@ -30,10 +30,13 @@ struct SparseRingSDPAParams {
     experimental::prim::RingAttentionAllGatherAsyncParams all_gather_operation_attributes;
     experimental::prim::RingAttentionAllGatherAsyncInputs all_gather_tensor_args;
     CoreCoord ccl_core_grid_offset;
-    // Square mask block in tokens (one mask row per Q block, one column per K block). Only 64 is supported.
+    // Square mask block in tokens (one mask row per Q block, one column per K block): 64 or 128.
     uint32_t block_size = 64;
     // Q blocks per core per pass. nullopt: the largest count whose CBs fit L1.
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt;
+    // Head-group K/V chains: one core per head group reads each live piece and forwards it to the group. Off, each
+    // core reads only the pieces its own Q blocks keep, from DRAM. GQA needs them off.
+    bool kv_chains = true;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     SparseRingSDPAParams(
@@ -47,7 +50,8 @@ struct SparseRingSDPAParams {
         experimental::prim::RingAttentionAllGatherAsyncInputs all_gather_tensor_args,
         CoreCoord ccl_core_grid_offset,
         uint32_t block_size,
-        std::optional<uint32_t> q_blocks_per_pass) :
+        std::optional<uint32_t> q_blocks_per_pass,
+        bool kv_chains) :
         scale(scale),
         logical_n(logical_n),
         ring_size(ring_size),
@@ -58,7 +62,8 @@ struct SparseRingSDPAParams {
         all_gather_tensor_args(std::move(all_gather_tensor_args)),
         ccl_core_grid_offset(ccl_core_grid_offset),
         block_size(block_size),
-        q_blocks_per_pass(q_blocks_per_pass) {}
+        q_blocks_per_pass(q_blocks_per_pass),
+        kv_chains(kv_chains) {}
 
     std::uint32_t get_q_chunk_size() const { return program_config.q_chunk_size; }
 
@@ -76,7 +81,8 @@ struct SparseRingSDPAParams {
         "all_gather_operation_attributes",
         "all_gather_tensor_args",
         "block_size",
-        "q_blocks_per_pass");
+        "q_blocks_per_pass",
+        "kv_chains");
     auto attribute_values() const {
         return std::make_tuple(
             std::cref(scale),
@@ -88,7 +94,8 @@ struct SparseRingSDPAParams {
             std::cref(all_gather_operation_attributes),
             std::cref(all_gather_tensor_args),
             std::cref(block_size),
-            std::cref(q_blocks_per_pass));
+            std::cref(q_blocks_per_pass),
+            std::cref(kv_chains));
     }
 };
 
@@ -101,6 +108,10 @@ struct SparseRingSDPAParams {
 //                 geometric lengths.
 //   logical_n_tensor  optional, uint32 [1, 1, 1, 1] in DRAM: the logical length, read on device. Present: logical_n
 //                 is ignored and leaves the program hash.
+//   side_q / side_out / side_stats  optional, side_q and side_out together: side_q [1, NH, Ts, DH] adds
+//                 Ts / block_size Q blocks per head after the local ones (mask rows nqb ..). side_out gets their
+//                 normalized partial outputs and side_stats (or side_out's last 64 columns) their max (column 0) and
+//                 sum (column 32, 2^-28 times the true sum). See the Python docstring for the merge.
 struct SparseRingSDPAInputs {
     Tensor input_q;
     Tensor input_k;
@@ -112,9 +123,16 @@ struct SparseRingSDPAInputs {
     std::optional<Tensor> pooled_v;
     std::optional<Tensor> block_counts;
     std::optional<Tensor> logical_n_tensor;
+    std::optional<Tensor> side_q;
+    std::optional<Tensor> side_out;
+    std::optional<Tensor> side_stats;
 
     // The pooled route (Sol-Attn's correction for the dropped blocks) runs iff pooled K / V are given.
     bool pooled_route() const { return pooled_k.has_value(); }
+
+    uint32_t side_blocks(uint32_t block_size) const {
+        return side_q.has_value() ? static_cast<uint32_t>(side_q->logical_shape()[2]) / block_size : 0u;
+    }
 
     uint32_t local_kv_seq_len() const { return static_cast<uint32_t>(input_k.logical_shape()[2]); }
 };

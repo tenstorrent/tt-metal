@@ -193,7 +193,11 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    bool kv_chains,
+    const std::optional<ttnn::Tensor>& side_q,
+    const std::optional<ttnn::Tensor>& side_out,
+    const std::optional<ttnn::Tensor>& side_stats) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -220,7 +224,11 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         block_size,
         q_blocks_per_pass,
         block_counts,
-        logical_n_tensor);
+        logical_n_tensor,
+        kv_chains,
+        side_q,
+        side_out,
+        side_stats);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -902,8 +910,10 @@ void bind_sdpa(nb::module_& mod) {
         Args:
             input_tensor_q (ttnn.Tensor): [1, H, N/ring_size, D] TILE, sequence-sharded on cluster_axis; bf16,
                 bfloat8_b or bfloat4_b: k, v and the pooled tensors share one dtype; q has it or is bf16.
-            input_tensor_k (ttnn.Tensor): [1, H, N/ring_size, D] TILE, all-gather input.
-            input_tensor_v (ttnn.Tensor): [1, H, N/ring_size, D] TILE, all-gather input.
+            input_tensor_k (ttnn.Tensor): [1, Hkv, N/ring_size, D] TILE, all-gather input. Hkv = H, or (GQA, with
+                kv_chains=False and no pooled K / V) a divisor of H above 1: query head h uses K/V head
+                h / (H / Hkv).
+            input_tensor_v (ttnn.Tensor): [1, Hkv, N/ring_size, D] TILE, all-gather input.
             block_mask (ttnn.Tensor): [1, H, nqb_pad, ring_size * nb_pad] uint32 ROW_MAJOR. Entry
                 [0, h, qb, s * nb_pad + b] != 0 computes block b of shard s exactly for local Q block qb.
             pooled_k (ttnn.Tensor, optional): [1, H, ring_size * nb_pad, D] TILE in k's dtype, mean K per block
@@ -923,7 +933,7 @@ void bind_sdpa(nb::module_& mod) {
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),
             subdevice_id (optional), ccl_core_grid_offset (ttnn.CoreCoord), use_column_major_ccl (bool):
                 as ring_joint_scaled_dot_product_attention.
-            block_size (int): mask block size in tokens (square blocks). Only 64 is supported.
+            block_size (int): mask block size in tokens (square blocks), 64 or 128.
                 nb_pad = round_up(ceil(N/ring_size / block_size), 32). Defaults to 64.
             q_blocks_per_pass (int, optional): at most this many Q blocks per core per pass (1 to 32). Every core
                 keeps its Q blocks and their softmax state in L1; when they do not fit, each core's blocks are split
@@ -939,6 +949,24 @@ void bind_sdpa(nb::module_& mod) {
                 read on device at every call (and trace replay), so the host may rewrite it in place
                 (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
                 program cache key: one program serves every length of the padded shape. Defaults to None.
+            kv_chains (bool): head-group K/V chains. On, one core per head group reads each live K/V piece of a shard
+                and forwards it to the group, whose cores stream every live piece in every pass. Off, each core reads
+                only the pieces its own Q blocks keep, from DRAM: faster with many passes or local (windowed) masks.
+                Must be off for GQA. Defaults to True.
+            side_q (ttnn.Tensor, optional): [1, H, Ts, D] TILE in DRAM, q's dtype and memory config, Ts a multiple of
+                block_size: extra "side" Q blocks per head after the local ones; side block j uses mask row nqb + j
+                of its head (block_mask needs >= nqb + Ts / block_size rows). Their attention over their kept blocks
+                goes to side_out (and side_stats) as partials, not to the output, so partials of the same queries
+                over disjoint key sets (e.g. one per device, each over its own shard) merge exactly: split-key
+                attention for queries that attend far more keys than the others. Kept blocks only (no pooled K / V).
+                Pass side_out with it. Defaults to None.
+            side_out (ttnn.Tensor, optional): bf16 TILE in DRAM, written: each side row's normalized partial output,
+                [1, H, Ts, D], or [1, H, Ts, D + 64] with the side_stats columns after it when side_stats is None.
+            side_stats (ttnn.Tensor, optional): [1, H, Ts, 64] bf16 TILE in DRAM, written: per side row its running
+                max m (column 0, raw scores) and the sum l its output was normalized by (column 32; 2^-28 times the
+                true sum, a factor every partial shares). A block keeping nothing: zeros. Partials s merge as
+                sum_s w_s O_s / sum_s w_s, w_s = l_s exp(scale (m_s - M)) with M the max m_s over the partials with
+                l_s > 0; empty partials (l_s = 0) get weight 0, and a row with no nonempty partial is zeros.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -969,7 +997,11 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
-        nb::arg("logical_n_tensor").noconvert() = nb::none());
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
+        nb::arg("kv_chains") = true,
+        nb::arg("side_q").noconvert() = nb::none(),
+        nb::arg("side_out").noconvert() = nb::none(),
+        nb::arg("side_stats").noconvert() = nb::none());
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.
