@@ -90,6 +90,17 @@ class EXACT_COL_BCAST(TemplateParameter):
         return f"constexpr bool EXACT_COL_BCAST = {str(self.exact_col_bcast).lower()};"
 
 
+@dataclass
+class REINIT_PER_TILE(TemplateParameter):
+    """Re-run the unpack and math broadcast inits before every tile, one tile per Dest section,
+    as production does when it interleaves a broadcast with other ops."""
+
+    reinit_per_tile: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_TILE = {str(self.reinit_per_tile).lower()};"
+
+
 def get_valid_dest_acc_bcast(formats):
     """32-bit formats require dest accumulation."""
     if formats.input_format.is_32_bit():
@@ -172,6 +183,21 @@ def get_valid_unpack_to_dest_bcast(formats, dest_acc, broadcast_type):
     return [default]
 
 
+# Production re-inits the broadcast per tile for full tiles of these formats (binary_ng row and column broadcast).
+BCAST_REINIT_FORMATS = (DataFormat.Float16_b, DataFormat.Bfp8_b, DataFormat.Float32)
+
+
+def get_valid_reinit_per_tile_bcast(formats, tile_dimensions, broadcast_type):
+    """Per-tile re-init of the 32x32 broadcasts production interleaves with other ops."""
+    if (
+        tile_dimensions == [32, 32]
+        and formats.input_format in BCAST_REINIT_FORMATS
+        and broadcast_type != BroadcastType.None_
+    ):
+        return [False, True]
+    return [False]
+
+
 def _inject_nan_and_negative_zero_into_column(
     src, tile_cnt, num_faces_r_dim, num_faces_c_dim, face_r_dim
 ):
@@ -224,6 +250,7 @@ def _run_unpack_bcast_test(
     seed_broadcast_type=None,
     exact_col_bcast: bool = False,
     unpack_to_dest=None,
+    reinit_per_tile: bool = False,
 ):
     """Unary broadcast of A, or with acc_to_dest set, a plain seed_broadcast_type pass of A followed by an
     acc_to_dest broadcast_type pass of B (sources/unpack_A_bcast_acc_to_dest_test.cpp).
@@ -267,13 +294,16 @@ def _run_unpack_bcast_test(
         tile_dimensions,
         BlocksCalculationAlgorithm.Standard,
     )
+    if reinit_per_tile:
+        # One tile per Dest section, as the per-tile production loop acquires and commits.
+        num_blocks, num_tiles_in_block = tile_cnt_A, 1
 
     # --- Kernel configuration --------------------------------------------
     templates = [
         BROADCAST_TYPE(broadcast_type),
         DEST_SYNC(BCAST_DEST_SYNC),
         EXACT_COL_BCAST(exact_col_bcast),
-    ]
+    ] + ([REINIT_PER_TILE(reinit_per_tile)] if acc_to_dest is None else [])
     if acc_to_dest is not None:
         templates += [
             ACC_TO_DEST(acc_to_dest),
@@ -408,6 +438,7 @@ def _run_unpack_bcast_test(
     input_dimensions=get_input_dimensions_bcast,
     exact_col_bcast=get_valid_exact_col_bcast,
     unpack_to_dest=get_valid_unpack_to_dest_bcast,
+    reinit_per_tile=get_valid_reinit_per_tile_bcast,
 )
 def test_unpack_bcast(
     formats,
@@ -417,6 +448,7 @@ def test_unpack_bcast(
     input_dimensions,
     exact_col_bcast,
     unpack_to_dest,
+    reinit_per_tile,
 ):
     _run_unpack_bcast_test(
         formats,
@@ -426,6 +458,7 @@ def test_unpack_bcast(
         input_dimensions,
         exact_col_bcast=exact_col_bcast,
         unpack_to_dest=unpack_to_dest,
+        reinit_per_tile=reinit_per_tile,
     )
 
 

@@ -15,7 +15,7 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -49,11 +49,14 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_tile",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
+        # A baseline without the column ran every tile under its one INIT-zone init.
+        "column_defaults": {"reinit_per_tile": False},
     },
     "perf_block_max8": {
         "version": 4,
