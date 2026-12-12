@@ -8,6 +8,8 @@
 #include <optional>
 #include <string>
 
+#include <tt-metalium/experimental/llk2_switch.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
@@ -104,6 +106,9 @@ struct Conv3dParams {
     // 0 == compact output.
     uint32_t output_pad_h = 0;
     uint32_t output_pad_w = 0;
+    // LLK 2.0 switch, read at launch (Switch::at_launch in ttnn::prim::conv3d), so it is in the program-cache key.
+    // With it on, the factory selects the 2.0 compute kernel for the forms it supports.
+    tt::tt_metal::experimental::llk2::Switch llk2{};
 };
 
 struct Conv3dInputs {
