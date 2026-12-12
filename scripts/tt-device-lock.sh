@@ -115,6 +115,9 @@ TT_DEVICE_RESET_PENDING="/tmp/tt-device.reset-pending"
 TT_DEVICE_RESET_FAILED="/tmp/tt-device.reset-failed"
 # One line per hang on a reset=none region: epoch, key, region, label (tt_device_record_hang).
 TT_DEVICE_HANG_LOG="/tmp/tt-device.hangs"
+# The pids of hung runs a machine reset waits for: while one of them is alive no machine reset starts (each one's exit
+# handler asks for it), so leases on healthy regions are not held off by a drain that cannot end.
+TT_DEVICE_RESET_DEFERRED="/tmp/tt-device.reset-deferred"
 
 # Several users can share a node: create shared files world-writable.
 _tt_device_touch_shared() {
@@ -283,7 +286,54 @@ _tt_device_reset_failed_recently() {
 _tt_device_machine_reset_allowed() {
     [[ -n "${TT_DEVICE_MACHINE_RESET_CMD:-}" ]] || return 1
     _tt_device_reset_pending && return 1
+    _tt_device_reset_deferred && return 1
     ! _tt_device_reset_failed_recently
+}
+
+# Live hung runs: run_safe_pytest.sh / tt-probe.sh sessions (pid = the name of their triage log) whose dispatch-timeout
+# triage log is written; this shell excluded.
+_tt_device_hung_runs() {
+    local f p
+    for f in /tmp/safe-pytest-triage-*.log /tmp/tt-probe-triage-*.log; do
+        [[ -s "$f" ]] || continue
+        p=${f##*-}
+        p=${p%.log}
+        [[ "$p" =~ ^[0-9]+$ && "$p" != "$$" ]] && kill -0 "$p" 2>/dev/null && echo "$p"
+    done | sort -u
+}
+
+# How many locks are held on the host lock file: one per region job (blocked waiters, such as a draining reset, are
+# not counted). From /proc/locks: lslocks lists nothing on some nodes, and the pid there is the flock helper's.
+_tt_device_lock_entries() {
+    local dev ino key
+    dev=$(stat -c %D /tmp/tt-device.lock 2>/dev/null) && ino=$(stat -c %i /tmp/tt-device.lock 2>/dev/null) \
+        || { echo 0; return; }
+    dev=$((16#$dev))  # /proc/locks names the file as major:minor:inode, major and minor in hex
+    key=$(printf '%02x:%02x:%d' $(( (dev >> 8) & 0xfff )) $(( (dev & 0xff) | ((dev >> 12) & 0xfff00) )) "$ino")
+    awk -v key="$key" '$2 != "->" && $6 == key { n++ } END { print n + 0 }' /proc/locks 2>/dev/null
+}
+
+# The hung runs' pids when they are all that still holds the host lock; status 1 otherwise. Their regions are dead
+# already, and each one's exit handler asks for the machine reset.
+_tt_device_only_hung_holders() {
+    local hung n
+    hung=$(_tt_device_hung_runs)
+    [[ -n "$hung" ]] || return 1
+    n=$(_tt_device_lock_entries)
+    (( n > 0 && n <= $(wc -l <<< "$hung") )) || return 1
+    echo $hung
+}
+
+# A machine reset deferred to the end of hung runs (TT_DEVICE_RESET_DEFERRED): true while one of them, other than
+# this shell, is alive; the file goes once none is.
+_tt_device_reset_deferred() {
+    local p
+    [[ -f "$TT_DEVICE_RESET_DEFERRED" ]] || return 1
+    for p in $(cat "$TT_DEVICE_RESET_DEFERRED" 2>/dev/null); do
+        [[ "$p" != "$$" ]] && kill -0 "$p" 2>/dev/null && return 0
+    done
+    rm -f "$TT_DEVICE_RESET_DEFERRED"
+    return 1
 }
 
 # Who holds or waits for the host lock (pid and command), for the reset's progress lines.
@@ -294,7 +344,7 @@ _tt_device_lock_holders() {
         [[ "$p" == "$$" ]] && continue
         out+="${p} ($(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-100)); "
     done
-    echo "${out:-unknown}"
+    echo "${out:-$(_tt_device_lock_entries) region job(s)}"
 }
 
 # One machine_reset record in the run's device timing log: ok, drain s, reset s, devices, reason.
@@ -317,13 +367,18 @@ _tt_device_reset_failed() {
 # Reset the whole machine for reason $1 with the regions file's machine_reset command. Call it holding no device lock.
 # Returns 0 when no quarantine is left. See the header.
 tt_device_machine_reset() {
-    local reason="$1" cmd="${TT_DEVICE_MACHINE_RESET_CMD:-}" fd t0 drain n0 n1 rc=0
+    local reason="$1" cmd="${TT_DEVICE_MACHINE_RESET_CMD:-}" fd t0 drain n0 n1 rc=0 hung
     [[ -n "$cmd" ]] || return 1
     if ! _tt_device_reset_marker claim; then
         echo "tt-device-lock: a machine reset is already pending (pid $(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)); waiting for it" >&2
         while _tt_device_reset_pending; do sleep 2; done
         [[ -z "$(_tt_device_leftover_flags)" ]]
         return
+    fi
+    if _tt_device_reset_deferred; then
+        _tt_device_reset_marker release
+        echo "tt-device-lock: no machine reset yet: hung run(s) $(paste -sd' ' "$TT_DEVICE_RESET_DEFERRED") still hold their regions; it runs when they end (their exit asks for it)" >&2
+        return 1
     fi
     if _tt_device_reset_failed_recently; then
         _tt_device_reset_marker release
@@ -335,6 +390,16 @@ tt_device_machine_reset() {
     exec {fd}</tmp/tt-device.lock
     t0=$SECONDS
     until flock -x -w "${TT_DEVICE_RESET_POLL_S:-60}" "$fd"; do
+        # Only hung runs left: they may never end (a --run-all session going on against its dead device held a Galaxy
+        # row for 4 hours), and holding new leases off for them stops the healthy regions too. Defer to their exit.
+        if hung=$(_tt_device_only_hung_holders); then
+            (umask 000 && echo "$hung" > "$TT_DEVICE_RESET_DEFERRED") 2>/dev/null
+            echo "tt-device-lock: machine reset deferred after $((SECONDS - t0)) s: only hung run(s) hold regions ($(_tt_device_lock_holders)); it runs when they end" >&2
+            _tt_device_reset_event false "$((SECONDS - t0))" 0 0 "deferred to hung run(s) ${hung}: ${reason}"
+            exec {fd}<&-
+            _tt_device_reset_marker release
+            return 1
+        fi
         if ((SECONDS - t0 >= ${TT_DEVICE_RESET_DRAIN_MAX_S:-1800})); then
             _tt_device_reset_failed "region jobs still running after $((SECONDS - t0)) s: $(_tt_device_lock_holders)" "$reason"
             _tt_device_reset_event false "$((SECONDS - t0))" 0 0 "$reason"

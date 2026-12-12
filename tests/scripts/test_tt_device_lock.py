@@ -31,8 +31,9 @@ pytestmark = pytest.mark.skipif(not _namespaces_work(), reason="needs unprivileg
 RESET_OK = "date +%s.%N >> /tmp/resets.log; sleep 1"
 RESET_FAILS = "date +%s.%N >> /tmp/resets.log; false"
 
-# job.sh <name> <hold seconds> <clean|lost>: lease a region, mark it dirty as a run does, hold it, then end clean
-# (flag removed) or lost (flag kept, then tt_device_recover_lost_region, as a run's exit handler does). Events go to
+# job.sh <name> <hold seconds> <clean|lost> [hung]: lease a region, mark it dirty as a run does, hold it, then end clean
+# (flag removed) or lost (flag kept, then tt_device_recover_lost_region, as a run's exit handler does). hung: the run's
+# dispatch-timeout triage log is written right after the lease, as run_safe_pytest.sh's would be. Events go to
 # /tmp/events as "<name> <what> <epoch>"; its exit code is the lease's (3 = no region).
 JOB = r"""
 . "$LOCK"
@@ -42,6 +43,7 @@ flock -s 9
 tt_device_lock_chips || { echo "$1 nolease $(date +%s.%N)" >> /tmp/events; exit 3; }
 echo "$1 leased $(date +%s.%N) $TT_DEVICE_REGION_NAME" >> /tmp/events
 touch "$TT_DEVICE_DIRTY_FLAG"
+[[ "${4:-}" == hung ]] && echo "dispatch timeout triage" > "/tmp/safe-pytest-triage-$$.log"
 sleep "$2"
 [[ "$3" == clean ]] && rm -f "$TT_DEVICE_DIRTY_FLAG"
 echo "$1 done $(date +%s.%N)" >> /tmp/events
@@ -116,6 +118,28 @@ bash /tmp/job.sh C 0.2 clean &
     assert ev[("B", "exit")][0] >= reset_at + 1  # the run that lost its region returns once the reset is done
     assert r["flags"] == [] and r["marker"] == [] and r["failed"] == []
     assert "machine reset done" in r["stderr"]
+
+
+def test_a_reset_only_hung_runs_hold_up_waits_for_them_without_stopping_healthy_regions():
+    """A hung run (triage written) that goes on holding its region must not hold every other region's leases off:
+    the reset another lost region asks for is deferred to the hung run's end, and its own exit runs it."""
+    r = _run(
+        """
+bash /tmp/job.sh A 6 lost hung &
+sleep 0.5
+bash /tmp/job.sh B 0.2 lost &
+sleep 2.5
+bash /tmp/job.sh C 0.2 clean &
+""",
+        env="export TT_DEVICE_RESET_POLL_S=1",
+    )
+    ev = r["events"]
+    assert len(r["resets"]) == 1, r["stderr"]
+    assert "machine reset deferred" in r["stderr"]
+    assert ev[("B", "exit")][0] < ev[("A", "done")][0]  # the lost run did not wait for the hung one
+    assert ev[("C", "leased")][0] < ev[("A", "done")][0]  # a healthy region was leased meanwhile
+    assert r["resets"][0] >= ev[("A", "done")][0]  # the reset ran when the hung run ended
+    assert r["flags"] == [] and r["marker"] == [] and r["failed"] == []
 
 
 def test_a_quarantine_found_while_leasing_is_reset_before_the_lease():
