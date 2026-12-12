@@ -596,7 +596,7 @@ void BuildCacheTelemetry::dump_metrics() const {
     // activity again on each explicit dump and once more at process exit.
     std::lock_guard lk(impl_->token_registry_mutex);
     refresh_single_sample_tokens();
-    log_info(tt::LogBuildKernels, "JIT telemetry: {} registered TelemetryTokens", impl_->registered_tokens.size());
+    log_debug(tt::LogBuildKernels, "JIT telemetry: {} registered TelemetryTokens", impl_->registered_tokens.size());
 
     // One info line per token, and the per-target metrics register dozens of them, so every
     // tt-metal process would print a wall of output at exit. Off by default; opt in with
