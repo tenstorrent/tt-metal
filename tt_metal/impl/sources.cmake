@@ -130,6 +130,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/jit_compile_service.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/jit_compile_server_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/remote_compile_coordinator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/jit_server/server_cache_pruner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/dram_counters.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/host_capture.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/profiler/eth_counters.cpp
