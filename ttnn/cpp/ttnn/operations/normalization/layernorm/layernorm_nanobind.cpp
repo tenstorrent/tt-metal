@@ -177,6 +177,7 @@ void bind_normalization_layernorm_operation(nb::module_& mod) {
             residual_input_tensor (ttnn.Tensor, optional): Defaults to `None`.
             program_config (ttnn.ProgramConfig, optional): Defaults to `None`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig)
+            recip_tensor (ttnn.Tensor, optional): Reciprocal lookup tensor required by the sharded and large-tensor interleaved Welford kernels that use the lookup table. The tile backend and compact interleaved kernels do not require it. Defaults to `None`.
             dtype (ttnn.DataType, optional): output data type. Defaults to `None` (the input's).
 
         Returns:
