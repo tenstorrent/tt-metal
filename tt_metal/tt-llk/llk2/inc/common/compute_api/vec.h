@@ -18,17 +18,31 @@
 //   vec_hardtanh(acc, lo, hi)       1.0 clamp_tile: min(max(x, lo), hi)
 //   vec_add_scalar(acc, s)          1.0 add_unary_tile
 //   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
-// Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init) have no 2.0 call:
-// every vec_ call configures the SFPU itself.
+//   vec_exp(acc)                    1.0 exp_tile, exp_packthread_tile, SDPA's exp_tile_first_column (below)
+// Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, exp_tile_init,
+// exp_packthread_tile_init) have no 2.0 call: every vec_ call configures the SFPU itself.
 //
 // Modifiers (vec_modifiers, resolver/vec_function.h), one struct for every call; what a function does not have is
 // refused at compile time (resolver/vec.h, vec_traits):
-//   .form    Exact (default); Fast / Polynomial for the functions that have them (none of these five)
+//   .form    Exact (default); Fast / Polynomial for the functions that have them (exp)
 //   .region  All (default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), where a reduce leaves
 //            column 0; LeftFacesEvenColumns: their even columns (for exp's first-column form)
 //   .thread  Thread::Math (default) or Thread::Pack: the thread whose SFPU runs it. The call acquires acc for the
 //            SFPU on that thread (math: STALLWAIT for the FPU; pack: math posts, pack waits), so moving a function
 //            to pack needs no other change. Calls that may overlap in time should name the same thread.
+//   .clamp_input, .input_scale   exp only (below); the other calls take the defaults
+//
+// vec_exp<M>(acc): e^(s x), s = M.input_scale (FP32 bits, default 1.0), against 1.0:
+//   vec_exp(acc)                                                     exp_tile<false>(i), exp_tile_init<false>
+//   vec_exp<{.input_scale = s}>(acc)                                 exp_tile<false, true>(i, RC, s >> 16)
+//   vec_exp<{.form = Fast, .thread = Pack, .clamp_input = false, .input_scale = s}>(acc)
+//                                       exp_packthread_tile<true, false, InputClamping::None, 32>(i, None) after
+//                                       exp_packthread_tile_init<true, s, InputClamping::None> (SDPA's P = exp)
+//   vec_exp<{.form = Polynomial, .region = LeftFacesEvenColumns, .input_scale = s}>(acc)
+//                                       SDPA's exp_tile_first_column<false, s >> 16>(i) (its row statistics)
+// Exact: All or LeftFaces, either Dest mode; Fast: All, 16-bit Dest, clamp_input = false only (right for s x in
+// [-88, 0.72], negative below: pack with ReLU); Polynomial: LeftFacesEvenColumns. Exact and Polynomial multiply by
+// bf16(s) (s's high half); Fast folds the FP32 s into its constants.
 //
 // acc: a Dest tensor (a ring tensor, a tile of one, or a run-time number of its tile rows, or of the tile columns of
 // one tile row), contiguous, in the kernel's Dest format (Float16_b, or Float32 with LLK2_DEST_FP32).
@@ -60,8 +74,9 @@ inline __attribute__((always_inline)) auto vec(const Tensor<D, RD>& acc, const S
     static_assert(ok.formats, "the vec_ calls take Float16_b or Float32 in Dest. Not ported: FP16 and integer Dest tensors");
     static_assert(
         ok.modifiers,
-        "the vec_ calls take a function in a form and on a region it has (resolver/vec.h vec_traits), driven from the "
-        "math or the pack thread");
+        "the vec_ calls take a function in a form and on a region it has (resolver/vec.h vec_traits; exp: Exact on All "
+        "or LeftFaces, Fast on All with a 16-bit Dest and clamp_input = false, Polynomial on LeftFacesEvenColumns; "
+        "clamp_input and input_scale for exp only: vec_combination_ok), driven from the math or the pack thread");
     static_assert(ok.dest_mode, "the vec_ calls take the kernel's Dest format: Float32 with LLK2_DEST_FP32, else Float16_b");
     static_assert(ok.runtime, "the vec_ calls take a run-time size as tile rows, or as the tile columns of one tile row");
     constexpr const Resolved& r = resolved<vec_op, D, D, Call>;
@@ -107,6 +122,13 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_mul_scalar(const Tensor<D, RD>& acc, const std::uint32_t s)
 {
     return detail::vec<vec_call {VecFunction::MulScalar, M}>(acc, s);
+}
+
+// e^(input_scale x), in the form M names (see above).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_exp(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Exp, M}>(acc);
 }
 
 } // namespace llk
