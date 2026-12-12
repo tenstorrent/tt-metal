@@ -42,6 +42,8 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_router_layouts_mock.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
     disaggregation/test_kv_chunk_address_table_protobuf.cpp
+    fabric_rerun_experiment/test_router_census.cpp
+    fabric_rerun_experiment/test_fabric_close_stress.cpp
     fabric_data_movement/test_basic_fabric_apis.cpp
     fabric_data_movement/test_basic_1d_fabric.cpp
     fabric_data_movement/test_mesh_multicast_source_inject.cpp
