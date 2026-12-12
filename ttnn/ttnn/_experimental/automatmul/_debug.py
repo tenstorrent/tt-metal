@@ -34,8 +34,9 @@ ones this package applies (the ops' arguments):
   1D_ILEVT=1          C++: in0r_il.cpp's event loop (round 17, order 3): no blocking wait for RISCV_0's block address,
                       so the next credit does not wait for this core's NoC0 reads (an A / B arm, not the default)
   1D_ILA=0            C++: the 1D il price without round 17's edge (a) (in1 block k + 1 after in0 block k; A / B only)
-  WRDOOR=1            C++: the DRAM write door's probe form (PWR, DESIGN.md 2.33 round 16: WR_DOOR_PKT + WR_DOOR_FLIT per
-                      flit) instead of N14's 45.8 cycles per 2 KB page (the default; the probe form is held; A / B only)
+  WRDOOR=1            C++: the DRAM write door's probe form (PWR, DESIGN.md 2.33 round 16: WR_DOOR_PKT plus
+                      WR_DOOR_FLIT per flit) instead of N14's 45.8 cycles per 2 KB page (the default; the probe form
+                      is held; A / B only)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
