@@ -65,6 +65,7 @@
 #include "llk_lib/vec/rsqrt.h"
 #include "llk_lib/vec/silu.h"
 #include "llk_lib/vec/square.h"
+#include "llk_lib/vec/trig.h"
 
 namespace llk::llk_lib
 {

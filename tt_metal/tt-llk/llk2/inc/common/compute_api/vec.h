@@ -24,6 +24,7 @@
 //   vec_recip(acc)                  1.0 recip_tile (All, LeftFaces = VectorMode::C), SDPA's recip_tile_first_column
 //                                   (LeftFacesEvenColumns); .form = Fast is 1.0's approximate form (llk_lib/vec/recip.h)
 //   vec_silu(acc)                   1.0 silu_tile: x * sigmoid(x) (llk_lib/vec/silu.h)
+//   vec_sin(acc), vec_cos(acc)      1.0 sin_tile, cos_tile (inits sin_tile_init, cos_tile_init)
 // Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, exp_tile_init,
 // exp_packthread_tile_init, rsqrt_tile_init, gelu_tanh_tile_init, recip_tile_init, silu_tile_init, and the
 // first-column reciprocal's llk_math_eltwise_unary_sfpu_init + sfpu_reciprocal_init) have no 2.0 call: every vec_
@@ -165,6 +166,19 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_silu(const Tensor<D, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Silu, M}>(acc);
+}
+
+// sin(x), cos(x) (1.0's sin_tile, cos_tile; one form, whatever the kernel's approx mode).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_sin(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Sin, M}>(acc);
+}
+
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_cos(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Cos, M}>(acc);
 }
 
 } // namespace llk

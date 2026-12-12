@@ -159,6 +159,21 @@ static_assert(!accepted_parts<vec_op, acc, acc, silu_even>.modifiers);
 static_assert(!accepted_parts<vec_op, other, other, silu>.dest_mode);
 static_assert(resolved<vec_op, acc, acc, silu>.plan.math.vec == VecFunction::Silu);
 
+// sin, cos: Exact on All and LeftFaces, either thread; no other form, no even columns, no scale.
+constexpr vec_call sin_all {VecFunction::Sin, {}};
+constexpr vec_call cos_left_pack {VecFunction::Cos, {VecForm::Exact, VecRegion::LeftFaces, Thread::Pack}};
+constexpr vec_call sin_fast {VecFunction::Sin, {VecForm::Fast, VecRegion::All, Thread::Math}};
+constexpr vec_call cos_even {VecFunction::Cos, {VecForm::Exact, VecRegion::LeftFacesEvenColumns, Thread::Math}};
+constexpr vec_call cos_scaled {VecFunction::Cos, {VecForm::Exact, VecRegion::All, Thread::Math, true, sdpa_scale}};
+static_assert(accepted<vec_op, acc, acc, sin_all>);
+static_assert(accepted<vec_op, acc2x2, acc2x2, cos_left_pack>);
+static_assert(resolved<vec_op, acc, acc, sin_all>.plan.math.vec == VecFunction::Sin);
+static_assert(resolved<vec_op, acc2x2, acc2x2, cos_left_pack>.plan.math.vec == VecFunction::Cos);
+static_assert(resolved<vec_op, acc2x2, acc2x2, cos_left_pack>.plan.math.vec_region == VecRegion::LeftFaces);
+static_assert(!accepted_parts<vec_op, acc, acc, sin_fast>.modifiers);   // one form: 1.0's APPROX changes nothing
+static_assert(!accepted_parts<vec_op, acc, acc, cos_even>.modifiers);   // not on the even columns
+static_assert(!accepted_parts<vec_op, acc, acc, cos_scaled>.modifiers); // a scale only for exp
+
 } // namespace
 
 int main()
