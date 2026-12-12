@@ -1,0 +1,20 @@
+{
+  "note": "The cost and gain of the bfloat8_b ff1 -> ff2 intermediate against bf16, measured on the same machine (QuietBox 2x2, seeds 42-45). Report-only; the baselines are from one run of each.",
+  "quality.psnr": {
+    "gate": "report",
+    "unit": "dB",
+    "baseline": 18.609536
+  },
+  "quality.pcc": {
+    "gate": "report",
+    "baseline": 0.880641
+  },
+  "time.speedup": {
+    "gate": "report",
+    "baseline": 1.00204
+  },
+  "time.speedup_denoising": {
+    "gate": "report",
+    "baseline": 1.002054
+  }
+}
