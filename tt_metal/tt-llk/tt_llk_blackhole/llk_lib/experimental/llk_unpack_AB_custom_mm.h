@@ -13,9 +13,31 @@
 #include "ckernel_template.h"
 #include "cunpack_common.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "experimental/llk_unpack_custom_mm_common.h"
+#include "hal/cfg.h"
+#include "hal/mop.h"
+#include "hal/nop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal/unpack.h"
+#include "llk_assert.h"
+#include "llk_unpack_common.h"
 
 using namespace ckernel;
 using namespace ckernel::unpacker;
+
+namespace hal_lib
+{
+
+// Second SrcB face for custom_mm, CH0 Y += 1 and no CH1 increment (the k-tile ends in a CH1 Z reset), set dvalid.
+inline constexpr hal::Operation custom_mm_unpack_b_face1_no_wrap = hal::unpack::Unpacker1.operation().transfer(hal::unpack::Transfer {
+    .increments = {.channel0 = {.y = 1}},
+    .context    = hal::unpack::Context::explicit_context(0 /*configuration_context*/, 0 /*address_counter_context*/),
+    .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
+});
+
+} // namespace hal_lib
 
 // CUSTOM_MM
 // Custom version of matmul that performs a full matrix multiplication more optimally but has the following limitations:
@@ -30,7 +52,7 @@ using namespace ckernel::unpacker;
 inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 {
     // Unpack SrcA (in1, full tile, uses CFGSHIFTMASK to manipulate L1 addr and keeps SrcA addr fixed at 0)
-    TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
+    hal::run(hal_lib::custom_mm_unpack_a); // Also set dvalid
 
     // Unpack SrcB (in0, one instruction per face, uses counters to manipulate addresses for both L1 and SrcB)
     // Counters of interest are CH0 Y and Z (both with a stride of a single face in L1
@@ -38,24 +60,26 @@ inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
     // Each unpack instruction moves to the next face in L1, split among the Y and Z counters.
     // The L1 face index is (Y & 0xff) + (Z & 0xff), so one base address covers CUSTOM_MM_MAX_KT_PER_WALK k-tiles.
     // For SrcB the first unpack lands at row 0 and the second at row 16; CH1 Z is then reset to 0
-    // explicitly (SETADCZW below) so no SrcB row past 63 is ever addressed.
-    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+    // explicitly (at the end of this block) so no SrcB row past 63 is ever addressed.
+    hal::run(hal_lib::custom_mm_unpack_b_face0);
     if (!post1)
     {
         // Unpack second face of SrcB before CFGSHIFTMASK in post0 tuning
-        TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000100, 1); // Also set dvalid
+        hal::run(hal_lib::custom_mm_unpack_b_face1_no_wrap); // Also set dvalid
     }
 
     // Increment UnpA L1 address
-    TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
+    // Base_address += SCRATCH_SEC0_val
+    hal::cfg::add_scratch<hal::cfg::Thcon[hal::cfg::Reg3].Base_address, hal::cfg::Sec::S0, hal::cfg::ScratchSec::S0>();
     if (post1)
     {
         // Unpack second face of SrcB after CFGSHIFTMASK in post1 tuning
-        TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000100, 1); // Also set dvalid;
+        hal::run(hal_lib::custom_mm_unpack_b_face1_no_wrap); // Also set dvalid;
     }
     // Rewind the SrcB row counter (CH1 Z) to row 0 for the next k-tile. In post0 this also fills the slot after
     // CFGSHIFTMASK (a 2 cycle instruction) before the next SrcA unpack, which reads the address it updates.
-    TTI_SETADCZW(p_setadc::UNP_B, 0, 0, 0, 0, 0b0100);
+    namespace adc = hal::counters::adc;
+    adc::set<adc::AddrCounter {.channel1 = {.z = 0}}.for_clients<adc::Client::Unpacker1>()>();
 }
 
 // TT_MOP has a 7-bit loop count.
@@ -65,9 +89,7 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
 {
     LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "custom_mm: ct_dim must be 1 to 34");
 
-    load_replay_buf(
-        0,
-        32,
+    hal::replay::record<hal::replay::BufferRange {0 /*start*/, 32 /*count*/}>(
         [post1]
         {
             // Full unpack (both SrcA and SrcB)
@@ -77,16 +99,15 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
             for (std::uint32_t i = 0; i < 8; i++)
             {
                 // Reuse unpack (unpacks only SrcA, SrcB is reused across width dim)
-                TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
-                TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
-                TTI_NOP;
+                hal::run(hal_lib::custom_mm_unpack_a); // Also set dvalid
+                hal::cfg::
+                    add_scratch<hal::cfg::Thcon[hal::cfg::Reg3].Base_address, hal::cfg::Sec::S0, hal::cfg::ScratchSec::S0, hal::cfg::WrcfgCompletion::Wait>();
             }
 
             // Reuse unpack (unpacks only SrcA, SrcB is reused across width dim)
-            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
+            hal::run(hal_lib::custom_mm_unpack_a); // Also set dvalid
             // This last iteration uses inner_increment instead of block_increment
-            TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 1, THCON_SEC0_REG3_Base_address_ADDR32);
-            TTI_NOP;
+            hal::cfg::add_scratch<hal::cfg::Thcon[hal::cfg::Reg3].Base_address, hal::cfg::Sec::S0, hal::cfg::ScratchSec::S1, hal::cfg::WrcfgCompletion::Wait>();
         });
 
     // Each mop iteration covers one kt_dim loop: the ct_dim output tiles of one k-tile, all sharing its SrcB tile.
@@ -115,9 +136,11 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
     //   ct_dim 4 to 34:    A0 = full + a reuses, A1 = b, A2 = c, A3 = d    (a, b, c <= 8, d <= 9)
     // The reuses split evenly; the remainder goes to A3, A2 and A1 before A0, which already holds the full unpack,
     // so A1..A3 get a reuse each from ct_dim 4 on.
-    const std::uint32_t reuses          = ct_dim - 1;
-    const auto full_and                 = [](const std::uint32_t n) { return TT_OP_REPLAY(0, 2 + (1 + n) * 3, 0, 0); };
-    const auto final_reuses             = [](const std::uint32_t n) { return TT_OP_REPLAY(32 - n * 3, n * 3, 0, 0); };
+    const std::uint32_t reuses = ct_dim - 1;
+    const auto replay_insn     = [](const std::uint32_t start, const std::uint32_t count)
+    { return hal::replay::get_operation(hal::replay::BufferRange {start, count}); };
+    const auto full_and                 = [replay_insn](const std::uint32_t n) { return replay_insn(0, 2 + (1 + n) * 3); };
+    const auto final_reuses             = [replay_insn](const std::uint32_t n) { return replay_insn(32 - n * 3, n * 3); };
     constexpr std::uint32_t reuse_start = 5;
 
     std::uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, b = 0;
@@ -138,25 +161,27 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
         const std::uint32_t base = reuses >> 2;
         const std::uint32_t rem  = reuses & 3;
         a0                       = full_and(base);
-        a1                       = TT_OP_REPLAY(reuse_start, (base + (rem > 2 ? 1 : 0)) * 3, 0, 0);
-        a2                       = TT_OP_REPLAY(reuse_start, (base + (rem > 1 ? 1 : 0)) * 3, 0, 0);
+        a1                       = replay_insn(reuse_start, (base + (rem > 2 ? 1 : 0)) * 3);
+        a2                       = replay_insn(reuse_start, (base + (rem > 1 ? 1 : 0)) * 3);
         a3                       = final_reuses(base + (rem > 0 ? 1 : 0));
     }
 
-    ckernel_unpack_template tmp = ckernel_unpack_template(
-        use_b,    // Use UNPACR_B and SKIP_B instructions?
-        use_halo, // Use UNPACR_A1/2/3 instructions?
-        a0,       // A0
-        a1,       // A1
-        a2,       // A2
-        a3,       // A3
-        0,        // Skip A
-        b,        // B
-        0         // Skip B
-    );
-
-    tmp.program();
-    TTI_MOP_CFG(0);
+    // ckernel_unpack_template(use_b, use_halo, a0, a1, a2, a3, 0 /*skip A*/, b, 0 /*skip B*/).program(). The HAL picks
+    // the flags from the shape and leaves the words the expander does not read for that shape (A1-3 without halo, B and
+    // skip B without B) unwritten. The skip words keep production's 0: zmask is always 0, so they are never issued.
+    if (use_halo)
+    {
+        hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(a0, a1, a2, a3), hal::mop::otherwise(0 /*skip A*/)));
+    }
+    else if (use_b)
+    {
+        hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(a0, b), hal::mop::otherwise(0 /*skip A*/, 0 /*skip B*/)));
+    }
+    else
+    {
+        hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(a0), hal::mop::otherwise(0 /*skip A*/)));
+    }
+    hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<0>();
 }
 
 /**
@@ -184,15 +209,18 @@ inline void _llk_unpack_AB_custom_mm_init_(
     const std::uint32_t unpA_num_faces = TILE_NUM_FACES)
 {
     LLK_ASSERT(custom_mm_legal_in1_num_faces(unpA_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
-    cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(transpose ? 1 : 0);
+    namespace cfg = hal::cfg;
+    namespace adc = hal::counters::adc;
+    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(transpose ? 1 : 0): one RMWCIB, compile-time value
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, (transpose ? 1u : 0u)>();
 
     // UnpA unpacks full tiles, of 4 faces or 2 for a [32, 16] tile
     const std::uint32_t unpA_x_end = unpA_num_faces * FACE_R_DIM * FACE_C_DIM - 1;
     // UnpB unpacks [{1, 2, 4, 8}, 32] tiles which only have top two faces and only a single face per instruction
     // so a single instruction only unpacks unpB_face_r_dim rows
     const std::uint32_t unpB_x_end = unpB_face_r_dim * FACE_C_DIM - 1;
-    TT_SETADCXX(p_setadc::UNP_A, unpA_x_end, 0x0);
-    TT_SETADCXX(p_setadc::UNP_B, unpB_x_end, 0x0);
+    adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = unpA_x_end}}.for_clients<adc::Client::Unpacker0>());
+    adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = unpB_x_end}}.for_clients<adc::Client::Unpacker1>());
 
     // This is a profiling guided heuristic that slightly tunes the instruction sequence
     // More details under tt-metal#38518
@@ -205,13 +233,12 @@ inline void _llk_unpack_AB_custom_mm_init_(
         // Zero both SrcB banks: only unpB_face_r_dim rows per face are unpacked, so the FPU multiplies zeros in the
         // rest (power only). One bank at a time: the first clear hands its bank to math, whose init gives it back,
         // and the second clear waits for that and zeroes the other bank.
-        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
-        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
+        hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
+        hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::Keep}>();
     }
 
     // Reset counters here since reset in the execute API is at the end
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
-    TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
+    hal_lib::custom_mm_reset_unpack_counters();
 }
 
 // Most k-tiles one SrcB base address covers: k-tile k reads faces k and k + 1 of an 8-bit Y + 8-bit Z face index,
@@ -225,7 +252,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * Splits kt_dim into ceil(kt_dim / CUSTOM_MM_MAX_KT_PER_WALK) SrcB face walks whose lengths differ by at most one.
  * Each walk sets the SrcB base, waits for its UNPACRs to issue and resets the counters. The SrcA base carries over.
  *
- * @param cfg: Config register pointer of the unpack thread.
+ * @param bank: Cfg state bank of the unpack thread, through which the SrcA/SrcB base addresses and SCRATCH_SEC0/1 are written.
  * @param address_a: L1 address of the first weight tile (SrcA), in 16-byte words.
  * @param address_b: L1 address of the first activation tile (SrcB), in 16-byte words.
  * @param tile_size_b: L1 stride between activation k-tiles, in 16-byte words. Above CUSTOM_MM_MAX_KT_PER_WALK k-tiles
@@ -236,7 +263,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * @param kt_dim: Inner dimension in tiles, 1 or more.
  */
 inline void _llk_unpack_AB_custom_mm_run_(
-    volatile std::uint32_t* cfg,
+    const hal::cfg::StateBank bank,
     std::uint32_t address_a,
     const std::uint32_t address_b,
     const std::uint32_t tile_size_b,
@@ -245,16 +272,16 @@ inline void _llk_unpack_AB_custom_mm_run_(
     const std::uint32_t kt_dim)
 {
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
+    namespace hcfg = hal::cfg;
+    namespace sync = hal::sync;
+
     // Program the SrcA base once; CFGSHIFTMASK advances it across all walks
-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
+    bank.write<hcfg::Unpacker[0].Cntx[0].Base, hcfg::Sec::S0>(address_a);
     // Setup CFGSHIFTMASK increments
     // block_increment moves to next tile in tile_row
-    cfg[SCRATCH_SEC0_val_ADDR32] = block_increment;
+    bank.write<hcfg::Scratch::val, hcfg::Sec::S0>(block_increment);
     // inner_increment moves to next tile_row (next inner_dim)
-    cfg[SCRATCH_SEC1_val_ADDR32] = inner_increment;
-
-    constexpr std::uint32_t mop_template_0 = 0;
-    constexpr std::uint32_t no_skip_zmask  = 0;
+    bank.write<hcfg::Scratch::val, hcfg::Sec::S1>(inner_increment);
 
     // Split kt_dim into near-equal walks; the first kt_dim % num_walks take one extra k-tile
     const std::uint32_t num_walks  = (kt_dim + CUSTOM_MM_MAX_KT_PER_WALK - 1) / CUSTOM_MM_MAX_KT_PER_WALK;
@@ -267,30 +294,31 @@ inline void _llk_unpack_AB_custom_mm_run_(
         walk_kt = base_kt + (walk < long_walks ? 1 : 0);
 
         // Program the SrcB base for this walk; the counters advance it within the walk
-        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b + walk_start * tile_size_b;
+        bank.write<hcfg::Unpacker[1].Cntx[0].Base, hcfg::Sec::S0>(address_b + walk_start * tile_size_b);
 
-        semaphore_post(semaphore::UNPACK_SYNC);
+        // semaphore_post(semaphore::UNPACK_SYNC): MMIO
+        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
 
         // One mop iteration per kt_dim loop, at most CUSTOM_MM_MAX_MOP_ITERATIONS per TT_MOP
         for (std::uint32_t kt_done = 0; kt_done < walk_kt; kt_done += CUSTOM_MM_MAX_MOP_ITERATIONS)
         {
             const std::uint32_t kt_left    = walk_kt - kt_done;
             const std::uint32_t iterations = kt_left < CUSTOM_MM_MAX_MOP_ITERATIONS ? kt_left : CUSTOM_MM_MAX_MOP_ITERATIONS;
-            TT_MOP(mop_template_0, iterations - 1, no_skip_zmask);
+            // Zmask 0, whose high half init wrote with MOP_CFG
+            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run_with_runtime_count<0 /*mask*/, hal::mop::MaskHigh::Preset>(iterations);
         }
 
         // Wait until every UNPACR of this walk has issued
-        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
         // Wait for all contexts to be free
-        wait_for_next_context(1);
-        reset_config_context();
+        hal_lib::wait_for_next_context(1);
+        hal_lib::reset_config_context();
 
         // Reset counters at the end of each walk
-        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
-        TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
+        hal_lib::custom_mm_reset_unpack_counters();
     }
 }
 
@@ -322,8 +350,7 @@ inline void _llk_unpack_AB_custom_mm_(
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim)
 {
-    volatile std::uint32_t* cfg = get_cfg_pointer();
-
+    const hal::cfg::StateBank bank      = hal::cfg::state_bank();
     const std::uint32_t block_increment = read_transposed ? kt_dim * tile_size_a : tile_size_a;
     const std::uint32_t inner_increment = read_transposed ? -(((ct_dim - 1) * kt_dim) - 1) * tile_size_a : tile_size_a;
 
@@ -331,8 +358,8 @@ inline void _llk_unpack_AB_custom_mm_(
     const std::uint32_t address_b = base_address_b + tile_size_b * tile_index_b;
 
     // Wait for all contexts to be free
-    wait_for_next_context(1);
-    reset_config_context();
+    hal_lib::wait_for_next_context(1);
+    hal_lib::reset_config_context();
 
-    _llk_unpack_AB_custom_mm_run_(cfg, address_a, address_b, tile_size_b, block_increment, inner_increment, kt_dim);
+    _llk_unpack_AB_custom_mm_run_(bank, address_a, address_b, tile_size_b, block_increment, inner_increment, kt_dim);
 }
