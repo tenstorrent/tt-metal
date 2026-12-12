@@ -699,7 +699,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         # once here.
         def combined(spatial_rope: ttnn.Tensor, prompt_rope: ttnn.Tensor) -> ttnn.Tensor:
             parts = [prompt_rope, spatial_rope] if self.transformer.prompt_first else [spatial_rope, prompt_rope]
-            return ttnn.concat(parts, dim=2, runtime_shapes=True)
+            return ttnn.concat(parts, dim=2, runtime_rows=True)
 
         state.combined_rope_cos.update(combined(state.rope_cos.data, self.ts.tt_prompt_rope_cos), traced)
         state.combined_rope_sin.update(combined(state.rope_sin.data, self.ts.tt_prompt_rope_sin), traced)
@@ -786,7 +786,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             # float_to_uint8 maps it in tiles and untilizes the flat tensor, and
             # the uint8 image is then made [N, H, W, 3] as a view.
             image_hw = self._vae_decoder.output_hw((tt_latents.shape[1], tt_latents.shape[2]))
-            tt_image = float_to_uint8(tt_decoded_output, runtime_shapes=self._vae_decoder.runtime_shapes)
+            tt_image = float_to_uint8(tt_decoded_output, runtime_shape=self._vae_decoder.runtime_shape)
             tt_image = ttnn.reshape(tt_image, (tt_image.shape[0], *image_hw, tt_image.shape[-1]))
             decoded_output = fast_device_to_host(
                 tt_image,
@@ -936,7 +936,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             flat_to_row_major(
                 tt_latents,
                 self._vae_encoder.output_hw((tt_pixels.shape[1], tt_pixels.shape[2])),
-                runtime_shapes=self._vae_encoder.runtime_shapes,
+                runtime_shape=self._vae_encoder.runtime_shape,
             ),
             self._mesh_device,
             self._vae_encoder.output_concat_dims(),
