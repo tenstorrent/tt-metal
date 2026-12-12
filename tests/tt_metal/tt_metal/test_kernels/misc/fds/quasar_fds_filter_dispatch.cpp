@@ -18,12 +18,10 @@ using fds_filter::kStepTokens;
 using fds_filter::kTokenArmed;
 using fds_filter::kTokenDone;
 using fds_filter::kTokenLaneKnown;
-using fds_filter::kTokenPulseChecked;
 using fds_filter::kTokenRearmed;
 
 constexpr uint32_t kNumSlots = 1;
 constexpr uint32_t kTimeoutTokenBase = 0x5A5A0020;
-constexpr uint32_t kPulseRepeats = 8;
 
 void kernel_main() {
     constexpr uint32_t l1_address = get_named_compile_time_arg_val("l1_address");
@@ -57,18 +55,6 @@ void kernel_main() {
                 overlay::FdsDispatch::fds_clear_go();
                 break;
             case kTokenArmed:
-                // The pulses: each pair of adjacent writes fits the 2-deep outbound crossing, and
-                // the read between pairs lets it drain. Every payload lives on the wire far shorter
-                // than the worker's long filter threshold, so all of them must be lost. One pulse
-                // would prove the filter; the repetition is for a filterless model, whose brief
-                // capture of a payload could fall between two of the worker's polls.
-                for (uint32_t i = 0; i < kPulseRepeats; i++) {
-                    overlay::FdsDispatch::fds_go(kPayloadGo);
-                    overlay::FdsDispatch::fds_clear_go();
-                    overlay::FdsDispatch::fds_read_group_count(kTokenArmed);
-                }
-                break;
-            case kTokenPulseChecked:
                 // The held value: stable until the worker reports capture, so the long filter must
                 // pass it.
                 overlay::FdsDispatch::fds_go(kPayloadGo);

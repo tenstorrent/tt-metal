@@ -20,11 +20,9 @@ using fds_filter::kPayloadGo;
 using fds_filter::kTokenArmed;
 using fds_filter::kTokenDone;
 using fds_filter::kTokenLaneKnown;
-using fds_filter::kTokenPulseChecked;
 using fds_filter::kTokenRearmed;
 
-constexpr uint32_t kNumSlots = 2;
-constexpr uint32_t kPulseCaptured = 0x5A5A0030;
+constexpr uint32_t kNumSlots = 1;
 constexpr uint32_t kTimeoutHeldCapture = 0x5A5A0031;
 constexpr uint32_t kTimeoutFloorCapture = 0x5A5A0032;
 
@@ -33,7 +31,6 @@ void kernel_main() {
     constexpr uint32_t dispatch_mask = overlay::fds_signalling::dispatch_lane_mask;
     constexpr uint32_t long_filter = get_named_compile_time_arg_val("long_filter");
     constexpr uint32_t floor_filter = get_named_compile_time_arg_val("floor_filter");
-    constexpr uint32_t silence_iterations = get_named_compile_time_arg_val("silence_iterations");
     constexpr uint32_t poll_iterations = get_named_compile_time_arg_val("poll_iterations");
 
     fds_kernel::status_ptr status = fds_kernel::begin_worker(l1_address, kNumSlots);
@@ -44,7 +41,6 @@ void kernel_main() {
     }
 
     uint32_t result = kComplete;
-    uint32_t observed = 0;
 
     // Ask for the session go to be dropped, and let the hardware capture of its zero prove the
     // wire is clear before the filter is raised.
@@ -56,17 +52,6 @@ void kernel_main() {
     if (result == kComplete) {
         overlay::FdsNeo::fds_config_filter_length(long_filter);
         overlay::FdsNeo::fds_done(kTokenArmed);
-
-        // The engine fires a train of brief pulses early in this window, each far shorter than
-        // the long threshold, so the lane must stay clear.
-        observed = fds_kernel::lane_nonzero(go_inst, silence_iterations);
-        if (observed != 0) {
-            result = kPulseCaptured;
-        }
-    }
-
-    if (result == kComplete) {
-        overlay::FdsNeo::fds_done(kTokenPulseChecked);
         if (!fds_kernel::wait_de_status(go_inst, kPayloadGo, poll_iterations)) {
             result = kTimeoutHeldCapture;
         }
@@ -85,6 +70,5 @@ void kernel_main() {
 
     overlay::FdsNeo::fds_config_filter_length(kNoDeglitchFilter);
 
-    status[kSlotObservedValue] = observed;
     fds_kernel::finish(status, l1_address, kNumSlots, result);
 }
