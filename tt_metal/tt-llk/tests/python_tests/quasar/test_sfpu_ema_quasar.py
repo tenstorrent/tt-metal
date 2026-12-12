@@ -3,7 +3,8 @@
 
 """Quasar EMA entry as ema_compute.cpp drives it: one chain carried across tiles, output at dst + 1.
 
-Schedules are described in sfpu_ema_quasar_test.cpp."""
+Schedules are described in sfpu_ema_quasar_test.cpp. perf_sfpu_ema_quasar.py reuses the runner.
+"""
 
 import pytest
 import torch
@@ -20,18 +21,20 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathOperation,
+    PerfRunType,
     Transpose,
     UnpackerEngine,
     format_dict,
 )
 from helpers.param_config import parametrize
+from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_dispatch_constants import EMA_ALPHA_BITS, EMA_BETA_BITS
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_SYNC,
     EMA_ALPHA_BETA,
+    LOOP_FACTOR,
     MATH_OP,
     MATH_TRANSPOSE_FACES,
     NUM_FACES,
@@ -48,26 +51,49 @@ EMA_FORMATS = [
 ]
 
 
-def _ema_schedules():
-    """(dest_sync, dest_acc, transpose, time_tiles). Full sync needs 2 Dest tiles per time tile;
-    transpose_dest runs on 16-bit Dest only (32-bit needs unpack-to-Dest)."""
-    schedules = []
-    for dest_acc in (DestAccumulation.No, DestAccumulation.Yes):
-        schedules += [(DestSync.Full, dest_acc, Transpose.No, n) for n in (1, 2, 4)]
-        schedules += [(DestSync.Half, dest_acc, Transpose.No, n) for n in (2, 4)]
-    schedules += [
-        (DestSync.Half, DestAccumulation.No, Transpose.Yes, n) for n in (2, 4)
-    ]
-    return schedules
+def ema_transpose_modes(dest_sync, dest_acc):
+    """transpose_dest interleaves only with one tile per Dest section, and only on a 16-bit Dest
+    (a 32-bit one needs unpack-to-Dest)."""
+    if dest_sync == DestSync.Half and dest_acc == DestAccumulation.No:
+        return [Transpose.No, Transpose.Yes]
+    return [Transpose.No]
+
+
+def ema_num_time_tiles(dest_sync):
+    """Full sync holds the whole chain in one section at 2 Dest tiles per time tile."""
+    return [1, 2, 4] if dest_sync == DestSync.Full else [2, 4]
+
+
+# Shared with perf_sfpu_ema_quasar.py so the two sweeps stay aligned.
+EMA_SWEEP = dict(
+    formats=EMA_FORMATS,
+    dest_sync=[DestSync.Full, DestSync.Half],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    math_transpose_faces=ema_transpose_modes,
+    num_time_tiles=ema_num_time_tiles,
+)
 
 
 @pytest.mark.quasar
-@parametrize(
-    formats=EMA_FORMATS,
-    schedule=_ema_schedules(),
-)
-def test_sfpu_ema_quasar(formats, schedule):
-    dest_sync, dest_acc, transpose, time_tiles = schedule
+@parametrize(**EMA_SWEEP)
+def test_sfpu_ema_quasar(
+    formats,
+    dest_sync,
+    dest_acc,
+    math_transpose_faces,
+    num_time_tiles,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
+    transpose, time_tiles = math_transpose_faces, num_time_tiles
     torch.manual_seed(0)
 
     input_dimensions = [time_tiles * TILE_DIM, TILE_DIM]
@@ -87,10 +113,10 @@ def test_sfpu_ema_quasar(formats, schedule):
         src_A.flatten(), input_dimensions, formats.input_format
     )
 
-    configuration = TestConfig(
-        "sources/quasar/sfpu_ema_quasar_test.cpp",
-        formats,
-        templates=[
+    test_config_kwargs = {
+        "test_name": "sources/quasar/sfpu_ema_quasar_test.cpp",
+        "formats": formats,
+        "templates": [
             MATH_OP(mathop=MathOperation.Ema),
             DATA_COPY_TYPE(DataCopyType.A2D),
             UNPACKER_ENGINE_SEL(UnpackerEngine.UnpA),
@@ -98,12 +124,13 @@ def test_sfpu_ema_quasar(formats, schedule):
             MATH_TRANSPOSE_FACES(transpose),
             EMA_ALPHA_BETA(alpha_bits=EMA_ALPHA_BITS, beta_bits=EMA_BETA_BITS),
         ],
-        runtimes=[
+        "runtimes": [
             TILE_COUNT(time_tiles),
             NUM_FACES(MAX_NUM_FACES),
             TEST_FACE_DIMS(),
+            LOOP_FACTOR(loop_factor),
         ],
-        variant_stimuli=StimuliConfig(
+        "variant_stimuli": StimuliConfig(
             device_src_A,
             formats.input_format,
             src_B,
@@ -114,9 +141,18 @@ def test_sfpu_ema_quasar(formats, schedule):
             tile_count_res=time_tiles,
             num_faces=MAX_NUM_FACES,
         ),
-        unpack_to_dest=False,
-        dest_acc=dest_acc,
+        "unpack_to_dest": False,
+        "dest_acc": dest_acc,
+    }
+
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
     )
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format)
