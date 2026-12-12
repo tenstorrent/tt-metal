@@ -71,6 +71,10 @@ public:
     std::size_t snoop_incoming_msg_size(Rank source, Tag tag) const override;
 
 private:
+    // The experimental tagged sub-context (tt-metalium/experimental/distributed_context.hpp) makes a list of this rank
+    // alone, the only list one rank can pass, without create_tagged_sub_context.
+    [[nodiscard]] bool supports_tagged_sub_context() const override;
+
     int rank_{0};
     int size_{1};
 };
