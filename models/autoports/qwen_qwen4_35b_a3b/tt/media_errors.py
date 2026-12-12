@@ -5,6 +5,7 @@ itself to 400/422, but these reach the API as 500 (tools/image_error_probe.py, s
     them as "transient" after its own fetch retries -> here 422 (the client's URL is not fetchable right now)
   - PIL DecompressionBombError (image > 2 x 178.9 MP) -> 400
   - file:// URL without --allowed-local-media-path (RuntimeError) -> 400
+  - non-base64 data: URL (vLLM NotImplementedError "Only base64 data URLs are supported" -> 501) -> 400
   - a request whose own mm_processor_kwargs (max_pixels / size / min_pixels ...) override the server cap produces an
     image larger than the device encoder's biggest warmed bucket; the engine would raise during prefill and DIE (every
     request fails): rejected here with 400 by the per-image token count after processing (QWEN4_VENC_MAX_TOKENS, 8192)
@@ -47,6 +48,16 @@ def install():
 
     C.MediaConnector._load_file_url = load_file_url
 
+    orig_data = C.MediaConnector._load_data_url
+
+    def load_data_url(self, url, media_io):
+        try:
+            return orig_data(self, url, media_io)
+        except NotImplementedError as e:  # non-base64 data: URL (data:image/png,<urlencoded>, ;utf8): vLLM -> 501
+            raise VLLMValidationError(f"Unsupported data URL: {e}", parameter="image_url") from e
+
+    C.MediaConnector._load_data_url = load_data_url
+
     orig_load = I.ImageMediaIO.load_bytes
 
     def load_bytes(self, data):
@@ -69,11 +80,22 @@ def install():
         for mod, ranges in (out.get("mm_placeholders") or {}).items():
             for i, r in enumerate(ranges):
                 n = r.get_num_embeds()
+                if mod == "video":  # the encoder takes a video one temporal group at a time: the cap is per group
+                    n = _video_group_tokens(out, i)
+                    if n is None:
+                        continue
                 if n > cap:
                     raise VLLMValidationError(
                         f"{mod} {i} is {n} tokens after processing; this server accepts at most {cap} per {mod} "
                         f"(do not raise max_pixels / size above the server's limits)", parameter="mm_processor_kwargs")
         return out
+
+    def _video_group_tokens(out, i):
+        try:
+            g = out["mm_kwargs"]["video"][i]["video_grid_thw"].data
+            return int(g.reshape(-1)[1]) * int(g.reshape(-1)[2]) // 4
+        except Exception:  # noqa: BLE001  (layout differs: no per-group check)
+            return None
 
     BaseRenderer._process_multimodal = process_multimodal
     _installed = True
