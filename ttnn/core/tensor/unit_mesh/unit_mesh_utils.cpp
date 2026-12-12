@@ -94,8 +94,12 @@ ttnn::Tensor aggregate(const std::vector<ttnn::Tensor>& tensors) {
         coords.push_back(coord);
     }
 
-    auto topology = tt::tt_metal::TensorTopology::create_sharded_tensor_topology(
-        tt::tt_metal::distributed::MeshShape(parent_mesh->shape().mesh_size()), /*shard_dim=*/0);
+    // Label the parent mesh's devices: create_sharded_tensor_topology lists a single row of devices, which isn't the
+    // parent mesh's layout when it is 2D.
+    auto topology = tt::tt_metal::TensorTopology(
+        tt::tt_metal::distributed::MeshShape(parent_mesh->shape().mesh_size()),
+        {tt::tt_metal::distributed::MeshMapperConfig::Shard{0}},
+        coords);
 
     MeshTensor mesh_tensor = mesh_tensor_from_buffer_with_topology(std::move(*mesh_buffer), reference_spec, topology);
 

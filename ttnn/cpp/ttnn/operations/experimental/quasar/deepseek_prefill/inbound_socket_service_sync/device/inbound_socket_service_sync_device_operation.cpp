@@ -4,6 +4,7 @@
 
 #include "inbound_socket_service_sync_device_operation.hpp"
 
+#include <optional>
 #include <type_traits>
 
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -186,12 +187,24 @@ InboundSocketServiceSyncOperation::spec_return_value_t InboundSocketServiceSyncO
 
 InboundSocketServiceSyncOperation::topology_return_value_t InboundSocketServiceSyncOperation::compute_output_topologies(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // Empty keeps the default (the backing's topology on every output). Extra segments can
-    // carry a different mapper, so each extra output keeps its own backing's topology.
-    if (tensor_args.extra_backings.empty()) {
-        return {};
-    }
     const auto& backing_topology = tensor_args.backing.tensor_topology();
+    // Without extra segments, an output the op creates takes the backing's topology. A caller-owned destination keeps
+    // its own: callers fill one destination from several services (one row block each, as in prefill_runner.py), so a
+    // single call's backing describes only the part that call writes.
+    if (tensor_args.extra_backings.empty()) {
+        const auto topology_of = [&](const std::optional<Tensor>& destination) {
+            return destination.has_value() ? destination->tensor_topology() : backing_topology;
+        };
+        topology_return_value_t topologies{topology_of(tensor_args.tokens_out)};
+        if (args.overhang_size_bytes > 0) {
+            topologies.push_back(topology_of(tensor_args.overhang_out));
+        }
+        if (args.metadata_size_bytes > 0) {
+            topologies.push_back(topology_of(tensor_args.metadata_out));
+        }
+        return topologies;
+    }
+    // Extra segments can carry a different mapper, so each extra output keeps its own backing's topology.
     topology_return_value_t topologies(args.overhang_size_bytes > 0 ? 2 : 1, backing_topology);
     for (const auto& extra_backing : tensor_args.extra_backings) {
         topologies.push_back(extra_backing.tensor_topology());

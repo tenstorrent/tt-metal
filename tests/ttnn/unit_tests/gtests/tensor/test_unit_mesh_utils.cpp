@@ -80,6 +80,11 @@ TEST_F(UnitMeshUtils2x4Test, AggregateAndDisaggregate) {
     EXPECT_EQ(aggregated_tensor.dtype(), dtype);
     EXPECT_EQ(aggregated_tensor.layout(), layout);
     EXPECT_EQ(aggregated_tensor.mesh_buffer().address(), reference_address);
+    // The label lists the parent mesh's devices, in row-major order of its 2D shape.
+    const ::tt::tt_metal::distributed::MeshCoordinateRange parent_range(mesh_device_->shape());
+    EXPECT_EQ(
+        aggregated_tensor.tensor_topology().mesh_coords(),
+        std::vector<::tt::tt_metal::distributed::MeshCoordinate>(parent_range.begin(), parent_range.end()));
 
     // Test disaggregate
     auto disaggregated_tensors = disaggregate(aggregated_tensor);
