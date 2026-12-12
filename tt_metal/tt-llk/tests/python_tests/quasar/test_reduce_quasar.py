@@ -16,6 +16,7 @@ from helpers.constraints import (
 )
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
+    DataCopyGolden,
     ReduceGapoolGolden,
     ReduceGolden,
     get_golden_generator,
@@ -54,6 +55,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     REDUCE_MXFP4_2X_AFTER_WHOLE,
+    REDUCE_THEN_DATACOPY,
     REDUCE_TO_ONE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -579,6 +581,95 @@ def test_reduce_quasar_mxfp4_2x_gapool(
     )
 
     assert test_passed, "Assert against golden failed"
+
+
+# A column reduce of MxFp4 runs on MxFp4_2x_B; the copy that follows must see the table format again.
+# The kernel configures no unpacker format for the copy, so a leaked override corrupts the result.
+@pytest.mark.quasar
+@pytest.mark.skipif(
+    _ARCH != ChipArchitecture.QUASAR or is_4row_arch(),
+    reason="MxFp4_2x GAPOOL reduce is not implemented on this architecture",
+)
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.MxFp4, DataFormat.Float16_b)],
+    pool_type=[ReducePool.Sum, ReducePool.Average],
+    math_fidelity=lambda formats: get_valid_math_fidelities(formats),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+)
+def test_reduce_quasar_mxfp4_col_then_datacopy(
+    formats, pool_type, math_fidelity, dest_sync
+):
+    input_dimensions = reduce_input_dimensions()
+    tile_shape = construct_tile_shape((32, 32))
+
+    src_A, tile_cnt, _, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+    )
+    src_B = torch.full(
+        (tile_shape.total_tile_size(),), 1 if pool_type == ReducePool.Sum else 1 / 32
+    )
+
+    golden_tensor = get_golden_generator(DataCopyGolden)(
+        src_A,
+        formats.output_format,
+        num_faces=tile_shape.total_num_faces(),
+        face_r_dim=tile_shape.face_r_dim,
+        input_dimensions=input_dimensions,
+        input_format=formats.input_format,
+        tile_shape=tile_shape,
+    )
+
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs={
+            "test_name": "sources/quasar/reduce_quasar_test.cpp",
+            "formats": formats,
+            "templates": [
+                MATH_FIDELITY(math_fidelity),
+                MATH_OP(mathop=MathOperation.ReduceColumn, pool_type=pool_type),
+                UNPACKER_ENGINE_SEL(),
+                DEST_SYNC(dest_sync),
+                REDUCE_THEN_DATACOPY(),
+            ],
+            "runtimes": [
+                generate_input_dim(input_dimensions, input_dimensions),
+                TILE_COUNT(tile_cnt),
+                NUM_TILES_IN_BLOCK(),
+                REDUCE_TO_ONE(False),
+                TEST_FACE_DIMS(tile_shape.face_r_dim, tile_shape.face_c_dim),
+                NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
+                NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
+                NUM_FACES(tile_shape.total_num_faces()),
+                LOOP_FACTOR(1),
+            ],
+            "variant_stimuli": StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt,
+                tile_count_B=1,
+                tile_count_res=tile_cnt,
+                num_faces=tile_shape.total_num_faces(),
+                face_r_dim=tile_shape.face_r_dim,
+                tile_dimensions=(32, 32),
+                use_dense_tile_dimensions=True,
+            ),
+            "unpack_to_dest": False,
+            "dest_acc": DestAccumulation.No,
+        },
+    )
+
+    res = configuration.run().result
+    res_tensor = result_tensor(res, formats.output_format, golden_tensor)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format, print_errors=False
+    ), "copy after the MxFp4 column reduce differs from golden"
 
 
 @pytest.mark.quasar

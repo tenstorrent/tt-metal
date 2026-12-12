@@ -964,6 +964,14 @@ class COMPRESSED_META(TemplateParameter):
 
 
 @dataclass
+class REDUCE_THEN_DATACOPY(TemplateParameter):
+    """Emit ``#define REDUCE_THEN_DATACOPY``: ``reduce_quasar_test.cpp`` copies the A tiles right after the reduce."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define REDUCE_THEN_DATACOPY"
+
+
+@dataclass
 class SAMPLING_PRGM0_HAZARD(TemplateParameter):
     """Cross-op vConstFloatPrgm0 hazard switches for ``sfpu_sampling_test.cpp``.
 
