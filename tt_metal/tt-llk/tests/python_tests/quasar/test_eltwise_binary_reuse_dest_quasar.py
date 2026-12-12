@@ -14,7 +14,8 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    Op,
+    EltwiseBinaryReuseDestSpec,
+    ReuseDestLayout,
     get_golden,
 )
 from helpers.llk_params import (
@@ -226,7 +227,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
-            Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
+            EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
         )
         # Packed once and shared, as the eltwise and matmul tests do. The
         # golden reads these images and the StimuliConfig writes the same bytes
@@ -247,8 +248,9 @@ def test_eltwise_binary_reuse_dest_quasar(
             dest_format=infer_unpack_out(
                 formats.input_format, formats.output_format, DestAccumulation.No
             ),
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
             # Keep the golden's Dest as it stood before the pack, to show the

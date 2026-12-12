@@ -31,9 +31,11 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     WORMHOLE,
     DataCopyGolden,
+    Dest,
     EltwiseBinaryGolden,
     In,
     OpConfig,
+    PackEffects,
     Reg,
 )
 from helpers.golden_generator.heavyweight.operations import golden as golden_module
@@ -94,7 +96,7 @@ def _stochastic_rounding():
         torch.rand(N),
         DataFormat.Float16_b,
         DataFormat.Float16_b,
-        stoch_rnd=StochasticRounding.All,
+        pack=PackEffects(stoch_rnd=StochasticRounding.All),
     )
 
 
@@ -196,4 +198,4 @@ def test_both_src_registers_dispatch(arch):
         (golden.l1_to_srcB, golden.dest_to_srcB, Reg.SRC_B, 1),
     ):
         assert from_l1(cfg, source=In(0), into=register, index=index)
-        assert from_dest(cfg, source=Reg.DEST, into=register)
+        assert from_dest(cfg, source=Dest(), into=register)

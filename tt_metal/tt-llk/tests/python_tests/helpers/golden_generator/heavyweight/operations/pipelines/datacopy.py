@@ -3,11 +3,13 @@
 
 """Datacopy."""
 
+from typing import Sequence, Tuple
+
 from helpers.data_format_inference import unpacks_to_dest
 
 from ...data_transfer_blocks.data_transfer_blocks import DEST_32_BIT_FORMATS
-from ..chain import Chain, In, Reg
-from ..golden import Golden, OpConfig
+from ..chain import Chain, Dest, In, Out, Reg
+from ..golden import FoldLayout, Golden, OpConfig
 
 
 class DataCopyGolden(Golden):
@@ -19,21 +21,36 @@ class DataCopyGolden(Golden):
 
     op_name = "datacopy"
 
-    def build_chain(self, cfg: OpConfig) -> Chain:
-        if unpacks_to_dest(cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS):
-            # A 32-bit input at dest_acc=Yes is written straight to Dest and
-            # never reaches a src register. Through SrcA a Float32 would be cut
-            # to the src family's mantissa and an Int32 refused outright.
-            return Chain(
-                [
-                    self.l1_to_dest(cfg, source=In(0)),
-                    self.dest_to_l1(cfg, into=Reg.OUT),
-                ]
+    def tile_grid(
+        self, layout: FoldLayout, operand_tiles: Sequence[int]
+    ) -> Tuple[int, int]:
+        """One output tile per input tile."""
+        if layout.num_tiles_per_output != 1:
+            raise ValueError(
+                f"{type(self).__name__} copies each tile on its own and does "
+                f"not fold tiles into one Dest, so num_tiles_per_output must "
+                f"be 1, got {layout.num_tiles_per_output}"
             )
-        return Chain(
-            [
-                self.l1_to_srcA(cfg, source=In(0)),
-                self.src_to_dest(cfg, lambda regs: regs[Reg.SRC_A], reads=(Reg.SRC_A,)),
-                self.dest_to_l1(cfg, into=Reg.OUT),
-            ]
+        return super().tile_grid(layout, operand_tiles)
+
+    def build_chain(self, cfg: OpConfig) -> Chain:
+        # A 32-bit input at dest_acc=Yes skips SrcA, which would truncate it.
+        direct = unpacks_to_dest(
+            cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS
         )
+        chain = Chain()
+        for tile in range(cfg.output_tiles):
+            if direct:
+                chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
+            else:
+                chain.then(
+                    self.l1_to_srcA(cfg, source=In(0, tile)),
+                    self.src_to_dest(
+                        cfg,
+                        lambda regs: regs[Reg.SRC_A],
+                        reads=(Reg.SRC_A,),
+                        into=Dest(tile),
+                    ),
+                )
+            chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
+        return chain

@@ -28,6 +28,7 @@ heavyweight/
 │   ├── chain.py                Chain · Step · Registers — no hardware at all
 │   ├── golden.py               Golden · OpConfig — blocks into chainable steps
 │   ├── arch.py                 ArchProfile + the per-architecture factories
+│   ├── specs.py                Op + one typed argument spec per operation
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
 │
@@ -101,9 +102,14 @@ re-take it when the model changes.
 Pick the golden for your architecture and hand it tensors. There is no setup.
 
 ```python
-from helpers.golden_generator.heavyweight.operations import QUASAR, Op, get_golden
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    EltwiseBinarySpec,
+    get_golden,
+)
 
-golden = get_golden(Op.EltwiseBinary, QUASAR, MathOperation.Elwmul, MathFidelity.HiFi4)
+spec = EltwiseBinarySpec(MathOperation.Elwmul, MathFidelity.HiFi4)
+golden = get_golden(spec, QUASAR)
 expected = golden.run(
     [src_A, src_B],            # the same tensors the harness packed into L1
     formats.input_format,
@@ -119,15 +125,16 @@ against `res_from_L1`.
 
 ### The four goldens available today
 
-Every call goes through `get_golden(op, arch, ...)`. The arguments after `arch`
-belong to the operation:
+Every call goes through `get_golden(spec, arch)`. The spec is a frozen
+dataclass naming the operation and its arguments, so a wrong or missing
+argument fails where it is written:
 
-| `op` | Takes, after `arch` |
+| Spec | Fields |
 |---|---|
-| `Op.DataCopy` | — |
-| `Op.EltwiseBinary` | `operation`, `math_fidelity` |
-| `Op.Matmul` | `math_fidelity` |
-| `Op.EltwiseBinaryReuseDest` | `operation`, `math_fidelity`, `reuse_type` |
+| `DataCopySpec()` | none |
+| `EltwiseBinarySpec` | `operation`, `math_fidelity` |
+| `MatmulSpec` | `math_fidelity` |
+| `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
 three. `Op.EltwiseBinaryReuseDest` has only been checked on Quasar and refuses
@@ -143,19 +150,31 @@ about the hardware the operation asks the blocks for.
 ### Arguments you will actually use
 
 `run(stimuli, in_formats, out_format, *, dest_acc, dest_format, num_faces,
-face_r_dim, num_tiles_per_output, dense_layout, trace, **pack_effects)`
+face_r_dim, dense_layout, trace, dest_out, layout, pack)`
+
+Every parameter is named, so a misspelt one is a `TypeError`.
 
 | | |
 |---|---|
 | `dest_acc` | Takes the `DestAccumulation` enum or a bool. **Pass the enum.** It has no `__bool__`, so `DestAccumulation.No` is truthy — handed to a bool parameter it reads as "accumulation on" and silently selects a 32-bit Dest. |
 | `dest_format` | Usually leave it out; it is derived from the *input* format, never the output. Pass it when the harness configured one explicitly. |
-| `num_tiles_per_output` | More than one input tile folded into a single Dest before packing. |
 | `dense_layout` | Say `True` if the stimuli came from `use_dense_tile_dimensions=True`. The golden cannot tell from a tensor which of the harness's two writers produced it, and guessing wrong computes on data the device never saw. |
 | `trace` | Pass a list; it fills with one `StageRecord` per step. See [when a comparison fails](#when-a-comparison-fails). |
-| `**pack_effects` | `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. |
+| `dest_out` | Pass a list; it fills with each output tile's Dest before the pack. |
+| `layout` | The op's tile grid, an instance of its `LAYOUT` (below). Another op's layout class is a `TypeError`. |
+| `pack` | `PackEffects(relu_type, relu_threshold, edge_mask, stoch_rnd)`. |
 
-Reuse-dest takes `inner_dim` and `output_tiles_in_block` instead of
-`num_tiles_per_output`, plus `dest_out` to collect the pre-pack Dest.
+The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
+
+| op | `LAYOUT` | fields |
+|---|---|---|
+| `Op.DataCopy`, `Op.EltwiseBinary` | `FoldLayout` | `num_tiles_per_output` |
+| `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
+| `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
+
+`run` itself is the same for every op: it stages every tile of every operand,
+runs the chain once and unpacks the output tiles in order. Which inputs feed
+which output is declared by the chain.
 
 ### One wiring detail
 
@@ -201,9 +220,13 @@ L1Support · storage           decides WHAT: bytes↔values, and what a register
 ```
 0. l1_to_srcA(in0)   reads=(In(0),)                  writes=(Reg.SRC_A,)
 1. l1_to_srcB(in1)   reads=(In(1),)                  writes=(Reg.SRC_B,)
-2. eltwise:elwmul    reads=(Reg.SRC_A, Reg.SRC_B)    writes=(Reg.DEST,)
-3. dest_to_l1(out)   reads=(Reg.DEST,)               writes=(Reg.OUT,)
+2. eltwise:elwmul    reads=(Reg.SRC_A, Reg.SRC_B)    writes=(Dest(0),)
+3. dest_to_l1(out)   reads=(Dest(0),)                writes=(Out(0),)
 ```
+
+That is one output tile. With more, the chain repeats per output tile `t`,
+reading `In(operand, tile)` and writing `Dest(t)` and `Out(t)`, so the chain
+declares the whole computation, which input tiles feed which output included.
 
 Steps 0, 1 and 3 call blocks; step 2 is the operation's own arithmetic. Nothing
 runs at build time — `chain.run()` fires the closures later. That separation is
@@ -265,27 +288,45 @@ class MyOpGolden(Golden):
     op_name = "myop"
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        return (
-            Chain([self.l1_to_srcA(cfg, source=self.source(0), index=0)])
-            .then(self.src_to_dest(cfg, self.apply, reads=(Reg.SRC_A,)))
-            .then(self.dest_to_l1(cfg, into=Reg.OUT))
-        )
+        chain = Chain()
+        for t in range(cfg.output_tiles):
+            chain.then(
+                self.l1_to_srcA(cfg, source=self.source(0, t), index=0),
+                self.src_to_dest(cfg, self.apply, reads=(Reg.SRC_A,), into=Dest(t)),
+                self.dest_to_l1(cfg, into=Out(t), source=Dest(t)),
+            )
+        return chain
 
     def apply(self, regs: Registers) -> torch.Tensor:
         return regs[Reg.SRC_A].abs()   # your maths, on register-precision values
 ```
 
-Then three rows in [`operations/arch.py`](operations/arch.py), no new function:
+Then an `Op` member and a spec in [`operations/specs.py`](operations/specs.py),
+and two rows in [`operations/arch.py`](operations/arch.py), no new function:
 
 ```python
+# operations/arch.py
 Op.MyOp: MyOpGolden,                   # _PIPELINES
 Op.MyOp: (ChipArchitecture.QUASAR,),   # _MODELLED_ON
-Op.MyOp: (),                           # OPERATION_ARGUMENTS
+
+
+# operations/specs.py
+@dataclass(frozen=True)
+class MyOpSpec:                        # and add it to OP_SPECS
+    OP: ClassVar[Op] = Op.MyOp
+
+    def build(self, pipeline, arch):
+        return pipeline(arch=arch)
 ```
 
 The pipeline would run on any architecture, so `get_golden` refuses until
 `_MODELLED_ON` names one. List only the architectures you actually checked,
 the way `Op.EltwiseBinaryReuseDest` names Quasar.
+
+Do not override `run`. If output tiles read their inputs in some other pattern,
+declare it in the chain, and give the grid its own frozen dataclass as
+`LAYOUT`, with a `tile_grid` that checks the operands fit, the way matmul does
+with `MatmulLayout`.
 
 No subclass: the architecture is an argument, so there is nothing for one to
 add. If your op multiplies, ask `self.blocks.fpu_*` for the phases and the operand
