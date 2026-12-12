@@ -57,7 +57,7 @@ void bind_reduction_prod_operation(nb::module_& mod) {
                       - layout
                     * - BFLOAT16, FLOAT32
                       - TILE, ROW_MAJOR
-                    * - BFLOAT8_B, BFLOAT4_B
+                    * - BFLOAT8_B, BFLOAT4_B (see note below)
                       - TILE
 
                 The :attr:`output_tensor` will be in the following data type and layout:
@@ -69,7 +69,7 @@ void bind_reduction_prod_operation(nb::module_& mod) {
                       - layout
                     * - BFLOAT16, FLOAT32
                       - TILE
-                    * - BFLOAT8_B, BFLOAT4_B
+                    * - BFLOAT8_B, BFLOAT4_B (see note below)
                       - TILE
 
             Memory Support:
@@ -79,7 +79,7 @@ void bind_reduction_prod_operation(nb::module_& mod) {
                 - All input tensors must be on-device.
                 - When :attr:`dim` is not specified (i.e. full product), keepdim=True is not supported  (as this operation results in a scalar).
                 - BFLOAT8_B and BFLOAT4_B inputs must be TILE layout.
-                - Dim-based reductions do not support BFLOAT4_B.
+                - For nonempty BFLOAT4_B tensors with rank two or greater, omit :attr:`dim` to reduce across all dimensions.
                 - Sharding is not supported for this operation
         )doc",
         "prod",
