@@ -767,9 +767,9 @@ def _make_qsa_mk():
                                     b.cb_reqs[(self.name, CB_GROUPS[gi][0][0])]["pages"]), self.kc_pages)  # fmt: skip
             self.sem = {n: b.sem((self.name, n), self.cores) for n in SEM_NAMES}
             self.xg = None
-            if SPLIT:
-                if b.batch > int(os.environ.get("QMK_QSA_SPLIT_MAXB", 1)):  # (B > 1: being validated)
-                    raise ValueError(f"QMK_QSA_SPLIT: B <= QMK_QSA_SPLIT_MAXB only (got {b.batch})")
+            # QMK_QSA_SPLIT_MAXB: the split's largest bucket; larger buckets build the plain path (one served
+            # QMK_QSA_SPLIT=1 covers every bucket stack)
+            if SPLIT and b.batch <= int(os.environ.get("QMK_QSA_SPLIT_MAXB", 1)):
                 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qxg import Xchg
 
                 self.xg = Xchg(b, f"{self.name}_xg", self.cores[: b.batch], nt=SPLIT_NT, e=5, skippable=True)
