@@ -100,7 +100,7 @@ private:
 
     void submit_core_data_memcpy_request(
         const ReadCoreDataDescriptor& read_descriptor,
-        const MeshCoordinate& device_coord,
+        Device* device,
         bool blocking,
         ttsl::Span<const SubDeviceId> sub_device_ids = {});
 
@@ -221,7 +221,8 @@ private:
         ttsl::Span<const SubDeviceId> sub_device_ids,
         const std::optional<MeshCoordinateRange>& device_range,
         std::function<void(std::chrono::steady_clock::time_point)> on_complete,
-        ThreadPool::AfterFanOut after = ThreadPool::AfterFanOut::Spin);
+        ThreadPool::AfterFanOut after = ThreadPool::AfterFanOut::Spin,
+        bool update_cq_ownership = true);
 
     // Whether the open transfer records start and end events. Set and read under lock_api_function_().
     bool transfer_stats_events_ = false;
@@ -265,8 +266,11 @@ protected:
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
     void invalidate_prefetcher_cache_after_pinned_write() override;
     void prepare_shard_reads() override;
+    MeshEvent enqueue_held_completion_event_nolock(SubDeviceId sub_device_id) override;
+    const distributed::multihost::DistributedContext* distributed_context() const override;
 
 public:
+    void wait_for_held_workloads_nolock() override;
     FDMeshCommandQueue(
         MeshDevice* mesh_device,
         uint32_t id,

@@ -20,6 +20,7 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1245,6 +1246,15 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
             device->set_smc_dispatch_telemetry_slow_dispatch_enabled(false);
         }
 
+        {
+            // Not freed here: the queue destructors below first wait for in-flight work, and freeing buffers while the
+            // devices are still initialized hangs on multihost meshes using the hybrid allocator (see the program cache
+            // below).
+            auto lock = lock_api();
+            for (auto& command_queue : mesh_command_queues_) {
+                command_queue->take_held_workloads_nolock(closed_held_workloads_);
+            }
+        }
         mesh_command_queues_.clear();
     }
 
@@ -1410,6 +1420,23 @@ void MeshDeviceImpl::validate_sub_device_manager_tracker() const {
     }
 }
 
+void MeshDeviceImpl::validate_sub_device_manager_switch_nolock(std::string_view action) const {
+    TT_FATAL(!command_list_builder_active_, "Cannot {} while a CommandListBuilder is active", action);
+    validate_sub_device_manager_tracker();
+}
+
+void MeshDeviceImpl::validate_no_work_since_drain_nolock(SubDeviceManagerId outgoing, std::string_view caller) const {
+    TT_FATAL(
+        get_active_sub_device_manager_id() == outgoing &&
+            std::none_of(
+                mesh_command_queues_.begin(),
+                mesh_command_queues_.end(),
+                [](const auto& command_queue) { return command_queue->has_held_workloads_nolock(); }),
+        "MeshDevice {}: work was enqueued or the sub-device manager changed while {} was freeing held workloads",
+        id(),
+        caller);
+}
+
 SubDeviceManagerId MeshDeviceImpl::acquire_command_list_builder() {
     auto lock = lock_api();
     TT_FATAL(!command_list_builder_active_, "Only one CommandListBuilder may exist for a MeshDevice");
@@ -1454,9 +1481,8 @@ void MeshDeviceImpl::remove_sub_device_manager(SubDeviceManagerId sub_device_man
     this->allocator_impl()->unregister_active_traces(sub_device_manager_id);
 }
 void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manager_id) {
-    auto lock = lock_api();
-    TT_FATAL(!command_list_builder_active_, "Cannot load a sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
+    std::unique_lock<std::mutex> lock(api_mutex_);
+    validate_sub_device_manager_switch_nolock("load a sub-device manager");
     // Sub-device managers aren't supported with manual Fast Dispatch: the session's L1 preflight can't see
     // buffers under a non-default manager, and loading one inside a session left terminate_fast_dispatch
     // hanging on a Blackhole Galaxy. Loads need the Fast Dispatch flag, which a session sets, so refuse here.
@@ -1464,13 +1490,57 @@ void MeshDeviceImpl::load_sub_device_manager(SubDeviceManagerId sub_device_manag
         !::tt::tt_metal::experimental::DispatchContext::get().is_fast_dispatch_session_active(),
         "Sub-device managers are not supported with manual Fast Dispatch: a session opened with "
         "DispatchContext::initialize_fast_dispatch is active.");
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (sub_device_manager_id != outgoing &&
+        sub_device_manager_tracker_->find_sub_device_manager(sub_device_manager_id) != nullptr) {
+        ReleasedWorkloads released;
+        drain_held_workloads_nolock(released);
+        if (!released.empty()) {
+            // Destroy detached factory owners outside api_mutex_ so factory-owned L1 allocations are freed before
+            // load_sub_device_manager validates has_allocations() without risking mutex re-entry.
+            lock.unlock();
+            released.clear();
+            lock.lock();
+            validate_sub_device_manager_switch_nolock("load a sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "load_sub_device_manager");
+        }
+    }
     sub_device_manager_tracker_->load_sub_device_manager(sub_device_manager_id);
 }
 void MeshDeviceImpl::clear_loaded_sub_device_manager() {
-    auto lock = lock_api();
-    TT_FATAL(!command_list_builder_active_, "Cannot clear the sub-device manager while a CommandListBuilder is active");
-    validate_sub_device_manager_tracker();
+    std::unique_lock<std::mutex> lock(api_mutex_);
+    validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+    const SubDeviceManagerId outgoing = get_active_sub_device_manager_id();
+    if (outgoing != get_default_sub_device_manager_id()) {
+        ReleasedWorkloads released;
+        drain_held_workloads_nolock(released);
+        if (!released.empty()) {
+            lock.unlock();
+            released.clear();
+            lock.lock();
+            validate_sub_device_manager_switch_nolock("clear the sub-device manager");
+            validate_no_work_since_drain_nolock(outgoing, "clear_loaded_sub_device_manager");
+        }
+    }
     sub_device_manager_tracker_->clear_loaded_sub_device_manager();
+}
+void MeshDeviceImpl::drain_held_workloads_nolock(ReleasedWorkloads& released) {
+    // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
+    // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
+    // Wait locally only on queues that actually hold workloads so unused queues stay idle (in_use_ stays false).
+    for (auto& command_queue : mesh_command_queues_) {
+        if (command_queue->has_held_workloads_nolock()) {
+            command_queue->wait_for_held_workloads_nolock();
+        }
+    }
+    // On a mesh that spans active hosts, enter the barrier unconditionally so ranks never deadlock if their local held
+    // state differs, and every active host frees lockstep allocations together.
+    if (!local_devices_.empty() && active_distributed_context_ != nullptr && *active_distributed_context_->size() > 1) {
+        active_distributed_context_->barrier();
+    }
+    for (auto& command_queue : mesh_command_queues_) {
+        command_queue->take_held_workloads_nolock(released);
+    }
 }
 
 CoreCoord MeshDeviceImpl::dram_grid_size() const {
@@ -2140,6 +2210,13 @@ void MeshDeviceImpl::quiesce_internal() {
     }
     for (size_t cq_id = 0; cq_id < mesh_command_queues_.size(); ++cq_id) {
         mesh_command_queues_[cq_id]->wait_for_completion(/*reset_launch_msg_state=*/cq_id == launch_msg_reset_cq);
+    }
+    {
+        // Resetting the queues' events below would invalidate the held workloads' completion events.
+        // Destroy detached owners after releasing api_mutex_.
+        ReleasedWorkloads released;
+        auto lock = lock_api();
+        drain_held_workloads_nolock(released);
     }
     for (auto& command_queue : mesh_command_queues_) {
         command_queue->finish_and_reset_in_use();
