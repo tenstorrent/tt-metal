@@ -21,7 +21,12 @@ from helpers.llk_params import (
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
-from test_eltwise_unary_sfpu import RAND_SWEEP, SCAN_SWEEP, eltwise_unary_sfpu
+from test_eltwise_unary_sfpu import (
+    RAND_SWEEP,
+    SCAN_SWEEP,
+    UNARY_VECTOR_MODE_SWEEP,
+    eltwise_unary_sfpu,
+)
 
 _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Abs,
@@ -273,6 +278,40 @@ def test_perf_eltwise_unary_sfpu(
         fused_sort=fused_sort,
         loop_factor=loop_factor,
         unpack_to_dest=unpack_to_dest,
+        is_perf=True,
+        perf_report=perf_report,
+        run_types=ALL_PERF_RUN_TYPES,
+        check_golden=False,
+    )
+
+
+# The per-face dispatch production uses (VectorMode RC, C, R at 8 iterations per face), on
+# test_eltwise_unary_sfpu_vector_mode's sweep. The main sweep above measures the single
+# 32-iteration call (VectorMode::None).
+@pytest.mark.perf
+@parametrize(**UNARY_VECTOR_MODE_SWEEP, loop_factor=[16])
+def test_perf_eltwise_unary_sfpu_vector_mode(
+    perf_report,
+    formats,
+    approx_mode,
+    mathop,
+    fast_mode,
+    dest_acc,
+    vector_mode,
+    iterations,
+    input_dimensions,
+    loop_factor,
+):
+    eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=approx_mode,
+        mathop=mathop,
+        fast_mode=fast_mode,
+        input_dimensions=input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        loop_factor=loop_factor,
         is_perf=True,
         perf_report=perf_report,
         run_types=ALL_PERF_RUN_TYPES,

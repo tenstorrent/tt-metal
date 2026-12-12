@@ -204,7 +204,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math);
+                            FUSED_SORT>(block_tile, formats.math, 5.0f /* fill_const_value */, VECTOR_MODE);
                     }
                 }
             }
@@ -239,7 +239,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math);
+                            FUSED_SORT>(block_tile, formats.math, 5.0f /* fill_const_value */, VECTOR_MODE);
                     }
 
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
