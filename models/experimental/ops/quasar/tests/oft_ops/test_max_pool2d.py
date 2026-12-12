@@ -35,11 +35,6 @@ import torch
 import ttnn
 from models.experimental.ops.quasar.tests.oft_ops import op_utils as U
 
-# Same pre-existing Quasar limitation the VAD-variant suite tracks (tiled pool output).
-_QUASAR_TILED_POOL_XFAIL = (
-    "Quasar max_pool2d tiled-output path is broken (pre-existing; see test_pool2d.py tiled_out_*)"
-)
-
 
 @U.with_mesh_l1small(U.OFT_L1_SMALL_SIZE)
 @pytest.mark.parametrize(
@@ -51,11 +46,14 @@ _QUASAR_TILED_POOL_XFAIL = (
 )
 def test_max_pool2d_stem(ttnn_mesh_device, reset_seeds, c, h, hw):
     """bfloat8_b TILE in -> bfloat8_b TILE out, 3x3 / s2 / p1 (stem maxpool)."""
-    U.xfail_on_quasar(_QUASAR_TILED_POOL_XFAIL)
+    U.xfail_bf8_on_quasar("bfp8")
+    bfp8 = U.bf8_dtype("bfp8")
+    if bfp8 in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3):
+        U.xfail_on_quasar("Quasar pool2d does not take MX input; run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     mesh = ttnn_mesh_device
     w = hw
     x_nhwc = U.torch_rand((1, h, w, c))
-    x = U.to_tt(x_nhwc.reshape(1, 1, h * w, c), mesh, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    x = U.to_tt(x_nhwc.reshape(1, 1, h * w, c), mesh, dtype=bfp8, layout=ttnn.TILE_LAYOUT)
     x_seen = U.seen(x, x_nhwc, mesh).permute(0, 3, 1, 2)
 
     out = U.op("max_pool2d")(
@@ -72,7 +70,7 @@ def test_max_pool2d_stem(ttnn_mesh_device, reset_seeds, c, h, hw):
         applied_shard_scheme=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         reallocate_halo_output=True,
         output_layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
+        dtype=bfp8,
     )
 
     ref = torch.nn.functional.max_pool2d(x_seen.float(), 3, 2, 1)
@@ -144,7 +142,13 @@ def test_max_pool2d_stem_dram_sliced(ttnn_mesh_device, reset_seeds, c, h, hw, nu
     As ``TtMaxPool2d`` calls it (no ``applied_shard_scheme``, ``deallocate_input=True``); the
     slice count / direction the auto slicer picked in the cached run is pinned explicitly. [H]
     """
-    U.xfail_on_quasar(_QUASAR_TILED_POOL_XFAIL)
+    U.xfail_bf8_on_quasar("bfp8")
+    bfp8 = U.bf8_dtype("bfp8")
+    if bfp8 in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3):
+        # The DRAM-slice path asks for a per-value size, which MX formats don't have.
+        U.xfail_on_quasar(
+            "Quasar max_pool2d DRAM slicing can't write MX output; run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
+        )
     mesh = ttnn_mesh_device
     w = hw
     x_nhwc = U.torch_rand((1, h, w, c))
@@ -166,7 +170,7 @@ def test_max_pool2d_stem_dram_sliced(ttnn_mesh_device, reset_seeds, c, h, hw, nu
         deallocate_input=True,
         reallocate_halo_output=True,
         output_layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
+        dtype=bfp8,
     )
 
     ref = torch.nn.functional.max_pool2d(x_seen.float(), 3, 2, 1)
