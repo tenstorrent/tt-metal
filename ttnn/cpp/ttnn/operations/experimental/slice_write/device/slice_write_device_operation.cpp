@@ -30,7 +30,7 @@ SliceWriteDeviceOperation::program_factory_t SliceWriteDeviceOperation::select_p
             return SliceWriteRMShardedInputProgramFactory{};
         }
         if (input.layout() == Layout::TILE) {
-            if (operation_attributes.runtime_shapes) {
+            if (operation_attributes.runtime_shape) {
                 return SliceWriteTiledShardedInputRuntimeShapesProgramFactory{};
             }
             return SliceWriteTiledShardedInputProgramFactory{};
@@ -62,7 +62,7 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
         output_padded_shape.rank(),
         args.slice_start.rank(),
         args.slice_end.rank());
-    // The runtime-shapes factory clips the slice to the output's H and W.
+    // The runtime-shape factory clips the slice to the output's H and W.
     const bool clips = std::holds_alternative<SliceWriteTiledShardedInputRuntimeShapesProgramFactory>(
         select_program_factory(args, tensor_args));
     for (uint32_t i = 0; i < output_padded_shape.rank(); i++) {
@@ -90,7 +90,7 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
         "Sharded input tensor should be of rank 4. Got {}",
         input_tensor.padded_shape().rank());
     // The tiled sharded-input factories need a start on whole tiles. This runs
-    // on a cache hit too, as the runtime-shapes factory's key leaves out the
+    // on a cache hit too, as the runtime-shape factory's key leaves out the
     // start, so a W start of 16 would otherwise reuse a program built for a
     // start of 0.
     if (input_tensor.is_sharded() && input_tensor.layout() == Layout::TILE) {
@@ -103,10 +103,10 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             "Slice write expects output start for the second last dimension to be a multiple of tile height, got {}",
             args.slice_start[-2]);
     }
-    // The runtime-shapes factory compiles the output's accessor args, which a
+    // The runtime-shape factory compiles the output's accessor args, which a
     // sharded output would tie to its shape.
     TT_FATAL(
-        !clips || !output_tensor.is_sharded(), "slice_write with runtime_shapes needs an interleaved output tensor");
+        !clips || !output_tensor.is_sharded(), "slice_write with runtime_shape needs an interleaved output tensor");
 }
 
 ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
@@ -119,7 +119,7 @@ ttsl::hash::hash_t SliceWriteDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             factory.index(), args.slice_start[-1], args.step, tensor_args);
     }
-    // The runtime-shapes factory takes the start and the output's outer and
+    // The runtime-shape factory takes the start and the output's outer and
     // spatial sizes as runtime args. It keys on the slice's extent, the input
     // and the output's channels and buffer.
     if (std::holds_alternative<SliceWriteTiledShardedInputRuntimeShapesProgramFactory>(factory)) {
@@ -159,14 +159,14 @@ Tensor slice_write(
     const ttnn::Shape& slice_start,
     const ttnn::Shape& slice_end,
     const ttnn::Shape& step,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     using OperationType = ttnn::experimental::prim::SliceWriteDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .slice_start = slice_start,
         .slice_end = slice_end,
         .step = step,
-        .runtime_shapes = runtime_shapes,
+        .runtime_shape = runtime_shape,
     };
     auto tensor_args = OperationType::tensor_args_t{.input = input_tensor, .output = output_tensor};
 
