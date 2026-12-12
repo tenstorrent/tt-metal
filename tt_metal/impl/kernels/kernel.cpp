@@ -382,7 +382,9 @@ void Kernel::process_tensor_binding_handles(const std::function<void(
                                                 bool is_per_node,
                                                 uint32_t addr_offset,
                                                 uint32_t num_runtime_field_crta_words,
-                                                const LLKMetadata&)>& callback) const {
+                                                const LLKMetadata&,
+                                                std::optional<uint32_t> region_size_bytes,
+                                                std::optional<uint32_t> page_check_rta_offset)>& callback) const {
     for (const auto& handle : this->tensor_binding_handles_) {
         callback(
             handle.accessor_name,
@@ -390,7 +392,9 @@ void Kernel::process_tensor_binding_handles(const std::function<void(
             handle.is_per_node,
             handle.is_per_node ? handle.addr_rta_offset : handle.addr_crta_offset,
             handle.num_runtime_field_crta_words,
-            handle.llk_metadata);
+            handle.llk_metadata,
+            handle.region_size_bytes,
+            handle.page_check_rta_offset);
     }
 }
 
@@ -806,6 +810,10 @@ uint64_t Kernel::compute_hash() const {
         hasher.update(static_cast<uint64_t>(handle.is_per_node));
         hasher.update(static_cast<uint64_t>(handle.addr_rta_offset));
         hash_llk_fields(handle.llk_metadata);
+        hasher.update(static_cast<uint64_t>(handle.region_size_bytes.has_value()));
+        hasher.update(static_cast<uint64_t>(handle.region_size_bytes.value_or(0)));
+        hasher.update(static_cast<uint64_t>(handle.page_check_rta_offset.has_value()));
+        hasher.update(static_cast<uint64_t>(handle.page_check_rta_offset.value_or(0)));
     }
     // Scratchpad binding handles: like tensor bindings, stored in order and emitted by genfiles in
     // the same order. Hash accessor_name + size_bytes + addr_crta_word — the accessor's compile-time
@@ -921,6 +929,10 @@ uint64_t Kernel::compute_hash() const {
     // Prefix length baked into kernel_args_generated.h (array size / accessor bounds).
     // Independent of compile_time_args_ values: same words with a different split must not collide.
     hasher.update(static_cast<uint64_t>(this->compile_time_vararg_count_));
+    // Hashed only when set, so hashes of kernels that follow the LLK asserts runtime option are unchanged.
+    if (this->llk_debug_enabled_.has_value()) {
+        hasher.update(static_cast<uint64_t>(*this->llk_debug_enabled_ ? 2 : 1));
+    }
     hasher.update(this->config_hash());
     // The -O level passed to the compiler and the linker: the same source built at another level is a different
     // binary. Hashed here rather than in each config_hash() so that every kernel type picks it up.

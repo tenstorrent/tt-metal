@@ -55,5 +55,28 @@ void kernel_main() {
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_PerNodeTensorBindingLocalTensorAccessorExtentJITSmoke) {
+    // A kernel reads the extent of a per-node binding's local region through LocalTensorAccessor.
+    auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
+    dm_kernel.source = KernelSpec::SourceCode{R"(
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> local(tensor::per_node);
+    volatile uint32_t extent = local.size() + local.size_in_bytes() + local.num_pages();
+    (void)extent;
+}
+)"};
+    BindTensorParameterToKernel(dm_kernel, "t", "per_node");
+    const ProgramSpec spec{
+        .name = "per_node_lta_extent",
+        .kernels = {dm_kernel},
+        .tensor_parameters = {MakePerNodeTensorParameter("t", /*num_cores=*/1)},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})},
+    };
+
+    Program program(*mesh_device_, spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental

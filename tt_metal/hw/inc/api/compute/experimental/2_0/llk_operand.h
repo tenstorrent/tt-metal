@@ -14,6 +14,13 @@
 
 #include "api/compute/common_globals.h"                            // DataFormat enum
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"  // LLKMemDescriptor (the ::descriptor NTTP)
+#include "llk_assert.h"
+
+#if defined(ENABLE_LLK_ASSERT)
+#include <variant>
+
+#include "internal/tensor/lta_layout.h"
+#endif
 
 // =====================================================================================================
 // The ONLY public, id-free type kernel authors use: LLKOperand<Format, Shape>. It bundles the two halves of
@@ -35,6 +42,32 @@
 namespace ckernel {
 namespace experimental {
 
+#if defined(ENABLE_LLK_ASSERT)
+namespace detail {
+
+// An operand whose source does not say which of its pages hold data: every tile passes the page check.
+struct UncheckedPages {};
+
+// An operand on the L1 region of a LocalTensorAccessor, whose pages are laid out as `layout`.
+struct LtaPages {
+    tensor_accessor::LtaLayout layout;
+    std::uint32_t page_size_bytes;
+};
+
+// What an operand knows about which of its pages hold data. Plain data, copied with the operand.
+using PageCheck = std::variant<UncheckedPages, LtaPages>;
+
+// Returns whether the byte at `byte_offset` from the operand's base is in a page that holds data.
+inline bool holds_data_at(const PageCheck& check, std::uint32_t byte_offset) {
+    if (const LtaPages* lta = std::get_if<LtaPages>(&check)) {
+        return tensor_accessor::is_local_page_valid(lta->layout, byte_offset / lta->page_size_bytes);
+    }
+    return true;
+}
+
+}  // namespace detail
+#endif
+
 // clang-format off
 /**
  * The public id-free operand every 2.0 compute op consumes. Bundles the compile-time "what" (Format + Shape as
@@ -53,6 +86,16 @@ struct LLKOperand {
     std::uint32_t l1_address;  // runtime "where"; Format/Shape are the compile-time "what"
     constexpr explicit LLKOperand(std::uint32_t addr) : l1_address(addr) {}
 
+#if defined(ENABLE_LLK_ASSERT)
+    // In LLK debug mode: which of the operand's pages hold data, checked for each tile an op touches.
+    detail::PageCheck page_check{};
+
+    // Construct an operand on the L1 region of a LocalTensorAccessor, whose pages of `page_size_bytes` bytes are
+    // laid out as `layout`.
+    LLKOperand(std::uint32_t addr, const tensor_accessor::LtaLayout& layout, std::uint32_t page_size_bytes) :
+        l1_address(addr), page_check(detail::LtaPages{layout, page_size_bytes}) {}
+#endif
+
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
     static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
 };
@@ -60,9 +103,14 @@ struct LLKOperand {
 namespace detail {
 // Absolute per-tile L1 base for operand `op` at `tile_index` (16B words). Stride folds to a compile-time
 // constant via tile_stride_words (one tile's L1 size). Shared by every block/absolute-addressing op.
+// In LLK debug mode, LLK_ASSERT checks that the tile is in a page of the operand that holds data.
 template <DataFormat Format, TensorShape Shape>
-ALWI std::uint32_t tile_address(LLKOperand<Format, Shape> op, std::uint32_t tile_index) {
+ALWI std::uint32_t tile_address(const LLKOperand<Format, Shape>& op, std::uint32_t tile_index) {
     constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
+#if defined(ENABLE_LLK_ASSERT)
+    constexpr std::uint32_t stride_bytes = stride * 16;
+    LLK_ASSERT(holds_data_at(op.page_check, tile_index * stride_bytes), "LLK operand tile is in a page with no data");
+#endif
     return op.l1_address + tile_index * stride;
 }
 }  // namespace detail

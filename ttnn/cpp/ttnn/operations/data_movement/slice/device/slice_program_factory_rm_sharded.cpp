@@ -333,6 +333,8 @@ ttnn::device_operation::ProgramArtifacts SliceRmShardedProgramFactory::create_pr
             },
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
+    // The reader copies whole rows of the output shard, padding pages included.
+    reader.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
 
     // The reader runs on all_cores_unpadded, so every argument list must go to a core of that set.
     // get_slice_runtime_args_rm_sharded builds list i for output shard i, and output_cores[i] is the core

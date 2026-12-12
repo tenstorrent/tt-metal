@@ -279,6 +279,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         bool is_per_node;
         uint32_t addr_offset;
         LLKMetadata metadata;
+        std::optional<uint32_t> region_size_bytes;
+        std::optional<uint32_t> page_check_rta_offset;
     };
     vector<TaEntry> ta_entries;
     settings.process_tensor_binding_handles([&ta_entries](
@@ -287,8 +289,11 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
                                                 bool is_per_node,
                                                 uint32_t addr_offset,
                                                 uint32_t /*num_rt_words*/,
-                                                const LLKMetadata& metadata) {
-        ta_entries.push_back({name, cta_offset, is_per_node, addr_offset, metadata});
+                                                const LLKMetadata& metadata,
+                                                std::optional<uint32_t> region_size_bytes,
+                                                std::optional<uint32_t> page_check_rta_offset) {
+        ta_entries.push_back(
+            {name, cta_offset, is_per_node, addr_offset, metadata, region_size_bytes, page_check_rta_offset});
     });
 
     // Get the scratchpad bindings from the settings callback.
@@ -509,7 +514,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         content << "using " << entry.name << "_t = ::tensor_accessor::" << token_type << "<" << entry.cta_offset
                 << "u, " << entry.addr_offset << "u>;\n";
         content << "constexpr " << entry.name << "_t " << entry.name << "{";
-        content << serialize_llk_metadata(entry.metadata, arch);
+        content << tensor_binding_token_args(
+            entry.metadata, entry.region_size_bytes, entry.page_check_rta_offset, arch);
         content << "};\n";
     }
 

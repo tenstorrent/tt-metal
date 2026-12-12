@@ -14,6 +14,23 @@
 
 namespace tt::tt_metal {
 
+// Checks, in debug builds only, that `tensor` takes the bytes per bank that the binding's token carries.
+inline void AssertBoundRegionSize(
+    [[maybe_unused]] const TensorBindingHandle& handle, [[maybe_unused]] const MeshTensor& tensor) {
+// TT_ASSERT still evaluates its condition outside debug builds, so the whole check is compiled out instead.
+#ifdef DEBUG
+    if (!handle.region_size_bytes.has_value()) {
+        return;
+    }
+    const tt::tt_metal::Buffer* buffer = tensor.mesh_buffer().get_reference_buffer();
+    TT_ASSERT(
+        buffer != nullptr && buffer->aligned_size_per_bank() == *handle.region_size_bytes,
+        "Tensor argument for TensorParameter '{}' does not take the {} bytes per bank its binding token carries",
+        handle.tensor_parameter_name,
+        *handle.region_size_bytes);
+#endif
+}
+
 // Emit the CRTA words for a single tensor binding, in order:
 //   [base_address_word, optional runtime_field_words...]
 // invoking emit(uint32_t) once per word. Total = 1 + handle.num_runtime_field_crta_words.
@@ -43,6 +60,7 @@ void EmitBindingCrtaValues(const TensorBindingHandle& handle, const MeshTensor& 
         handle.tensor_parameter_name,
         address);
     emit(static_cast<uint32_t>(address));
+    AssertBoundRegionSize(handle, tensor);
 
     if (handle.num_runtime_field_crta_words == 0) {
         return;

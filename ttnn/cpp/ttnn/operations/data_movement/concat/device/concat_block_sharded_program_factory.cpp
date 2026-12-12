@@ -507,6 +507,8 @@ ttnn::device_operation::ProgramArtifacts ConcatBlockShardedProgramFactory::creat
                     .members = input_accessor_names,
                 },
             },
+        // The copies read and write whole shard rows, padding pages included.
+        .llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE,
     };
 
     static constexpr std::array<const char*, 8> COPY_ARRAYS = {

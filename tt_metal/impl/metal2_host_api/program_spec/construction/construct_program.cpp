@@ -44,7 +44,7 @@ Program BuildProgram(
         RegisterResources(mesh_device, devices, spec, collected, risc_masks, metal_env, *program_impl);
 
     // Step 3: Construct Kernels and add them to the Program
-    AddKernels(spec, collected, risc_masks, resources, hal, *program_impl);
+    AddKernels(spec, collected, risc_masks, resources, hal, metal_env.get_rtoptions().get_llk_asserts(), *program_impl);
 
     return Program(std::move(program_impl));
 }

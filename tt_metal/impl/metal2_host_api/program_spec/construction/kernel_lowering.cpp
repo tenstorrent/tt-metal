@@ -326,6 +326,16 @@ size_t NamedSectionWords(size_t num_scalars, const std::vector<ArrayArgLayout>& 
     return words;
 }
 
+// Whether a kernel with LLK debug mode `mode` is compiled in LLK debug mode, given the LLK asserts runtime option.
+bool ResolveLLKDebugEnabled(experimental::LLKDebugMode mode, bool llk_asserts_option) {
+    switch (mode) {
+        case experimental::LLKDebugMode::ENABLE: return true;
+        case experimental::LLKDebugMode::DISABLE: return false;
+        case experimental::LLKDebugMode::DEFAULT: return llk_asserts_option;
+    }
+    TT_THROW("Unknown LLKDebugMode {}", static_cast<int>(mode));
+}
+
 LoweredKernel LowerKernel(
     const KernelSpec& kernel_spec,
     const ProgramSpec& spec,
@@ -333,6 +343,7 @@ LoweredKernel LowerKernel(
     const KernelRiscMaskMap& risc_masks,
     const ProgramResources& resources,
     const Hal& hal,
+    bool llk_asserts_option,
     ContextId context_id) {
     KernelSource kernel_src = MakeKernelSource(kernel_spec, context_id);
     const NodeRangeSet& node_ranges = collected.kernel_node_set.at(kernel_spec.unique_id);
@@ -371,12 +382,14 @@ LoweredKernel LowerKernel(
     //    or in each node's RTA buffer for a per-node binding (after the user-named RTAs, scalar and array)
     const auto& cta_varargs = kernel_spec.advanced_options.compile_time_varargs;
     const uint32_t vararg_cta_count = static_cast<uint32_t>(cta_varargs.size());
+    const bool llk_debug = ResolveLLKDebugEnabled(kernel_spec.advanced_options.llk_debug_mode, llk_asserts_option);
     TensorBindingsForKernel ta_bindings = ResolveTensorBindingsForKernel(
         kernel_spec,
         resources.tensor_parameters,
         /*base_named_crta_words=*/NamedSectionWords(user_named_crtas.size(), array_args.common_runtime),
         /*base_named_rta_words=*/NamedSectionWords(named_rtas.size(), array_args.runtime),
-        /*base_cta_offset=*/vararg_cta_count);
+        /*base_cta_offset=*/vararg_cta_count,
+        llk_debug);
 
     // Create TensorBindingHandles for this kernel
     const std::vector<TensorBindingHandle>& tensor_binding_handles = ta_bindings.handles;
@@ -538,6 +551,8 @@ LoweredKernel LowerKernel(
     // Prefix length for device get_compile_time_vararg* bounds (values are in compile_time_args_).
     kernel->set_compile_time_vararg_count(vararg_cta_count);
 
+    kernel->set_llk_debug_enabled(llk_debug);
+
     // Array args (also part of the kernel cache key and of kernel_args_generated.h).
     kernel->set_array_args(std::move(array_args));
 
@@ -630,10 +645,18 @@ void AddKernels(
     const KernelRiscMaskMap& risc_masks,
     const ProgramResources& resources,
     const Hal& hal,
+    bool llk_asserts_option,
     detail::ProgramImpl& program_impl) {
     for (const KernelSpec& kernel_spec : spec.kernels) {
-        LoweredKernel lowered =
-            LowerKernel(kernel_spec, spec, collected, risc_masks, resources, hal, program_impl.get_context_id());
+        LoweredKernel lowered = LowerKernel(
+            kernel_spec,
+            spec,
+            collected,
+            risc_masks,
+            resources,
+            hal,
+            llk_asserts_option,
+            program_impl.get_context_id());
         KernelHandle handle = program_impl.add_kernel(lowered.kernel, HalProgrammableCoreType::TENSIX);
         program_impl.register_kernel_spec_name(kernel_spec.unique_id.get(), handle);
         program_impl.register_kernel_rta_schema(kernel_spec.unique_id.get(), lowered.rta_schema);
