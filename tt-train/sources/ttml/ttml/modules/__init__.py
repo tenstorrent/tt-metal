@@ -6,7 +6,7 @@
 
 # C++ bindings from _ttml.modules
 # Use _ttml directly (compiled .so has no __path__, so .._ttml fails)
-from _ttml.modules import InferenceMode, ModuleBase, RunMode
+from _ttml.modules import ModuleBase, RunMode
 
 # Python implementations
 from .embedding import Embedding, FeatureParallelEmbedding, VocabParallelEmbedding
@@ -17,7 +17,6 @@ from .parameter import Buffer, Parameter, TensorMetadata
 
 __all__ = [
     # C++ bindings
-    "InferenceMode",
     "ModuleBase",
     "RunMode",
     # Python classes

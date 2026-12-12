@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Traced splice (TracedMediaSplice) on device, bit-exact against torch: the embed and the splice are captured
+"""Traced splice (KimiMediaSplice, splice_media) on device, bit-exact against torch: the embed and the splice are captured
 once (twice, to mirror the runtime's per-real-count captures that share the buffers), then a sequence of packed
 forwards is staged and replayed against those captures with no recompiles.
 
@@ -13,14 +13,14 @@ embedding with the image rows in place, bit for bit. Replays are enqueued with b
 segmented replay enqueues them, and synchronized before the readback.
 
 The production-shaped case (4x4, hidden 7168, four 2560-token chunks: 2560 positions per SP rank, a 2592-row
-table, 9.3 MB per chip, 148.6 MB per block/stage, which takes the pinned upload path) also logs stage()'s host
-time, the upload's device completion and one replay. No encoder, no checkpoint, no fabric traffic.
+table, 9.3 MB per chip; stage() writes only the image rows) also logs stage()'s host time, the upload's device
+completion and one replay. No encoder, no checkpoint, no fabric traffic.
 
 Run guide (Bogdan's hardware agent, from TT_METAL_HOME):
 
     # one Blackhole p150 (1x1, no fabric): 1 test
     pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py -k 1x1 -v
-    # one 4x4 block/stage of a Galaxy, both SP axes, plus the production-shaped case: 3 tests
+    # one 4x4 block/stage of a Galaxy, plus the production-shaped case: 2 tests
     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
         models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py -k 4x4 -v
     # optional: trace allocation tracking (a buffer allocated while a trace is live and still alive at a replay
@@ -45,11 +45,13 @@ from loguru import logger
 from ttnn.tools import trace_allocation_tracker
 
 import ttnn
+from models.demos.common.prefill.media.splice import splice_media
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, pad_chunks, validate_media_refs
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import chip_major_positions
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import TracedMediaSplice, traced_table_height
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -135,17 +137,16 @@ class _Rig:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         # Persistent buffers first, then the warm pass, then the captures: as TtKimiK3Runtime.compile orders them.
-        self.traced = TracedMediaSplice(
+        self.traced = KimiMediaSplice(
             mesh_device,
             hidden=hidden,
             sp=self.sp,
-            s_total=self.s_total,
             mesh_shape=self.mesh,
             sp_axis=sp_axis,
             tp_axis=tp_axis,
             reader=self.reader,
+            s_total=self.s_total,
         )
-        assert self.traced.height == traced_table_height(self.s_total // self.sp)
         ttnn.deallocate(self._forward())  # warm: compiles every program the captures record
         ttnn.synchronize_device(mesh_device)
         self.programs = mesh_device.num_program_cache_entries()
@@ -171,7 +172,7 @@ class _Rig:
 
     def _forward(self):
         emb = ttnn.unsqueeze_to_4D(self.embed(self.ids))
-        out = self.traced.apply(emb)
+        out = splice_media(emb, self.traced.buffers)
         ttnn.deallocate(emb)
         return out
 
@@ -251,23 +252,22 @@ def _run_traced(mesh_device, sp_axis: int):
     "device_params", [{"fabric_config": None, "trace_region_size": TRACE_REGION_SIZE}], indirect=True
 )
 def test_traced_splice_1x1_matches_torch(mesh_device):
-    _run_traced(mesh_device, sp_axis=0)
+    _run_traced(mesh_device, SP_AXIS)
 
 
-@pytest.mark.parametrize("sp_axis", (0, 1), ids=["sp0", "sp1"])
 @pytest.mark.parametrize("mesh_device, device_params", [FOUR_BY_FOUR], indirect=True)
-def test_traced_splice_4x4_matches_torch(mesh_device, sp_axis):
-    _run_traced(mesh_device, sp_axis)
+def test_traced_splice_4x4_matches_torch(mesh_device):
+    _run_traced(mesh_device, SP_AXIS)
 
 
 @pytest.mark.parametrize("mesh_device, device_params", [FOUR_BY_FOUR], indirect=True)
 def test_traced_splice_4x4_production_shape(mesh_device):
-    """kimi_k3_1_media.json's shape on one 4x4 block/stage, here on SP axis 1: hidden 7168, four 2560-token chunks.
-    Bit-exact on a multi-image forward, a full-coverage forward and a text-only one, and logs stage()'s host time (the
-    pinned table upload blocks, so this includes it), the upload's device completion and the replay, cold and warm."""
-    rig = _Rig(mesh_device, 1, PROD_HIDDEN, PROD_CHUNK_LOCAL, captures=1)
+    """kimi_k3_1_media.json's shape on one 4x4 block/stage: hidden 7168, four 2560-token chunks.
+    Bit-exact on a multi-image forward, a full-coverage forward and a text-only one, and logs stage()'s host time, the
+    upload's device completion and the replay, cold and warm."""
+    rig = _Rig(mesh_device, SP_AXIS, PROD_HIDDEN, PROD_CHUNK_LOCAL, captures=1)
     C = rig.chunk
-    assert (rig.chunk, rig.traced.height) == (2560, 2592)
+    assert (rig.chunk, rig.traced.buffers.table.shape[1]) == (2560, 2592)
     P = PrefillChunk
     forwards = [
         (

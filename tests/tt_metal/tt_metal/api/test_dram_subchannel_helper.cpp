@@ -7,9 +7,11 @@
 #include <array>
 #include <set>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 
@@ -225,6 +227,11 @@ TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignm
                 EXPECT_EQ(selected.dram_view_eth_cores.at(channel).at(noc), expected_coord)
                     << "channel " << channel << " noc" << noc << " eth core";
             }
+
+            // MRISC shares the NOC0 worker endpoint (SYS-1419). Assumes noc2axi port N is MPFE port N + 1.
+            const uint32_t mrisc_noc2axi_port = mrisc_port_for_channel(assignment.telemetry, channel);
+            EXPECT_EQ(selected.get_gddr_mpfe_port(CoreCoord(channel, 0)), mrisc_noc2axi_port + 1)
+                << "channel " << channel << " MPFE port of the NOC0 worker endpoint";
         }
     }
 
@@ -240,6 +247,53 @@ TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignm
 
     const uint32_t mixed_word = kRelocatedTelemetry & ~0xF0u;
     EXPECT_ANY_THROW(metal_SocDescriptor(soc_desc, tt::BoardType::UNKNOWN, mixed_word));
+}
+
+// Channels 4..7 mirror the port order: an MPFE weight on subchannel + 1 there lands on another subchannel.
+TEST(BlackholeGddrMpfePort, MirroredOnChannelsFourToSeven) {
+    for (size_t channel = 0; channel < kNumDramChannels; ++channel) {
+        SCOPED_TRACE(fmt::format("channel {}", channel));
+        const std::array<uint32_t, 3> expected =
+            channel < 4 ? std::array<uint32_t, 3>{1, 2, 3} : std::array<uint32_t, 3>{3, 2, 1};
+        for (size_t subchannel = 0; subchannel < expected.size(); ++subchannel) {
+            EXPECT_EQ(blackhole_gddr_mpfe_port(channel, subchannel), expected[subchannel])
+                << "subchannel " << subchannel;
+        }
+    }
+    EXPECT_ANY_THROW(blackhole_gddr_mpfe_port(kNumDramChannels, 0));
+    EXPECT_ANY_THROW(blackhole_gddr_mpfe_port(0, 3));
+}
+
+// With DRAM channel 1 harvested, bank 3 is physical channel 4, so the port order must follow the physical channel,
+// not the bank.
+TEST_F(DramSubchannelHelperFixture, MpfePortFollowsPhysicalChannelWhenDramIsHarvested) {
+    const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(this->device().get_device_ids()[0]);
+    tt::ChipInfo chip_info{};
+    chip_info.noc_translation_enabled = soc_desc.noc_translation_enabled;
+    chip_info.harvesting_masks = soc_desc.harvesting_masks;
+    chip_info.harvesting_masks.dram_harvesting_mask = 0x2;
+    const tt::umd::SocDescriptor harvested_umd(
+        std::make_shared<tt::umd::SocArchDescriptor>(soc_desc.device_descriptor_file_path), chip_info);
+    const metal_SocDescriptor harvested(harvested_umd, tt::BoardType::UNKNOWN, kPreRelocationTelemetry);
+
+    // MPFE port of logical y = 0, 1, 2 per bank. Pre-relocation, y = 0, 1, 2 are subchannels 2, 1, 0 on channels 0
+    // and 4..7, and 0, 1, 2 on channels 1..3.
+    const std::array<std::array<uint32_t, 3>, kNumDramChannels - 1> expected = {{
+        {3, 2, 1},  // bank 0 = channel 0
+        {1, 2, 3},  // bank 1 = channel 2
+        {1, 2, 3},  // bank 2 = channel 3
+        {1, 2, 3},  // bank 3 = channel 4, mirrored
+        {1, 2, 3},  // bank 4 = channel 5, mirrored
+        {1, 2, 3},  // bank 5 = channel 6, mirrored
+        {1, 2, 3},  // bank 6 = channel 7, mirrored
+    }};
+    ASSERT_EQ(harvested.get_num_dram_views(), expected.size());
+    for (uint32_t bank = 0; bank < expected.size(); ++bank) {
+        for (uint32_t y = 0; y < expected[bank].size(); ++y) {
+            EXPECT_EQ(harvested.get_gddr_mpfe_port(CoreCoord(bank, y)), expected[bank][y])
+                << "bank " << bank << " logical y " << y;
+        }
+    }
 }
 
 TEST_F(DramSubchannelHelperFixture, RejectsOutOfRangeBank) {
