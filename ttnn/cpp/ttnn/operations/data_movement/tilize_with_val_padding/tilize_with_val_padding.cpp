@@ -6,9 +6,12 @@
 
 #include "device/tilize_with_val_padding_device_operation.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+
+#include <cmath>
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
@@ -131,6 +134,21 @@ ttnn::Tensor tilize_with_val_padding(
     }
 
     operations::data_movement::validate_input_on_device(input_tensor);
+
+    // Integer <-> float is a value conversion, not a CB format change: tilize in the input dtype, then typecast.
+    if (output_dtype.has_value() && is_int_float_conversion(input_tensor.dtype(), output_dtype.value())) {
+        if (is_integer_dtype(input_tensor.dtype())) {
+            if (const auto* pad = std::get_if<float>(&pad_value)) {
+                TT_FATAL(
+                    std::isfinite(*pad) && std::trunc(*pad) == *pad,
+                    "Integer-to-float tilize requires an integral pad_value; got {}",
+                    *pad);
+            }
+        }
+        auto tiled = tilize_with_val_padding(
+            input_tensor, output_padded_shape, pad_value, memory_config, std::nullopt, use_multicore, sub_core_grids);
+        return ttnn::typecast(tiled, output_dtype.value(), std::nullopt, std::nullopt, sub_core_grids);
+    }
 
     // Handle empty tensors - no tiling needed for tensors with no data
     if (input_tensor.physical_volume() == 0) {
