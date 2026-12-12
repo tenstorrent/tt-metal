@@ -11,7 +11,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/predicates.hpp"  // Ltz
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/special.hpp"     // Where, LgammaStirlingFloat, LgammaAdjusted
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/trig.hpp"        // Sin
-#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/rounding.hpp"    // Floor, Frac
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/rounding.hpp"    // Floor, Round
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/misc.hpp"        // Abs
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"        // Log
 #include "experimental/kernel_args.h"
@@ -49,12 +49,19 @@ void kernel_main() {
         ckl::Log<ckl::Approx::Exact, ckl::Dst::D1>{},
         // D0 = stirling(x=D0, log_z=D1)
         ckl::LgammaStirlingFloat<ckl::Dst::D0, ckl::Dst::D1, ckl::Dst::D0>{},
-        // D2 = M_PI ; reload x -> D1 ; D1 = sin(frac(x) * M_PI)
+        // D2 = M_PI ; reload x -> D1, D3 ; D3 = round(x) ; D1 = sin((x - round(x)) * M_PI)
+        // x - round(x) is the signed distance to the nearest integer, so the sine argument stays in
+        // [-pi/2, pi/2] and keeps its relative precision next to a pole, on either side of it. The
+        // sign can differ from sin(pi * x), which is fine: only log|sin| is used below.
         ckl::FillScalar<ckl::Dst::D2>{M_PI},
         ckl::CopyTile<
             ckl::input(dfb::in, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::DataFormatReconfig::Disabled),
             ckl::Dst::D1>{dfb_in_obj},
-        ckl::Frac<ckl::Dst::D1>{},
+        ckl::CopyTile<
+            ckl::input(dfb::in, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::DataFormatReconfig::Disabled),
+            ckl::Dst::D3>{dfb_in_obj},
+        ckl::Round<ckl::Dst::D3>{},
+        ckl::SubBinary<ckl::Dst::D1, ckl::Dst::D3, ckl::Dst::D1>{},
         ckl::MulBinary<ckl::Dst::D1, ckl::Dst::D2, ckl::Dst::D1>{},
         ckl::Sin<ckl::Dst::D1>{},
         // reload x -> D2, D3 ; D3 = floor(x) ; D2 = (x == floor(x))
