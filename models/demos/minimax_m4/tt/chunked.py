@@ -183,6 +183,32 @@ def _upload(mesh, name: str, t: torch.Tensor, dtype, layout, mapper):
     return dst
 
 
+def pool_reorder() -> bool:
+    """M4_IDX_POOL_REORDER=1 (default): reorder the gathered pooled keys to (k, slab, chip, block) before scoring, so
+    the 4-key block max-pool is 4 contiguous slices already in natural block order (no strided slices, no permute;
+    ~6.2 -> ~2.0 ms score + pool per layer at 128K, bit-identical). 0: the strided-slice + permute path."""
+    return os.getenv("M4_IDX_POOL_REORDER", "1") != "0"
+
+
+def key_order(mesh, sp: int, nslab: int, bpc: int, kpb: int):
+    """Replicated uint32 [1, G]: source row of each reordered key row. Gathered row ((chip*nslab + slab)*bpc + block)*kpb
+    + k moves to ((k*nslab + slab)*sp + chip)*bpc + block."""
+    ch, sl, bl, kk = torch.meshgrid(
+        torch.arange(sp), torch.arange(nslab), torch.arange(bpc), torch.arange(kpb), indexing="ij"
+    )
+    dst = (((kk * nslab + sl) * sp + ch) * bpc + bl).flatten()
+    src = torch.empty_like(dst)
+    src[dst] = torch.arange(dst.numel())
+    return ttnn.from_torch(
+        src.to(torch.int32).reshape(1, -1),
+        device=mesh,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
 def _const(mesh, name: str, size: int, make):
     key = (id(mesh), name, size)
     if key not in _CONSTS:
@@ -390,6 +416,16 @@ class M4ChunkedAttention(M4PrefillAttention):
         with zone("gather_keys"):
             kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio, meta)  # [1,1,G,128]
         g = kp.shape[2]
+        kpb = c.block // c.pool_ratio
+        nb = g // kpb  # = bucket tokens / 16
+        if pool_reorder():  # keys (chip, slab, block, k) -> (k, slab, chip, block): pool = 4 contiguous slices
+            with zone("idx_key_order"):
+                order = _const(self.mesh, "key_order", g, lambda: key_order(self.mesh, sp, nslab, cl // c.block, kpb))
+                w = ttnn.to_layout(ttnn.typecast(kp, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
+                kp = ttnn.embedding(
+                    order, ttnn.reshape(w, (g, c.idx_dim)), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
+                )
+                kp = ttnn.reshape(kp, (1, 1, g, c.idx_dim))
         with zone("idx_query"):
             q = ttnn.linear(src, self.wq_idx, dtype=ttnn.bfloat16)  # [1,1,cl,2048]
             q = ttnn.permute(ttnn.reshape(q, (1, cl, c.idx_heads, c.idx_dim)), (0, 2, 1, 3))  # [1,16,cl,128]
@@ -430,19 +466,24 @@ class M4ChunkedAttention(M4PrefillAttention):
             else:
                 scores = ttnn.matmul(ttnn.reshape(q, (1, 1, c.idx_heads * cl, c.idx_dim)), kp, transpose_b=True)
                 scores = ttnn.max(ttnn.reshape(scores, (1, c.idx_heads, cl, g)), dim=1, keepdim=True)  # [1,1,cl,G]
-            scores = ttnn.multiply(scores, c.idx_dim**-0.5)
+            if not pool_reorder():
+                scores = ttnn.multiply(scores, c.idx_dim**-0.5)
         with zone("idx_blockpool"):
-            rm = ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)
-            kpb = c.block // c.pool_ratio
-            blocks = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, cl, g], [1, 1, 1, kpb])
-            for i in range(1, kpb):
-                blocks = ttnn.maximum(blocks, ttnn.slice(rm, [0, 0, 0, i], [1, 1, cl, g], [1, 1, 1, kpb]))
-            nb = g // kpb  # = bucket tokens / 16
-            bpc = cl // c.block  # blocks per chip per slab
-            # physical order [chip][slab][block] -> natural [slab][chip][block]
-            blocks = ttnn.reshape(blocks, (cl, sp, nslab, bpc))
-            blocks = ttnn.reshape(ttnn.permute(blocks, (0, 2, 1, 3)), (1, 1, cl, nb))
-            blocks = ttnn.to_layout(blocks, ttnn.TILE_LAYOUT)
+            if pool_reorder():  # natural block order already; scale after the max (monotone rounding: bit-identical)
+                blocks = ttnn.slice(scores, [0, 0, 0, 0], [1, 1, cl, nb])
+                for i in range(1, kpb):
+                    blocks = ttnn.maximum(blocks, ttnn.slice(scores, [0, 0, 0, i * nb], [1, 1, cl, (i + 1) * nb]))
+                blocks = ttnn.to_layout(ttnn.multiply(blocks, c.idx_dim**-0.5), ttnn.TILE_LAYOUT)
+            else:
+                rm = ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)
+                blocks = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, cl, g], [1, 1, 1, kpb])
+                for i in range(1, kpb):
+                    blocks = ttnn.maximum(blocks, ttnn.slice(rm, [0, 0, 0, i], [1, 1, cl, g], [1, 1, 1, kpb]))
+                bpc = cl // c.block  # blocks per chip per slab
+                # physical order [chip][slab][block] -> natural [slab][chip][block]
+                blocks = ttnn.reshape(blocks, (cl, sp, nslab, bpc))
+                blocks = ttnn.reshape(ttnn.permute(blocks, (0, 2, 1, 3)), (1, 1, cl, nb))
+                blocks = ttnn.to_layout(blocks, ttnn.TILE_LAYOUT)
         with zone("mask"):  # device: compare against each row's own block; host path: [C, nb] mask upload
             if dev:
                 barange, forced0 = _const(self.mesh, "block_rows", nb, lambda: block_row_consts(self.mesh, nb))
