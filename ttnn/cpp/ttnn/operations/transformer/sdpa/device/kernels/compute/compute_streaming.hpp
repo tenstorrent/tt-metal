@@ -823,6 +823,29 @@ inline bool sdpa_lightweight_mask_stamped(
     return kv_pad_rotation_enabled || causal_applies || apply_sliding_window || partial_tile_mask;
 }
 
+// KV-pad stamp would mask no tile of these rows.
+template <uint32_t num_cols, uint32_t chunk_size_t, uint32_t region_Nt, uint32_t kv_local_padded_Nt>
+inline bool kv_pad_chunk_fully_visible(
+    uint32_t first_q_tile, uint32_t sbh, uint32_t q_start_tile, const KVPadRotationContext& kv_pad_rotation) {
+    const uint32_t last_local_k_tile = kv_pad_rotation.k_local_start_tile + num_cols - 1;
+    if (last_local_k_tile >= kv_local_padded_Nt) {
+        return false;
+    }
+    // Local-to-global K map is increasing.
+    const uint32_t last_k_tile =
+        chunked_kv_global_tile_for_local<chunk_size_t, region_Nt>(kv_pad_rotation.ring_id, last_local_k_tile);
+    if (last_k_tile >= kv_pad_rotation.logical_tile_count) {
+        return false;
+    }
+    for (uint32_t row = 0; row < sbh; ++row) {
+        const uint32_t q_tile = q_global_tile_for_mask_row<true>(first_q_tile + row, q_start_tile, kv_pad_rotation);
+        if (q_tile == KV_PAD_ROTATION_INVALID_TILE || q_tile <= last_k_tile) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Can the reduce's first half (run()#1, cols [0, active_Sk/2)) overlap the second-half pack? Only if
 // no masked column lands there: either nothing is stamped (no_mask_this_iter), or — on the plain
 // contiguous causal path — this q_subblock's lowest diagonal column (first_q_tile = q_subblock *
@@ -1030,11 +1053,19 @@ static void sdpa_inner_loop_step(
         const bool packed_columns = packed_kv_enabled && packed_mask.packed();
         const bool packed_unmasked =
             packed_kv_enabled && packed_mask.mode == ring_joint::PackedKVMaskMode::PackedUnmasked;
-        const bool should_apply_lightweight_mask = !packed_unmasked && sdpa_lightweight_mask_stamped(
-                                                                           kv_pad_rotation_enabled,
-                                                                           is_causal_sdpa && apply_causal,
-                                                                           apply_sliding_window,
-                                                                           apply_mask && lw_partial_tile_idx > 0);
+        bool kv_pad_visible = false;
+        if constexpr (kv_pad_rotation_enabled && sliding_window_size == 0 && !circular_kv_cache) {
+            kv_pad_visible =
+                !packed_columns &&
+                kv_pad_chunk_fully_visible<KT_stride, kv_pad_chunk_size_t, kv_pad_region_Nt, kv_pad_kv_local_padded_Nt>(
+                    q_subblock * qkt_subblock_h, qkt_subblock_h, mask_q_start_tile, kv_pad_rotation);
+        }
+        const bool should_apply_lightweight_mask = !packed_unmasked && !kv_pad_visible &&
+                                                   sdpa_lightweight_mask_stamped(
+                                                       kv_pad_rotation_enabled,
+                                                       is_causal_sdpa && apply_causal,
+                                                       apply_sliding_window,
+                                                       apply_mask && lw_partial_tile_idx > 0);
         const bool no_mask_this_iter = !use_provided_mask && !(uses_lightweight_mask && should_apply_lightweight_mask);
 
         // run()#1 (the reduce's first half) may overlap the second-half pack only if no masked
