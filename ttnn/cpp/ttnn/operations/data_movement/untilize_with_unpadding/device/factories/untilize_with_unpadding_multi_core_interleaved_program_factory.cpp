@@ -170,7 +170,7 @@ bool untilize_with_unpadding_interleaved_is_shape_free(
     // 32-row tiles.
     const auto& padded_shape = input.padded_shape();
     const auto& end = operation_attributes.output_tensor_end;
-    if (!operation_attributes.runtime_shapes || input.is_sharded() ||
+    if (!operation_attributes.runtime_rows || input.is_sharded() ||
         operation_attributes.output_mem_config.is_sharded() || input.tensor_spec().tile() != tt::tt_metal::Tile() ||
         padded_shape.rank() > 4 || end.rank() != padded_shape.rank()) {
         return false;
