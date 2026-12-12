@@ -85,8 +85,8 @@ SITU_GLU_BETA_UP = 25.0
 RAND_FROM = 1.0
 RAND_SCALE = 2.0
 
-# EMA weights, mirrored by kEmaAlphaBits / kEmaBetaBits in sfpu_operations_quasar.h. 0.6 is
-# non-dyadic, so the carry product rounds.
+# EMA weights for the Quasar and Wormhole/Blackhole EMA tests, mirrored by kEmaAlphaBits /
+# kEmaBetaBits in sfpu_operations_quasar.h. 0.6 is non-dyadic, so the carry product rounds.
 EMA_ALPHA_BITS = 0x3F19999A  # 0.6f
 EMA_BETA_BITS = 0x3ECCCCCD  # 0.4f
 EMA_ALPHA = struct.unpack("<f", struct.pack("<I", EMA_ALPHA_BITS))[0]
