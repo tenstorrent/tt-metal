@@ -38,9 +38,12 @@ def expand_fuser_selector(selector):
     except FileNotFoundError:
         return [selector]
 
+    functional = Path(filename).name.startswith("test_")
     return [
         f"{filename}::test_fuser[{case_name}]"
-        for case_name, _ in validated_fuser_configs(test_name, definition)
+        for case_name, _ in validated_fuser_configs(
+            test_name, definition, functional_variants=functional
+        )
     ] or [selector]
 
 

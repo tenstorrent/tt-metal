@@ -12,6 +12,11 @@ ReduceBlockMaxRuntime, SubBcastColCustom.
 
 from typing import Annotated, ClassVar, List, Union
 
+from fuser.fpu_node import FpuNode
+from fuser.indexing import InvocationGranularity
+from fuser.pack_node import PackNode
+from fuser.pipeline_plan import dest_tile_capacity
+from fuser.sfpu_node import SfpuNode
 from fuser.validator import (
     BINARY_SFPU_CHECKS,
     ELTWISE_DIMS,
@@ -51,14 +56,19 @@ from fuser.validator import (
     require_src_b_tiles,
 )
 from helpers.constraints import is_valid_quasar_fpu_path
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     BroadcastType,
+    DestAccumulation,
+    EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
     ReduceDimension,
     ReducePool,
+    Transpose,
+    UnpackToDest,
 )
+from helpers.param_config import resolve_quasar_sfpu_variant
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -73,9 +83,11 @@ from .fpu.unary_broadcast import UnaryBroadcastFpu
 from .packer.matmul import MatmulPacker
 from .packer.packer import Packer
 from .packer.untilize import PackUntilize
+from .sfpu.binary import _APPROX_MATHOPS as BINARY_APPROX_MATHOPS
 from .sfpu.binary import BinarySfpu
 from .sfpu.ternary import TernarySfpu
 from .sfpu.topk import TopKSfpu
+from .sfpu.unary import _APPROX_MATHOPS as UNARY_APPROX_MATHOPS
 from .sfpu.unary import UnarySfpu
 from .unpacker.matmul import MatmulUnpacker
 from .unpacker.reduce import ReduceUnpacker
@@ -521,6 +533,138 @@ TERNARY_SFPU_OPS = {
 }
 
 
+def sfpu_reads_approximation_mode(node: dict) -> bool:
+    """Whether the kernel of a swept SFPU node reads APPROX, so its approximate variant runs different code."""
+    operation = MathOperation[node["operation"]]
+    if node["type"] == "UnarySfpu":
+        return operation in UNARY_APPROX_MATHOPS
+    if node["type"] == "BinarySfpu":
+        return operation in BINARY_APPROX_MATHOPS
+    return True
+
+
+def _unpack_to_dest_per_tile(operation) -> None:
+    """A datacopy that unpacks to Dest for a unary SFPU op runs one unpack call per tile, as copy_tile does."""
+    sfpu_nodes = [
+        node
+        for node in operation.math_nodes + operation.pack_nodes
+        if isinstance(node, SfpuNode)
+    ]
+    if not sfpu_nodes or not all(isinstance(n.sfpu, UnarySfpu) for n in sfpu_nodes):
+        return
+    for node in operation.math_nodes:
+        if (
+            isinstance(node, FpuNode)
+            and node.unpack_to_dest.value
+            and isinstance(node.fpu, DatacopyFpu)
+            and isinstance(node.unpacker, UnpackerA)
+        ):
+            node.unpacker.granularity = InvocationGranularity.TILE
+            node.fpu.granularity = InvocationGranularity.TILE
+
+
+def _untilize_copy_per_tile(operation) -> None:
+    """A datacopy feeding pack_untilize unpacks and copies one tile per call, as pack_untilize_block does."""
+    if not operation.pack_nodes or not all(
+        isinstance(node, PackNode) and isinstance(node.packer, PackUntilize)
+        for node in operation.pack_nodes
+    ):
+        return
+    for node in operation.math_nodes:
+        if (
+            isinstance(node, FpuNode)
+            and not node.unpack_to_dest.value
+            and isinstance(node.fpu, DatacopyFpu)
+            and isinstance(node.unpacker, UnpackerA)
+            and node.unpacker.granularity == InvocationGranularity.ROW
+        ):
+            for unit in (node.unpacker, node.fpu):
+                unit.granularity = InvocationGranularity.TILE
+                unit.single_tile_init = True
+
+
+def _unary_sfpu_block_pack(operation) -> None:
+    """A datacopy -> unary SFPU -> pack stage packs each contiguous block in one call, as the unary SFPU kernels do."""
+    nodes = operation.math_nodes
+    if (
+        operation.custom_op
+        or len(nodes) != 2
+        or not isinstance(nodes[0], FpuNode)
+        or not isinstance(nodes[0].fpu, DatacopyFpu)
+        or not isinstance(nodes[1], SfpuNode)
+        or not isinstance(nodes[1].sfpu, UnarySfpu)
+        or nodes[1].sfpu.operation == MathOperation.Ema
+        or not operation.pack_nodes
+        or not all(
+            isinstance(node, PackNode) and type(node.packer) is Packer
+            for node in operation.pack_nodes
+        )
+    ):
+        return
+    rows, cols = operation.block_tiles_y, operation.block_tiles_x
+    if rows * cols == 1:
+        return
+    for node in operation.pack_nodes:
+        if rows > 1 and cols != node.output.tile_count_x:
+            return
+    for node in operation.pack_nodes:
+        node.packer.granularity = InvocationGranularity.BLOCK
+        node.packer.block_call = True
+
+
+def _untilize_one_row_sections(operation) -> None:
+    """A pack_untilize stage takes one tile row per Dest section, as pack_untilize_block runs it."""
+    if not operation.pack_nodes or not all(
+        isinstance(node, PackNode) and isinstance(node.packer, PackUntilize)
+        for node in operation.pack_nodes
+    ):
+        return
+    for node in operation.math_nodes + operation.pack_nodes:
+        node.block_tiles_y = 1
+    operation.block_tiles_y = 1
+
+
+def _matmul_block_pack(operation, config) -> None:
+    """A matmul stage's pack takes a block of full-width tile rows and packs it in one call, as matmul's caller does."""
+    if (
+        len(operation.math_nodes) != 1
+        or not isinstance(operation.math_nodes[0], FpuNode)
+        or not isinstance(operation.math_nodes[0].fpu, MatmulFpu)
+        or not operation.pack_nodes
+        or not all(
+            isinstance(node, PackNode) and type(node.packer) is Packer
+            for node in operation.pack_nodes
+        )
+    ):
+        return
+    width = {node.output.tile_count_x for node in operation.pack_nodes}
+    if len(width) != 1:
+        return
+    width = width.pop()
+    capacity = dest_tile_capacity(operation.tile_shape, operation.dest_sync, config)
+    if width > capacity:
+        return
+    rows = max(1, min(operation.block_tiles_y, capacity // width))
+    for node in operation.math_nodes + operation.pack_nodes:
+        node.block_tiles_x = width
+        node.block_tiles_y = rows
+    operation.block_tiles_x = width
+    operation.block_tiles_y = rows
+    for node in operation.pack_nodes:
+        node.packer.granularity = InvocationGranularity.BLOCK
+        node.packer.block_call = True
+
+
+def apply_production_forms(pipeline, config) -> None:
+    """Shape the stages' call patterns as production's callers write them (independent of the case's data route)."""
+    for operation in pipeline:
+        _untilize_one_row_sections(operation)
+        _untilize_copy_per_tile(operation)
+        if len(pipeline) == 1:
+            _unary_sfpu_block_pack(operation)
+        _matmul_block_pack(operation, config)
+
+
 _sfpu_tile_checks = [
     reject(
         lambda s, tile, acc: tile.face_r_dim != 16, "Quasar SFPU requires 16-row faces"
@@ -607,6 +751,67 @@ PackEntrySchema = Union[
 ]
 
 
+def _production_unpack_to_dest(operation, dest_acc: DestAccumulation):
+    """The copy node of a datacopy -> one unary SFPU op -> pack stage that production unpacks straight to Dest, else None.
+
+    The SFPU kernels' perf ids take the direct unpack-to-Dest route whenever the conversion is legal
+    (resolve_quasar_sfpu_variant), so a copy through SrcA and an A2D datacopy is not what production runs.
+    """
+    fpu_nodes = [n for n in operation.math_nodes if isinstance(n, FpuNode)]
+    sfpu_nodes = [n for n in operation.math_nodes if not isinstance(n, FpuNode)]
+    if (
+        len(fpu_nodes) != 1
+        or len(sfpu_nodes) != 1
+        or operation.math_nodes[0] is not fpu_nodes[0]
+    ):
+        return None
+    copy, sfpu = fpu_nodes[0], sfpu_nodes[0].sfpu
+    pack_nodes = operation._get_pack_nodes()
+    if (
+        not isinstance(copy.fpu, DatacopyFpu)
+        or not isinstance(copy.unpacker, UnpackerA)
+        or not isinstance(sfpu, UnarySfpu)
+        or len(pack_nodes) != 1
+        or len(operation.pack_nodes) != 1
+        or copy.src_a.tile_shape.tile_dims != (32, 32)
+        or copy.reuse_dest != EltwiseBinaryReuseDestType.NONE
+        or copy.broadcast_type != BroadcastType.None_
+        or Transpose.Yes in (copy.transpose_faces, copy.transpose_within_face)
+    ):
+        return None
+    variant = resolve_quasar_sfpu_variant(
+        sfpu.operation,
+        InputOutputFormat(copy.src_a.data_format, pack_nodes[0].output.data_format),
+        dest_acc,
+    )
+    return copy if variant is not None and variant.unpack_to_dest else None
+
+
+def route_unpack_to_dest(
+    pipeline, dest_acc: DestAccumulation, use_dvalid: bool
+) -> bool:
+    """Unpack to Dest as production does, in a pipeline whose every unpack can (a to-Dest pipeline has no SrcA/SrcB unpack).
+
+    Returns whether a copy was rerouted.
+    """
+    if use_dvalid or len({operation.dest_sync for operation in pipeline}) != 1:
+        return False
+    copies = []
+    for operation in pipeline:
+        for node in operation.math_nodes:
+            if not isinstance(node, FpuNode) or node.unpacker is None:
+                continue
+            if node.unpack_to_dest.value:
+                continue
+            if _production_unpack_to_dest(operation, dest_acc) is not node:
+                return False
+            copies.append((operation, node))
+    for operation, copy in copies:
+        copy.unpack_to_dest = UnpackToDest.Yes
+        _unpack_to_dest_per_tile(operation)
+    return bool(copies)
+
+
 _WIDE_FORMATS = {DataFormat.Float16, DataFormat.Tf32, DataFormat.Float32}
 
 
@@ -662,3 +867,8 @@ class OperationSchema(OperationSchemaBase):
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
+
+    def to_l1_operation(self, operands, config):
+        operation = super().to_l1_operation(operands, config)
+        _unpack_to_dest_per_tile(operation)
+        return operation

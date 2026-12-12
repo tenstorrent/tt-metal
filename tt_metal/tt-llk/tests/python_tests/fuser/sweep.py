@@ -28,6 +28,8 @@ class SweepParameter:
     all_values: AllValues | None = None
     node_types: tuple[str, ...] = ()
     id_field: str | None = None
+    # Skips a combination whose chosen value repeats another choice, given the node it is set on.
+    redundant: Callable[[dict, SweepValue], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class _SweepAxis:
     path: ConfigPath
     label: str
     choices: tuple[SweepValue, ...]
+    redundant: Callable[[dict, SweepValue], bool] | None = None
 
 
 SweepRegistry = Mapping[str, Mapping[str, SweepParameter]]
@@ -62,10 +65,18 @@ _SFPU_OPERATION = SweepParameter(
     id_field="",
 )
 
+
+def _approximation_mode_repeats(node: dict, value: SweepValue) -> bool:
+    """An approximate variant of an op whose kernel never reads APPROX generates the exact variant's source."""
+    reads = getattr(_get_parser(), "sfpu_reads_approximation_mode", None)
+    return bool(value) and reads is not None and not reads(node)
+
+
 _SFPU_APPROXIMATION_MODE = SweepParameter(
     value_type=bool,
     all_values=(False, True),
     node_types=("UnarySfpu", "BinarySfpu", "TernarySfpu"),
+    redundant=_approximation_mode_repeats,
 )
 
 # Register new fields here; discovery and expansion are shared by every parameter.
@@ -169,6 +180,7 @@ def _iter_axes(definition: dict, parameters: SweepRegistry) -> Iterator[_SweepAx
                 path=field_path,
                 label="_".join(part for part in (label, id_field) if part),
                 choices=choices,
+                redundant=parameter.redundant,
             )
 
 
@@ -247,6 +259,19 @@ def expand_fuser_configs(
         )
 
 
+def _repeats_another_choice(config_dict: dict, axes: list[_SweepAxis]) -> bool:
+    for axis in axes:
+        # A lone choice has no other choice to repeat.
+        if axis.redundant is None or len(axis.choices) < 2:
+            continue
+        node = config_dict
+        for key in axis.path[:-1]:
+            node = node[key]
+        if axis.redundant(node, node[axis.path[-1]]):
+            return True
+    return False
+
+
 def _expand_axes(
     test_name, definition, shape_axes, shape_choices, other_axes, shape_suffix
 ):
@@ -264,14 +289,20 @@ def _expand_axes(
             # The original datacopy/SFPU cases used unpack_to_dest: true.
             if axis.path[-1] != "unpack_to_dest" or value is not True:
                 suffix.append(f"{axis.label}_{value_id}")
+        if _repeats_another_choice(config_dict, shape_axes + other_axes):
+            continue
         case_name = "__".join([test_name, *suffix])
         yield case_name, config_dict
 
 
 def validated_fuser_configs(
-    test_name: str, definition: dict
+    test_name: str, definition: dict, *, functional_variants: bool = False
 ) -> Iterator[tuple[str, FuserConfig]]:
-    """Build valid cases before parametrization, filtering rejected sweep combinations."""
+    """Build valid cases before parametrization, filtering rejected sweep combinations.
+
+    A case whose datacopy production unpacks to Dest runs that route; functional_variants adds, for the
+    functional tests only, the same case with the YAML's own route (the FPU path), named `<case>__fpu_path`.
+    """
     supported_archs = definition.get("supported_archs")
     if (
         supported_archs is not None
@@ -293,6 +324,11 @@ def validated_fuser_configs(
             continue
         valid_count += 1
         yield case_name, config
+        if functional_variants and config.global_config.unpack_routed:
+            variant_name = f"{case_name}__fpu_path"
+            yield variant_name, FuserConfigSchema.load(
+                variant_name, config_dict, unrouted=True
+            )
 
     if has_sweep:
         logger.debug(
@@ -325,11 +361,15 @@ def _log_fuser_to_file():
     )
 
 
-def collect_fuser_cases(yaml_files):
+def collect_fuser_cases(yaml_files, *, functional_variants: bool = False):
     _log_fuser_to_file()
     cases = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
         definition = FuserConfigSchema.load_definition(test_name)
-        cases.update(validated_fuser_configs(test_name, definition))
+        cases.update(
+            validated_fuser_configs(
+                test_name, definition, functional_variants=functional_variants
+            )
+        )
     return cases
