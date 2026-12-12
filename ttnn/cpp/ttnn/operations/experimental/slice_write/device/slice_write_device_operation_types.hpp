@@ -19,7 +19,7 @@ struct SliceWriteParams {
     // A tiled sharded input's program serves every start and output size, and
     // the H and W ends may lie past the output, where the slice is clipped (see
     // SliceWriteTiledShardedInputRuntimeShapesProgramFactory).
-    const bool runtime_shapes = false;
+    const bool runtime_shape = false;
 };
 
 struct SliceWriteInputs {
