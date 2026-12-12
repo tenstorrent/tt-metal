@@ -172,6 +172,35 @@ def test_audio_encoder_a_task_switch_built_none_of_is_built_with_its_residency_e
     assert pipeline._prepare_audio_encoder() is encoder and encoder in pipeline.residency._entries
 
 
+@pytest.mark.parametrize("vae_mode", ["keep", "deallocate"])
+def test_audio_encoder_stays_loaded_from_job_to_job_beside_a_kept_vae(tmp_path, monkeypatch, vae_mode):
+    """Two jobs with a reference soundtrack and a serving weights switch between them."""
+    log: list = []
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=True)
+    pipeline.vae_residency_mode = vae_mode
+    pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
+    monkeypatch.setattr(
+        pipeline, "_build_audio_encoder", lambda: setattr(pipeline, "_audio_encoder", _Module("audio_encoder", log))
+    )
+    monkeypatch.setattr(pipeline, "_log", lambda message: log.append(("log", message)))
+
+    def job():
+        log.clear()
+        pipeline._prepare_audio_encoder()
+        pipeline._prepare_transformer()
+        return [event for event in log if "audio_encoder" in event or event[0] == "log"]
+
+    load = ("load_model", "audio_encoder", "audio_encoder")
+    if vae_mode == "keep":
+        assert job() == [load], "the first job loads it and the denoise leaves it loaded"
+        pipeline._transformer = pipeline._transformer
+        assert job() == [], "the next job finds it loaded, after a switch as well"
+    else:  # the transformer evicts the VAE for memory, and the audio encoder with it: one log line, then a reload
+        first = job()
+        assert [event[:2] for event in first] == [load[:2], ("deallocate", "audio_encoder"), ("log", first[-1][1])]
+        assert job() == first
+
+
 needs_switch_files = pytest.mark.skipif(
     len(SWITCH_FILES) != 2 or not all(f.exists() for f in SWITCH_FILES),
     reason="set MINIMAX_H3_SWITCH_FILES to two comfy_pruned transformer files: ErosMax,Mystic",

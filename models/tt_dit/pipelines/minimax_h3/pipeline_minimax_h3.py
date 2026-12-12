@@ -2374,11 +2374,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------ decode
 
     def _register_residency(self) -> None:
-        """Coresident tasks keep the text encoder and the transformer loaded; unless `vae_residency_mode` is "keep",
-        the transformer evicts the video VAE, which reloads (or gathers its shards) on its next use. Untraced and with
-        its stitcher / blender caches freed by an eviction hook, an offloaded VAE module releases no trace. Other
-        tasks evict each stage before the next one loads; the VAE encoders and the audio VAE halves yield to the video
-        VAE decoder, and the audio halves to the DiT. The vision tower is permanent.
+        """Coresident tasks keep the text encoder and the transformer loaded, and with `vae_residency_mode` "keep" the
+        audio encoder once a job has loaded it; in the other modes the transformer evicts both it and the video VAE,
+        which reloads (or gathers its shards) on its next use. Untraced and with its stitcher / blender caches freed by
+        an eviction hook, an offloaded VAE module releases no trace. Other tasks evict each stage before the next one
+        loads; the VAE encoders and the audio VAE halves yield to the video VAE decoder, and the audio halves to the
+        DiT. The vision tower is permanent.
 
         Fills an empty table from the pipeline's current modules, so a second call leaves no module of an earlier one
         behind, as a key or in another entry's `evicts`."""
@@ -2390,11 +2391,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self.coresident:
             evict_vae = self.vae_residency_mode != "keep"
             # The reference encoders (ref2va's video VAE encoder and the audio encoder) run before the denoise and not
-            # again until the next job's encode, so the transformer evicts them in every mode: with the VAE kept, the
-            # video reference's encode buffers then fit beside it job after job. They hold no trace, so their eviction
-            # releases none.
+            # again until the next job's encode. The transformer evicts the video one in every mode: with the VAE
+            # kept, the video reference's encode buffers then fit beside it job after job. The audio encoder (346 MB
+            # of float32 weights a device) stays loaded beside a kept VAE, so only the first job with a reference
+            # soundtrack loads it; where memory makes the transformer evict the VAE, it goes too. They hold no trace,
+            # so their eviction releases none.
             ref_encoders = [m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None]
-            evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)] if evict_vae else ref_encoders
+            if evict_vae:
+                evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)]
+            else:
+                evicts = [m for m in ref_encoders if m is not self._audio_encoder]
             register(transformer, self._transformer_spec(), evicts=evicts)
             register(text_encoder, self._text_encoder_spec())
             for module in vae_modules:
@@ -2437,7 +2443,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 },
             )
         if self._audio_encoder is not None:
-            register(self._audio_encoder, self._audio_encoder_spec(), on_evict=() if self.coresident else None)
+
+            def reloads() -> None:
+                self._log("audio encoder evicted for memory: the next reference soundtrack loads it again")
+
+            on_evict = (reloads,) if self.coresident else (self.release_traces, reloads)
+            register(self._audio_encoder, self._audio_encoder_spec(), on_evict=on_evict)
         register(self._audio_decoder, self._audio_decoder_spec())
 
     def _load_resident(self, module: Module) -> None:
