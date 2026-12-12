@@ -46,6 +46,16 @@ struct pack_modifiers
     bool sum_tiles               = false; // add every Dest tile into the one L1 tile of dst
 };
 
+// matmul: y = acc + in0 * in1, every K step.
+struct matmul_modifiers
+{
+    // Use each in1 tile transposed (the unpacker transposes inside each face, math swaps faces 1 and 2), as in
+    // Q K^T; the tile grid and the walk do not change.
+    bool transpose_in1 = false;
+    // Add into acc, the FPU's MVMUL form. Not ported: false, a matmul that overwrites acc.
+    bool accumulate = true;
+};
+
 // copy(src, acc): L1 tiles -> Dest. At most one of .transpose and .bcast.
 struct copy_modifiers
 {

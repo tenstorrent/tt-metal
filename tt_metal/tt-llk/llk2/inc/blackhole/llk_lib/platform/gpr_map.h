@@ -24,6 +24,8 @@ inline constexpr std::uint32_t face_dim_8x16 = ckernel::p_gpr_unpack::FACE_DIM_8
 inline constexpr std::uint32_t face_dim_4x16 = ckernel::p_gpr_unpack::FACE_DIM_4x16;
 inline constexpr std::uint32_t face_dim_2x16 = ckernel::p_gpr_unpack::FACE_DIM_2x16;
 inline constexpr std::uint32_t face_dim_1x16 = ckernel::p_gpr_unpack::FACE_DIM_1x16;
+inline constexpr std::uint32_t tmp0          = ckernel::p_gpr_unpack::TMP0;        // a base address being stepped
+inline constexpr std::uint32_t stream_step   = ckernel::p_gpr_unpack::TILE_SIZE_A; // a held walk's streamed-tile step
 } // namespace unpack
 
 namespace pack
