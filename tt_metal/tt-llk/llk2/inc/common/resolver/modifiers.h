@@ -57,7 +57,18 @@ using add_modifiers = eltwise_binary_modifiers;
 using sub_modifiers = eltwise_binary_modifiers;
 using mul_modifiers = eltwise_binary_modifiers;
 
-// The minimal Dest copy the base's identity tests use (llk_lib/datacopy.h); the full copy op is its own item.
+// copy(src, acc): L1 tiles -> Dest. At most one of .transpose and .bcast.
+struct copy_modifiers
+{
+    bool transpose  = false;           // width-height transpose of each tile (1.0's transpose_wh_tile)
+    Broadcast bcast = Broadcast::None; // spread each tile's row 0 (Row), column 0 (Col) or first datum (Scalar)
+                                       // over that tile (1.0's unary_bcast)
+    // Plain copy of a 32-bit format with a 32-bit Dest: straight to Dest (the spec's rule, 1.0's UnpackToDestFp32),
+    // or with false through SrcA as Tf32 (1.0's Default unpack mode). Transpose and bcast always go through Src.
+    bool straight = true;
+};
+
+// The base's name for the plain copy (compute_api/datacopy.h): datacopy<M> is copy<{.straight = M.straight}>.
 struct datacopy_modifiers
 {
     // Go straight to Dest when the spec's rule allows (32-bit format, 32-bit Dest). false keeps 1.0's Default

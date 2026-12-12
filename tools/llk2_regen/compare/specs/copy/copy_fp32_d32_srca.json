@@ -1,0 +1,51 @@
+{
+ "name": "copy_op_copy_fp32_d32_srca",
+ "pattern": "eltwise",
+ "seed": 23,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "float32"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/copy_op.cpp",
+  "defines": {}
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/copy_op_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 0
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "COPY_VIA_SRCA": "1"
+  }
+ },
+ "golden": "x0",
+ "tolerance_class": "data_movement"
+}
