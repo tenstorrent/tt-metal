@@ -12,7 +12,7 @@
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/program/program_impl.hpp"
-#include "tt_metal/api/tt-metalium/vocabulary/hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <cstdint>
 #include <variant>

@@ -32,7 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "tt-metalium/mesh/allocator.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
 #include "common/core_assignment.hpp"
@@ -42,7 +42,7 @@
 #include "memory_tracking/shm_tracking_processor.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -53,7 +53,7 @@
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include "dispatch/cq_backing.hpp"
 #include "dispatch/host_cq.hpp"
 #include "tracy/Tracy.hpp"
