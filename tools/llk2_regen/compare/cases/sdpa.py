@@ -18,13 +18,20 @@ Cases (FUNC(device, seed)):
                     of which the last is partial (24 live columns), the writer's mask tile stamped
   ring_proxy_small  4 heads x 2048 queries against 4040 keys (last chunk 15 live tiles, the last partial): ttsim
   vae               the VAE's mid-block attention (traced k:sdpa_operation_sdpa_14e23a4c): 1x1x6240x384, q chunk 32,
-                    k chunk 256, fp32 Dest (SDPA_EXACT_FP32_ROW_MAX, non-streaming): the factory keeps 1.0 (MISS)
+                    k chunk 256, HiFi2, fp32 Dest (SDPA_EXACT_FP32_ROW_MAX, 1.0's non-streaming path), the traced
+                    scale's FP32 bits (0x3D5105EB, one ulp under 384 ** -0.5): the last K chunk 3 live tiles of 8,
+                    the writer's padded mask added
+  vae_small         the same config on 2 heads x 2016 tokens (63 tiles: last K chunk 7 live tiles): ttsim
+  vae_partial       2 heads x 2000 tokens: the last key tile partial (the mask's vertical tile)
+  cross_attn_approx cross_attn_small with math_approx_mode = True: 1.0's normalization runs the approximate
+                    reciprocal, which the 2.0 kernel does not: the factory keeps 1.0 (LLK2_SWITCH_MISS)
 Negative control: REGEN_SDPA_NEGCTL=1 at launch (--b-env REGEN_SDPA_NEGCTL=1) scales the attention by 1.01, standing
 in for a kernel with a wrong scale: the comparison must fail.
 """
 from __future__ import annotations
 
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -35,7 +42,7 @@ import ttnn  # noqa: E402
 from cmp_inputs import generate  # noqa: E402
 
 
-def _sdpa_case(device, seed, q_shape, kv_shape, qc, kc, fp32, meta, min_blocked=2, grid=None):
+def _sdpa_case(device, seed, q_shape, kv_shape, qc, kc, fp32, meta, min_blocked=2, grid=None, scale=None, approx=False):
     def dev(t):
         return ttnn.from_torch(
             t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -54,9 +61,10 @@ def _sdpa_case(device, seed, q_shape, kv_shape, qc, kc, fp32, meta, min_blocked=
         **kwargs,
     )
     ck = ttnn.init_device_compute_kernel_config(
-        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=fp32
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=approx, fp32_dest_acc_en=fp32
     )
-    scale = q_shape[-1] ** -0.5
+    if scale is None:
+        scale = q_shape[-1] ** -0.5
 
     def launch():
         s = scale * (1.01 if os.environ.get("REGEN_SDPA_NEGCTL") == "1" else 1.0)
@@ -129,7 +137,36 @@ def ring_proxy_small(device, seed):
     )
 
 
+# The traced VAE scale (compile arg 21 of k:sdpa_operation_sdpa_14e23a4c): FP32 0x3D5105EB.
+VAE_SCALE = struct.unpack("<f", struct.pack("<I", 1028720107))[0]
+
+
+def _vae(device, seed, n, heads, item):
+    shape = [1, heads, n, 384]
+    return _sdpa_case(device, seed, shape, shape, 32, 256, True, {"item": item}, min_blocked=None, scale=VAE_SCALE)
+
+
 def vae(device, seed):
+    return _vae(device, seed, 6240, 1, "14e23a4c")
+
+
+def vae_small(device, seed):
+    return _vae(device, seed, 2016, 2, "14e23a4c-small")
+
+
+def vae_partial(device, seed):
+    return _vae(device, seed, 2000, 2, "14e23a4c-partial")
+
+
+def cross_attn_approx(device, seed):
     return _sdpa_case(
-        device, seed, [1, 1, 6240, 384], [1, 1, 6240, 384], 32, 256, True, {"item": "14e23a4c"}, min_blocked=None
+        device,
+        seed,
+        [1, 4, 2048, 128],
+        [1, 4, 512, 128],
+        256,
+        256,
+        False,
+        {"item": "5fde281e-approx"},
+        approx=True,
     )

@@ -32,4 +32,7 @@ See the llk2 README.md for the API.
   reader and writer). Use it for any streaming SDPA twin.
 - `ring_joint_sdpa.cpp`: twin of ring_joint_sdpa.cpp's streaming path (sdpa_ring_v2): ring iterations, skipped and
   narrowed K chunks, m/L/U staging through the writer for more than one Q chunk per core.
-- `sdpa.cpp`: twin of sdpa.cpp's streaming path (sdpa_standard_v2), padded last K chunk included.
+- `sdpa.cpp`: twin of sdpa.cpp. 16-bit Dest: its streaming path (sdpa_standard_v2), padded last K chunk included.
+  fp32 Dest (LLK2_DEST_FP32 = 1): its standard path with SDPA_EXACT_FP32_ROW_MAX (the VAE's attention): the SFPU
+  row max over Tf32 copies (copy .straight = false, vec_max, vec_reduce Max), mul_scalar + Exact exp, the writer's
+  padded mask added in place, first-column alpha and reciprocal, every in-place update of 1.0 as pop/reserve/push.

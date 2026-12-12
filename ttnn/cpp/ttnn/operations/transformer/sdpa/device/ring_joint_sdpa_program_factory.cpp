@@ -3445,6 +3445,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                                   sum_df == tt::DataFormat::Float16_b && qk_im_df == tt::DataFormat::Float16_b &&
                                   scalar_df == tt::DataFormat::Float16_b && mask_df == tt::DataFormat::Float16_b;
             // 1.0's P V row group (streaming_qktv_h) and QK subblock width: the 2.0 kernel rounds in their order.
+            // math_approx_mode: 1.0's normalization runs recip_tile<true> (fast 7-bit); 2.0's is the exact form, so
+            // that configuration keeps 1.0.
             const uint32_t pv_rows = (ct.size() > 23 && ct[23] == 1 && 2 * ct[22] <= 8 && ct[3] >= 2) ? 2u
                                      : ct.size() > 23                                                 ? ct[23]
                                                                                                       : 0u;
@@ -3455,7 +3457,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 ct[39] == 0 && ct[48] == 0 && ct.back() == 0 && sk >= 1 && sk <= 16 && kv_local % sk == 0 &&
                 ct[2] <= 8 && named("ksplit_count") == 1u && named("seg_accum") == 0u &&
                 named("dynamic_local_n") == 0u && define_is("GROUPED_KV_SOURCE_COUNT", "1") &&
-                define_is("EXP_APPROX_MODE", "0") && bf16_all && !dst_full_sync_en;
+                define_is("EXP_APPROX_MODE", "0") && bf16_all && !dst_full_sync_en && !math_approx_mode;
             if (supported) {
                 compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
                 compute_kernel.defines.emplace_back("LLK2_DEST_FP32", "0");
