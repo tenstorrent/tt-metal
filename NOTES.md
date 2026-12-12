@@ -123,3 +123,22 @@ Next run, in order:
 - Job 1 (chain step j1, launched 15:43 PST, `ttp detach chain1717`): plan wa5,wa5,a5,a8,a8,a5,a65,anc at seed 42, one process.
   Out: `/home/smarton/fasth3/data/t1717/out/last/before/results.jsonl`, `rows.md`.
 - Next: read rows -> `ttp note "FIRST: ..."` + `ttp note "ROWS ..."` + ROWS-1717.md (by 16:30 PST); then the cut.
+
+## 15:46 PST (run 6707, after compaction 3)
+
+- Head 7df444ae2d57 on ltx-rt 2e1ce1686eb7: notes and drivers only, no code change.
+- blx04 broker job 593 = the measure-first / before arm (chain `chain1717b`, detached from run 6707; rc file
+  `tt-project/state/runs/6707/chain1717b.rc`; chain log `/home/smarton/fasth3/data/t1717/chain.log`). Submitted
+  15:41:42 PST, device open 15:45:18 PST, 600 s cap; exit 7 (out of time) sends it once more.
+- Read when done: `/home/smarton/fasth3/data/t1717/chain-j1.done` (exit code), `rows-j1.md`,
+  `out/last/before/results.jsonl` + `run.log`.
+- Code read (not measured): on a warm rung a new reference length keeps the traces (`StateTensor.update(traced=True)`
+  = `ttnn.copy` in place). Its cost is `rebuild` in `_denoise`: `_device_metadata` (host RoPE build, upload of
+  rung-sized float32 cos/sin to 32 devices, device tilize), `_row_indices` x2, `tilerow_remap`, `_assembly_indices`,
+  `_output_indices`; device work queued after the preamble's synchronize lands in the first step.
+- Cut candidates: (B) bounded per-rung cache of a seen shape's tables (host side; device copies cost DRAM);
+  (C) make the new-length path cheap where the table says it is slow; (A) pad reference rows to fixed lengths
+  (changes the computation: RULE.txt first).
+- Next: FIRST + ROWS notes and ROWS-1717.md by 16:30 PST; `ttp obligation progress o671`; then the cut, CPU tests
+  beside `models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py`, after tree, job 2 (`run1717.sh 570 <plan>
+  before:2e1ce1686eb7 after:<sha12>` via `chain1717.sh <spec> j2`).
