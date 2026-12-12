@@ -12,7 +12,6 @@ from helpers.data_format_inference import (
 )
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
-    TILE_DIMENSIONS,
     UntilizeGolden,
     get_golden_generator,
 )
@@ -36,10 +35,12 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    TEST_FACE_DIMS,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
     generate_input_dim,
 )
+from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 # Rows wider than one Dest section, as production untilizes them (up to 16 tiles), at
@@ -48,6 +49,41 @@ PACK_UNTILIZE_WIDE_RT_DIMS = FAST_UNTILIZE_RT_DIMS
 PACK_UNTILIZE_WIDE_CT_DIMS = FAST_UNTILIZE_EXTENDED_CT_DIMS
 # _llk_pack_untilize_init_ static_asserts block_ct_dim <= 8.
 PACK_UNTILIZE_MAX_BLOCK_CT_DIM = 8
+PACK_UNTILIZE_FULL_TILE = [32, 32]
+# Pool (max_pool2d, avg_pool2d, grid_sample) untilizes 1-row-face tiles with two
+# faces (1x32). Its one-face 1x16 tile is not a harness tile size, so 16x16 stands
+# in for the one-face path. Shared with perf_pack_untilize.py.
+PACK_UNTILIZE_TINY_TILE_DIMENSIONS = [[1, 32], [16, 16]]
+PACK_UNTILIZE_TINY_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
+# Tiny-tile rows x tiles per row: one tile, a few rows, and a full 8-tile block.
+PACK_UNTILIZE_TINY_RT_DIMS = [1, 4]
+PACK_UNTILIZE_TINY_CT_DIMS = [1, 2, 8]
+PACK_UNTILIZE_INPUT_DIMENSIONS = [[64, 64], [32, 128], [128, 128], [32, 64]] + [
+    [rt * 32, ct * 32]
+    for rt in PACK_UNTILIZE_WIDE_RT_DIMS
+    for ct in PACK_UNTILIZE_WIDE_CT_DIMS
+]
+
+
+def pack_untilize_tile_dimensions(formats):
+    """Full tiles for every format; the pool tiny tiles for its float formats."""
+    if (
+        formats.input_format in PACK_UNTILIZE_TINY_FORMATS
+        and formats.output_format in PACK_UNTILIZE_TINY_FORMATS
+    ):
+        return [PACK_UNTILIZE_FULL_TILE] + PACK_UNTILIZE_TINY_TILE_DIMENSIONS
+    return [PACK_UNTILIZE_FULL_TILE]
+
+
+def pack_untilize_input_dimensions(tile_dimensions):
+    if tile_dimensions == PACK_UNTILIZE_FULL_TILE:
+        return PACK_UNTILIZE_INPUT_DIMENSIONS
+    tile_r_dim, tile_c_dim = tile_dimensions
+    return [
+        [rt * tile_r_dim, ct * tile_c_dim]
+        for rt in PACK_UNTILIZE_TINY_RT_DIMS
+        for ct in PACK_UNTILIZE_TINY_CT_DIMS
+    ]
 
 
 def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSync.Half):
@@ -69,12 +105,8 @@ def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSyn
         ]  # Pack Untilize doesn't work for block float formats (Bfp8_b); we only include as input format in our test
     ),
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
-    input_dimensions=[[64, 64], [32, 128], [128, 128], [32, 64]]
-    + [
-        [rt * 32, ct * 32]
-        for rt in PACK_UNTILIZE_WIDE_RT_DIMS
-        for ct in PACK_UNTILIZE_WIDE_CT_DIMS
-    ],
+    tile_dimensions=pack_untilize_tile_dimensions,
+    input_dimensions=pack_untilize_input_dimensions,
     #  TODO add DestSync::Full tests when we have a solution for the static_assert in _llk_pack_untilize_init_ that requires block_ct_dim to be less or equal to 8,
     #  which is currently a limitation for testing DestSync::Full with the Untilize blocks calculation algorithm.
     dest_sync=[DestSync.Half],
@@ -83,6 +115,7 @@ def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSyn
 def test_pack_untilize(
     formats,
     dest_acc,
+    tile_dimensions,
     input_dimensions,
     dest_sync,
     tile_dst_ct_offset,
@@ -106,7 +139,10 @@ def test_pack_untilize(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
-    full_ct_dim = input_dimensions[1] // TILE_DIMENSIONS[1]
+    tile_shape = construct_tile_shape(tile_dimensions)
+    num_faces = tile_shape.total_num_faces()
+    tiny_tile = tile_dimensions != PACK_UNTILIZE_FULL_TILE
+    full_ct_dim = input_dimensions[1] // tile_dimensions[1]
     if block_ct_dim is None:
         block_ct_dim = pack_untilize_block_ct_dim(
             formats, dest_acc, full_ct_dim, dest_sync
@@ -170,7 +206,7 @@ def test_pack_untilize(
 
     # TODO: Checkout issue #59140. Blackhole pads each block row slice to 64 B, so an
     # odd block of Fp8_e4m3 tiles zeroes the first tile of the next row.
-    block_row_bytes = block_ct_dim * TILE_DIMENSIONS[1] * formats.output_format.size
+    block_row_bytes = block_ct_dim * tile_dimensions[1] * formats.output_format.size
     if multi_block_row and block_row_bytes % 64 != 0:
         pytest.skip(
             "Blackhole pack_untilize overwrites the next row when a block's row slice is not a multiple of 64 B."
@@ -182,13 +218,19 @@ def test_pack_untilize(
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
+        tile_dimensions=tile_dimensions,
         spec_A=sfpu_false_spec,
         spec_B=sfpu_false_spec,
     )
 
     generate_golden = get_golden_generator(UntilizeGolden)
 
-    golden_tensor = generate_golden(src_A, formats.output_format, input_dimensions)
+    golden_tensor = generate_golden(
+        src_A,
+        formats.output_format,
+        input_dimensions,
+        tile_dimensions=tile_dimensions,
+    )
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
@@ -200,15 +242,16 @@ def test_pack_untilize(
                 input_dimensions,
                 input_dimensions,
                 block_ct_dim,
+                tile_dimensions=tile_dimensions,
             ),
             DEST_SYNC(dest_sync),
             TILE_DST_CT_OFFSET(tile_dst_ct_offset),
             PACK_UNTILIZE_BENCHMARK(benchmark),
-            NUM_FACES(4),
+            NUM_FACES(num_faces),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
         ],
-        "runtimes": [],
+        "runtimes": [TEST_FACE_DIMS(face_r_dim=tile_shape.face_r_dim)],
         "variant_stimuli": StimuliConfig(
             None if is_perf else src_A,
             formats.input_format,
@@ -219,6 +262,10 @@ def test_pack_untilize(
             tile_count_B=tile_cnt_B,
             tile_count_res=tile_cnt_A,
             sfpu=False,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            tile_dimensions=tile_dimensions,
+            use_dense_tile_dimensions=tiny_tile,
         ),
         "dest_acc": dest_acc,
         "unpack_to_dest": (
