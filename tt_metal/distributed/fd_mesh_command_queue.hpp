@@ -73,25 +73,40 @@ private:
         bool stall_first,
         bool stall_before_program);
     // As above for a program with per-device runtime args: each local device of `device_range` gets the sequence
-    // with its own values patched in.
+    // with its own values patched in. With `fan_out`, queues one write per device in program_writes_ instead: each
+    // worker builds its device's command, so this thread writes nothing the workers read.
     void write_program_commands_to_devices(
         const MeshCoordinateRange& device_range,
         ProgramCommandSequence& program_cmd_seq,
         bool stall_first,
         bool stall_before_program,
         const PerDeviceRuntimeArgs& per_device_runtime_args,
-        const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved);
+        const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
+        bool fan_out = false);
+    void add_program_config_bytes(uint64_t bytes);
+    // A workload's device writes, collected to fan out across dispatch_thread_pool_.
+    struct ProgramWrite {
+        Device* device = nullptr;
+        ProgramCommandSequence* program_cmd_seq = nullptr;     // nullptr: a go signal sequence
+        tt::tt_metal::detail::ProgramImpl* program = nullptr;  // set: the worker updates program_cmd_seq first
+        // Per-device runtime args: the fields, patched in with their values at coord_index.
+        const std::vector<ResolvedPerDeviceRuntimeArgsField>* resolved = nullptr;
+        uint32_t coord_index = 0;
+    };
+    std::vector<ProgramWrite> program_writes_;
+    std::vector<uint32_t> program_write_device_ids_;
     // For a given MeshWorkload, a subgrid is unused if no programs are run on it. Dispatch sequences
     // must be sent to this subgrid to ensure consistent global state across the Virtual Mesh.
     // This function generates and writes dispatch commands forwarding go signal sequences to
-    // these subgrids.
+    // these subgrids. With `fan_out`, queues them in program_writes_ instead.
     void write_go_signal_sequences_to_unused_sub_grids(
         const std::unordered_set<uint32_t>& chip_ids_in_workload,
         const SubDeviceId& sub_device_id,
         uint32_t expected_num_workers_completed,
         bool mcast_go_signals,
         uint32_t go_ring_slot,
-        const program_dispatch::ProgramDispatchMetadata& dispatch_md);
+        const program_dispatch::ProgramDispatchMetadata& dispatch_md,
+        bool fan_out = false);
     // Clear the num_workers_completed counter on the dispatcher cores corresponding to this CQ.
     void clear_expected_num_workers_completed();
     // The CQs share the worker launch message state, so no CQ may reset it while any of them records a trace.

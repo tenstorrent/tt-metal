@@ -188,6 +188,7 @@ enum class EnvVarID {
     TT_METAL_NOC_DEBUG_WATERMARK_MARGIN_MS,        // NOC debug dump: mid-run watermark margin (ms)
     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
+    TT_METAL_WORKLOAD_FAN_OUT,                     // Write EnqueueMeshWorkload's devices in parallel
 
     // ========================================
     // WATCHER SYSTEM
@@ -1800,6 +1801,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_DISPATCH_TELEMETRY_DISABLE:
             this->dispatch_telemetry_disabled = is_env_enabled(value);
             break;
+
+        // TT_METAL_WORKLOAD_FAN_OUT
+        // EnqueueMeshWorkload, trace replay and event waits write all devices in one parallel_for on the dispatch pool.
+        // Costs CPU: the workers poll between back-to-back enqueues.
+        // Accepts exactly 0 or 1.
+        // Default: false (the caller writes each device in turn)
+        // Usage: export TT_METAL_WORKLOAD_FAN_OUT=1
+        case EnvVarID::TT_METAL_WORKLOAD_FAN_OUT: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_WORKLOAD_FAN_OUT must be 0 or 1, got '{}'.", flag);
+            this->workload_fan_out = flag == "1";
+            break;
+        }
 
         // ========================================
         // WATCHER SYSTEM

@@ -84,6 +84,33 @@ void for_each_local(MeshDevice* mesh_device, const Container& container, Func&& 
 }
 // NOLINTEND(cppcoreguidelines-missing-std-forward)
 
+// The config-buffer manager is mesh-global. Covered devices receive this stall through their program sequence;
+// unused devices must receive it with their go signal before a later workload can overwrite the globally freed ring
+// region.
+std::optional<uint32_t> config_ring_sync_count(const program_dispatch::ProgramDispatchMetadata& dispatch_md) {
+    if (dispatch_md.stall_first || dispatch_md.stall_before_program) {
+        return dispatch_md.sync_count;
+    }
+    return std::nullopt;
+}
+
+// Calls fn(device) for each device; with `fan_out`, in one parallel_for on `pool`.
+template <typename Fn>
+void for_each_device(ThreadPool& pool, bool fan_out, const std::vector<Device*>& devices, const Fn& fn) {
+    if (!fan_out || devices.size() < 2) {
+        for (auto* device : devices) {
+            fn(*device);
+        }
+        return;
+    }
+    static thread_local std::vector<uint32_t> device_ids;
+    device_ids.clear();
+    for (const auto* device : devices) {
+        device_ids.push_back(device->id());
+    }
+    pool.parallel_for(device_ids, [&](size_t i) { fn(*devices[i]); });
+}
+
 // Only a profiler reads the recorded sub-device mapping back, and the values that decide whether to
 // record are constant across every program in a launch. Resolve them once, then record per program.
 class SubDeviceRecorder {
@@ -570,6 +597,13 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
+    // Write all devices, and the go signals to unused ones, in one parallel_for. Single-device programs are updated by
+    // their worker, the rest here.
+    const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
+                                mesh_device_->impl().get_devices().size() > 1;
+    program_writes_.clear();
+    program_write_device_ids_.clear();
+
     // Iterate over all programs. Update dispatch commands per program to reflect
     // current device state. Write the finalized program command sequence to each
     // physical device tied to the program.
@@ -581,22 +615,30 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             "use_prefetcher_cache: {}, program_cmd_seq.prefetcher_cache_used: {}",
             use_prefetcher_cache,
             program_cmd_seq.prefetcher_cache_used);
-        program_dispatch::update_program_dispatch_commands(
-            program.impl(),
-            program_cmd_seq,
-            mcast_launch_msg_wptr,
-            expected_num_workers_completed,
-            dispatch_metadata,
-            program_binary_status);
-
         const auto& local_devices = mesh_device_->impl().get_local_devices(device_range);
-        sub_device_recorder.record(local_devices, program.get_runtime_id(), sub_device_id);
         const ResolvedProgramArgs* per_device_resolved = nullptr;
         for (const auto& entry : per_device_runtime_args) {
             if (*entry.range == device_range) {
                 per_device_resolved = &entry;
             }
         }
+        // With host transfer stats on, update here so the counted bytes match the written ones.
+        const bool update_on_worker = fan_out_writes && local_devices.size() == 1 && per_device_resolved == nullptr &&
+                                      !host_transfer_stats_->enabled();
+        if (!update_on_worker) {
+            program_dispatch::update_program_dispatch_commands(
+                program.impl(),
+                program_cmd_seq,
+                mcast_launch_msg_wptr,
+                expected_num_workers_completed,
+                dispatch_metadata,
+                program_binary_status);
+        } else {
+            // Here, not on the workers: it takes a process-wide mutex.
+            RecordProgramMetadata(program.impl().get_context_id(), program.impl());
+        }
+
+        sub_device_recorder.record(local_devices, program.get_runtime_id(), sub_device_id);
         if (per_device_resolved != nullptr) {
             this->write_program_commands_to_devices(
                 device_range,
@@ -604,7 +646,22 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 dispatch_metadata.stall_first,
                 dispatch_metadata.stall_before_program,
                 *per_device_resolved->per_device,
-                *per_device_resolved->resolved);
+                *per_device_resolved->resolved,
+                fan_out_writes);
+        } else if (fan_out_writes) {
+            ProgramWrite write{
+                .program_cmd_seq = &program_cmd_seq, .program = update_on_worker ? &program.impl() : nullptr};
+            if (host_transfer_stats_->enabled() && !local_devices.empty()) {
+                this->add_program_config_bytes(
+                    local_devices.size() *
+                    program_cmd_seq.get_one_shot_fetch_size(
+                        dispatch_metadata.stall_first, dispatch_metadata.stall_before_program, true));
+            }
+            for (auto* device : local_devices) {
+                write.device = device;
+                program_writes_.push_back(write);
+                program_write_device_ids_.push_back(device->id());
+            }
         } else {
             this->write_program_commands_to_devices(
                 local_devices, program_cmd_seq, dispatch_metadata.stall_first, dispatch_metadata.stall_before_program);
@@ -625,12 +682,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 #endif
     }
 
-    // Remember when this CrossNode launch will complete so a later re-enqueue of the
-    // same program can wait only for that launch.
-    for (const uint64_t program_id : cross_node_program_ids) {
-        cross_node_program_completion_counts_[*sub_device_id][program_id] = updated_worker_counts.current;
-    }
-
     // Send go signals to devices not running a program to ensure consistent global state
     if (!covers_entire_mesh) {
         this->write_go_signal_sequences_to_unused_sub_grids(
@@ -639,7 +690,93 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             expected_num_workers_completed,
             mcast_go_signals,
             mcast_launch_msg_wptr,
-            dispatch_metadata);
+            dispatch_metadata,
+            fan_out_writes);
+    }
+
+    if (fan_out_writes) {
+        const bool stall_first = dispatch_metadata.stall_first;
+        const bool stall_before_program = dispatch_metadata.stall_before_program;
+        const std::optional<uint32_t> go_signal_sync_count = config_ring_sync_count(dispatch_metadata);
+        dispatch_thread_pool_->parallel_for(
+            program_write_device_ids_,
+            [this,
+             stall_first,
+             stall_before_program,
+             mcast_launch_msg_wptr,
+             expected_num_workers_completed,
+             program_binary_status,
+             sub_device_id,
+             mcast_go_signals,
+             go_signal_sync_count,
+             &dispatch_metadata](size_t i) {
+                const auto& write = program_writes_[i];
+                HostCq& cq = host_cq(*write.device, id_);
+                if (write.program_cmd_seq == nullptr) {
+                    write_go_signal_sequence(
+                        cq,
+                        mesh_device_,
+                        sub_device_id,
+                        expected_num_workers_completed,
+                        mcast_go_signals,
+                        mcast_launch_msg_wptr,
+                        dispatch_metadata,
+                        go_signal_sync_count);
+                    return;
+                }
+                static thread_local std::vector<RtaPatch> patches;
+                patches.clear();
+                if (write.resolved != nullptr) {
+                    // The committed values: the setters rewrite the others on every call, which would cost the caller
+                    // a cache miss per line the worker read.
+                    per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
+                }
+                if (write.program != nullptr) {
+                    program_dispatch::update_program_dispatch_commands(
+                        *write.program,
+                        *write.program_cmd_seq,
+                        mcast_launch_msg_wptr,
+                        expected_num_workers_completed,
+                        dispatch_metadata,
+                        program_binary_status,
+                        /*record_program_metadata=*/false);
+                }
+                // One hugepage write instead of one per fragment. Each worker packs (and patches) its own copy: a copy
+                // packed by the caller would cost the caller a cache miss per line on its next enqueue.
+                static thread_local vector_aligned<uint32_t> packed;
+                static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
+                const auto size =
+                    write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
+                if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
+                    if (patches.empty()) {
+                        program_dispatch::pack_program_command_sequence(
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed);
+                    } else {
+                        program_dispatch::pack_program_command_sequence(
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed, chunks);
+                        for (const auto& patch : patches) {
+                            const uint32_t bytes = patch.num_words * sizeof(uint32_t);
+                            std::memcpy(
+                                reinterpret_cast<uint8_t*>(packed.data()) +
+                                    program_dispatch::packed_offset_of(chunks, patch.location, bytes),
+                                patch.src,
+                                bytes);
+                        }
+                    }
+                    cq.issue_queue_reserve(size);
+                    cq.cq_write(packed.data(), size, cq.issue_queue_write_ptr());
+                    cq.publish(size);
+                } else {
+                    program_dispatch::write_program_command_sequence(
+                        *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
+                }
+            });
+    }
+
+    // Remember when this CrossNode launch will complete so a later re-enqueue of the
+    // same program can wait only for that launch.
+    for (const uint64_t program_id : cross_node_program_ids) {
+        cross_node_program_completion_counts_[*sub_device_id][program_id] = updated_worker_counts.current;
     }
     // Increment Launch Message Buffer Write Pointers
     if (mcast_go_signals) {
@@ -1161,12 +1298,19 @@ void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     auto lock = lock_api_function_();
     in_use_ = true;
     TT_FATAL(!trace_id_.has_value(), "Event Synchronization is not supported during trace capture.");
+    static thread_local std::vector<Device*> devices;
+    devices.clear();
     for_each_local(mesh_device_, sync_event.impl().device_range(), [&](const auto& coord) {
-        event_dispatch::issue_wait_for_event_commands(
-            host_cq(*mesh_device_->impl().get_device(coord), id_),
-            sync_event.impl().mesh_cq_id(),
-            sync_event.impl().id());
+        devices.push_back(mesh_device_->impl().get_device(coord));
     });
+    for_each_device(
+        *dispatch_thread_pool_,
+        mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out(),
+        devices,
+        [&](Device& device) {
+            event_dispatch::issue_wait_for_event_commands(
+                host_cq(device, id_), sync_event.impl().mesh_cq_id(), sync_event.impl().id());
+        });
     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
     for (auto& sub_device_entry : sub_device_cq_owner) {
         sub_device_entry.waited_for_event(sync_event.impl().id(), sync_event.impl().mesh_cq_id(), this->id_);
@@ -1371,18 +1515,21 @@ void FDMeshCommandQueue::reset_worker_state(
     }
 }
 
+void FDMeshCommandQueue::add_program_config_bytes(uint64_t bytes) {
+    const auto target = this->get_target_device_type();
+    if (target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule) {
+        host_transfer_stats_->add_bytes(HostTransferCategory::ProgramConfigFastDispatch, bytes);
+    }
+}
+
 void FDMeshCommandQueue::write_program_commands_to_devices(
     const std::vector<Device*>& devices,
     ProgramCommandSequence& program_cmd_seq,
     bool stall_first,
     bool stall_before_program) {
     if (host_transfer_stats_->enabled() && !devices.empty()) {
-        const auto target = this->get_target_device_type();
-        if (target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule) {
-            host_transfer_stats_->add_bytes(
-                HostTransferCategory::ProgramConfigFastDispatch,
-                devices.size() * program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true));
-        }
+        this->add_program_config_bytes(
+            devices.size() * program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true));
     }
     if (devices.size() > 1) {
         const auto size = program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true);
@@ -1525,7 +1672,8 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     bool stall_first,
     bool stall_before_program,
     const PerDeviceRuntimeArgs& per_device_runtime_args,
-    const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved) {
+    const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
+    bool fan_out) {
     static thread_local std::vector<std::pair<uint32_t, Device*>> local_devices;  // (coordinate index, device)
     local_devices.clear();
     // The mesh device caches the range's local devices in range order: when all are local, the index is the position.
@@ -1553,6 +1701,17 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
             host_transfer_stats_->add_bytes(
                 HostTransferCategory::ProgramConfigFastDispatch, local_devices.size() * size);
         }
+    }
+    if (fan_out) {
+        for (const auto& [coord_index, device] : local_devices) {
+            program_writes_.push_back(ProgramWrite{
+                .device = device,
+                .program_cmd_seq = &program_cmd_seq,
+                .resolved = &resolved,
+                .coord_index = coord_index});
+            program_write_device_ids_.push_back(device->id());
+        }
+        return;
     }
     static thread_local std::vector<RtaPatch> patches;
     if (local_devices.size() > 1 && size <= program_cmd_seq.ctx->dispatch_mem_map().max_prefetch_command_size()) {
@@ -1605,16 +1764,16 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
     uint32_t expected_num_workers_completed,
     bool mcast_go_signals,
     uint32_t go_ring_slot,
-    const program_dispatch::ProgramDispatchMetadata& dispatch_md) {
-    // The config-buffer manager is mesh-global. Covered devices receive this stall through their program sequence;
-    // unused devices must receive it here before a later workload can overwrite the globally freed ring region.
-    std::optional<uint32_t> config_ring_sync_count;
-    if (dispatch_md.stall_first || dispatch_md.stall_before_program) {
-        config_ring_sync_count = dispatch_md.sync_count;
-    }
-
+    const program_dispatch::ProgramDispatchMetadata& dispatch_md,
+    bool fan_out) {
+    const std::optional<uint32_t> sync_count = config_ring_sync_count(dispatch_md);
     for (auto& device : mesh_device_->impl().get_devices()) {
         if (!chip_ids_in_workload.contains(device->id())) {
+            if (fan_out) {
+                program_writes_.push_back(ProgramWrite{.device = device});
+                program_write_device_ids_.push_back(device->id());
+                continue;
+            }
             write_go_signal_sequence(
                 host_cq(*device, id_),
                 mesh_device_,
@@ -1623,7 +1782,7 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
                 mcast_go_signals,
                 go_ring_slot,
                 dispatch_md,
-                config_ring_sync_count);
+                sync_count);
         }
     }
 }
@@ -1814,14 +1973,18 @@ void FDMeshCommandQueue::submit_replay_buffer(
         buffer.num_pages(),
         buffer.address());
 
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        trace_dispatch::issue_trace_commands(
-            mesh_device_,
-            host_cq(*device, id_),
-            dispatch_md,
-            expected_num_workers_completed_,
-            cq_shared_state_->worker_launch_message_buffer_state);
-    }
+    for_each_device(
+        *dispatch_thread_pool_,
+        mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out(),
+        mesh_device_->impl().get_devices(),
+        [&](Device& device) {
+            trace_dispatch::issue_trace_commands(
+                mesh_device_,
+                host_cq(device, id_),
+                dispatch_md,
+                expected_num_workers_completed_,
+                cq_shared_state_->worker_launch_message_buffer_state);
+        });
 
     // The replayed exec buffer bypasses normal host cache tracking, so subsequent program enqueues must start from an
     // empty host-side view of the prefetcher cache.
