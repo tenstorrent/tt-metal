@@ -13,6 +13,6 @@ Tensor untilize_with_unpadding(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     bool use_multicore = true,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
-    bool runtime_shapes = false);
+    bool runtime_rows = false);
 
 }  // namespace ttnn
