@@ -87,4 +87,10 @@ struct datacopy_modifiers
     bool straight = true;
 };
 
+// transpose_dest(d): each tile of a Dest tensor transposed in place. No modifiers yet (1.0's inner-face-only form,
+// transpose_of_faces = false, is not ported).
+struct transpose_modifiers
+{
+};
+
 } // namespace llk
