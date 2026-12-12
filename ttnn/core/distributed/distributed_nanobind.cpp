@@ -40,7 +40,6 @@
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
-#include <internal/metal_context.hpp>
 #include <tt_stl/assert.hpp>
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
@@ -49,7 +48,6 @@
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "distribution_mode.hpp"
 #include "tt_run/mpi_rank_control.hpp"
-#include <internal/rank_process.hpp>
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -1253,7 +1251,8 @@ void py_module(nb::module_& mod) {
             using tt::tt_metal::internal::RankSignals;
             const auto signals =
                 DistributedContext::is_initialized() ? RankSignals::StopAndNotify : RankSignals::StopOnly;
-            tt::tt_metal::internal::register_rank_handlers(signals, python_handles_stop);
+            tt::tt_metal::internal::register_handlers(
+                {.rank_signals = signals, .owner_handles_stop = python_handles_stop});
         },
         nb::arg("python_handles_stop") = false,
         "Reattach existing native rank handlers after Python configures its peer-exit hook.");
