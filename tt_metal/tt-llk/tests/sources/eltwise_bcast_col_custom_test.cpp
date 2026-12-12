@@ -24,6 +24,10 @@ std::uint32_t math_sync_tile_dst_index = 0;
 //
 // A dest section holds BLOCK_RT_DIM tile rows of ct_dim tiles (num_tiles_in_block = BLOCK_RT_DIM *
 // ct_dim), as SDPA's sub block does: row r reads srcB tile r and writes dest slots from r * ct_dim.
+//
+// COMPENSATED swaps the math pair for LayerNorm Welford's cancellation-resistant subtraction
+// (input - anchor) + (anchor - mean); the unpack is the same. REINIT_PER_BLOCK repeats the unpack
+// and math inits once per dest section inside TILE_LOOP, as production re-inits per block.
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -98,6 +102,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
+                    }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
                         _llk_unpack_AB_sub_bcast_col_custom_(
@@ -116,6 +124,30 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_common.h"
+
+inline void bcast_col_math_init(const std::uint32_t num_faces)
+{
+    if constexpr (COMPENSATED)
+    {
+        _llk_math_sub_bcast_cols_compensated_init_();
+    }
+    else
+    {
+        _llk_math_eltwise_binary_init_custom_wrapper_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(num_faces);
+    }
+}
+
+inline void bcast_col_math_row(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape, const std::uint32_t dst_index)
+{
+    if constexpr (COMPENSATED)
+    {
+        _llk_math_sub_bcast_cols_compensated_(ct_dim, tensor_shape, dst_index);
+    }
+    else
+    {
+        _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(ct_dim, tensor_shape, dst_index);
+    }
+}
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -149,7 +181,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // init must restore the operand-driven state so denormal SrcB flushes.
             math::_configure_preserve_zero_flag_state_();
         }
-        _llk_math_eltwise_binary_init_custom_wrapper_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(test_num_faces);
+        bcast_col_math_init(test_num_faces);
         PROFILER_SYNC();
     }
     {
@@ -182,6 +214,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        bcast_col_math_init(test_num_faces);
+                    }
                     // MATH_ISOLATE runs the block without the Dest handshake with the idle pack.
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -189,7 +225,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(ct_dim, tensor_shape, row * ct_dim);
+                        bcast_col_math_row(ct_dim, tensor_shape, row * ct_dim);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
