@@ -157,6 +157,22 @@ class VisionTransformer(LightweightModule):
         Returns:
             ttnn.Tensor: Output tensor
         """
+        # The input is padded past unpadded_seq_len; HF attends only over the image's own patches, so the padded keys
+        # are masked out (an unmasked pad visibly degrades the embeddings, e.g. cos 0.86 at 3328 -> 4096 patches).
+        seq_len = x.shape[-2]
+        attn_mask = None
+        if self.args.vision_mask_padding and seq_len > unpadded_seq_len:
+            mask = torch.zeros(1, 1, seq_len, seq_len)
+            mask[..., unpadded_seq_len:] = -1e9
+            attn_mask = ttnn.from_torch(
+                mask,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.args.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.args.mesh_device),
+            )
+
         # Forward through each block
         deepstack_feature_list = []
         for i, block in enumerate(self.blocks):
@@ -164,10 +180,14 @@ class VisionTransformer(LightweightModule):
             x = block(
                 x,
                 rot_mats=rot_mats,
+                attn_mask=attn_mask,
             )
             if i in self.deepstack_visual_indices:
                 idx = self.deepstack_visual_indices.index(i)
                 deepstack_feature_list.append(self.deepstack_merger_list[idx](x[:, :, :unpadded_seq_len, :]))
+
+        if attn_mask is not None:
+            ttnn.deallocate(attn_mask)
 
         # Merge patches - first remove any sequence length padding
         x = x[:, :, :unpadded_seq_len, :]
@@ -229,6 +249,103 @@ class DropInVisionTransformer(torch.nn.Module):
     def spatial_merge_size(self):
         return self.model_args.hf_config.vision_config.spatial_merge_size
 
+    @staticmethod
+    def padded_seq_len(unpadded_seq_len):
+        """Patch-sequence length the tower runs at (divisible by 2048, as tt_transformers' attention prefill needs)."""
+        return ((unpadded_seq_len // 2048) + 1) * 2048
+
+    def _encode_image(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        """One image (grid_thw [1, 3]) through the tower. Returns the merged embeddings [n, out_hidden_size] and the
+        deepstack features (list of [n, out_hidden_size]), replicated on every device of the mesh.
+
+        HF's vision attention is block-diagonal per image (cu_seqlens); the tt attention is full attention over its
+        input, so images are encoded one at a time."""
+        unpadded_seq_len = (grid_thw[:, 1] * grid_thw[:, 2]).sum().item()
+        seq_len = self.padded_seq_len(unpadded_seq_len)
+
+        # Preprocessing from reference/functional: rotary cos/sin for the patch positions
+        _, position_embeddings = qwen3_vision_transformer_preprocess(
+            seq_len=unpadded_seq_len,
+            grid_thw=grid_thw,
+            head_dim=self.model_args.head_dim,
+            spatial_merge_size=self.model_args.hf_config.vision_config.spatial_merge_size,
+        )
+
+        # Patch embedding and position embedding on host with the reference model
+        with torch.no_grad():
+            patch_input = self.reference_model.patch_embed(pixel_values.to(self.reference_model.dtype))
+            patch_input = patch_input + self.reference_model.fast_pos_embed_interpolate(grid_thw)
+
+        # Rotary embeddings, padded with the identity rotation (cos = 1, sin = 0)
+        cos_orig, sin_orig = convert_rope_style_hf_to_meta(*position_embeddings)
+        pad = seq_len - unpadded_seq_len
+        rot_mats = [
+            ttnn.from_torch(
+                torch.nn.functional.pad(t, (0, 0, 0, pad), value=v).unsqueeze(0).unsqueeze(0),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.model_args.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
+            )
+            for t, v in ((cos_orig, 1), (sin_orig, 0))
+        ]
+
+        tt_input = self.tt_model.prepare_input(patch_input, seq_len)
+        tt_out, deepstack_visual_embeds = self.tt_model(
+            tt_input,
+            unpadded_seq_len=unpadded_seq_len,
+            rot_mats=rot_mats,
+        )
+        ttnn.deallocate(tt_input)
+        for t in rot_mats:
+            ttnn.deallocate(t)
+
+        # Output shape from TT is [1, B=1, S, H_out_padded]: slice H and squeeze the batch dims
+        out_hidden_size = self.model_args.hf_config.vision_config.out_hidden_size
+        final_output = ttnn.reshape(tt_out[:, 0:1, :, :out_hidden_size], (-1, out_hidden_size))
+        _free_unless_aliased(tt_out, final_output)
+        deepstack_output = [
+            ttnn.reshape(d[:, 0:1, :, :out_hidden_size], (-1, out_hidden_size)) for d in deepstack_visual_embeds
+        ]
+        for src, out in zip(deepstack_visual_embeds, deepstack_output):
+            _free_unless_aliased(src, out)
+
+        if self.debug:
+            logger.info(f"DropInVisionTransformer: Debug enabled, running reference model...")
+            reference_output, _ = self.reference_model.forward(pixel_values, grid_thw)
+            _, pcc = comp_pcc(reference_output, final_output)
+            logger.info(f"DropInVisionTransformer: PCC to reference model: {pcc}")
+        return final_output, deepstack_output
+
+    def _encode_images(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        """Per-image _encode_image over grid_thw [num_images, 3]; yields (embeds, deepstack) per image."""
+        if grid_thw.dim() == 1:
+            grid_thw = grid_thw.unsqueeze(0)
+        offset = 0
+        for g in grid_thw:
+            n = int(g.prod())
+            yield self._encode_image(pixel_values[offset : offset + n], g.unsqueeze(0))
+            offset += n
+
+    def _shard_and_concat(self, per_image):
+        """Images' replicated outputs -> one output fractured over the mesh (mesh_partition on dim 1), concatenated
+        over images on dim 0, plus the deepstack features likewise."""
+        final_outputs, deepstack_lists = [], [[] for _ in self.deepstack_visual_indexes]
+        for final_output, deepstack_output in per_image:
+            final_outputs.append(_mesh_partition_and_free(final_output, 1))
+            for i, d in enumerate(deepstack_output):
+                deepstack_lists[i].append(_mesh_partition_and_free(d, 1))
+
+        def concat(parts):
+            if len(parts) == 1:
+                return parts[0]
+            out = ttnn.concat(parts, dim=0)
+            for t in parts:
+                ttnn.deallocate(t)
+            return out
+
+        return concat(final_outputs), [concat(parts) for parts in deepstack_lists]
+
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """
         Forward pass mimicking the Qwen2_5_VisionTransformerPretrainedModel interface.
@@ -240,131 +357,16 @@ class DropInVisionTransformer(torch.nn.Module):
                                      Shape [num_images_or_videos, 3].
 
         Returns:
-            torch.Tensor: Output tensor matching the reference model's output shape [total_seq_len, out_hidden_size].
+            Tuple[ttnn.Tensor, List[ttnn.Tensor]]: embeddings [total_seq_len, out_hidden_size] and deepstack features,
+            fractured over the mesh on the hidden dim.
         """
-        # process pixel_values for each image/video separately
-        all_pixel_values = pixel_values
-        all_grid_thw = grid_thw
-        final_outputs = []
-        deepstack_visual_embeds_list = [None] * len(self.deepstack_visual_indexes)
         # todo)) refactor this code to leverage tt-mesh's ttnn.ShardTensorToMesh(mesh_device, dim=batch_size_dim) for data parallelism
-        for grid_thw in all_grid_thw:
-            # --- pick out the pixel_values for this users' images (grid_thw.prod() pixels) ---
-            pixel_values = all_pixel_values[: grid_thw.prod(), :]
-            all_pixel_values = all_pixel_values[grid_thw.prod() :, :]
-            # --- Preprocessing ---
-            # 1. Calculate total unpadded sequence length
-            grid_thw = grid_thw.unsqueeze(0)
-            unpadded_seq_len = (grid_thw[:, 1] * grid_thw[:, 2]).sum().item()
-            # Calculate padded sequence length (divisible by 2048) required by models/tt_transformers/tt/attention.py::forward_prefill
-            seq_len = ((unpadded_seq_len // 2048) + 1) * 2048
-
-            # 2. Use preprocessing function from reference/functional to get indices and embeddings
-            cu_seqlens, position_embeddings = qwen3_vision_transformer_preprocess(
-                seq_len=unpadded_seq_len,
-                grid_thw=grid_thw,
-                head_dim=self.model_args.head_dim,
-                spatial_merge_size=self.model_args.hf_config.vision_config.spatial_merge_size,
-            )
-
-            # 3. Use reference model's patch embedding
-            patch_input = self.reference_model.patch_embed(pixel_values)
-            pos_embeds = self.reference_model.fast_pos_embed_interpolate(grid_thw)
-            patch_input = patch_input + pos_embeds
-
-            # 4. Prepare rotational embeddings (cos, sin) -> pad -> convert to TT tensors
-            cos_orig, sin_orig = position_embeddings
-            cos_orig, sin_orig = convert_rope_style_hf_to_meta(cos_orig, sin_orig)
-            # pad sequence length with cos = 1, sin = 0 (identity rotation)
-            cos_padded = (
-                torch.nn.functional.pad(cos_orig, (0, 0, 0, seq_len - unpadded_seq_len), value=1)
-                .unsqueeze(0)
-                .unsqueeze(0)
-            )
-            sin_padded = (
-                torch.nn.functional.pad(sin_orig, (0, 0, 0, seq_len - unpadded_seq_len), value=0)
-                .unsqueeze(0)
-                .unsqueeze(0)
-            )
-            # Convert to TT tensors on the mesh device
-            cos = ttnn.from_torch(
-                cos_padded,
-                dtype=ttnn.bfloat16,  # Use bfloat16 for RoPE
-                layout=ttnn.TILE_LAYOUT,
-                device=self.model_args.mesh_device,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
-            )
-            sin = ttnn.from_torch(
-                sin_padded,
-                dtype=ttnn.bfloat16,  # Use bfloat16 for RoPE
-                layout=ttnn.TILE_LAYOUT,
-                device=self.model_args.mesh_device,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
-            )
-            rot_mats = [cos, sin]
-
-            # 5. Prepare input tensor for the TT model using window_index
-            tt_input = self.tt_model.prepare_input(patch_input, seq_len)
-
-            # --- TT Model Execution ---
-            tt_out, deepstack_visual_embeds = self.tt_model(
-                tt_input,
-                unpadded_seq_len=unpadded_seq_len,
-                rot_mats=rot_mats,  # Use rot_mats generated in this forward pass
-            )
-
-            # deallocate device tensors that are not needed by decode
-            ttnn.deallocate(tt_input)
-            ttnn.deallocate(cos)
-            ttnn.deallocate(sin)
-            ttnn.deallocate(rot_mats[0])
-            ttnn.deallocate(rot_mats[1])
-
-            # --- Postprocessing ---
-            # 1. Extract the relevant output part and adjust shape (matching test logic)
-            out_hidden_size = self.model_args.hf_config.vision_config.out_hidden_size
-            # Output shape from TT is [1, B=1, S, H_out_padded], slice H and squeeze B, batch dims
-            final_output = ttnn.reshape(tt_out[:, 0:1, :, :out_hidden_size], (-1, out_hidden_size))
-            _free_unless_aliased(tt_out, final_output)
-            deepstack_visual_embeds_output = [
-                ttnn.reshape(deepstack_visual_embeds[i][:, 0:1, :, :out_hidden_size], (-1, out_hidden_size))
-                for i in range(len(deepstack_visual_embeds))
-            ]
-            for src, out in zip(deepstack_visual_embeds, deepstack_visual_embeds_output):
-                _free_unless_aliased(src, out)
-
-            if self.debug:
-                logger.info(f"DropInVisionTransformer: Debug enabled, running reference model...")
-                reference_output, deepstack_ref = self.reference_model.forward(pixel_values, grid_thw)
-                _, pcc = comp_pcc(reference_output, final_output)
-                logger.info(f"DropInVisionTransformer: PCC to reference model: {pcc}")
-
-            # 2. Convert the output to the desired tensor sharding format
-            # TODO: Modify this once we implement TP+DP to use just convert to desired output sharding
-            final_output_sharded = _mesh_partition_and_free(final_output, 1)
-            deepstack_visual_embeds_sharded = [
-                _mesh_partition_and_free(deepstack_visual_embeds_output[i], 1)
-                for i in range(len(deepstack_visual_embeds_output))
-            ]
-
-            # 3. Aggregate in batched users list
-            final_outputs.append(final_output_sharded)
-            for i in range(len(deepstack_visual_embeds_list)):
-                if deepstack_visual_embeds_list[i] is None:
-                    deepstack_visual_embeds_list[i] = [deepstack_visual_embeds_sharded[i]]
-                else:
-                    deepstack_visual_embeds_list[i].append(deepstack_visual_embeds_sharded[i])
-
-        # concatenate all the outputs
-        tt_out = ttnn.concat(final_outputs, dim=0)
-        for i in range(len(deepstack_visual_embeds_list)):
-            deepstack_visual_embeds_list[i] = ttnn.concat(deepstack_visual_embeds_list[i], dim=0)
-        return tt_out, deepstack_visual_embeds_list
+        return self._shard_and_concat(self._encode_images(pixel_values, grid_thw))
 
     def forward_single_user(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass for a single user's image data. Avoids concat operations by processing
-        one user at a time.
+        Forward pass for a single user's image data. Each image is encoded on its own (HF attention never crosses
+        images), then the outputs are concatenated.
 
         Args:
             pixel_values (torch.Tensor): Input pixel values for a single user.
@@ -376,100 +378,20 @@ class DropInVisionTransformer(torch.nn.Module):
             Tuple[ttnn.Tensor, List[ttnn.Tensor]]: Output embeddings and deepstack visual embeddings
                                                    for this single user.
         """
-        # Ensure grid_thw has batch dimension
-        if grid_thw.dim() == 1:
-            grid_thw = grid_thw.unsqueeze(0)
+        return self._shard_and_concat(self._encode_images(pixel_values, grid_thw))
 
-        # For single user, we process all their images together
-        # Calculate total unpadded sequence length across all images for this user
-        unpadded_seq_len = (grid_thw[:, 1] * grid_thw[:, 2]).sum().item()
-        # Calculate padded sequence length (divisible by 2048)
-        seq_len = ((unpadded_seq_len // 2048) + 1) * 2048
-
-        # Use preprocessing function from reference/functional to get indices and embeddings
-        cu_seqlens, position_embeddings = qwen3_vision_transformer_preprocess(
-            seq_len=unpadded_seq_len,
-            grid_thw=grid_thw,
-            head_dim=self.model_args.head_dim,
-            spatial_merge_size=self.model_args.hf_config.vision_config.spatial_merge_size,
-        )
-
-        # Use reference model's patch embedding
-        patch_input = self.reference_model.patch_embed(pixel_values)
-        pos_embeds = self.reference_model.fast_pos_embed_interpolate(grid_thw)
-        patch_input = patch_input + pos_embeds
-
-        # Prepare rotational embeddings (cos, sin) -> pad -> convert to TT tensors
-        cos_orig, sin_orig = position_embeddings
-        cos_orig, sin_orig = convert_rope_style_hf_to_meta(cos_orig, sin_orig)
-        # pad sequence length with cos = 1, sin = 0 (identity rotation)
-        cos_padded = (
-            torch.nn.functional.pad(cos_orig, (0, 0, 0, seq_len - unpadded_seq_len), value=1).unsqueeze(0).unsqueeze(0)
-        )
-        sin_padded = (
-            torch.nn.functional.pad(sin_orig, (0, 0, 0, seq_len - unpadded_seq_len), value=0).unsqueeze(0).unsqueeze(0)
-        )
-        # Convert to TT tensors on the mesh device
-        cos = ttnn.from_torch(
-            cos_padded,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.model_args.mesh_device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
-        )
-        sin = ttnn.from_torch(
-            sin_padded,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.model_args.mesh_device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.model_args.mesh_device),
-        )
-        rot_mats = [cos, sin]
-
-        # Prepare input tensor for the TT model
-        tt_input = self.tt_model.prepare_input(patch_input, seq_len)
-
-        # TT Model Execution
-        tt_out, deepstack_visual_embeds = self.tt_model(
-            tt_input,
-            unpadded_seq_len=unpadded_seq_len,
-            rot_mats=rot_mats,
-        )
-
-        # Deallocate device tensors that are not needed
-        ttnn.deallocate(tt_input)
-        ttnn.deallocate(cos)
-        ttnn.deallocate(sin)
-        ttnn.deallocate(rot_mats[0])
-        ttnn.deallocate(rot_mats[1])
-
-        # Postprocessing - extract relevant output and adjust shape
-        out_hidden_size = self.model_args.hf_config.vision_config.out_hidden_size
-        final_output = ttnn.reshape(tt_out[:, 0:1, :, :out_hidden_size], (-1, out_hidden_size))
-        _free_unless_aliased(tt_out, final_output)
-
-        deepstack_visual_embeds_output = [
-            ttnn.reshape(deepstack_visual_embeds[i][:, 0:1, :, :out_hidden_size], (-1, out_hidden_size))
-            for i in range(len(deepstack_visual_embeds))
-        ]
-        for src, out in zip(deepstack_visual_embeds, deepstack_visual_embeds_output):
-            _free_unless_aliased(src, out)
-
-        if self.debug:
-            logger.info(f"DropInVisionTransformer: Debug enabled, running reference model...")
-            reference_output, deepstack_ref = self.reference_model.forward(pixel_values, grid_thw)
-            _, pcc = comp_pcc(reference_output, final_output)
-            logger.info(f"DropInVisionTransformer: PCC to reference model: {pcc}")
-
-        # Convert the output to the desired tensor sharding format
-        final_output_sharded = _mesh_partition_and_free(final_output, 1)
-
-        deepstack_visual_embeds_sharded = [
-            _mesh_partition_and_free(deepstack_visual_embeds_output[i], 1)
-            for i in range(len(deepstack_visual_embeds_output))
-        ]
-
-        return final_output_sharded, deepstack_visual_embeds_sharded
+    def forward_to_host(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        """As forward_single_user, read back to host (one device's copy, float32): embeddings [N, out_hidden_size]
+        and the deepstack features [N, out_hidden_size] each. For a host that splices the image rows itself."""
+        embeds, deepstack = [], None
+        for final_output, deepstack_output in self._encode_images(pixel_values, grid_thw):
+            host = []
+            for t in [final_output] + deepstack_output:
+                host.append(ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float())
+                ttnn.deallocate(t)
+            embeds.append(host[0])
+            deepstack = [[d] for d in host[1:]] if deepstack is None else [a + [d] for a, d in zip(deepstack, host[1:])]
+        return torch.cat(embeds, 0), [torch.cat(d, 0) for d in deepstack or []]
 
 
 class Transformer(TTTransformer):
