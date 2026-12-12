@@ -140,18 +140,56 @@ inline void SfpuSrcsOpBase<Op, 2>::unpack(
 
 template <typename Op>
 inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
+    constexpr std::uint32_t slices = static_cast<std::uint32_t>(Op::Layout::slices);
+
+    if (num_tiles == 0) {
+        return;
+    }
+
+    // The unpack of slice g + ahead is issued while slice g is processed. A split_release op (load() / op_store())
+    // frees the SrcS read bank in load(), so its unpack runs two slices ahead (two banks); other ops run one ahead.
+    // g runs over num_tiles * slices.
+    constexpr std::uint32_t ahead = Op::split_release ? 2 : 1;
+    if constexpr (Op::split_release) {
+        static_assert(
+            Op::hw_clears_valids,
+            "split_release ops release the SrcS banks themselves (SFPLOAD done bit, SFPNOP after the stores)");
+        static_assert(slices >= 2, "the prologue unpacks slices 0 and 1 of tile 0");
+    }
+    const std::uint32_t total = num_tiles * slices;
+
+    // Prologue: the first `ahead` slices of tile 0.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, 0);
+    _llk_unpack_srcs_binary_();  // g = 0
+    if constexpr (ahead == 2) {
+        _llk_unpack_srcs_binary_();  // g = 1, same tile (slices >= 2)
+    }
+
+    std::uint32_t g = 0;
     for (std::uint32_t tile = 0; tile < num_tiles; ++tile) {
-        const std::uint32_t l1_tile_idx = tile * Op::Layout::slices;
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, l1_tile_idx);
-
         // Pack before SFPU: the SFPU loop clogs the instruction buffer and hangs if pack comes after.
-        _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, l1_tile_idx);  // dvalid for SFPU to write
+        _llk_pack_srcs_<1 /*INSTRN_COUNT*/>(trisc::BFD_ID_PACK1, tile * slices);  // dvalid for SFPU to write
 
-        for (int slice = 0; slice < Op::Layout::slices; slice++) {
-            _llk_unpack_srcs_binary_();
-            Op::calculate();
-            if constexpr (!Op::hw_clears_valids) {
-                _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
+        for (std::uint32_t slice = 0; slice < slices; slice++, g++) {
+            if constexpr (Op::split_release) {
+                Op::load();
+            }
+            if (g + ahead < total) {
+                if ((g + ahead) % slices == 0) {
+                    // Slice 0 of the next tile; follows the last UNPACR2 of the previous tile in order, so it cannot
+                    // retarget it.
+                    TT_SET_SRC_TILE_FACE_ROW_IDX(
+                        p_set_inc_sel::TILE_SEL, p_unpacr::UNP_S, ((g + ahead) / slices) * slices);
+                }
+                _llk_unpack_srcs_binary_();  // slice g + ahead
+            }
+            if constexpr (Op::split_release) {
+                Op::op_store();
+            } else {
+                Op::calculate();
+                if constexpr (!Op::hw_clears_valids) {
+                    _llk_math_eltwise_sfpu_srcs_clear_vlds_<true /*SRCS_RD_DONE*/, true /*SRCS_WR_DONE*/>();
+                }
             }
         }
     }

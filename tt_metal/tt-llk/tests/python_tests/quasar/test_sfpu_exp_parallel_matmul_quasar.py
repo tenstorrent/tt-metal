@@ -81,7 +81,9 @@ PERF_DIMENSION_PROFILE = DIMENSION_PROFILES[1]
 
 # ttsim has no SFPLOADMACRO, so under --disable-sfploadmacro only the SFPI implementation is built.
 LOADMACRO_AVAILABLE = os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") != "1"
-ALL_SFPU_IMPLS = tuple(SfpuImpl) if LOADMACRO_AVAILABLE else (SfpuImpl.Sfpi,)
+ALL_SFPU_IMPLS = (
+    (SfpuImpl.Sfpi, SfpuImpl.LoadMacro) if LOADMACRO_AVAILABLE else (SfpuImpl.Sfpi,)
+)
 
 
 def _matmul_output_fits_dest(
