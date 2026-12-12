@@ -41,6 +41,9 @@ enum class VecFunction : std::uint16_t
     // vec_welford's two steps (compute_api/vec_welford.h): their own OpApi and walk, the driver's configure.
     Welford,         // fold each row of tiles into a running mean / M2 per column
     WelfordFinalize, // mean and M2 / n into row 0
+    // vec_typecast's conversions (resolver/vec_typecast.h picks one from the format pair; no vec_ call names them):
+    TypecastFp16b, // a float in a 32-bit Dest rounded to bf16, nearest even, the low half cleared
+    TypecastUInt8, // a float in a 32-bit Dest to its integer part, wrapped to 8 bits, as a 32-bit integer
 };
 
 // Which of a function's algorithms runs. Every function has Exact; the Resolver says which others it has.

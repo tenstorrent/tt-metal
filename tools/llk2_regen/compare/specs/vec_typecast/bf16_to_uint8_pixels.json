@@ -1,0 +1,64 @@
+{
+ "name": "vec_typecast_bf16_to_uint8_pixels",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "uniform",
+   "params": {
+    "lo": 0.0,
+    "hi": 256.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm",
+     "nan"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "uint8"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_typecast.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32"
+  },
+  "named_compile_args": {
+   "in_dtype": 5,
+   "out_dtype": 30
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_typecast_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 30
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1"
+  }
+ },
+ "golden": "(torch.where(torch.isfinite(x0) & (x0.abs() < 2.0**31), x0, torch.zeros_like(x0)).trunc().to(torch.int64) & 255).to(torch.uint8)",
+ "tolerance_class": "data_movement"
+}

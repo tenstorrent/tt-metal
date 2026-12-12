@@ -67,6 +67,7 @@
 #include "llk_lib/vec/silu.h"
 #include "llk_lib/vec/square.h"
 #include "llk_lib/vec/trig.h"
+#include "llk_lib/vec/typecast.h"
 
 namespace llk::llk_lib
 {

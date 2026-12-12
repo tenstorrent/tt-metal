@@ -1,0 +1,65 @@
+{
+ "name": "vec_typecast_neg_fp32_to_bf16_doubled",
+ "pattern": "eltwise",
+ "seed": 37,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "float32",
+   "dist": "normal",
+   "params": {
+    "mean": 0.0,
+    "std": 100.0
+   },
+   "special": {
+    "fraction": 0.004,
+    "values": [
+     "zero",
+     "-zero",
+     "inf",
+     "-inf",
+     "max",
+     "-max",
+     "denorm",
+     "nan"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": true
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_typecast.cpp",
+  "unpack_to_dest_mode": {
+   "0": "UnpackToDestFp32"
+  },
+  "named_compile_args": {
+   "in_dtype": 0,
+   "out_dtype": 5
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/vec_typecast_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 0,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "1",
+   "NEG_DOUBLE": "1"
+  }
+ },
+ "golden": "x0.to(torch.bfloat16)",
+ "tolerance_class": "data_movement"
+}
