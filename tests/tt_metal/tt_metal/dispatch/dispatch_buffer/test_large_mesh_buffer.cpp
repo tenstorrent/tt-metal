@@ -189,7 +189,7 @@ void read_back_and_check(
             dst[i].assign(src.size(), 0);
             output_shards.emplace_back(ShardDataTransfer{coords[first + i]}.host_data(dst[i].data()));
         }
-        mesh_device.mesh_command_queue().enqueue_read_shards(output_shards, mesh_buffer, true);
+        mesh_device.mesh_command_queue(0).enqueue_read_shards(output_shards, mesh_buffer, true);
 
         for (size_t i = 0; i < count; ++i) {
             const MeshCoordinate& coord = coords[first + i];
@@ -261,7 +261,7 @@ TEST_P(InterleavedMeshBufferTestSuite, NIGHTLY_DRAMReadback) {
             distributed::ShardDataTransfer{coord}.host_data(const_cast<ElementType*>(src.data())));
     }
 
-    mesh_device_->mesh_command_queue().enqueue_write_shards(mesh_buffer, input_shards, false);
+    mesh_device_->mesh_command_queue(0).enqueue_write_shards(mesh_buffer, input_shards, false);
     read_back_and_check(*mesh_device_, mesh_buffer, src);
 }
 
@@ -511,7 +511,7 @@ TEST_P(ShardedMeshBufferTestSuite, NIGHTLY_DRAMReadback) {
             distributed::ShardDataTransfer{coord}.host_data(const_cast<ElementType*>(src.data())));
     }
 
-    mesh_device_->mesh_command_queue().enqueue_write_shards(mesh_buffer, input_shards, false);
+    mesh_device_->mesh_command_queue(0).enqueue_write_shards(mesh_buffer, input_shards, false);
     read_back_and_check(*mesh_device_, mesh_buffer, src);
 }
 

@@ -18,7 +18,11 @@ from unittest import mock
 import pandas as pd
 import pytest
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
+    PerfRunType,
+)
 from helpers.metrics import export_counters
 from helpers.perf.core import COUNT_INIT, COUNT_TILE_LOOP, combine_perf_reports
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -30,7 +34,9 @@ pytestmark = pytest.mark.skipif(
     reason="the fuser modules bind to CHIP_ARCH at import; run under CHIP_ARCH=quasar",
 )
 
-RUN_TYPES = PERF_RUN_TYPES_QUASAR[0]
+# Quasar runs the SFPU on TRISC3, so its fused perf runs also measure SFPU_ISOLATE.
+RUN_TYPES = PERF_RUN_TYPES_QUASAR_4_TRISC[0]
+NON_QUASAR_RUN_TYPES = PERF_RUN_TYPES_QUASAR[0]
 ZONE_NAMES = ["INIT", "TILE_LOOP"]
 BANKS = ["INSTRN_THREAD", "FPU", "TDMA_UNPACK", "TDMA_PACK"]
 SESSION = "fc-session"
@@ -119,10 +125,7 @@ def test_counter_scopes_match_on_all_four_threads(sandbox, name, stage_count, ru
         for thread, source in sources.items():
             assert scope_sequence(source) == expected, (thread, counted_stage)
 
-        assert "ZONE_SCOPED" not in sources["sfpu"]
-        assert "PROFILER_SYNC" not in sources["sfpu"]
-
-        for thread in ("unpack", "math", "pack"):
+        for thread in ("unpack", "math", "pack", "sfpu"):
             source = sources[thread]
             zones = SCOPE_THEN_ZONE.findall(source)
             # the scope opens its own zone: same id, same name, right before ZONE_SCOPED
@@ -209,8 +212,7 @@ def test_functional_build_has_no_counter_scopes(sandbox):
         assert "MEASURE_PERF_COUNTERS" not in source
         assert "counters.h" not in source
         assert "PERF_RUN_TYPE" not in source
-    sfpu_body = sources["sfpu"].split("run_kernel(")[1]
-    assert sfpu_body.split("{", 1)[1].split("}", 1)[0].strip() == ""
+        assert "ZONE_SCOPED" not in source
 
 
 def test_other_architectures_open_no_counter_scope():
@@ -346,8 +348,8 @@ class Device:
         self.frames.setdefault(run_type, []).append(frame)
 
 
-def run_all_run_types(config, device, run_count=1):
-    for run_type in RUN_TYPES:
+def run_all_run_types(config, device, run_count=1, run_types=RUN_TYPES):
+    for run_type in run_types:
         config.run_perf_test(run_type, run_count, session_id=SESSION)
 
 
@@ -604,9 +606,9 @@ def test_counters_flag_changes_nothing_off_quasar(sandbox, monkeypatch, architec
     config = load_case("conv_two_stage")
     config.global_config.architecture = architecture
     device = Device(config, monkeypatch)
-    run_all_run_types(config, device, run_count=2)
+    run_all_run_types(config, device, run_count=2, run_types=NON_QUASAR_RUN_TYPES)
 
-    assert [b.stage for b in device.builds] == [1] * len(RUN_TYPES)
+    assert [b.stage for b in device.builds] == [1] * len(NON_QUASAR_RUN_TYPES)
     assert {x.counted_zones for x in device.launches} == {0}
     assert device.readouts == []
     # the timing report is still written: no counters part is waited for

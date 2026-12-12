@@ -47,7 +47,17 @@ void bind_strided_all_gather_minimal_matmul_async(nb::module_& mod) {
             * :attr:`memory_config_ag` (Optional[ttnn.MemoryConfig]): Memory configuration for the All Gather operation.
             * :attr:`memory_config_mm` (Optional[ttnn.MemoryConfig]): Memory configuration for the Matmul operation.
             * :attr:`transpose_a` (bool)
-            * :attr:`transpose_b` (bool)
+            * :attr:`gather_in1` (bool): Gather in1 instead of in0. `input_tensor` is then the whole in0, [1, 1, M, K],
+              and `weight_tensor` a shard of in1, [1, 1, K / n, N], sharded along K over `cluster_axis`. The op returns
+              in0 @ gathered(in1), [1, 1, M, N]. `dim` is passed as 3, as without the flag. `persistent_output_buffer`
+              is then the op's working buffer for the gather, [1, 1, N, K]; its contents are not a tensor to use
+              afterwards. Not supported with a bias, addcmul, SwiGLU, an activation or chunks. `config` is then read
+              with M and N exchanged: `M_block_size` and `subblock_h` count tiles of in1's N, `N_block_size` and
+              `subblock_w` tiles of in0's rows M, and the core grid is laid out for an N x M product. It needs
+              `read_local_slice_from_input=True`, `subblock_h >= subblock_w` or `subblock_h == 1`, a `K_block_size` of
+              at most the K tiles per device and, with one M block per core, one N block per core.
+            * :attr:`transpose_b` (bool): Only with `gather_in1`: `weight_tensor` holds the shard of in1 transposed,
+              [1, 1, N, K / n], sharded along K. The result is the same in0 @ gathered(in1).
             * :attr:`dtype` (Optional[DataType])
             * :attr:`program_config` (Optional[ttnn.MatmulProgramConfig])
             * :attr:`fused_activation` (Optional[str])
@@ -96,7 +106,9 @@ void bind_strided_all_gather_minimal_matmul_async(nb::module_& mod) {
         nb::arg("fused_ternary_scalar") = nb::none(),
         nb::arg("chunks") = 1,
         nb::arg("mm_signal_aggregator_mode") = nb::cast(ttnn::experimental::prim::MMSignalAggregatorMode::Auto),
-        nb::arg("fuse_swiglu") = false);
+        nb::arg("fuse_swiglu") = false,
+        nb::arg("gather_in1") = false,
+        nb::arg("transpose_b") = false);
 }
 
 }  // namespace ttnn::operations::experimental::ccl

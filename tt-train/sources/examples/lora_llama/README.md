@@ -39,10 +39,10 @@ layout tied embeddings (e.g. Llama 3.2 1B) can load into.
 
 `--mesh_shape` sets the device mesh, and `--dp_axis` / `--tp_axis` pick which of its axes
 data parallelism and tensor parallelism run over. For example, DDP over the 8 devices of a
-Wormhole Loud Box (T3K):
+LoudBox:
 
 ```bash
-export TT_MESH_GRAPH_DESC_PATH=/path/to/tt-metal/tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto
+export TT_MESH_GRAPH_DESC_PATH=/path/to/tt-metal/tt-train/configs/mgd/bh_1_8_line_line.textproto
 
 python3 ./sources/examples/lora_llama/train_lora_llama.py \
     -m ./configs/model_configs/tinyllama_bpe.yaml \

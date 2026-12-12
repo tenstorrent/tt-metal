@@ -27,7 +27,7 @@
 #include <tt_stl/fmt.hpp>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_flat_address_routing_table_generator.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tools/scaleout/factory_system_descriptor/utils.hpp"
@@ -42,7 +42,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-umd/types/xy_pair.hpp>
@@ -51,16 +51,16 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder_impl.hpp"
 #include "tt_metal/fabric/serialization/router_port_directions.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/fsd_host_filter.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
 #include "tt_metal/fabric/serialization/port_descriptor_serialization.hpp"
 #include "tt_metal/fabric/serialization/intermesh_connections_serialization.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -1625,6 +1625,43 @@ size_t ControlPlane::get_num_live_routing_planes(
     return this->router_port_directions_to_num_routing_planes_map_.at(fabric_node_id).at(routing_direction);
 }
 
+void ControlPlane::compute_domain_routing_plane_count() {
+    // the directions the plane trim covers: Z channels aren't trimmed, so they don't set the count
+    size_t local_min = std::numeric_limits<size_t>::max();
+    for (const auto& [fabric_node_id, directions] : this->router_port_directions_to_num_routing_planes_map_) {
+        for (const auto& [direction, count] : directions) {
+            if (direction == RoutingDirection::N || direction == RoutingDirection::S ||
+                direction == RoutingDirection::E || direction == RoutingDirection::W) {
+                local_min = std::min(local_min, count);
+            }
+        }
+    }
+    const auto& distributed_context = this->distributed_context_.get();
+    std::vector<size_t> mins(*distributed_context.size());
+    distributed_context.all_gather(
+        ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&local_min), sizeof(size_t)),
+        ttsl::as_writable_bytes(ttsl::Span<size_t>{mins.data(), mins.size()}));
+    distributed_context.barrier();
+    const size_t global_min = *std::min_element(mins.begin(), mins.end());
+    this->domain_routing_plane_count_ = global_min;
+    if (global_min == std::numeric_limits<size_t>::max()) {
+        log_info(tt::LogFabric, "routing planes: no router has an N/S/E/W port, so none is shared over the fabric");
+    } else {
+        log_info(tt::LogFabric, "routing planes: {} over the fabric", global_min);
+    }
+}
+
+std::optional<size_t> ControlPlane::get_domain_routing_plane_count() const {
+    TT_FATAL(
+        this->domain_routing_plane_count_ != 0,
+        "ControlPlane: no routing planes shared by every router (the fabric's live plane counts aren't set, or a "
+        "direction has none)");
+    if (this->domain_routing_plane_count_ == std::numeric_limits<size_t>::max()) {
+        return std::nullopt;
+    }
+    return this->domain_routing_plane_count_;
+}
+
 bool ControlPlane::fabric_uses_flat_addressing() const {
     if (this->logical_mesh_chip_id_to_physical_chip_id_mapping_.empty()) {
         return false;
@@ -1653,11 +1690,14 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
         auto routing_table = this->init_fabric_flat_address_routing_table_(src_node);
 
         for (const auto& [dst_node, dst_phys] : this->logical_mesh_chip_id_to_physical_chip_id_mapping_) {
-            // Index by physical chip ID — the kernel receives dst_dev_id as the physical chip ID.
-            const auto& entry = flat_addr_table[0][src_phys][dst_phys];
+            // Routing table slot is indexed by logical chip_id — that is what the kernel
+            // receives as dst_dev_id from the host construction path.
+            const uint32_t dst_slot = dst_node.chip_id;
+            const uint32_t flat_table_idx = dst_phys;
+            const auto& entry = flat_addr_table[0][src_phys][flat_table_idx];
             for (uint32_t x = 0; x < tt::tt_fabric::MAX_HORIZON_NOC_X; x++) {
                 for (uint32_t y = 0; y < tt::tt_fabric::MAX_HORIZON_NOC_Y; y++) {
-                    routing_table.flat_addr[0][dst_phys][x][y] = entry.flat_addr[x][y];
+                    routing_table.flat_addr[0][dst_slot][x][y] = entry.flat_addr[x][y];
                 }
             }
         }
@@ -1842,6 +1882,10 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
 
     // Live plane counts are final here, and identical on every rank, so the split is too.
     this->classify_unused_downed_after_plane_trim();
+    this->compute_domain_routing_plane_count();
+    if (this->fabric_context_) {
+        this->fabric_context_->keep_vc2_links_on_planes();
+    }
 
     this->convert_fabric_routing_table_to_chip_routing_table();
     // After this, router_port_directions_to_physical_eth_chan_map_, intra_mesh_routing_tables_,

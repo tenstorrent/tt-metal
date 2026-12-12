@@ -72,14 +72,15 @@ MODES = ("untraced", "traced")
 # on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg. Galaxy 4x4 subtorus: GLM-5.3 on the GLM
 # chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a subtorus-cabled Galaxy. GLM-5.3 Galaxy 4x4 and
 # K3.1 Galaxy 4x4 subtorus: estimates scaled from one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the
-# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy boxes' long entries with an indexer: full
-# layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
-# mode's dispatch / gather-only time from both builds run back to back on one Galaxy.
+# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy 4x4 boxes' long entries with an indexer:
+# full layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
+# mode's dispatch / gather-only time from both builds run back to back on one Galaxy. Galaxy: the mean of two CI runs on
+# different hosts.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.13, 1.76, 3.82, 3.49),
-        "glm_5_3": (2.37, 1.73, 4.08, 3.44),
-        "glm_5_3-no_indexer": (1.52, 1.11, 1.52, 1.16),
+        "kimi_k3_1": (2.17, 1.74, 4.03, 3.69),
+        "glm_5_3": (2.32, 1.73, 4.00, 3.54),
+        "glm_5_3-no_indexer": (1.48, 1.11, 1.50, 1.13),
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
@@ -110,16 +111,16 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.51, 1.93, 4.75, 4.05),
-        "L42-max": (2.51, 2.02, 6.01, 5.33),
+        "L58-median": (2.47, 1.95, 4.60, 4.09),
+        "L42-max": (2.57, 2.05, 5.90, 5.42),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (1.58, 1.19, 1.69, 1.23),
-        "L42-max": (1.65, 1.23, 2.34, 1.95),
+        "L58-median": (1.57, 1.16, 1.73, 1.28),
+        "L42-max": (1.68, 1.28, 2.41, 1.99),
     },
     "kimi_k3_1": {
-        "L31-median": (2.26, 1.96, 4.52, 4.16),
-        "L11-max": (2.38, 1.99, 5.06, 4.66),
+        "L31-median": (2.37, 1.99, 4.47, 4.13),
+        "L11-max": (2.35, 1.99, 4.95, 4.60),
     },
 }
 PERF_TARGETS_MS = {
