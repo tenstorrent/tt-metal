@@ -941,6 +941,7 @@ template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = fal
 inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1, const std::uint32_t k_steps = 1)
 {
     LLK_LAYOUT_PAD(0);
+    asm volatile("j 1f\n\t.space 16\n1:"); // trial: zero-work move of 16 B
     // Zero-flag leak guard. MVMUL reads ALU_ACC_CTRL_Zero_Flag_disabled_src, which for
     // denormal Src operands changes the result (flush vs keep — measured on WH n150 / BH p150b). Matmul is
     // a "runs-in-DEFAULT" op: it never sets the flag itself and relies on hw_configure / a format-changing
