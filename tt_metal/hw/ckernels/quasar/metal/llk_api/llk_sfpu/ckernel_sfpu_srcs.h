@@ -72,8 +72,9 @@ struct SrcsLayout {
  *        load() and op_store(); it may supply init_op() and hw_clears_valids.
  *
  * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids and declare unpack_pair_ahead; run() calls load() and
- * op_store() per slice with the next unpacks issued around load(). The bank-release rule it relies on is stated once, at
- * split_release in ckernel_sfpu_add.h.
+ * op_store() per slice with the next unpacks issued around load(): with unpack_pair_ahead false the in0 unpack of slice
+ * g+2 before load() and the in1 unpack between load() and op_store(), with it true the whole pair of slice g+3 after
+ * load(). The bank-release rule it relies on is stated once, at split_release in ckernel_sfpu_add.h.
  *
  * @tparam Op: The op type deriving from this base.
  * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
