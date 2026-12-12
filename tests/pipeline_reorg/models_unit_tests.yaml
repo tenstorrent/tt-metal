@@ -846,6 +846,7 @@
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k2_7.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
     # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
@@ -857,6 +858,15 @@
     # models/demos/common/prefill/media/plan.py
     # models/demos/common/prefill/media/splice.py
     # models/demos/common/prefill/media/stub_keys.py
+    # models/demos/common/prefill/chunk_layout.py
+    # models/demos/common/prefill/prefill_chunk.py
+    # models/demos/common/prefill/adapter.py
+    # models/demos/common/prefill/runners/runner_utils.py
+    # models/demos/common/prefill/runners/prefill_runner.py
+    # models/common/multimedia_store/reader.py
+    # models/common/multimedia_store/config.py
+    # models/demos/deepseek_v3_d_p/tt/tt_prefill_runtime.py
+    # models/demos/deepseek_v3_d_p/tt/tt_ccl.py
     # models/experimental/kimi_k3_moonvit_v2/service/format.py
     # models/experimental/kimi_k3_moonvit_v2/service/media.py
     pytest --timeout 90 models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py::test_traced_splice_1x1_matches_torch
