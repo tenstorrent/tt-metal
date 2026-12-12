@@ -15,8 +15,6 @@ from typing import Tuple
 
 import torch
 from loguru import logger
-
-import ttnn
 from models.common.tensor_utils import with_dram_sharded_cores_per_bank
 from models.common.utility_functions import hf_cache_to_legacy, is_blackhole, is_wormhole_b0, nearest_32
 from models.common.weight_cache import WEIGHT_CACHE_FORMAT_VERSION as _WC_FORMAT_VERSION
@@ -24,6 +22,8 @@ from models.common.weight_cache import WEIGHT_CACHE_MARKER as _WC_MARKER
 from models.common.weight_cache import mark_weight_cache_complete as _mark_weight_cache_complete
 from models.common.weight_cache import marker_path as _wc_marker_path
 from models.common.weight_cache import weight_cache_is_complete as _weight_cache_is_complete
+
+import ttnn
 from models.ttt_compat.tt.common import (
     Mode,
     calculate_hidden_dim,
@@ -56,6 +56,7 @@ from models.ttt_compat.tt.load_checkpoints import (
     standardize_hf_keys_multimodal,
 )
 from models.ttt_compat.tt.prefetcher import Prefetcher
+from models.ttt_compat.tt.stop_tokens import build_stop_tokens, config_stop_tokens
 
 _HF_LAYER_KEY_RE = re.compile(r"^model\.layers\.(\d+)\.")
 
@@ -2974,8 +2975,9 @@ class ModelArgs:
         eos_token_id = config.get("eos_token_id", None)
         self.image_token_index = config.get("image_token_index", None)
 
-        # Try to get text_config, if it doesn't exist everything is text config
+        # Nested multimodal configs can specify additional text stop tokens.
         text_config = config.get("text_config", config)
+        self.config_eos_token_id = config_stop_tokens(config)
         self.eos_token_id = None if isinstance(eos_token_id, int) else eos_token_id
         layer_types = text_config["layer_types"] if "layer_types" in text_config else None
 
@@ -4212,6 +4214,19 @@ class ModelArgs:
             inplace=False,
         )
 
+    def _load_generation_config_eos(self):
+        """eos_token_id from the checkpoint's generation_config.json (int or list), or None."""
+        if self.dummy_weights:
+            return None
+        try:
+            from transformers import GenerationConfig
+
+            gen_config = GenerationConfig.from_pretrained(self.CKPT_DIR, local_files_only=os.getenv("CI") == "true")
+            return gen_config.eos_token_id
+        except Exception as e:
+            logger.info(f"No generation_config eos ids for {self.CKPT_DIR}: {e}")
+            return None
+
     def create_tokenizer(self):
         from transformers import AutoTokenizer
 
@@ -4319,10 +4334,17 @@ class ModelArgs:
 
         # Add meta-compatible stop token list to the HF tokenizer
         if not hasattr(tokenizer, "stop_tokens") or tokenizer.stop_tokens is None:
-            tokenizer.stop_tokens = [tokenizer.eos_token_id]
+            extra = []
             # Phi-3-mini uses "<|end|>" as EOS token
             if "phi-3-mini" in self.base_model_name.lower():
-                tokenizer.stop_tokens.append(tokenizer.encode("<|end|>")[0])
+                extra.append(tokenizer.encode("<|end|>")[0])
+            # The checkpoint lists every id that ends a turn (e.g. Gemma <end_of_turn>), not only the tokenizer eos
+            tokenizer.stop_tokens = build_stop_tokens(
+                tokenizer.eos_token_id,
+                getattr(self, "config_eos_token_id", None),
+                self._load_generation_config_eos(),
+                extra,
+            )
         return tokenizer
 
     def create_processor(self):
