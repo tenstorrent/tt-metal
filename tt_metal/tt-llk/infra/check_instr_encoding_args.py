@@ -33,6 +33,12 @@ plain integer:
    immediate; any other instruction (SFPLOADI, whose Mod0 table differs) reads it as a
    different field.
 
+3. SFP_STOCH_RND's unused VB. The float flavors (an `FP32_TO_*` Mod1, or a literal 0-3, 6
+   or 7) never read VB, but Blackhole's automatic stalling treats it as an input; the
+   canonical value is 9 (`p_sfpu::LCONST_0`), which the compiler emits and nothing writes late
+   (ISA doc, SFPSTOCHRND_FloatFloat). A VB naming LReg0-7 (a literal or `p_sfpu::LREG<n>`) is a
+   finding. SFPLOADMACRO instruction templates (VD 12-15) are not checked.
+
 The verdict depends on this file, on the lexer in check_mutex_balance.py and on the
 `TT_OP_*` definitions in `ckernel*_ops.h`; a commit touching any of those rescans every header.
 """
@@ -193,6 +199,47 @@ def check_roles(code):
                 yield _line(code, start), f"{insn}: p_stall::{n} is not valid as {what}"
 
 
+_STOCH_RND_CALL = re.compile(r"\b(?:TT_OP|TTI|TT)_SFP_STOCH_RND\s*\(")
+_LREG_NAME = re.compile(r"^(?:ckernel::)?p_sfpu::LREG(\d+)$")
+_C_INT = re.compile(r"^(0[xX][0-9a-fA-F]+|\d+)[uUlL]*$")
+_FLOAT_MOD1_NAME = re.compile(r"^(?:\w+::)*\w*FP32_TO_\w+$")
+
+
+def _c_int(text):
+    """The value of a C integer literal (decimal, hex or octal, any u/l suffix), else None."""
+    if not (m := _C_INT.match(text)):
+        return None
+    digits = m.group(1)
+    return (
+        int(digits, 16)
+        if digits[:2] in ("0x", "0X")
+        else int(digits, 8 if digits[0] == "0" else 10)
+    )
+
+
+def _lreg(text):
+    m = _LREG_NAME.match(text)
+    return int(m.group(1)) if m else _c_int(text)
+
+
+def check_stoch_rnd_vb(code):
+    for m in _STOCH_RND_CALL.finditer(code):
+        args = _split_args(code, m.end() - 1)
+        if not args or len(args) != 6:
+            continue
+        vb, vd, mod1 = (args[k][0].strip() for k in (2, 4, 5))
+        if not (_FLOAT_MOD1_NAME.match(mod1) or _c_int(mod1) in (0, 1, 2, 3, 6, 7)):
+            continue
+        vb_n, vd_n = _lreg(vb), _lreg(vd)
+        if vb_n is None or vd_n is None:
+            continue
+        if vb_n < 8 and vd_n < 12:
+            yield _line(code, args[2][1]), (
+                f"SFP_STOCH_RND VB is `{args[2][0].strip()}`; the float flavors don't read it,"
+                " name p_sfpu::LCONST_0"
+            )
+
+
 def _norm(name):
     return name.replace("_", "").upper()
 
@@ -304,6 +351,7 @@ def scan(path):
     code = _blank_noncode(open(path, errors="ignore").read())
     yield from check_roles(code)
     yield from check_families(code)
+    yield from check_stoch_rnd_vb(code)
 
 
 _RESCAN_TRIGGERS = {

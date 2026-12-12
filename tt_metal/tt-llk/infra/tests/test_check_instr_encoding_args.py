@@ -225,7 +225,7 @@ def test_constant_from_another_instruction_fails(tmp_path, stmt, fragment):
         "TT_SFPLOADI(p_sfpu::LREG0, (SFPLOADI_MOD0_UPPER), val >> 16);",
         "TTI_SFPLOADI_VALID(p_sfpu::LREG0, SFPLOADI_MOD0_FLOATB, 0);",
         # sfpi spells SFP_STOCH_RND's modifiers without the underscores
-        "TTI_SFP_STOCH_RND(0, 0, 0, 1, 2, SFPSTOCHRND_MOD1_FP32_TO_FP16B);",
+        "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 1, 2, SFPSTOCHRND_MOD1_FP32_TO_FP16B);",
         "TTI_REG2FLOP_COMMON(1, 0, 0, 0, p_reg2flop::WRITE_4B, 0, 0);",
         "TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 0);",
         # families shared by design are not enforced
@@ -262,6 +262,52 @@ def test_constant_in_its_own_instruction_is_clean(tmp_path, stmt):
 def test_forwarded_constant_is_not_checked(tmp_path, stmt):
     r = run(body(tmp_path, stmt))
     assert r.returncode == 0, r.stdout
+
+
+# ---- SFP_STOCH_RND's unused VB ----
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);",
+        "TTI_SFP_STOCH_RND(0, 0, 9, 2, 2, 1);",
+        # integer flavor: VB is the shift amount
+        "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_INT32_TO_UINT8);",
+        # SFPLOADMACRO instruction template, however the literals are spelled
+        "TTI_SFP_STOCH_RND(0, 0, 0, 0, 14, 7);",
+        "TTI_SFP_STOCH_RND(0, 0, 0u, 0, 0xE, 0x7);",
+        "TTI_SFP_STOCH_RND(0, 0, 0x9, 2, 2, 1u);",
+        # not a register this check can name
+        "TT_SFP_STOCH_RND(0, 0, vb, 0, 0, 1);",
+    ],
+)
+def test_stoch_rnd_vb_clean(tmp_path, stmt):
+    r = run(body(tmp_path, stmt))
+    assert r.returncode == 0, r.stdout
+
+
+@pytest.mark.parametrize(
+    "stmt, fragment",
+    [
+        ("TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);", "SFP_STOCH_RND VB is `0`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 0u, 2, 2, 1);", "SFP_STOCH_RND VB is `0u`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 0x0, 2, 0x2, 0x1);", "SFP_STOCH_RND VB is `0x0`"),
+        ("TTI_SFP_STOCH_RND(0, 0, 00, 2, 2UL, 06);", "SFP_STOCH_RND VB is `00`"),
+        (
+            "TTI_SFP_STOCH_RND(0, 0, p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPSTOCHRND_MOD1_FP32_TO_SMAG16);",
+            "SFP_STOCH_RND VB is `p_sfpu::LREG0`",
+        ),
+        (
+            "std::uint32_t w = TT_OP_SFP_STOCH_RND(0, 0, ckernel::p_sfpu::LREG0, 1, 1, SFPSTOCHRND_MOD1_FP32_TO_UINT16);",
+            "SFP_STOCH_RND VB is `ckernel::p_sfpu::LREG0`",
+        ),
+    ],
+)
+def test_stoch_rnd_vb_fails(tmp_path, stmt, fragment):
+    r = run(body(tmp_path, stmt))
+    assert r.returncode == 1
+    assert fragment in r.stdout, r.stdout
 
 
 @pytest.mark.parametrize(
