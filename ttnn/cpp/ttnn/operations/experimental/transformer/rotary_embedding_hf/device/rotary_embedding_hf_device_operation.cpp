@@ -130,6 +130,11 @@ void RotaryEmbeddingHfDeviceOperation::validate_on_program_cache_miss(
             TT_FATAL(
                 input_tensor.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
                 "Input cannot be WIDTH_SHARDED");
+            const auto& shard_spec = input_tensor.shard_spec();
+            TT_FATAL(
+                !shard_spec.has_value() || shard_spec->shape[1] == padded_X,
+                "Prefill input shard width must equal padded head_dim ({}).",
+                padded_X);
         }
     }
 
