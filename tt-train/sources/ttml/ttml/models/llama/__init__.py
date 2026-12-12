@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ..hf_layout import HfTensors
 
 import numpy as np
 import ttnn
@@ -210,6 +213,10 @@ class LlamaConfig:
             rope_scaling=rope_scaling,
         )
         return cls(**{**architecture, **overrides})
+
+    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
+        """Map each parameter of a Llama built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
 
 
 class Llama(AbstractModuleBase):
@@ -420,8 +427,12 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
+    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
+        """Map each parameter of this Llama to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
 
-from .safetensors_loader import load_from_safetensors
+
+from .safetensors_loader import hf_layout, load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -429,5 +440,6 @@ __all__ = [
     "LlamaConfig",
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
+    "hf_layout",
     "load_from_safetensors",
 ]
