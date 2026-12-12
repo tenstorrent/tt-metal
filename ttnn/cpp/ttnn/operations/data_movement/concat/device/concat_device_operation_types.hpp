@@ -17,6 +17,8 @@ struct ConcatParams {
     unsigned int groups;
     tt::tt_metal::MemoryConfig output_mem_config;
     std::optional<ttnn::CoreRangeSet> sub_core_grids;
+    // One program for every row count (`ConcatRuntimeRowsProgramFactory`).
+    bool runtime_rows = false;
 };
 
 struct ConcatInputs {

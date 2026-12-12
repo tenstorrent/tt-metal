@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_program_cache_flat, assert_with_pcc
 
 
 @pytest.fixture
@@ -119,3 +119,20 @@ def test_concat_cache_miss_different_num_inputs_same_output(device, isolate_prog
 
     assert out1.shape == out2.shape  # identical output spec
     assert device.cache_entries_counter.total == 2
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bf8"])
+def test_concat_runtime_rows_flat_cache(device, isolate_program_cache, dtype):
+    """With runtime_rows a width concat serves every row count from one program, bit-exact per row count; rows
+    below and above one tile row per core included."""
+    grid = device.compute_with_storage_grid_size()
+    widths = (1344, 192)
+
+    def run(rows):
+        torch_inputs = [torch.rand((1, 1, rows, w), dtype=torch.bfloat16) for w in widths]
+        tt_inputs = [ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, dtype=dtype, device=device) for t in torch_inputs]
+        expected = torch.cat([ttnn.to_torch(t) for t in tt_inputs], dim=-1)
+        assert torch.equal(ttnn.to_torch(ttnn.concat(tt_inputs, dim=-1, runtime_rows=True)), expected), rows
+
+    assert_program_cache_flat(device, run, [512, 32, 288, 32 * (grid.x * grid.y + 3)])
+    assert device.num_program_cache_entries() == 1

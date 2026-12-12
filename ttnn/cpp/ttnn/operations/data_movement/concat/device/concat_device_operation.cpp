@@ -11,6 +11,7 @@
 #include "ttnn/operations/core/core.hpp"  // for to_layout
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -42,6 +43,9 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
 
     const auto& input_tensors = tensor_args.input_tensors;
     const bool input_is_sharded = input_tensors[0].is_sharded();
+    if (args.runtime_rows) {
+        return ConcatRuntimeRowsProgramFactory{};
+    }
 
     if (!uses_zero_copy_sharded_factory(input_tensors, args.output_mem_config)) {
         // The launch infra allocates the output tensor before factory selection, so the
@@ -109,6 +113,15 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     // factory -- silently pinning the slow fallback, or worse, replaying a native program whose CB
     // addresses were baked in for a free L1 window into a window a live tensor now occupies.
     auto factory = select_program_factory(operation_attributes, tensor_args);
+    if (operation_attributes.runtime_rows) {
+        auto hash = ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<ConcatDeviceOperation>, operation_attributes, factory.index());
+        for (const auto& input : tensor_args.input_tensors) {
+            hash = ttsl::hash::hash_objects_with_default_seed(
+                hash, ttnn::operations::common::hash_spec_without_rows(input));
+        }
+        return hash;
+    }
     return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
         operation_attributes, tensor_args, factory.index());
 }
@@ -123,6 +136,11 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
     const auto& first_input = input_tensors[0];
     auto shape_first = first_input.logical_shape();
     TT_FATAL(args.dim < shape_first.rank(), "ConcatDeviceOperation dim specified is larger than input tensor rank.");
+    TT_FATAL(
+        !args.runtime_rows || concat_runtime_rows_supported(
+                                  input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids),
+        "ttnn.concat: runtime_rows needs a width concat of tiled, interleaved, tile-aligned inputs of one dtype into "
+        "an interleaved output, with groups == 1 and no sub_core_grids");
     shape_first[args.dim] = 0;
     bool shard_first = input_tensors[0].is_sharded();
     bool warn_about_alignment = false;
@@ -639,7 +657,8 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
     std::int64_t dim,
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
+    bool runtime_rows) {
     using OperationType = ttnn::prim::ConcatDeviceOperation;
     uint32_t normalized_dim = input_tensors[0].logical_shape().get_normalized_index(dim);
     return ttnn::device_operation::launch<OperationType>(
@@ -648,6 +667,7 @@ ttnn::prim::ConcatDeviceOperation::tensor_return_value_t concat(
             .groups = groups,
             .output_mem_config = output_mem_config,
             .sub_core_grids = sub_core_grids,
+            .runtime_rows = runtime_rows,
         },
         OperationType::tensor_args_t{.input_tensors = input_tensors});
 }
