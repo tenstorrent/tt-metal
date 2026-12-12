@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -1006,6 +1007,44 @@ bool has_subaligned_shard_row(
     const uint32_t alignment =
         tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return (memory_config.shard_spec()->shape[1] * element_size) % alignment != 0;
+}
+
+void check_rank1_nd_shard_aligned(
+    const tt::tt_metal::distributed::MeshDevice& device,
+    const char* op_name,
+    const char* which,
+    const tt::tt_metal::MemoryConfig& mc,
+    const ttnn::Shape& padded_shape,
+    uint32_t element_size,
+    bool allow_first_shard_payload,
+    uint32_t end_elements) {
+    const auto& nd = mc.nd_shard_spec();
+    if (!nd.has_value() || nd->shard_shape.rank() != 1) {
+        return;
+    }
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    const uint32_t alignment = props.alignment(mc.buffer_type());
+    const uint32_t shard_bytes = nd->shard_shape[0] * element_size;
+    if (shard_bytes % alignment == 0) {
+        return;
+    }
+    if (padded_shape.rank() > 1 && nd->shard_shape[0] == padded_shape[-1]) {
+        return;
+    }
+    if (allow_first_shard_payload && end_elements * element_size <= shard_bytes) {
+        return;
+    }
+    TT_FATAL(
+        false,
+        "{} {} is ND-sharded with rank-1 shard shape {} ({} bytes), which is not a multiple of the {}-byte "
+        "buffer alignment, and the {} reaches past the shard's payload. Use a shard size whose byte size "
+        "is aligned.",
+        op_name,
+        which,
+        nd->shard_shape,
+        shard_bytes,
+        alignment,
+        (std::strcmp(op_name, "Slice") == 0 ? "slice" : "gather"));
 }
 
 bool has_subaligned_shard_row(

@@ -646,6 +646,20 @@ Tensor launch_with_aligned_shard_rows(
     return output;
 }
 
+// Validates that a rank-1 ND-sharded memory config has an aligned shard byte size.
+// noc_async_{read,write}_sharded walks a rank-1 ND spec one aligned page at a time, so a shard whose
+// payload is not alignment-sized causes out-of-bounds or misaligned page transfers once a transfer goes
+// past the shard's payload.
+void check_rank1_nd_shard_aligned(
+    const tt::tt_metal::distributed::MeshDevice& device,
+    const char* op_name,
+    const char* which,
+    const tt::tt_metal::MemoryConfig& mc,
+    const ttnn::Shape& padded_shape,
+    uint32_t element_size,
+    bool allow_first_shard_payload = false,
+    uint32_t end_elements = 0);
+
 bool codegen_supported_on_arch(const ttnn::Tensor& input);
 
 // Rejects an empty sub_core_grids before any host work: the work splits divide by its core count.
