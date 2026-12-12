@@ -1,0 +1,21 @@
+RULE for task 1717's cut, written 15:59 PST 12-12, before the after arm ran (job 593 = the before rows only).
+
+Cut: one rung, 80896, added to the 4x8 ref2va bucket ladder between 76800 and 90368. The served 10 s 1344x768
+first+last request with an audio reference packs to 77690 rows + 80 rows a second of reference, so today it is
+padded to 90368 rows (16%); with the rung it is padded to 80896 (3.6%). The padded rows are masked, so the
+pictures should not move, but the padded length enters the attention shapes: this counts as a change of the
+computation and is judged, not assumed.
+
+Judged per seed, seeds 42, 43 and 44, each on its own (no mean over seeds), on the clip
+first+last pictures + 5.0 s audio reference, 10 s 1344x768, base H3 + LightX2V ref2v (4 forwards),
+after (this branch's code head) against before (ltx-rt 2e1ce1686eb7), both arms in one blx04 job, same start noise
+(the noise hash of the two rows must be equal, else the pair is void).
+
+A seed passes when all three hold:
+1. Picture: the frames hash is equal, or the after mp4 against the before mp4 has a mean PSNR over all frames of
+   35 dB or more and no frame under 30 dB.
+2. Sound: the audio hash is equal, or the after track against the before track has an SNR of 20 dB or more.
+3. Repeat: n/a per seed; once in the job, a repeated after clip (same token twice) must be byte-equal to its first.
+
+The cut lands only if all three seeds pass and the later steps (2 to 4) of the after clips are at least 0.15 s a
+step faster than the before clips of the same job. One failing seed: no landing, the rows are reported as they are.
