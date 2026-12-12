@@ -15,6 +15,8 @@ from test_unpack_reduce_col_tilizeA_strided import (
 )
 from test_unpack_reduce_col_tilizeA_strided import (
     unpack_reduce_col_tilizeA_strided_dest_acc,
+    unpack_reduce_col_tilizeA_strided_math_fidelity,
+    unpack_reduce_col_tilizeA_strided_scaler_face_r_dim,
     unpack_reduce_col_tilizeA_strided_tile_cnt,
 )
 
@@ -25,7 +27,9 @@ from test_unpack_reduce_col_tilizeA_strided import (
     dest_acc=unpack_reduce_col_tilizeA_strided_dest_acc,
     tile_cnt=unpack_reduce_col_tilizeA_strided_tile_cnt,
     tile_dimensions=UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS,
+    scaler_face_r_dim=unpack_reduce_col_tilizeA_strided_scaler_face_r_dim,
     pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
+    math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
     dest_sync=[DestSync.Half],
     run_types=[ALL_PERF_RUN_TYPES],
     loop_factor=[32],
@@ -36,7 +40,9 @@ def test_perf_unpack_reduce_col_tilizeA_strided(
     dest_acc,
     tile_cnt,
     tile_dimensions,
+    scaler_face_r_dim,
     pool_type,
+    math_fidelity,
     dest_sync,
     run_types,
     loop_factor,
@@ -46,7 +52,9 @@ def test_perf_unpack_reduce_col_tilizeA_strided(
         dest_acc,
         tile_cnt,
         tile_dimensions,
+        scaler_face_r_dim,
         pool_type,
+        math_fidelity,
         dest_sync,
         is_perf=True,
         perf_report=perf_report,

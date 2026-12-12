@@ -21,12 +21,12 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     DEST_SYNC,
+    IN_FACE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
-    TEST_FACE_DIMS,
     TILE_COUNT,
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, get_tile_params
@@ -72,8 +72,17 @@ def unpack_reduce_col_tilizeA_strided_tile_cnt(dest_acc):
     return [4, 8]
 
 
-def _math_fidelity(pool_type):
-    return MathFidelity.LoFi if pool_type == ReducePool.Max else MathFidelity.HiFi4
+def unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type):
+    """Max ignores fidelity, so LoFi. Average and Sum need HiFi4 to meet SUM_AVG_RTOL."""
+    if pool_type == ReducePool.Max:
+        return [MathFidelity.LoFi]
+    return [MathFidelity.HiFi4]
+
+
+def unpack_reduce_col_tilizeA_strided_scaler_face_r_dim(tile_dimensions):
+    """Production pool ops store the scaler as 1-row faces. Also keep the scaler at operand A's face height."""
+    face_r_dim = get_tile_params(tile_dimensions)[0]
+    return sorted({face_r_dim, 1}, reverse=True)
 
 
 @parametrize(
@@ -81,7 +90,9 @@ def _math_fidelity(pool_type):
     dest_acc=unpack_reduce_col_tilizeA_strided_dest_acc,
     tile_cnt=unpack_reduce_col_tilizeA_strided_tile_cnt,
     tile_dimensions=UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS,
+    scaler_face_r_dim=unpack_reduce_col_tilizeA_strided_scaler_face_r_dim,
     pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
+    math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
     dest_sync=UNPACK_REDUCE_COL_TILIZEA_STRIDED_DEST_SYNC,
 )
 def test_unpack_reduce_col_tilizeA_strided(
@@ -89,7 +100,9 @@ def test_unpack_reduce_col_tilizeA_strided(
     dest_acc,
     tile_cnt,
     tile_dimensions,
+    scaler_face_r_dim,
     pool_type,
+    math_fidelity,
     dest_sync,
     *,
     is_perf=False,
@@ -120,21 +133,23 @@ def test_unpack_reduce_col_tilizeA_strided(
     # Only face 0 holds the scaler. Average uses SrcB, so a missed reload scales later faces by 0.
     scaler = 1 / tile_dimensions[0] if pool_type == ReducePool.Average else 1
     src_B = torch.zeros(tile_shape.total_tile_size())
-    src_B[: tile_shape.face_r_dim * tile_shape.face_c_dim] = scaler
+    src_B[: scaler_face_r_dim * tile_shape.face_c_dim] = scaler
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
     templates = [
         MATH_OP(mathop=MathOperation.ReduceColumn, pool_type=pool_type),
-        MATH_FIDELITY(_math_fidelity(pool_type)),
+        MATH_FIDELITY(math_fidelity),
         DEST_SYNC(dest_sync),
     ]
     runtimes = [
         TILE_COUNT(tile_cnt_A),
         NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim),
         NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-        TEST_FACE_DIMS(face_r_dim=face_r_dim),
+        IN_FACE_DIMS(
+            face_r_dim, tile_shape.face_c_dim, scaler_face_r_dim, tile_shape.face_c_dim
+        ),
         LOOP_FACTOR(loop_factor),
     ]
     configuration = create_test_or_perf_config(
