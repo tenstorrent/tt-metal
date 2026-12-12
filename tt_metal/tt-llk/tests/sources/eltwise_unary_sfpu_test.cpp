@@ -100,6 +100,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpu_operations.h"
 
+// A per-face mode (RC, R, C) calls the functor once per face, so each call must walk one face's 8 rows;
+// more would run into the next face or tile.
+static_assert(
+    (VECTOR_MODE != VectorMode::RC && VECTOR_MODE != VectorMode::R && VECTOR_MODE != VectorMode::C) || ITERATIONS <= 8,
+    "a per-face VECTOR_MODE needs ITERATIONS <= 8");
+
+// call_unary_sfpu_operation's own fill_const_value default; passed only to reach vector_mode.
+constexpr float FILL_CONST_VALUE = 5.0f;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -204,7 +213,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math, 5.0f /* fill_const_value */, VECTOR_MODE);
+                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
                 }
             }
@@ -239,7 +248,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math, 5.0f /* fill_const_value */, VECTOR_MODE);
+                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
 
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();

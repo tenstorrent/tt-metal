@@ -149,10 +149,17 @@
 
 // cumsum / cumprod chain mode, from the SFPU_SCAN_CHAIN template parameter. 0: every tile starts its
 // own column chain (first = true). 1: the tiles of a Dest block form one chain, each continuing the
-// one above it, as ttnn's accumulation kernel passes first = (row == 0) down a column of tiles; only
-// block tile 0 runs first = true.
+// previous Dest tile's last row, as ttnn's accumulation kernel passes first = (row == 0) down a column
+// of tiles; only block tile 0 runs first = true.
 #ifndef SFPU_SCAN_CHAIN
 #define SFPU_SCAN_CHAIN 0
+#endif
+
+// cumsum's CumsumMode, from the SFPU_CUMSUM_COMPENSATED template parameter. 0: Default
+// (calculate_cumsum). 1: Compensated (calculate_cumsum_compensated, a Kahan sum), which ttnn.cumsum
+// runs for Float32 input and output.
+#ifndef SFPU_CUMSUM_COMPENSATED
+#define SFPU_CUMSUM_COMPENSATED 0
 #endif
 
 // Test-only SFPU loop/adapter wrappers (calculate_sqrt_custom, calculate_expm1_cw,
@@ -486,8 +493,16 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     }
     else if constexpr (OPERATION == SfpuType::cumsum)
     {
-        // cumsum_tile_init: records the column-scan add chain in the replay buffer.
-        llk_math_eltwise_unary_sfpu_init<OPERATION>(cumsum_init<APPROX_MODE>);
+        if constexpr (SFPU_CUMSUM_COMPENSATED)
+        {
+            // cumsum_tile_init<CumsumMode::Compensated>: only resets the counters; the passes are inline.
+            llk_math_eltwise_unary_sfpu_init<OPERATION>(cumsum_compensated_init<APPROX_MODE>);
+        }
+        else
+        {
+            // cumsum_tile_init: records the column-scan add chain in the replay buffer.
+            llk_math_eltwise_unary_sfpu_init<OPERATION>(cumsum_init<APPROX_MODE>);
+        }
     }
     else if constexpr (OPERATION == SfpuType::cumprod)
     {
@@ -923,9 +938,18 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::cumsum)
     {
-        // As cumsum_tile: one whole-tile column scan (RC_custom). first clears the carried column sums.
+        // As cumsum_tile: one whole-tile column scan (RC_custom). first clears the carried column sums
+        // (and, compensated, the carried compensation).
         const bool first = !SFPU_SCAN_CHAIN || dst_index == 0;
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
+        if constexpr (SFPU_CUMSUM_COMPENSATED)
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum_compensated, (APPROX_MODE, is_fp32_dest_acc_en), dst_index, VectorMode::RC_custom, first);
+        }
+        else
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_cumsum, (APPROX_MODE), dst_index, VectorMode::RC_custom, first);
+        }
     }
     else if constexpr (OPERATION == SfpuType::cumprod)
     {
@@ -936,6 +960,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::rand)
     {
         // As rand_tile: per face (RC), overwriting Dest with draws from [from, from + scale].
+        static_assert(is_fp32_dest_acc_en, "rand stores fp32 draws and needs a 32-bit Dest, as the rand op configures it");
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,

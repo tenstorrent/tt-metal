@@ -488,12 +488,19 @@ def test_perf_eltwise_unary_sfpu_quick_gelu(
 # Cumsum / Cumprod (cumsum_tile / cumprod_tile: a whole-tile column scan, RC_custom) and Rand
 # (rand_tile_init's seed, then rand_tile per face) are outside the registry-driven main sweep;
 # these slices measure their functional sweeps. scan_chain=True runs first = false on every tile
-# but the first of each Dest block, as a column of tiles does in production.
+# but the first of each Dest block, as a column of tiles does in production; cumsum_compensated=True
+# times the Kahan cumsum ttnn.cumsum runs for Float32.
 @pytest.mark.perf
 @skip_for_quasar
 @parametrize(**SCAN_SWEEP)
 def test_perf_eltwise_unary_sfpu_column_scan(
-    perf_report, formats, mathop, dest_acc, scan_chain, input_dimensions
+    perf_report,
+    formats,
+    mathop,
+    dest_acc,
+    scan_chain,
+    cumsum_compensated,
+    input_dimensions,
 ):
     eltwise_unary_sfpu(
         formats=formats,
@@ -511,6 +518,7 @@ def test_perf_eltwise_unary_sfpu_column_scan(
         check_golden=False,
         loop_factor=16,
         scan_chain=scan_chain,
+        cumsum_compensated=cumsum_compensated,
     )
 
 

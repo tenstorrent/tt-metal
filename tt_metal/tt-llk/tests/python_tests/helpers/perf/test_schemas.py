@@ -583,6 +583,7 @@ PERF_TEST_SCHEMAS = {
         "columns": [
             "approx_mode",
             "clamp_negative",
+            "cumsum_compensated",
             "dest_acc",
             "dest_sync",
             "fast_mode",
@@ -615,7 +616,11 @@ PERF_TEST_SCHEMAS = {
             "perf_vif_equiv_sweep": "perf_eltwise_unary_sfpu",
             "perf_vif_targets": "perf_eltwise_unary_sfpu",
         },
-        "column_defaults": {"scan_chain": False, "vector_mode": "VectorMode.None_"},
+        "column_defaults": {
+            "cumsum_compensated": False,
+            "scan_chain": False,
+            "vector_mode": "VectorMode.None_",
+        },
     },
     "perf_fast_tilize": {
         "version": 4,
