@@ -236,6 +236,13 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         "num_groups {}>1 requires the full-strip path (got qk_col_batch=1; plane_heads {} likely > batch cap)",
         G,
         plane_heads);
+    // reduce_max (M4) maxes each column's heads straight out of one cb_qk batch: all heads resident, full strip.
+    TT_FATAL(
+        !args.reduce_max || (qk_col_batch > 1 && !stream_heads && !fuse_single),
+        "indexer_score reduce_max needs all heads resident (head_group_size 0) and the full-strip path "
+        "(k_chunk_size >= 64); got qk_col_batch={}, stream_heads={}",
+        qk_col_batch,
+        stream_heads);
     // cb_qk stages the matmul output for the gate-mul phase; the fused path writes straight to the
     // accumulator, so cb_qk is unused there (1 tile, L1 spent on a deeper cb_out_strip).
     // The packer gate keeps only its 2 * KC signed-row sums there.
@@ -367,6 +374,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     compute_ct.push_back(1u);                        // unused physical SP size
     compute_ct.push_back(0u);                        // trace-safe metadata off
     compute_ct.push_back(0u);                        // metadata CB unused
+    compute_ct.push_back(args.reduce_max ? 1u : 0u);  // 1 = max over heads (M4), 0 = gated sum
 
     const std::unordered_map<std::string, uint32_t> schedule_args{
         {"schedule_blocks", num_blocks},

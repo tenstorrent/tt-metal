@@ -189,6 +189,10 @@ void bind_indexer_score(nb::module_& mod) {
                 unchanged. Needs block_cyclic_chunk_local divisible by tp with a tile-aligned
                 quotient.
 
+            reduce_max: MiniMax-M4 -- max over the group's heads instead of the scaled sum
+                (num_groups 1, block_size 0; ``scale`` is not applied: fold a positive scale into q).
+            causal: False scores every key < kv_len for every query row (chunk_start_idx ignored).
+
         Returns: score [B, num_groups, Sq, T_out] bf16 row-major (T_out = T, or
             T/block_size when block-max-pooling); future/pad columns/blocks -inf.
         )doc",
@@ -207,7 +211,9 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("seq_shard_axes") = std::nullopt,
         nb::arg("block_cyclic_sp_axis") = std::nullopt,
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
-        nb::arg("block_cyclic_cache_tp_sharded") = false);
+        nb::arg("block_cyclic_cache_tp_sharded") = false,
+        nb::arg("reduce_max") = false,
+        nb::arg("causal") = true);
 
     ttnn::bind_function<"ring_indexer_score_dsa", "ttnn.experimental.">(
         mod,

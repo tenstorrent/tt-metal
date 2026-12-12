@@ -151,6 +151,10 @@ void validate_chunk_start(const operation_attributes_t& attrs, const tensor_args
         // path of ring_mla demotes its host logical_n to a capacity placeholder.
         return;
     }
+    if (!attrs.causal) {
+        // chunk_start = T by construction (launch_indexer_score): no causal window to bound-check.
+        return;
+    }
     const uint32_t T = t.k.logical_shape()[2];
     const uint64_t query_capacity = static_cast<uint64_t>(T) * attrs.key_compression_ratio;
     TT_FATAL(
@@ -465,6 +469,8 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
 
     return tt::tt_metal::operation::hash_operation<IndexerScoreDeviceOperation>(
         attrs.apply_relu,
+        attrs.reduce_max,
+        attrs.causal,
         attrs.key_compression_ratio,
         attrs.num_groups,
         attrs.block_size,
@@ -669,6 +675,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(k_shape[1] == 1, "k must be single-head [B, 1, T, D], got {} heads", k_shape[1]);
     TT_FATAL(q_shape[3] == k_shape[3], "q head dim {} != k head dim {}", q_shape[3], k_shape[3]);
     TT_FATAL(q_shape[0] == 1, "q batch 1 only, got {}", q_shape[0]);
+    if (attrs.reduce_max) {
+        TT_FATAL(
+            !attrs.apply_relu && attrs.synthesize_gate && attrs.num_groups == 1 && attrs.block_size == 0 &&
+                !attrs.has_fused_ring(),
+            "indexer_score reduce_max: MSA path only (no relu, synthesized gate), num_groups 1, no block pooling, "
+            "classic (unfused) path");
+    }
     // The learned-gate weights are validated only when present; MSA synthesizes a constant gate in-kernel
     // (the weights handle is an unused q placeholder), so its shape/dtype carry no meaning.
     if (!attrs.synthesize_gate) {
@@ -977,7 +990,10 @@ ttnn::Tensor launch_indexer_score(
     uint32_t index_cache_num_layers = 1,
     uint32_t index_cache_layer_idx = 0,
     std::optional<ttnn::Tensor> block_max_output = std::nullopt,
-    uint32_t block_max_from_length = 0) {
+    uint32_t block_max_from_length = 0,
+    // M4: max over heads instead of the gated sum; causal=false scores every key (see operation_attributes_t).
+    bool reduce_max = false,
+    bool causal = true) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
     const auto [cluster_axis, seq_subshard_axis] = split_seq_shard_axes(seq_shard_axes, allow_subshard);
     using OperationType = ttnn::operations::experimental::indexer_score::IndexerScoreDeviceOperation;
@@ -1210,6 +1226,15 @@ ttnn::Tensor launch_indexer_score(
     operation_attributes.block_max_from_length = block_max_from_length;
     operation_attributes.index_cache_num_layers = index_cache_num_layers;
     operation_attributes.index_cache_layer_idx = index_cache_layer_idx;
+    operation_attributes.reduce_max = reduce_max;
+    operation_attributes.causal = causal;
+    if (!causal) {
+        // Every key before the causal diagonal: chunk_start = T query tokens (tile-aligned, >= every key).
+        TT_FATAL(!operation_attributes.fused_ring.has_value(), "indexer_score: causal=false is classic-path only");
+        TT_FATAL(
+            !tensor_args.chunk_start_idx_tensor.has_value(), "indexer_score: causal=false takes no chunk_start tensor");
+        operation_attributes.chunk_start_idx = k.logical_shape()[2] * key_compression_ratio;
+    }
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }
 
@@ -1266,7 +1291,9 @@ ttnn::Tensor indexer_score_msa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes,
     std::optional<uint32_t> block_cyclic_sp_axis,
     std::optional<uint32_t> block_cyclic_chunk_local,
-    bool block_cyclic_cache_tp_sharded) {
+    bool block_cyclic_cache_tp_sharded,
+    bool reduce_max,
+    bool causal) {
     // M3 has no learned gates, only a 1/sqrt(d) scale. Rather than materialize a constant [B,Hi,Sq,1] gate
     // tensor (an extra fill op dispatched every call), the reader fills cb_w with `scale` in L1 in-kernel
     // (synthesize_gate); q is passed as the unused weights placeholder so the op infra still has a valid
@@ -1293,7 +1320,18 @@ ttnn::Tensor indexer_score_msa(
         /*allow_subshard=*/false,  // MSA has no TP sub-shard (queries); the KEY cache may still be TP-deduped
         block_cyclic_sp_axis,
         block_cyclic_chunk_local,
-        block_cyclic_cache_tp_sharded);
+        block_cyclic_cache_tp_sharded,
+        /*k_local=*/std::nullopt,
+        /*fused_ring=*/std::nullopt,
+        /*chunk_start_idx_tensor=*/std::nullopt,
+        /*valid_end_tensor=*/std::nullopt,
+        /*cache_batch_idx_tensor=*/std::nullopt,
+        /*index_cache_num_layers=*/1,
+        /*index_cache_layer_idx=*/0,
+        /*block_max_output=*/std::nullopt,
+        /*block_max_from_length=*/0,
+        reduce_max,
+        causal);
 }
 
 ttnn::Tensor ring_indexer_score_dsa(

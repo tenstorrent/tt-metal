@@ -19,6 +19,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/binary_max_min.h"  // reduce_max: binary_max_tile on DEST tiles
 #include "api/compute/reduce.h"
 #include "api/compute/reduce_custom.h"     // block-max-pool: batched reduce_block_max_row (scaler-resident)
 #include "api/dataflow/circular_buffer.h"  // Device 2.0 CircularBuffer wrapper (cb ops)
@@ -57,6 +58,9 @@ constexpr uint32_t shard_physical_sp = get_compile_time_arg_val(num_common_ct_ar
 // shard_key_stripes ahead of the physical SP size, so these moved from +10/+11 to +11/+12.
 constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(num_common_ct_args + 11) != 0;
 constexpr uint32_t cb_meta_derived = get_compile_time_arg_val(num_common_ct_args + 12);
+// MiniMax-M4: max over the plane's heads instead of the gate-mul sum (host: MSA, G==1, full strip, all heads
+// resident, no fuse_single). The synthesized gate in cb_w is waited (credit protocol) but not applied.
+constexpr bool reduce_max = get_compile_time_arg_val(num_common_ct_args + 13) != 0;
 
 // k-cols sharing ONE dest acquire in the blocked-custom mul (dest-bounded). One unpack context per head
 // (w[h] + ct_dim qk cols), so unpack-context sync is paid 1/ct_dim of the per-tile bcast-mul rate.
@@ -430,6 +434,42 @@ inline void combine_gate_sums(uint32_t slot_base) {
         tile_regs_release();
     }
     qk.pop_front(2 * k_tiles_per_unit);
+}
+
+/** PHASE 2 (reduce_max) -- max the batch's per-head cb_qk tiles into cb_acc_strip. Half-sync bf16 DEST holds
+ *  8 tiles: per <=4-col sub-batch, dst[c] seeds with head 0 and each further head is copied to dst[4+c] and
+ *  folded in with binary_max_tile. One pack per column. Same cb_qk layout (head-major) as mul_phase. */
+inline void max_phase(uint32_t slot_base, uint32_t col_base, uint32_t cols) {
+    constexpr uint32_t half = 4;  // DEST tiles / 2 (half-sync, bf16 DEST: fp32 DEST is rejected by the host)
+    const uint32_t batch_tiles = cols * reduce_heads;
+    CircularBuffer qk(cb_qk);
+    CircularBuffer(cb_w).wait_front(w_group_tiles);  // gates popped in kernel_main (unused by the max)
+    pack_relu_config(ReluConfig::none());
+    reconfig_data_format_srca(cb_k, cb_qk);  // the matmul left srcA in k's format
+    pack_reconfig_data_format(cb_qk, cb_acc_strip);
+    qk.wait_front(batch_tiles);
+    copy_init(cb_qk);
+    binary_max_tile_init();
+    for (uint32_t sub_base = 0; sub_base < cols; sub_base += half) {
+        const uint32_t n_cols = (sub_base + half <= cols) ? half : (cols - sub_base);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            copy_tile(cb_qk, sub_base + c, c);
+        }
+        for (uint32_t hl = 1; hl < reduce_heads; ++hl) {
+            for (uint32_t c = 0; c < n_cols; ++c) {
+                copy_tile(cb_qk, hl * cols + sub_base + c, half + c);
+                binary_max_tile(c, half + c, c);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < n_cols; ++c) {
+            pack_tile(c, cb_acc_strip, slot_base + col_base + sub_base + c);
+        }
+        tile_regs_release();
+    }
+    qk.pop_front(batch_tiles);
 }
 
 /** PHASE 1+2 fallback for head-streaming / KC==1 (qk_col_batch == 1): each k-col runs accumulate_heads
@@ -839,8 +879,12 @@ void kernel_main() {
                                 const uint32_t cols = (col_base + qk_col_batch <= k_tiles_per_unit)
                                                           ? qk_col_batch
                                                           : (k_tiles_per_unit - col_base);
-                                matmul_phase(q_row, col_base, cols, head_base);          // act(q.kT)->cb_qk
-                                mul_phase(q_row, slot_base, col_base, cols, head_base);  // gate-mul + reduce
+                                matmul_phase(q_row, col_base, cols, head_base);  // act(q.kT)->cb_qk
+                                if constexpr (reduce_max) {
+                                    max_phase(slot_base, col_base, cols);  // max over heads
+                                } else {
+                                    mul_phase(q_row, slot_base, col_base, cols, head_base);  // gate-mul + reduce
+                                }
                             }
                         } else {
                             // head-streaming / KC==1 fallback (all heads -> one plane; G==1 only).
