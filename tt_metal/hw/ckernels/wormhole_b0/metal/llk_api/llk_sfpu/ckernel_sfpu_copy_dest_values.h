@@ -14,22 +14,39 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
+// sfpi layout that loads and stores Dest in the given mode
+constexpr sfpi::DataLayout copy_dest_layout(const InstrModLoadStore mode) {
+    switch (mode) {
+        case InstrModLoadStore::DEFAULT: return sfpi::DataLayout::FSrcB;
+        case InstrModLoadStore::FP16A: return sfpi::DataLayout::F16a;
+        case InstrModLoadStore::FP16B: return sfpi::DataLayout::F16b;
+        case InstrModLoadStore::FP32: return sfpi::DataLayout::F32;
+        case InstrModLoadStore::INT32: return sfpi::DataLayout::I32;
+        case InstrModLoadStore::INT8: return sfpi::DataLayout::SM8;
+        case InstrModLoadStore::UINT16: return sfpi::DataLayout::U16;
+        default: return sfpi::DataLayout::None;
+    }
+}
+
 // Generalized copy_dest_value that works with any DataFormat
 template <DataFormat DATA_FORMAT, bool APPROXIMATION_MODE, int ITERATIONS = 8>
 void copy_dest_value(const uint dst_index_in, const uint dst_index_out, const uint /* unused */) {
-    constexpr InstrModLoadStore instr_mod_index = GetSfpLoadStoreInstrMod<DATA_FORMAT>();
-    // size of each tile in Dest is 64 rows
-    constexpr uint dst_tile_size = 64;
+    constexpr sfpi::DataLayout layout = copy_dest_layout(GetSfpLoadStoreInstrMod<DATA_FORMAT>());
+    static_assert(layout != sfpi::DataLayout::None, "copy_dest_value has no sfpi DataLayout for this format");
+    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+    constexpr uint dst_tile_size_sfpi = 32;
     for (int d = 0; d < ITERATIONS; d++) {
-        // For some reason using __builtin_rvtt_sfp{load,store} here
-        // results in test failures.  The compiler unrolls this loop
-        // and with the builtin emits assembly directly, rather than
-        // synthesize the insn.  Presumably the same problem occurs
-        // with using sfpi -- if it was extended to expose the
-        // ADDR_MOD PR #41879
-        // See tenstorrent/tt-metal#67141.
-        TT_SFPLOAD(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_3, dst_index_in * dst_tile_size);
-        TT_SFPSTORE(p_sfpu::LREG0, instr_mod_index, ADDR_MOD_3, dst_index_out * dst_tile_size);
+        const auto in = sfpi::dst_reg[dst_index_in * dst_tile_size_sfpi].mode<layout>();
+        const auto out = sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>();
+        if constexpr (layout == sfpi::DataLayout::I32) {
+            out = sfpi::vInt(in);
+        } else if constexpr (layout == sfpi::DataLayout::SM8) {
+            out = sfpi::vSMag(in);
+        } else if constexpr (layout == sfpi::DataLayout::U16) {
+            out = sfpi::vUInt(in);
+        } else {
+            out = sfpi::vFloat(in);
+        }
         dst_reg++;
     }
 }

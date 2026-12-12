@@ -50,17 +50,17 @@ void bind_indexed_fill(nb::module_& mod) {
                 and is skipped. If an index appears more than once, the slice of ``input_tensor_b`` listed last wins.
 
                 Filling along the last dim of a ROW_MAJOR input, or one of the last two dims of a TILE input, permutes
-                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this turns NaN
-                into infinity and ``-0.0`` into ``0.0`` for ``BFLOAT16``
-                (https://github.com/tenstorrent/tt-metal/issues/67719), and rounds ``BFLOAT8_B`` and ``BFLOAT4_B``
-                values again into new blocks, so they can differ from the input's.
+                both inputs so that ``dim`` comes first, and permutes the result back. On the last dim, this rounds
+                ``BFLOAT8_B`` and ``BFLOAT4_B`` values again into new blocks, so they can differ from the input's. On
+                Quasar, ``BFLOAT16`` values must also not be NaN there, and ``-0.0`` can come out as ``0.0``
+                (https://github.com/tenstorrent/tt-metal/issues/67719).
 
             Memory Support:
                 - Interleaved: DRAM and L1. ``input_tensor_a``, ``input_tensor_b`` and the output can each use a different buffer type
                 - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED, in DRAM or L1, and ND sharded. A sharded input can give an interleaved output, and the reverse
                 - A sharded BFLOAT8_B or BFLOAT4_B ``input_tensor_a`` or ``input_tensor_b`` is not supported for dims 2 and 3; interleaved inputs can still give a sharded output (https://github.com/tenstorrent/tt-metal/issues/67720)
-                - A ROW_MAJOR HEIGHT_SHARDED ``input_tensor_a`` whose shard rows are not a multiple of 32 bytes fails for ``dim`` 0 when ``batch_id`` is in L1 and the output is sharded the same way with one batch per core; ``batch_id`` in DRAM avoids it (https://github.com/tenstorrent/tt-metal/issues/67722)
                 - A ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED ``input_tensor_a``, ``input_tensor_b`` or output is supported for ``dim`` 0 and the last dim, but not for dims 1 and 2. For ``dim`` 0, ``input_tensor_a`` and the output must both be in L1 with the same memory layout, grid and shard shape, ROW_MAJOR shard orientation and even sharding, and ``input_tensor_b`` must be interleaved. With a WIDTH_SHARDED ``input_tensor_a``, ``input_tensor_b`` can also be WIDTH_SHARDED in L1 on the same grid, with the same shard width and ROW_MAJOR shard orientation. With a BLOCK_SHARDED ``input_tensor_a``, the grid must be rectangular, with ``input_tensor_a.shape[0]`` divisible by its number of rows
+                - For ``dim`` 0, a ROW_MAJOR WIDTH_SHARDED or BLOCK_SHARDED ``input_tensor_a`` whose shard rows are not a multiple of 32 bytes fails (https://github.com/tenstorrent/tt-metal/issues/68165)
         )doc";
 
     ttnn::bind_function<"indexed_fill">(

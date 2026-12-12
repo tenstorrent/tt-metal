@@ -23,7 +23,8 @@ def heads_packed_offsets(rows, num_heads):
     when each head's values fill whole alignment units of the buffer, else a page per head."""
     per_head = rows.shape[-1] // num_heads
     in_l1 = rows.memory_config().buffer_type == ttnn.BufferType.L1
-    alignment = ttnn.get_l1_alignment() if in_l1 else ttnn.get_dram_alignment()
+    device = rows.device()
+    alignment = ttnn.get_l1_alignment(device) if in_l1 else ttnn.get_dram_alignment(device)
     if (per_head * rows.element_size()) % alignment == 0:
         return rows
     return ttnn.reshape(rows, (rows.shape[0], rows.shape[1], num_heads, per_head))

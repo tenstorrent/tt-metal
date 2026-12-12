@@ -19,6 +19,11 @@ struct ReshapeViewTiledProgramFactory {
         const ReshapeViewParams& operation_attributes,
         const ReshapeViewInputs& tensor_args,
         Tensor& tensor_return_value);
+
+    // How many reader/writer pairs (1 to 3) the program runs. On Quasar that follows the work of the busiest core
+    // and the L1 that is free for program buffers right now; other architectures always get 1. The L1 limit
+    // changes with what lives in L1 while the tensor specs stay the same, so the program hash includes the answer.
+    static uint32_t num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input);
 };
 
 }  // namespace ttnn::prim

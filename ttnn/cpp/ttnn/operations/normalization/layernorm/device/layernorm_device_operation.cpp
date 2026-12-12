@@ -588,13 +588,8 @@ tt::tt_metal::TensorSpec LayerNormDeviceOperation::compute_output_specs(
                     return tt::tt_metal::TensorSpec(
                         output_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_config));
                 }
-                if (operation_attributes.distributed_norm_stage == DistributedLayerNormStage::POST_ALL_GATHER) {
-                    auto output_shard_spec = operation_attributes.output_mem_config.shard_spec().value();
-                    auto input_shard_spec = input_tensor.shard_spec().value();
-                    if (output_shard_spec != input_shard_spec) {
-                        output_padded_shape[3] = output_shard_spec.shape[1] * output_shard_spec.num_cores();
-                    }
-                }
+                // POST_ALL_GATHER keeps the input's padded width even when the output shard grid is wider than the
+                // tensor: that grid padding comes from the shard spec, not from the tensor's padded shape.
 
                 if (program_config.inplace) {
                     return input_tensor.tensor_spec();

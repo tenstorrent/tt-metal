@@ -411,7 +411,7 @@ def run_math_matmul(
 
     def make_config(mop_per_row):
         return TestConfig(
-            "sources/math_matmul_test.cpp",
+            "sources/matmul_test.cpp",
             formats,
             templates=[
                 STOCHASTIC_ROUNDING(matmul_config.stochastic_rnd),
@@ -420,25 +420,15 @@ def run_math_matmul(
                 MATMUL_ROW_MOP(mop_per_row),
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            ],
-            runtimes=[
-                TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
-                NUM_BLOCKS(num_blocks),
                 LOOP_FACTOR(1),
-                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                NUM_BLOCKS(num_blocks),
                 NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
                 UNPACK_TRANS_FACES(transpose),
-                UNPACK_TRANS_WITHIN_FACE(transpose),
                 PARTIAL_FACE(
                     partial_a=matmul_config.face_layout_config.partial_face_in0,
                     partial_face_pack=matmul_config.face_layout_config.partial_face_pack,
                     partial_b=matmul_config.face_layout_config.partial_face_in1,
                     partial_face_math=matmul_config.face_layout_config.partial_face_math,
-                ),
-                CRK_TILE_DIMM(
-                    matmul_config.tile_dimensions.ct_dim,
-                    matmul_config.tile_dimensions.rt_dim,
-                    matmul_config.tile_dimensions.kt_dim,
                 ),
                 IN_TILE_DIMS(
                     matmul_config.tile_dimensions.in0_tile_r_dim,
@@ -447,6 +437,16 @@ def run_math_matmul(
                     matmul_config.tile_dimensions.in1_tile_c_dim,
                 ),
                 DEST_INDEX(dst_index),
+            ],
+            runtimes=[
+                TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
+                NUM_TILES_IN_BLOCK(num_tiles_in_block),
+                UNPACK_TRANS_WITHIN_FACE(transpose),
+                CRK_TILE_DIMM(
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.kt_dim,
+                ),
             ],
             variant_stimuli=StimuliConfig(
                 tilized_in0_l1_view.flatten(),

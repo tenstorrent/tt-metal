@@ -101,6 +101,7 @@ constexpr sparse_sdpa::kv_stage::Alignment stage_align{
     get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_DRAM_ALIGNMENT)};
 static_assert(
     stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
+constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_BLOCK_SHIFT);
 constexpr uint32_t gather_slabs = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::GATHER_SLABS);
 
 // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
@@ -120,7 +121,21 @@ constexpr uint32_t latent_row_bytes = latent_width;
 constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
 constexpr uint32_t idx_row_bytes = topk * idx_elem_bytes;  // one index row
 constexpr uint32_t stage_run = sparse_sdpa::kv_stage::run_rows(block_cyclic, bc_chunk_local, stage_num_banks);
-using Stage = sparse_sdpa::KvStage<stage_num_cores, packed_row_bytes, stage_num_banks, stage_run>;
+using Stage = sparse_sdpa::KvStage<stage_num_cores, packed_row_bytes, stage_num_banks, stage_run, stage_block_shift>;
+constexpr uint32_t stage_cap_blocks = sparse_sdpa::kv_stage::cap_blocks(
+    stage_pages, packed_row_bytes, stage_num_cores, stage_run, stage_align, stage_block_shift);
+static_assert(!staging || stage_cap_blocks > 0, "the host stages only when the staging CB holds a whole block");
+
+// The gathers' setup: the staging cores' coordinates and the fused-dequant scale table. With staging it overlaps
+// the copy reads instead of delaying the samples.
+FORCE_INLINE void setup_gathers(const sparse_sdpa::kv_stage::Xy* xy) {
+    if constexpr (staging) {
+        Stage::init_coords(xy);
+    }
+    if constexpr (fused_dequant) {
+        sparse_sdpa::Pow2ScaleTable::init();
+    }
+}
 
 // KV staging (kv_stage, sparse_sdpa_common.hpp): post samples, take core 0's plan, copy, wait for LIVE. Tokens
 // [first_tok, end_tok) are this core's. Once per op, so built for size (cold): the kernel config buffer holds every
@@ -139,18 +154,15 @@ __attribute__((cold, noinline)) void stage_kv(
     namespace ks = sparse_sdpa::kv_stage;
     constexpr uint32_t samplers = ks::sampling_cores(stage_num_cores);
     constexpr uint32_t sample_slot = ks::sample_slot_bytes(stage_align);
-    using Plan = sparse_sdpa::BlockPlan<
-        samplers,
-        sample_slot,
-        ks::cap_blocks(stage_pages, packed_row_bytes, stage_num_cores, stage_run, stage_align)>;
+    using Plan = sparse_sdpa::BlockPlan<samplers, sample_slot, stage_cap_blocks, stage_block_shift>;
     const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
-    const uint32_t nblocks = ks::blocks_of(get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS));
+    const uint32_t nblocks = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS) >> stage_block_shift;
     const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
     const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores, stage_align);
     volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
     stage.slots = meta + ks::meta_bytes(stage_num_cores, stage_align);
-    Stage::init_coords(reinterpret_cast<const ks::Xy*>(get_common_arg_addr(stage_xy_arg)));
-    const uint64_t core0 = sparse_sdpa::noc_addr_at(Stage::coord[0], 0);
+    const auto* xy = reinterpret_cast<const ks::Xy*>(get_common_arg_addr(stage_xy_arg));
+    const uint64_t core0 = get_noc_addr(ks::xy_x(xy[0]), ks::xy_y(xy[0]), 0);
     if (core % sparse_sdpa::tuning::SAMPLER_STRIDE == 0) {
         const uint32_t scratch = meta + ks::scratch_offset(stage_num_cores, stage_align);
         volatile tt_l1_ptr uint32_t* slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
@@ -158,13 +170,13 @@ __attribute__((cold, noinline)) void stage_kv(
         if (first_tok < end_tok) {  // this core has a token
             noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = first_tok}, {.offset_bytes = 0});
             noc.async_read_barrier();
-            sparse_sdpa::sample_picks<topk>(idx_ptr, slot);
+            sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot);
         }
         dataflow_kernel_lib::l1_stores_landed(scratch);  // slot[0] is stored last
         noc_async_write(
             scratch, core0 | (meta + (core / sparse_sdpa::tuning::SAMPLER_STRIDE) * sample_slot), sample_slot);
         noc_async_write_barrier();
-        sparse_sdpa::inc_remote_sem(core0, ks::SAMPLES_SEMAPHORE_ID);
+        sparse_sdpa::inc_remote_sem(core0, ks::COUNT_SEMAPHORE_ID);
     }
     // Core 0 multicasts the staged block list with its count + 1, then ks::LIVE once every copy landed.
     constexpr auto stage_mcast = dataflow_kernel_lib::McastArgs<
@@ -172,7 +184,7 @@ __attribute__((cold, noinline)) void stage_kv(
         get_named_compile_time_arg_val("stage_mcast_rt_offset")>();
     auto stage_sender = stage_mcast.optional_sender(noc);  // core 0
     if (core == 0) {
-        sparse_sdpa::wait_sem_at_least(get_semaphore(ks::SAMPLES_SEMAPHORE_ID), samplers);
+        sparse_sdpa::wait_sem_at_least(get_semaphore(ks::COUNT_SEMAPHORE_ID), samplers);
         const uint32_t planned = Plan::plan(meta, nblocks, list);
         // An empty list still sends one aligned word (unread), so the plan has one send path.
         dataflow_kernel_lib::l1_stores_landed(list_l1 + (planned > 0 ? planned - 1 : 0) * sizeof(ks::BlockId));
@@ -180,19 +192,23 @@ __attribute__((cold, noinline)) void stage_kv(
     }
     const uint32_t staged = stage_mcast.observe_signal() - 1;
     if (staged > 0) {  // nothing staged skips the copy and its handshake
-        Stage::build_table(list, staged, nblocks);
         sparse_sdpa::stage_copy_runs<block_cyclic, bc_chunk_local, bc_sp, bc_shard_stride_gap, bc_slab_stride_gap>(
             stage, kv, kv_page_offset, list, staged, core, 0);
+    }
+    setup_gathers(xy);
+    if (staged > 0) {
+        Stage::build_table(list, staged, nblocks);
+        noc_async_read_barrier();
         // The writer read the count before it posted: LIVE (on the same flag) cannot reach it first.
         sparse_sdpa::wait_sem_at_least(get_semaphore(ks::WRITER_SEMAPHORE_ID), 1);
-        sparse_sdpa::inc_remote_sem(core0, ks::STAGED_SEMAPHORE_ID);
+        sparse_sdpa::inc_remote_sem(core0, ks::COUNT_SEMAPHORE_ID);
         if (core == 0) {
-            sparse_sdpa::wait_sem_at_least(get_semaphore(ks::STAGED_SEMAPHORE_ID), stage_num_cores);
+            sparse_sdpa::wait_sem_at_least(get_semaphore(ks::COUNT_SEMAPHORE_ID), samplers + stage_num_cores);
             stage_sender->send_signal(ks::LIVE);
         }
         stage_mcast.observe_signal(ks::LIVE);
     }
-    stage.rows = staged * ks::BLOCK;
+    stage.rows = staged << stage_block_shift;
 }
 
 // Scaled KV: gathers one group (gather_slabs 32-row slabs) of a chunk into cb_k_rm, the writer gathering half on its
@@ -293,9 +309,6 @@ void kernel_main() {
     const uint32_t idx_l1 = idx_cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
 
-    if constexpr (fused_dequant) {
-        sparse_sdpa::Pow2ScaleTable::init();
-    }
     Stage stage;
     if constexpr (staging) {
         stage_kv(
@@ -308,6 +321,8 @@ void kernel_main() {
             kv_batch_page_offset,
             tok_start - (head_c0 != 0 ? 1u : 0u),
             tok_start + tok_count + (tail_c1 != 0 ? 1u : 0u));
+    } else {
+        setup_gathers(nullptr);
     }
     const KGather<decltype(kv)> k_gather{
         noc, kv, stage, k_cb, scale_bcast_cb, kreq_cb, kack_cb, idx_ptr, kv_batch_page_offset};

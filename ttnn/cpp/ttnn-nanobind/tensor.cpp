@@ -43,6 +43,7 @@
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt_stl/reflection.hpp>
 #include "ttnn/tensor/types.hpp"
 
 using namespace tt::tt_metal;
@@ -54,6 +55,37 @@ namespace ttnn::tensor {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRange;
 using tt::tt_metal::CoreRangeSet;
+
+namespace {
+
+// Python needs objects that compare equal to hash equally. When both configs were created the same way, operator==
+// ignores what TensorSpec derives for a config (the other shard spec, and the 2D layout of a config created from an
+// nd_shard_spec), so hash the config without them. A hand-written config has none and keeps its hash, which names
+// files such as lazy_weight caches.
+//
+// Configs created from different specs (one from a shard_spec, one from an nd_shard_spec) can still compare equal,
+// when both carry both specs and the same layout, yet hash differently. That is accepted: it needs a tensor's config
+// compared against one created the other way, and hashing them equally would mean dropping the creation path, which
+// would change every existing hash.
+MemoryConfig without_derived_fields(const MemoryConfig& config) {
+    // An INTERLEAVED config can carry a shard spec that allocation ignores, as one loaded from an older tensor file
+    // does. Leave it out, so that rebuilding the config doesn't depend on the constructor accepting it.
+    MemoryConfig rebuilt = config.created_with_nd_shard_spec()
+                               ? MemoryConfig(config.buffer_type(), config.nd_shard_spec())
+                               : MemoryConfig(
+                                     config.memory_layout(),
+                                     config.buffer_type(),
+                                     config.is_sharded() ? config.shard_spec() : std::nullopt);
+    if (experimental::per_core_allocation::is_per_core_allocation(config)) {
+        experimental::per_core_allocation::set_per_core_allocation(rebuilt, true);
+    }
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(config)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(rebuilt, true);
+    }
+    return rebuilt;
+}
+
+}  // namespace
 
 void tensor_mem_config_module_types(nb::module_& m_tensor) {
     export_enum<Layout>(m_tensor);
@@ -545,7 +577,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
         .def(
             "__hash__",
             [](const MemoryConfig& memory_config) -> ttsl::hash::hash_t {
-                return ttsl::hash::detail::hash_object(memory_config);
+                return ttsl::hash::detail::hash_object(without_derived_fields(memory_config));
             })
         .def("is_sharded", &MemoryConfig::is_sharded, "Whether tensor data is sharded across multiple cores in L1")
         .def(
