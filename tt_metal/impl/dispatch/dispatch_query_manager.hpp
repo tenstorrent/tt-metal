@@ -11,7 +11,7 @@
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "dispatch_core_manager.hpp"
 #include <tt-umd/types/xy_pair.hpp>
