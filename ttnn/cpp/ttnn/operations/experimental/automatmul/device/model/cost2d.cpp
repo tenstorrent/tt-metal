@@ -4006,7 +4006,7 @@ int64_t out_write_pages(
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x, double page_bytes) {
-    if (noc::wr_door_legacy()) {  // N14: 45.8 cycles per 2 KB page, scaled by page bytes (WRDOOR=0, A / B only)
+    if (noc::wr_door_legacy()) {  // N14 (the default; PWR held): 45.8 cycles per 2 KB page, scaled by page bytes
         return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).cyc * page_bytes / 2048.0;
     }
     // PWR (2.33 round 16): a door takes each page in wr_door_cyc(page); a link passes a page in its flits

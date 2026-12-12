@@ -6118,7 +6118,8 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     1.315); pooled over both hosts and four dies (32 points) 4.01 + 1.319 x flits, residual sd 0.7 cycles. The form is
     the mechanism: `noc::wr_door_cyc(page bytes)` = WR_DOOR_PKT + WR_DOOR_FLIT x flits (flits = bytes / 64 + the
     header), AICLK cycles, used by 2D's out_write (door pages at wr_door_cyc, link pass-through at the page's flits),
-    1D's out_writer and the BANDS sim (debug hook `WRDOOR=0`: N14's form, A / B only). The constants stay 4.22 / 1.315
+    1D's out_writer and the BANDS sim (held, see below: since DBK2 the default is N14's form and debug hook `WRDOOR=1` opts
+    into this one, A / B only). The constants stay 4.22 / 1.315
     (the first fit, within both hosts' spread): the pooled 4.01 / 1.319 moves one pick (Galaxy q27_down_p4k's chunk
     split 60 / 68 -> 70 / 58, 671.7 -> 671.5 us), so the device-checked constants stand. WR_DOOR_PKT, the per-packet
     door cost beyond the header flit (about 3 flit times), is measured; its mechanism (the NIU's write response, the
@@ -6139,6 +6140,9 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     higher 2 KB cost turns near-ties toward deep blocks (ibw 16) that the model under-prices in every layout (il_q27
     m128 2 / 16 priced 55.4, measured 60.3; il_head 18 / 16 on the Galaxy chip). It lands together with that deep-block
     term (round 17). The release candidate stays il0.
+  - **The held door is the code default (DBK2, 2026-12-12).** `noc::wr_door_legacy()` is N14's 45.8 cycles per 2 KB
+    page unless `WRDOOR=1`. The branches from pwr through dbk had the probe form on by default (`WRDOOR=0` restored
+    N14). The probe form stays held until the deep-block term is device-checked against it.
   - **Planner follow-up (not done):** price the Dst from the caller's config (the d16 contour and reload saving exist;
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
@@ -6238,7 +6242,7 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     with per-request stamps in the 2D strips read. Landing rule: il_head on the Galaxy <= tt, and no il release cell
     slower than il0 beyond noise on either platform.
 - **Round 19 (DBK, 2026-12-12): the barrier tail priced in closed form (default; debug hook `1D_ILTAIL=0`: without it).
-  Device-checked (274008 / 274009): landed.**
+  Device-checked (274008 / 274009): the landing rule holds; the held PWR door is off by default since this round.**
   - **Term.** At each of the nb - 1 block boundaries the il price adds max(0, tail - ovl) cycles to ILCF2's read end:
     - tail = a x Rb / nb: a is the laggards' share of a block, Rb / nb the block's read time (ILCF2's bound per block).
     - a = 1 - the median, over the busiest door's NoC0 readers, of (the reader's last position + 1) / the door's NoC0
@@ -6355,6 +6359,18 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
       | t5120_m128 | 0.913 |
 
       PCC is unchanged on every cell of both platforms.
+    - **The door in the device check, and the pick diff against the release head b37a6b5d4c8.**
+      - 274008 / 274009 ran 7776ef68e10 with the held PWR door on by default (round 16), in both the new arm and the il0
+        arm. So the QB2 rows compare the door against the door: notra_m128_k4096's 2D 3 / 16 at 22.50 us is the door's
+        pick, not the release's (BANDS, 18.43 on 273557).
+      - The N14 door is now the default (`WRDOOR=1` opts into the probe form). With it, the offline pick diff of this
+        round against b37a6b5d4c8 has one change and no other pick or price moving:
+        - the 332 P8 cases (QB2 d0 columns and the Galaxy 0x3ffb columns, every weight variant);
+        - QB2 dies d1-d3 with their own columns (166 cases each, every weight variant);
+        - the one change is Galaxy il_head: 18 / 16 1 x 2 (695.21) -> pcn 27 ibw 1 1 x 3 pad (701.63; 702.04 with the
+          door on).
+      - The door is a cost-model term only, so the pick's program is the one 274009 measured: 725.45 us vs tt 876.63
+        (0.828). That measurement stands; no further device run.
     - **DBK-1 is unresolved.** The overlap was chosen to fit the five points; it is not derived. The release rests on the
       new pick's measured time against tt, not on the price. The lead for deriving it is the q16 zones' burst /
       starvation pattern: the last readers land in bursts of 4-8 after gaps of about 3 k cycles, and the per-block

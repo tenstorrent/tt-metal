@@ -33,8 +33,8 @@ inline constexpr int T_SVC_L1 = 40, T_SVC_DRAM_X = 132;
 inline constexpr double CH_GBPS = 63.3;
 // PWR (DESIGN.md 2.33 round 16; probe WRDOOR, exabox 273432 + repeat): a DRAM door ingests a write packet of fl flits
 // (page bytes / 64 + the header) in WR_DOOR_PKT + WR_DOOR_FLIT x fl AICLK cycles: a per-packet cost that does not
-// shrink with the page plus the flits at 48.7 B / clk. Supersedes N14's 45.8 cycles per 2 KB page scaled by page bytes
-// (debug hook WRDOOR=0 restores that, A / B only).
+// shrink with the page plus the flits at 48.7 B / clk. Held (round 16: two changed picks slower on 273557): the default
+// is N14's 45.8 cycles per 2 KB page scaled by page bytes; debug hook WRDOOR=1 opts into the probe form (A / B only).
 inline constexpr double WR_DOOR_PKT = 4.22, WR_DOOR_FLIT = 1.315;
 inline double wr_flits(double page_bytes) { return double(int64_t((page_bytes + 63.0) / 64.0)) + 1.0; }
 bool wr_door_legacy();

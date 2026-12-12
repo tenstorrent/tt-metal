@@ -1247,7 +1247,7 @@ std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, doub
     return out;
 }
 
-bool wr_door_legacy() { return debug::get_or("WRDOOR", "1") == "0"; }
+bool wr_door_legacy() { return debug::get_or("WRDOOR", "") != "1"; }  // PWR held: N14 unless WRDOOR=1
 double wr_door_cyc(double page_bytes) {
     return wr_door_legacy() ? 45.8 * page_bytes / 2048.0 : WR_DOOR_PKT + WR_DOOR_FLIT * wr_flits(page_bytes);
 }
