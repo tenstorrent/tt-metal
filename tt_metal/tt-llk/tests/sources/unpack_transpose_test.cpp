@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -40,18 +41,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /*tilize_en*/, num_tiles, TILE_NUM_FACES);
+    // A 32-bit input at dest_acc=Yes unpacks straight to Dest, as production's transpose_init selects for a 32-bit CB.
+    const auto init = [&]
     {
-        START_PERF_MEASURE("INIT")
-
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
-        // A 32-bit input at dest_acc=Yes unpacks straight to Dest, as production's transpose_init selects for a 32-bit CB.
         _llk_unpack_A_init_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES,
             UNPACK_TRANSPOSE_WITHIN_FACE,
             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
             formats.unpack_A_src,
             formats.unpack_A_dst);
+    };
+    {
+        START_PERF_MEASURE("INIT")
+
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        init();
         PROFILER_SYNC();
     }
 
@@ -74,15 +79,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Production re-runs unpack_A_init before every tile or every few tiles; the period is the number of tiles between inits.
             // A countdown keeps the modulo out of the measured loop and out of the SPEED_OF_LIGHT build, where a constexpr period of 0 would be a division by
             // zero.
-            const auto reinit = [&]
-            {
-                _llk_unpack_A_init_<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                    UNPACK_TRANSPOSE_FACES,
-                    UNPACK_TRANSPOSE_WITHIN_FACE,
-                    ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, TILE_NUM_FACES),
-                    formats.unpack_A_src,
-                    formats.unpack_A_dst);
-            };
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 std::uint32_t until_reinit = 0;
@@ -90,7 +86,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if (until_reinit == 0)
                     {
-                        reinit();
+                        init();
                         until_reinit = UNPACK_REINIT_PERIOD;
                     }
                     --until_reinit;
@@ -136,13 +132,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /*tilize_en*/, num_tiles, TILE_NUM_FACES);
+
+    const auto init = [&]
+    {
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /*is_int_fpu_en*/, PackMode::Default>(
+            ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
+    };
     {
         START_PERF_MEASURE("INIT")
 
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /*is_int_fpu_en*/, PackMode::Default>(
-            ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
+        init();
         PROFILER_SYNC();
     }
 
@@ -175,46 +176,49 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else
         {
             // Production's transpose_init re-inits the math datacopy together with unpack_A, on the same tiles as the unpack thread.
-            const auto reinit = [&]
+            // Period 0 takes its own loop, as on the unpack thread, so the countdown stays out of its measured loop.
+            const auto tile_loop = [&](auto reinit_en)
             {
-                _llk_math_eltwise_unary_datacopy_init_wrapper_<
-                    DataCopyType::A2D,
-                    is_fp32_dest_acc_en,
-                    BroadcastType::NONE,
-                    false /*is_int_fpu_en*/,
-                    PackMode::Default>(ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
-            };
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
-            {
-                std::uint32_t until_reinit = 0;
-                for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    [[maybe_unused]] std::uint32_t until_reinit = 0;
+                    for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
                     {
-                        _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
-                    }
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
-                    {
-                        if (UNPACK_REINIT_PERIOD != 0)
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
-                            if (until_reinit == 0)
-                            {
-                                reinit();
-                                until_reinit = UNPACK_REINIT_PERIOD;
-                            }
-                            --until_reinit;
+                            _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                         }
-                        LLK_ASSERT(
-                            (tile < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                            "Tile index exceeds maximum destination tiles");
-                        _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-                            tile, formats.math, formats.math);
-                    }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
+                        {
+                            if constexpr (decltype(reinit_en)::value)
+                            {
+                                if (until_reinit == 0)
+                                {
+                                    init();
+                                    until_reinit = UNPACK_REINIT_PERIOD;
+                                }
+                                --until_reinit;
+                            }
+                            LLK_ASSERT(
+                                (tile < get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                "Tile index exceeds maximum destination tiles");
+                            _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                                tile, formats.math, formats.math);
+                        }
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                        }
                     }
                 }
+            };
+            if (UNPACK_REINIT_PERIOD != 0)
+            {
+                tile_loop(std::true_type {});
+            }
+            else
+            {
+                tile_loop(std::false_type {});
             }
         }
         PROFILER_SYNC();

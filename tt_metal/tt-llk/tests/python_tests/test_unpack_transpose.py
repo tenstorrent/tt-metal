@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -67,12 +68,17 @@ UNPACK_TRANSPOSE_SWEEP = {
     )[:1]
     + [[128, 128]],
     # Tiles between unpack_A + math datacopy inits: 0 inits once, 1 before every
-    # tile, 2 before every other tile. Only the faces+within transpose that
-    # production's transpose_init re-runs per tile takes a nonzero period.
-    "unpack_reinit_period": lambda unpack_transpose_faces, unpack_transpose_within_face: (
+    # tile, 2 before every other tile. Only the transposes production's
+    # transpose_init re-runs per tile take a nonzero period: faces+within for a
+    # 16-bit CB, and faces-only unpack to Dest for a 32-bit CB (the Welford
+    # groupnorm and fp32 layernorm loops).
+    "unpack_reinit_period": lambda formats, unpack_transpose_faces, unpack_transpose_within_face: (
         [0, 1, 2]
         if unpack_transpose_faces == Transpose.Yes
-        and unpack_transpose_within_face == Transpose.Yes
+        and (
+            unpack_transpose_within_face == Transpose.Yes
+            or formats.input_format.is_32_bit()
+        )
         else [0]
     ),
 }
@@ -205,7 +211,12 @@ def _run_unpack_transpose(
 
     result = configuration.run().result
     result = result_tensor(result, formats.output_format, golden_tensor)
-    assert passed_test(golden_tensor, result, formats.output_format)
+    if formats.input_format.is_32_bit() and formats.output_format.is_32_bit():
+        # Unpack to Dest and a 32-bit pack move the bits unchanged, so a drop to
+        # tf32 or bf16 precision must fail.
+        assert torch.equal(result, golden_tensor), "Assert against golden failed"
+    else:
+        assert passed_test(golden_tensor, result, formats.output_format)
 
 
 @parametrize(**UNPACK_TRANSPOSE_SWEEP)
