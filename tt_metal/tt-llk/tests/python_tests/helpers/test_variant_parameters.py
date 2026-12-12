@@ -225,6 +225,20 @@ class RUN_TWICE(TemplateParameter):
 
 
 @dataclass
+class REINIT_DECOY_FORMAT(TemplateParameter):
+    """``#define REINIT_DECOY_FORMAT <format>``: the plain eltwise binary kernel runs one more init, with the ALU declared the same way, before its own.
+
+    Both inits have the ALU declared and the init formats equal, no data flows through the first, and the execute must follow the
+    second: the state the first init stored has to be rewritten.
+    """
+
+    decoy_format: DataFormat
+
+    def convert_to_cpp(self) -> str:
+        return f"#define REINIT_DECOY_FORMAT {self.decoy_format.cpp_enum_value}"
+
+
+@dataclass
 class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
     """``#define ELTWISE_BCAST_HIFI_INIT <broadcast type>``: the binary SFPU kernel runs a Float32 HiFi3 Elwmul broadcast init after its SFPU init.
 

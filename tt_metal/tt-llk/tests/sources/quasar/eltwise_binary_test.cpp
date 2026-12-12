@@ -123,6 +123,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
+#ifdef REINIT_DECOY_FORMAT
+        // An earlier init for another format, with the ALU declared the same way and no data through it. The init below must rewrite what this one stored.
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(REINIT_DECOY_FORMAT, REINIT_DECOY_FORMAT);
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+            REINIT_DECOY_FORMAT, REINIT_DECOY_FORMAT, tensor_shape, ACC_TO_DEST);
+#endif
         DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(math_format, math_format, tensor_shape, ACC_TO_DEST);
