@@ -62,7 +62,7 @@ Tensor to_layout_impl(
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const float pad_value,
-    const bool runtime_shapes) {
+    const bool runtime_rows) {
     if (tensor_arg.layout() == layout) {
         if (dtype.has_value() and dtype.value() != tensor_arg.dtype()) {
             log_warning(
@@ -130,7 +130,7 @@ Tensor to_layout_impl(
         bool use_multicore_untilize = true;
         bool use_multicore_tilize = true;
 
-        // With runtime_shapes an interleaved tensor takes the padding ops'
+        // With runtime_rows an interleaved tensor takes the padding ops'
         // shape-free programs whether or not its last two dims are whole tiles,
         // so one program serves every shape with the same last dim. Whole-tile
         // shapes thus give up tilize's and untilize's own programs. The output
@@ -140,7 +140,7 @@ Tensor to_layout_impl(
         const bool float_dtype =
             tensor.dtype() == ttnn::DataType::BFLOAT16 || tensor.dtype() == ttnn::DataType::FLOAT32;
         const auto rank = tensor.logical_shape().rank();
-        const bool shape_free = runtime_shapes && float_dtype && !tensor.is_sharded() &&
+        const bool shape_free = runtime_rows && float_dtype && !tensor.is_sharded() &&
                                 !output_memory_config.is_sharded() &&
                                 output_memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
                                 tensor.tensor_spec().tile() == tt::tt_metal::Tile() && rank >= 2 && rank <= 4;
@@ -300,9 +300,9 @@ Tensor to_layout(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const float pad_value,
-    const bool runtime_shapes) {
+    const bool runtime_rows) {
     return operations::core::CMAKE_UNIQUE_NAMESPACE::to_layout_impl(
-        tensor_arg, layout, dtype, memory_config, sub_core_grids, pad_value, runtime_shapes);
+        tensor_arg, layout, dtype, memory_config, sub_core_grids, pad_value, runtime_rows);
 }
 
 }  // namespace ttnn
