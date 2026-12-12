@@ -321,7 +321,7 @@ bool neighbor_pad_async_is_shape_free(
     const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& /*tensor_args*/) {
     // The input is never sharded (validated); a sharded output's accessor args
     // would carry its shard shape.
-    return args.runtime_shapes && args.dim > 0 && !args.output_mem_config.is_sharded();
+    return args.runtime_shape && args.dim > 0 && !args.output_mem_config.is_sharded();
 }
 
 tt::tt_metal::WorkloadDescriptor NeighborPadAsyncMeshWorkloadFactory::create_workload_descriptor(
