@@ -279,6 +279,41 @@ bool is_llk2_addc_rowbcast_variant(
     return std::all_of(formats.begin(), formats.end(), [](tt::DataFormat f) { return f == tt::DataFormat::Float16_b; });
 }
 
+// LLK 2.0: the traced variant of ternary_sfpu_col_scalar_bcast_ttt.cpp (the DiT's Float32 lerp with a one-element
+// weight tensor, BCAST_C) has a 2.0 twin, tt_metal/tt-llk/llk2/kernels/ternary_sfpu_col_scalar_bcast_ttt.cpp, driven by
+// the same DFBs, defines, named and runtime args; recognised and selected as the addcmul variant above.
+constexpr const char* kLlk2LerpColScalarKernel = "tt_metal/tt-llk/llk2/kernels/ternary_sfpu_col_scalar_bcast_ttt.cpp";
+constexpr const char* kLlk2LerpColScalarId = "ternary_ternary_sfpu_col_scalar_bcast_ttt_8d5c378a";
+
+bool is_llk2_lerp_col_scalar_variant(
+    tt::ARCH arch,
+    const std::string& compute_kernel_path,
+    const std::map<std::string, std::string>& defines,
+    uint32_t num_tiles_per_cycle,
+    uint32_t scalar_is_true,
+    bool fp32_dest_acc_en,
+    const std::vector<tt::DataFormat>& formats) {
+    static const std::map<std::string, std::string> traced_defines{
+        {"BCAST_A", "0"},
+        {"BCAST_A_FLUSH_ZEROS", "0"},
+        {"BCAST_B", "0"},
+        {"BCAST_C", "1"},
+        {"FILL_LLK", "fill_tile"},
+        {"FILL_WITH_VALUE_FLOAT", "1"},
+        {"TERNARY_SFPU_OP_FUNC", "lerp_tile<DataFormat::Float32>"},
+        {"TERNARY_SFPU_OP_INIT", "lerp_tile_init"},
+    };
+    const std::string_view source = "ternary/device/kernels/compute/ternary_sfpu_col_scalar_bcast_ttt.cpp";
+    if (arch != tt::ARCH::BLACKHOLE || !fp32_dest_acc_en || num_tiles_per_cycle != 1 || scalar_is_true != 0 ||
+        compute_kernel_path.size() < source.size() ||
+        compute_kernel_path.compare(compute_kernel_path.size() - source.size(), source.size(), source) != 0 ||
+        defines != traced_defines) {
+        return false;
+    }
+    // Float32 operands: the factory unpacks every 32-bit DFB straight to Dest, as the 2.0 copy does.
+    return std::all_of(formats.begin(), formats.end(), [](tt::DataFormat f) { return f == tt::DataFormat::Float32; });
+}
+
 void overwrite_compute_kernel_name_and_defines(
     ttnn::operations::ternary::KernelName& kernel_name,
     const ttnn::operations::ternary::TernaryBroadcastType broadcast_type,
@@ -1686,6 +1721,21 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         operation_attributes.llk2.use_llk2(CMAKE_UNIQUE_NAMESPACE::kLlk2AddcRowBcastId)) {
         compute_kernel_path = CMAKE_UNIQUE_NAMESPACE::kLlk2AddcRowBcastKernel;
         kernel_defines["LLK2_DEST_FP32"] = "0";
+        kernel_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(MathFidelity::HiFi4));
+    }
+    // The traced Float32 lerp with a broadcast one-element weight (BCAST_C), likewise (32-bit Dest, HiFi4).
+    if (operation_attributes.llk2.on && !use_addcmul_int_kernel && !is_fpu &&
+        CMAKE_UNIQUE_NAMESPACE::is_llk2_lerp_col_scalar_variant(
+            predicate_tensor.device()->arch(),
+            compute_kernel_path,
+            kernel_defines,
+            num_tiles_per_cycle,
+            scalar_is_true_value,
+            fp32_dest_acc_en,
+            {predicate_data_format, value_true_data_format, value_false_data_format, output_data_format}) &&
+        operation_attributes.llk2.use_llk2(CMAKE_UNIQUE_NAMESPACE::kLlk2LerpColScalarId)) {
+        compute_kernel_path = CMAKE_UNIQUE_NAMESPACE::kLlk2LerpColScalarKernel;
+        kernel_defines["LLK2_DEST_FP32"] = "1";
         kernel_defines["LLK2_MATH_FIDELITY"] = std::to_string(static_cast<int>(MathFidelity::HiFi4));
     }
 

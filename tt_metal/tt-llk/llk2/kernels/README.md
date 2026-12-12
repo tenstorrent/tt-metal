@@ -24,6 +24,19 @@ See the llk2 README.md for the API.
 - `dit_layernorm_fused.cpp`: twin of dit_layernorm_fused_compute.cpp (Welford LayerNorm with the reciprocal table,
   streamed block-major POST, ring-2 (mean, var) all-gather merged by the equal-count Welford combine, or TP 1;
   broadcast weight and bias). Uses dit_norm.h's transpose, inv_rms, scale_rows and apply_gamma as they are.
+- `layernorm.cpp`: twin of normalization layernorm.cpp for the Wan VAE RMSNorm (gamma, optional fused silu, tile or
+  row-major I/O with tilize / untilize in the kernel): x^2 per block, reduce<Sum> into one Dest tile, * 1/W, rsqrt
+  (Fast with APPROX), x * inv (column bcast), * gamma (row bcast). Intermediates move in whole blocks as 1.0.
+- `layernorm_large_tensor.cpp`: twin of layernorm_large_tensor.cpp for the text encoder's Float32 RMSNorm (rows
+  streamed twice; the running sum through the UnpackToDest `accumulate` buffer).
+- `softmax.cpp`: twin of the attention softmax.cpp for its numeric-stable Float32 SFPU form (fp32 fold of max and sum
+  with vec_max / vec_add, vec_reduce, exp, recip, column-broadcast sub / mul in groups of 3 + the broadcast tile).
+- `bmm_large_block_zm_fused_bias_activation_metal2.cpp`: twin of the matmul bmm kernel for the fused row bias with
+  packer L1 accumulation (or one K block) and the L1-accumulate-then-reload form without bias; subblocks as 1.0.
+- `mcast_tail_reservation.cpp`: the empty compute body of the 1D multicast matmul's storage-only cores.
+- `ternary_sfpu_col_scalar_bcast_ttt.cpp`: twin for the Float32 lerp with a broadcast weight (BCAST_C).
+- `eltwise_sfpu.cpp`: twin of eltwise_sfpu_metal2.cpp for one-op chains (fill, clamp, silu, sin, cos; the factory
+  picks the op with LLK2_UNARY_OP).
 - `datamove.h` (namespace `llk2_datamove`): the shared steps of the small data-movement twins, each with 1.0's buffer
   protocol: `tilize_row` / `tilize_blocks` (1.0 kernel_lib tilize: fast plan for bf16 rows >= 2 tiles in 1.0's
   fast_tilize chunks of 4, 5 = 2 + 3; exact plan in Dest-section chunks for fp32 / width 1), `untilize_blocks`

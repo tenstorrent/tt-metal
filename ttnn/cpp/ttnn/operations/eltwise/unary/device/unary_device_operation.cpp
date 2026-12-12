@@ -144,7 +144,8 @@ ttsl::hash::hash_t UnaryDeviceOperation::operation_attributes_t::to_hash() const
         preserve_fp32_precision,
         bfp8_pack_precise,
         sub_core_grids,
-        worker_grid);
+        worker_grid,
+        llk2);
 }
 
 void UnaryDeviceOperation::validate_on_program_cache_miss(
@@ -515,6 +516,7 @@ Tensor unary(
         .bfp8_pack_precise = bfp8_pack_precise,
         .worker_grid = worker_grid,
         .sub_core_grids = sub_core_grids,
+        .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
     };
 
     auto tensor_args = OperationType::tensor_args_t{.input = input, .output_tensor = optional_output_tensor};

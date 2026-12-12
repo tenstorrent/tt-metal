@@ -26,6 +26,7 @@
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/matmul/shared_with_host/activation_type.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
+#include "ttnn/operations/matmul/device/factory/matmul_llk2_bmm.hpp"
 
 using ttnn::operations::unary::UnaryOpType;
 using ttnn::operations::unary::UnaryWithParam;
@@ -340,7 +341,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_spe
     CoreCoord sub_device_start_core = {0, 0},
     uint32_t in0_row_tiles = 0,
     uint32_t in0_column_offset_tiles = 0,
-    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt,
+    const tt::tt_metal::experimental::llk2::Switch& llk2 = {}) {
     using namespace tt;
 
     using tt::tt_metal::TensorMemoryLayout;
@@ -1636,6 +1638,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_spe
         compute.compile_time_args.insert({"activation_param1", params.param1});
         compute.compile_time_args.insert({"activation_param2", params.param2});
     }
+    // LLK 2.0: a traced variant compiles the 2.0 twin behind the switch (matmul_llk2_bmm.hpp).
+    {
+        std::vector<tt::DataFormat> llk2_formats{
+            in0_data_format, in1_data_format, output_data_format, interm0_data_format};
+        if (bias_tensor.has_value()) {
+            llk2_formats.push_back(bias_data_format);
+        }
+        llk2_bmm::select(device.arch(), compute, llk2, llk2_formats);
+    }
     kernels.push_back(std::move(compute));
 
     ////////////////////////////////////////////////////////////////////////////
@@ -1923,7 +1934,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast2DProgramFacto
         sub_device_start_core,
         in0_row_tiles,
         in0_column_offset_tiles,
-        batch_broadcast);
+        batch_broadcast,
+        operation_attributes.llk2);
 }
 
 }  // namespace ttnn::prim

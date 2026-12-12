@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+#include "ttnn/operations/matmul/device/factory/matmul_llk2_bmm.hpp"
 #include "ttnn/operations/matmul/device/factory/matmul_multicore_reuse_optimized_program_factory.hpp"
 
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -720,6 +721,15 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 .accessor_name = "intermed0_reload_alias",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
+        }
+        // LLK 2.0: a traced variant compiles the 2.0 twin behind the switch (matmul_llk2_bmm.hpp).
+        {
+            std::vector<tt::DataFormat> llk2_formats{
+                in0_data_format, in1_data_format, output_data_format, interm0_data_format};
+            if (bias.has_value()) {
+                llk2_formats.push_back(bias_data_format);
+            }
+            llk2_bmm::select(device.arch(), compute, operation_attributes.llk2, llk2_formats);
         }
         return compute;
     };

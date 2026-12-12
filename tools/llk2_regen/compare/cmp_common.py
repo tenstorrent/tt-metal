@@ -83,7 +83,9 @@ def resolve_tolerance(
         if tol_class in ("op", "kernel") and tols.get(tol_class):
             return dict(tols[tol_class]), f"run.yaml:{tol_class}"
         if (tols.get("classes") or {}).get(tol_class):
-            return dict(tols["classes"][tol_class]), f"run.yaml:classes.{tol_class}"
+            # run.yaml classes carry a free-text "note"; it is not a bound
+            cls = {k: v for k, v in tols["classes"][tol_class].items() if k != "note"}
+            return cls, f"run.yaml:classes.{tol_class}"
         if tols:
             raise ValueError(f"run.yaml has tolerances but no {tol_class!r}")
     base = "kernel" if tol_class == "kernel" else "op"
