@@ -37,7 +37,7 @@ struct PaddedSliceDeviceOperation {
 };
 
 // Returns true when a call's program serves every start and input size. That
-// needs runtime_shapes, a row-major interleaved input, a sharded output and no
+// needs runtime_shape, a row-major interleaved input, a sharded output and no
 // preallocated output. Its per-core args are then recomputed on every hit, and
 // the H and W ends may lie past the input.
 bool padded_slice_rm_is_shape_free(const PaddedSliceParams& args, const PaddedSliceInputs& tensor_args);
@@ -53,6 +53,6 @@ ttnn::experimental::prim::PaddedSliceDeviceOperation::tensor_return_value_t padd
     const ttnn::Shape& step,
     const MemoryConfig& output_mem_config,
     const std::optional<Tensor>& preallocated_output = std::nullopt,
-    bool runtime_shapes = false);
+    bool runtime_shape = false);
 
 }  // namespace ttnn::prim
