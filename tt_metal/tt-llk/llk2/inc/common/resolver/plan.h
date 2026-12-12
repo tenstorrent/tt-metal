@@ -95,7 +95,8 @@ struct UnpackPlan
     std::uint32_t tile_bytes = 0;
     Layout layout            = Layout::Tiled;
     Broadcast broadcast      = Broadcast::None;
-    bool transpose_faces     = false;
+    bool transpose_faces     = false; // each face transposed inside itself (the unpacker's haloize mode)
+    bool swap_faces          = false; // faces read in the order 0, 2, 1, 3: with transpose_faces, a 32x32 transpose
     std::uint32_t per_tile   = 0;
     std::uint32_t per_run    = 0;
     std::uint32_t per_step   = 0;

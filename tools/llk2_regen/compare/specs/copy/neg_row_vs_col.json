@@ -1,0 +1,53 @@
+{
+ "name": "copy_op_neg_row_vs_col",
+ "pattern": "eltwise",
+ "seed": 23,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    2,
+    64,
+    256
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/copy_op.cpp",
+  "defines": {
+   "BCAST_ROW": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/copy_op_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "BCAST_COL": "1",
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0.reshape(1, 2, 2, 32, 8, 32)[:, :, :, 0:1].expand(1, 2, 2, 32, 8, 32).reshape(1, 2, 64, 256)",
+ "tolerance_class": "data_movement"
+}
