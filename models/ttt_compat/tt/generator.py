@@ -753,9 +753,11 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 on_device_sampling=on_device_sampling,
             )
 
-    def _post_prefill_tail(self, model_id, logits, sampling_enabled):
+    def _post_prefill_tail(self, model_id, logits, sampling_enabled, *, sample_row_shift=0):
         """The part of the post-prefill body that runs on already-computed logits."""
         if sampling_enabled:
+            if sample_row_shift:
+                logits = ttnn.roll(logits, sample_row_shift, -2)
             return self.model[model_id].sampling.sample(logits, enable_trace=False)
         return ttnn.untilize(logits, use_multicore=True)
 
@@ -1731,7 +1733,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     assert sampling_module is not None
                     assert sampling_batch is not None
                     max_prompt_len = max(int(prompt_lens[i]) for i in range(len(empty_slots)))
-                    combined_prompt_tokens = torch.zeros(sampling_batch, max_prompt_len, dtype=torch.long)
+                    combined_prompt_tokens = torch.full((sampling_batch, max_prompt_len), -1, dtype=torch.long)
                     for local_idx, slot in enumerate(empty_slots):
                         plen = int(prompt_lens[local_idx])
                         combined_prompt_tokens[slot, :plen] = prefill_ids[batch_user_ids[local_idx], :plen]
@@ -1892,14 +1894,21 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 if return_hidden_states:
                     raise NotImplementedError("return_hidden_states=True requires enable_trace=True")
 
+            token_row = (last_token_idx - num_cached_tokens) % 32
+            sample_row = token_row
+            if sampling_enabled and self.model[model_id].sampling._penalties_active:
+                # Sequential prefill emits a tile of token positions. Move the row we sample to
+                # the request slot so it sees exactly the penalty state reset above.
+                sample_row = user_id % max_batch_size_per_model
             self._append_prefill_result(
                 prefill_results,
                 idx,
                 model_id,
                 last_token_idx,
-                self._post_prefill_tail(model_id, logits, sampling_enabled),
+                self._post_prefill_tail(model_id, logits, sampling_enabled, sample_row_shift=sample_row - token_row),
                 sampling_enabled,
             )
+            prefill_results[-1]["sample_row"] = sample_row
             # Only host results are queued above. Release this user's temporary
             # logits before the next user's prefill trace can overwrite them.
             del logits
@@ -1920,15 +1929,12 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 elif res["sampling"]:
                     tt_tokens = res["logits"][0]
                     tt_log_probs = res["logits"][1]
-                    tokens_host = ttnn.to_torch(ttnn.get_device_tensors(tt_tokens)[0]).reshape(-1)[
-                        last_token_idx_relative % 32
-                    ]
+                    sample_row = res["sample_row"]
+                    tokens_host = ttnn.to_torch(ttnn.get_device_tensors(tt_tokens)[0]).reshape(-1)[sample_row]
                     if isinstance(tt_log_probs, LogProbsResult):
-                        log_probs_host = tt_log_probs.extract_user(last_token_idx_relative % 32)
+                        log_probs_host = tt_log_probs.extract_user(sample_row)
                     elif tt_log_probs is not None:
-                        log_probs_host = ttnn.to_torch(ttnn.get_device_tensors(tt_log_probs)[0]).reshape(-1)[
-                            last_token_idx_relative % 32
-                        ]
+                        log_probs_host = ttnn.to_torch(ttnn.get_device_tensors(tt_log_probs)[0]).reshape(-1)[sample_row]
                     else:
                         log_probs_host = None
                     output_tokens[idx] = tokens_host

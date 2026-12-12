@@ -295,6 +295,8 @@ class Gemma4ForCausalLM:
         if on_host:
             gen._release_trace()
         else:
+            # This adapter packs prompts and logits in request order.
+            prefill_slots = list(range(tokens.shape[0]))
             positions = torch.arange(tokens.shape[-1], device=tokens.device)
             if counts is not None and counts.any():
                 original_prompt_lengths = prompt_lengths - counts[:, None]
@@ -305,10 +307,11 @@ class Gemma4ForCausalLM:
                 gen.configure_sampling(
                     sampling_params,
                     prompt_tokens=prompt_tokens,
+                    slots=prefill_slots,
                     seed_offsets=prompt_lengths.flatten() - 1,
                     _reuse_trace=reuse_request,
                 )
-                gen.sampler.reset_output_state(output_tokens)
+                gen.sampler.reset_output_state(output_tokens, slots=prefill_slots)
             else:
                 prompt_tokens = tokens.masked_fill(positions >= prompt_lengths, -1)
                 # Seed each sample by its absolute logit position. The pinned
@@ -316,6 +319,7 @@ class Gemma4ForCausalLM:
                 gen.configure_sampling(
                     sampling_params,
                     prompt_tokens=prompt_tokens,
+                    slots=prefill_slots,
                     seed_offsets=prompt_lengths.flatten() - 1,
                     _reuse_trace=reuse_request,
                 )
