@@ -56,6 +56,7 @@ from models.ttt_compat.tt.load_checkpoints import (
     standardize_hf_keys_multimodal,
 )
 from models.ttt_compat.tt.prefetcher import Prefetcher
+from models.ttt_compat.tt.tokenizer_utils import load_processor
 
 _HF_LAYER_KEY_RE = re.compile(r"^model\.layers\.(\d+)\.")
 
@@ -4326,16 +4327,7 @@ class ModelArgs:
         return tokenizer
 
     def create_processor(self):
-        from transformers import AutoProcessor
-
-        processor = None
-        try:
-            processor = AutoProcessor.from_pretrained(self.TOKENIZER_PATH, local_files_only=os.getenv("CI") == "true")
-            logger.info(f"Successfully loaded processor from {self.TOKENIZER_PATH}")
-        except Exception as e:
-            logger.warning(f"Failed to load processor from {self.TOKENIZER_PATH}: {e}")
-
-        return processor
+        return load_processor(self.TOKENIZER_PATH, self.tokenizer)
 
     def encode_prompt(self, prompt_text, system_prompt_text=None, instruct=True):
         if instruct:
