@@ -82,6 +82,8 @@ def get_valid_tile_dimensions_pack_l1_acc(tilize):
 
 PACK_L1_ACC_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
 
