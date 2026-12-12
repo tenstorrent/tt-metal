@@ -19,6 +19,7 @@
 //   vec_add_scalar(acc, s)          1.0 add_unary_tile
 //   vec_mul_scalar(acc, s)          1.0 mul_unary_tile
 //   vec_exp(acc)                    1.0 exp_tile, exp_packthread_tile, SDPA's exp_tile_first_column (below)
+//   vec_sin(acc), vec_cos(acc)      1.0 sin_tile, cos_tile (inits sin_tile_init, cos_tile_init)
 // Their inits (square_tile_init, fill_tile_init, clamp_tile_init, binop_with_scalar_tile_init, exp_tile_init,
 // exp_packthread_tile_init) have no 2.0 call: every vec_ call configures the SFPU itself.
 //
@@ -129,6 +130,19 @@ template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
 inline auto vec_exp(const Tensor<D, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Exp, M}>(acc);
+}
+
+// sin(x), cos(x) (1.0's sin_tile, cos_tile; one form, whatever the kernel's approx mode).
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_sin(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Sin, M}>(acc);
+}
+
+template <vec_modifiers M = vec_modifiers {}, const auto& D, class RD>
+inline auto vec_cos(const Tensor<D, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Cos, M}>(acc);
 }
 
 } // namespace llk

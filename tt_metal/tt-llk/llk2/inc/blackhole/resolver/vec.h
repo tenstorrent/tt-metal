@@ -60,6 +60,9 @@ constexpr VecTraits vec_traits(const VecFunction f)
         case VecFunction::AddScalar:
         case VecFunction::MulScalar:
             return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
+        case VecFunction::Sin: // 1.0's APPROX does not change sin and cos: one form
+        case VecFunction::Cos:
+            return VecTraits {true, vec_bit(VecForm::Exact), all_and_left_faces};
         case VecFunction::Exp:
             return VecTraits {
                 true,

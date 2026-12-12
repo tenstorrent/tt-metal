@@ -61,6 +61,7 @@
 #include "llk_lib/vec/hardtanh.h"
 #include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/square.h"
+#include "llk_lib/vec/trig.h"
 
 namespace llk::llk_lib
 {
