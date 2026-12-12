@@ -97,13 +97,18 @@ public:
      * @param buffer_type Memory type for the device-side FIFO buffer (currently only L1).
      * @param fifo_size Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
      * @param h2d_mode Transfer mode: HOST_PUSH or DEVICE_PULL.
+     * @param per_core_per_device Only used when the FIFO is per-core (L1 with TT_METAL_ALLOCATOR_MODE_HYBRID=1).
+     *                            When true (default), the FIFO takes L1 on the receiver device alone. When false,
+     *                            it takes L1 on the receiver core of every device of the mesh that this rank drives,
+     *                            so that core has the same free L1 on all of them.
      */
     H2DSocket(
         const std::shared_ptr<MeshDevice>& mesh_device,
         const MeshCoreCoord& recv_core,
         BufferType buffer_type,
         uint32_t fifo_size,
-        H2DMode h2d_mode);
+        H2DMode h2d_mode,
+        bool per_core_per_device = true);
 
     /**
      * @brief Constructs an H2DSocket targeting an L2CPU receiver.
