@@ -234,40 +234,42 @@
 - name: Qwen3.6 unit tests
   cmd: |
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_DISABLE_ETH=1
-    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.6-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-27B
+    export HF_HOME=/mnt/models/huggingface HF_MODEL=Qwen/Qwen3.6-27B TT_CACHE_PATH=/mnt/models/huggingface/tt_cache/Qwen/Qwen3.6-27B
     # Deselections (-k) drop tests subsumed by stricter ones in this leg or dead under CI; see PR 55548 review notes.
-    pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_attention_tp.py
-    pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
-    pytest --timeout 60 models/demos/blackhole/qwen36/tests/test_mlp_tp.py
-    pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_model_tp.py -k "not test_model_tp_decode_batched and not test_model_tp_long_prefill_traced"
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 90 models/demos/blackhole/qwen36/tests/test_attention_tp.py
+    run --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
+    run --timeout 60 models/demos/blackhole/qwen36/tests/test_mlp_tp.py
+    run --timeout 300 models/demos/blackhole/qwen36/tests/test_model_tp.py -k "not test_model_tp_decode_batched and not test_model_tp_long_prefill_traced"
     # test_all_buckets_fit_trace_region is deselected here and runs last on its own budget (see below);
     # the tests kept here are host-only (monkeypatched, no device), so 120 s is ample.
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucket_warmup_compiles_all_widths_before_capture or test_bucket_trace_teardown_releases_all_stores or test_condense_remaps_gdn_before_decode_in_both_sampling_modes or test_decode_warmup_stages_every_width_before_capture or test_decode_warmup_restages_when_num_blocks_changes or test_prefill_warmup_prepares_eagerly_and_only_records_when_traced or test_prefill_prepare_is_idempotent_and_record_requires_it"
-    TT_METAL_TRACE_ALLOC_TRACKING=1 pytest --timeout 900 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_vllm_warmup_leaves_no_late_allocations"
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucket_warmup_compiles_all_widths_before_capture or test_bucket_trace_teardown_releases_all_stores or test_condense_remaps_gdn_before_decode_in_both_sampling_modes or test_decode_warmup_stages_every_width_before_capture or test_decode_warmup_restages_when_num_blocks_changes or test_prefill_warmup_prepares_eagerly_and_only_records_when_traced or test_prefill_prepare_is_idempotent_and_record_requires_it"
+    TT_METAL_TRACE_ALLOC_TRACKING=1 run --timeout 900 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_vllm_warmup_leaves_no_late_allocations"
     # MTP speculative decode, single-user and batched (B <= 8); unit-test coverage, e2e runs plain decode.
     # QWEN36_SPEC_TEST_N_LAYERS=8: lossless/determinism hold on a truncated model, and the 8 layers are
     # already in the tensor cache from test_model_tp, so no 64-layer load happens in this leg.
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_spec_sampling_math.py
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_spec_batch_helpers.py
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_mtp_torch_ref.py
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_fused_recurrent_gdn.py -k "not perf and not (no_initial_state and (blackhole-1 or blackhole-2))"
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_mtp_tp.py
-    QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_lossless.py
-    QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_determinism.py -k "not (test_spec_decode_is_deterministic and 128)"
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_spec_sampling_math.py
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_spec_batch_helpers.py
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_mtp_torch_ref.py
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_fused_recurrent_gdn.py -k "not perf and not (no_initial_state and (blackhole-1 or blackhole-2))"
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_mtp_tp.py
+    QWEN36_SPEC_TEST_N_LAYERS=8 run --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_lossless.py
+    QWEN36_SPEC_TEST_N_LAYERS=8 run --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_determinism.py -k "not (test_spec_decode_is_deterministic and 128)"
     # Batched spec decode at B=8, K=3 (all 32 verify rows): lossless vs plain, determinism, traced == eager.
-    QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_batched.py -k "test_spec_batched_lossless and 8"
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_patch_merger.py
-    pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_vision_block.py
-    pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_wrapped_model.py
+    QWEN36_SPEC_TEST_N_LAYERS=8 run --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_batched.py -k "test_spec_batched_lossless and 8"
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_patch_merger.py
+    run --timeout 300 models/demos/blackhole/qwen36/tests/test_vision_block.py
+    run --timeout 300 models/demos/blackhole/qwen36/tests/test_wrapped_model.py
     # Last on purpose: this test builds the full 64-layer 27B model from /mnt/MLPerf (the trace-region
     # property it proves needs full depth). Passing CI runs took 58-251 s, and the layer load alone
     # ranges 44 s (warm page cache) to >5 min (cold NAS), so 300 s sat below the median. Give it its
     # own budget so a slow load does not also take out the seven files that used to follow it.
-    pytest --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_all_buckets_fit_trace_region"
+    run --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_all_buckets_fit_trace_region"
   model: qwen3.6-27b
   model_family: Qwen
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       # Passing runs take 33-39 min; a slow /mnt/MLPerf weight load adds several minutes on top.
       timeout: 45
       tier: 1
@@ -278,15 +280,17 @@
 - name: Qwen3.6-35B-A3B MoE unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.6-35B-A3B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-35B-A3B MESH_DEVICE=P150x4
-    pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_moe_tp.py
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/unit/test_moe.py
-    pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_gdn_tp.py
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_attention_tp.py
+    export HF_HOME=/mnt/models/huggingface HF_MODEL=Qwen/Qwen3.6-35B-A3B TT_CACHE_PATH=/mnt/models/huggingface/tt_cache/Qwen/Qwen3.6-35B-A3B MESH_DEVICE=P150x4
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 300 models/demos/blackhole/qwen36/tests/test_moe_tp.py
+    run --timeout 120 models/demos/blackhole/qwen36/tests/unit/test_moe.py
+    run --timeout 300 models/demos/blackhole/qwen36/tests/test_gdn_tp.py
+    run --timeout 120 models/demos/blackhole/qwen36/tests/test_attention_tp.py
   model: qwen3.6-35b-a3b
   model_family: Qwen
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 25
       tier: 1
   owner_id: U08FBKRKTB8 # Kohei Yamaguchi
@@ -558,10 +562,13 @@
 
 - name: Gemma-4-E4B unit tests
   cmd: |
-    uv pip install -r models/demos/gemma4/requirements.txt
+    mpirun --pernode --tag-output --wdir "${TT_METAL_HOME}" uv pip install -r models/demos/gemma4/requirements.txt
     export TT_METAL_WATCHER=30
     export HF_MODEL=models/demos/gemma4/configs/gemma-4-E4B-it
-    pytest --timeout 600 \
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 600 \
       --ignore-glob='*/tests/unit/test_vision_*.py' \
       --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
       --ignore=models/demos/gemma4/tests/unit/test_prefill_trace.py \
@@ -580,7 +587,7 @@
     # bh_p300:
     #   timeout: 15
     #   tier: 3
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 15
       tier: 3
   owner_id: U088413NP0Q # Ashai Reddy
@@ -612,9 +619,6 @@
     wh_llmbox:
       timeout: 14
       tier: 2
-    bh_quietbox_2:
-      timeout: 8
-      tier: 1
     # bh_galaxy: temporarily disabled — sliding-1x32 path hits an unrecoverable
     # ethernet / fabric hang on Blackhole Galaxy that surfaces during
     # `test_experts[blackhole-decode-1x32]` and cascades across all 32 devices.
@@ -653,9 +657,6 @@
     wh_llmbox:
       timeout: 20
       tier: 2
-    bh_quietbox_2:
-      timeout: 12
-      tier: 1
     # bh_galaxy: temporarily disabled — same Blackhole Galaxy ethernet / fabric
     # hang as Gemma-4-26B-A4B above (surfaces during sliding-1x32 attention
     # prefill on 31B). Needs separate investigation; re-enable once root-caused.
@@ -669,7 +670,7 @@
 - name: Gemma-4-12B unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    uv pip install -r models/demos/gemma4/requirements.txt
+    mpirun --pernode --tag-output --wdir "${TT_METAL_HOME}" uv pip install -r models/demos/gemma4/requirements.txt
     export HF_MODEL=models/demos/gemma4/configs/gemma-4-12B-it
     # The 12B-specific paths: attention / layer / single-layer-model at the
     # 12B dims (16 query heads, 8 KV heads: the configs the 31B's 32/16 does not
@@ -677,7 +678,10 @@
     # soft-token merge. The generic host suite runs once, on the 31B config. The sdpa_decode_lse CI subset (the
     # global decode attention + row statistics: single chip B=1 / B=4 at 4K, the refusals, the (1,4) group split at
     # 32K; the rest of the file is gated by GEMMA4_SDPA_LSE_TEST) runs here only.
-    pytest --timeout 900 \
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 900 \
       --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
       -k "not test_bridge_ and not test_full_model_parity and not test_attention_decode_paged_batched and not test_sampling_" \
       models/demos/gemma4/tests/unit/custom_ops/test_sdpa_decode_lse.py \
@@ -693,7 +697,7 @@
   model: gemma-4-12b
   model_family: Gemma
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 8
       tier: 1
   owner_id: U088413NP0Q # Ashai Reddy
@@ -951,10 +955,6 @@
     bh_p150:
       timeout: 10
       tier: 2
-    bh_quietbox_2:
-      # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
-      timeout: 15
-      tier: 2
   owner_id: U08TJ70UFRT # Harry Andrews
   team: models
   budget_type: unit
@@ -988,16 +988,6 @@
       timeout: 40
       tier: 1
     # Blackhole
-    bh_quietbox_2:
-      # 10 min was too tight: the suite runs to ~12 min and got wall-clock
-      # killed mid-"Full MLP Pipeline" on the prefill_4096 test_decoder while
-      # all components were still passing (PCC 0.96-0.99). 15 also proved too
-      # tight on slower hosts (07-06: killed at the 15-min limit having done 52
-      # of ~64 tests on p03t05, vs 11.4 min for the full 64 on p02t07 — host
-      # variance, not a hang; firmware pre-compiled, all sub-tests pass). Bump to
-      # 22; suite is long (test_rope seq sweep to 131k) and may want sharding.
-      timeout: 22
-      tier: 1
     bh_galaxy:
       # The suite completed in 13 minutes; allow 4 minutes of margin.
       timeout: 17
@@ -1309,9 +1299,6 @@
       # probe failures the summary must keep reporting.
       ai_summary:
         authoritative_job_status: true
-    bh_quietbox_2:
-      timeout: 115
-      tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1468,12 +1455,14 @@
     export TT_METAL_WATCHER=30
     unset HF_HUB_OFFLINE
     export NO_PROMPT=1
-    pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_pipeline_flux1.py -k flux_schnell
-    pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_transformer_flux1.py -k flux_schnell
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 10000 models/tt_dit/tests/models/flux1/test_pipeline_flux1.py -k flux_schnell
+    run --timeout 10000 models/tt_dit/tests/models/flux1/test_transformer_flux1.py -k flux_schnell
   model: flux.1-schnell
   model_family: Flux
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 20
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
@@ -1485,14 +1474,16 @@
     export TT_METAL_WATCHER=30
     unset HF_HUB_OFFLINE
     export NO_PROMPT=1
-    pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_pipeline_flux1.py -k flux_dev
-    pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_transformer_flux1.py -k flux_dev
-    pytest --timeout 300 models/tt_dit/tests/models/flux1/test_attention_flux1.py
-    pytest --timeout 300 models/tt_dit/tests/models/flux1/test_transformer_block_flux1.py
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 10000 models/tt_dit/tests/models/flux1/test_pipeline_flux1.py -k flux_dev
+    run --timeout 10000 models/tt_dit/tests/models/flux1/test_transformer_flux1.py -k flux_dev
+    run --timeout 300 models/tt_dit/tests/models/flux1/test_attention_flux1.py
+    run --timeout 300 models/tt_dit/tests/models/flux1/test_transformer_block_flux1.py
   model: flux.1-dev
   model_family: Flux
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 40
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
@@ -1503,16 +1494,18 @@
   cmd: |
     export TT_METAL_WATCHER=30
     unset HF_HUB_OFFLINE
-    export TT_DIT_CACHE_DIR=/mnt/MLPerf/huggingface/tt_dit_cache/black-forest-labs/FLUX.2-dev
+    export TT_DIT_CACHE_DIR=/mnt/models/huggingface/tt_dit_cache/black-forest-labs/FLUX.2-dev
     # Stop at the first failed command: the devices are not reset between commands (#57706).
-    pytest --timeout 900 -rs models/tt_dit/tests/models/flux2/test_vae_flux2.py || exit $?
-    pytest --timeout 2400 -rs models/tt_dit/tests/models/flux2/test_prompt_encoder.py::test_encode -k "not klein" || exit $?
-    pytest --timeout 3000 -rs models/tt_dit/tests/models/flux2/test_transformer_flux2.py::test_transformer -k all_blocks || exit $?
-    pytest --timeout 900 -rs models/tt_dit/tests/models/flux2/test_transformer_flux2.py::test_transformer -k single_blocks || exit $?
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 900 -rs models/tt_dit/tests/models/flux2/test_vae_flux2.py || exit $?
+    run --timeout 2400 -rs models/tt_dit/tests/models/flux2/test_prompt_encoder.py::test_encode -k "not klein" || exit $?
+    run --timeout 3000 -rs models/tt_dit/tests/models/flux2/test_transformer_flux2.py::test_transformer -k all_blocks || exit $?
+    run --timeout 900 -rs models/tt_dit/tests/models/flux2/test_transformer_flux2.py::test_transformer -k single_blocks || exit $?
   model: flux.2-dev
   model_family: Flux
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 125
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
@@ -1550,13 +1543,15 @@
 - name: Z-Image-Turbo unit tests
   cmd: |
     unset HF_HUB_OFFLINE
-    pytest --timeout 600 models/demos/z_image_turbo/tests/test_text_encoder.py
-    pytest --timeout 600 models/demos/z_image_turbo/tests/test_dit.py
-    pytest --timeout 600 models/demos/z_image_turbo/tests/test_vae.py
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 600 models/demos/z_image_turbo/tests/test_text_encoder.py
+    run --timeout 600 models/demos/z_image_turbo/tests/test_dit.py
+    run --timeout 600 models/demos/z_image_turbo/tests/test_vae.py
   model: z-image-turbo
   model_family: Z-Image
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 10
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
@@ -1740,14 +1735,16 @@
     unset HF_HUB_OFFLINE
     export TT_METAL_WATCHER=30
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
-    pytest --timeout 1500 models/tt_dit/tests/encoders/qwen25vl/test_qwen25vl.py::test_qwen25vl_encoder_pair
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 1500 models/tt_dit/tests/encoders/qwen25vl/test_qwen25vl.py::test_qwen25vl_encoder_pair
     # One size per edit checkpoint: each case loads the torch reference and converts the weights.
-    pytest --timeout 900 models/tt_dit/tests/models/qwenimage/test_transformer_qwenimage.py \
+    run --timeout 900 models/tt_dit/tests/models/qwenimage/test_transformer_qwenimage.py \
       -k "not not_traced and (not test_transformer_edit or (1024 and 2x2sp0tp1))"
   model: qwenimage
   model_family: Qwen
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       # 38 min on job 122853963781 (10-28), with one edit case per checkpoint.
       timeout: 55
       tier: 2
@@ -1823,9 +1820,6 @@
   skus:
     wh_galaxy:
       timeout: 130
-      tier: 1
-    bh_quietbox_2:
-      timeout: 60
       tier: 1
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -2061,13 +2055,14 @@
 
 - name: HunyuanImage-3.0 unit tests
   cmd: |
-    export HF_HOME=/mnt/MLPerf/huggingface HUNYUAN_MODEL_DIR=/mnt/MLPerf/huggingface/tencent/HunyuanImage-3.0
-    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/tencent/HunyuanImage-3.0
-    models/experimental/hunyuan_image_3_0/scripts/run_ci_pytest.sh unit \
+    export HF_HOME=/mnt/models/huggingface HUNYUAN_MODEL_DIR=/mnt/models/huggingface/tencent/HunyuanImage-3.0
+    export TT_CACHE_PATH=/mnt/models/huggingface/tt_cache/tencent/HunyuanImage-3.0
+    export HF_HUB_OFFLINE=1
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" models/experimental/hunyuan_image_3_0/scripts/run_ci_pytest.sh unit \
       --timeout 720 models/experimental/hunyuan_image_3_0/tests/pcc/test_denoise.py -m "not slow"
   model: hunyuan-image-3.0
   skus:
-    bh_quietbox_2:
+    bh_qb2:
       timeout: 15
       tier: 3
   owner_id: U07J5E9NA9G # Dalar Vartanians
@@ -2674,5 +2669,168 @@
       timeout: 20
       tier: 1
   owner_id: U0B6STC9GJW # Yiyi Wu
+  team: models
+  budget_type: unit
+
+# bh_qb2 (QB2 via TTOP) copies of entries that also run on other SKUs: those keep their own cmd, and
+# these differ only in the weights path (/mnt/models) and in running pytest on the worker via mpirun.
+- name: Gemma-4-26B-A4B unit tests (QB2 TTOP)
+  cmd: |
+    export TT_METAL_WATCHER=30
+    mpirun --pernode --tag-output --wdir "${TT_METAL_HOME}" uv pip install -r models/demos/gemma4/requirements.txt
+    export HF_MODEL=models/demos/gemma4/configs/gemma-4-26B-A4B-it
+    # Only the MoE-specific paths: the generic Gemma-4 unit suite (attention,
+    # norms, page tables, spec-decode and dFlash host logic, ...) is identical
+    # across the variants and runs once, on the 31B config. The 26B keeps the
+    # expert / router / shared-MLP tests and the layer + single-layer-model tests
+    # that assemble them (the 16/8-head attention config itself is covered by the 12B).
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 900 \
+      --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_ and not test_full_model_parity and not test_attention_decode_paged_batched and not test_sampling_" \
+      models/demos/gemma4/tests/unit/test_experts.py \
+      models/demos/gemma4/tests/unit/test_moe.py \
+      models/demos/gemma4/tests/unit/test_router.py \
+      models/demos/gemma4/tests/unit/test_shared_mlp.py \
+      models/demos/gemma4/tests/unit/test_layer.py \
+      models/demos/gemma4/tests/unit/test_model.py
+  model: gemma-4-26b-a4b
+  model_family: Gemma
+  skus:
+    bh_qb2:
+      timeout: 8
+      tier: 1
+  owner_id: U088413NP0Q # Ashai Reddy
+  team: models
+  budget_type: unit
+
+- name: Gemma-4-31B unit tests (QB2 TTOP)
+  cmd: |
+    mpirun --pernode --tag-output --wdir "${TT_METAL_HOME}" uv pip install -r models/demos/gemma4/requirements.txt
+    export TT_METAL_WATCHER=30
+    export GEMMA4_TEST_MESH_REUSE=1  # consecutive tests share one open mesh (tests/unit/_mesh_reuse.py)
+    export HF_MODEL=models/demos/gemma4/configs/gemma-4-31B-it
+    # The SigLIP vision-tower unit tests (test_vision_*.py) load the real HF
+    # vision weights, so they cannot run on the checked-in config.json; the
+    # weight-backed e2e jobs run them. The unified (encoder-free) embedder and
+    # multimodal-merge tests are weight-free and stay here. The sdpa_decode_lse device subset runs once, in the 12B
+    # entry below (its global-layer shape).
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 900 \
+      --ignore-glob='*/tests/unit/test_vision_*.py' \
+      --ignore=models/demos/gemma4/tests/unit/test_lm_head.py \
+      --ignore=models/demos/gemma4/tests/unit/test_prefill_trace.py \
+      --ignore=models/demos/gemma4/tests/unit/test_packed_verify.py \
+      --ignore=models/demos/gemma4/tests/unit/custom_ops/test_sdpa_decode_lse.py \
+      --deselect models/demos/gemma4/tests/unit/test_model.py::test_full_model \
+      -k "not test_bridge_ and not test_full_model_parity and not test_attention_decode_paged_batched and not test_sampling_" \
+      models/demos/gemma4/tests/unit/
+  model: gemma-4-31b
+  model_family: Gemma
+  skus:
+    bh_qb2:
+      timeout: 12
+      tier: 1
+  owner_id: U088413NP0Q # Ashai Reddy
+  team: models
+  budget_type: unit
+
+- name: GPT-OSS 20B unit tests (QB2 TTOP)
+  cmd: |
+    export TT_METAL_WATCHER=30
+    export HF_MODEL=models/demos/gpt_oss/configs/gpt-oss-20b
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 600 models/demos/gpt_oss/tests/unit/
+  model: gpt-oss-20b
+  model_family: GPT-OSS
+  skus:
+    bh_qb2:
+      # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
+      timeout: 15
+      tier: 2
+  owner_id: U08TJ70UFRT # Harry Andrews
+  team: models
+  budget_type: unit
+
+- name: GPT-OSS 120B unit tests (QB2 TTOP)
+  cmd: |
+    export TT_METAL_WATCHER=15  # poll less often than the CI default of 2s
+    # TT_METAL_WATCHER=<n> only changes the host poll interval; NOC sanitize, waypoints and the ring
+    # buffer are still compiled into every kernel, and setup-job's TT_METAL_OPERATION_TIMEOUT_SECONDS=5
+    # fires when the dispatcher's command counter does not advance for 5 s, i.e. when ONE program runs
+    # longer than 5 s. Under watcher the MoE experts' SparseMatmul at prefill_4096 on bh_quietbox_2
+    # (1x4) takes >5 s (2.8 s -> 12.7 s measured on the smaller case), so the watchdog declared a hang,
+    # tt-triage halted the RISCs, and every later test (test_rope seq_16384 first) failed on a dead
+    # device -- red since #53594 re-enabled the watcher on 2026-08-21. Real backstops remain: the
+    # 22-min job budget and pytest --timeout 1500.
+    export TT_METAL_OPERATION_TIMEOUT_SECONDS=60
+    export HF_MODEL=models/demos/gpt_oss/configs/gpt-oss-120b TT_MM_THROTTLE_PERF=2
+    # Tensor cache is pre-built on the NAS — skip loading model weights by default.
+    # Check mlperf-write-access in the workflow to load weights and regenerate the cache.
+    SKIP_MODEL_LOAD="--skip-model-load"
+    [ "${MLPERF_READ_ONLY:-true}" = "false" ] && SKIP_MODEL_LOAD=""
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 1500 models/demos/gpt_oss/tests/unit $SKIP_MODEL_LOAD
+  model: gpt-oss-120b
+  model_family: GPT-OSS
+  skus:
+    bh_qb2:
+      # 10 min was too tight: the suite runs to ~12 min and got wall-clock
+      # killed mid-"Full MLP Pipeline" on the prefill_4096 test_decoder while
+      # all components were still passing (PCC 0.96-0.99). 15 also proved too
+      # tight on slower hosts (07-06: killed at the 15-min limit having done 52
+      # of ~64 tests on p03t05, vs 11.4 min for the full 64 on p02t07 — host
+      # variance, not a hang; firmware pre-compiled, all sub-tests pass). Bump to
+      # 22; suite is long (test_rope seq sweep to 131k) and may want sharding.
+      timeout: 22
+      tier: 1
+  owner_id: U08TJ70UFRT # Harry Andrews
+  team: models
+  budget_type: unit
+
+- name: TT-DiT common unit tests, shared amongst all models (QB2 TTOP)
+  cmd: |
+    export TT_METAL_WATCHER=30
+    export HF_HOME=/mnt/models/huggingface
+    export HF_HUB_OFFLINE=1
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 10000 models/tt_dit/tests/unit/
+  model: dit-common
+  skus:
+    bh_qb2:
+      timeout: 115
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
+  team: models
+  budget_type: unit
+
+- name: TT-DiT Wan2.2-T2V-A14B unit tests (QB2 TTOP)
+  cmd: |
+    export TT_METAL_WATCHER=30
+    unset HF_HUB_OFFLINE
+    export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
+    export HF_HOME=/mnt/models/huggingface
+    run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest "$@" || exit $?; }
+    run --timeout 1000 models/tt_dit/tests/models/wan2_2/test_rope.py
+    run --timeout 1000 models/tt_dit/tests/models/wan2_2/test_attention_wan.py
+    run --maxfail 10 --timeout 10000  models/tt_dit/tests/models/wan2_2/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
+    run --maxfail 10 --timeout 10000  models/tt_dit/tests/models/wan2_2/test_transformer_wan.py -k "not 720p"
+    run --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
+    run --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_qb2:
+      timeout: 60
+      tier: 1
+  owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
