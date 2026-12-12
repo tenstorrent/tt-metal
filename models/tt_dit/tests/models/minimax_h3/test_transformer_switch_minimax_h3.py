@@ -174,10 +174,11 @@ def test_audio_encoder_a_task_switch_built_none_of_is_built_with_its_residency_e
 
 @pytest.mark.parametrize("vae_mode", ["keep", "deallocate"])
 def test_audio_encoder_stays_loaded_from_job_to_job_beside_a_kept_vae(tmp_path, monkeypatch, vae_mode):
-    """Two jobs with a reference soundtrack and a serving weights switch between them."""
+    """Two jobs with a reference soundtrack: beside a kept VAE a weights switch between them, the denoise traced."""
     log: list = []
     pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=True)
-    pipeline.vae_residency_mode = vae_mode
+    pipeline.vae_residency_mode, pipeline.trace_denoise = vae_mode, True
+    monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append(("log", "denoise traces released")))
     pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
     monkeypatch.setattr(
         pipeline, "_build_audio_encoder", lambda: setattr(pipeline, "_audio_encoder", _Module("audio_encoder", log))
@@ -192,7 +193,8 @@ def test_audio_encoder_stays_loaded_from_job_to_job_beside_a_kept_vae(tmp_path, 
 
     load = ("load_model", "audio_encoder", "audio_encoder")
     if vae_mode == "keep":
-        assert job() == [load], "the first job loads it and the denoise leaves it loaded"
+        # A replay of a denoise trace captured before the load could overwrite the kept weights.
+        assert job() == [("log", "denoise traces released"), load], "the first job loads it and the denoise keeps it"
         pipeline._transformer = pipeline._transformer
         assert job() == [], "the next job finds it loaded, after a switch as well"
     else:  # the transformer evicts the VAE for memory, and the audio encoder with it: one log line, then a reload

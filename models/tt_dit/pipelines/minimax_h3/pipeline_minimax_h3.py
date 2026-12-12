@@ -2572,8 +2572,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
         if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
             self._build_audio_encoder()
-        self._load_resident(self._audio_encoder)
-        return self._audio_encoder
+        encoder = self._audio_encoder
+        stays_loaded = self.coresident and self.vae_residency_mode == "keep"  # as `_register_residency` lists it
+        if stays_loaded and not encoder.is_loaded() and self.trace_denoise:
+            # It stays through this job's denoise and the later ones, and a replay of a denoise trace captured before
+            # this load could overwrite it: the traces are released first, as in `_set_decode_tile_overlap`, and each
+            # warm length captures again at its next job. The vocoder's trace holds what its capture freed.
+            if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
+                self.release_traces()
+            else:
+                self._release_denoise_traces()
+        self._load_resident(encoder)
+        return encoder
 
     def _encode_keyframes(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Prepared keyframes to packed conditioning rows, via the device VAE encoder.
