@@ -235,7 +235,6 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
 
     pack_fast_untilize_seen = true;
     LLK_PACK_FAST_UNTILIZE_MARK_OPEN();
-    pack_fast_untilize_src  = pack_src_format;
     LLK_PACK_W_INVALIDATE();
     TTI_SETDMAREG(0, 0x000, 0, LO_16(p_gpr_pack::DEST_OFFSET_LO + 0));
     TTI_SETDMAREG(0, DEST_REGISTER_HALF_SIZE, 0, LO_16(p_gpr_pack::DEST_OFFSET_HI + 0));

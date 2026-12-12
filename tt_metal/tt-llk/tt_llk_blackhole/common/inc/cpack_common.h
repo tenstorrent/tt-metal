@@ -327,10 +327,59 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
     return is_packer_to_L1_early_conversion_supported(in_reg, out_l1) || is_packer_to_L1_late_conversion_supported(in_reg, out_l1);
 }
 
-// The packs' state in one word: bytes 2-3 are the channel-1 W stride last written (_llk_pack_block_closed_ records it
-// and writes the stride on every call; nothing reads it in this PR); byte 0 is the fast untilize's open mark, byte 1 unused. Unread, its stores drop.
+// The block packs' state in one word, so set_packer_strides resets it with one store: byte 0 last output + 1 (with
+// LLK_PACK_STATE_W if it took W), byte 1 reconfigured, bytes 2-3 the channel-1 W stride (_llk_pack_block_closed_ skips
+// rewriting an unchanged one); a kernel without the block packs and the close never reads it, so its stores drop.
 [[maybe_unused]] alignas(4) static std::uint8_t pack_state[4] = {0, 0, 0, 0};
 constexpr std::uint8_t LLK_PACK_STATE_FU_OPEN = 0xff;
+constexpr std::uint8_t LLK_PACK_STATE_W       = 0x80;
+// Byte 1 of the state word: the last pack program came from a reconfigure (it stays 0 after an init).
+constexpr std::uint16_t LLK_PACK_STATE_RECONFIGURED = 0x100;
+constexpr std::uint32_t LLK_PACK_STATE_BYTE1_SHIFT  = 8;
+// The word a reconfigure stores: a reconfigure restores neither the MOP nor the ADDR_MODs, so an open fast untilize stays open.
+#define LLK_PACK_RECONFIG_STATE()                                                                                                                \
+    (pack_fast_untilize_seen && LLK_PACK_FAST_UNTILIZE_OPEN() ? static_cast<std::uint16_t>(LLK_PACK_STATE_FU_OPEN | LLK_PACK_STATE_RECONFIGURED) \
+                                                              : LLK_PACK_STATE_RECONFIGURED)
+// The output (id + 1) whose configuration the last llk_pack_reconfig_data_format wrote, 0 when unknown: a reconfigure to
+// the same output then writes nothing. Every other writer of the fields it writes forgets it; unread, its stores drop.
+[[maybe_unused]] static std::uint8_t pack_live_output = 0;
+#define LLK_PACK_LIVE_OUTPUT 1
+
+
+// The next default per-tile pack's destination, predicted by the compute API's per-tile pack; a half-sync release writes it
+// inside the packer drain and sets LLK_PACK_PRE_WRITTEN, and a pack to it then writes none. 0: none. Every pack, per tile or
+// block, replaces or clears it.
+[[maybe_unused]] static std::uint32_t pack_pre_next = 0;
+constexpr std::uint32_t LLK_PACK_PRE_WRITTEN        = 0x80000000u;
+inline void llk_pack_live_forget()
+{
+    pack_live_output = 0;
+}
+inline std::uint32_t llk_pack_state_half()
+{
+    std::uint16_t half;
+    __builtin_memcpy(&half, pack_state, sizeof(half));
+    return half;
+}
+inline void llk_pack_state_set_half(const std::uint16_t half)
+{
+    __builtin_memcpy(pack_state, &half, sizeof(half));
+}
+// A pack program's state store: the channel-1 W stride bytes reset only where it zeroed channel 1, so a W or closed block
+// after an init or reconfigure keeps its stride.
+template <bool ch1_zeroed>
+inline void llk_pack_state_store(const std::uint16_t half)
+{
+    if constexpr (ch1_zeroed)
+    {
+        const std::uint32_t state = half;
+        __builtin_memcpy(pack_state, &state, sizeof(state));
+    }
+    else
+    {
+        llk_pack_state_set_half(half);
+    }
+}
 inline std::uint32_t pack_ch1_w_stride()
 {
     std::uint16_t stride;
@@ -459,24 +508,54 @@ inline std::uint32_t llk_pack_context()
 // W offset state: base and stride last programmed, and the tile the next block starts at; anything that writes
 // L1_Dest_addr or the channel-1 W stride makes it stale (LLK_PACK_W_INVALIDATE).
 [[maybe_unused]] static bool pack_w_valid               = false;
+[[maybe_unused]] static std::uint32_t pack_w_page       = 0;
+[[maybe_unused]] static std::uint32_t pack_w_next       = 0;
+[[maybe_unused]] static std::uint32_t pack_w_tiles      = 0;
+// An init forgets the last output, not the base: a pack init before every block then never programs the W stride.
 #define LLK_PACK_W_INVALIDATE() (pack_w_valid = false)
+// A fast untilize left open is a last output of its own, forgotten by every set_packer_strides.
 #define LLK_PACK_FAST_UNTILIZE_MARK_OPEN() (pack_state[0] = LLK_PACK_STATE_FU_OPEN)
 #define LLK_PACK_FAST_UNTILIZE_OPEN() (pack_state[0] == LLK_PACK_STATE_FU_OPEN)
 
-// Set by the fast untilize init, cleared by nothing; the block packs close an open one first. Only
+// Another pack program replaced the default MOP: llk_pack_block packs per tile from then on. Only those
+// inits write pack_other_program_seen, so kernels without one fold the test, and without llk_pack_block keep no flag.
+[[maybe_unused]] static bool pack_other_program_seen = false;
+[[maybe_unused]] static bool pack_other_program      = false;
+// The packer input width (bytes) whose default strides are live, 0 for another program's: read only by the default inits of a
+// kernel whose pack CBs differ in width (llk_pack_width_single), so elsewhere its stores drop.
+[[maybe_unused]] static std::uint8_t pack_strides_width = 0;
+#define LLK_PACK_OTHER_PROGRAM_SET() (pack_other_program_seen = true, pack_other_program = true)
+#define LLK_PACK_OTHER_PROGRAM_ACTIVE() (pack_other_program_seen && pack_other_program)
+
+// Set by the fast untilize init, forgotten by set_packer_strides; the block packs close an open one first. Only
 // llk_pack_fast_untilize.h sets pack_fast_untilize_linked, so other kernels compile no close.
 template <DstSync>
 inline constexpr bool pack_fast_untilize_linked = false;
 // Set together with the open mark by the fast untilize init and never cleared, so seen && OPEN() equals OPEN(). It is kept for
 // kernels that include llk_pack_fast_untilize.h without calling the init: the static is never written there, so the test folds to
 // false and the pack state word is not read.
-[[maybe_unused]] static bool pack_fast_untilize_seen         = false;
-[[maybe_unused]] static std::uint32_t pack_fast_untilize_src = 0;
+[[maybe_unused]] static bool pack_fast_untilize_seen = false;
 
-template <PackMode pack_mode = PackMode::Default>
+#if defined(LLK_UNPACK_TO_DEST_ANY)
+template <PackMode>
+inline constexpr bool pack_strides_u2d = LLK_UNPACK_TO_DEST_ANY != 0;
+#else
+template <PackMode>
+inline constexpr bool pack_strides_u2d = true;
+#endif
+// PackMode::Default through a caller's template argument, so pack_strides_u2d is read at the caller's instantiation.
+template <auto>
+inline constexpr PackMode llk_pack_default_mode = PackMode::Default;
+
+template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
     std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
+    // Channel 1 is zeroed below: its cached W stride goes with it.
+    if constexpr (store_state)
+    {
+        llk_pack_state_store<true>(reconfigured ? LLK_PACK_RECONFIG_STATE() : 0);
+    }
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
@@ -500,8 +579,24 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     TTI_NOP;
 }
 
+// The packer accumulates in L1 (Pack_L1_Acc): under half sync llk_pack_block packs per tile, as main. Only a runtime
+// enable writes pack_l1_acc_seen, so a kernel that never accumulates folds the test away. Size mode reads no flag: its
+// llk_pack_block packs per tile.
+[[maybe_unused]] static bool pack_l1_acc_seen = false;
+[[maybe_unused]] static bool pack_l1_acc_on   = false;
+#define LLK_PACK_L1_ACC_ACTIVE() (pack_l1_acc_seen && pack_l1_acc_on)
+
+template <bool size = false>
 inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 {
+    if constexpr (!size)
+    {
+        if (pack_l1_acc != 0)
+        {
+            pack_l1_acc_seen = true;
+        }
+        pack_l1_acc_on = pack_l1_acc != 0;
+    }
     // Stall to avoid clobbering current packer configuration, then enable/disable L1 accumulation
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
     cfg_reg_rmw_tensix<THCON_SEC0_REG1_Pack_L1_Acc_RMW>(pack_l1_acc);
@@ -557,9 +652,77 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
     cfg_reg_rmw_tensix<THCON_SEC0_REG1_Exp_threshold_ADDR32, 0, THRESHOLD_RMW_MASK>(threshold_rmw_data);
 }
-// A header that writes the pack address modes or X counter without the other-program mark specializes its tag.
+// A header with stride writes of its own (other pack programs, custom matmul and SDPA packs) specializes its tag, so the
+// reconfigure keeps its stride write in that kernel.
+template <int tag>
+inline constexpr bool pack_strides_writer = false;
+// Fast tilize writes the strides too: llk_pack_fast_tilize.h sets this.
+template <DstSync>
+inline constexpr bool pack_fast_tilize_linked = false;
+// A header whose kernels' math waits on each DEST release specializes its tag (1 custom matmul, 2 pack rows, 3 custom matmul
+// reusing DEST and SrcB): the half-sync release keeps main's order, as the next half's offset write ahead of the drain wait
+// delays the release.
+template <int tag>
+inline constexpr bool pack_main_release = false;
+// Some CB of the kernel unpacks to DEST (LLK_UNPACK_TO_DEST_ANY, the JIT's pack-thread define); without it, assume one does.
+// The test shim defines it after this header, so llk_pack_block_tile.h sets it again; the use reads it through its template
+// argument, which takes that later value.
+#if defined(LLK_UNPACK_TO_DEST_ANY)
+template <DstSync>
+inline constexpr bool pack_reconfig_u2d = LLK_UNPACK_TO_DEST_ANY != 0;
+#else
+template <DstSync>
+inline constexpr bool pack_reconfig_u2d = true;
+#endif
+// A kernel bound by the kernel config buffer (LLK_SIZE_MODE): the metal API sets it, for the calls a kernel may wrap and so
+// cannot take a template argument.
+template <DstSync>
+inline constexpr bool pack_size_mode = false;
+
+constexpr bool llk_pack_out32(const unsigned char f)
+{
+    return f == to_underlying(DataFormat::Float32) || f == to_underlying(DataFormat::Tf32) || f == to_underlying(DataFormat::Int32) ||
+           f == to_underlying(DataFormat::UInt32);
+}
+
+template <std::size_t n>
+constexpr bool llk_pack_all_out32(const unsigned char (&pack_dst_format)[n])
+{
+    for (const unsigned char f : pack_dst_format)
+    {
+        if (f != to_underlying(DataFormat::Invalid) && !llk_pack_out32(f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The reconfigure calls its no-clone copy (the metal API sets it for a kernel whose every CB format is 32-bit).
+template <int>
+inline constexpr bool pack_reconfig_nc = false;
+
+// A header that writes the pack address modes, the X counter or a MOP of its own without the other-program mark specializes its tag.
 template <int tag>
 inline constexpr bool pack_init_writer = false;
+
+// No other pack program, stride or init writer linked. dep: a template argument of the caller, so the tags are read at its
+// instantiation.
+template <std::uint32_t dep, DstSync sync>
+constexpr bool llk_pack_only_default_program()
+{
+    constexpr int t = static_cast<int>(dep * 0);
+    return !(pack_fast_tilize_linked<sync> || pack_fast_untilize_linked<sync> || pack_strides_writer<t + 1> || pack_strides_writer<t + 2> ||
+             pack_strides_writer<t + 3> || pack_strides_writer<t + 4> || pack_strides_writer<t + 5> || pack_strides_writer<t + 6> ||
+             pack_strides_writer<t + 7> || pack_strides_writer<t + 8> || pack_strides_writer<t + 9> || pack_strides_writer<t + 10> ||
+             pack_init_writer<t + 1> || pack_init_writer<t + 2> || pack_init_writer<t + 3>);
+}
+
+// A block-float or 32-bit output: a 16-bit one drains too fast for the release to hide the write.
+constexpr bool llk_pack_pre_format(const unsigned char f)
+{
+    return llk_pack_out32(f) || IS_BFP_FORMAT(f);
+}
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnon-template-friend"
@@ -583,6 +746,42 @@ struct llk_pack_out_set
     }
 };
 #pragma GCC diagnostic pop
+template <int N, std::uint32_t dep, typename = decltype(llk_pack_out_used(llk_pack_out_tag<N + 0 * dep>{}))>
+constexpr bool llk_pack_out_marked(int)
+{
+    return true;
+}
+template <int N, std::uint32_t dep>
+constexpr bool llk_pack_out_marked(...)
+{
+    return false;
+}
+template <std::uint32_t dep, int... n>
+constexpr int llk_pack_one_output_of(std::integer_sequence<int, n...>)
+{
+    constexpr bool m[] = {llk_pack_out_marked<n, dep>(0)...};
+    int found          = -1;
+    for (int i = 0; i < static_cast<int>(sizeof...(n)); i++)
+    {
+        if (m[i])
+        {
+            if (found >= 0)
+            {
+                return -1;
+            }
+            found = i;
+        }
+    }
+    return (llk_pack_out_marked<0xFF, dep>(0) || llk_pack_out_marked<0xFE, dep>(0)) ? -1 : found;
+}
+// The one output CB the kernel's pack_tile calls name, or -1 (none, several, a run-time one, or a pack_block). dep: a template
+// argument of the caller, so the marks of the whole kernel are read.
+template <std::uint32_t dep>
+constexpr int llk_pack_one_output()
+{
+    return llk_pack_one_output_of<dep>(std::make_integer_sequence<int, 64> {});
+}
+
 // api only delays the lookup to the use (always 1). The metal pack API specializes <1> in llk_pack_common_api.h with
 // LLK_COPY_KERNEL (llk_copy_kernel.h): a half-sync 16-bit DEST copy kernel with no math between unpack and pack.
 template <int api>
@@ -590,6 +789,33 @@ struct llk_pack_copy_api
 {
     static constexpr bool value = false;
 };
+// Specialized where the kernel's formats are known (llk_pack_block_tile.h): whether output cb is block float or 32 bit.
+template <int api>
+struct llk_pack_pre_format_api
+{
+    static constexpr bool of(int)
+    {
+        return false;
+    }
+};
+
+// The kernel's one output (llk_pack_one_output) is block float or 32 bit.
+template <std::uint32_t dep>
+constexpr bool llk_pack_pre_output()
+{
+    constexpr int one = llk_pack_one_output<dep>();
+    return one >= 0 && llk_pack_pre_format_api<static_cast<int>(dep * 0 + 1)>::of(one);
+}
+
+// Half sync, no other pack program linked, not in size mode, one block-float or 32-bit output: the release may write the next
+// destination (pack_pre_next). Its callers add 16-bit DEST: with fp32 DEST no row gained and some paid (+1.4 to +2.8).
+template <DstSync sync>
+constexpr bool llk_pack_pre_dst_sync()
+{
+    return sync == DstSync::SyncHalf && !pack_size_mode<sync> && llk_pack_only_default_program<0, sync>() &&
+           llk_pack_pre_output<static_cast<std::uint32_t>(sync)>();
+}
+
 
 template <bool is_fp32_dest_acc_en>
 inline void set_packer_config(
@@ -684,8 +910,19 @@ inline void set_packer_config(
 // the template's first-phase name lookup (ADL cannot find it from a std::uint32_t argument).
 __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint32_t expected, const std::uint32_t nop_count = 10);
 
-template <bool is_fp32_dest_acc_en>
-__attribute__((noinline)) inline void reconfig_packer_data_format(
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en): the face count (also set by
+// init) and block float state of the last configured or reconfigured packer output, which _llk_pack_block_ needs to be 4 faces and
+// not block float.
+#ifdef ENABLE_LLK_ASSERT
+inline bool llk_assert_pack_block_faces4 = true;
+inline bool llk_assert_pack_block_no_bfp = true;
+#else
+extern bool llk_assert_pack_block_faces4;
+extern bool llk_assert_pack_block_no_bfp;
+#endif
+
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
@@ -694,6 +931,8 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const bool partial_face)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
@@ -765,7 +1004,14 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG2_Dstacc_RMW>(is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
 
     // Set packer strides
-    set_packer_strides<PackMode::Default>(pack_output_src_format, tile_c_dim);
+    if constexpr (size)
+    {
+        set_packer_strides<PackMode::Default, false, true, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
+    }
+    else
+    {
+        set_packer_strides<PackMode::Default, true, false, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
+    }
 
     // Program the packer X (datum) counter. _llk_pack_init_ owns this counter ("inits own SETADCXX"),
     // but reconfig also programs it here: a reconfig is not always followed by an init, and on Blackhole
@@ -773,7 +1019,63 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     TTI_SETADCXX(p_setadc::PAC, FACE_C_DIM - 1, 0x0);
 }
 
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((noinline)) inline void reconfig_packer_data_format(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+}
+
+// A copy IPA-CP cannot specialize: in an fp32 accumulator kernel a constant-format clone keeps a page size live across
+// the per-tile loop.
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((noinline, noclone)) inline void reconfig_packer_data_format_nc(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+}
+
+// The packer reconfigure with its pack state store, which set_packer_strides makes in every other call.
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool inl = false, bool size = false>
+inline void reconfig_packer_data_format_and_state(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    if constexpr (inl)
+    {
+        reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    else if constexpr (!size && pack_reconfig_nc<static_cast<int>(skip * 0)>)
+    {
+        reconfig_packer_data_format_nc<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    else
+    {
+        reconfig_packer_data_format<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    if constexpr (!size)
+    {
+        pack_strides_width = datum_size_in_bytes(pack_src_format);
+        llk_pack_state_store<true>(LLK_PACK_RECONFIG_STATE());
+    }
+}
+
+// size: LLK_SIZE_MODE.
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool size = false>
 inline void configure_pack(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -801,7 +1103,7 @@ inline void configure_pack(
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
 
-    set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
+    set_packer_strides<pack_mode, false, true, !size>(pack_src_format, tile_c_dim);
 
     // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. It is
     // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
@@ -1149,5 +1451,9 @@ __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint32_t ex
     }
     return true;
 }
+
+// A one-tile pack_block ran. Stored only there, so a kernel without one folds the reads to false and keeps the gated
+// 32-bit-output reconfigure.
+[[maybe_unused]] static bool pack_short_block = false;
 
 } // namespace ckernel::packer

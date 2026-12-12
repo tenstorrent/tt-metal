@@ -1258,6 +1258,37 @@ class TILIZE(TemplateParameter):
 
 
 @dataclass
+class PACK_BLOCK(TemplateParameter):
+    """Pack every dest block with one _llk_pack_block_ run (Blackhole)."""
+
+    pack_block: bool | int = (
+        False  # True and 2: the block calls llk_pack_block makes (W offset); 3 and 4 are library forms on purpose: 3 the W offset forms behind the fast init, 4 the fast forms of the matmul harness, 5 the plain and closed blocks that program the output (the first block of an output), 6 the calls of True with the W base programmed again before the W offset passes its 256 KB reach
+    )
+
+    def convert_to_cpp(self) -> str:
+        # negative: a block too short for llk_pack_block, which packs it one tile at a time as main does
+        en = bool(self.pack_block) and self.pack_block > 0
+        return (
+            f"constexpr bool pack_block_en = {str(en).lower()};\n"
+            f"constexpr bool pack_block_w = {str(en and self.pack_block == 3).lower()};\n"
+            f"constexpr bool pack_block_fast = {str(en and self.pack_block == 4).lower()};\n"
+            f"constexpr bool pack_block_plain = {str(en and self.pack_block == 5).lower()};\n"
+            f"constexpr bool pack_block_far = {str(en and self.pack_block == 6).lower()};"
+        )
+
+
+class PACK_RMW_DEST(TemplateParameter):
+    """Opt-in byte-wise destination write of the default packs (Blackhole), on when LLK_PACK_RMW=1."""
+
+    # not a dataclass field (that would add a perf column); the repr keys the setting into the variant hash
+    def __repr__(self) -> str:
+        return f"PACK_RMW_DEST(rmw={os.environ.get('LLK_PACK_RMW') == '1'})"
+
+    def convert_to_cpp(self) -> str:
+        return "#define PACK_RMW_DEST" if os.environ.get("LLK_PACK_RMW") == "1" else ""
+
+
+@dataclass
 class ENABLE_2X_FORMAT(TemplateParameter):
     enable_2x_format: bool = False
 
@@ -2924,3 +2955,13 @@ class GATED_REDUCE_SCALARS(RuntimeParameter):
             "\n".join(f"std::uint32_t {name.upper()};" for name in vars(self)),
             "IIII",
         )
+
+
+@dataclass
+class PACK_SRC_FROM_OUTPUT(TemplateParameter):
+    """The packer input of a block float input from a 16-bit DEST follows the output format family, as in production (data_format.cpp)."""
+
+    pack_src_from_output = True
+
+    def convert_to_cpp(self) -> str:
+        return ""
