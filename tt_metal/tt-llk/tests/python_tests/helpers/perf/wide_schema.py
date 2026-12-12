@@ -165,6 +165,7 @@ DB_SCHEMA = [
     Column("output_num_tiles_in_block", "int64", True, "configuration"),
     Column("output_tile_cnt", "int64", True, "configuration"),
     Column("overlap_first_half", "bool", True, "configuration"),
+    Column("pack_block_method", "string", True, "configuration"),
     Column("pack_reconfig", "string", True, "configuration"),
     Column("pack_k", "int64", True, "configuration"),
     Column("pack_untilize_benchmark", "string", True, "configuration"),
