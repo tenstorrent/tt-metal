@@ -1747,12 +1747,17 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
 {
     static_assert(!(is_quant_byte_binop(BINOP) && SIGN_MAGNITUDE_FORMAT), "The 8-bit quant entry points run with SIGN_MAGNITUDE_FORMAT = false");
     if constexpr (
-        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB ||
-        BINOP == BinaryOp::XLOGY)
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB)
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init
         // (config reg + counter reset).
         SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+    }
+    else if constexpr (BINOP == BinaryOp::XLOGY)
+    {
+        // Only XLOGY reads is_fp32_dest_acc_en: log_init loads the fp32 or bf16 polynomial that the
+        // paired calculate call then reads.
+        SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP, DST_ACCUM_MODE));
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {

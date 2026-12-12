@@ -428,17 +428,16 @@ def _isclose_nan_stimuli_specs():
 
 
 def _xlogy_denormal_stimuli_specs():
-    # The log operand (in1) on the biased-exponent-0 lane, which the kernel maps to ln = -inf:
-    # +0, the smallest and the largest positive denormal, then FLT_MIN and 1.0 as finite
-    # controls, then the smallest and the largest negative denormal. in0 is the positive ramp,
-    # so the golden is -inf on lanes 0-2, in0 * ln(FLT_MIN) on lane 3, 0 on lane 4 and NaN on
-    # lanes 5-6. Lanes 1-2 pin the exexp(Biased) == 0 test of _calculate_log_body_on_reg_: an
-    # `in1 == 0.0F` test would return a finite in0 * ~-88 there (see its docstring), and
-    # _xlogy's golden flushes a positive denormal in1 to match the kernel. Lanes 5-6 pin the
-    # NaN guard: `in1 < 0.0f` reads the sign bit of the unflushed register, so a negative
-    # denormal is NaN, as log of a negative is, and the golden does not flush it. Only a
-    # 32-bit input into a 32-bit Dest carries a denormal to the SFPU; on the datacopy path a
-    # bf16 denormal is flushed before SFPLOAD.
+    # The log operand (in1) is normalised to zero when it is a denormal, which the kernel maps
+    # to ln = -inf: +0, the smallest and the largest positive denormal, then FLT_MIN and 1.0
+    # as finite controls, then the smallest and the largest negative denormal. in0 is the
+    # positive ramp, so the golden is -inf on lanes 0-2, in0 * ln(FLT_MIN) on lane 3, 0 on
+    # lane 4 and NaN on lanes 5-6. Lanes 1-2 pin the normalisation: without it a positive
+    # denormal would return a finite in0 * ~-88. Lanes 5-6 pin the NaN guard: `in1 < 0.0f`
+    # reads the sign bit of the unflushed register, so a negative denormal is NaN, as log of a
+    # negative is, and the golden does not flush it. Only a 32-bit input into a 32-bit Dest
+    # carries a denormal to the SFPU; on the datacopy path a bf16 denormal is flushed before
+    # SFPLOAD.
     lanes = torch.tensor(
         [
             0x00000000,
@@ -1389,6 +1388,47 @@ def test_eltwise_binary_sfpu_xlogy_denormal(mathop, dest_acc):
     formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
     spec_A, spec_B = _xlogy_denormal_stimuli_specs()
     sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B)
+
+
+@parametrize(
+    formats=_BF16_FP32_FORMATS,
+    mathop=[MathOperation.SfpuXlogy],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_xlogy_y_equals_one(formats, dest_acc, mathop):
+    # log(1) is exactly 0, so this compares exactly: the contract atol is wider than the
+    # offset a coarse log would leave at y = 1.
+    if TestConfig.CHIP_ARCH not in (
+        ChipArchitecture.WORMHOLE,
+        ChipArchitecture.BLACKHOLE,
+    ):
+        pytest.skip("xlogy has a kernel on Wormhole and Blackhole only")
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+
+    def a_face(size, dtype, generator):
+        _, ramp = _positions_and_ramp(size)
+        return ramp.to(dtype)
+
+    def b_face(size, dtype, generator):
+        return torch.ones(size, dtype=dtype)
+
+    result, golden = sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=_face_spec(a_face),
+        spec_B=_face_spec(b_face),
+        check_contract=False,
+    )
+    # The result spans the A and B tiles; the first tile holds xlogy(x, 1).
+    out = golden[:_ELEMENTS_PER_TILE]
+    if not torch.equal(out, torch.zeros_like(out)):
+        raise AssertionError("golden does not model xlogy(x, 1) = 0")
+    want = golden.to(result.dtype)
+    differ = int((result.float() != want.float()).sum())
+    assert (
+        differ == 0
+    ), f"{mathop.name}: xlogy(x, 1) differs from the golden in {differ} of {result.numel()} lanes"
 
 
 @parametrize(**LOGSIGMOID_SWEEP)
