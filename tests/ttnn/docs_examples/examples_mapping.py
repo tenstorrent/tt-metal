@@ -379,6 +379,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.manual_seed": reduction.test_manual_seed,
     # Data movement
     "ttnn.unsqueeze_to_4D": data_movement.test_unsqueeze_to_4D,
+    "ttnn.view": data_movement.test_view,
     "ttnn.concat": data_movement.test_concat,
     "ttnn.assign": data_movement.test_assign,
     "ttnn.nonzero": data_movement.test_nonzero,
