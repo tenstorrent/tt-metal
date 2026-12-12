@@ -65,6 +65,11 @@ constexpr bool router_out_deferred = iterating && get_named_compile_time_arg_val
 constexpr uint32_t shared_expert_w_ring_slots = get_named_compile_time_arg_val(names::kSharedExpertWRingSlots);
 constexpr bool w_ring = shared_expert_w_ring_slots > 0;
 constexpr uint32_t w_ring_slots_divisor = w_ring ? shared_expert_w_ring_slots : 1;  // (never divided by 0)
+// (the W stream's sender: fixed - one row a column multicasts every W block of the column, read from the holders'
+// DRAM regions through a ring in its W-own: one path-reserving tree in the column at a time - BH-85; else each row
+// multicasts its own W blocks (w % engine_rows))
+constexpr bool w_fixed = get_named_compile_time_arg_val(names::kSharedExpertWFixedSender) != 0;
+constexpr uint32_t w_own_region_tiles = get_named_compile_time_arg_val(names::kSharedExpertWOwnTiles);
 // the reduce-scatter (the zones, the final rows' form, pass-major scatter passes; 0: none)
 constexpr bool reduce_scatter_final_rows = get_named_compile_time_arg_val(names::kReduceScatterFinalRows) != 0;
 constexpr uint32_t shared_expert_reduce_scatter_passes =
@@ -108,6 +113,17 @@ constexpr uint32_t cb_w = 1;
 constexpr uint32_t w_blocks_per_chunk =
     gate_up_passes * gate_up_k_steps + down_passes * down_k_steps;          // (W blocks a chunk)
 constexpr uint32_t down_k_steps_divisor = down_k_steps ? down_k_steps : 1;  // (never divided by 0)
+// (the W stream through a ring: the configured ring, or the fixed sender's W-own as one)
+constexpr bool w_stream_ring = w_ring || w_fixed;
+constexpr uint32_t w_stream_ring_slots =
+    w_ring ? shared_expert_w_ring_slots : (w_fixed ? w_own_region_tiles / w_slot_tiles : 1);
+static_assert(!w_fixed || w_stream_ring_slots >= 2, "the fixed W sender's ring");
+// (a W block's holder, and its index among the holder's W blocks; w_sender: the fixed sender's row - the router W
+// lead's, column_noc_x % engine_rows, so the columns' senders and their DRAM read responses spread over the rows)
+uint32_t w_sender = 0;
+FORCE_INLINE uint32_t w_holder(uint32_t w_block) { return w_fixed ? w_sender : w_block % engine_rows; }
+FORCE_INLINE uint32_t w_index(uint32_t w_block) { return w_fixed ? w_block : w_block / engine_rows; }
+constexpr uint32_t w_held_max = w_fixed ? w_blocks_per_chunk : w_blocks_per_chunk / engine_rows + 1;
 FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore_word(uint32_t semaphore_id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(semaphore_id));
 }
@@ -300,6 +316,7 @@ ColumnDataflowArgs read_column_dataflow_args() {
 // semaphores start at 0 every block)
 void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t& w_rounds_before_block) {
     auto w_slot_of = [&](uint32_t round) { return (w_rounds_before_block + round) % w_slots; };
+    w_sender = args.column_noc_x % engine_rows;
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
     const uint32_t steps_per_shard = args.steps_per_shard;
     // the column's W stream: W block w of a chunk (gate / up pass w / gate_up_k_steps, step w % gate_up_k_steps; then
@@ -318,7 +335,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // round ~2.7 passes; tabled ~285 (K3 head handshake-only gate / up 48.8 -> 41.1 us, traced head ~-4 us; GLM-5.3
     // -5.6 us))
     static_assert(w_blocks_per_chunk <= 1024, "W rounds a chunk");
-    uint16_t round_w_block[w_blocks_per_chunk], my_w_block_offset[w_blocks_per_chunk / engine_rows + 1];
+    uint16_t round_w_block[w_blocks_per_chunk], my_w_block_offset[w_held_max];
     for (uint32_t round = 0; round < w_blocks_per_chunk; ++round) {
         uint32_t w_block = round;
         if (round < gate_up_passes * gate_up_k_steps) {
@@ -330,10 +347,19 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         round_w_block[round] = w_block;
     }
-    for (uint32_t my_index = 0, offset = 0; args.row + my_index * engine_rows < w_blocks_per_chunk;
-         ++my_index) {  // (my W blocks: row, row + engine_rows, ..)
-        my_w_block_offset[my_index] = offset;
-        offset += w_block_tiles(args.row + my_index * engine_rows);
+    if constexpr (w_fixed) {  // (every W block's offset in its DRAM region - row w % engine_rows's)
+        for (uint32_t row = 0; row < engine_rows; ++row) {
+            for (uint32_t w_block = row, offset = 0; w_block < w_blocks_per_chunk; w_block += engine_rows) {
+                my_w_block_offset[w_block] = offset;
+                offset += w_block_tiles(w_block);
+            }
+        }
+    } else {
+        for (uint32_t my_index = 0, offset = 0; args.row + my_index * engine_rows < w_blocks_per_chunk;
+             ++my_index) {  // (my W blocks: row, row + engine_rows, ..)
+            my_w_block_offset[my_index] = offset;
+            offset += w_block_tiles(args.row + my_index * engine_rows);
+        }
     }
     auto w_block_of_round = [&](uint32_t round) -> uint32_t { return round_w_block[round % w_blocks_per_chunk]; };
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
@@ -544,21 +570,25 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     constexpr uint32_t w_reads_in_flight_max = 3;
     constexpr uint32_t w_lookahead_rounds =
         6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
-    uint8_t transaction_id_of[w_blocks_per_chunk / engine_rows + 1];  // (a core's W blocks: every engine_rows-th of
-                                                                      // the chunk's w_blocks_per_chunk)
+    uint8_t transaction_id_of[w_held_max];  // (a core's W blocks: every engine_rows-th of
+                                            // the chunk's w_blocks_per_chunk)
     // (prefetch cursor over the first chunk's rounds; W blocks issued; issued unsent)
     uint32_t prefetch_round = 0, w_blocks_issued = 0, w_blocks_pending = 0;
     // (w_ring, one chunk: my W-own a ring of shared_expert_w_ring_slots W block slots - a W block read into slot (its
     // issue index % shared_expert_w_ring_slots) once the W block shared_expert_w_ring_slots before it was sent
     // (multicast flushed); the DRAM region keeps every W block)
-    uint8_t ring_slot_of[w_ring ? w_blocks_per_chunk / engine_rows + 1 : 1];
+    uint8_t ring_slot_of[w_stream_ring ? w_held_max : 1];
     uint32_t w_blocks_sent = 0;
     // (rounds the prefetch walks: with the ring every chunk reads its W blocks again; else the first chunk's: resident
     // after it)
-    const uint32_t prefetch_rounds = w_ring ? live_chunks * w_blocks_per_chunk : w_blocks_per_chunk;
+    const uint32_t prefetch_rounds = w_stream_ring ? live_chunks * w_blocks_per_chunk : w_blocks_per_chunk;
     auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
-        return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
+        return static_cast<uint32_t>(my_w_block_offset[w_index(w_block)]);
     };
+    // (the fixed sender: row r's DRAM region - region column * engine_rows + r, bank region % banks, at
+    // (region / banks) W-own regions into the bank (head_engine_program.cpp's w_own args))
+    const uint32_t my_region =
+        (args.w_own_offset / (w_own_region_tiles * w_tile_bytes)) * NUM_DRAM_BANKS + args.w_own_bank;
     uint32_t rounds_landed = 0;                           // (rounds landed here - the window's base)
     auto prefetch_w_blocks = [&](uint32_t until_round) {  // (issue my W blocks of rounds < until_round, and the window)
         // (the window in the column's rounds, not my W blocks - a W block only once its round is within
@@ -568,26 +598,32 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                (prefetch_round < until_round ||
                 (w_blocks_pending < w_reads_in_flight_max && prefetch_round < rounds_landed + w_lookahead_rounds))) {
             const uint32_t w_block = w_block_of_round(prefetch_round);
-            if (w_block % engine_rows != args.row) {
+            if (w_holder(w_block) != args.row) {
                 ++prefetch_round;
                 continue;
             }
-            uint32_t ring_tile_offset = 0;  // (w_ring: the block's slot in the ring)
-            if constexpr (w_ring) {
-                if (w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
+            uint32_t ring_tile_offset = 0;  // (the ring: the block's slot in it)
+            if constexpr (w_stream_ring) {
+                if (w_blocks_issued >= w_blocks_sent + w_stream_ring_slots) {
                     break;  // (its slot still sending)
                 }
-                ring_tile_offset = (w_blocks_issued % w_ring_slots_divisor) * w_slot_tiles;
-                ring_slot_of[w_block / engine_rows] = w_blocks_issued % w_ring_slots_divisor;
+                ring_tile_offset = (w_blocks_issued % w_stream_ring_slots) * w_slot_tiles;
+                ring_slot_of[w_index(w_block)] = w_blocks_issued % w_stream_ring_slots;
             }
             ++prefetch_round;
             const uint32_t transaction_id = (w_blocks_issued++ % 14) + 1, offset = w_own_offset_of(w_block);
-            const uint32_t w_own_tile_offset = w_ring ? ring_tile_offset : offset;
-            transaction_id_of[w_block / engine_rows] = transaction_id;
+            const uint32_t w_own_tile_offset = w_stream_ring ? ring_tile_offset : offset;
+            transaction_id_of[w_index(w_block)] = transaction_id;
+            uint32_t region_bank = args.w_own_bank, region_offset = args.w_own_offset;
+            if constexpr (w_fixed) {  // (the holder row's region)
+                const uint32_t region = my_region - args.row + w_block % engine_rows;
+                region_bank = region % NUM_DRAM_BANKS;
+                region_offset = (region / NUM_DRAM_BANKS) * w_own_region_tiles * w_tile_bytes;
+            }
             noc_async_read_set_trid(transaction_id, w_read_noc);
             noc_async_read(
                 get_noc_addr_from_bank_id<true>(
-                    args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
+                    region_bank, args.w_address + region_offset + offset * w_tile_bytes, w_read_noc),
                 args.w_own_address + w_own_tile_offset * w_tile_bytes,
                 w_block_tiles(w_block) * w_tile_bytes,
                 w_read_noc);
@@ -598,7 +634,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // (send, its offset in my W-own, pushed, credited)
     uint32_t send_round = 0, send_offset = 0, pushed_rounds = 0, credited_rounds = w_slots;
     uint32_t slot_reuses[w_slots] = {};  // (a slot's sends past its first: the W-free count it waits for)
-    while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
+    // (the fixed sender: the NIU's write-ack count once its last W chain is acknowledged - the next chain waits for it)
+    uint32_t w_chain_acks = NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED);
+    while (send_round < w_rounds && w_holder(w_block_of_round(send_round)) != args.row) {
         ++send_round;  // (skip rounds I do not hold)
     }
     // (down + reduce-scatter) arrivals per direction in zone-slot order: slot i credited (its pages pushed - the
@@ -833,9 +871,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                                          engine_rows * (slot_reuses[w_slot_of(send_round)] + 1))) {  // my W block:
                                                                                                      // down the column
             const uint32_t w_block = w_block_of_round(send_round), w_tiles = w_block_tiles(w_block),
-                           my_index = w_block / engine_rows;  // (my_index: its index among my W blocks)
-            send_offset = 0;                                  // (its offset in my W-own: my W blocks before it)
-            if constexpr (w_ring) {
+                           my_index = w_index(w_block);  // (my_index: its index among my W blocks)
+            send_offset = 0;                             // (its offset in my W-own: my W blocks before it)
+            if constexpr (w_stream_ring) {
                 send_offset = ring_slot_of[my_index] * w_slot_tiles;
             } else {
                 send_offset = w_own_offset_of(w_block);
@@ -852,36 +890,69 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
             // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
             // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
-            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word. The
-            // valid word's multicast is not flushed here: before the next send writes its valid word)
-            noc_async_write_multicast_loopback_src(
-                args.w_own_address + send_offset * w_tile_bytes,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    slot_address),
-                w_tiles * w_tile_bytes,
-                engine_rows);
-            noc_async_writes_flushed();  // (the block out before its valid word)
-            noc_semaphore_set_multicast_loopback_src(
-                w_valid_word,
-                get_noc_multicast_addr(
-                    args.column_noc_x,
-                    args.column_bottom_noc_y,
-                    args.column_noc_x,
-                    args.column_top_noc_y,
-                    get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
-                engine_rows);
+            // writes), credits w_slots slots ahead, sends block w from row w % engine_rows (fixed: from the column's
+            // sender), rotates the valid word. The valid word's multicast is not flushed here: before the next send
+            // writes its valid word)
+            if constexpr (w_fixed) {
+                // (BH-85: one tree at a time - the block's multicast linked, its valid word closing the chain on the
+                // same write command buffer, the chain acknowledged before the next starts)
+                while (static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED) - w_chain_acks) <
+                       0) {
+                }
+                noc_async_write_multicast_loopback_src(
+                    args.w_own_address + send_offset * w_tile_bytes,
+                    get_noc_multicast_addr(
+                        args.column_noc_x,
+                        args.column_bottom_noc_y,
+                        args.column_noc_x,
+                        args.column_top_noc_y,
+                        slot_address),
+                    w_tiles * w_tile_bytes,
+                    engine_rows,
+                    /*linked=*/true);
+                noc_async_write_multicast_loopback_src(
+                    w_valid_word,
+                    get_noc_multicast_addr(
+                        args.column_noc_x,
+                        args.column_bottom_noc_y,
+                        args.column_noc_x,
+                        args.column_top_noc_y,
+                        get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
+                    sizeof(uint32_t),
+                    engine_rows,
+                    /*linked=*/false);
+                w_chain_acks = noc_nonposted_writes_acked[noc_index];
+                noc_async_writes_flushed();  // (the block read out of its ring slot: the slot may take a later block)
+            } else {
+                noc_async_write_multicast_loopback_src(
+                    args.w_own_address + send_offset * w_tile_bytes,
+                    get_noc_multicast_addr(
+                        args.column_noc_x,
+                        args.column_bottom_noc_y,
+                        args.column_noc_x,
+                        args.column_top_noc_y,
+                        slot_address),
+                    w_tiles * w_tile_bytes,
+                    engine_rows);
+                noc_async_writes_flushed();  // (the block out before its valid word)
+                noc_semaphore_set_multicast_loopback_src(
+                    w_valid_word,
+                    get_noc_multicast_addr(
+                        args.column_noc_x,
+                        args.column_bottom_noc_y,
+                        args.column_noc_x,
+                        args.column_top_noc_y,
+                        get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
+                    engine_rows);
+            }
             if (send_round >= w_slots) {
                 ++slot_reuses[w_slot_of(send_round)];
             }
             ++send_round;
-            if constexpr (w_ring) {
+            if constexpr (w_stream_ring) {
                 ++w_blocks_sent;  // (flushed: its slot may take a later W block)
             }
-            while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
+            while (send_round < w_rounds && w_holder(w_block_of_round(send_round)) != args.row) {
                 ++send_round;
             }
         }
@@ -899,7 +970,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             noc_semaphore_inc(
                 get_noc_addr(
                     args.column_noc_x,
-                    args.row_noc_y(w_block_of_round(credited_rounds) % engine_rows),
+                    args.row_noc_y(w_holder(w_block_of_round(credited_rounds))),
                     get_semaphore(w_free_semaphore_id + w_slot_of(credited_rounds))),
                 1);
             ++credited_rounds;

@@ -300,6 +300,14 @@ std::vector<Args> ChipProgram::engine_destinations() const {
     return all_destinations;
 }
 
+// the shared expert W stream's fixed sender (kSharedExpertWFixedSender): one row a column multicasts every W block,
+// streamed from the holders' DRAM regions through a ring of at least 2 W slots in its W-own; else each row its own
+static bool w_fixed_sender(const SharedExpertSizing& sizing) {
+    const uint32_t ring_slots =
+        sizing.w_ring_slots ? sizing.w_ring_slots : u32(sizing.w_own_tiles / sizing.w_slot_tiles);
+    return ring_slots >= 2;
+}
+
 std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs) {
     const uint32_t engine_columns = sizing.engine_columns, engine_rows = sizing.engine_rows,
                    row_tiles_per_core = sizing.row_tiles_per_core;
@@ -529,6 +537,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
         {names::kSharedExpertWRingSlots, sizing.w_ring_slots},
+        {names::kSharedExpertWFixedSender, w_fixed_sender(sizing) ? 1u : 0u},
+        {names::kSharedExpertWOwnTiles, u32(sizing.w_own_tiles)},
         {names::kDispatchPrepLast, sizing.row_chunks > 1},
         // (the reduce-scatter; pass-major scatter passes, 0: none)
         {names::kReduceScatterEntries, reduce_scatter.tp_size},

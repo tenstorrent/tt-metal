@@ -146,6 +146,10 @@ inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_ow
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";
 inline constexpr const char* kSharedExpertChunkRowTiles = "shared_expert_chunk_row_tiles";
 inline constexpr const char* kSharedExpertWRingSlots = "shared_expert_w_ring_slots";  // 0: no W ring
+// 1: one fixed W sender a column (row column_noc_x % engine_rows) multicasts every W block of the column (BH-85: one
+// tree in the column at a time); 0: every row multicasts its own W blocks (rotating)
+inline constexpr const char* kSharedExpertWFixedSender = "shared_expert_w_fixed_sender";
+inline constexpr const char* kSharedExpertWOwnTiles = "shared_expert_w_own_tiles";  // (a row's W-own region)
 // (0: no passes)
 inline constexpr const char* kSharedExpertReduceScatterPasses = "shared_expert_reduce_scatter_passes";
 // (1: the dispatch prep runs after the last chunk)
