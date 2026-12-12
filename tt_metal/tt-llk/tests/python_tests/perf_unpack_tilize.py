@@ -8,6 +8,8 @@ from helpers.llk_params import DestAccumulation, PerfRunType
 from helpers.param_config import input_output_formats, parametrize
 from test_unpack_tilize import (
     UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS,
+    UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS,
     UNPACK_TILIZE_INT_DEST_ACC,
     UNPACK_TILIZE_TILE_DIMENSIONS,
     unpack_tilize,
@@ -80,9 +82,9 @@ def test_perf_unpack_tilize_float(
 
 @pytest.mark.perf
 @parametrize(
-    formats=input_output_formats([DataFormat.Float32], same=True),
+    formats=UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS,
     dest_acc=[DestAccumulation.Yes],
-    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    input_dimensions=UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
     run_types=[_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
@@ -98,6 +100,9 @@ def test_perf_unpack_tilize_float32_lossless(
     loop_factor,
     is_perf,
 ):
+    if formats.output_format == DataFormat.Bfp8_b and tile_dimensions != [32, 32]:
+        pytest.skip("Bfp8_b output format only works with 32x32 tiles (num_faces=4)")
+
     unpack_tilize(
         formats,
         unpack_to_dest=True,
