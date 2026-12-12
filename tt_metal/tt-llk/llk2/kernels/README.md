@@ -24,3 +24,24 @@ See the llk2 README.md for the API.
 - `dit_layernorm_fused.cpp`: twin of dit_layernorm_fused_compute.cpp (Welford LayerNorm with the reciprocal table,
   streamed block-major POST, ring-2 (mean, var) all-gather merged by the equal-count Welford combine, or TP 1;
   broadcast weight and bias). Uses dit_norm.h's transpose, inv_rms, scale_rows and apply_gamma as they are.
+- `datamove.h` (namespace `llk2_datamove`): the shared steps of the small data-movement twins, each with 1.0's buffer
+  protocol: `tilize_row` / `tilize_blocks` (1.0 kernel_lib tilize: fast plan for bf16 rows >= 2 tiles in 1.0's
+  fast_tilize chunks of 4, 5 = 2 + 3; exact plan in Dest-section chunks for fp32 / width 1), `untilize_blocks`
+  (1.0 kernel_lib untilize: fast for bf16 in and out at width >= 2, else pack untilize in the largest sub-width that
+  divides the row and fits a Dest section), `format_of` (a DFB token's format). The selection on the host side is
+  ttnn data_movement/common/llk2_datamove_select.hpp (one table, 1.0 source -> twin, with the forms each twin takes).
+- `tilize_metal2.cpp`, `tilize_wh.cpp`: twins of ttnn kernel/compute/tilize_metal2.cpp (Tilize, TilizeWithValPadding,
+  Embeddings) and tilize/.../tilize_wh.cpp (block factories): bf16 with 16-bit Dest (W < 256), fp32 with fp32 Dest
+  and UnpackToDestFp32.
+- `untilize_metal2.cpp`, `untilize_wh_metal2.cpp`: twins of untilize/.../untilize_metal2.cpp and untilize_wh_metal2.cpp
+  (UntilizeWithUnpadding): bf16 / 16-bit Dest, fp32 / fp32 Dest / UnpackToDestFp32.
+- `compute_untilize.cpp`: twin of the untilize codegen kernel (UntilizeCodegen, ProgramDescriptor, positional CT args
+  [cnt, Wt, cb_in, cb_out, max_bct]; formats come in as named args in_format / out_format): bf16, 16-bit Dest.
+- `eltwise_typecast.cpp`: twin of copy/typecast eltwise_typecast.cpp (fp32 Dest): Float32 -> Float16_b (unpack to
+  Dest), Float16_b -> Float32, Float16_b -> UInt8 (row-major chunked factory too).
+- `transpose_wh_metal2.cpp`, `transpose_wh_metal2_rta.cpp`: twins of kernel/compute/transpose_wh_metal2.cpp (compile-time
+  NHtWt; nlp_create_qkv_heads) and data_movement/transpose/.../transpose_wh_metal2.cpp (runtime NHtWt; tiled permute):
+  bf16 / UInt16, 16-bit Dest.
+- `transpose_xw_rm_single_tile_size.cpp`: twin of the row-major permute's transpose_xw kernel (x = w = 32): tilize one
+  tile, transpose it through Dest, pack it untilized back to rows. Selected for UInt16 only (bf16 tensors reach it
+  as UInt16 on Blackhole; the only traced and tested form).

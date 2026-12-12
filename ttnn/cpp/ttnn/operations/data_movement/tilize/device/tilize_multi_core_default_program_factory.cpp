@@ -18,6 +18,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -349,6 +350,9 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     run_args.kernel_run_args = {std::move(reader_ra), std::move(writer_ra)};
     run_args.tensor_args = {{INPUT, a.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "TilizeDeviceOperation", operation_attributes.llk2, tensor_args.input_tensor.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 

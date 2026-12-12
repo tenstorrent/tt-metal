@@ -294,6 +294,7 @@ Tensor typecast(
             .bfp8_pack_precise = bfp8_pack_precise,
             .sub_core_grids = sub_core_grids,
             .output_layout = output_layout,
+            .llk2 = tt::tt_metal::experimental::llk2::Switch::at_launch(),
         },
         TypecastInputs{.input = input, .preallocated_output = preallocated_output});
 }

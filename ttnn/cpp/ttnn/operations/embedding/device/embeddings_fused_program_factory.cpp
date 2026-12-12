@@ -12,6 +12,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/llk2_datamove_select.hpp"
 
 namespace ttnn::prim {
 
@@ -518,6 +519,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedProgramFactory::create_p
     run_args.tensor_args.emplace(WEIGHTS_PARAM, weights_mesh_tensor);
     run_args.tensor_args.emplace(OUTPUT_PARAM, output_mesh_tensor);
 
+    // LLK 2.0: with the switch on, the ported compute kernels of this program are their 2.0 twins.
+    ttnn::operations::llk2_datamove::select_compute_kernels(
+        spec, "EmbeddingsDeviceOperation", operation_attributes.llk2, tensor_args.input_tensor_arg.device()->arch());
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
