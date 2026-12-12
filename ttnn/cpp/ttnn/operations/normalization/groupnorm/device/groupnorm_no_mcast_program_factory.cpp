@@ -105,12 +105,14 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     const auto& shape = a.padded_shape();
     const uint32_t H = shape[1] * shape[2] * num_batches;
     const uint32_t W = shape[3];
+    // Logical channel count: defines the groups. W (padded) only sizes the tiles.
+    const uint32_t C = a.logical_shape()[3];
 
     // Compute optimal core grid
     TT_FATAL(W % tile_width == 0, "W (channels): {} must be divisible by {}", W, tile_width);
-    TT_FATAL(W % num_groups == 0, "W (channels): {} must be divisible by num_groups: {}", W, num_groups);
+    TT_FATAL(C % num_groups == 0, "C (channels): {} must be divisible by num_groups: {}", C, num_groups);
     const auto geometry =
-        derive_groupnorm_interleaved_geometry(H, W, num_batches, num_groups, grid_size, tile_height, tile_width);
+        derive_groupnorm_interleaved_geometry(H, W, C, num_batches, num_groups, grid_size, tile_height, tile_width);
     TT_FATAL(
         geometry.num_virtual_cols > 0,
         "No valid virtual column count for W={}, num_groups={}, grid_x={}, and tile_width={}",
@@ -300,9 +302,9 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         num_cores_per_batch,
         num_cores_per_group);
     TT_FATAL(
-        per_core_N % num_channels_per_group == 0,
-        "per_core_N ({}) must be divisible by num_channels_per_group ({})",
-        per_core_N,
+        geometry.per_core_width % num_channels_per_group == 0 || geometry.num_virtual_cols == 1,
+        "per-core width ({}) must be divisible by num_channels_per_group ({})",
+        geometry.per_core_width,
         num_channels_per_group);
     TT_FATAL(num_channels_per_group != 0, "num_channels_per_group should not equal 0");
     TT_FATAL(per_core_M_group_1 % tile_height == 0, "per_core_M: {} divides Tile Height", per_core_M_group_1);
@@ -314,7 +316,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         TT_FATAL(per_core_M_group_2 % tile_height == 0, "per_core_M must be divisible by tile_height");
     }
 
-    TT_FATAL(W % num_groups == 0, "Tensor W ({}) must be divisible by num_groups ({})", W, num_groups);
+    TT_FATAL(C % num_groups == 0, "Tensor C ({}) must be divisible by num_groups ({})", C, num_groups);
     TT_FATAL(W % per_core_N == 0, "W dim ({}) must be divisible by per_core_N ({})", W, per_core_N);
     if (num_batches < num_shards_r) {
         TT_FATAL(per_core_M_group_1 != 0, "per_core_M_group_1 should not equal 0");
@@ -322,9 +324,14 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         TT_FATAL(num_batches != 0, "num_batches should not equal 0");
         TT_FATAL(num_shards_r % num_batches == 0, "number of cores in a full column must be divisible by num_batches");
     }
+    // Non-aligned C split across cores: every core holds the same whole groups (the last core's extra groups cover
+    // only tile padding), so the groups need not divide evenly across the columns.
+    const bool non_aligned_split = num_virtual_cols > 1 && C % tile_width != 0;
     if (num_groups >= num_shards_c) {
         TT_FATAL(num_shards_c != 0, "num_shards_c should not equal 0");
-        TT_FATAL(num_groups % num_shards_c == 0, "num_groups must be divisible by number of cores in a full row");
+        TT_FATAL(
+            non_aligned_split || num_groups % num_shards_c == 0,
+            "num_groups must be divisible by number of cores in a full row");
     } else {
         TT_FATAL(num_groups != 0, "num_group should not equal 0");
         TT_FATAL(num_shards_c % num_groups == 0, "number of cores in a full row must be divisible by num_groups");
@@ -353,7 +360,7 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
             "per_core_M height must be divisible by per_core_batch");
     }
     TT_FATAL(num_groups != 0, "num_groups should not equal 0");
-    TT_FATAL(W % num_groups == 0, "tensor width must be divisible by num_groups ({})", num_groups);
+    TT_FATAL(C % num_groups == 0, "tensor width must be divisible by num_groups ({})", num_groups);
 
     if (input_mask.has_value()) {
         TT_FATAL(
@@ -492,7 +499,8 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         equal_batches_per_core ? (num_batches / num_batches_per_core_group_1) : num_virtual_rows;
     for (uint32_t i = 0; i < sender_groups_count; ++i) {
         uint32_t core_index = core_index_offset;
-        for (uint32_t j = 0; j < num_groups / num_groups_per_core; ++j) {
+        // One sender per channel column.
+        for (uint32_t j = 0; j < num_virtual_cols; ++j) {
             mcast_sender_core_ranges_all.insert(CoreRange(core_coords[core_index]));
             if (equal_batches_per_core || (virtual_core_coords[core_index].y <= last_row_with_extra_batch)) {
                 mcast_sender_core_ranges_group_1.insert(CoreRange(core_coords[core_index]));
@@ -1482,7 +1490,8 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
                 beta_tile_start_id = (beta_tile_start_id + gamma_beta_num_cols_tile_per_core) %
                                      (beta.value().physical_volume() / tile_width);
             }
-            if (input_mask.has_value()) {
+            // A non-aligned split gives every core the same whole groups, so all cores use the same mask tiles.
+            if (input_mask.has_value() && !non_aligned_split) {
                 // Wrap on the set size, not the whole tensor: the row-masked set is an offset off this.
                 input_mask_tile_start_id = (input_mask_tile_start_id + input_mask_num_tiles_per_core) % mask_set_tiles;
             }

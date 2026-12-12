@@ -191,7 +191,8 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
 
             Limitations:
               - :attr:`input_tensor` is a 4D tensor of shape [N, 1, H*W, C] and is allocated on the device
-              - For the :attr:`input_tensor`, C must be a multiple of the tile size (32) and divide evenly into :attr:`num_groups`.
+              - For the :attr:`input_tensor`, C must divide evenly into :attr:`num_groups`. Groups follow the logical C, so C need not be a multiple of the tile size (32).
+              - For an interleaved :attr:`input_tensor` whose C is not a multiple of 32, either C < 32 or the padded C must divide into 2 or more slices of whole tiles and whole groups (for example C=40 with 5 groups). Otherwise the op raises (see #43826). Interleaved ROW_MAJOR input is supported only on Wormhole.
               - For a TILE-layout :attr:`input_tensor`, the per-sample H*W need not be a multiple of the tile size (32); the fused kernel corrects for the tile-padding rows it reduces over. Residual error comes from the bfloat16 cancellation in ``Var - K*E[x]^2``, so it grows with *both* the padding fraction ``K = padded_HW / logical_HW - 1`` and the input's mean-to-spread ratio ``E[x]^2 / Var`` -- the latter dominates. Note ``K`` is not monotonic in H*W; it spikes just above every tile boundary, so H*W=33 (``K=0.94``) is worse than H*W=50 (``K=0.28``). Measured: with near-zero-mean inputs every shape tested stays inside the op's tolerance, including ``K=3`` (H*W=8) at 0.067 versus an aligned-control 0.041; with a large mean (uniform[0,1), ``E[x]^2/Var`` ~ 3) only H*W <= 16 (``K >= 1``) exceeds it. See #50682.
               - For a ROW_MAJOR :attr:`input_tensor`, H*W must still be a multiple of the tile size (32); non-multiples are rejected rather than silently approximated.
               - For the :attr:`input_mask`, C must match the number of groups, H must match a tile's height, and W must be a multiple of a tile's width.
@@ -295,6 +296,8 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
             Compute the number of virtual columns for DRAM group-norm.
             Finds the largest nvc <= min(grid_x, num_groups) such that
             (num_channels / nvc) % TILE_SIZE == 0 and num_groups % nvc == 0.
+            If num_channels is not a multiple of TILE_SIZE, nvc must instead split the padded
+            channel count into slices of whole tiles and whole groups, otherwise it is 1.
             Returns 0 if no valid value exists.
         )doc");
     mod.def(
