@@ -37,6 +37,8 @@
 
 #if defined(TT_METAL_BUILD_X280)
 #include <tt-umd/driver_atomics.hpp>
+#include <tt-umd/io_window/io_window.hpp>
+#include <tt-umd/types/noc_id.hpp>
 
 #include "api/internal/drisc_service/client.hpp"
 #include "hostdev/drisc_service/abi.hpp"
@@ -181,6 +183,10 @@ struct TensorPrefetcherManager::X280ServiceState {
     std::unique_ptr<x280::X280Runtime> runtime;
     x280::TileId tile_id{};
     x280::X280Tile* tile = nullptr;
+    tt::Cluster* cluster = nullptr;
+    tt_cxy_pair l2cpu_target{};
+    std::unique_ptr<tt::umd::IoWindow> lim_window;
+    uint64_t lim_window_base = 0;
     uint64_t lim_base = 0;
     x280::SessionId session{};
     bool session_live = false;
@@ -315,6 +321,33 @@ void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePoli
     // Resolve L2CPU translated coords for NoC0 and NoC1 so DRISC seats write ControlPages into X280 LIM.
     const auto l2_noc0 = state->runtime->virtual_core_from_tile(state->tile_id, NOC::NOC_0);
     const auto l2_noc1 = state->runtime->virtual_core_from_tile(state->tile_id, NOC::NOC_1);
+    state->cluster = &mesh_device_->impl().metal_env().get_cluster();
+    state->l2cpu_target = tt_cxy_pair(chip, l2_noc0.x(), l2_noc0.y());
+    if (!state->cluster->is_mock_or_emulated()) {
+        try {
+            auto win = umd_cluster->create_io_window(
+                chip,
+                state->cluster->get_soc_desc(chip).get_coord_at(
+                    CoreCoord(l2_noc0.x(), l2_noc0.y()), CoordSystem::TRANSLATED),
+                state->lim_base,
+                {.mapping = tt::umd::HostMemoryCaching::WC, .size = X280_TP_TOTAL_LIM_BYTES},
+                tt::umd::IoOrdering::Posted,
+                /*core_end=*/std::nullopt,
+                tt::umd::WindowFlags::UnicastWrite,
+                tt::umd::NocId::NOC0);
+            if (win != nullptr) {
+                const uint64_t wbase = win->get_target_config().addr;
+                if (state->lim_base >= wbase &&
+                    state->lim_base + X280_TP_TOTAL_LIM_BYTES <= wbase + win->get_size()) {
+                    state->lim_window_base = wbase;
+                    state->lim_window = std::move(win);
+                }
+            }
+        } catch (const std::runtime_error& e) {
+            log_warning(
+                tt::LogMetal, "X280 TP: no static WC TLB window for L2CPU LIM; falling back to write_core: {}", e.what());
+        }
+    }
     const std::array<uint16_t, 2> l2cpu_xy = {
         static_cast<uint16_t>(dabi::noc_xy(l2_noc0.x(), l2_noc0.y())),
         static_cast<uint16_t>(dabi::noc_xy(l2_noc1.x(), l2_noc1.y())),
@@ -401,14 +434,17 @@ void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePoli
 
 void TensorPrefetcherManager::worker_loop_x280_service() {
     auto& st = *x280_state_;
+    const tt::umd::NocIdSwitcher noc0(tt::umd::NocId::NOC0);
     const uint32_t all_senders_mask = (1u << num_senders_) - 1u;
 
+    std::array<uint8_t, 4u * 64u> hart_rd_bytes{};
     const auto refresh_min_rd = [&]() {
-        const auto bytes = st.tile->read_available_lim(st.lim_base + X280_TP_OFF_HART_RD, 4u * 64u);
+        st.cluster->read_core(
+            hart_rd_bytes.data(), hart_rd_bytes.size(), st.l2cpu_target, st.lim_base + X280_TP_OFF_HART_RD);
         uint32_t min_rd = st.host_wr;
         for (uint32_t h = 0; h < 4u; ++h) {
             uint32_t r = 0u;
-            std::memcpy(&r, bytes.data() + h * 64u, sizeof(r));
+            std::memcpy(&r, hart_rd_bytes.data() + h * 64u, sizeof(r));
             if (static_cast<int32_t>(r - min_rd) < 0) {
                 min_rd = r;
             }
@@ -435,10 +471,23 @@ void TensorPrefetcherManager::worker_loop_x280_service() {
             const uint64_t dst_addr =
                 st.lim_base + X280_TP_OFF_RING + static_cast<uint64_t>(ring_idx) * sizeof(x280_tp_req_t);
             const auto* raw = reinterpret_cast<const uint8_t*>(batch.data() + pos);
-            st.tile->write_available_lim(dst_addr, std::span<const uint8_t>(raw, chunk * sizeof(x280_tp_req_t)));
+            const uint32_t payload_bytes = static_cast<uint32_t>(chunk * sizeof(x280_tp_req_t));
             st.host_wr += chunk;
             std::memcpy(wr_line.data(), &st.host_wr, sizeof(st.host_wr));
-            st.tile->write_available_lim(st.lim_base + X280_TP_OFF_HOST_WR, wr_line);
+            const uint64_t host_wr_addr = st.lim_base + X280_TP_OFF_HOST_WR;
+            if (st.lim_window != nullptr) {
+                // Static WC + Posted + single-VC UnicastWrite window: sfence orders CPU WC buffers before HOST_WR,
+                // the static unicast VC orders payload before HOST_WR on the NoC, and the trailing sfence flushes
+                // HOST_WR out of the CPU WC buffer immediately.
+                st.lim_window->write_block(dst_addr - st.lim_window_base, raw, payload_bytes);
+                tt_driver_atomics::sfence();
+                st.lim_window->write_block(host_wr_addr - st.lim_window_base, wr_line.data(), wr_line.size());
+                tt_driver_atomics::sfence();
+            } else {
+                st.cluster->write_core(raw, payload_bytes, st.l2cpu_target, dst_addr);
+                st.cluster->write_core(
+                    wr_line.data(), static_cast<uint32_t>(wr_line.size()), st.l2cpu_target, host_wr_addr);
+            }
             pos += chunk;
         }
         batch.clear();
