@@ -2,6 +2,10 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from loguru import logger
@@ -43,3 +47,31 @@ def test_mesh_device(
     mesh_device,
 ):
     logger.debug("Testing Mesh Device")
+
+
+@pytest.mark.skipif(not os.environ.get("TT_METAL_SIMULATOR"), reason="Requires ttsim")
+def test_profiler_sync_acknowledges_samples(tmp_path):
+    if ttnn.get_arch_name() == "quasar":
+        pytest.skip("Host-device profiler sync is unsupported on Quasar")
+
+    env = {
+        **os.environ,
+        "TT_METAL_SLOW_DISPATCH_MODE": "1",
+        "TT_METAL_DEVICE_PROFILER": "1",
+        "TT_METAL_PROFILER_SYNC": "1",
+        "TT_METAL_PROFILER_DIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import ttnn; mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1)); ttnn.close_mesh_device(mesh)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    samples = (tmp_path / ".logs" / "sync_device_info.csv").read_text().splitlines()
+    assert len(samples) == 1 + 2 * 249
