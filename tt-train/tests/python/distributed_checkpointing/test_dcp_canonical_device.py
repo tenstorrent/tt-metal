@@ -4,9 +4,9 @@
 
 """Canonical arrays of a live tensor-parallel / FSDP model, and saving only its trained parameters, on ``[1, 2]``.
 
-The expected canonical arrays are assembled from each device's own slice (``ttnn.get_device_tensors``), so they do
-not go through the layout transforms they check: a fused weight's segments are taken from every shard in turn, and a
-padded weight is cut at its logical row count.
+Checks are done against each device's own slice (``ttnn.get_device_tensors``) without going through the layout
+transforms under test: a fused weight is compared through ``per_shard_fused``, and a padded weight is cut at its
+logical row count.
 """
 
 import ml_dtypes

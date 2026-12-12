@@ -5,12 +5,14 @@
 """Reading canonical arrays from a checkpoint on the host, device-free.
 
 ``FakeCheckpoint`` writes real checkpoint directories from device-layout arrays built by slicing
-(``device_global``), so every case checks ``iter_canonical`` against the canonical array it started from: a fused
-weight sharded over TP, a padded vocab weight whose padding must not come back, and a weight sharded on two dims.
+(``per_shard_fused`` and ``device_global``), so every case checks ``iter_canonical`` against the canonical array it
+started from: a fused weight sharded over TP, a padded vocab weight whose padding must not come back, and a weight
+sharded on two dims.
 """
 
 import dataclasses
 import json
+import tracemalloc
 from types import SimpleNamespace
 
 import ml_dtypes
@@ -774,3 +776,38 @@ def test_trainable_only_filters_frozen_params_from_optimizer_param_groups():
     for strict in (True, False):
         check_param_groups(full_opt, saved_scalars, strict=strict, excluded=excluded)
     check_member_union(saved_scalars, [live_group_members(full_opt, excluded=excluded)])
+
+
+def test_assign_canonical_converts_one_parameter_at_a_time(monkeypatch):
+    """Dtype conversion happens per parameter in ``place()`` rather than keeping every converted array alive at once."""
+    single = world([R(), R()], (1, 1))
+    shape = (1, 1, 512, 512)
+    count = 8
+    live = [
+        LiveTensor(f"model/w{i}", SimpleNamespace(), info(f"model/w{i}", single, shape, Identity(), dtype="BF16"))
+        for i in range(count)
+    ]
+    inputs = {f"w{i}": np.ones(shape, dtype=np.float32) for i in range(count)}
+
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: object())
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(canonical_module, "_shares_mesh", lambda local, dev: False)
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, dev, local: None)
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, where: None)
+
+    one_converted_bytes = 512 * 512 * 2
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        dcp.assign_canonical(object(), inputs)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert peak - before < 3 * one_converted_bytes

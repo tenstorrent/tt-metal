@@ -43,7 +43,7 @@ from ._errors import (
     ShapeMismatchError,
     UnexpectedKeyError,
 )
-from ._index import Entry, Index, open_data_file, read_index
+from ._index import Entry, Index, alias_map, open_data_file, read_index
 from ._layouts import Identity
 from ._load import (
     _PartialFailureWording,
@@ -106,18 +106,6 @@ def _validate_names(names: Iterable[str] | None) -> set[str] | None:
     return result
 
 
-def _param_name_map(params: list[LiveTensor]) -> dict[str, LiveTensor]:
-    """Every parameter name (primary key and any tied aliases from ``live_keys``) without ``MODEL_PREFIX``."""
-    by_name: dict[str, LiveTensor] = {}
-    for live in params:
-        primary = live.key[len(MODEL_PREFIX) :]
-        by_name[primary] = live
-        for alias in live.info.live_keys:
-            if alias.startswith(MODEL_PREFIX):
-                by_name.setdefault(alias[len(MODEL_PREFIX) :], live)
-    return by_name
-
-
 def _select(
     items: list[tuple[str, tuple[str, ...]]],
     prefix: str,
@@ -128,13 +116,7 @@ def _select(
     ``items`` and pairs each matched primary key with the requested names that map to it."""
     if wanted is None:
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
-    name_to_key: dict[str, str] = {}
-    for key, live_keys in items:
-        if key.startswith(prefix):
-            name_to_key[key[len(prefix) :]] = key
-        for alias in live_keys:
-            if alias.startswith(prefix):
-                name_to_key.setdefault(alias[len(prefix) :], key)
+    name_to_key = alias_map(((key, live_keys, key) for key, live_keys in items), prefix)
     missing = sorted(wanted - set(name_to_key))
     if missing:
         return [], missing
@@ -142,6 +124,14 @@ def _select(
     for name in sorted(wanted):
         requested_for.setdefault(name_to_key[name], []).append(name)
     return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
+
+
+def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
+    """Yield ``(name, array)`` for each requested name, copying every entry before the last so callers can edit
+    yielded arrays in place without allocating an extra copy when only one name is requested."""
+    last = len(names) - 1
+    for index, name in enumerate(names):
+        yield (name, canonical if index == last else canonical.copy())
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -246,9 +236,7 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
         canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
-        last = len(req_names) - 1
-        for index_in_req, name in enumerate(req_names):
-            yield (name, canonical if index_in_req == last else canonical.copy())
+        yield from _yield_aliases(req_names, canonical)
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -277,9 +265,9 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
-def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.ndarray:
-    """Validate and convert ``arr`` to the logical numpy dtype of ``target_dtype`` without silent overflow,
-    non-finite values, or lossy cross-kind / float64 downcasts."""
+def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
+    """Validate that ``arr`` can convert to the logical numpy dtype of ``target_dtype`` without silent overflow,
+    non-finite values, or lossy cross-kind / float64 downcasts, without allocating a converted copy."""
     if target_dtype not in LOGICAL_DTYPES:
         supported = ", ".join(sorted(LOGICAL_DTYPES))
         raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {target_dtype}")
@@ -293,15 +281,18 @@ def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.nda
                     f"first"
                 )
             raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
-        with np.errstate(over="ignore", invalid="ignore"):
-            typed = arr.astype(target, copy=False)
-        if not np.all(np.isfinite(typed)):
-            if not np.all(np.isfinite(arr)):
-                raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
-            raise DtypeMismatchError(
-                f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
-            )
-        return typed
+        if arr.size > 0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                lo, hi = arr.min(), arr.max()
+                if not (np.isfinite(lo) and np.isfinite(hi)):
+                    raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
+                if native != target and not (
+                    np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target))
+                ):
+                    raise DtypeMismatchError(
+                        f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
+                    )
+        return
     if native.kind not in ("i", "u"):
         raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
     if native != target and arr.size > 0:
@@ -311,7 +302,6 @@ def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.nda
             raise DtypeMismatchError(
                 f"{name}: values in [{lo}, {hi}] are out of range for {target_dtype} ([{bounds.min}, {bounds.max}])"
             )
-    return arr.astype(target, copy=False)
 
 
 def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
@@ -360,7 +350,10 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
 
     def collect_and_validate():
         fsdp_states = reshard_fsdp_modules(model)
-        by_name = _param_name_map([lt for lt in collect_model(model) if lt.info.role == "param"])
+        by_name = alias_map(
+            ((lt.key, lt.info.live_keys, lt) for lt in collect_model(model) if lt.info.role == "param"),
+            MODEL_PREFIX,
+        )
         live: dict[str, LiveTensor] = {}
         canonical: dict[str, np.ndarray] = {}
         seen_keys: dict[str, str] = {}
@@ -385,9 +378,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
                 raise ShapeMismatchError(
                     f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}"
                 )
-            typed = _convert_for_assign(name, arr, info.dtype)
+            _check_assign_dtype(name, arr, info.dtype)
             live[name] = lt
-            canonical[name] = typed.reshape(info.canonical_shape)
+            canonical[name] = arr.reshape(info.canonical_shape)
         matched = checked_payload(json.dumps(sorted(canonical)).encode(), "this rank's matched keys")
         return fsdp_states, live, canonical, matched
 
@@ -432,7 +425,8 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             info = lt.info
             placing = False
             try:
-                global_array = from_canonical(array, info.transform, info.global_shape)
+                typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
+                global_array = from_canonical(typed, info.transform, info.global_shape)
                 carrier = _carrier(info.key, info.dtype)
                 shards: dict[tuple[int, ...], np.ndarray] = {}
                 for chunk in chunk_boxes(info.label, info.local_shape):
@@ -529,9 +523,7 @@ def iter_canonical(
             canonical = to_canonical(
                 _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
             )
-            last = len(req_names) - 1
-            for index_in_req, name in enumerate(req_names):
-                yield (name, canonical if index_in_req == last else canonical.copy())
+            yield from _yield_aliases(req_names, canonical)
     finally:
         for fd, _, _ in files.values():
             os.close(fd)

@@ -428,7 +428,7 @@ Abridged from a Llama-8B checkpoint saved on a loudbox (one process, DP 2 x TP 4
 
 | Field | Contents |
 |---|---|
-| `format`, `version` | `ttml-dcp`, 1. Readers refuse a newer version and ignore unknown fields, and refuse an index that lacks a field every save writes. A field readers require, or one that changes how the rest is read, bumps the version. The file is compact JSON. |
+| `format`, `version` | `ttml-dcp`, 1. Readers refuse a newer version and ignore unknown fields, and refuse an index that lacks a field every save writes, except where a field's row says otherwise. A field readers require, or one that changes how the rest is read, bumps the version. The file is compact JSON. |
 | `trainable_only` | Whether `save` was called with `trainable_only=True` (leaving out frozen parameters and their optimizer state). Written by every save; absent in checkpoints written before it existed, and read as `false`. |
 | `world` | The saving world: the group size and, per rank, its world rank, mesh id, mesh shape and axis names, and the coordinates it held. A record only; load never requires the loading world to match it. |
 | `files` | Every data file with its byte size and writer (world rank, mesh id, coordinate). Load checks each file's size before placing anything. |
