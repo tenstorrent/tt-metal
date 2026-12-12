@@ -3,7 +3,7 @@
 """Test pack operation with various configurations.
 
 Tests the LLK pack kernel with:
-- Different data formats (Float16_b, Float32, Int32, Bfp8_b)
+- Different data formats (Float16_b, Float32, Int32, Bfp8_b, Int8, UInt8)
 - Destination accumulation modes
 - Variable tile dimensions
 - ReLU activation
@@ -18,7 +18,7 @@ from helpers.constraints import (
     get_valid_dest_indices,
 )
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     FACES_PER_TILE,
     TILE_DIMENSIONS,
@@ -64,7 +64,21 @@ PACK_FORMATS = input_output_formats(
         DataFormat.Int32,
         DataFormat.Bfp8_b,
     ]
-)
+) + [
+    # 8-bit integers pack only to themselves.
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.UInt8, DataFormat.UInt8),
+]
+
+
+def get_valid_pack_dest_acc(formats):
+    """8-bit integers run on a 32-bit Dest: through a 16-bit Dest the packed result does not
+    match on Blackhole. The binary and tilize Int8 sweeps run the same way."""
+    if formats.input_format in (DataFormat.Int8, DataFormat.UInt8):
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 PACK_RELU_TYPES = [
     PackerReluType.NoRelu,
     PackerReluType.ZeroRelu,
@@ -77,7 +91,7 @@ PACK_RELU_TYPES = [
 # is not a sweep axis and would fail dependency resolution if passed directly.
 PACK_SWEEP = dict(
     formats=PACK_FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_pack_dest_acc,
     input_dimensions=[[32, 32], [64, 64], [32, 64], [64, 32]],
     relu_type=PACK_RELU_TYPES,
     dest_sync=[DestSync.Half, DestSync.Full],

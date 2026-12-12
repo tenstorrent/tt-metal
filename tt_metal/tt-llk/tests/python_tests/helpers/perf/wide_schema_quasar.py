@@ -93,6 +93,7 @@ DB_SCHEMA = [
     Column("input_num_tiles_in_block", "int64", True, "configuration"),
     Column("is_reduce_to_one", "bool", True, "configuration"),
     Column("k_dimm", "int64", True, "configuration"),
+    Column("l1_acc", "string", True, "configuration"),
     Column("math_fidelity", "string", True, "configuration"),
     Column("math_transpose_faces", "string", True, "configuration"),
     Column("mathop", "string", True, "configuration"),
