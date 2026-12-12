@@ -528,6 +528,12 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         if (mock_yaml["num_modules"]) {
             mock.num_modules = parse_scalar<uint32_t>(mock_yaml["num_modules"]);
         }
+        if (mock_yaml["grid"]) {
+            mock.grid = parse_scalar_sequence<uint32_t>(mock_yaml["grid"]);
+            TT_FATAL(
+                mock.grid.size() == 2 && mock.grid[0] > 0 && mock.grid[1] > 0,
+                "saturn_mock grid must be [rows, columns]");
+        }
         if (mock_yaml["common_queue"]) {
             mock.common_queue = parse_scalar<bool>(mock_yaml["common_queue"]);
         }
@@ -537,10 +543,16 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         fabric_setup.saturn_mock = std::move(mock);
     }
     TT_FATAL(
-        fabric_setup.saturn_mock.has_value() ==
-            (!fabric_setup.fabric_config_from_mgd && fabric_setup.topology == Topology::AllToAll),
-        "topology: AllToAll is only supported together with fabric_setup.saturn_mock (TT-sim Saturn mock), and "
-        "saturn_mock needs topology: AllToAll");
+        fabric_setup.fabric_config_from_mgd || fabric_setup.topology != Topology::AllToAll ||
+            fabric_setup.saturn_mock.has_value(),
+        "topology: AllToAll is only supported together with fabric_setup.saturn_mock (TT-sim Saturn mock)");
+    TT_FATAL(
+        !fabric_setup.saturn_mock.has_value() ||
+            (!fabric_setup.fabric_config_from_mgd &&
+             (fabric_setup.topology == Topology::AllToAll || fabric_setup.topology == Topology::Linear ||
+              fabric_setup.topology == Topology::Ring || fabric_setup.topology == Topology::Mesh ||
+              fabric_setup.topology == Topology::Torus)),
+        "saturn_mock needs topology AllToAll, Linear, Ring, Mesh or Torus");
 
     return fabric_setup;
 }
