@@ -91,12 +91,32 @@ def _inline(node, root, stack):
     return {k: (v if k in ("$defs", "definitions") else _inline(v, root, stack)) for k, v in node.items()}
 
 
+def _function_holder(tool):
+    """the object that carries a function tool's name / parameters: tool.function for chat completions tools
+    ({"type": "function", "function": {...}}), the tool itself for Responses API tools ({"type": "function", "name",
+    "parameters"}, flat). None for anything else (Responses file_search / web_search / mcp tools, unknown shapes):
+    those are never touched."""
+    if getattr(tool, "type", "function") != "function":
+        return None
+    f = getattr(tool, "function", None)
+    holder = f if f is not None else tool
+    if not hasattr(holder, "parameters") or not hasattr(holder, "model_copy"):
+        return None
+    return holder
+
+
+def _with_parameters(tool, holder, params):
+    """a copy of tool whose function parameters are params (tool itself is not modified)"""
+    new = holder.model_copy(update={"parameters": params})
+    return new if holder is tool else tool.model_copy(update={"function": new})
+
+
 def _fix_request(request):
     for t in getattr(request, "tools", None) or []:
-        f = getattr(t, "function", None)
-        p = getattr(f, "parameters", None)
+        h = _function_holder(t)
+        p = getattr(h, "parameters", None)
         if isinstance(p, dict) and "$ref" in str(p):
-            f.parameters = normalize(p)
+            h.parameters = normalize(p)
     rf = getattr(request, "response_format", None)
     js = getattr(rf, "json_schema", None)
     s = getattr(js, "json_schema", None)
@@ -239,8 +259,11 @@ def _relaxed_tools_request(request):
     tools = getattr(request, "tools", None) or []
     new_tools, notes, changed_any = [], [], False
     for t in tools:
-        f = getattr(t, "function", None)
-        p = getattr(f, "parameters", None)
+        h = _function_holder(t)
+        if h is None:  # not a function tool (or an unknown shape): passed on as is
+            new_tools.append(t)
+            continue
+        p = getattr(h, "parameters", None)
         c = close_empty_parameters(p)
         r = rewrite_contains(c)
         q, changed = relax_schema(r)
@@ -248,10 +271,11 @@ def _relaxed_tools_request(request):
         if r is not c:
             changed = {"(contains -> minItems)": {"contains"}, **changed}
         if q is not p:
-            t = t.model_copy(update={"function": f.model_copy(update={"parameters": q})})
+            t = _with_parameters(t, h, q)
             changed_any = True
         if changed:
-            notes.append(f"{f.name}: " + ", ".join(f"{k} ({'/'.join(sorted(v))})" for k, v in changed.items()))
+            kws = ", ".join(f"{k} ({'/'.join(sorted(v))})" for k, v in changed.items())
+            notes.append(f"{getattr(h, 'name', '?')}: {kws}")
         new_tools.append(t)
     if not changed_any:
         return request
