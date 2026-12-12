@@ -1635,39 +1635,77 @@
   budget_type: e2e
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
+  # CI-ONLY (LLK 2.0 regen checkpoint 'ab' branch, not for merge): one QB2 job checks the whole model with LLK 2.0.
+  # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
+  #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
+  #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
+  # 2. The 480p T2V perf test with its VBench gate (seeds 42-45, scored on the device by the 1.0 scorer) for 1.0, then
+  #    for 2.0 (TT_LLK2=1), each in its own process after a REGEN_LEG llk1-<compiler> / llk2-<compiler> line. The
+  #    compiler is the build's: ivan when tt_metal/sfpi-version names 0b10-ivan-rebuild, else stock.
+  # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
+  # Dropped: the pipeline test (CLIP gate) and the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2
+  # runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
+  # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
+  # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
+  # tt-smi -r before a leg that follows a failure). The job fails if any unit, perf or VBench step failed.
   cmd: |
-    unset HF_HUB_OFFLINE
+    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
-    # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
-    # for 4 seeds at 480p), then the device scores them once the test has released it. The device
-    # scorer is validated on Blackhole only, so other SKUs keep running the perf test without the gate.
-    VBENCH_BUNDLE=/tmp/wan_vbench_t2v
-    if python3 -c 'import sys, ttnn; sys.exit("blackhole" not in ttnn.get_arch_name())'; then
-      RUN_VBENCH=1 VBENCH_EXPORT_DIR="${VBENCH_BUNDLE}" pytest --timeout 5400 \
-        models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || exit $?
-      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_BUNDLE}" \
-        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}' || exit $?
-    else
-      pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-        -k "resolution_480p and t2v" || exit $?
-    fi
-    # The pipeline test's one-clip VBench gate is off: on Blackhole the perf test above gates on four
-    # seeds, and the device scorer is not ported to Wormhole.
-    RUN_VBENCH=0 pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
-      -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))" || exit $?
-    pytest --timeout 1700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-      -k "wh_4x8_sp1tp0 and resolution_720p and t2v" || exit $?
+    C=stock
+    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
+    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
+      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
+    done
+    T=models/tt_dit/tests/models/wan2_2
+    fails=""
+    # run NAME CMD...: run CMD, print its status, remember a failure; never stops the script.
+    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
+    # 1. unit tests, 2.0 on
+    UNIT_END=$((SECONDS + 3600))
+    unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
+      run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
+    unit rope --timeout 1000 $T/test_rope.py
+    unit attention --timeout 1000 $T/test_attention_wan.py
+    unit vae --maxfail 10 --timeout 10000 $T/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
+    unit transformer --maxfail 10 --timeout 10000 $T/test_transformer_wan.py -k "not 720p"
+    unit umt5 --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
+    unit embeddings --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
+    # 2. e2e perf test and VBench gate: 1.0, then 2.0
+    for L in 1 2; do
+      lab=llk$L-$C
+      B=/tmp/wan_vbench_t2v_llk$L
+      SW=TT_LLK2=0
+      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
+      # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
+      echo "REGEN_LEG" "$lab"
+      # Nothing resets the devices between commands (tt-metal#57706): after a failed or killed step, reset them
+      # (as ensure-bh-links-online does) so a leg never starts on devices a failure left behind.
+      if [ -n "$fails" ] && command -v tt-smi >/dev/null; then
+        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $lab rc=0" || echo "REGEN_RESET before $lab rc=$?"
+      fi
+      run "perf_$lab" env $SW RUN_VBENCH=1 VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
+        pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
+      if [ -f "$B/manifest.json" ]; then
+        run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
+          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
+      else
+        echo "REGEN_STEP vbench_$lab rc=no_bundle"
+        fails="$fails vbench_$lab"
+      fi
+    done
+    # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
+    python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
+    rm -rf generated/benchmark_data
+    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
+    if [ -n "$fails" ]; then exit 1; fi
   model: wan-2.2-t2v
   model_family: Wan
   skus:
     bh_quietbox_2:
-      timeout: 115
+      # CI-ONLY: unit tests (at most 60 min) + two legs of 5 videos each (~50 min per leg) + 2 VBench scorings.
+      timeout: 300
       tier: 1
       release_ready: true
-    wh_galaxy_perf:
-      timeout: 85
-      tier: 1
-      release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: e2e
