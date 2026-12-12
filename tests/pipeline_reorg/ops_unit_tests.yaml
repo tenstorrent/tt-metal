@@ -470,7 +470,9 @@
   category: ccl
 
 - name: Galaxy CCL tests
-  cmd: pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+  cmd: |
+    pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     wh_galaxy:
       timeout: 60
