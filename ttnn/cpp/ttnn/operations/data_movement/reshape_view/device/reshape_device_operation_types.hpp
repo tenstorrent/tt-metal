@@ -19,7 +19,7 @@ struct ReshapeViewParams {
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
     // The row factory serves every shape with the same last dim (see
     // reshape_view_tiled_rows_is_shape_free).
-    bool runtime_shapes = false;
+    bool runtime_rows = false;
 };
 
 struct ReshapeViewInputs {
