@@ -144,3 +144,16 @@ Exact next step: when CHAIN-END exists, read `/home/smarton/fasth3/data/t1716/DE
   origin/ltx-rt`, `ttp push --detach`, `ttp note "landed: ..."`, note to sulphur.
 - `judge=2` or `none`: say what is missing; job C (after arm alone) or a rerun through the same chain.
 - Box log: lines for job B (and C) come from chainlib; a `WAIT` line if the wait for B's turn passed 5 min.
+
+## Run 6706, 15:50 PST: the judge counts the audio encoder prepare on both arms (set before any after-arm row)
+
+- Read from the diff 2714361fe8e8..2e1ce1686eb7: the before tree calls `_prepare_audio_encoder()` (the 2.1 s reload)
+  ahead of the timed `encode_references` call; the after tree calls it inside that call, only on a miss. With the old
+  column the new-soundtrack request would read 0.87 -> about 2.8 s of conditioning on the after arm for the same work.
+- `judge1716.py` now compares `cond_full_s` = `cond_s` + the `_prepare_audio_encoder` timer on the before arm (after
+  arm: already inside). Tolerance unchanged: before + max(0.15 s, 10 %); warm whole clip before + 0.5 s. Changed
+  at 15:49 PST while job B was still refused at the gate (no after-arm row existed). Dry run on `w1-before` against
+  itself: PASS, file `/home/smarton/fasth3/data/t1716/blx04/dry-rows.tsv`.
+- 15:48 PST: B.1 refused 4 times so far (task 1717's job 593 runs since 15:45 PST). At the wake: add the box log
+  `WAIT` line with the true minutes (15:41:47 PST to B's accept time in chain.log; cause: one FastH3 job at a time on
+  blx04, task 1717's job 593 and the broker's post-job device recovery ahead).

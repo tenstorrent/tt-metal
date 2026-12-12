@@ -56,6 +56,17 @@ def cond(r):
     return round(sum(p for p in parts if p is not None), 3) if any(p is not None for p in parts) else None
 
 
+def cond_full(r, arm):
+    # The before tree prepares (reloads) the audio encoder ahead of the timed encode_references call; the after tree
+    # does it inside that call, and only when the rows are not kept. Count it on both arms, or the same work reads as
+    # 2 s of extra conditioning on the after arm alone.
+    c = cond(r)
+    if c is None:
+        return None
+    p = sec(r, "_prepare_audio_encoder") if arm == "before" else None
+    return round(c + (p or 0.0), 3)
+
+
 def main():
     lb, la = sys.argv[1], sys.argv[2]
     box = sys.argv[3] if len(sys.argv) > 3 else "blx04"
@@ -64,8 +75,9 @@ def main():
     out = [
         f"# task 1716 device rows, written {now} by judge1716.py; box {box}; before = {lb} (tree {TREE['before']}), after = {la} (tree {TREE['after']})",
         "# base H3 + LightX2V ref2v 4 forwards, 10 s 1344x768, first+last + 5 s audio ref (a5) or 8 s (a8), seed 42; each arm its own process",
+        "# cond_full_s = cond_s + the audio encoder prepare (reload) where it runs outside the timed encode call (before tree: always; after tree: it runs inside encode_references, only on a miss); the slower-check uses cond_full_s",
         "# cond_s = prepare_references + encode_references; pic_s / aud_s = the encoder forwards with their host round trips (timers ref_encode:picture / ref_encode:audio)",
-        "arm\ttree\trequest\twhat\tcond_s\tprepare_s\tencode_s\tpic_fwd_s\taud_fwd_s\tclip_s\trequest_s\tload1\tjob\tlatent_sha256\tframes_sha256\taudio_sha256",
+        "arm\ttree\trequest\twhat\tcond_full_s\taud_prepare_s\tcond_s\tprepare_s\tencode_s\tpic_fwd_s\taud_fwd_s\tclip_s\trequest_s\tload1\tjob\tlatent_sha256\tframes_sha256\taudio_sha256",
     ]
     for arm, label, clips in (("before", lb, cb), ("after", la, ca)):
         for name in list(REQ) + [n for n in clips if n not in REQ]:
@@ -81,6 +93,8 @@ def main():
                         TREE[arm],
                         name,
                         WHAT.get(name, ""),
+                        cond_full(r, arm),
+                        sec(r, "_prepare_audio_encoder"),
                         cond(r),
                         sec(r, "prepare_references"),
                         sec(r, "encode_references"),
@@ -111,12 +125,14 @@ def main():
         for k in ("latent_sha256", "frames_sha256", "audio_sha256"):
             if b.get(k) is None or b.get(k) != a.get(k):
                 differ.append(f"{n}:{k}")
-        c0, c1 = cond(b), cond(a)
+        c0, c1 = cond_full(b, "before"), cond_full(a, "after")
         if c0 is not None and c1 is not None and c1 > c0 + max(COND_TOL, 0.10 * c0):
-            slower.append(f"{n} cond {c0}->{c1}")
+            slower.append(f"{n} cond+prepare {c0}->{c1}")
         if n != "a5-s42" and a["total_s"] > b["total_s"] + CLIP_TOL:
             slower.append(f"{n} clip {b['total_s']}->{a['total_s']}")
-        short.append(f"{WHAT[n]}: cond {c0}->{c1} s, clip {b['total_s']}->{a['total_s']} s")
+        short.append(
+            f"{WHAT[n]}: conditioning with the audio encoder prepare {c0}->{c1} s, clip {b['total_s']}->{a['total_s']} s"
+        )
     if "anc-s42" in cb or "anc-s42" in ca:
         short.append(
             "twin with no audio ref: clip "
@@ -127,7 +143,7 @@ def main():
     verdict = "PASS" if ok else "MISS" if (fails or differ or slower) else "NOT COMPLETE"
     out.append(
         f"# verdict {verdict}: hashes (latent, frames, audio) {'equal on all three requests' if not differ and not missing else 'differ: ' + ', '.join(differ) if differ else 'not all read'}; "
-        f"failures {fails or 'none'}; missing {missing or 'none'}; slower (cond over before + max({COND_TOL} s, 10%), warm clip over before + {CLIP_TOL} s) {slower or 'none'}"
+        f"failures {fails or 'none'}; missing {missing or 'none'}; slower (cond_full over before + max({COND_TOL} s, 10%), warm clip over before + {CLIP_TOL} s) {slower or 'none'}"
     )
     dst = (
         os.environ.get("T1716_ROWS_OUT") or D + "/DEVICE-ROWS-1716.tsv"
