@@ -75,6 +75,7 @@ constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);      // sqrt(Et) -
 constexpr uint32_t minus_one_bits = get_compile_time_arg_val(5);   // used to transform mask from 1/0 to 0/-1
 constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(6);  // used to transform mask from 0/-1 to 0/-inf
 constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size for update_grad_query (divides qWt)
+constexpr uint32_t Kt = get_compile_time_arg_val(8);               // key/value seq len in tiles; equals Ht for causal
 
 // Which outputs to produce. Without grad_Q there is no K/V loop and Q, K, V, the mask, the intermediates and the
 // dP/dS/dQ CBs do not exist; u_scaler and the gate outputs only need dY, Y and G.
@@ -169,7 +170,7 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
 #ifdef CAUSAL_MASK
     const uint32_t num_kv_tiles_to_process = q_row_tile + 1;
 #else
-    const uint32_t num_kv_tiles_to_process = Ht;
+    const uint32_t num_kv_tiles_to_process = Kt;
 #endif
 
     cb_wait_front(cb_intermediates, num_of_interm_tiles);

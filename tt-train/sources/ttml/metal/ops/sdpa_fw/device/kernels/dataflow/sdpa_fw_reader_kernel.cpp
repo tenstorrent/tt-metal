@@ -38,8 +38,9 @@ void kernel_main() {
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // num of heads per group
     [[maybe_unused]] constexpr uint32_t Sk_chunk_t =
         get_compile_time_arg_val(5);  // multi-tile K/V chunking factor (consumed in chunked reader path)
+    constexpr uint32_t Kt = get_compile_time_arg_val(6);  // (key/value S / TILE_H); equals Ht for causal
     constexpr uint32_t pairs_per_seq = Ht / 2;
-    constexpr auto query_args = TensorAccessorArgs<6>();
+    constexpr auto query_args = TensorAccessorArgs<7>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto mask_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
@@ -140,9 +141,9 @@ void kernel_main() {
         const uint32_t kv_group_idx = q_head_idx / heads_per_group;
 
         const uint32_t key_offset =
-            (batch_idx * num_of_groups + kv_group_idx) * qWt * Ht;  // jump to start of relevant batch/group of K
+            (batch_idx * num_of_groups + kv_group_idx) * qWt * Kt;  // jump to start of relevant batch/group of K
         const uint32_t value_offset =
-            (batch_idx * num_of_groups + kv_group_idx) * vWt * Ht;  // jump to start of relevant batch/group of V
+            (batch_idx * num_of_groups + kv_group_idx) * vWt * Kt;  // jump to start of relevant batch/group of V
 
         // q_row_tile = position within sequence (0 to Ht-1)
         const uint32_t q_row_tile = global_row_idx % Ht;
@@ -151,13 +152,13 @@ void kernel_main() {
         // For causal: round up to next Sk_chunk_t boundary so the diagonal chunk is fully read.
         const uint32_t num_kv_tiles_to_read = round_up(q_row_tile + 1U, Sk_chunk_t);
 #else
-        const uint32_t num_kv_tiles_to_read = Ht;
+        const uint32_t num_kv_tiles_to_read = Kt;
 #endif
         const uint32_t num_kv_chunks = num_kv_tiles_to_read / Sk_chunk_t;
 
 #ifdef USE_ATTN_MASK
-        // Mask is (1, 1, S, S) - same mask for all batches/heads, indexed by sequence position only
-        const uint32_t mask_offset = q_row_tile * Ht;
+        // Mask is (1, 1, Sq, Sk) - same mask for all batches/heads, indexed by sequence position only
+        const uint32_t mask_offset = q_row_tile * Kt;
 #endif
 
         for (uint32_t k_chunk = 0; k_chunk < num_kv_chunks; ++k_chunk) {

@@ -43,9 +43,10 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
+    // The sequence lengths may differ (checked against the mask type below).
     TT_FATAL(
-        query_shape[0] == key_shape[0] && query_shape[2] == key_shape[2],
-        "Batch and sequence dimensions must match between query {} and key {}",
+        query_shape[0] == key_shape[0],
+        "Batch dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
 
@@ -135,6 +136,14 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
+    TT_FATAL(kS == vS, "Key and Value must have the same sequence length. Got key={}, value={}", kS, vS);
+    // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
+    // K).
+    TT_FATAL(
+        qS == kS || operation_attributes.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got {} and {}. Pass an arbitrary mask instead.",
+        qS,
+        kS);
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
@@ -159,7 +168,7 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
             "Full (B, H, S, S) masks will be supported in a future PR.",
             mB,
@@ -168,15 +177,15 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
             mS2);
 
         TT_FATAL(
-            mS1 == qS && mS2 == qS,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qS && mS2 == kS,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qS,
-            qS);
+            kS);
     }
 
     // Validate mask type and mask tensor consistency
