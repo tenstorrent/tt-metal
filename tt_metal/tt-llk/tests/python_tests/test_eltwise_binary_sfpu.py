@@ -243,6 +243,9 @@ _UNREGISTERED_BINARY_OPS = frozenset(
         MathOperation.SfpuRsubInt32,
         MathOperation.SfpuCopyDest,
         MathOperation.SfpuSiluGlu,
+        MathOperation.SfpuClampedSiluGlu,
+        MathOperation.SfpuSituGlu,
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
     }
 )
 
@@ -539,6 +542,34 @@ def _override_src_A(src_A, src_A_override, *, repeat):
     return override
 
 
+def _moe_gate_pair_golden(
+    generate_golden, pair, key_chunk, golden_format, dest_acc, output_format
+):
+    """The (x, bias) pair after moe_gate_sqrt_softplus_add_bias: the score over x, the key over bias.
+
+    The kernel ignores the out index and writes both operand tiles, so the shared golden's
+    (key in tile 0, bias untouched in tile 1) is rearranged. The score is the same golden with
+    a zero bias, so it keeps the key's Dest and pack modelling.
+    """
+    tile = _ELEMENTS_PER_TILE
+    zero_bias = pair.clone()
+    zero_bias[tile:] = 0
+    score = generate_golden(
+        MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+        zero_bias,
+        0,
+        1,
+        0,
+        32,
+        [64, 32],
+        golden_format,
+        dest_acc=dest_acc,
+        output_format=output_format,
+    )
+    key_chunk = key_chunk.flatten()
+    return torch.cat((score.flatten()[:tile], key_chunk[:tile]))
+
+
 def sfpu_binary(
     formats,
     dest_acc,
@@ -725,6 +756,15 @@ def sfpu_binary(
         if isinstance(chunk, tuple):
             chunk, generated_nan = chunk
             generated_nan_chunks.append(generated_nan)
+        if mathop == MathOperation.SfpuMoeGateSqrtSoftplusAddBias:
+            chunk = _moe_gate_pair_golden(
+                generate_golden,
+                golden_src[offset : offset + elements_per_pair],
+                chunk,
+                golden_format,
+                dest_acc,
+                formats.output_format,
+            )
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
 
@@ -1369,6 +1409,65 @@ def test_eltwise_binary_sfpu_silu_glu(formats, dest_acc, mathop, **run_kwargs):
             distribution=DistributionKind.UNIFORM, low=-110.0, high=16.0
         ),
         spec_B=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-16.0, high=16.0),
+        **run_kwargs,
+    )
+
+
+# The fused GLU kernels of the routed-expert SwiGLU (clamped_silu_glu_tile, situ_glu_tile) and
+# the MoE router's gate key (moe_gate_sqrt_softplus_add_bias_tile). Blackhole has the only
+# kernels. The GLUs round to bf16 in-kernel on a 16-bit Dest; the MoE gate needs a 32-bit Dest.
+FUSED_GLU_SWEEP = dict(
+    formats=_BF16_FP32_FORMATS,
+    mathop=[MathOperation.SfpuClampedSiluGlu, MathOperation.SfpuSituGlu],
+    # A Float32 input needs the 32-bit Dest.
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if formats.input_format.is_32_bit()
+        else [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+)
+MOE_GATE_SWEEP = dict(
+    formats=_BF16_FP32_FORMATS,
+    mathop=[MathOperation.SfpuMoeGateSqrtSoftplusAddBias],
+    dest_acc=[DestAccumulation.Yes],
+)
+
+# (gate, up) domains: both signs, past each clamp / softcap, and below where the logistic
+# factor underflows. clamped_silu_glu clamps gate above 10 and up to [-10, 10]; situ_glu
+# softcaps gate at beta 4 and up at beta 25.
+_FUSED_GLU_SPECS = {
+    MathOperation.SfpuClampedSiluGlu: (
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-110.0, high=20.0),
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-20.0, high=20.0),
+    ),
+    MathOperation.SfpuSituGlu: (
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-110.0, high=20.0),
+        StimuliSpec(distribution=DistributionKind.UNIFORM, low=-60.0, high=60.0),
+    ),
+}
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(**FUSED_GLU_SWEEP)
+def test_eltwise_binary_sfpu_fused_glu(formats, dest_acc, mathop, **run_kwargs):
+    # glu(gate, up) with gate = tile0 and up = tile1, the configs production compiles.
+    spec_A, spec_B = _FUSED_GLU_SPECS[mathop]
+    sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B, **run_kwargs)
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(**MOE_GATE_SWEEP)
+def test_eltwise_binary_sfpu_moe_gate(formats, dest_acc, mathop, **run_kwargs):
+    # x = tile0, bias = tile1; both tiles are checked (score over x, key over bias). x spans
+    # the softplus threshold at 20 and the router-logit range; bias is the router's.
+    sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-30.0, high=40.0),
+        spec_B=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-2.0, high=2.0),
         **run_kwargs,
     )
 

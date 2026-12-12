@@ -35,6 +35,9 @@
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
 #include "llk_sfpu/ckernel_sfpu_celu.h"
 #include "llk_sfpu/ckernel_sfpu_clamp.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_clamped_silu_glu.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_comp.h"
 #include "llk_sfpu/ckernel_sfpu_copy_dest_values.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
@@ -75,6 +78,9 @@
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_moe_gate_sqrt_softplus.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
 #include "llk_sfpu/ckernel_sfpu_negative.h"
 #include "llk_sfpu/ckernel_sfpu_polygamma.h"
@@ -100,6 +106,9 @@
 #include "llk_sfpu/ckernel_sfpu_silu.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_sfpu/ckernel_sfpu_silu_glu.h"
+#endif
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_situ_glu.h"
 #endif
 #include "llk_sfpu/ckernel_sfpu_snake_beta.h"
 #include "llk_sfpu/ckernel_sfpu_softplus.h"
@@ -1969,6 +1978,19 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init);
     }
+    // clamped_silu_glu_tile_init / situ_glu_tile_init / moe_gate_sqrt_softplus_add_bias_tile_init.
+    else if constexpr (BINOP == BinaryOp::CLAMPED_SILU_GLU)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init);
+    }
+    else if constexpr (BINOP == BinaryOp::SITU_GLU)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::situ_glu_init);
+    }
+    else if constexpr (BINOP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::moe_gate_sqrt_softplus_init);
+    }
 #endif
     else
     {
@@ -2480,6 +2502,48 @@ void call_binary_sfpu_operation(
         // silu_glu(gate, up) with gate = in0 and up = in1; DST_ACCUM_MODE selects the in-kernel BF16 round.
         SFPU_BINARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu_glu, (DST_ACCUM_MODE, PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::CLAMPED_SILU_GLU)
+    {
+        // clamped_silu_glu_tile: gate = in0, up = in1, the DeepSeek-V4 clamp limit.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_clamped_silu_glu,
+            (DST_ACCUM_MODE, PER_FACE_ITERATIONS, sfpu::ClampedSiluGluConfigDsV4),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::SITU_GLU)
+    {
+        // situ_glu_tile: gate = in0, up = in1, the Kimi gate / up betas.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_situ_glu,
+            (DST_ACCUM_MODE, PER_FACE_ITERATIONS, sfpu::SituGluConfigKimi),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS)
+    {
+        // moe_gate_sqrt_softplus_add_bias_tile: x = in0, bias = in1. The kernel ignores
+        // dst_index_out: it writes the score sqrt(softplus(x)) over in0 and the key
+        // score + bias over in1, so both operand tiles are results. The kernel
+        // static_asserts a 32-bit Dest.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_moe_gate_sqrt_softplus_add_bias,
+            (PER_FACE_ITERATIONS, DST_ACCUM_MODE),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
     }
 #endif
     // Integer relational eq/ne: XOR-based exact compare over Int32 dest bits.
