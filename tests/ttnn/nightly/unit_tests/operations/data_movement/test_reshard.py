@@ -38,3 +38,33 @@ def test_reshard_unaligned_height_sharded_scratch_race(device, channels, input_b
     assert torch_tensor.shape == torch_tensor_after_round_trip.shape
     passing, output = comp_equal(torch_tensor, torch_tensor_after_round_trip)
     assert passing, output
+
+
+def test_reshard_large_row_major_block_sharded(device):
+    grid_size = device.compute_with_storage_grid_size()
+    if grid_size.x < 10 or grid_size.y < 8:
+        pytest.skip("Test requires a 10x8 compute grid")
+
+    shape = (1, 1, 16384, 960)
+    input_memory_config, output_memory_config = [
+        ttnn.create_sharded_memory_config(
+            shape,
+            core_grid=ttnn.CoreGrid(x=width, y=8),
+            strategy=ttnn.ShardStrategy.BLOCK,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        for width in (8, 10)
+    ]
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=input_memory_config,
+    )
+
+    output_tensor = ttnn.reshard(input_tensor, output_memory_config)
+
+    assert output_tensor.memory_config() == output_memory_config
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_input)
