@@ -180,6 +180,13 @@ ttnn::operations::data_movement::Fold::tensor_return_value_t fold(
             .collapse_output = collapse_output,
             .output_mem_config = mem_config};
     };
+    // An empty input folds to an empty output, and the DRAM factory divides by its zero patch count.
+    if (input_tensor.logical_volume() == 0) {
+        const auto operation_attributes = attributes(std::nullopt);
+        const auto tensor_args = OperationType::tensor_args_t{.input_tensor = input_tensor};
+        OperationType::validate_on_program_cache_miss(operation_attributes, tensor_args);
+        return OperationType::create_output_tensors(operation_attributes, tensor_args);
+    }
     // Fold derives its output config from its input's, so the output config to check is the input's.
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
         input_tensor,
