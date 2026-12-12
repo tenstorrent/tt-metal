@@ -577,6 +577,19 @@ class TestOversubscribeHelpers:
 class TestMPICommandBuilding:
     """Test MPI command building."""
 
+    def test_prefill_environment_reaches_every_rank(self, sample_rank_binding_yaml, monkeypatch):
+        monkeypatch.setenv("PREFILL_MODEL", "parent")
+        monkeypatch.setenv("PREFILL_L1_SMALL_SIZE", "131072")
+        config = parse_binding_config(sample_rank_binding_yaml)
+        config.rank_bindings[1].env_overrides["PREFILL_MODEL"] = "rank override"
+
+        cmd = build_mpi_command(config, ["echo", "hello"])
+        separator = cmd.index(":")
+        assert "PREFILL_MODEL=parent" in cmd[:separator]
+        assert "PREFILL_MODEL=rank override" in cmd[separator + 1 :]
+        assert "PREFILL_L1_SMALL_SIZE=131072" in cmd[:separator]
+        assert "PREFILL_L1_SMALL_SIZE=131072" in cmd[separator + 1 :]
+
     def test_build_mpi_command_basic(self, sample_rank_binding_yaml):
         """Test building a basic MPI command."""
         config = parse_binding_config(sample_rank_binding_yaml)
