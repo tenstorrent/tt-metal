@@ -130,7 +130,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (BCAST_PRESERVE_SRC_ZERO_FLAG)
         {
-            // Leave the Src zero flag at keep, as copy_init does; the bcast_dest_reuse init must restore the default.
+            // Leave the Src zero flag at keep, as copy_init does; the bcast_dest_reuse init must clear it.
             math::_configure_preserve_zero_flag_state_();
         }
 

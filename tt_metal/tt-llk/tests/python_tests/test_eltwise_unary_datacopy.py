@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
 )
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     DataCopyGolden,
@@ -16,6 +17,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DestAccumulation,
     DestSync,
     PerfRunType,
     Tilize,
@@ -154,6 +156,8 @@ def _run_unary_datacopy_test(
     input_dimensions,
     *,
     quantize_golden_input: bool = False,
+    stimuli_A=None,
+    exact: bool = False,
     is_perf: bool = False,
     perf_report=None,
     run_types=None,
@@ -165,6 +169,9 @@ def _run_unary_datacopy_test(
     :class:`DataCopyGolden` so it can apply the format-specific round-trip
     quantization (needed for sub-byte block-float inputs whose unpacked
     values differ from the raw stimuli).
+
+    ``stimuli_A`` replaces the generated operand A, and ``exact`` requires the
+    result to match the golden bit for bit.
     """
 
     if get_chip_architecture() == ChipArchitecture.WORMHOLE and (
@@ -183,6 +190,8 @@ def _run_unary_datacopy_test(
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
     )
+    if stimuli_A is not None:
+        src_A = stimuli_A
 
     if tilize == Tilize.No:
         generate_golden = get_golden_generator(DataCopyGolden)
@@ -265,6 +274,10 @@ def _run_unary_datacopy_test(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if exact:
+        assert torch.equal(golden_tensor, res_tensor), "Datacopy result differs in bits"
+        return
+
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 
@@ -296,4 +309,43 @@ def test_eltwise_unary_datacopy_sub_byte_bfp(
         tilize,
         input_dimensions,
         quantize_golden_input=True,
+    )
+
+
+# bfloat16 below 2**-104: an ELWADD copy into a 32-bit Dest reads its zero SrcB as ~2**-127 unless the Src
+# zero flag is clear, and that shows up in the widened Float32 result.
+NEAR_MINIMUM_NORMAL_BF16 = [
+    2.0**-126,
+    3 * 2.0**-127,
+    2.0**-125,
+    2.0**-120,
+    2.0**-110,
+    2.0**-105,
+]
+
+
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)],
+    dest_acc=DestAccumulation.Yes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[32, 32]],
+)
+def test_eltwise_unary_datacopy_near_minimum_normal(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+):
+    values = torch.tensor(NEAR_MINIMUM_NORMAL_BF16, dtype=torch.bfloat16)
+    values = torch.cat([values, -values])
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        stimuli_A=values.repeat(-(-1024 // values.numel()))[:1024],
+        exact=True,
     )
