@@ -184,7 +184,7 @@ TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
         trace_header_path(make_write_here_header(), make_slot_location({.is_receiver = true, .vc = 0, .channel = 0}));
 
     ASSERT_EQ(nodes.size(), 1u);
-    const Hop* hop = std::get_if<Hop>(&nodes[0]);
+    const Hop* hop = std::get_if<Hop>(nodes.data());
     ASSERT_NE(hop, nullptr);
     ASSERT_TRUE(hop->router.has_value());
     EXPECT_EQ(manifest::router_path(*hop->router), "M0/C0/E0");

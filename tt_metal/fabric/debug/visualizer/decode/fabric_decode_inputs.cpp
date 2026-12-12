@@ -34,14 +34,23 @@ DecodeInputs load_decode_inputs(const DecodeRequest& request) {
     // Read the capture record, and the manifest the request gives, else the one the record names. The record names it
     // by its file name in the run's folder, which the record is in.
     capture::LoadedCapture capture = capture::load_capture(request.capture_record_path);
-    const std::filesystem::path manifest_path = request.manifest_path.value_or(
-        visualizer::get_run_directory_of_capture_record(request.capture_record_path) /
-        capture.get_record().manifest.file);
-    TT_FATAL(
-        request.manifest_path.has_value() || std::filesystem::exists(manifest_path),
-        "Fabric decode: {} was captured from {}, which isn't there; give the manifest with --manifest",
-        request.capture_record_path.string(),
-        manifest_path.string());
+    std::filesystem::path manifest_path;
+    if (request.manifest_path.has_value()) {
+        manifest_path = *request.manifest_path;
+    } else {
+        const std::string& manifest_file = capture.get_record().manifest.file;
+        TT_FATAL(
+            visualizer::is_single_path_component(manifest_file),
+            "Fabric decode: the capture record {} names its manifest \"{}\", which isn't a file name",
+            request.capture_record_path.string(),
+            manifest_file);
+        manifest_path = visualizer::get_run_directory_of_capture_record(request.capture_record_path) / manifest_file;
+        TT_FATAL(
+            std::filesystem::exists(manifest_path),
+            "Fabric decode: {} was captured from {}, which isn't there; give the manifest with --manifest",
+            request.capture_record_path.string(),
+            manifest_path.string());
+    }
     capture::ManifestFile manifest = capture::read_manifest_file(manifest_path);
 
     // Validate that the capture was taken from the manifest

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -126,7 +127,7 @@ std::optional<Finding> find_region_unread_finding(std::string region_path, const
 // The finding for an enum region whose reads hold a value no enumerator names, with the first such value. Null when
 // every value is named, or T isn't an enum. Enums inside structs are shown by their struct's interpreter instead.
 template <typename T>
-std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, const RegionReads<T>& reads);
+std::optional<Finding> find_unknown_enumerator_finding(std::string_view region_path, const RegionReads<T>& reads);
 
 // The finding for a count register whose count, in any read, is above its channel's `depth` slots. Null when every
 // count is in range, or the depth isn't known.
@@ -141,7 +142,7 @@ std::vector<Finding> find_direction_findings(
 std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture);
 
 template <typename T>
-std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, const RegionReads<T>& reads) {
+std::optional<Finding> find_unknown_enumerator_finding(std::string_view region_path, const RegionReads<T>& reads) {
     // enchantum cannot reflect std::byte, so it has no enumerators to name.
     if constexpr (std::is_enum_v<T> && !std::is_same_v<T, std::byte>) {
         for (const RegionRead<T>& read : reads) {
@@ -149,7 +150,7 @@ std::optional<Finding> find_unknown_enumerator_finding(std::string region_path, 
                 if (!find_enum_name(value).has_value()) {
                     return Finding{
                         .code = FindingCode::UNKNOWN_ENUMERATOR,
-                        .paths = {std::move(region_path)},
+                        .paths = {std::string(region_path)},
                         .message = fmt::format(
                             "{:#x} names no {}",
                             static_cast<std::underlying_type_t<T>>(value),

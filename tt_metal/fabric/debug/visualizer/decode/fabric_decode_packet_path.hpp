@@ -122,7 +122,7 @@ Action2DRead read_2d_action(
     const Route2DMaps& maps,
     MeshCoord coord,
     eth_chan_directions facing,
-    std::optional<Fabric2DAxis> express_axis,
+    ExpressAxis express_axis,
     bool intermesh_ingress);
 
 // The side a 1D forward leaves `chip` by, arriving with `facing`: straight through, out the side opposite. On a mesh

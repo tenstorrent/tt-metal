@@ -109,7 +109,7 @@ class RouterCapture {
 public:
     // Works out the router's read status from its full read, and finds its bytes in the .bin, its rounds' and its full
     // read's. `l1` is the manifest's Ethernet core L1, which the full read's L1 read covers. Copies no bytes.
-    RouterCapture(PairedRouter paired, const capture::LoadedCapture& capture, const manifest::EthCoreL1& l1);
+    RouterCapture(PairedRouter paired, const capture::LoadedCapture& capture, const manifest::L1Range& l1);
 
     const manifest::RouterRef& get_ref() const { return paired_.ref; }
     // Such as "M0/C7/E0".

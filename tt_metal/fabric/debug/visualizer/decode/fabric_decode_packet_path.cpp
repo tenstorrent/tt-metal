@@ -57,8 +57,8 @@ std::optional<uint32_t> find_receiver_erisc(const manifest::ReceiverChannel& rec
 
 // The receiver channel `channel` on VC `vc` of `router`. Null when the router has none there.
 const manifest::ReceiverChannel* find_receiver(const manifest::Router& router, uint32_t vc, uint32_t channel) {
-    const auto& receivers = router.channels.receivers;
-    return vc < receivers.size() && channel < receivers[vc].size() ? &receivers[vc][channel] : nullptr;
+    return vc < router.vcs.size() && channel < router.vcs[vc].receivers.size() ? &router.vcs[vc].receivers[channel]
+                                                                               : nullptr;
 }
 
 // Whether a receiver channel's packets arrive from another mesh, so the router reads their map Y first: its
@@ -162,13 +162,13 @@ Action2DRead read_2d_action(
     const Route2DMaps& maps,
     MeshCoord coord,
     eth_chan_directions facing,
-    std::optional<Fabric2DAxis> express_axis,
+    ExpressAxis express_axis,
     bool intermesh_ingress) {
     const uint8_t y_action = coord.y < maps.y.size() ? maps.y[coord.y] : 0;
     const uint8_t x_action = coord.x < maps.x.size() ? maps.x[coord.x] : 0;
     const bool reads_x_only =
         !intermesh_ingress && (facing == eth_chan_directions::EAST || facing == eth_chan_directions::WEST ||
-                               (facing == eth_chan_directions::Z && express_axis == Fabric2DAxis::X));
+                               (facing == eth_chan_directions::Z && express_axis == ExpressAxis::X));
     if (reads_x_only || y_action == 0) {
         return Action2DRead{.action = x_action, .map = RouteMap::X};
     }

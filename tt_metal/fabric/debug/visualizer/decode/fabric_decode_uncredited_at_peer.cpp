@@ -50,10 +50,10 @@ std::optional<FreeSlotsRead> find_free_slots_read(
 // The producer's edge on `vc` that lands on `channel`, not through the tensix mux. Null when it has none.
 const manifest::DownstreamEdge* find_edge_into_channel(
     const manifest::Router& producer, const manifest::SenderChannelRef& channel) {
-    if (channel.vc >= producer.intra_chip_downstream_edges.size()) {
+    if (channel.vc >= producer.vcs.size()) {
         return nullptr;
     }
-    const auto& edges = producer.intra_chip_downstream_edges[channel.vc];
+    const auto& edges = producer.vcs[channel.vc].intra_chip_downstream_edges;
     const auto edge = std::ranges::find_if(edges, [&](const manifest::DownstreamEdge& candidate) {
         return !candidate.through_tensix_mux && candidate.downstream_channel == channel;
     });
@@ -85,7 +85,7 @@ Finding make_negative_finding(const SenderChannelUncredited& entry, std::string_
 std::optional<UncreditedAtPeer> find_uncredited_at_peer(
     const RouterCapture& consumer, uint32_t vc, uint32_t channel, const RouterCapture& producer) {
     const manifest::SenderChannelRef channel_ref{.router = consumer.get_ref(), .vc = vc, .channel = channel};
-    const manifest::SenderChannel& sender = consumer.get_router().channels.senders.at(vc).at(channel);
+    const manifest::SenderChannel& sender = consumer.get_router().vcs.at(vc).senders.at(channel);
     const manifest::DownstreamEdge* edge = find_edge_into_channel(producer.get_router(), channel_ref);
     if (!sender.ring_buffer.has_value() || edge == nullptr) {
         return std::nullopt;
@@ -119,12 +119,13 @@ std::vector<SenderChannelUncredited> analyze_uncredited_at_peer(
     const RankCapture& rank_capture, std::vector<Finding>& findings) {
     std::vector<SenderChannelUncredited> out;
     for (const RouterCapture& consumer : rank_capture.routers) {
-        const auto& senders = consumer.get_router().channels.senders;
-        for (uint32_t vc = 0; vc < senders.size(); ++vc) {
-            for (uint32_t channel = 0; channel < senders[vc].size(); ++channel) {
+        const auto& vcs = consumer.get_router().vcs;
+        for (uint32_t vc = 0; vc < vcs.size(); ++vc) {
+            const auto& senders = vcs[vc].senders;
+            for (uint32_t channel = 0; channel < senders.size(); ++channel) {
                 SenderChannelUncredited& entry = out.emplace_back(
                     SenderChannelUncredited{.channel = {.router = consumer.get_ref(), .vc = vc, .channel = channel}});
-                const std::optional<manifest::SenderChannelProducer>& producer = senders[vc][channel].producer;
+                const std::optional<manifest::SenderChannelProducer>& producer = senders[channel].producer;
                 const auto* sibling = producer.has_value() ? std::get_if<manifest::SiblingRouter>(&*producer) : nullptr;
                 const RouterCapture* producer_capture =
                     sibling != nullptr ? rank_capture.find_router(sibling->router) : nullptr;

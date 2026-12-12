@@ -31,25 +31,20 @@ std::optional<uint32_t> find_landing_channel_depth(
     }
     const manifest::SenderChannelRef& landing = edge.downstream_channel;
     const manifest::Router* sibling = manifest::find_router(facts, landing.router);
-    if (sibling == nullptr || landing.vc >= sibling->channels.senders.size() ||
-        landing.channel >= sibling->channels.senders[landing.vc].size()) {
+    if (sibling == nullptr || landing.vc >= sibling->vcs.size() ||
+        landing.channel >= sibling->vcs[landing.vc].senders.size()) {
         return std::nullopt;
     }
-    return find_channel_depth(sibling->channels.senders[landing.vc][landing.channel].ring_buffer);
+    return find_channel_depth(sibling->vcs[landing.vc].senders[landing.channel].ring_buffer);
 }
 
-// The credit mode of VC `vc` on ERISC `erisc` of `router`, from the first_level_ack field of the router's sender
-// channels on that VC. Null when the router has no sender channel there.
+// The credit mode of VC `vc` on ERISC `erisc` of `router`, from the VC's first_level_ack field. Null when the router
+// has no fields there.
 std::optional<CreditMode> find_credit_mode(const manifest::Router& router, size_t vc, size_t erisc) {
-    if (vc >= router.channels.senders.size()) {
+    if (vc >= router.vcs.size() || erisc >= router.vcs[vc].fields.size()) {
         return std::nullopt;
     }
-    for (const manifest::SenderChannel& sender : router.channels.senders[vc]) {
-        if (erisc < sender.fields.size()) {
-            return describe_credit_mode(sender.fields[erisc].first_level_ack);
-        }
-    }
-    return std::nullopt;
+    return describe_credit_mode(router.vcs[vc].fields[erisc].first_level_ack);
 }
 
 }  // namespace
@@ -63,16 +58,16 @@ StreamRegisterFacts describe_stream_register_facts(
     if (const std::optional<manifest::RegionPathChannel> channel = manifest::find_region_path_channel(path)) {
         if (!channel->is_receiver) {
             return StreamRegisterFacts{
-                .depth = find_channel_depth(router.channels.senders.at(channel->vc).at(channel->channel).ring_buffer)};
+                .depth = find_channel_depth(router.vcs.at(channel->vc).senders.at(channel->channel).ring_buffer)};
         }
-        const manifest::ReceiverChannel& receiver = router.channels.receivers.at(channel->vc).at(channel->channel);
+        const manifest::ReceiverChannel& receiver = router.vcs.at(channel->vc).receivers.at(channel->channel);
         const std::optional<uint32_t> erisc = manifest::find_region_path_erisc(path);
         return StreamRegisterFacts{
             .depth = find_channel_depth(receiver.ring_buffer),
             .credit_mode = erisc.has_value() ? find_credit_mode(router, channel->vc, *erisc) : std::nullopt};
     }
     if (const std::optional<manifest::RegionPathEdge> where = manifest::find_region_path_edge(path)) {
-        const auto& edges = router.intra_chip_downstream_edges.at(where->vc);
+        const auto& edges = router.vcs.at(where->vc).intra_chip_downstream_edges;
         const auto edge = std::ranges::find_if(
             edges, [&](const manifest::DownstreamEdge& candidate) { return candidate.number == where->number; });
         TT_FATAL(edge != edges.end(), "Fabric decode: the router has no edge at {}", path);
@@ -141,7 +136,7 @@ StreamCount decode_stream_count(
                             ? std::nullopt
                             : std::optional<int32_t>(sign_extend_stream_count(count)),
         .depth = depth,
-        .detail = std::move(detail),
+        .detail = detail,
     };
 }
 
