@@ -62,14 +62,18 @@ FORCE_INLINE uint32_t set_peer(uint32_t peer_slot_size) {
     return active ? (local_payload + peer_payload - 1) / peer_payload : 1;
 }
 
-// A channel's piece ledger: an entry per packet in flight over the link, by the channel's link-sent count (a power of
-// two at least its slot count: a channel never has more packets in flight than slots, as its producer is credited no
-// more slots than completed and relayed packets). An entry holds the packet's pieces - 1: 0 (as reset) for a packet
-// sent whole, 0xFF for one dropped (no pieces). Only split and dropped packets write theirs. A byte an entry: the
-// ledgers sit in the ERISC's local memory, beside its stack (the host caps a packet at 255 pieces).
+// A channel's piece ledger: an entry per packet in flight over the link, by the channel's link-sent count & mask. An
+// entry holds the packet's pieces - 1: 0 (as reset) for a packet sent whole, 0xFF for one dropped (no pieces). A byte
+// an entry (the host caps a packet at 255 pieces), and at most max_ledger_slots of them: the ledgers sit in the
+// ERISC's local memory, beside its stack.
+//   - Only split and dropped packets write theirs, and only into an entry no packet in flight shares: while the channel
+//     has a ledger's worth in flight, a split or drop waits (send).
+//   - A packet sent whole may share an older packet's entry: completions settle oldest first, and the older one resets
+//     the entry to 0 before the whole packet's turn.
+constexpr uint32_t max_ledger_slots = 32;
 constexpr uint32_t ledger_size(uint32_t num_slots) {
     uint32_t n = 1;
-    while (n < num_slots) {
+    while (n < num_slots && n < max_ledger_slots) {
         n <<= 1;
     }
     return n;
@@ -111,12 +115,23 @@ FORCE_INLINE void send_when_free(uint32_t src, uint32_t dst, uint32_t size) {
 }
 
 // Sends the packet in the slot at `slot_addr`, `payload` bytes more than a peer slot holds, as pieces, then one
-// packets-received update for them, and notes its pieces in `entry` (its ledger entry). Precondition: the TX queue is
-// free.
-// Returns false (nothing sent) when the peer has fewer than its pieces' slots free, beyond the `min_free` - 1 a sender
-// keeps (bubble flow control). A packet that can't be split is dropped, as sent.
+// packets-received update for them, and notes its pieces in its entry of `ledger` (the channel's `sent`-th packet over
+// the link; `completed` of them have). Precondition: the TX queue is free.
+// Returns false (nothing sent) while the channel has a ledger's worth of packets in flight, or the peer has fewer than
+// its pieces' slots free beyond the `min_free` - 1 a sender keeps (bubble flow control). A packet that can't be split
+// is dropped, as sent.
 __attribute__((noinline, cold)) bool send(
-    uint32_t slot_addr, uint32_t payload, uint32_t min_free, PeerReceiverChannelProgress& remote, uint8_t& entry) {
+    uint32_t slot_addr,
+    uint32_t payload,
+    uint32_t min_free,
+    PeerReceiverChannelProgress& remote,
+    Ledger ledger,
+    uint32_t sent,
+    uint32_t completed) {
+    if (sent - completed > ledger.mask) {
+        return false;
+    }
+    uint8_t& entry = ledger[sent];
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
     const NocSendType type = header->noc_send_type;
     if (!splittable(type)) {
@@ -165,7 +180,6 @@ __attribute__((noinline, cold)) uint32_t settle(
     uint32_t in_flight,
     const Ledger& ledger,
     PeerReceiverChannelProgress& remote) {
-    ASSERT(in_flight <= ledger.mask + 1);
     uint32_t available = reported - pieces_completed;
     uint32_t packets = 0;
     while (packets < in_flight) {

@@ -616,7 +616,9 @@ FORCE_INLINE bool send(
                     payload_size,
                     SenderChannel<CH>::remote_free_slots_to_send,
                     remote,
-                    split_send::ledger_of<CH>()[sent])) {
+                    split_send::ledger_of<CH>(),
+                    sent,
+                    completed)) {
                 return false;
             }
             split = true;

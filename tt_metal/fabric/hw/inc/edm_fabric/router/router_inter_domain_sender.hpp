@@ -74,7 +74,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
             if constexpr (is_inter_domain_router) {
                 const uint32_t payload = size - sizeof(PACKET_HEADER_TYPE);
                 if (payload > split_send::peer_payload) {
-                    sent = split_send::send(slot_addr, payload, 1, remote, c.ledger[progress.sent]);
+                    sent = split_send::send(slot_addr, payload, 1, remote, c.ledger, progress.sent, progress.completed);
                     split = true;
                 }
             }
