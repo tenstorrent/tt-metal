@@ -22,6 +22,7 @@
 
 #include "tensor/tensor_spec.hpp"
 #include "tensor/flatbuffer/tensor_file_layout.hpp"
+#include "tensor/flatbuffer/tensor_file_staging.hpp"
 #include "tensor/flatbuffer/tensor_flatbuffer.hpp"
 #include "ttnn/distributed/host_ccl.hpp"
 #include "ttnn/tensor/topology_check.hpp"
@@ -84,6 +85,12 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
     size_t file_size = file_stat.st_size;
     TT_FATAL(file_size >= sizeof(uint64_t), "Tensor file \"{}\" is too small to be valid", file_name);
 
+    if (device != nullptr) {
+        if (auto tensor = load_tensor_file_staged(fd, file_size, file_name, device)) {
+            return std::move(*tensor);
+        }
+    }
+
     // Mmap the file to read tensor data lazily.
     std::shared_ptr<void> mapping = map_tensor_file(fd, file_size, file_name);
     MemoryPin memory_pin(mapping);
@@ -91,17 +98,9 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
     auto* file_data = static_cast<std::byte*>(mapping.get());
     uint64_t header_size = 0;
     std::memcpy(&header_size, file_data, sizeof(header_size));
-    TT_FATAL(
-        sizeof(header_size) + header_size <= file_size,
-        "Tensor file \"{}\" is truncated or corrupt (header_size={}, file_size={})",
-        file_name,
-        header_size,
-        file_size);
+    check_tensor_header_size(header_size, file_size, file_name);
 
     const auto* header_start = reinterpret_cast<const std::uint8_t*>(file_data) + sizeof(header_size);
-    TT_FATAL(
-        header_size < flatbuffers::Verifier::Options().max_size,
-        "Tensor header size is too large; this most likely indicates data corruption.");
     flatbuffers::Verifier verifier(header_start, header_size);
     TT_FATAL(
         ttnn::flatbuffer::VerifyTensorBuffer(verifier),
@@ -122,6 +121,13 @@ Tensor load_tensor_flatbuffer(const std::string& file_name, tt::tt_metal::distri
         tensor = tensor.to_device(device, tensor.tensor_spec().memory_config());
     }
     return tensor;
+}
+
+void release_load_staging(tt::tt_metal::distributed::MeshDevice& device) {
+    release_tensor_file_staging(device);
+    for (const auto& submesh : device.get_submeshes()) {
+        release_load_staging(*submesh);
+    }
 }
 
 }  // namespace ttnn

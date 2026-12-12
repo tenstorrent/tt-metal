@@ -40,6 +40,7 @@
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
@@ -761,6 +762,25 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::call_guard<nb::gil_scoped_release>(),
             R"doc(
                 Load tensor to file using FlatBuffer format with inline file storage.
+            )doc")
+        .def(
+            "release_load_staging",
+            &release_load_staging,
+            nb::arg("device"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            R"doc(
+                Free the pinned host buffers that large device loads keep for reuse on this device.
+            )doc")
+        .def(
+            "_can_stage_loads",
+            [](MeshDevice& device) {
+                // Matches the check in load_tensor_file_staged, so tests can skip where loads take the mapped path.
+                const auto params = tt::tt_metal::experimental::GetMemoryPinningParameters(device);
+                return params.max_pins > 0 && params.can_map_to_noc;
+            },
+            nb::arg("device"),
+            R"doc(
+                Whether large loads onto this device read into pinned staging buffers. For tests.
             )doc")
         .def(
             "verify_shards_match_topology",
