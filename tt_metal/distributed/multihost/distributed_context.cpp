@@ -6,19 +6,13 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <csignal>
 #include <cstdlib>
-#include <mutex>
-#include <string>
-#include <unistd.h>
 #include <string_view>
 #include <typeinfo>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "tt_run/mpi_rank_control.hpp"
 #include "single_host_context.hpp"
 #if defined(OPEN_MPI)
 #include "mpi_distributed_context.hpp"
@@ -63,48 +57,7 @@ bool use_mpi() {
 }
 #endif
 
-// STOP can arrive before MPI assigns this process a rank.
-std::atomic<int> world_rank_for_teardown{-1};
-
 }  // namespace
-
-void rank_process::set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
-
-void rank_process::teardown(ExitMode mode) {
-    static std::once_flag teardown_once;
-    const auto [code, reason] = job_stop::teardown_outcome();
-    std::call_once(teardown_once, [&] {
-        const int rank = world_rank_for_teardown.load();
-        const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
-        const auto line = "[rank " + rank_label + "] teardown initiated: " + reason + "; exiting with code " +
-                          std::to_string(code) + "\n";
-        // MPI and stdio can be busy on another thread.
-        (void)!::write(STDERR_FILENO, line.data(), line.size());
-    });
-    if (mode == ExitMode::ExitImmediately) {
-        ::_exit(code);
-    }
-}
-
-void rank_process::install_termination_handler(bool python_handles_stop) {
-    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
-        return;
-    }
-#if defined(OPEN_MPI)
-    if (use_mpi()) {
-        MPIContext::install_stop_handler(python_handles_stop);
-        return;
-    }
-#endif
-    // Reinstallation can hand STOP back to native code during interpreter shutdown.
-    static std::atomic<bool> owner_handles_stop;
-    owner_handles_stop = python_handles_stop;
-    rank_control::install_stop_handler([] {
-        if (!owner_handles_stop.load()) {
-            teardown();
-        }
-    });
-}
 
 /* -------------------- factory for generic interface --------------------- */
 void DistributedContext::create(int argc, char** argv) {

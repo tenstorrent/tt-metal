@@ -12,6 +12,7 @@ set(IMPL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/sub_device/sub_device_manager_tracker.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sub_device/sub_device_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/metal_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/context/rank_process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/metal_env.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/context/simulator_termination.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/threading/thread_pool.cpp

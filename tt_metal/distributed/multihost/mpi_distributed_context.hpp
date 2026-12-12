@@ -64,7 +64,6 @@ private:
 // ---------------------------------------------------------------------
 class MPIContext : public DistributedContext {
 public:
-    static void install_stop_handler(bool owner_handles_stop);
     // factory (initialises MPI environment once per process)
     static void create(int argc, char** argv);
     bool is_runtime_initialized() const override;
