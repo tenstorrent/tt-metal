@@ -17,7 +17,7 @@ struct SliceWriteTiledShardedInputProgramFactory {
         const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value);
 };
 
-// This factory builds the tiled sharded-input program with runtime_shapes. Its
+// This factory builds the tiled sharded-input program with runtime_shape. Its
 // key leaves out the start and the output's outer and spatial sizes and keeps
 // only the output's channel count, so the program serves every slice of the
 // same extent into outputs of any size. It clips the slice to the output's rows
