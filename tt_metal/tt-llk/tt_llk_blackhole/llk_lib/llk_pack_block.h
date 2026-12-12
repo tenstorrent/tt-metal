@@ -995,7 +995,7 @@ __attribute__((always_inline)) inline void llk_pack_block(std::uint32_t start_ti
     // A block of one folded form packs as main: it reads no state, so it closes no fast untilize either.
     const bool one_form = forms != 0 && (forms & (forms - 1)) == 0;
 
-    // The block forms run the default pack program, so after a fast tilize or untilize init they pack per tile;
+    // The block forms run the default pack program, so after a fast tilize, untilize or pack rows init they pack per tile;
     // so too under half-sync L1 accumulation, where a block behind matmul math reads slower.
     if (LLK_PACK_OTHER_PROGRAM_ACTIVE() || (DST_SYNC_MODE == DstSync::SyncHalf && LLK_PACK_L1_ACC_ACTIVE()))
     {
