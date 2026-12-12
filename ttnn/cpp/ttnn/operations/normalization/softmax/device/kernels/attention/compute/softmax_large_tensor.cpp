@@ -490,11 +490,11 @@ void reduce_cb(
                 // Accumulate based on reduce type
                 if constexpr (reduce_type == PoolType::MAX) {
                     binary_max_tile_init();
-                    binary_max_tile(0, 1, 0);  // max(DST[0], DST[1]) -> DST[0]
+                    binary_max_tile(0, 1, 0, compute_kernel_lib::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
                 } else {
                     // SUM reduction
                     add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);  // add(DST[0], DST[1]) -> DST[0]
+                    add_binary_tile(0, 1, 0, compute_kernel_lib::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
                 }
 
                 dfb_prev_out_obj.pop_front(1);
