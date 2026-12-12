@@ -79,10 +79,18 @@ enum class Exu : std::uint8_t
 };
 
 // Tiled: the tile grid, faces and datums as the hardware stores tiles. RowMajor: rows of datums (extension).
+// Two Dest-only layouts (extension, tilize's result): on Blackhole neither tilize plan leaves its tiles in Dest in
+// tile order, so the result names how its rows lie and only a pack that reads that layout takes it.
+//   DestRowPairs  each tile's 64 rows hold its 32 rows as (left half, right half) pairs: the whole-tile tileize
+//                 unpack (1.0's tilize_block); pack reads it with the tilize MOP (two interfaces per row pair).
+//   DestStrided   a fast-tilize chunk (2..4 tiles) spread over a whole Dest section in 8-row groups 16 rows
+//                 apart, with the Dest address remap on (1.0's fast_tilize_block); pack reads it strided.
 enum class Layout : std::uint8_t
 {
     Tiled,
-    RowMajor
+    RowMajor,
+    DestRowPairs,
+    DestStrided
 };
 
 inline constexpr std::size_t tensor_rank = 6;

@@ -12,10 +12,16 @@
 //                            header, address modifiers and the MOP (one tile per run)
 //   pack_execute<P>(...)     every tile of a rows x cols block: Dest offset and W counter from the source row,
 //                            L1 address from the block's base and tile-row step. sum_tiles: every tile into one.
+//
+// Tilize's results (src_layout): DestRowPairs packs each tile with 1.0's tilize MOP (Z steps two faces; per row
+// pair interfaces 0101 then 1010 read the left and right halves), tile by tile like a Tiled src. DestStrided packs
+// the whole fast-tilize chunk with one MOP: strided Dest reads (Y = 64 rows, Z = 16 datums, W = 32 datums), a
+// 16-PACR tile replay and a 4-instruction replay that moves the L1 address on by a tile, as 1.0's fast tilize.
 
 #include <cstdint>
 
 #include "hal/mop.h"
+#include "hal/replay.h"
 #include "hal/sync.h"
 #include "llk_lib/platform/addr_mod.h"
 #include "llk_lib/platform/cfg.h"
@@ -45,6 +51,8 @@ struct pack_params
     bool sum_tiles               = false;
     std::uint32_t dst_row_step   = 0;
     std::uint32_t src_tile_rows  = 64;
+    Layout src_layout            = Layout::Tiled;
+    std::uint32_t strided_tiles  = 0; // DestStrided: the chunk's tiles (one MOP)
 };
 
 constexpr pack_params pack_params_from(const Plan& p)
@@ -61,7 +69,9 @@ constexpr pack_params pack_params_from(const Plan& p)
         p.pack.l1_acc,
         p.pack.sum_tiles,
         p.pack.dst_row_step,
-        p.pack.src_tile_rows};
+        p.pack.src_tile_rows,
+        p.pack.src_layout,
+        p.pack.src_layout == Layout::DestStrided ? p.work.tile_cols : 0};
 }
 
 namespace pack_detail
@@ -130,6 +140,117 @@ inline __attribute__((always_inline)) void set_l1_acc(const std::uint32_t on)
 
 } // namespace pack_detail
 
+namespace pack_detail
+{
+
+// One PACR of tilize's packs: interfaces, strided reads, concatenated rows (megarow).
+constexpr std::uint32_t pacr_ex(
+    const std::uint32_t access, const std::uint32_t addr_mod, const std::uint32_t intf, const std::uint32_t megarow, const std::uint32_t last)
+{
+    return TT_OP_PACR(
+        ckernel::p_pacr::CFG_CTXT_0,
+        ckernel::p_pacr::NO_ROW_PAD_ZERO,
+        access,
+        addr_mod,
+        ckernel::p_pacr::ADDR_CNT_CTXT_0,
+        ckernel::p_pacr::P_ZERO_OUTPUT_DISABLED,
+        intf,
+        0,
+        megarow,
+        ckernel::p_pacr::NO_CTXT_CTRL,
+        0,
+        last);
+}
+
+constexpr std::uint32_t intf_even = 0b0101;
+constexpr std::uint32_t intf_odd  = 0b1010;
+constexpr std::uint32_t normal    = ckernel::p_pacr::DST_ACCESS_NORMAL_MODE;
+constexpr std::uint32_t strided   = ckernel::p_pacr::DST_ACCESS_STRIDED_MODE;
+
+inline constexpr hal::replay::BufferRange row_pairs_replay {0, 15};
+inline constexpr hal::replay::BufferRange strided_tile_replay {0, 16};
+inline constexpr hal::replay::BufferRange strided_addr_replay {16, 4};
+
+// A DestRowPairs tile: per half tile (two faces) 7 + 1 PACRs on even interfaces, 7 + 1 on odd ones; the last
+// one steps Z by two faces, and closes the tile on the second half.
+template <pack_params P>
+inline __attribute__((always_inline)) void tilize_pack_program()
+{
+    static_assert(P.num_faces == 4 && P.face_r_dim == 16, "pack: tilize results are 32x32 tiles");
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 4, 0, 0, 0);
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_1, 0, 1, 0, 0);
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_2, 0, 1, 1, 0);
+    hal::replay::record<row_pairs_replay>(
+        []() __attribute__((always_inline))
+        {
+            for (std::uint32_t i = 0; i < 7; i++)
+            {
+                platform::issue<pacr_ex(normal, ckernel::ADDR_MOD_0, intf_even, 1, 0)>();
+            }
+            platform::issue<pacr_ex(normal, ckernel::ADDR_MOD_1, intf_even, 1, 0)>();
+            for (std::uint32_t i = 0; i < 7; i++)
+            {
+                platform::issue<pacr_ex(normal, ckernel::ADDR_MOD_0, intf_odd, 1, 0)>();
+            }
+        });
+    hal::mop::program(
+        hal::mop::loop(
+            2,
+            hal::mop::loop(1, static_cast<std::uint32_t>(hal::replay::get_operation<row_pairs_replay>()), pacr_ex(normal, ckernel::ADDR_MOD_2, intf_odd, 0, 0)))
+            .patch(hal::mop::last_inner, pacr_ex(normal, ckernel::ADDR_MOD_2, intf_odd, 0, 0))
+            .patch(hal::mop::last_outer, pacr_ex(normal, ckernel::ADDR_MOD_2, intf_odd, 0, 1)));
+}
+
+// One face of a strided tile: three row reads, then the face end (its address modifier; Last on the tile's end).
+template <std::uint32_t EndMod, std::uint32_t Last>
+inline __attribute__((always_inline)) void strided_face()
+{
+    platform::issue<pacr_ex(strided, ckernel::ADDR_MOD_0, ckernel::p_pacr::ALL_INTF_ACTIVE, 0, 0)>();
+    platform::issue<pacr_ex(strided, ckernel::ADDR_MOD_0, ckernel::p_pacr::ALL_INTF_ACTIVE, 0, 0)>();
+    platform::issue<pacr_ex(strided, ckernel::ADDR_MOD_0, ckernel::p_pacr::ALL_INTF_ACTIVE, 0, 0)>();
+    platform::issue<pacr_ex(strided, EndMod, ckernel::p_pacr::ALL_INTF_ACTIVE, 0, Last)>();
+}
+
+// A DestStrided chunk: per tile the 16-PACR replay (4 per face; face ends step Z, or Y by 4 rows between the face
+// rows), then W += 1 and the L1 address replay.
+template <pack_params P>
+inline __attribute__((always_inline)) void strided_pack_program()
+{
+    static_assert(P.strided_tiles >= 2 && P.strided_tiles <= 4, "pack: a fast tilize chunk is 2..4 tiles");
+    platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 1, 0, 0, 0);
+    ckernel::addr_mod_pack_t {.y_src = {.incr = 0, .clr = 1, .cr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ckernel::ADDR_MOD_1);
+    ckernel::addr_mod_pack_t {.y_src = {.incr = 4, .clr = 0, .cr = 1}, .z_src = {.incr = 0, .clr = 1}}.set(ckernel::ADDR_MOD_2);
+    ckernel::addr_mod_pack_t {.y_src = {.incr = 0, .clr = 0, .cr = 1}, .z_src = {.incr = 1, .clr = 0}}.set(ckernel::ADDR_MOD_3);
+    hal::replay::record<strided_tile_replay>(
+        []() __attribute__((always_inline))
+        {
+            strided_face<ckernel::ADDR_MOD_3, 0>();
+            strided_face<ckernel::ADDR_MOD_2, 0>();
+            strided_face<ckernel::ADDR_MOD_3, 0>();
+            strided_face<ckernel::ADDR_MOD_1, 1>();
+        });
+    hal::replay::record<strided_addr_replay>(
+        []() __attribute__((always_inline))
+        {
+            platform::issue<TT_OP_ADDDMAREG(0, gpr::pack::output_addr, gpr::pack::output_addr, ckernel::p_gpr_pack::OUTPUT_ADDR_OFFSET)>();
+            platform::issue<TT_OP_STALLWAIT(ckernel::p_stall::STALL_CFG, ckernel::p_stall::THCON)>();
+            platform::issue<TT_OP_WRCFG(gpr::pack::output_addr, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32)>();
+            platform::issue<TT_OP_NOP>();
+        });
+    gpr::set_lo<ckernel::p_gpr_pack::OUTPUT_ADDR_OFFSET>(P.tile_bytes >> 4);
+    constexpr std::uint32_t next_tile = TT_OP_ADDRCRZW(ckernel::p_setadc::PAC, 0, 0, 1, 0, 0b0010);
+    hal::mop::program(hal::mop::loop(
+                          P.strided_tiles,
+                          TT_OP_ADDRCRZW(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0011),
+                          hal::mop::loop(1, static_cast<std::uint32_t>(hal::replay::get_operation<strided_tile_replay>()), next_tile),
+                          static_cast<std::uint32_t>(hal::replay::get_operation<strided_addr_replay>()),
+                          TT_OP_NOP)
+                          .patch(hal::mop::last_inner, next_tile)
+                          .patch(hal::mop::last_outer, next_tile));
+}
+
+} // namespace pack_detail
+
 template <pack_params P>
 inline void pack_configure()
 {
@@ -143,9 +264,9 @@ inline void pack_configure()
 
     // Source strides: row, face, tile.
     constexpr std::uint32_t x = platform::datum_step_bytes(P.in_format);
-    constexpr std::uint32_t y = 16 * x;
-    constexpr std::uint32_t z = 16 * y;
-    constexpr std::uint32_t w = 1024 * x;
+    constexpr std::uint32_t y = P.src_layout == Layout::DestStrided ? 64 * 16 * x : 16 * x;
+    constexpr std::uint32_t z = P.src_layout == Layout::DestStrided ? 16 * x : (P.src_layout == Layout::DestRowPairs ? 32 * y : 16 * y);
+    constexpr std::uint32_t w = P.src_layout == Layout::DestStrided ? 32 * x : 1024 * x;
     gpr::set<gpr::pack::tmp0>(y << PCK0_ADDR_CTRL_XY_REG_0_Ystride_SHAMT);
     gpr::set_lo<gpr::pack::tmp1>(z << PCK0_ADDR_CTRL_ZW_REG_0_Zstride_SHAMT);
     gpr::set_hi<gpr::pack::tmp1>(((w << PCK0_ADDR_CTRL_ZW_REG_0_Wstride_SHAMT) >> 16));
@@ -193,13 +314,24 @@ inline void pack_configure()
     platform::set_math_addr_mod(ckernel::ADDR_MOD_7, 0, 0, 0);
     platform::set_math_addr_mod(ckernel::ADDR_MOD_6, 0, 0, 2);
 
-    // Source walk: 4 rows per PACR; next face; next tile.
-    platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 4, 0, 0, 0);
-    platform::set_pack_addr_mod(ckernel::ADDR_MOD_1, 0, 1, 0, 1);
-    platform::set_pack_addr_mod(ckernel::ADDR_MOD_2, 0, 1, 1, 0);
-    hal::mop::program(hal::mop::loop(P.num_faces, hal::mop::loop(P.face_r_dim >> 2, pacr(ckernel::ADDR_MOD_0, 0)))
-                          .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_2, 0))
-                          .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+    if constexpr (P.src_layout == Layout::DestRowPairs)
+    {
+        tilize_pack_program<P>();
+    }
+    else if constexpr (P.src_layout == Layout::DestStrided)
+    {
+        strided_pack_program<P>();
+    }
+    else
+    {
+        // Source walk: 4 rows per PACR; next face; next tile.
+        platform::set_pack_addr_mod(ckernel::ADDR_MOD_0, 4, 0, 0, 0);
+        platform::set_pack_addr_mod(ckernel::ADDR_MOD_1, 0, 1, 0, 1);
+        platform::set_pack_addr_mod(ckernel::ADDR_MOD_2, 0, 1, 1, 0);
+        hal::mop::program(hal::mop::loop(P.num_faces, hal::mop::loop(P.face_r_dim >> 2, pacr(ckernel::ADDR_MOD_0, 0)))
+                              .patch(hal::mop::last_inner, pacr(ckernel::ADDR_MOD_2, 0))
+                              .patch(hal::mop::last_outer, pacr(ckernel::ADDR_MOD_1, 1)));
+    }
     platform::issue<TT_OP_SETADCXX(ckernel::p_setadc::PAC, 15, 0x0)>();
 
     // Counters from zero.
@@ -251,6 +383,21 @@ inline __attribute__((always_inline)) void pack_execute(
         pack_detail::set_l1_acc(l1_acc ? 1 : 0);
     }
     pack_detail::select_dest_half(src_row & platform::dest_half_rows);
+    if constexpr (P.src_layout == Layout::DestStrided)
+    {
+        // The whole chunk in one MOP from the section's start; the replay moves the L1 address on per tile.
+        const std::uint32_t l1_word = platform::l1_word_address(dst_byte);
+        platform::issue<TT_OP_SETADCXY(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0011)>();
+        gpr::set_lo<gpr::pack::output_addr>(l1_word);
+        gpr::set_hi<gpr::pack::output_addr>(((1u << 31) | l1_word) >> 16);
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        platform::wrcfg<gpr::pack::output_addr, THCON_SEC0_REG1_L1_Dest_addr_ADDR32>();
+        gpr::set_hi<gpr::pack::output_addr>(l1_word >> 16);
+        platform::issue<TT_OP_DMANOP>();
+        platform::issue<TT_OP_SETADCZW(ckernel::p_setadc::PAC, 0, 0, 0, 0, 0b0011)>();
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        return;
+    }
     const std::uint32_t first_tile = (src_row & (platform::dest_half_rows - 1)) / P.src_tile_rows;
     bool accumulating              = P.l1_acc == Toggle::On || (P.l1_acc == Toggle::Runtime && l1_acc);
     std::uint32_t t                = 0;

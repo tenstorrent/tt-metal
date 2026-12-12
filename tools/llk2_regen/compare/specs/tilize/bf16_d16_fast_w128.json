@@ -1,0 +1,53 @@
+{
+ "name": "tilize_op_bf16_d16_fast_w128",
+ "pattern": "eltwise",
+ "seed": 29,
+ "cores": 2,
+ "inputs": [
+  {
+   "shape": [
+    1,
+    1,
+    64,
+    4096
+   ],
+   "dtype": "bfloat16",
+   "dist": "activation",
+   "block": 128,
+   "special": {
+    "fraction": 0.002,
+    "values": [
+     "zero",
+     "-zero",
+     "max",
+     "-max"
+    ]
+   }
+  }
+ ],
+ "output": {
+  "dtype": "bfloat16"
+ },
+ "common": {
+  "math_fidelity": "HiFi4",
+  "fp32_dest_acc_en": false
+ },
+ "a": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/tilize_op.cpp",
+  "defines": {
+   "FAST_TILIZE": "1"
+  }
+ },
+ "b": {
+  "kernel": "tools/llk2_regen/compare/kernels/compute/tilize_op_llk2.cpp",
+  "named_compile_args": {
+   "in0_format": 5,
+   "out_format": 5
+  },
+  "defines": {
+   "LLK2_DEST_FP32": "0"
+  }
+ },
+ "golden": "x0.reshape(2, 2, 16, 128, 2, 16).permute(0, 3, 1, 4, 2, 5).reshape(1, 1, 64, 4096)",
+ "tolerance_class": "data_movement"
+}

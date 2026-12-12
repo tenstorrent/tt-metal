@@ -11,7 +11,8 @@ Compute kernel contract (what a 1.0 or 2.0 op kernel under test sees):
 - per-core runtime args and the same values as named compile-time args (every core gets the same amount of work,
   so the named args are uniform), per pattern:
     eltwise:    rt [num_blocks, block]          named {num_blocks, block, num_tiles}
-                inputs stream `block` tiles per step; an input with "role": "tile" (one 32x32 tile, e.g. a scaler)
+                inputs stream `block` tiles per step (8, 4, 2 or 1; or the first streamed input's "block", e.g. a
+                tilize test's tile-row width); an input with "role": "tile" (one 32x32 tile, e.g. a scaler)
                 is preloaded once on every core and never popped by the reader.
     matmul:     rt [Mt, Kt, Nt]                 named {Mt, Kt, Nt}
                 in0 = A [.., M, K] streams one row of Kt tiles per step (Mt steps); in1 = B [.., K, N] is preloaded
@@ -149,6 +150,11 @@ def plan_eltwise(in_specs: list[dict], max_cores: int, dest_tiles: int) -> Plan:
     n = _split(total, max_cores)
     per = total // n
     blk = _block(per, dest_tiles)
+    forced = in_specs[streamed[0]].get("block")  # a block of whole tile rows (tilize: one row-major tile row)
+    if forced:
+        if per % forced:
+            raise ValueError(f"eltwise: block {forced} does not divide {per} tiles per core")
+        blk = int(forced)
     wins, outs = [], []
     for c in range(n):
         row = []
