@@ -5,12 +5,15 @@
 #include "physical_graph_lowering.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <string>
 #include <utility>
 
 #include <tt_stl/assert.hpp>
+#include <tt-logger/tt-logger.hpp>
 
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 
@@ -28,7 +31,20 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
         }
         std::array<size_t, builder_config::MAX_NUM_VCS> counts{};
         std::copy(pg.sender_counts[r].begin(), pg.sender_counts[r].end(), counts.begin());
-        const RouterChannelLayout& layout = pg.layouts[r] = allocate(counts);
+        pg.layouts[r] = allocate(counts);
+        // fabric_domains_perf exp 19 (measurement only, never ship): a perimeter router's VC2 receiver, the last
+        // channel placed, grows into the slots the allocator left unassigned; the layout ctor checks the end against
+        // L1.
+        if (const char* env = std::getenv("TT_FDP_PERIM_VC2_RX");
+            env != nullptr && g.routers[r].port.capability == EdgeCapability::INTERDOMAIN &&
+            !pg.layouts[r].receivers[2].empty()) {
+            auto& rx = pg.layouts[r].receivers[2].front();
+            const uint32_t from = rx.num_slots;
+            rx.num_slots = static_cast<uint32_t>(std::stoul(env));
+            log_info(
+                tt::LogFabric, "FDP perimeter VC2 receiver: {} {} -> {} slots", g.routers[r].id, from, rx.num_slots);
+        }
+        const RouterChannelLayout& layout = pg.layouts[r];
         for (uint32_t vc = 0; vc < pg.sender_counts[r].size(); ++vc) {
             TT_FATAL(
                 layout.senders[vc].size() == pg.sender_counts[r][vc],
