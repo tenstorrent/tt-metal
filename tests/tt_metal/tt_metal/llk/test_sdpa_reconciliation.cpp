@@ -5,12 +5,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -496,6 +499,212 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
     ASSERT_LT(std::sqrt(squared_error / squared_golden), 0.02);
 }
 
+// fmla_fused16_chunk: two 8-row Q tiles share each bfp8 K chunk (V is its first two tiles), in the
+// pipelined call order of the FlashMLA long-context mode. 7 chunks run every K slot pattern and every
+// pipe flag. valid_last < chunk_tiles * 32 masks the tail of the last chunk.
+void run_sdpa_fused16(
+    distributed::MeshDevice& mesh, std::uint32_t chunks, std::uint32_t chunk_tiles, std::uint32_t valid_last) {
+    auto& cq = mesh.mesh_command_queue();
+    const CoreCoord core{0, 0};
+    constexpr std::uint32_t rounds = 2;
+    constexpr std::uint32_t qk_tiles = 4;
+    constexpr std::uint32_t v_tiles = 2;
+    constexpr std::uint32_t width = qk_tiles * 32;
+    constexpr std::uint32_t short_tile_bytes = sdpa_tail_elements * sizeof(bfloat16);
+    constexpr std::uint32_t bfp8_tile_bytes = 1088;
+    const std::uint32_t chunk_tokens = chunk_tiles * 32;
+    const std::uint32_t tokens = chunks * chunk_tokens;
+    const bool mask_last = valid_last < chunk_tokens;
+    const std::uint32_t valid_tokens = tokens - chunk_tokens + valid_last;
+    const std::uint32_t masked_ov_kt = (valid_last - 1) / 32 + 1;
+    Program program = CreateProgram(mesh);
+    auto make_buffer = [&](std::uint32_t bytes) {
+        return distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = bytes},
+            {.page_size = bytes, .buffer_type = BufferType::DRAM},
+            &mesh);
+    };
+    auto input_q0 = make_buffer(rounds * qk_tiles * short_tile_bytes);
+    auto input_q1 = make_buffer(rounds * qk_tiles * short_tile_bytes);
+    auto input_k = make_buffer(rounds * tokens / 32 * qk_tiles * bfp8_tile_bytes);
+    auto input_mask = make_buffer(rounds * short_tile_bytes);
+    auto output = make_buffer(rounds * 2 * v_tiles * short_tile_bytes);
+    auto output_stats = make_buffer(rounds * 2 * short_tile_bytes);
+    for (const auto [cb, tiles] : std::array<std::pair<tt::CBIndex, std::uint32_t>, 7>{{
+             {tt::CBIndex::c_0, qk_tiles},
+             {tt::CBIndex::c_4, qk_tiles},
+             {tt::CBIndex::c_3, 1},
+             {tt::CBIndex::c_16, v_tiles},
+             {tt::CBIndex::c_17, 1},
+             {tt::CBIndex::c_18, v_tiles},
+             {tt::CBIndex::c_19, 1},
+         }}) {
+        CreateCircularBuffer(
+            program,
+            core,
+            CircularBufferConfig(tiles * short_tile_bytes, {{cb, tt::DataFormat::Float16_b}})
+                .set_page_size(cb, short_tile_bytes)
+                .set_tile_dims(cb, Tile({sdpa_tail_rows, sdpa_tail_cols})));
+    }
+    // Two K chunks in c_1, one in c_5, as the long-context mode's three K slots.
+    for (const auto [cb, slots] : std::array<std::pair<tt::CBIndex, std::uint32_t>, 2>{{
+             {tt::CBIndex::c_1, 2},
+             {tt::CBIndex::c_5, 1},
+         }}) {
+        CreateCircularBuffer(
+            program,
+            core,
+            CircularBufferConfig(slots * chunk_tiles * qk_tiles * bfp8_tile_bytes, {{cb, tt::DataFormat::Bfp8_b}})
+                .set_page_size(cb, bfp8_tile_bytes));
+    }
+    const std::vector<std::uint32_t> args{rounds, chunks, chunk_tiles, mask_last, masked_ov_kt};
+    const auto reader = CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_sdpa_fused16.cpp",
+        core,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = args});
+    const auto writer = CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_sdpa_fused16.cpp",
+        core,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = {rounds}});
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/compute/sdpa_fused16.cpp",
+        core,
+        ComputeConfig{
+            .math_fidelity = MathFidelity::HiFi4,
+            .fp32_dest_acc_en = false,
+            .dst_full_sync_en = true,
+            .math_approx_mode = false,
+            .compile_args = args});
+
+    auto full_index = [](std::uint32_t row, std::uint32_t col) {
+        return (row / 16 * 2 + col / 16) * 256 + row % 16 * 16 + col % 16;
+    };
+    auto q_value = [](std::uint32_t round, std::uint32_t q_tile, std::uint32_t row, std::uint32_t dim) {
+        return static_cast<float>(static_cast<int>((round * 3 + q_tile * 11 + row * 7 + dim * 5) % 17) - 8) / 16.0f;
+    };
+    // The chunk bias moves the running max up and down between chunks, so the correction path runs.
+    std::vector<float> k_float(rounds * tokens * width);
+    for (std::uint32_t round = 0; round < rounds; ++round) {
+        for (std::uint32_t token = 0; token < tokens; ++token) {
+            for (std::uint32_t dim = 0; dim < width; ++dim) {
+                const auto tile = (round * tokens / 32 + token / 32) * qk_tiles + dim / 32;
+                k_float[tile * 1024 + full_index(token % 32, dim % 32)] =
+                    static_cast<float>((round * 5 + token * 7 + dim * 3) % 17) / 16.0f +
+                    static_cast<float>(token / chunk_tokens % 3) / 4.0f;
+            }
+        }
+    }
+    const auto k_packed = pack_as_bfp8_tiles<float>(k_float, false, false);
+    // The golden uses K as the device sees it, after bfp8 rounding.
+    const auto k_device = unpack_bfp8_tiles_into_float_vec(k_packed, false, false);
+    auto k_value = [&](std::uint32_t round, std::uint32_t token, std::uint32_t dim) {
+        const auto tile = (round * tokens / 32 + token / 32) * qk_tiles + dim / 32;
+        return k_device[tile * 1024 + full_index(token % 32, dim % 32)];
+    };
+    std::vector<bfloat16> q0(rounds * qk_tiles * sdpa_tail_elements);
+    std::vector<bfloat16> q1(q0.size());
+    std::vector<bfloat16> mask(rounds * sdpa_tail_elements, bfloat16(0.0f));
+    std::vector<float> golden_numerator(rounds * 2 * v_tiles * sdpa_tail_elements);
+    std::vector<float> golden_max(rounds * 2 * sdpa_tail_rows);
+    std::vector<float> golden_sum(golden_max.size());
+    for (std::uint32_t round = 0; round < rounds; ++round) {
+        // Flat over the chunk's positions: 0 keeps a score, -inf drops it.
+        for (std::uint32_t position = valid_last; position < chunk_tokens; ++position) {
+            mask[round * sdpa_tail_elements + position] = bfloat16(-std::numeric_limits<float>::infinity());
+        }
+        for (std::uint32_t q_tile = 0; q_tile < 2; ++q_tile) {
+            auto& q = q_tile == 0 ? q0 : q1;
+            for (std::uint32_t row = 0; row < sdpa_tail_rows; ++row) {
+                for (std::uint32_t dim = 0; dim < width; ++dim) {
+                    q[(round * qk_tiles + dim / 32) * sdpa_tail_elements + sdpa_tail_face_index(row, dim % 32)] =
+                        bfloat16(q_value(round, q_tile, row, dim));
+                }
+                std::vector<double> scores(valid_tokens);
+                for (std::uint32_t token = 0; token < valid_tokens; ++token) {
+                    for (std::uint32_t dim = 0; dim < width; ++dim) {
+                        scores[token] += q_value(round, q_tile, row, dim) * k_value(round, token, dim);
+                    }
+                    scores[token] *= 0.5;
+                }
+                const double maximum = *std::max_element(scores.begin(), scores.end());
+                const auto stats_index = (round * 2 + q_tile) * sdpa_tail_rows + row;
+                // The chunk API reports the maximum before applying the 0.5 scale.
+                golden_max[stats_index] = maximum / 0.5;
+                double denominator = 0.0;
+                for (auto& score : scores) {
+                    score = std::exp(score - maximum);
+                    denominator += score;
+                }
+                golden_sum[stats_index] = denominator;
+                for (std::uint32_t dim = 0; dim < v_tiles * 32; ++dim) {
+                    double numerator = 0.0;
+                    for (std::uint32_t token = 0; token < valid_tokens; ++token) {
+                        numerator += scores[token] * k_value(round, token, dim);
+                    }
+                    golden_numerator
+                        [((round * 2 + q_tile) * v_tiles + dim / 32) * sdpa_tail_elements +
+                         sdpa_tail_face_index(row, dim % 32)] = numerator;
+                }
+            }
+        }
+    }
+    distributed::EnqueueWriteMeshBuffer(cq, input_q0, pack_bfloat16_vec_into_uint32_vec(q0), true);
+    distributed::EnqueueWriteMeshBuffer(cq, input_q1, pack_bfloat16_vec_into_uint32_vec(q1), true);
+    distributed::EnqueueWriteMeshBuffer(cq, input_k, k_packed, true);
+    distributed::EnqueueWriteMeshBuffer(cq, input_mask, pack_bfloat16_vec_into_uint32_vec(mask), true);
+    SetRuntimeArgs(
+        program, reader, core, {input_q0->address(), input_q1->address(), input_k->address(), input_mask->address()});
+    SetRuntimeArgs(program, writer, core, {output->address(), output_stats->address()});
+    distributed::MeshWorkload workload;
+    const distributed::MeshCoordinate zero(0, 0);
+    workload.add_program(distributed::MeshCoordinateRange(zero, zero), std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
+    std::vector<std::uint32_t> result;
+    distributed::EnqueueReadMeshBuffer(cq, result, output, true);
+    const auto actual = unpack_uint32_vec_into_bfloat16_vec(result);
+    ASSERT_EQ(actual.size(), golden_numerator.size());
+    distributed::EnqueueReadMeshBuffer(cq, result, output_stats, true);
+    const auto actual_stats = unpack_uint32_vec_into_bfloat16_vec(result);
+    ASSERT_EQ(actual_stats.size(), rounds * 2 * sdpa_tail_elements);
+    // BF16 DEST accumulation in QK moves the device max by up to a few percent, and exp(score - max) moves the
+    // sum and O by the same factor. So the max is checked on its own, and the sum and O against the golden
+    // taken at the device max.
+    std::vector<float> rescale(golden_max.size());
+    for (std::uint32_t tile = 0; tile < rounds * 2; ++tile) {
+        for (std::uint32_t row = 0; row < sdpa_tail_rows; ++row) {
+            const auto index = tile * sdpa_tail_elements + sdpa_tail_face_index(row, 0);
+            const auto golden_index = tile * sdpa_tail_rows + row;
+            const float max = static_cast<float>(actual_stats[index]);
+            ASSERT_NEAR(max, golden_max[golden_index], 0.03f * std::abs(golden_max[golden_index]))
+                << "max round=" << tile / 2 << ", q_tile=" << tile % 2 << ", row=" << row;
+            rescale[golden_index] = std::exp(0.5f * (golden_max[golden_index] - max));
+            const float sum = golden_sum[golden_index] * rescale[golden_index];
+            ASSERT_NEAR(static_cast<float>(actual_stats[index + 1]), sum, 0.03f * sum)
+                << "sum round=" << tile / 2 << ", q_tile=" << tile % 2 << ", row=" << row;
+        }
+    }
+    // O accumulates up to 28 V tiles and 6 corrections in BF16 DEST: a few elements drift past 3%, so the
+    // per-element bound is 5% and the RMS bound catches a systematic error.
+    double squared_error = 0.0;
+    double squared_golden = 0.0;
+    for (std::uint32_t index = 0; index < actual.size(); ++index) {
+        const auto tile = index / (v_tiles * sdpa_tail_elements);
+        const auto row = index % (sdpa_tail_rows * 16) / 16;
+        const float numerator = golden_numerator[index] * rescale[tile * sdpa_tail_rows + row];
+        ASSERT_NEAR(static_cast<float>(actual[index]), numerator, 0.05f * std::abs(numerator))
+            << "numerator round=" << tile / 2 << ", q_tile=" << tile % 2 << ", index=" << index;
+        squared_error += std::pow(static_cast<double>(actual[index]) - numerator, 2);
+        squared_golden += std::pow(static_cast<double>(numerator), 2);
+    }
+    ASSERT_LT(std::sqrt(squared_error / squared_golden), 0.02);
+}
+
 Program make_sdpa_chunk_compile_program(distributed::MeshDevice& mesh_device, const std::vector<std::uint32_t>& args) {
     Program program = CreateProgram(mesh_device);
     const CoreCoord core{0, 0};
@@ -649,6 +858,20 @@ TEST_F(LLKBlackholeSingleCardFixture, SdpaChunkMergedKvCompileLimits) {
             EXPECT_NO_THROW(program.impl().compile(&this->device()));
         } else {
             EXPECT_THROW(program.impl().compile(&this->device()), std::runtime_error);
+        }
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, SdpaFused16PipelinedChunks) {
+    // valid_last 20 of 64 trims the OV to one K tile; 70 of 128 masks part of the third.
+    for (const auto chunk_tiles : {2u, 4u}) {
+        for (const auto chunks : {1u, 2u, 7u}) {
+            for (const auto valid_last : {chunk_tiles * 32, chunk_tiles == 2 ? 20u : 70u}) {
+                SCOPED_TRACE(
+                    ::testing::Message() << "chunk_tiles=" << chunk_tiles << ", chunks=" << chunks
+                                         << ", valid_last=" << valid_last);
+                run_sdpa_fused16(*devices_.at(0), chunks, chunk_tiles, valid_last);
+            }
         }
     }
 }

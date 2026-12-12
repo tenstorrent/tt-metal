@@ -176,6 +176,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/sdpa.h
     inc/api/compute/experimental/sdpa_custom_mm.h
     inc/api/compute/experimental/sdpa_custom_mm_reuse_dest_srcb.h
+    inc/api/compute/experimental/sdpa_fused16.h
     inc/api/compute/experimental/sdpa_sub_custom.h
     inc/api/compute/experimental/sfpu_binary_bcast_pack.h
     inc/api/compute/experimental/sdpa_weighted_reduce.h

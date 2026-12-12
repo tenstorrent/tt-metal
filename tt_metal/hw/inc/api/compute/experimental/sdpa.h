@@ -289,6 +289,44 @@ inline void recip_sum(std::uint32_t curr_sum_index, std::uint32_t recip_dst_inde
     dst_reg[0] = recip_top_4 - 1.0f;
     dst_reg[2] = recip_bottom_4 - 1.0f;
 }
+
+// Out-of-line softmax steps for fmla_fused16_chunk (sdpa_fused16.h), which calls each one from two call sites.
+template <std::uint32_t block_width, std::uint32_t signal_granularity>
+[[gnu::noinline]] void sdpa_chunk_reduce_max_row(std::uint32_t src_index, std::uint32_t dst_index, bool prev_max) {
+    llk_math_sfpu_sdpa_reduce_max_row<
+        false,
+        DST_ACCUM_MODE,
+        DataFormat::Float16_b,
+        block_width,
+        false,
+        signal_granularity>(src_index, dst_index, prev_max);
+}
+
+template <std::uint32_t block_width>
+[[gnu::noinline]] void sdpa_chunk_reduce_sum_row(std::uint32_t src_index, std::uint32_t dst_index, bool prev_sum) {
+    llk_math_sfpu_sdpa_reduce_sum_row<false, DST_ACCUM_MODE, DataFormat::Float16_b, block_width, true>(
+        src_index, dst_index, prev_sum);
+}
+
+template <bool exp_approx_mode, std::uint16_t scale_bf16>
+[[gnu::noinline]] void sdpa_chunk_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t corr_exp_index) {
+    non_approx_exp_mul_prev<exp_approx_mode, scale_bf16>(curr_sum_index, corr_exp_index);
+}
+
+[[gnu::noinline]] inline void sdpa_chunk_exp(std::uint32_t dst_index) { fast_approx_exp(dst_index); }
+#endif
+
+#ifdef TRISC_MATH
+// Out-of-line FPU steps, shared the same way as the SFPU steps above.
+template <std::uint32_t num_tiles, std::uint32_t output_granularity>
+[[gnu::noinline]] void sdpa_chunk_sub_bcast(std::uint32_t dst_tile_index) {
+    sdpa_sub_bcast_col_srca_srcb_reuse_tiles<num_tiles, false, output_granularity>(dst_tile_index);
+}
+
+template <std::uint32_t num_tiles>
+[[gnu::noinline]] void sdpa_chunk_mul_bcast(std::uint32_t dst_tile_index) {
+    sdpa_mul_bcast_col_srca_srcb_reuse_tiles<num_tiles, true, 1>(dst_tile_index);
+}
 #endif
 
 // First chunk controls whether we run the correction path with prev sum, max, out
