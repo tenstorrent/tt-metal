@@ -26,7 +26,7 @@ struct UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory {
 };
 
 // Returns true when the multi-core interleaved program serves every shape with
-// the same last dim. That needs runtime_shapes, an interleaved input and
+// the same last dim. That needs runtime_rows, an interleaved input and
 // output, at most 4D, an output_tensor_end of the input's rank and unpadding in
 // the last two dims only.
 bool untilize_with_unpadding_interleaved_is_shape_free(
