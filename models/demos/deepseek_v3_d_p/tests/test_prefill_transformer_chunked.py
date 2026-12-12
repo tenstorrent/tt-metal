@@ -330,30 +330,29 @@ MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] 
     ],
 }
 MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 45661695707 / job 139385717492, one sample), with the routed expert
-    # overlapped with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
-    # eager-dispatch regression and cannot see MLA.
+    # Mean of per-chunk medians on bh_sc1_high_power (runs 48718004576 and 48934224239).
+    # Host-dispatch bound and flat with depth, so this row catches an eager-dispatch regression.
     (36, 20, 10): [
-        0.229,
-        0.228,
-        0.229,
-        0.229,
-        0.236,
-        0.236,
-        0.230,
-        0.228,
-        0.233,
-        0.232,
-        0.234,
-        0.234,
-        0.233,
-        0.235,
-        0.230,
-        0.229,
-        0.229,
-        0.228,
-        0.229,
-        0.228,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.212,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.212,
+        0.212,
+        0.209,
     ],
 }
 
